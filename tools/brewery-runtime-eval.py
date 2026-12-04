@@ -1,14 +1,20 @@
 """Offline CPU generation adapter. The engine supplies the verified model and inputs."""
 
+import base64
 import csv
+from contextlib import contextmanager
 import hashlib
+import http.client
 import importlib
 import importlib.metadata
 import json
+import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
+import time
 from types import ModuleType
 
 
@@ -43,11 +49,87 @@ def verify(path, pin):
             raise ValueError("runtime dependency SHA-256 mismatch")
 
 
-def hf_generator(path, tokenizer_path, threads):
+class InstalledRuntimeError(ValueError):
+    def __init__(self):
+        super().__init__("installed HF runtime RECORD SHA-256 mismatch")
+
+
+def installed_runtime(site, pin=None):
+    """Check the venv against a manifest pin computed from a trusted installation."""
+    try:
+        venv = site.parents[2]
+        records = {path.parent.name: path.read_bytes() for path in site.glob("*.dist-info/RECORD")}
+        manifest = {name: hashlib.sha256(data).hexdigest() for name, data in records.items()}
+        digest = hashlib.sha256(
+            json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        if not records or (pin is not None and digest != pin):
+            raise InstalledRuntimeError()
+
+        listed = set()
+        for name, data in records.items():
+            record = site / name / "RECORD"
+            if record.resolve(strict=True) != record:
+                raise InstalledRuntimeError()
+            listed.add(record)
+            for filename, expected, size in csv.reader(data.decode("utf-8").splitlines(), strict=True):
+                path = Path(os.path.normpath(site / filename))
+                if path == record and not expected and not size:
+                    continue
+                if (not path.is_relative_to(venv) or path.resolve(strict=True) != path
+                        or not path.is_file() or not expected.startswith("sha256=")
+                        or path.stat().st_size != int(size)):
+                    raise InstalledRuntimeError()
+                with path.open("rb") as file:
+                    raw = hashlib.file_digest(file, "sha256").digest()
+                actual = base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+                if actual != expected.removeprefix("sha256="):
+                    raise InstalledRuntimeError()
+                listed.add(path)
+        for directory, dirs, files in os.walk(site, followlinks=False):
+            root = Path(directory)
+            for subdir in dirs:
+                if (root / subdir).is_symlink():
+                    raise InstalledRuntimeError()
+            # Python reads bytecode only from the separate, empty pycache prefix.
+            if "__pycache__" in dirs:
+                dirs.remove("__pycache__")
+            if any(root / name not in listed for name in files):
+                raise InstalledRuntimeError()
+        return digest
+    except InstalledRuntimeError:
+        raise
+    except (OSError, RuntimeError, ValueError, csv.Error) as exc:
+        raise InstalledRuntimeError() from exc
+
+
+def runtime_site():
     if sys.version_info[:3] != (3, 12, 13):
         raise ValueError("expected Frame Python 3.12.13")
-    archive = Path(sys.prefix).parent / f"transformers-{TRANSFORMERS}.tar.gz"
+    venv = Path(sys.executable).parent.parent.resolve()
+    return venv / "lib/python3.12/site-packages"
+
+
+def hf_generation_settings(limit):
+    return {
+        "do_sample": False, "num_beams": 1, "max_new_tokens": limit,
+        # Reviewed tokenizer: stop on end-of-text or end-of-turn.
+        "eos_token_id": [248044, 248046], "pad_token_id": 248044,
+        "repetition_penalty": 1.0, "bad_words_ids": None,
+    }
+
+
+def hf_generator(path, tokenizer_path, threads, records_pin):
+    site = runtime_site()
+    archive = site.parents[3] / f"transformers-{TRANSFORMERS}.tar.gz"
     verify(archive, ARCHIVE_SHA)
+    if not isinstance(records_pin, str) or not re.fullmatch("[0-9a-f]{64}", records_pin):
+        raise InstalledRuntimeError()
+    installed_runtime(site, records_pin)
+    cache = Path.cwd() / "unpopulated-pycache"
+    cache.mkdir(mode=0o700)
+    sys.pycache_prefix = str(cache)
+    sys.path.append(str(site))
     distribution = importlib.metadata.distribution("transformers")
     origin = json.loads(distribution.read_text("direct_url.json"))
     if distribution.version != "5.27.0.dev0" or origin["url"] != archive.as_uri():
@@ -69,7 +151,7 @@ def hf_generator(path, tokenizer_path, threads):
         raise ValueError("HF generation requires a flat SafeTensors shard index")
 
     import torch
-    from transformers import Qwen4MoeForConditionalGeneration, tokenization_python
+    from transformers import GenerationConfig, Qwen4MoeForConditionalGeneration, tokenization_python
 
     if torch.__version__ != "2.14.1+cpu" or importlib.metadata.version("tiktoken") != "0.14.0":
         raise ValueError("expected the pinned CPU dependencies")
@@ -83,6 +165,9 @@ def hf_generator(path, tokenizer_path, threads):
     model, issues = Qwen4MoeForConditionalGeneration.from_pretrained(
         path, local_files_only=True, use_safetensors=True, dtype=torch.bfloat16,
         disable_mmap=False, attn_implementation="eager", output_loading_info=True,
+        # The pinned library merges unset settings with model.generation_config.
+        # Replace those defaults before generation, rather than merging with the checkpoint.
+        generation_config=GenerationConfig(), trust_remote_code=False,
     )
     if any(issues.values()):
         raise ValueError("the indexed checkpoint did not load exactly")
@@ -97,36 +182,84 @@ def hf_generator(path, tokenizer_path, threads):
         if not 0 < length <= 4096 - limit:
             raise ValueError("prompt exceeds the CPU runtime context limit")
         with torch.inference_mode():
-            output = model.generate(**tokens, max_new_tokens=limit, do_sample=False)
+            output = model.generate(**tokens, generation_config=GenerationConfig(**hf_generation_settings(limit)))
         return tokenizer.decode(output[0, length:], skip_special_tokens=True)
 
     return generate
 
 
-def gguf_generator(cli, model, threads):
-    def generate(prompt, limit):
-        prompt_path = Path("prompt.txt")
-        prompt_path.write_text(prompt, encoding="utf-8")
-        run = subprocess.run(
-            [cli, "-m", model, "-f", str(prompt_path), "-n", str(limit), "-t", str(threads),
-             "-c", "4096", "-ngl", "0", "--temp", "0", "--seed", "0", "--fit", "off",
-             "--offline", "--jinja", "-st", "--reasoning", "off", "--reasoning-effort", "off",
-             "--no-warmup", "--no-display-prompt", "--no-context-shift", "--log-disable"],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            timeout=7200, check=False,
-        )
-        if run.returncode != 0 or len(run.stdout) > 1 << 20:
-            raise ValueError("llama-cli failed")
-        text = run.stdout.decode("utf-8")
-        before, marker, _ = text.rpartition("\n[ Prompt:")
-        first = re.search(r"^> .*(?:\n|$)", before, flags=re.M)
-        if not marker or not first:
-            raise ValueError("llama-cli did not return a complete turn")
-        answer = before[first.end():].strip()
-        if answer.startswith("Error: ") or not answer:
-            raise ValueError("llama-cli did not complete generation")
-        return answer
-    return generate
+class ServerConnection(http.client.HTTPConnection):
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(self.timeout)
+            sock.connect("inference.sock")
+        except BaseException:
+            sock.close()
+            raise
+        self.sock = sock
+
+
+def server_request(method, route, timeout, payload=None):
+    conn = ServerConnection("localhost", timeout=timeout)
+    try:
+        conn.request(method, route, body=None if payload is None else json.dumps(payload),
+                     headers={"Content-Type": "application/json"})
+        with conn.getresponse() as response:
+            if response.status != 200:
+                return response.status, None
+            limit = 1 << 20
+            data = response.read(limit + 1)
+            if len(data) > limit:
+                raise ValueError("oversized llama-server response")
+            return response.status, json.loads(data)
+    finally:
+        conn.close()
+
+
+@contextmanager
+def gguf_generator(server, model, threads):
+    with subprocess.Popen(
+        [server, "-m", model, "-t", str(threads), "-c", "4096", "-ngl", "0",
+         "--fit", "off", "--offline", "--jinja", "--reasoning", "off",
+         "--reasoning-effort", "off", "--no-warmup", "--no-context-shift",
+         "--host", "inference.sock", "--parallel", "1", "--threads-http", "1",
+         "--no-webui", "--timeout", "7200", "--log-disable"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    ) as process:
+        try:
+            deadline = time.monotonic() + 7200
+            while process.poll() is None and time.monotonic() < deadline:
+                try:
+                    status, health = server_request("GET", "/health", 5)
+                except (ConnectionError, FileNotFoundError, TimeoutError):
+                    pass
+                else:
+                    if status == 200 and health["status"] == "ok":
+                        break
+                    if status != 503:
+                        raise ValueError("unexpected llama-server health response")
+                time.sleep(0.1)
+            else:
+                raise ValueError("llama-server did not become ready")
+
+            def generate(prompt, limit):
+                status, response = server_request("POST", "/v1/chat/completions", 7200, {
+                    "messages": [{"role": "user", "content": prompt}],
+                    "max_tokens": limit, "stream": False, "temperature": 0, "seed": 0,
+                    "repeat_penalty": 1.0, "presence_penalty": 0.0, "frequency_penalty": 0.0,
+                    "cache_prompt": False,
+                })
+                if status != 200 or len(response["choices"]) != 1:
+                    raise ValueError("llama-server failed")
+                answer = response["choices"][0]["message"]["content"]
+                if not isinstance(answer, str) or not answer.strip():
+                    raise ValueError("llama-server did not complete generation")
+                return answer.strip()
+
+            yield generate
+        finally:
+            process.kill()
 
 
 def evaluate(generate, request):
@@ -158,20 +291,33 @@ def evaluate(generate, request):
 def main():
     request = json.loads(Path("request.json").read_bytes())
     path, threads = Path(request["model"]), request["threads"]
+    def run(generate):
+        if request["kind"] == "generate":
+            return {"text": generate(request["prompt"], request["max_tokens"])}
+        return evaluate(generate, request)
+
     if request["format"] == "gguf":
-        generate = gguf_generator(request["cli"], path, threads)
+        with gguf_generator(request["server"], path, threads) as generate:
+            result = run(generate)
     else:
-        generate = hf_generator(path, Path(request["tokenizer"]), threads)
-    if request["kind"] == "generate":
-        result = {"text": generate(request["prompt"], request["max_tokens"])}
-    else:
-        result = evaluate(generate, request)
+        result = run(hf_generator(path, Path(request["tokenizer"]), threads,
+                                  request["runtime_records_sha256"]))
+        limit = request["max_tokens"] if request["kind"] == "generate" else request["set"]["max_tokens"]
+        result["generation_config"] = hf_generation_settings(limit)
+        result["runtime_records_sha256"] = request["runtime_records_sha256"]
     print(json.dumps(result, ensure_ascii=True))
 
 
 if __name__ == "__main__":
     try:
-        main()
+        if not sys.flags.isolated or not sys.flags.no_site or not sys.dont_write_bytecode:
+            raise ValueError("use Python with -I -B -S")
+        if sys.argv[1:] == ["--runtime-records-sha256"]:
+            print(installed_runtime(runtime_site()))
+        else:
+            main()
+    except InstalledRuntimeError as error:
+        sys.exit(str(error))
     except (Exception, KeyboardInterrupt) as error:
         # A runtime exception can include a prompt or its reply. Keep it private.
         sys.exit(f"offline inference failed ({type(error).__name__})")

@@ -165,6 +165,7 @@ async fn main() -> Result<(), Error> {
     let qsa_managed_hosts = dispatcher
         .probe_qsa_hosts(&mut hosts, ssh_hosts.defined_hosts()?, &qsa_ssh_hosts)
         .await;
+    dispatcher.probe_offline_inference(&mut hosts).await;
     let admin = admin::Admin::from_env(&data, &hosts, config.as_deref(), &dispatcher.command)?;
     let mut hf_tokens = hf_tokens::Store::from_config(config_value.as_ref(), &dist);
     match backend_hf::Lane::prepare(&data, &dist).await {

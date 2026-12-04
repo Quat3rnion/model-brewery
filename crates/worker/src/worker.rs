@@ -1191,47 +1191,46 @@ impl Worker {
         let offline_eval = runtime_eval::requested(&job.kind, &job.options);
         if offline_eval {
             let valid = action == "start"
-                    && runtime_eval::Options::parse(&job.kind, &job.options, job.prompt.as_deref()).is_ok()
-                    && job.inputs.len() == 1
-                    && runtime_eval::capability(&job.inputs[0].kind).is_some()
-                    && self.cfg.pinned_publication.is_none()
-                    && [runtime_eval::HELPER, runtime_eval::PYTHON]
-                        .iter()
-                        .all(|key| self
-                            .cfg
-                            .engine_env
-                            .get(*key)
-                            .is_some_and(|path| Path::new(path).is_absolute()))
-                    && [runtime_eval::HELPER_PIN, runtime_eval::PYTHON_PIN]
-                        .iter()
-                        .all(|key| self
-                            .cfg
-                            .engine_env
-                            .get(*key)
-                            .is_some_and(|pin| is_digest(pin)));
+                && runtime_eval::Options::parse(&job.kind, &job.options, job.prompt.as_deref())
+                    .is_ok()
+                && job.inputs.len() == 1
+                && runtime_eval::capability(&job.inputs[0].kind).is_some()
+                && self.cfg.pinned_publication.is_none();
             if !valid {
-                return self.record_prepare(id, action, job,
-                    Reply::error("Offline inference requires one direct model and the pinned CPU runner"));
+                return self.record_prepare(
+                    id,
+                    action,
+                    job,
+                    Reply::error(
+                        "Offline inference requires one direct model and the pinned CPU runner",
+                    ),
+                );
+            }
+            if let Err(reason) = runtime_eval::configured(&job.inputs[0].kind, &self.cfg.engine_env)
+            {
+                return self.record_prepare(id, action, job, Reply::error(reason.to_string()));
             }
         }
         if matches!(job.kind.as_str(), gguf_quality::JOB | gguf_quality::STAGE) {
             let configured = action == "start"
-                    && job.prompt.is_none()
-                    && self.cfg.pinned_publication.is_none()
-                    && [gguf_quality::TOOL, gguf_quality::CORPUS]
-                        .iter()
-                        .all(|key| self
-                            .cfg
+                && job.prompt.is_none()
+                && self.cfg.pinned_publication.is_none()
+                && [gguf_quality::TOOL, gguf_quality::CORPUS]
+                    .iter()
+                    .all(|key| {
+                        self.cfg
                             .engine_env
                             .get(*key)
-                            .is_some_and(|path| Path::new(path).is_absolute()))
-                    && [gguf_quality::TOOL_PIN, gguf_quality::CORPUS_PIN]
-                        .iter()
-                        .all(|key| self
-                            .cfg
+                            .is_some_and(|path| Path::new(path).is_absolute())
+                    })
+                && [gguf_quality::TOOL_PIN, gguf_quality::CORPUS_PIN]
+                    .iter()
+                    .all(|key| {
+                        self.cfg
                             .engine_env
                             .get(*key)
-                            .is_some_and(|pin| is_digest(pin)));
+                            .is_some_and(|pin| is_digest(pin))
+                    });
             let valid = if job.kind == gguf_quality::JOB {
                 gguf_quality::Options::parse(&job.options).is_ok()
                     && job.inputs.len() == 2
@@ -1242,8 +1241,22 @@ impl Worker {
                     && job.inputs.get(1).is_some_and(|i| i.kind == "gguf")
             };
             if !configured || !valid {
-                return self.record_prepare(id, action, job,
-                    Reply::error("GGUF quality requires pinned inputs, an offline tool and a pinned corpus"));
+                return self.record_prepare(
+                    id,
+                    action,
+                    job,
+                    Reply::error(
+                        "GGUF quality requires pinned inputs, an offline tool and a pinned corpus",
+                    ),
+                );
+            }
+            if let Err(reason) = runtime_eval::system_libraries(&self.cfg.engine_env) {
+                return self.record_prepare(
+                    id,
+                    action,
+                    job,
+                    Reply::error(format!("GGUF quality is unavailable: {reason}")),
+                );
             }
         }
         if job.kind == imatrix::JOB {
@@ -3072,6 +3085,7 @@ impl Worker {
             | Rpc::Stat(_)
             | Rpc::GgufEligibility(_)
             | Rpc::DirectionModel(_)
+            | Rpc::OfflineInferenceProbe { .. }
             | Rpc::QsaProbe
             | Rpc::DescribeProgress { .. }
             | Rpc::StageProgress { .. } => unreachable!(),
@@ -3081,6 +3095,76 @@ impl Worker {
 
 mod process;
 mod report;
+
+fn offline_inference_probe(kind: &str) -> Result<Value> {
+    use runtime_eval::*;
+    use sha2::{Digest, Sha256};
+
+    let (cfg, _) = Config::load()?;
+    let verify = |path: &str, pin: &str| -> Result<()> {
+        let mut file = File::open(&cfg.engine_env[path])?;
+        let mut hash = Sha256::new();
+        let metadata = file.metadata()?;
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(
+            metadata.is_file() && metadata.permissions().mode() & 0o111 != 0,
+            "not an executable regular file"
+        );
+        std::io::copy(&mut file, &mut hash)?;
+        ensure!(
+            cfg.engine_env[pin] == format!("{:x}", hash.finalize()),
+            "SHA-256 mismatch"
+        );
+        Ok(())
+    };
+    let check = || -> Result<()> {
+        configured(kind, &cfg.engine_env)?;
+        for (path, pin) in [(HELPER, HELPER_PIN), (PYTHON, PYTHON_PIN)] {
+            verify(path, pin)
+                .map_err(|_| anyhow::anyhow!("{pin} does not match its configured file"))?;
+        }
+        let python = || {
+            let mut command = Command::new(&cfg.engine_env[PYTHON]);
+            command
+                .env_clear()
+                .args(["-I", "-B", "-S"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null());
+            command
+        };
+        let stdlib = python()
+            .args(["-c", "import sysconfig; print(sysconfig.get_path('stdlib'))"])
+            .output();
+        ensure!(
+            stdlib.is_ok_and(|out| out.status.success()
+                && std::str::from_utf8(&out.stdout).is_ok_and(|path|
+                    Path::new(path.trim()).canonicalize().is_ok_and(|path|
+                        path == Path::new(&cfg.engine_env[OFFLINE_PYTHON_STDLIB])))),
+            "{OFFLINE_PYTHON_STDLIB} does not match the configured interpreter"
+        );
+        if kind == "gguf" {
+            verify(LLAMA, LLAMA_PIN).map_err(|_| {
+                anyhow::anyhow!("{LLAMA_PIN} does not match the configured executable")
+            })?;
+        } else {
+            let output = python()
+                .arg(&cfg.engine_env[HELPER])
+                .arg("--runtime-records-sha256")
+                .output();
+            ensure!(
+                output.is_ok_and(|out| out.status.success()
+                    && std::str::from_utf8(&out.stdout)
+                        .is_ok_and(|pin| pin.trim() == cfg.engine_env[HF_RECORDS_PIN])),
+                "{HF_RECORDS_PIN} does not match the installed runtime"
+            );
+        }
+        Ok(())
+    };
+    Ok(match check() {
+        Ok(()) => json!({"ready":true}),
+        Err(error) => json!({"ready":false,"reason":error.to_string()}),
+    })
+}
 
 fn main() {
     unsafe {
@@ -3092,6 +3176,7 @@ fn main() {
             [op] if op == "rpc" => {
                 let request = decode(std::io::stdin().lock())?;
                 let value = match request {
+                    Rpc::OfflineInferenceProbe { kind } => offline_inference_probe(&kind)?,
                     // Do not initialize or lock worker state for this read-only RPC.
                     Rpc::QsaProbe => {
                         let (cfg, _) = Config::load()?;

@@ -158,6 +158,63 @@ impl Dispatcher {
         verified
     }
 
+    pub(crate) async fn probe_offline_inference(&self, hosts: &mut [crate::domain::Host]) {
+        use brewery_worker::runtime_eval::{GGUF, HF};
+        let mut probes = JoinSet::new();
+        for (index, host) in hosts.iter().enumerate() {
+            for (capability, kind) in [(GGUF, "gguf"), (HF, "hf")] {
+                if host.capabilities.get(capability) != Some(&true) {
+                    continue;
+                }
+                let host = host.id.clone();
+                let dispatch = self.command.clone();
+                probes.spawn(async move {
+                    let read = async {
+                        let mut child = Command::new(dispatch)
+                            .args(["offline-inference-probe", &host, kind])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::null())
+                            .kill_on_drop(true)
+                            .spawn()?;
+                        let stdout = child.stdout.take().expect("piped stdout");
+                        let (bytes, status) =
+                            tokio::try_join!(read_limited(stdout, 4096), child.wait())?;
+                        Ok::<_, std::io::Error>(
+                            status
+                                .success()
+                                .then(|| serde_json::from_slice::<Value>(&bytes).ok())
+                                .flatten(),
+                        )
+                    };
+                    let result = timeout(SHORT_RPC, read)
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .flatten();
+                    (index, capability, result)
+                });
+            }
+        }
+        while let Some(Ok((index, capability, result))) = probes.join_next().await {
+            if let Some(result) = &result {
+                if result["ready"] == true {
+                    continue;
+                }
+            }
+            let host = &mut hosts[index];
+            host.capabilities.insert(capability.into(), false);
+            let reason = result
+                .as_ref()
+                .and_then(|value| value["reason"].as_str())
+                .filter(|s| s.len() <= 256 && !s.chars().any(char::is_control))
+                .unwrap_or(
+                    "Pinned offline runtime probe did not pass; check the worker configuration",
+                );
+            host.reasons.insert(capability.into(), reason.into());
+        }
+    }
+
     async fn call(
         &self,
         action: &str,

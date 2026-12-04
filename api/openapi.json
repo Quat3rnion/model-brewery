@@ -5043,7 +5043,7 @@
         ]
       },
       "GgufQualityResult": {
-        "type":"object","required":["kind","host","backend","candidate_sha256","reference_sha256","corpus_sha256","ctx","chunks","candidate_ppl","reference_ppl","ppl_ratio","llama_cpp_revision","executable_sha256","release_qualified"],
+        "type":"object","required":["kind","host","backend","candidate_sha256","reference_sha256","corpus_sha256","ctx","chunks","scored_tokens","candidate_context","reference_context","candidate_ppl","reference_ppl","ppl_ratio","llama_cpp_revision","executable_sha256","release_qualified"],
         "properties":{
           "kind":{"enum":["runtime","gguf_quality"]},"host":{"type":"string"},"backend":{"const":"cpu"},
           "candidate_sha256":{"$ref":"#/components/schemas/Sha256"},"reference_sha256":{"$ref":"#/components/schemas/Sha256"},
@@ -5051,13 +5051,27 @@
           "llama_cpp_revision":{"const":"72a780e6a6b5e64aee96379f67765760003d7948"},
           "executable_sha256":{"$ref":"#/components/schemas/Sha256"},"release_qualified":{"const":false},
           "ctx":{"type":"integer"},"chunks":{"type":"integer"},"candidate_ppl":{"type":"number","minimum":1},
+          "candidate_context":{"type":"integer","minimum":64},"reference_context":{"type":"integer","minimum":64},
+          "scored_tokens":{"type":"integer","minimum":100},"reference_receipt":{"$ref":"#/components/schemas/GgufReferenceReceipt"},
           "reference_ppl":{"type":"number","minimum":1},"ppl_ratio":{"type":"number","exclusiveMinimum":0},
           "passed":{"type":"boolean"},"max_ratio":{"$ref":"#/components/schemas/GgufPplMaxRatio"},
           "mean_kl":{"type":"number"},"p99_kl":{"type":"number"},"top_token_agreement":{"type":"number","minimum":0,"maximum":1}
         },
         "if":{"properties":{"kind":{"const":"runtime"}}},
-        "then":{"required":["source_sha256","passed","max_ratio"]},
+        "then":{"required":["source_sha256","passed","max_ratio","reference_receipt"]},
         "else":{"required":["mean_kl","p99_kl","top_token_agreement"]}
+      },
+      "GgufReferenceReceipt":{
+        "type":"object","required":["status","basis","sha256","ppl","max_ppl","ctx","chunks","scored_tokens","corpus_sha256","llama_cpp_revision","executable_sha256"],
+        "properties":{
+          "status":{"const":"approved"},"basis":{"enum":["floating_point_source","fresh_bf16_export"]},
+          "sha256":{"$ref":"#/components/schemas/Sha256"},"ppl":{"type":"number","minimum":1,"maximum":1000},
+          "max_ppl":{"const":1000},"ctx":{"type":"integer","minimum":64,"maximum":2048},
+          "chunks":{"const":16},"scored_tokens":{"type":"integer","minimum":100},
+          "corpus_sha256":{"$ref":"#/components/schemas/Sha256"},
+          "llama_cpp_revision":{"const":"72a780e6a6b5e64aee96379f67765760003d7948"},
+          "executable_sha256":{"$ref":"#/components/schemas/Sha256"}
+        }
       },
       "OfflineInferenceResult":{
         "type":"object","required":["kind","host","backend","model_sha256","runtime","runtime_revision","release_qualified"],
@@ -5065,6 +5079,8 @@
           "kind":{"enum":["generate","evaluate"]},"host":{"type":"string"},"backend":{"const":"cpu"},
           "model_sha256":{"$ref":"#/components/schemas/Sha256"},"runtime":{"enum":["llama.cpp","transformers"]},
           "runtime_revision":{"type":"string"},"release_qualified":{"const":false},
+          "runtime_records_sha256":{"$ref":"#/components/schemas/Sha256"},
+          "generation_config":{"type":"object","description":"Audited generation settings used by the indexed HF runtime."},
           "text":{"type":"string","maxLength":65536},"evaluation_set":{"$ref":"#/components/schemas/OfflineEvaluationSet"},
           "flags":{"type":"array","maxItems":100,"items":{"type":"boolean"}},"refusals":{"type":"integer","minimum":0},
           "refusal_rate":{"type":"number","minimum":0,"maximum":1}

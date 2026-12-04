@@ -313,6 +313,7 @@ pub struct Bundle {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Rpc {
     QsaProbe,
+    OfflineInferenceProbe { kind: String },
     Prepare {
         id: String,
         action: String,

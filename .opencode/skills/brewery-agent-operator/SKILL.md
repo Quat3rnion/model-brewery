@@ -219,6 +219,9 @@ Report the SHA-256, size, quantizer SHA-256 and stored tensor types
 can enter the Library. Read `quality_status` and the runtime child job.
 `not_checked` means structural-only. Report the reason. A passing runtime
 check is not a release qualification.
+For a passing runtime check, report the scored token count and the
+reference approval receipt. The receipt applies to the exact producer,
+output ID and artifact SHA-256.
 
 ### Offline quality jobs
 
@@ -228,7 +231,8 @@ check is not a release qualification.
 - Use `list_evaluation_sets` and read `generation_sets`. For `evaluate` or
   `generate`, use one GGUF or indexed HF model or scratch ID. Send
   `options.model_sha256` and check the worker's `gguf_generate` or
-  `hf_generate` capability. For `evaluate`, add `options.evaluation_set`
+  `hf_generate` capability. If the pinned runtime is unavailable, report
+  the reason. Do not use a different runner. For `evaluate`, add `options.evaluation_set`
   and report phrase flags and rates, not replies. Follow
   [offline evaluation](../../../OPERATOR.md#offline-gguf-and-indexed-hf-evaluation).
 

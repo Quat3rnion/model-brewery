@@ -40,6 +40,9 @@ if sys.argv[1] == "qsa-probe":
         print('{"schema":"brewery.qsa-probe.v1","ready":true}')
         sys.exit(0)
     sys.exit(1)
+if sys.argv[1] == "offline-inference-probe":
+    print('{"ready":true}')
+    sys.exit(0)
 if sys.argv[1] == "gguf-eligibility":
     request = json.load(sys.stdin)
     assert request["kind"] == "inspect"
