@@ -34,13 +34,20 @@ struct Measurement {
     ctx: u64,
     chunks: u64,
     scored_tokens: u64,
+    scoring_threads: usize,
     ppl: f64,
     mean_kl: Option<f64>,
     p99_kl: Option<f64>,
     top_token_agreement: Option<f64>,
 }
 
-fn measurement(file: &fs::File, mode: &str, ctx: u64, chunks: u64) -> Result<Measurement> {
+fn measurement(
+    file: &fs::File,
+    mode: &str,
+    ctx: u64,
+    chunks: u64,
+    threads: usize,
+) -> Result<Measurement> {
     let mut data = Vec::new();
     file.take(4097).read_to_end(&mut data)?;
     ensure!(
@@ -56,6 +63,7 @@ fn measurement(file: &fs::File, mode: &str, ctx: u64, chunks: u64) -> Result<Mea
             && result.chunks == chunks
             && result.scored_tokens == scored_tokens(ctx, chunks)
             && result.scored_tokens >= MIN_SCORED_TOKENS
+            && result.scoring_threads == threads
             && result.ppl.is_finite()
             && result.ppl >= 1.0,
         "invalid or incomplete llama-perplexity measurement"
@@ -280,7 +288,7 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         } else {
             "ppl"
         };
-        let report = measurement(&result, mode, ctx, chunks)?;
+        let report = measurement(&result, mode, ctx, chunks, threads)?;
         fs::remove_file(receipt)?;
         Ok(report)
     };
