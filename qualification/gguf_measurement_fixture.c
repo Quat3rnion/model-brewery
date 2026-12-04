@@ -23,13 +23,18 @@
 #endif
 
 int main(int argc, char **argv) {
-    int ctx = 0, chunks = 0, kl = 0, save = 0;
+    int ctx = 0, chunks = 0, kl = 0, save = 0, threads = 0;
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--version")) {
             puts("version: 1.1.0-dev (build 12974, commit 72a780e6a)");
             return 0;
         }
+        if (!strcmp(argv[i], "--brewery-measurement-version")) {
+            puts("brewery.llama.measurement.v1");
+            return 0;
+        }
         if (!strcmp(argv[i], "-c")) ctx = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "-t")) threads = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--chunks")) chunks = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--save-all-logits")) save = 1;
         else if (!strcmp(argv[i], "--kl-divergence")) kl = 1;
@@ -58,8 +63,8 @@ int main(int argc, char **argv) {
         FILE *f = fopen(out, "w");
         if (!f) return 2;
         fprintf(f, "{\"schema\":\"brewery.llama.measurement.v1\",\"status\":\"complete\","
-                   "\"mode\":\"%s\",\"ctx\":%d,\"chunks\":%d,\"scored_tokens\":%d,\"ppl\":%g%s}\n",
-                kl ? "kl" : "ppl", ctx, chunks, tokens + SCORE_DELTA,
+                   "\"mode\":\"%s\",\"ctx\":%d,\"chunks\":%d,\"scored_tokens\":%d,\"scoring_threads\":%d,\"ppl\":%g%s}\n",
+                kl ? "kl" : "ppl", ctx, chunks, tokens + SCORE_DELTA, threads,
                 kl ? (double) CANDIDATE : (double) REFERENCE,
                 kl ? ",\"mean_kl\":0.23,\"p99_kl\":2.10,\"top_token_agreement\":0.7125" : "");
         return fclose(f) ? 2 : 0;
