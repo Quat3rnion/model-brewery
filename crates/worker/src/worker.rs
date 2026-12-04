@@ -140,7 +140,9 @@ impl ScratchAccess {
             }
             kind if heretic::job(kind)
                 && job.prompt.is_none()
-                && (kinds().eq(["safetensors"]) || kinds().eq(["safetensors", "assets"]))
+                && (kinds().eq(["safetensors"])
+                    || kinds().eq(["safetensors", "assets"])
+                    || (kind == heretic::RUN && kinds().eq(["hf"])))
                 && heretic::Options::parse(kind, &job.options).is_ok() =>
             {
                 &job.inputs[..1]
@@ -2121,6 +2123,25 @@ impl Worker {
                     .is_some_and(|access| access.job_id == id && access.permits(&r.action, job)),
             "Scratch access does not match the job"
         );
+        if index == 0 && heretic::indexed(&job.kind, &input.kind) {
+            let options = heretic::Options::parse(&job.kind, &job.options)?;
+            ensure!(
+                provided.is_none()
+                    && r.action == "start"
+                    && to_value(&input)? == to_value(&original)?
+                    && scratch_pin == Some(options.base_sha256.as_str()),
+                "indexed Heretic requires a pinned direct input"
+            );
+            cache::no_symlink_open(&input.path, libc::O_PATH)?;
+            input.extra.clear();
+            input
+                .extra
+                .insert("sha256".into(), json!(options.base_sha256));
+            input.extra.insert(scratch_eval::GRANT.into(), json!(true));
+            r.inputs.insert(index, input.clone());
+            self.put(id, &r)?;
+            return Ok(to_value(input)?);
+        }
         if let Some(plan) = &self.cfg.hy4_plan {
             ensure!(
                 plan.validate(&r.action, job)

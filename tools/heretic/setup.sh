@@ -14,6 +14,7 @@ export UV_PROJECT_ENVIRONMENT="$root/venv" UV_CACHE_DIR="$root/cache" TMPDIR="$r
 uv sync --project "$here" --python 3.12 --locked --no-install-project "${sync_args[@]}"
 install -m 600 -- "$here/uv.lock" "$root/uv.lock"
 install -m 600 -- "$here/run.py" "$root/run.py"
+install -m 600 -- "$here/qwen4_bridge.py" "$root/qwen4_bridge.py"
 commit=4f89482c0d63f2552a582215939910f9f45a3e5f
 while read -r sha preset; do
     path="$root/configs/$preset.toml"

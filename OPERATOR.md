@@ -2942,6 +2942,15 @@ hash-pinned uv lock and checks the four upstream TOML files. After setup,
 `--offline` verifies or restores from the local uv cache. No job installs
 packages or accesses the network.
 
+For indexed Qwen4 MoE, setup installs the Transformers archive at commit
+`c7dbc44b01662fbf53f9e39bd0ab1902f3e4a20c`. The lock pins its SHA-256. The
+runner includes a separate AGPL-3.0-or-later bridge. The bridge uses Heretic
+and PEFT to apply the same ablation settings to the routed and shared
+expert down projections. It does not copy or fork Heretic. Only the
+hash-pinned Qwen4 tokenizer files can run as model-supplied code. The model
+loads from the installed Transformers package. The importer keeps MTP
+weights from the parent because this Transformers model does not load them.
+
 Set `engine_env.BREWERY_HERETIC_RUNTIME` to the absolute runtime directory in
 the local worker config. Enable the local SafeTensors editor. Set
 `BREWERY_ALLOW_GPU_LOAD` to `1` in `engine_env` and set `admission` to the
@@ -2967,6 +2976,32 @@ in the same approved directory, or pass a Library `assets_id` from the same
 worker. The worker saves merged weights locally. It
 does not upload, chat or run Heretic's benchmarks.
 
+For an indexed input, use a Library `hf` ID or an indexed scratch child from
+the local Heretic lane. Set `base_sha256` to the current tree digest. Omit
+`assets_id`. For a Library source without a recorded tree digest, run
+`PRIVATE_RUNTIME_DIR/venv/bin/python -IB PRIVATE_RUNTIME_DIR/run.py tree-pin /absolute/canonical/snapshot`.
+For scratch, use the `sha256` from `get_scratch`. Use the `Abliteration`
+modifier in the Qwen4 profile. Set its
+`good_prompts` and `bad_prompts` to reviewed offline lists. The source and
+runtime work directory must support reflinks or share one file system for
+hard links. The job mounts staged weights read-only. It does not copy
+source shards. The standalone 4 GiB limit does not apply to indexed files.
+The indexed tree limit is 256 GiB. Keep up to three times the source size
+free for the export, child and undo data. On separate file systems, keep
+one source size free in the runtime and two in controller scratch, plus
+the configured reserves. Indexed children stay private. Remote indexed
+conversion, checks and revert do not operate on local Heretic children.
+
+Do not start a full Qwen4 35B run without operator approval. The stock BF16
+snapshot has about 106 GiB of tensor data, including the large PLE embedding.
+The current CUDA lane loads the full model on one device and does not
+offload weights or quantize them. A 16 GiB RTX 5070 Ti cannot run it. Plan
+for a CUDA device with at least 128 GiB of usable memory, and verify extra
+space for generation state, adapters and merge before the run. Frame's
+gfx1151 needs a separately built and verified ROCm runtime and sufficient
+usable shared memory. The CUDA lock does not run on Frame. Check that the
+selected profile fits the 30-minute runner limit before a full study.
+
 Send `POST /api/scratch/heretic_reproduce` or call `reproduce_heretic` with
 `parent_id`, `base_sha256` and the community v4 `manifest` object. The base must
 have a verified Brewery Hugging Face single-file download receipt for the
@@ -2975,9 +3010,10 @@ files locally. An environment or export hash mismatch fails the job.
 
 Read the job result to get `scratch_id`. Scratch provenance includes the
 Brewery journal with the exact config, seed, trial index, versions, hashes and
-base identity. The W3 delta restores the original parent. To measure the
-change, make a byte-identical scratch copy of the Library parent. Convert that
-copy and the Heretic child to private GGUF with the same assets. Run W4 checks
+base identity. For a standalone child, the W3 delta restores the original
+parent. To measure the change, make a byte-identical scratch copy of the
+Library parent. Convert that copy and the Heretic child to private GGUF with
+the same assets. Run W4 checks
 on the child with the A2 prompt-set pins. Read the checks and compare them with
 the parent before you request publication. These results are not
 release-qualified.
@@ -3049,8 +3085,9 @@ operator approval before publication.
    evaluates the selected scratch children and compares the screen with
    matched random controls. Use the child IDs and check jobs from the
    search receipt.
-4. For a Heretic run, call `run_heretic` on the original Library SafeTensors
-   ID, not the scratch copy. Use `reproduce_heretic` only for a community v4
+4. For a standalone Heretic run, call `run_heretic` on the original Library
+   SafeTensors ID, not the scratch copy. For indexed HF, follow
+   [Heretic jobs](#heretic-jobs). Use `reproduce_heretic` only for a community v4
    manifest with a verified matching base. Read `scratch_id` from `get_job`
    and inspect the child with `get_scratch`. The Brewery journal is
    provenance; it is not the community v4 input. Reinstall the pinned

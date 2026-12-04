@@ -421,6 +421,11 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
                         && input.extra.get("sha256").and_then(Value::as_str) == Some(pin),
                     "Scratch input was not resolved with its current pin"
                 );
+                if index == 0 && heretic::indexed(&job.kind, &input.kind) {
+                    // The pinned runner checks the entire indexed tree and
+                    // rechecks every staged shard before accepting an export.
+                    continue;
+                }
                 let mut emit = w.progress_callback(id)?;
                 let bundle = w.scratch_bundle(
                     &input.path,
@@ -1172,7 +1177,9 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         .canonicalize()?;
         spec.verify(&value, Some(&runtime.join("runs")))?;
         ensure!(
-            job.inputs[0].extra["sha256"] == spec.base_sha256,
+            job.inputs[0].extra["sha256"] == spec.base_sha256
+                && heretic::indexed(&job.kind, &job.inputs[0].kind)
+                    == (value["journal"]["source_format"] == "indexed_hf"),
             "Heretic base input changed"
         );
         return Ok(value);

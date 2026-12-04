@@ -11,11 +11,11 @@ use uuid::Uuid;
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct Evidence {
-    root_model: String,
-    root_sha256: String,
-    editor: Uuid,
-    parent_files: Vec<brewery_worker::Entry>,
-    revision_files: Vec<brewery_worker::Entry>,
+    pub(super) root_model: String,
+    pub(super) root_sha256: String,
+    pub(super) editor: Option<Uuid>,
+    pub(super) parent_files: Vec<brewery_worker::Entry>,
+    pub(super) revision_files: Vec<brewery_worker::Entry>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -57,7 +57,12 @@ fn parent(store: &Store, id: &str, pin: &str) -> Result<Parent> {
             (
                 evidence.root_model,
                 evidence.root_sha256,
-                Some((row.id, evidence.editor)),
+                Some((
+                    row.id,
+                    evidence.editor.ok_or_else(|| {
+                        conflict("this indexed HF scratch is local to the Heretic worker")
+                    })?,
+                )),
             )
         } else {
             (id.into(), pin.into(), None)
@@ -294,7 +299,7 @@ pub(crate) fn finish(
             indexed_hf: Some(Evidence {
                 root_model: root.id,
                 root_sha256: root_sha,
-                editor,
+                editor: Some(editor),
                 parent_files: report.parent,
                 revision_files: report.child,
             }),
