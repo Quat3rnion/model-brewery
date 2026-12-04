@@ -1163,6 +1163,21 @@ pub fn candidates<'a>(job: &Job, envelope: &Envelope, hosts: &'a [Host]) -> Vec<
             })
             .collect();
     }
+    if job.kind == brewery_worker::weight_source::scratch::indexed::JOB {
+        return hosts
+            .iter()
+            .filter(|host| {
+                job.scratch_job
+                    && host.id == job.host
+                    && !host.scheduling_paused
+                    && job.remote_editor.is_some()
+                    && job.remote_editor == host.remote_editor
+                    && host.capabilities["weight_safetensors"]
+                    && host.capabilities["weight_apply"]
+                    && matches!(envelope.inputs.as_slice(), [input] if input.host == host.id && input.kind == "hf")
+            })
+            .collect();
+    }
     if job.scratch_job || job.kind == brewery_worker::weight_spectra::JOB {
         return hosts
             .iter()

@@ -2062,7 +2062,7 @@ controller account (mode `0600`). Put `{"operator":"your-name","token":"..."}`
 in that file. Use a random 64-character lowercase hex token. Restart the
 controller. Keep the file and token out of agent tools, uploads, and logs.
 
-Register a standalone HGN v2, SafeTensors, or GGUF checkpoint in the Library
+Register an indexed HF or standalone HGN v2, SafeTensors, or GGUF checkpoint in the Library
 on the source worker. Use a worker and dispatcher that support direction
 inspection. Export one 1-D float32 array with NumPy, for example with
 `numpy.save("direction.npy", vector, allow_pickle=False)`. Use the target
@@ -2084,7 +2084,8 @@ Create `manifest.json` with these fields (the digests below are examples):
 
 `layer` is zero-based. `position` is an optional signed token position for
 provenance only. Omit it if there is no single position. Use the lowercase
-SHA-256 of the exact checkpoint file and of the full `.npy` file. The note
+SHA-256 of the exact checkpoint file (the full tree for indexed HF) and the
+full `.npy` file. The note
 must not be blank. Use at most 2048 UTF-8 bytes. Agents can read it, so do
 not include secrets.
 
@@ -2099,6 +2100,11 @@ curl --fail-with-body --header @operator-header.txt \
   "$BREWERY_URL/api/admin/directions/import"
 ```
 
+For the loopback controller, `tools/brewery-import-direction` reads the
+bearer from the private file and prints only the new direction ID and
+version. Set `BREWERY_DIRECTION_OPERATOR_FILE` to the file path, then run
+`tools/brewery-import-direction MODEL_ID manifest.json direction.npy`.
+
 The source worker verifies the model hash, hidden width, and layer count.
 The controller returns `201` with an immutable version 2 artifact ID.
 `list_directions` (or `GET /api/directions`) lists the latest 200 IDs without
@@ -2110,7 +2116,8 @@ vector. Only the REST operator client can import it.
 
 Use `ablate_direction` with the returned ID, version 2, the manifest layer,
 and the `plain` variant. HGN uses the pinned Library root. SafeTensors must
-match the exact parent bytes. For a SafeTensors edit that uses a GGUF
+match the exact parent bytes, or the exact parent tree for indexed HF.
+For a SafeTensors edit that uses a GGUF
 direction, the scratch parent's private GGUF must match the uploaded GGUF pin.
 This does not add direct editing of standalone GGUF files. The import has no
 negative-class mean. It cannot be used for `search_ablation` or as a trace
@@ -2941,6 +2948,39 @@ small part of the sycophancy signal. Neither A3 nor A5 found significant
 paired flips. Stock slop was too rare to measure a reliable reduction.
 Heretic `noslop` did not show a measurable reduction either. These
 experiments are not release-qualified.
+
+### Indexed HF Qwen4 MoE scratch
+
+Register the directory as `hf`. Set up the remote SafeTensors editor on its
+worker with the model directory approved. Use `create_scratch` with the
+Library ID and the tree SHA-256. Poll the job and read its `scratch_id`.
+The worker checks that `weight_map` names every tensor exactly once and maps
+each tensor to its actual shard.
+
+To calculate the pin, use the regular files in the upstream commit. Sort their
+UTF-8 relative paths by byte value. For each file, append this record:
+`path NUL decimal-byte-count NUL lowercase-sha256 LF`. Hash all records with
+SHA-256. Include nested assets. The worker skips only the root
+`__pycache__/` and `.cache/huggingface/` directories. Do not include other
+files or symbolic links.
+
+Import a v2 direction for the exact tree. Call `ablate_direction` with the
+same tree hash and `plain`. The worker applies the layer kernel and alpha to
+the BF16 attention output, shared expert down projection, and fused expert
+down projection. It edits each fused expert independently along the hidden
+output axis. To select the first MTP layer, use the decoder layer count as
+its target index. The editor does not change embeddings.
+
+The worker reflinks or hardlinks unchanged files. The source and worker
+storage must support this. Keep the Library source immutable. Scratch
+provenance gives the parent and child file manifests. To restore the
+immediate parent, send `POST /api/scratch/{id}/revert_indexed` with the child's
+`sha256`. Poll for the new revision and compare its tree SHA-256 with the
+parent pin. Restore does not change the child.
+
+Indexed HF stays private. Brewery does not convert, check, or publish this
+scratch format. Discard hides the revision in the controller and retains the
+worker files for audit.
 
 ### Review and approve
 

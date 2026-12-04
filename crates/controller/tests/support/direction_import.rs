@@ -51,6 +51,64 @@ fn upload(
 }
 
 #[test]
+fn operator_imports_direction_for_the_indexed_hf_tree_pin() {
+    let mut app = Fixture::new();
+    let credentials = app.path("direction-operator.json");
+    let token = "c".repeat(64);
+    fs::write(
+        &credentials,
+        json!({"operator":"test-operator","token":token}).to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(&credentials, fs::Permissions::from_mode(0o600)).unwrap();
+    app.launch_with(&[("BREWERY_DIRECTION_OPERATOR_FILE", credentials.clone())]);
+    let model = app.register("alpha", "hf", "/models/indexed-qwen");
+    let v = npy(&[1., 0.], "<f4");
+    let auth = format!("Authorization: Bearer {token}\r\n");
+    let mut manifest = json!({
+        "layer":1,"model_sha256":"b".repeat(64),
+        "npy_sha256":format!("{:x}",Sha256::digest(&v)), "provenance":"Synthetic test axis"
+    });
+    assert_eq!(upload(&app, &model, &manifest, &v, "").0, 403);
+    manifest["model_sha256"] = json!("c".repeat(64));
+    assert_eq!(upload(&app, &model, &manifest, &v, &auth).0, 400);
+    manifest["model_sha256"] = json!("b".repeat(64));
+    let manifest_path = app.path("manifest.json");
+    let vector_path = app.path("axis.npy");
+    fs::write(&manifest_path, manifest.to_string()).unwrap();
+    fs::write(&vector_path, v).unwrap();
+    let run = Command::new("python3")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tools/brewery-import-direction"
+        ))
+        .arg(&model)
+        .arg(manifest_path)
+        .arg(vector_path)
+        .args(["--port", &app.addr.unwrap().port().to_string()])
+        .env("BREWERY_DIRECTION_OPERATOR_FILE", credentials)
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let imported: Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(imported["version"], 2);
+    assert_eq!(imported.as_object().unwrap().len(), 2);
+    let id = imported["id"].as_str().unwrap();
+    let row = app.json(
+        "GET",
+        &format!("/api/directions/{id}/versions/2"),
+        None,
+        200,
+    );
+    assert_eq!(row["direction"]["runtime"], "hf");
+    assert_eq!(row["direction"]["import"]["manifest"], manifest);
+}
+
+#[test]
 fn operator_imports_verified_v2_direction_and_agents_can_list_read_and_compare() {
     let mut app = Fixture::new();
     let credentials = app.path("direction-operator.json");

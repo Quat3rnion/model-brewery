@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""Import a v2 direction into the loopback Brewery controller."""
+
+import argparse
+import http.client
+import json
+import os
+import re
+import secrets
+import stat
+import sys
+import uuid
+
+
+def read_limited(path, limit):
+    with open(path, "rb") as file:
+        raw = file.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError
+    return raw
+
+
+def bearer(path):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags), "rb") as file:
+        info = os.fstat(file.fileno())
+        if not (
+            stat.S_ISREG(info.st_mode)
+            and stat.S_IMODE(info.st_mode) == 0o600
+            and info.st_uid == os.getuid()
+            and info.st_nlink == 1
+        ):
+            raise ValueError
+        raw = file.read(4097)
+    if len(raw) > 4096:
+        raise ValueError
+    token = json.loads(raw)["token"]
+    if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{64}", token):
+        raise ValueError
+    return token
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("model_id", type=uuid.UUID)
+    parser.add_argument("manifest")
+    parser.add_argument("vector")
+    parser.add_argument("--operator-file", default=os.getenv("BREWERY_DIRECTION_OPERATOR_FILE"))
+    parser.add_argument("--port", type=int, default=4141)
+    args = parser.parse_args()
+    if not args.operator_file or not 1 <= args.port <= 65535:
+        parser.error("set the operator file path and use a valid loopback port")
+
+    try:
+        boundary = secrets.token_hex(24)
+        form = b""
+        for name, disposition, value in (
+            ("model_id", "", str(args.model_id).encode()),
+            ("manifest", "\r\nContent-Type: application/json", read_limited(args.manifest, 16 << 10)),
+            (
+                "vector",
+                '; filename="direction.npy"\r\nContent-Type: application/octet-stream',
+                read_limited(args.vector, (16 << 10) * 4 + 4096 + 12),
+            ),
+        ):
+            form += (
+                f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"{disposition}\r\n\r\n'
+            ).encode() + value + b"\r\n"
+        form += f"--{boundary}--\r\n".encode()
+        conn = http.client.HTTPConnection("127.0.0.1", args.port, timeout=660)
+        try:
+            conn.request(
+                "POST",
+                "/api/admin/directions/import",
+                body=form,
+                headers={
+                    "Authorization": "Bearer " + bearer(args.operator_file),
+                    "Content-Type": f"multipart/form-data; boundary={boundary}",
+                },
+            )
+            response = conn.getresponse()
+            if response.status != 201:
+                print(f"Direction import rejected (HTTP {response.status}).", file=sys.stderr)
+                return 1
+            result = json.loads(response.read(1 << 20))
+            if result["version"] != 2:
+                raise ValueError
+            print(json.dumps({"id": str(uuid.UUID(result["id"])), "version": 2}))
+        finally:
+            conn.close()
+    except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
+        print("Cannot import direction. Check the private file, inputs, and controller.", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

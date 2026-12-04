@@ -167,14 +167,20 @@ pub fn supervise(w: &Worker, id: &str) -> Result<()> {
         }
         Ok(value)
     });
+    let private_work = if job.kind == weight_source::scratch::indexed::JOB {
+        w.indexed_work(id)?
+    } else {
+        base.join("work")
+    };
     if (matches!(
         job.kind.as_str(),
         trace::JOB | behavior_direction::JOB | sensitivity::JOB | circuit::JOB | damage::JOB
-    ) || scratch_eval::private_output(&job.kind))
+    ) || scratch_eval::private_output(&job.kind)
+        || job.kind == weight_source::scratch::indexed::JOB)
         && created_work
         && (r.cancel || result.is_err())
-        && let Err(error) =
-            fs::remove_dir_all(base.join("work")).and_then(|()| File::open(&base)?.sync_all())
+        && let Err(error) = fs::remove_dir_all(&private_work)
+            .and_then(|()| File::open(private_work.parent().unwrap())?.sync_all())
     {
         eprintln!("Private work directory cleanup failed: {error}");
         r.reply = Reply::error("Private work directory cleanup failed");
@@ -295,6 +301,37 @@ fn publish_download(w: &Worker, base: &Path) -> Result<()> {
 }
 
 fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool) -> Result<Value> {
+    use weight_source::scratch::indexed;
+    if job.kind == indexed::JOB {
+        let req: indexed::Request = serde_json::from_value(job.options.clone())?;
+        let (source, previous) = w.indexed_parent(&job.inputs[0], &req)?;
+        let work = w.indexed_work(id)?;
+        let undo = req
+            .revert
+            .then(|| {
+                let previous = previous
+                    .as_ref()
+                    .context("indexed delta producer is missing")?;
+                Ok::<_, anyhow::Error>((
+                    source.parent().context("invalid indexed scratch path")?,
+                    previous,
+                ))
+            })
+            .transpose()?;
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(&work)?;
+        *created_work = true;
+        let mut next_check = Instant::now();
+        let report = indexed::build(&source, &work, &req, undo, w.disk_floor(None), || {
+            if Instant::now() >= next_check {
+                ensure!(!w.require(id)?.cancel, "cancel requested");
+                next_check = Instant::now() + Duration::from_millis(100);
+            }
+            Ok(())
+        })?;
+        File::open(work.parent().unwrap())?.sync_all()?;
+        return Ok(json!({"kind":indexed::JOB,"report":report}));
+    }
     let download = w.cfg.hf_download.as_ref();
     ensure!(
         (job.kind == "hf_download") == download.is_some(),

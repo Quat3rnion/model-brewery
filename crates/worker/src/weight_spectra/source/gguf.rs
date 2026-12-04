@@ -113,6 +113,7 @@ pub(super) fn inventory(file: &mut File, bytes: u64) -> Result<BTreeMap<String, 
                 name,
                 shape,
                 offset,
+                bytes: 0,
                 file: 0,
                 dtype: if dtype.is_empty() {
                     format!("GGML_TYPE_{code}")

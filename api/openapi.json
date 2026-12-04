@@ -504,15 +504,16 @@
       "post": {
         "operationId": "createScratch",
         "summary": "Copy a pinned revision into scratch",
-        "description": "Use a standalone SafeTensors Library ID or a scratch ID on an enabled local SafeTensors editor. This does not change the parent.",
+        "description": "Use a standalone SafeTensors Library ID or matching scratch ID on a local editor. An indexed HF Library or scratch ID queues a copy-on-write job on its enabled remote editor; supply the whole snapshot tree SHA-256 and poll for scratch_id. This does not change the parent.",
         "parameters": [{"$ref": "#/components/parameters/ScratchKey"}],
         "requestBody": {"required": true, "content": {"application/json": {"schema": {
           "type": "object", "additionalProperties": false, "required": ["parent_id", "parent_sha256"],
           "properties": {"parent_id": {"$ref": "#/components/schemas/Id"}, "parent_sha256": {"$ref": "#/components/schemas/ScratchHash"}}
         }}}},
         "responses": {
-          "200": {"$ref": "#/components/responses/ScratchRow"},
+          "200": {"description": "Idempotent replay: a standalone scratch revision or an indexed HF job ID.", "content": {"application/json": {"schema": {"anyOf": [{"$ref": "#/components/schemas/ScratchRevision"}, {"type":"object","required":["id"],"properties":{"id":{"$ref":"#/components/schemas/Id"}}}]}}}},
           "201": {"$ref": "#/components/responses/ScratchRow"},
+          "202": {"description": "Queued indexed HF scratch copy.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Job"}}}},
           "400": {"$ref": "#/components/responses/BadRequest"},
           "403": {"$ref": "#/components/responses/Forbidden"},
           "404": {"$ref": "#/components/responses/NotFound"},
@@ -698,7 +699,7 @@
       "post": {
         "operationId": "ablateScratchDirection",
         "summary": "Ablate a fitted or operator-imported direction in a new scratch child",
-        "description": "Use a version 2 direction. Imported directions require plain and a matching source digest. SafeTensors edits return a private scratch child with a reversible delta. A pinned standalone HGN Library parent or HGN scratch child queues a private CPU job on its source worker. For HGN, use plain, flat, alpha 1 and a direction for its pinned Library root. The job edits dense and routed residual writers together without changing stores. Poll the job to obtain scratch_id. HGN publication and embedding edits are not supported.",
+        "description": "Use a version 2 direction. Imports require plain and a matching source digest. Standalone SafeTensors returns a private child with a reversible delta. Indexed HF Qwen4 MoE queues an edit on the source editor, requires an operator import for the exact parent tree, and keeps a reversible delta. HGN queues an edit on its source worker and requires a direction for its Library root, plain, flat, and alpha 1. Poll queued jobs for scratch_id. Indexed HF and HGN scratch cannot be published. Embedding edits are not supported.",
         "parameters": [{"$ref": "#/components/parameters/ResourceId"}, {"$ref": "#/components/parameters/ScratchKey"}],
         "requestBody": {"required": true, "content": {"application/json": {"schema": {
           "type": "object", "additionalProperties": false,
@@ -715,12 +716,12 @@
           }
         }}}},
         "responses": {
-          "200": {"description": "Idempotent replay: the SafeTensors revision or the queued HGN job ID.", "content": {"application/json": {"schema": {"anyOf": [
+          "200": {"description": "Idempotent replay: a standalone SafeTensors revision or a queued job ID.", "content": {"application/json": {"schema": {"anyOf": [
             {"$ref": "#/components/schemas/ScratchRevision"},
             {"type": "object", "required": ["id"], "additionalProperties": false, "properties": {"id": {"$ref": "#/components/schemas/Id"}}}
           ]}}}},
           "201": {"$ref": "#/components/responses/ScratchRow"},
-          "202": {"description": "The queued private HGN edit job.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Job"}}}},
+          "202": {"description": "Queued private HGN or indexed HF edit.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Job"}}}},
           "400": {"$ref": "#/components/responses/BadRequest"},
           "403": {"$ref": "#/components/responses/Forbidden"},
           "404": {"$ref": "#/components/responses/NotFound"},
@@ -836,6 +837,25 @@
           "200": {"description": "Hashes and counts, not raw delta bytes.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ScratchDelta"}}}},
           "403": {"$ref": "#/components/responses/Forbidden"},
           "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      }
+    },
+    "/api/scratch/{id}/revert_indexed": {
+      "post": {
+        "operationId": "revertIndexedScratch",
+        "summary": "Restore the immediate parent tree into a new private indexed HF revision",
+        "parameters": [{"$ref": "#/components/parameters/ResourceId"}, {"$ref": "#/components/parameters/ScratchKey"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {
+          "type": "object", "additionalProperties": false, "required": ["sha256"],
+          "properties": {"sha256": {"$ref": "#/components/schemas/ScratchHash"}}
+        }}}},
+        "responses": {
+          "200": {"$ref": "#/components/responses/CreateReplay"},
+          "202": {"description": "Queued indexed HF restoration.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Job"}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "409": {"$ref": "#/components/responses/ScratchConflict"}
         }
       }
     },
@@ -1162,7 +1182,7 @@
       "post": {
         "operationId":"importDirection",
         "summary":"Import an external float32 unit vector for a pinned Library checkpoint",
-        "description":"Operator only. The source worker verifies the exact model hash, width, and layer count for standalone HGN v2, SafeTensors, or GGUF. The controller verifies the .npy digest and a finite unit norm within 1e-4. It records the configured operator, time, and manifest. No MCP tool imports directions.",
+        "description":"Operator only. The source worker verifies the exact file or indexed HF tree hash, width, and layer count. The controller verifies the .npy digest and a finite unit norm within 1e-4. It records the configured operator, time, and manifest. No MCP tool imports directions.",
         "security":[{"DirectionOperatorBearer":[]}],
         "requestBody":{"required":true,"content":{"multipart/form-data":{
           "schema":{"type":"object","additionalProperties":false,"required":["model_id","manifest","vector"],"properties":{
@@ -2524,7 +2544,7 @@
       "ScratchDelta": {
         "type": "object", "required": ["schema", "parent_sha256", "revision_sha256", "changed_tensors", "changed_bytes", "delta_bytes", "delta_sha256"],
         "properties": {
-          "schema": {"enum": ["brewery.weight-delta.v1", "brewery.hgn-edit-summary.v1"]}, "parent_sha256": {"$ref": "#/components/schemas/ScratchHash"},
+          "schema": {"enum": ["brewery.weight-delta.v1", "brewery.hgn-edit-summary.v1", "brewery.indexed-scratch-delta.v1"]}, "parent_sha256": {"$ref": "#/components/schemas/ScratchHash"},
           "revision_sha256": {"$ref": "#/components/schemas/ScratchHash"}, "changed_tensors": {"type": "integer", "minimum": 0},
           "changed_bytes": {"type": "integer", "minimum": 0, "description": "For HGN, total payload bytes of changed tensors."}, "delta_bytes": {"type": "integer", "minimum": 0, "description": "Zero for HGN; no reversible delta is stored."},
           "delta_sha256": {"$ref": "#/components/schemas/ScratchHash"}
@@ -2556,7 +2576,8 @@
           "schema": {"const": "brewery.scratch-provenance.v1"}, "parent_id": {"$ref": "#/components/schemas/Id"},
           "parent_sha256": {"$ref": "#/components/schemas/ScratchHash"}, "revision_id": {"$ref": "#/components/schemas/Id"},
           "revision_sha256": {"$ref": "#/components/schemas/ScratchHash"}, "worker": {"type": "string"},
-          "method": {"enum": ["copy", "direct", "compile_program", "linear", "task_arithmetic", "ties", "dare_linear", "dare_ties", "rome", "memit", "alphaedit", "prune", "ablate_direction", "heretic", "heretic_reproduce"]},
+          "method": {"enum": ["copy", "direct", "compile_program", "linear", "task_arithmetic", "ties", "dare_linear", "dare_ties", "rome", "memit", "alphaedit", "prune", "ablate_direction", "heretic", "heretic_reproduce", "revert"]},
+          "indexed_hf": {"type": "object", "description": "The pinned Library root, editor generation, and sorted parent and child file manifests."},
           "locate_edit": {"type": "object", "description": "Edit request, covariance digest, runtime library digests and optimization losses. CUDA receipts include backend and device in the nested provenance object."},
           "heretic": {"type": "object", "description": "Brewery Heretic journal: base and export digests, input and effective config, seed, selected trial index, optional scalar trial scores, offline prompt and asset digests, and runtime and lock digests.",
             "properties": {
@@ -2687,7 +2708,7 @@
       "ScratchRevision": {
         "type": "object", "required": ["id", "kind", "state", "sha256", "qualification", "library_model_id", "provenance", "delta"],
         "properties": {
-          "id": {"$ref": "#/components/schemas/Id"}, "kind": {"enum": ["scratch", "scratch_hgn", "compiled_program"]},
+          "id": {"$ref": "#/components/schemas/Id"}, "kind": {"enum": ["scratch", "scratch_hgn", "scratch_indexed_hf", "compiled_program"]},
           "state": {"enum": ["scratch", "publish_requested", "approved", "discarded"]},
           "sha256": {"$ref": "#/components/schemas/ScratchHash"}, "qualification": {"const": "not release-qualified"},
           "library_model_id": {"anyOf": [{"$ref": "#/components/schemas/Id"}, {"type": "null"}]},
@@ -3231,7 +3252,7 @@
         "type": "object",
         "required": ["id", "kind", "host", "pool_slot", "state", "progress", "input_ids", "options", "cancel_requested", "has_result", "created_at", "updated_at"],
         "properties": {
-          "id": {"$ref": "#/components/schemas/Id"}, "kind": {"anyOf":[{"$ref":"#/components/schemas/JobKind"},{"enum":["scratch_gguf", "scratch_checks", "scratch_locate_edit", "scratch_hgn_ablation", "scratch_hgn_checks", "weight_spectra", "search_ablation", "screen_ablation", "screen_hgn_ablation", "heretic", "heretic_reproduce", "imported_direction"]}]},
+          "id": {"$ref": "#/components/schemas/Id"}, "kind": {"anyOf":[{"$ref":"#/components/schemas/JobKind"},{"enum":["scratch_gguf", "scratch_checks", "scratch_locate_edit", "scratch_hgn_ablation", "scratch_hgn_checks", "scratch_indexed_hf", "weight_spectra", "search_ablation", "screen_ablation", "screen_hgn_ablation", "heretic", "heretic_reproduce", "imported_direction"]}]},
           "host": {"anyOf": [{"$ref": "#/components/schemas/HostId"}, {"const": "auto"}], "description": "Concrete worker ID, or auto before assignment of a pool conversion."},
           "requested_host": {"const": "auto", "description": "Present if auto conversion routing was requested."},
           "pool_slot": {"type": "boolean"}, "state": {"$ref": "#/components/schemas/JobState"}, "progress": {"type": "string"},
@@ -5031,7 +5052,7 @@
         "properties":{
           "kind":{"const":"behavior_direction"},"schema_version":{"const":2},"release_qualified":{"const":false},
           "origin":{"const":"imported"},"model_id":{"$ref":"#/components/schemas/Id"},"model_sha256":{"$ref":"#/components/schemas/Sha256"},
-          "runtime":{"enum":["hgn_cpu","safetensors","gguf"]},"position":{"type":["integer","null"]},
+          "runtime":{"enum":["hgn_cpu","safetensors","gguf","hf"]},"position":{"type":["integer","null"]},
           "import":{"$ref":"#/components/schemas/DirectionImportProvenance"},
           "fit":{"type":"object","additionalProperties":false,"required":["role","train_pairs","held_out_pairs","selected_layer","layers"],"properties":{
             "role":{"const":"l_out"},"train_pairs":{"const":0},"held_out_pairs":{"const":0},

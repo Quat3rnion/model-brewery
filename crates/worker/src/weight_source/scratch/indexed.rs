@@ -1,0 +1,485 @@
+//! Private copy-on-write revisions of an indexed HF SafeTensors tree.
+use super::{Summary, TensorInfo, ablation};
+use crate::{
+    Bundle, Entry, is_digest, token, tree_digest,
+    weight_source::open_regular,
+    weight_spectra::source::{Checkpoint, INDEXED},
+};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    path::Path,
+};
+
+pub const JOB: &str = "scratch_indexed_hf";
+pub const PRIVATE: &str = "brewery-private-hf-scratch";
+const DELTA: &str = "indexed-delta.bin";
+const MAX_TILE: usize = 32 << 20;
+
+pub fn private_path(path: &Path) -> bool {
+    path.components().any(|part| part.as_os_str() == PRIVATE)
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Edit {
+    pub direction: Vec<f32>,
+    pub settings: ablation::Settings,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    pub parent_sha256: String,
+    pub producer: Option<String>,
+    pub edit: Option<Edit>,
+    #[serde(default)]
+    pub revert: bool,
+}
+
+impl Request {
+    pub fn plan(&self) -> Result<Option<ablation::Plan>> {
+        ensure!(is_digest(&self.parent_sha256), "invalid HF tree SHA-256");
+        if let Some(id) = &self.producer {
+            token(id)?;
+        }
+        ensure!(
+            !self.revert || (self.producer.is_some() && self.edit.is_none()),
+            "revert needs a private indexed scratch parent and no edit"
+        );
+        self.edit
+            .as_ref()
+            .map(|edit| {
+                ensure!(
+                    edit.settings.variant == ablation::Variant::Plain
+                        && edit.direction.iter().all(|v| v.is_finite()),
+                    "indexed HF requires a finite direction and the plain variant"
+                );
+                ablation::Plan::new(&edit.settings, &edit.direction, None, |_| None)
+            })
+            .transpose()
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Report {
+    pub revision_sha256: String,
+    pub parent: Vec<Entry>,
+    pub child: Vec<Entry>,
+    pub tensors: Vec<TensorInfo>,
+    pub delta: Summary,
+}
+
+impl Report {
+    pub fn verify(&self, request: &Request) -> Result<()> {
+        for (files, digest) in [
+            (&self.parent, &request.parent_sha256),
+            (&self.child, &self.revision_sha256),
+        ] {
+            Bundle {
+                entry: ".".into(),
+                files: files.clone(),
+                digest: digest.clone(),
+            }
+            .validate()?;
+        }
+        let written = self.tensors.iter().try_fold(0u64, |total, t| {
+            ensure!(
+                t.dtype == "BF16" && matches!(t.shape.len(), 2 | 3),
+                "invalid indexed scratch tensor layout"
+            );
+            let bytes = t
+                .shape
+                .iter()
+                .try_fold(2u64, |n, &axis| n.checked_mul(axis))
+                .filter(|&n| n > 0)
+                .context("invalid indexed scratch tensor size")?;
+            total
+                .checked_add(bytes)
+                .context("indexed scratch tensor size overflow")
+        })?;
+        ensure!(
+            self.parent
+                .iter()
+                .map(|f| (&f.path, f.bytes))
+                .eq(self.child.iter().map(|f| (&f.path, f.bytes)))
+                && self.delta.schema == "brewery.indexed-scratch-delta.v1"
+                && self.delta.parent_sha256 == request.parent_sha256
+                && self.delta.revision_sha256 == self.revision_sha256
+                && self.delta.changed_tensors == self.tensors.len()
+                && self.delta.changed_bytes == written
+                && self.delta.changed_bytes == self.delta.delta_bytes
+                && is_digest(&self.delta.delta_sha256)
+                && self
+                    .parent
+                    .iter()
+                    .zip(&self.child)
+                    .all(|(a, b)| { a.sha256 == b.sha256 || a.path.ends_with(".safetensors") })
+                && (request.edit.is_some() || request.revert || self.parent == self.child)
+                && self.tensors.windows(2).all(|w| w[0].name < w[1].name),
+            "indexed scratch receipt does not match its inputs"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct Config {
+    model_type: String,
+    text_config: TextConfig,
+}
+
+#[derive(Deserialize)]
+struct TextConfig {
+    hidden_size: u64,
+    num_hidden_layers: usize,
+    num_experts: u64,
+    layer_types: Vec<String>,
+    #[serde(default)]
+    mtp_num_hidden_layers: usize,
+}
+
+fn writers<'a>(
+    model: &mut Checkpoint,
+    plan: &'a ablation::Plan,
+) -> Result<BTreeMap<String, &'a ablation::Layer>> {
+    let number = model
+        .manifest
+        .iter()
+        .position(|f| f.path == "config.json")
+        .context("missing Qwen4 config.json")?;
+    let file = &mut model.files[number].0;
+    file.rewind()?;
+    let config: Config = crate::decode_limited(file, 1 << 20)?;
+    let text = config.text_config;
+    ensure!(
+        config.model_type == "qwen4_moe"
+            && text.layer_types.len() == text.num_hidden_layers
+            && (1..=4096).contains(&text.num_hidden_layers)
+            && text.mtp_num_hidden_layers <= 64
+            && (1..=4096).contains(&text.num_experts),
+        "indexed directional edits require a Qwen4 MoE checkpoint"
+    );
+    let mut writers = BTreeMap::new();
+    for (number, layer) in plan.layers() {
+        ensure!(
+            text.hidden_size == layer.hidden_size() as u64,
+            "direction width does not match Qwen4 config"
+        );
+        let (prefix, attention) = if let Some(kind) = text.layer_types.get(number) {
+            let stem = match kind.as_str() {
+                "linear_attention" => "linear_attn.out_proj",
+                "full_attention" => "self_attn.o_proj",
+                _ => anyhow::bail!("unsupported Qwen4 attention layout"),
+            };
+            (format!("model.language_model.layers.{number}"), stem)
+        } else {
+            let mtp = number - text.num_hidden_layers;
+            ensure!(
+                mtp < text.mtp_num_hidden_layers,
+                "target layer is outside the Qwen4 checkpoint"
+            );
+            (format!("mtp.layers.{mtp}"), "self_attn.o_proj")
+        };
+        for (stem, fused) in [
+            (attention, false),
+            ("mlp.shared_expert.down_proj", false),
+            ("mlp.experts.down_proj", true),
+        ] {
+            let stem = format!("{prefix}.{stem}");
+            ensure!(
+                !model.entries.contains_key(&format!("{stem}.bias")),
+                "biased residual writer {stem}"
+            );
+            let name = if fused {
+                stem
+            } else {
+                format!("{stem}.weight")
+            };
+            let entry = model
+                .entries
+                .get(&name)
+                .with_context(|| format!("missing residual writer {name}"))?;
+            let [rows, cols] = match entry.shape.as_slice() {
+                [experts, rows, cols] if fused && *experts == text.num_experts => [*rows, *cols],
+                [rows, cols] if !fused => [*rows, *cols],
+                _ => anyhow::bail!("invalid residual writer shape for {name}"),
+            };
+            ensure!(
+                entry.dtype == "BF16"
+                    && rows == text.hidden_size
+                    && cols > 0
+                    && rows * cols <= (MAX_TILE / 2) as u64,
+                "expected a bounded BF16 output matrix for {name}"
+            );
+            writers.insert(name, layer);
+        }
+    }
+    Ok(writers)
+}
+
+pub fn build(
+    source: &Path,
+    work: &Path,
+    request: &Request,
+    undo: Option<(&Path, &Report)>,
+    reserve: u64,
+    mut check: impl FnMut() -> Result<()>,
+) -> Result<Report> {
+    let plan = request.plan()?;
+    let mut model = Checkpoint::open(
+        ("scratch", source, INDEXED, Some(&request.parent_sha256)),
+        &mut check,
+    )?;
+    let writers = plan
+        .as_ref()
+        .map(|plan| writers(&mut model, plan))
+        .transpose()?
+        .unwrap_or_default();
+    ensure!(request.revert == undo.is_some(), "missing indexed delta");
+    let mut undo_file = undo
+        .map(|(work, report)| {
+            ensure!(
+                report.child == model.manifest,
+                "delta is for another HF tree"
+            );
+            let mut old = open_regular(&work.join(DELTA))?;
+            ensure!(
+                old.metadata()?.len() == report.delta.delta_bytes
+                    && digest(&mut old, &mut check)? == report.delta.delta_sha256,
+                "indexed delta hash mismatch"
+            );
+            old.rewind()?;
+            Ok::<_, anyhow::Error>(old)
+        })
+        .transpose()?;
+    let names: Vec<&str> = match undo {
+        Some((_, report)) => report.tensors.iter().map(|t| t.name.as_str()).collect(),
+        None => writers.keys().map(String::as_str).collect(),
+    };
+    let mut changed_by_file = BTreeMap::<usize, u64>::new();
+    let mut changed_bytes = 0u64;
+    let mut tensors = Vec::new();
+    for name in names {
+        let t = model
+            .entries
+            .get(name)
+            .context("delta tensor is missing from the child")?;
+        changed_bytes = changed_bytes
+            .checked_add(t.bytes)
+            .context("delta overflow")?;
+        *changed_by_file.entry(t.file).or_default() += t.bytes;
+        tensors.push(TensorInfo {
+            name: name.into(),
+            shape: t.shape.clone(),
+            dtype: t.dtype.clone(),
+        });
+    }
+    let mut child = model.manifest.clone();
+    let mut bytes_left = changed_bytes;
+    crate::resources::disk_check(
+        work,
+        reserve.saturating_add(changed_bytes.saturating_mul(2)),
+    )?;
+    let dest = work.join(PRIVATE);
+    fs::create_dir(&dest)?;
+    let mut targets = BTreeMap::new();
+    for (index, entry) in model.manifest.iter().enumerate() {
+        check()?;
+        let output = dest.join(&entry.path);
+        fs::create_dir_all(output.parent().unwrap())?;
+        let (file, old) = &mut model.files[index];
+        if let Some(&written) = changed_by_file.get(&index) {
+            let mut next = new_file(&output)?;
+            if !reflink(file, &next) {
+                crate::resources::disk_check(
+                    work,
+                    reserve
+                        .saturating_add(bytes_left)
+                        .saturating_add(entry.bytes)
+                        .saturating_add(changed_bytes),
+                )?;
+                file.rewind()?;
+                let mut buf = vec![0; 1 << 20];
+                let mut left = entry.bytes;
+                while left != 0 {
+                    check()?;
+                    let take = left.min(buf.len() as u64) as usize;
+                    file.read_exact(&mut buf[..take])?;
+                    next.write_all(&buf[..take])?;
+                    left -= take as u64;
+                }
+                bytes_left -= written;
+            }
+            targets.insert(index, next);
+        } else {
+            let next = new_file(&output)?;
+            if !reflink(file, &next) {
+                drop(next);
+                fs::remove_file(&output)?;
+                // Link the inspected inode, not a path that a concurrent rename
+                // could replace. Cross-filesystem use requires reflink support.
+                link(file, &output)?;
+                let linked = super::super::open_regular_linked(&output)?.metadata()?;
+                ensure!(
+                    (old.dev(), old.ino()) == (linked.dev(), linked.ino()),
+                    "shard link changed source"
+                );
+            } else {
+                next.sync_all()?;
+            }
+        }
+    }
+    let mut delta = new_file(&work.join(DELTA))?;
+    let mut tile = Vec::new();
+    for info in &tensors {
+        let t = &model.entries[&info.name];
+        let [.., rows, cols] = t.shape.as_slice() else {
+            anyhow::bail!("invalid BF16 delta matrix");
+        };
+        let matrix = rows
+            .checked_mul(*cols)
+            .and_then(|n| n.checked_mul(2))
+            .filter(|n| (1..=MAX_TILE as u64).contains(n))
+            .context("invalid BF16 delta matrix")? as usize;
+        ensure!(
+            t.dtype == "BF16" && t.bytes % matrix as u64 == 0,
+            "invalid BF16 delta matrix"
+        );
+        let target = targets
+            .get_mut(&t.file)
+            .context("changed shard was not copied")?;
+        let source = &mut model.files[t.file].0;
+        tile.resize(matrix, 0);
+        for at in (0..t.bytes).step_by(matrix) {
+            check()?;
+            source.seek(SeekFrom::Start(t.offset + at))?;
+            source.read_exact(&mut tile)?;
+            delta.write_all(&tile)?;
+            if let Some(undo) = undo_file.as_mut() {
+                undo.read_exact(&mut tile)?;
+            } else {
+                writers[&info.name].apply_matrix(
+                    &t.dtype,
+                    *t.shape.last().unwrap() as usize,
+                    &mut tile,
+                )?;
+            }
+            target.seek(SeekFrom::Start(t.offset + at))?;
+            target.write_all(&tile)?;
+        }
+    }
+    if let Some(mut undo) = undo_file {
+        ensure!(
+            undo.read(&mut [0; 1])? == 0,
+            "unexpected bytes at end of indexed delta"
+        );
+    }
+    for (index, mut target) in targets {
+        check()?;
+        target.sync_all()?;
+        child[index].sha256 = digest(&mut target, &mut check)?;
+    }
+    for (fd, before) in &model.files {
+        let now = fd.metadata()?;
+        // Hardlink creation updates ctime. mtime and extent must still match.
+        ensure!(
+            (before.len(), before.mtime(), before.mtime_nsec())
+                == (now.len(), now.mtime(), now.mtime_nsec()),
+            "HF source changed during scratch creation"
+        );
+    }
+    if let Some((_, original)) = undo {
+        ensure!(
+            child == original.parent,
+            "indexed delta did not reconstruct the parent tree"
+        );
+    }
+    delta.sync_all()?;
+    let revision_sha256 = tree_digest(&child);
+    let changed_tensors = tensors.len();
+    let report = Report {
+        revision_sha256: revision_sha256.clone(),
+        parent: model.manifest,
+        child,
+        tensors,
+        delta: Summary {
+            schema: "brewery.indexed-scratch-delta.v1".into(),
+            parent_sha256: request.parent_sha256.clone(),
+            revision_sha256,
+            changed_tensors,
+            changed_bytes,
+            delta_bytes: changed_bytes,
+            delta_sha256: digest(&mut delta, &mut check)?,
+        },
+    };
+    report.verify(request)?;
+    sync_dirs(&dest)?;
+    File::open(work)?.sync_all()?;
+    Ok(report)
+}
+
+fn new_file(path: &Path) -> Result<File> {
+    Ok(OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(path)?)
+}
+
+fn reflink(source: &File, output: &File) -> bool {
+    // Linux FICLONE, in the worker's supported Linux execution environment.
+    unsafe { libc::ioctl(output.as_raw_fd(), 0x4004_9409, source.as_raw_fd()) == 0 }
+}
+
+fn link(source: &File, output: &Path) -> Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let src = CString::new(format!("/proc/self/fd/{}", source.as_raw_fd()))?;
+    let dst = CString::new(output.as_os_str().as_bytes())?;
+    let result = unsafe {
+        libc::linkat(
+            libc::AT_FDCWD,
+            src.as_ptr(),
+            libc::AT_FDCWD,
+            dst.as_ptr(),
+            libc::AT_SYMLINK_FOLLOW,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error()).context("cannot share unchanged source inode")
+    }
+}
+
+fn digest(file: &mut File, check: &mut impl FnMut() -> Result<()>) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    file.rewind()?;
+    let mut buf = vec![0; 1 << 20];
+    loop {
+        check()?;
+        let read = file.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        hash.update(&buf[..read]);
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn sync_dirs(path: &Path) -> Result<()> {
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            sync_dirs(&entry.path())?;
+        }
+    }
+    File::open(path)?.sync_all()?;
+    Ok(())
+}

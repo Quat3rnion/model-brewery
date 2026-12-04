@@ -1,4 +1,4 @@
-//! Inspect checkpoint dimensions and hash on the same opened Library file.
+//! Inspect dimensions and digests of pinned Library checkpoints.
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, fs::File, io::Read, os::unix::fs::MetadataExt, path::PathBuf};
@@ -15,6 +15,9 @@ impl Request {
     pub fn check(&self) -> Result<()> {
         crate::absolute(&self.path)?;
         ensure!(crate::is_digest(&self.sha256), "invalid model SHA-256");
+        if self.kind == "hf" {
+            return Ok(());
+        }
         let extension = if crate::trace::is_hgn(&self.kind) {
             "hgn"
         } else {
@@ -30,6 +33,32 @@ impl Request {
         );
         Ok(())
     }
+}
+
+pub fn inspect_indexed(request: &Request) -> Result<Dimensions> {
+    use crate::weight_spectra::source::{Checkpoint, INDEXED};
+    request.check()?;
+    ensure!(request.kind == "hf", "expected an indexed HF checkpoint");
+    let checkpoint = Checkpoint::open(
+        ("direction", &request.path, INDEXED, Some(&request.sha256)),
+        &mut || Ok(()),
+    )?;
+    let embedding = if checkpoint
+        .entries
+        .contains_key("model.language_model.embed_tokens.weight")
+    {
+        "model.language_model.embed_tokens.weight"
+    } else {
+        "model.embed_tokens.weight"
+    };
+    dimensions(
+        checkpoint
+            .entries
+            .iter()
+            .map(|(name, t)| (name.as_str(), t.shape.as_slice())),
+        embedding,
+        &["model.language_model.layers.", "model.layers."],
+    )
 }
 
 #[derive(Debug, Serialize, Deserialize)]

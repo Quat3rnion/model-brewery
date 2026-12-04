@@ -7,7 +7,7 @@ use std::{collections::BTreeSet, path::Path};
 
 mod lineage;
 mod math;
-mod source;
+pub(crate) mod source;
 pub use lineage::{MAX_CANDIDATES, lineage};
 use source::Checkpoint;
 

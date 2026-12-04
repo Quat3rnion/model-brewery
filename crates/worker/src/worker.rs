@@ -32,6 +32,7 @@ struct Config {
     source_grant_protected: Vec<PathBuf>,
     scratch_access: Option<ScratchAccess>,
     hgn_edit: Option<hgn_edit::Config>,
+    indexed_scratch_root: Option<PathBuf>,
     engine: PathBuf,
     admission: Option<PathBuf>,
     exl3_gpu_queue: Option<PathBuf>,
@@ -235,6 +236,16 @@ impl Config {
             .context("set BREWERY_WORKER_CONFIG")?
             .canonicalize()?;
         let cfg: Config = load(&path)?;
+        if let Some(root) = &cfg.indexed_scratch_root {
+            absolute(root)?;
+            ensure!(
+                cfg.weight_editor_host.is_some()
+                    && weight_source::scratch::indexed::private_path(root)
+                    && cfg.source_roots.iter().all(|source| !root.starts_with(source) && !source.starts_with(root)),
+                "indexed scratch needs private storage disjoint from approved source roots"
+            );
+            operational::private_root(root)?;
+        }
         if let Some(edit) = &cfg.hgn_edit {
             token(&edit.host)?;
             let md = fs::symlink_metadata(&path)?;
@@ -658,8 +669,8 @@ impl Worker {
 
     fn source(&self, p: &Path) -> Result<(PathBuf, PathBuf)> {
         ensure!(
-            !hgn_edit::private_path(p),
-            "private HGN scratch is not published"
+            !hgn_edit::private_path(p) && !weight_source::scratch::indexed::private_path(p),
+            "private scratch is not published"
         );
         ensure!(
             self.cfg.backend_weight_download_root.is_none(),
@@ -716,6 +727,58 @@ impl Worker {
 
     fn hgn_parent(&self, input: &Input, req: &hgn_edit::Request) -> Result<PathBuf> {
         self.hgn_source(input, req.producer.as_deref(), &req.parent_sha256)
+    }
+
+    fn indexed_parent(
+        &self,
+        input: &Input,
+        req: &weight_source::scratch::indexed::Request,
+    ) -> Result<(PathBuf, Option<weight_source::scratch::indexed::Report>)> {
+        use weight_source::scratch::indexed;
+        if let Some(id) = &req.producer {
+            let record = self.require(id)?;
+            let job = record.job.context("indexed scratch producer is missing")?;
+            let root = job
+                .inputs
+                .first()
+                .context("indexed scratch root is missing")?;
+            ensure!(
+                record.reply.state == "succeeded"
+                    && !record.cancel
+                    && record.action == "start"
+                    && job.kind == indexed::JOB
+                    && root.kind == "hf"
+                    && root.host == input.host
+                    && root.path == input.path
+                    && root.extra["id"] == input.extra["id"],
+                "indexed scratch parent does not match its producer"
+            );
+            let result = record
+                .reply
+                .result
+                .context("indexed scratch receipt is missing")?;
+            let report: indexed::Report = serde_json::from_value(result["report"].clone())?;
+            ensure!(
+                report.revision_sha256 == req.parent_sha256,
+                "indexed scratch parent tree hash does not match its producer"
+            );
+            Ok((self.indexed_work(id)?.join(indexed::PRIVATE), Some(report)))
+        } else {
+            ensure!(
+                self.cfg.configured_source_root(&input.path).is_some(),
+                "indexed HF Library source is outside approved roots"
+            );
+            let (path, _) = self.source(&input.path)?;
+            Ok((path, None))
+        }
+    }
+
+    fn indexed_work(&self, id: &str) -> Result<PathBuf> {
+        token(id)?;
+        match &self.cfg.indexed_scratch_root {
+            Some(root) => Ok(root.join(id)),
+            None => Ok(self.directory(id)?.join("work")),
+        }
     }
 
     fn hgn_source(&self, input: &Input, producer: Option<&str>, hash: &str) -> Result<PathBuf> {
@@ -998,7 +1061,11 @@ impl Worker {
                     && job.prompt.is_none()
                     && matches!(
                         job.kind.as_str(),
-                        "weight_inspect" | "weight_propose" | "weight_tune" | "weight_apply"
+                        "weight_inspect"
+                            | "weight_propose"
+                            | "weight_tune"
+                            | "weight_apply"
+                            | weight_source::scratch::indexed::JOB
                     )
                     && job.inputs.iter().all(|input| &input.host == host),
                 "Remote editor allows only direct weight jobs on its own host"
@@ -1026,7 +1093,22 @@ impl Worker {
             .scratch_access
             .as_ref()
             .filter(|access| access.job_id == id);
-        if job.kind == hgn_edit::JOB {
+        if job.kind == weight_source::scratch::indexed::JOB {
+            use weight_source::scratch::indexed;
+            ensure!(
+                action == "start"
+                    && access.is_none()
+                    && job.prompt.is_none()
+                    && job.inputs.len() == 1
+                    && job.inputs[0].kind == "hf"
+                    && self.cfg.weight_editor_host.as_ref() == Some(&job.inputs[0].host)
+                    && job.resources.is_empty(),
+                "indexed scratch needs the configured same-host editor"
+            );
+            let req: indexed::Request = serde_json::from_value(job.options.clone())?;
+            req.plan()?;
+            self.indexed_parent(&job.inputs[0], &req)?;
+        } else if job.kind == hgn_edit::JOB {
             ensure!(access.is_none(), "invalid HGN worker configuration");
             let req = self
                 .cfg
@@ -1471,7 +1553,9 @@ impl Worker {
                 .any(|i| matches!(i.kind.as_str(), qsa::CORPUS | qsa::INDEXER))
         {
             return self.record_prepare(
-                id, action, job,
+                id,
+                action,
+                job,
                 Reply::error("QSA artifacts and corpora are not conversion or inference inputs"),
             );
         }
@@ -1837,6 +1921,15 @@ impl Worker {
             .clone();
         ensure!(input.kind == original.kind, "resolved input kind changed");
         let job = r.job.as_ref().unwrap();
+        if job.kind == weight_source::scratch::indexed::JOB {
+            ensure!(
+                index == 0 && provided.is_none() && to_value(&input)? == to_value(&original)?,
+                "indexed scratch requires an unchanged direct input"
+            );
+            r.inputs.insert(index, original.clone());
+            self.put(id, &r)?;
+            return Ok(to_value(original)?);
+        }
         if matches!(job.kind.as_str(), hgn_edit::JOB | hgn_checks::JOB) {
             ensure!(
                 index == 0
@@ -2594,7 +2687,7 @@ impl Worker {
                 ensure!(
                     r.job.as_ref().is_none_or(|job| !matches!(
                         job.kind.as_str(),
-                        hgn_edit::JOB | hgn_checks::JOB
+                        hgn_edit::JOB | hgn_checks::JOB | weight_source::scratch::indexed::JOB
                     )),
                     "private HGN jobs do not accept staged inputs"
                 );
@@ -2771,6 +2864,10 @@ fn main() {
                             ensure!(worker.cfg.hy4_plan.is_none(), "not a Library source worker");
                             request.check()?;
                             let (path, _) = worker.source(&request.path)?;
+                            if request.kind == "hf" {
+                                ensure!(path == request.path, "unexpected HF source path");
+                                return direction_model::inspect_indexed(&request);
+                            }
                             direction_model::inspect(
                                 cache::no_symlink_open(&path, libc::O_RDONLY)?,
                                 &request,

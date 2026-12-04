@@ -119,6 +119,250 @@ fi
     }
 }
 
+const QWEN_EMBEDDING: &str = "model.language_model.embed_tokens.weight";
+const QWEN_LINEAR: &str = "model.language_model.layers.0.linear_attn.out_proj.weight";
+const QWEN_FULL: &str = "model.language_model.layers.1.self_attn.o_proj.weight";
+const QWEN_SHARED: [&str; 2] = [
+    "model.language_model.layers.0.mlp.shared_expert.down_proj.weight",
+    "model.language_model.layers.1.mlp.shared_expert.down_proj.weight",
+];
+const QWEN_EXPERT: [&str; 2] = [
+    "model.language_model.layers.0.mlp.experts.down_proj",
+    "model.language_model.layers.1.mlp.experts.down_proj",
+];
+const QWEN_MTP: &str = "mtp.layers.0.self_attn.o_proj.weight";
+
+fn synthetic_qwen_snapshot(snapshot: &Path) -> String {
+    fs::create_dir(snapshot).unwrap();
+    let mut index = serde_json::Map::new();
+    for (shard, tensors) in [
+        (
+            "model-00001-of-00002.safetensors",
+            vec![
+                (QWEN_LINEAR, vec![2, 2]),
+                (QWEN_SHARED[0], vec![2, 2]),
+                (QWEN_EXPERT[0], vec![2, 2, 2]),
+            ],
+        ),
+        (
+            "model-00002-of-00002.safetensors",
+            vec![
+                (QWEN_EMBEDDING, vec![2, 2]),
+                (QWEN_FULL, vec![2, 2]),
+                (QWEN_SHARED[1], vec![2, 2]),
+                (QWEN_EXPERT[1], vec![2, 2, 2]),
+                (QWEN_MTP, vec![2, 2]),
+                (
+                    "mtp.layers.0.mlp.shared_expert.down_proj.weight",
+                    vec![2, 2],
+                ),
+                ("mtp.layers.0.mlp.experts.down_proj", vec![2, 2, 2]),
+            ],
+        ),
+    ] {
+        let mut entries = serde_json::Map::new();
+        let mut payload = Vec::new();
+        for (name, shape) in tensors {
+            let start = payload.len();
+            for i in 0..shape.iter().product::<usize>() {
+                let value = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0][i];
+                payload.extend(((value.to_bits() >> 16) as u16).to_le_bytes());
+            }
+            entries.insert(
+                name.into(),
+                json!({
+                    "shape":shape, "dtype":"BF16", "data_offsets":[start,payload.len()]
+                }),
+            );
+            index.insert(name.into(), json!(shard));
+        }
+        let mut header = serde_json::to_vec(&entries).unwrap();
+        header.resize(header.len().next_multiple_of(8), b' ');
+        let mut data = (header.len() as u64).to_le_bytes().to_vec();
+        data.extend(header);
+        data.extend(payload);
+        fs::write(snapshot.join(shard), data).unwrap();
+    }
+    fs::write(
+        snapshot.join("config.json"),
+        br#"{"model_type":"qwen4_moe","text_config":{"model_type":"qwen4_moe_text","hidden_size":2,"num_hidden_layers":2,"num_experts":2,"layer_types":["linear_attention","full_attention"],"mtp_num_hidden_layers":1}}"#,
+    )
+    .unwrap();
+    fs::write(
+        snapshot.join("model.safetensors.index.json"),
+        json!({"weight_map": index}).to_string(),
+    )
+    .unwrap();
+    fs::create_dir(snapshot.join("tokenizer-compat")).unwrap();
+    fs::write(snapshot.join("tokenizer-compat/tokenizer.json"), "{}").unwrap();
+    fixture_tree_pin(snapshot)
+}
+
+fn fixture_tree_pin(snapshot: &Path) -> String {
+    use sha2::{Digest, Sha256};
+
+    let paths = [
+        "config.json",
+        "model-00001-of-00002.safetensors",
+        "model-00002-of-00002.safetensors",
+        "model.safetensors.index.json",
+        "tokenizer-compat/tokenizer.json",
+    ];
+    let mut tree = Sha256::new();
+    for name in paths {
+        let bytes = fs::read(snapshot.join(name)).unwrap();
+        tree.update(format!(
+            "{name}\0{}\0{:x}\n",
+            bytes.len(),
+            Sha256::digest(bytes)
+        ));
+    }
+    format!("{:x}", tree.finalize())
+}
+
+#[test]
+fn direction_model_verifies_indexed_qwen4_snapshot_on_the_source_worker() {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let rig = Rig::new();
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(rig.root.join("b"))
+        .unwrap();
+    let snapshot = rig.src.join("snapshot");
+    let pin = synthetic_qwen_snapshot(&snapshot);
+    for cache in [".cache/huggingface", "__pycache__"] {
+        fs::create_dir_all(snapshot.join(cache)).unwrap();
+        fs::write(snapshot.join(cache).join("untracked"), b"local metadata").unwrap();
+    }
+    let verify = |pin: &str| {
+        rig.dispatch(
+            "direction-model",
+            "fixture",
+            Some(&json!({"path":snapshot,"kind":"hf","sha256":pin})),
+        )
+    };
+    assert_eq!(verify(&pin), json!({"hidden_size":2,"layer_count":2}));
+    assert_eq!(verify(&"0".repeat(64)), Value::Null);
+    fs::write(snapshot.join("extra.txt"), b"unattested file").unwrap();
+    assert_eq!(verify(&pin), Value::Null);
+    fs::remove_file(snapshot.join("extra.txt")).unwrap();
+
+    let index = snapshot.join("model.safetensors.index.json");
+    let mut value: Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+    value["weight_map"][QWEN_LINEAR] = json!("model-00002-of-00002.safetensors");
+    fs::write(index, serde_json::to_vec(&value).unwrap()).unwrap();
+    assert_eq!(verify(&fixture_tree_pin(&snapshot)), Value::Null);
+}
+
+#[test]
+fn indexed_scratch_edits_bf16_residual_writers_and_restores_parent() {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let rig = Rig::new();
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(rig.root.join("b"))
+        .unwrap();
+    let snapshot = rig.src.join("snapshot");
+    let pin = synthetic_qwen_snapshot(&snapshot);
+    fs::create_dir_all(snapshot.join(".cache/huggingface")).unwrap();
+    fs::write(snapshot.join(".cache/huggingface/upload.lock"), "untracked").unwrap();
+    let backing = rig.root.join("brewery-private-hf-scratch");
+    fs::DirBuilder::new().mode(0o700).create(&backing).unwrap();
+    let mut config: Value = serde_json::from_slice(&fs::read(&rig.b).unwrap()).unwrap();
+    config["weight_editor_host"] = json!("b");
+    config["indexed_scratch_root"] = json!(backing);
+    fs::write(&rig.b, config.to_string()).unwrap();
+    let submit = |id: &str, options: Value| {
+        let wire = json!({"kind":"scratch_indexed_hf","options":options,
+            "inputs":[{"id":"source","host":"b","path":snapshot,"kind":"hf"}]});
+        let response = rig.dispatch("start", id, Some(&wire));
+        assert_ne!(response["state"], "failed", "{response}");
+        let until = Instant::now() + Duration::from_secs(12);
+        loop {
+            let r = rig.dispatch("status", id, None);
+            if r["state"] == "succeeded" {
+                return r["result"]["report"].clone();
+            }
+            assert_ne!(r["state"], "failed", "{r}");
+            assert!(Instant::now() < until, "{r}");
+            thread::sleep(Duration::from_millis(25));
+        }
+    };
+    let copy = submit("snapshot-copy", json!({"parent_sha256":pin}));
+    assert_eq!(copy["revision_sha256"], pin);
+    let edit = submit(
+        "snapshot-edit",
+        json!({"parent_sha256":pin,"producer":"snapshot-copy",
+        "edit":{"direction":[1.,0.],"settings":{"first_layer":0,"last_layer":0,
+        "kernel":{"shape":"flat","peak":0,"width":1.,"min_weight":0.},"variant":"plain","alpha":1.}}}),
+    );
+    assert_eq!(edit["delta"]["changed_tensors"], 3);
+    let child_path = backing.join("snapshot-edit/brewery-private-hf-scratch");
+    let changed = child_path.join("model-00001-of-00002.safetensors");
+    let unchanged = child_path.join("model-00002-of-00002.safetensors");
+    let tensor = |path: &Path, key: &str| {
+        let data = fs::read(path).unwrap();
+        let offset = 8 + u64::from_le_bytes(data[0..8].try_into().unwrap()) as usize;
+        let header: Value = serde_json::from_slice(&data[8..offset]).unwrap();
+        let range = &header[key]["data_offsets"];
+        data[offset + range[0].as_u64().unwrap() as usize
+            ..offset + range[1].as_u64().unwrap() as usize]
+            .chunks_exact(2)
+            .map(|v| u16::from_le_bytes(v.try_into().unwrap()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(tensor(&changed, QWEN_LINEAR), [0, 0, 0x4040, 0x4080]);
+    assert_eq!(tensor(&changed, QWEN_SHARED[0]), [0, 0, 0x4040, 0x4080]);
+    assert_eq!(
+        tensor(&changed, QWEN_EXPERT[0]),
+        [0, 0, 0x4040, 0x4080, 0, 0, 0x40e0, 0x4100]
+    );
+    assert_eq!(
+        fs::read(&unchanged).unwrap(),
+        fs::read(snapshot.join(unchanged.file_name().unwrap())).unwrap()
+    );
+    assert_eq!(fixture_tree_pin(&snapshot), pin);
+    assert_eq!(fixture_tree_pin(&child_path), edit["revision_sha256"]);
+    assert!(!child_path.join(".cache").exists());
+    assert_eq!(
+        fs::read(child_path.join("tokenizer-compat/tokenizer.json")).unwrap(),
+        b"{}"
+    );
+    let attenuated = submit(
+        "snapshot-edit-full",
+        json!({"parent_sha256":pin,"producer":"snapshot-copy",
+            "edit":{"direction":[1.,0.],"settings":{"first_layer":1,"last_layer":2,
+            "kernel":{"shape":"triangle","peak":1,"width":2.,"min_weight":0.},"variant":"plain","alpha":0.5}}}),
+    );
+    assert_eq!(attenuated["delta"]["changed_tensors"], 6);
+    let full_shard = backing
+        .join("snapshot-edit-full/brewery-private-hf-scratch")
+        .join(unchanged.file_name().unwrap());
+    assert_eq!(
+        tensor(&full_shard, QWEN_FULL),
+        [0x3f00, 0x3f80, 0x4040, 0x4080]
+    );
+    assert_eq!(
+        tensor(&full_shard, QWEN_MTP),
+        [0x3f40, 0x3fc0, 0x4040, 0x4080]
+    );
+    assert_eq!(
+        tensor(&full_shard, QWEN_EMBEDDING),
+        [0x3f80, 0x4000, 0x4040, 0x4080]
+    );
+    let restored = submit(
+        "snapshot-revert",
+        json!({
+            "parent_sha256":edit["revision_sha256"],"producer":"snapshot-edit","revert":true
+        }),
+    );
+    let restored_path = backing.join("snapshot-revert/brewery-private-hf-scratch");
+    assert_eq!(restored["revision_sha256"], pin);
+    assert_eq!(fixture_tree_pin(&restored_path), pin);
+}
+
 #[test]
 fn hgn_edit_grant_is_bound_to_job_host_path_and_parent() {
     use brewery_worker::hgn_edit as edit;

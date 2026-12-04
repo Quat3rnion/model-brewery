@@ -1,5 +1,8 @@
 use super::*;
-use crate::weight_source::{Header, open_regular, scratch::decode};
+use crate::{
+    Entry as TreeEntry,
+    weight_source::{Header, INDEX, open_regular, open_regular_linked, scratch::decode},
+};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -31,26 +34,30 @@ const MAX_TOTAL_BYTES: u64 = 256 << 30;
 const HEADER_BYTES: u64 = 4 << 20;
 
 #[derive(Serialize)]
-pub(super) struct Receipt {
+pub(crate) struct Receipt {
     id: String,
-    sha256: String,
+    pub sha256: String,
     pub format: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     shards: Vec<(String, String)>,
 }
 
-pub(super) struct Checkpoint {
+pub(crate) const INDEXED: &str = "indexed_hf";
+
+pub(crate) struct Checkpoint {
     pub entries: BTreeMap<String, Entry>,
-    files: Vec<(File, Metadata)>,
+    pub(crate) files: Vec<(File, Metadata)>,
     pub receipt: Receipt,
+    pub(crate) manifest: Vec<TreeEntry>,
 }
 
-pub(super) struct Entry {
+pub(crate) struct Entry {
     pub name: String,
     pub shape: Vec<u64>,
     pub dtype: String,
-    offset: u64,
-    file: usize,
+    pub(crate) offset: u64,
+    pub(crate) file: usize,
+    pub(crate) bytes: u64,
 }
 
 impl Checkpoint {
@@ -63,12 +70,24 @@ impl Checkpoint {
         max_bytes: u64,
         cancelled: &mut impl FnMut() -> Result<()>,
     ) -> Result<Self> {
-        let paths = if kind == "hf" {
+        let indexed = kind == INDEXED;
+        let paths = if indexed {
+            let mut paths = Vec::new();
+            let mut members = 0;
+            indexed_paths(path, path, 0, &mut members, &mut paths)?;
+            let shards = paths.iter().filter(|p| is_shard(p)).count();
+            ensure!(
+                (1..=MAX_FILES).contains(&shards),
+                "Invalid SafeTensors shard count"
+            );
+            paths.sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
+            paths
+        } else if kind == "hf" {
             let mut paths = Vec::new();
             for (n, child) in fs::read_dir(path)?.enumerate() {
                 ensure!(n < 4096, "Too many checkpoint directory entries");
                 let path = child?.path();
-                if path.extension().is_some_and(|ext| ext == "safetensors") {
+                if is_shard(&path) {
                     paths.push(path);
                     ensure!(paths.len() <= MAX_FILES, "Too many SafeTensors shards");
                 }
@@ -89,11 +108,17 @@ impl Checkpoint {
         let mut entries = BTreeMap::new();
         let mut files = Vec::new();
         let mut hashes = Vec::new();
+        let mut manifest = Vec::new();
         let mut buffer = vec![0; 1 << 20];
         let mut size = 0u64;
-        for path in &paths {
+        for member in &paths {
             cancelled()?;
-            let mut fd = open_regular(path).context("Cannot open a checkpoint file")?;
+            let mut fd = if indexed {
+                open_regular_linked(member)
+            } else {
+                open_regular(member)
+            }
+            .context("Cannot open a checkpoint file")?;
             let metadata = fd.metadata()?;
             size = size
                 .checked_add(metadata.len())
@@ -105,7 +130,7 @@ impl Checkpoint {
             let shard = files.len();
             if kind == "gguf" {
                 entries = gguf::inventory(&mut fd, metadata.len())?;
-            } else {
+            } else if !indexed || is_shard(member) {
                 let h = Header::read(&mut fd, metadata.len(), HEADER_BYTES)?;
                 for (name, t) in h.entries {
                     insert(
@@ -117,6 +142,7 @@ impl Checkpoint {
                             dtype: t.dtype,
                             offset: h.payload_start + t.data_offsets[0],
                             file: shard,
+                            bytes: t.data_offsets[1] - t.data_offsets[0],
                         },
                     )?;
                 }
@@ -133,20 +159,51 @@ impl Checkpoint {
             }
             let digest = format!("{:x}", sha.finalize());
             ensure!(
-                expected.is_none_or(|pin| pin == digest),
+                indexed || expected.is_none_or(|pin| pin == digest),
                 "Checkpoint hash does not match its pinned revision"
             );
-            let name = path
+            let name = member
                 .file_name()
                 .and_then(|s| s.to_str())
                 .context("Invalid shard filename")?;
-            hashes.push((name.to_string(), digest));
+            if indexed {
+                let name = member
+                    .strip_prefix(path)?
+                    .to_str()
+                    .context("Non-UTF-8 snapshot member")?;
+                crate::relative(name)?;
+                manifest.push(TreeEntry {
+                    path: name.into(),
+                    bytes: metadata.len(),
+                    sha256: digest.clone(),
+                });
+            }
+            if !indexed || is_shard(member) {
+                hashes.push((name.to_string(), digest));
+            }
             files.push((fd, metadata));
         }
-        if paths.len() > 1 {
-            verify_index(path, &entries, &paths)?;
+        if indexed {
+            let index = manifest
+                .iter()
+                .position(|file| file.path == INDEX)
+                .context("Sharded SafeTensors needs an index")?;
+            let (file, metadata) = &mut files[index];
+            file.rewind()?;
+            verify_index(file, metadata.len(), &entries, &paths)?;
+        } else if paths.len() > 1 {
+            let file =
+                open_regular(&path.join(INDEX)).context("Sharded SafeTensors needs an index")?;
+            verify_index(&file, file.metadata()?.len(), &entries, &paths)?;
         }
-        let sha256 = if hashes.len() == 1 {
+        let sha256 = if indexed {
+            let sha = crate::tree_digest(&manifest);
+            ensure!(
+                expected.is_none_or(|pin| pin == sha),
+                "Checkpoint tree hash does not match its pinned revision"
+            );
+            sha
+        } else if hashes.len() == 1 {
             hashes[0].1.clone()
         } else {
             // Bind shard names and hashes, independently of filesystem order.
@@ -162,6 +219,7 @@ impl Checkpoint {
             entries,
             files,
             receipt,
+            manifest,
         };
         result.verify_unchanged()?;
         Ok(result)
@@ -208,7 +266,7 @@ impl Checkpoint {
         Ok(())
     }
 
-    pub fn measure(
+    pub(super) fn measure(
         &mut self,
         key: &str,
         cancelled: &mut impl FnMut() -> Result<()>,
@@ -280,21 +338,95 @@ pub(super) fn float_width(dtype: &str) -> Option<usize> {
     }
 }
 
-fn verify_index(root: &Path, entries: &BTreeMap<String, Entry>, paths: &[PathBuf]) -> Result<()> {
-    let mut file = open_regular(&root.join(crate::weight_source::INDEX))
-        .context("Sharded SafeTensors needs an index")?;
-    let limit = file.metadata()?.len();
+fn is_shard(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "safetensors")
+}
+
+fn indexed_paths(
+    root: &Path,
+    directory: &Path,
+    depth: usize,
+    count: &mut usize,
+    out: &mut Vec<PathBuf>,
+) -> Result<()> {
+    ensure!(
+        depth <= 8,
+        "Indexed snapshot directory depth exceeds its limit"
+    );
+    for child in fs::read_dir(directory)? {
+        *count += 1;
+        ensure!(*count <= 4096, "Too many checkpoint directory entries");
+        let child = child?;
+        let kind = child.file_type()?;
+        let path = child.path();
+        if kind.is_dir() {
+            if matches!(
+                path.strip_prefix(root)?.to_str(),
+                Some(".cache/huggingface" | "__pycache__")
+            ) {
+                continue;
+            }
+            indexed_paths(root, &path, depth + 1, count, out)?;
+        } else {
+            ensure!(
+                kind.is_file(),
+                "Indexed snapshot requires regular files and directories"
+            );
+            ensure!(
+                !is_shard(&path) || depth == 0,
+                "SafeTensors shards must be at the root"
+            );
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn verify_index(
+    mut file: impl Read,
+    limit: u64,
+    entries: &BTreeMap<String, Entry>,
+    paths: &[PathBuf],
+) -> Result<()> {
     ensure!(limit <= HEADER_BYTES, "SafeTensors index too large");
     let mut data = vec![0; limit as usize];
     file.read_exact(&mut data)?;
-    let index: Value = serde_json::from_slice(&data)?;
-    let map = index["weight_map"]
-        .as_object()
-        .context("Missing SafeTensors weight_map")?;
+    #[derive(Deserialize)]
+    struct Index {
+        weight_map: WeightMap,
+    }
+    struct WeightMap(BTreeMap<String, String>);
+    impl<'de> Deserialize<'de> for WeightMap {
+        fn deserialize<D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
+            struct Map;
+            impl<'de> serde::de::Visitor<'de> for Map {
+                type Value = WeightMap;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a SafeTensors weight_map")
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut rows: A,
+                ) -> std::result::Result<Self::Value, A::Error> {
+                    let mut map = BTreeMap::new();
+                    while let Some((name, shard)) = rows.next_entry()? {
+                        if map.insert(name, shard).is_some() {
+                            return Err(serde::de::Error::custom("duplicate weight_map tensor"));
+                        }
+                    }
+                    Ok(WeightMap(map))
+                }
+            }
+            de.deserialize_map(Map)
+        }
+    }
+    let Index {
+        weight_map: WeightMap(map),
+    } = serde_json::from_slice(&data)?;
     ensure!(
         map.len() == entries.len()
             && entries.iter().all(|(name, t)| {
-                map.get(name).and_then(Value::as_str)
+                map.get(name).map(String::as_str)
                     == paths[t.file].file_name().and_then(|s| s.to_str())
             }),
         "SafeTensors shard index disagrees with tensor files"

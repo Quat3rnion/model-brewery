@@ -52,6 +52,9 @@ pub(super) async fn model(
     if super::hgn_edit::is_parent(&app, &id)? {
         return super::hgn_edit::submit(&app, id, req, &headers);
     }
+    if super::indexed::is_parent(&app, &id)? {
+        return super::indexed::ablate(&app, id, req, &headers);
+    }
     Ok(mutate(
         app,
         headers,
@@ -86,6 +89,20 @@ impl Request {
             source_gguf_sha256: None,
             direction_import,
             hgn: Some(hgn),
+            settings,
+        }
+    }
+
+    pub(super) fn indexed_evidence(
+        self,
+        direction_import: crate::directions::import::Provenance,
+    ) -> Evidence {
+        let settings = self.settings();
+        Evidence {
+            direction: self.direction,
+            source_gguf_sha256: None,
+            direction_import: Some(direction_import),
+            hgn: None,
             settings,
         }
     }

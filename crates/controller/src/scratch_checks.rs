@@ -271,6 +271,9 @@ pub(super) fn check(
                 "run checks for the current hash of an unrequested scratch revision",
             ));
         }
+        if row.is_indexed_hf() {
+            return Err(conflict("indexed HF scratch does not support check jobs"));
+        }
         if row.is_hgn() {
             if request.registered_marker.is_some() {
                 return Err(ApiError::bad(

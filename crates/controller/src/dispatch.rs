@@ -161,6 +161,9 @@ impl Dispatcher {
                 if job.kind == brewery_worker::hgn_checks::JOB {
                     return crate::scratch::hgn_checks::wire(job, envelope);
                 }
+                if job.kind == brewery_worker::weight_source::scratch::indexed::JOB {
+                    return crate::scratch::indexed::wire(envelope);
+                }
                 if job.dispatch_resources.is_empty()
                     && !job.scratch_job
                     && envelope.qsa_teacher_sha256.is_none()

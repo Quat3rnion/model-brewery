@@ -182,6 +182,7 @@ pub(crate) fn finish(
         locate["provenance"] = serde_json::to_value(audit)?;
     }
     let provenance = Provenance {
+        indexed_hf: None,
         schema: "brewery.scratch-provenance.v1".into(),
         parent_id: row.id,
         parent_sha256: row.sha256,

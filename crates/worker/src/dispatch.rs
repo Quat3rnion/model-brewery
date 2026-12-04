@@ -315,11 +315,13 @@ impl InitialRelaySlots {
 fn stage(cfg: &Config, action: &str, dest: &str, id: &str, job: Job) -> Wire<Reply> {
     if matches!(
         job.kind.as_str(),
-        brewery_worker::hgn_edit::JOB | brewery_worker::hgn_checks::JOB
+        brewery_worker::hgn_edit::JOB
+            | brewery_worker::hgn_checks::JOB
+            | brewery_worker::weight_source::scratch::indexed::JOB
     ) {
         ensure_wire(
             action == "start" && job.inputs.len() == 1 && job.inputs[0].host == dest,
-            "private HGN jobs require a same-host direct input",
+            "private scratch jobs require a same-host direct input",
         )?;
     }
     if action == "cleanup" {

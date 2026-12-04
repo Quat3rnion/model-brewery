@@ -77,6 +77,10 @@ pub(super) struct Layer {
 }
 
 impl Plan {
+    pub(super) fn layers(&self) -> impl Iterator<Item = (usize, &Layer)> {
+        self.layers.iter().map(|(number, layer)| (*number, layer))
+    }
+
     pub fn new<'a>(
         settings: &Settings,
         direction: &[f32],
@@ -220,9 +224,15 @@ impl Plan {
 
 impl Layer {
     pub(super) fn apply(&self, tensor: &Tensor, bytes: &mut [u8]) -> Result<()> {
-        let dtype = tensor.dtype.as_str();
+        self.apply_matrix(&tensor.dtype, tensor.shape[1] as usize, bytes)
+    }
+
+    pub(super) fn hidden_size(&self) -> usize {
+        self.direction.len()
+    }
+
+    pub(super) fn apply_matrix(&self, dtype: &str, cols: usize, bytes: &mut [u8]) -> Result<()> {
         let width = editable_width(dtype)?;
-        let cols = tensor.shape[1] as usize;
         let stride = width * cols;
         let mut projection = vec![0.0; cols];
         for (&d, row) in self.direction.iter().zip(bytes.chunks_exact(stride)) {

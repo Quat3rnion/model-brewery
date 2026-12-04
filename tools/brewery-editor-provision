@@ -105,10 +105,22 @@ with tempfile.TemporaryDirectory(prefix=".install-", dir=parent) as stage_name:
                BREWERY_WEIGHT_EDIT=str(dest / "brewery-weight-edit"), BREWERY_WEIGHT_TUNE=str(dest / "brewery-weight-tune"))
     config = {"root":str(dest / "state"), "engine":str(dest / "brewery-engine"), "source_roots":[str(model)],
               "engine_env":env, "weight_editor_host":request["worker"]}
+    if model.stat().st_dev != parent.stat().st_dev and os.access(model.parent, os.W_OK | os.X_OK):
+        # The editor package lives in HOME, but scratch must share the model's
+        # filesystem. Use a private sibling outside the approved source root.
+        scratch_parent = model.parent / "brewery-private-hf-scratch"
+        scratch_parent.mkdir(mode=0o700, exist_ok=True)
+        check_dir(scratch_parent)
+        assert stat.S_IMODE(scratch_parent.lstat().st_mode) == 0o700
+        scratch = scratch_parent / request["generation"]
+        scratch.mkdir(mode=0o700)
+        config["indexed_scratch_root"] = str(scratch)
     with (stage / "worker.json").open("x") as out:
         json.dump(config, out)
         out.flush()
+        os.fchmod(out.fileno(), 0o600)
         os.fsync(out.fileno())
+    (stage / "state").mkdir(mode=0o700)
     assert not dest.exists() and not dest.is_symlink()
     stage.rename(dest)
     fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)

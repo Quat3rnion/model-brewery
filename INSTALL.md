@@ -122,6 +122,12 @@ Bubblewrap with `--ro-bind-fd`, and working unprivileged user namespaces. Before
 setup, confirm that the worker account can read and traverse the selected model
 directory. A package that passes on the controller does not verify a remote worker.
 
+Indexed HF scratch must share unchanged files with the model filesystem. If
+the approved directory is on a different filesystem from the worker's home,
+the installer can create a private scratch directory next to it. The worker
+account must have write access to that parent directory. The installer does
+not put scratch files inside the approved model directory.
+
 Use the locked worker and engine build from this release. Install the pinned
 CPU runtime as described in [OPERATOR.md](OPERATOR.md#package-the-local-cpu-weight-runtime).
 Record the worker, engine and runtime manifest digests in the release record.

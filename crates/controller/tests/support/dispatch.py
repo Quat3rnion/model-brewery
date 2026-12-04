@@ -103,6 +103,10 @@ if (root / "offline").exists():
 
 if action == "direction-model":
     req = json.load(sys.stdin)
+    if req["kind"] == "hf":
+        assert host == "alpha" and req["path"] == "/models/indexed-qwen"
+        out(dict(hidden_size=2, layer_count=2) if req["sha256"] == "b" * 64 else None)
+        sys.exit(0)
     assert host == "alpha" and req["kind"] == "hgn-v2" and req["path"] == "/models/import-fixture.hgn"
     out(dict(hidden_size=3, layer_count=2) if req["sha256"] == "d" * 64 else None)
     sys.exit(0)

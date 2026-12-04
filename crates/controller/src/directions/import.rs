@@ -138,7 +138,7 @@ pub(super) async fn upload(
         let store = app.store.lock().map_err(ApiError::storage)?;
         let model = load_model(&store)?;
         if store.is_scratch_path(std::path::Path::new(&model.path)) {
-            return Err(ApiError::bad("select a standalone Library checkpoint"));
+            return Err(ApiError::bad("select a Library checkpoint"));
         }
         model
     };
@@ -148,7 +148,7 @@ pub(super) async fn upload(
         sha256: manifest.model_sha256.clone(),
     };
     request.check().map_err(|_| {
-        ApiError::bad("select a standalone HGN v2, SafeTensors or GGUF Library model")
+        ApiError::bad("select an indexed HF, standalone HGN v2, SafeTensors or GGUF model")
     })?;
     if model
         .sha256
@@ -173,6 +173,15 @@ pub(super) async fn upload(
         None,
         crate::gguf::Format::Gguf,
     );
+    if model.kind == "hf" {
+        let host = app
+            .effective_hosts()
+            .map_err(ApiError::storage)?
+            .into_iter()
+            .find(|host| host.id == model.host)
+            .ok_or_else(|| ApiError::bad("source worker is unavailable"))?;
+        job.remote_editor = host.remote_editor;
+    }
     let dimensions = app
         .dispatcher
         .direction_model(&job, &request)

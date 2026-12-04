@@ -275,6 +275,7 @@ pub(crate) fn finish(
     }
     let journal = &result["journal"];
     let provenance = Provenance {
+        indexed_hf: None,
         ablation: None,
         schema: "brewery.scratch-provenance.v1".into(),
         parent_id: base.id.clone(),

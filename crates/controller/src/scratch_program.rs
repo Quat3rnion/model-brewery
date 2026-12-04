@@ -187,6 +187,7 @@ fn build(app: &App, request: Compile, key: Option<&Submission<'_>>) -> Mutation 
         recipe.ground_truth_sha256.as_ref().map(|_| GROUND_TRUTH),
     ];
     let provenance = Provenance {
+        indexed_hf: None,
         schema: "brewery.scratch-provenance.v1".into(),
         parent_id: ROOT_ID.into(),
         parent_sha256: EMPTY_SHA256.into(),
