@@ -593,6 +593,8 @@ fn indexed_offline_requires_host_opt_in_even_with_ready_editor() {
     let mut fixture = EditorFixture::new();
     fixture.launch(false, false);
     fixture.set_editor_ready(true);
+    fixture.app.stop();
+    fixture.launch(false, false);
     let host = await_offline_probe(&fixture.app, "indexed_hf_generate");
     assert_eq!(host["capabilities"]["indexed_hf_generate"], true, "{host}");
     fixture.app.stop();
