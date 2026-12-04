@@ -535,6 +535,7 @@ mod tests {
         let app = Arc::new(App {
             store: Mutex::new(store),
             hosts: vec![],
+            configured_offline_hosts: Default::default(),
             qsa_managed_hosts: Default::default(),
             settings: Default::default(),
             trace_policy: Default::default(),
