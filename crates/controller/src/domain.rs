@@ -620,6 +620,10 @@ impl Host {
         let mut capabilities = BTreeMap::<String, bool>::new();
         for (capability, reason) in [
             (
+                brewery_worker::qwen4_direction::CAPABILITY,
+                "Configure the pinned Qwen4 CPU runtime and reviewed contrast on the source worker",
+            ),
+            (
                 "weight_visual",
                 "Visual weight reads are not configured on this worker",
             ),
@@ -1127,6 +1131,16 @@ pub fn manual_registration_blocker(host: &str, kind: &str) -> Option<Reason> {
 // Prefer the source host if eligible, avoiding a transfer. Selection of an
 // *idle* host occurs in the scheduler, not during POST.
 pub fn candidates<'a>(job: &Job, envelope: &Envelope, hosts: &'a [Host]) -> Vec<&'a Host> {
+    if matches!(envelope.inputs.as_slice(), [input] if brewery_worker::qwen4_direction::job(&job.kind, &input.kind)) {
+        return hosts.iter().filter(|host| {
+            host.id == job.host && envelope.inputs[0].host == host.id
+                && !host.scheduling_paused && !host.quantization_pool
+                && host.capabilities.get(brewery_worker::hy4::CAPABILITY) != Some(&true)
+                && host.capabilities.get(brewery_worker::qwen4_direction::CAPABILITY) == Some(&true)
+                && (envelope.scratch_pins.is_empty()
+                    || (job.remote_editor.is_some() && job.remote_editor == host.remote_editor))
+        }).collect();
+    }
     if job.remote_editor.is_some()
         && job.format == crate::gguf::Format::Gguf
         && matches!(job.kind.as_str(), "inspect" | "plan" | "convert" | "verify")
@@ -1400,7 +1414,7 @@ impl NewJob {
                 }
                 brewery_worker::behavior_direction::JOB => {
                     n == 1
-                        && (main == "gguf" || brewery_worker::trace::is_hgn(main))
+                        && (matches!(main, "gguf" | "hf") || brewery_worker::trace::is_hgn(main))
                         && host == inputs[0].host
                         && prompt.is_none()
                 }

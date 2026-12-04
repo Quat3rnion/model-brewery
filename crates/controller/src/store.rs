@@ -86,6 +86,14 @@ impl Store {
         findings::install(&conn)?;
         registered_evaluation::install(&conn)?;
         conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS direction_annotations(
+                 seq INTEGER PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs(id),
+                 version INTEGER NOT NULL, body TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS direction_annotation_version
+                 ON direction_annotations(job_id, version, seq);",
+        )?;
+        conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS profile_revisions(revision TEXT PRIMARY KEY, body TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS host_evaluation_profiles(
                  binding TEXT PRIMARY KEY, body TEXT NOT NULL
@@ -158,6 +166,8 @@ impl Store {
              AND (json_extract(j.body,'$.scratch_job') = 1
                   OR json_extract(j.body,'$.kind') = ?3
                   OR json_extract(j.body,'$.kind') = 'search_ablation'
+                  OR (json_extract(j.body,'$.kind') IN ('behavior_direction', 'qwen4_ablation_screen')
+                      AND json_extract(j.envelope,'$.scratch_pins') IS NOT NULL)
                   OR (json_extract(j.body,'$.format') = 'gguf'
                       AND json_extract(j.body,'$.remote_editor') IS NOT NULL
                       AND json_extract(j.envelope,'$.scratch_pins') IS NOT NULL))
@@ -944,6 +954,22 @@ impl Store {
             ],
         )
     }
+
+    pub(crate) fn append_direction_annotation(&self, id: &str, version: u32, entry: &Value) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO direction_annotations(job_id,version,body) VALUES (?,?,?)",
+            params![id, version, encode(entry)?],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn direction_annotations(&self, id: &str, version: u32) -> Result<Vec<Value>> {
+        read_list(
+            &self.conn,
+            "SELECT body FROM direction_annotations WHERE job_id=? AND version=? ORDER BY seq",
+            params![id, version],
+        )
+    }
     pub fn detail(&self, id: &str) -> Result<Option<Value>> {
         let Some(mut data): Option<Value> = read_one(
             &self.conn,
@@ -1063,6 +1089,31 @@ impl Store {
     }
     pub fn update(&mut self, job: &mut Job, mut result: Option<Value>) -> Result<()> {
         // One transaction: no reader can see a terminal success without its immutable result.
+        if job.state == State::Succeeded
+            && matches!(job.kind.as_str(), brewery_worker::qwen4_direction::SCREEN | brewery_worker::behavior_direction::JOB)
+        {
+            let saved = self.envelope(&job.id)?;
+            if let [input] = saved.inputs.as_slice()
+                && brewery_worker::qwen4_direction::job(&job.kind, &input.kind)
+            {
+                let options = Value::Object(saved.options);
+                let receipt = result.as_ref().unwrap_or(&Value::Null);
+                let verified = if job.kind == brewery_worker::qwen4_direction::SCREEN {
+                    brewery_worker::qwen4_direction::Screen::parse(&options)
+                        .and_then(|request| request.verify(receipt, &input.id))
+                } else {
+                    brewery_worker::behavior_direction::Request::parse(&options).and_then(|request|
+                        request.verify_result(receipt, &input.id, &request.model_sha256, &input.kind))
+                };
+                if job.cancel_requested || verified.is_err() {
+                    job.state = if job.cancel_requested { State::Cancelled } else { State::Failed };
+                    job.progress = "Qwen4 direction result not retained".into();
+                    job.error = verified.err().map(|err| err.to_string());
+                    job.has_result = false;
+                    result = None;
+                }
+            }
+        }
         let mut scratch = None;
         let mut scratch_guard = None;
         let mut heretic_output = None;

@@ -85,7 +85,7 @@
       "post": {
         "operationId": "registerEvaluationSet",
         "summary": "Register an immutable, operator-reviewed evaluation set",
-        "description": "Operator only. Prepare both partitions in the workbench worker's private cache before registration. The controller records the configured operator and time; it does not fetch the sources. Use a new name for a different pin. No MCP tool can register a set.",
+        "description": "Operator only. Prepare both evaluation partitions, or one reviewed local Qwen4 contrast cache with disjoint fit and screen rows. The controller records the configured operator and time; it does not fetch sources. Contrast-only sets cannot run marker checks or final-gate evaluation. Use a new name for a different pin.",
         "security": [{"EvaluationOperatorBearer":[]}],
         "requestBody": {"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/EvaluationSetRegistration"}}}},
         "responses": {
@@ -699,7 +699,7 @@
       "post": {
         "operationId": "ablateScratchDirection",
         "summary": "Ablate a fitted or operator-imported direction in a new scratch child",
-        "description": "Use a version 2 direction. Imports require plain and a matching source digest. Standalone SafeTensors returns a private child with a reversible delta. Indexed HF Qwen4 MoE queues an edit on the source editor, requires an operator import for the exact parent tree, and keeps a reversible delta. HGN queues an edit on its source worker and requires a direction for its Library root, plain, flat, and alpha 1. Poll queued jobs for scratch_id. Indexed HF and HGN scratch cannot be published. Embedding edits are not supported.",
+        "description": "Use a version 2 direction. Imports require plain and a matching source digest. Standalone SafeTensors returns a private child with a reversible delta. Indexed HF Qwen4 MoE uses an imported or fitted direction for the exact parent tree and keeps a reversible delta. HGN requires a direction for its Library root, plain, flat, and alpha 1. Poll queued jobs for scratch_id. Indexed HF and HGN scratch cannot be published. Only indexed Qwen4 MoE supports embedding edits.",
         "parameters": [{"$ref": "#/components/parameters/ResourceId"}, {"$ref": "#/components/parameters/ScratchKey"}],
         "requestBody": {"required": true, "content": {"application/json": {"schema": {
           "type": "object", "additionalProperties": false,
@@ -712,7 +712,7 @@
             "kernel": {"$ref": "#/components/schemas/AblationKernel"},
             "variant": {"$ref": "#/components/schemas/AblationVariant"},
             "alpha": {"type": "number", "exclusiveMinimum": 0, "maximum": 4, "default": 1},
-            "include_embeddings": {"const": false, "default": false}
+            "include_embeddings": {"type": "boolean", "default": false,"description":"Indexed Qwen4 MoE only. Project token embeddings and selected PLE value projections."}
           }
         }}}},
         "responses": {
@@ -735,7 +735,7 @@
       "post": {
         "operationId": "searchAblation",
         "summary": "Queue a bounded native ablation search",
-        "description": "Use a scratch revision ID for GGUF search, or a Library HGN v2 ID for a forward-only screen. Score reviewed held-out prompts against matched random directions. GGUF runs checks on selected Pareto scratch children. HGN scores slop, sycophancy, or the first-token continuation proxy on paired behavior and control prompts. HGN does not create scratch children or store completions. Read the receipt with GET /api/jobs/{id}.",
+        "description": "Use a scratch revision ID for GGUF search, or a Library HGN v2 ID for a forward-only screen. On indexed Qwen4 MoE, use a Library or private scratch ID and qwen4: true. The Qwen4 screen reports stock and projected first-token marker rates and KL on the fitted contrast's held-out pairs. HGN and Qwen4 do not create scratch children or store completions. Read the receipt with GET /api/jobs/{id}.",
         "parameters": [{"$ref": "#/components/parameters/ResourceId"}, {"$ref": "#/components/parameters/ScratchKey"}],
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AblationSearchRequest"}}}},
         "responses": {
@@ -1204,6 +1204,26 @@
         }
       }
     },
+    "/api/admin/directions/{id}/versions/{version}/annotations": {
+      "post": {
+        "operationId":"appendDirectionAnnotation",
+        "summary":"Append an operator note to a direction version",
+        "description":"This operation does not change the vector, manifest, or fitted statistics. The controller supplies the author and time.",
+        "security":[{"DirectionOperatorBearer":[]}],
+        "parameters":[{"$ref":"#/components/parameters/ResourceId"},{"$ref":"#/components/parameters/InterventionVersion"}],
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{
+          "type":"object","additionalProperties":false,"required":["text"],
+          "properties":{"text":{"type":"string","minLength":1,"maxLength":2048}}
+        }}}},
+        "responses":{
+          "201":{"description":"The appended note.","content":{"application/json":{"schema":{"$ref":"#/components/schemas/DirectionAnnotation"}}}},
+          "400":{"$ref":"#/components/responses/BadRequest"},
+          "403":{"$ref":"#/components/responses/Forbidden"},
+          "404":{"$ref":"#/components/responses/NotFound"},
+          "500":{"$ref":"#/components/responses/StorageError"}
+        }
+      }
+    },
     "/api/directions/export": {
       "get": {
         "operationId":"exportDirection",
@@ -1233,9 +1253,10 @@
         ],
         "responses": {
           "200": {"description": "The requested immutable version. New fits and imports use version 2; old jobs keep version 1.",
-            "content": {"application/json": {"schema": {"type":"object","required":["id","version","direction"],"properties":{
+            "content": {"application/json": {"schema": {"type":"object","required":["id","version","direction","annotations"],"properties":{
                "id":{"$ref":"#/components/schemas/Id"},"version":{"enum":[1,2]},"direction":{"oneOf":[
                  {"$ref":"#/components/schemas/BehaviorDirectionResult"},{"$ref":"#/components/schemas/ImportedDirectionResult"}]},
+               "annotations":{"type":"array","items":{"$ref":"#/components/schemas/DirectionAnnotation"}},
                "reference":{"type":"object","required":["id","version","layer","cosine_by_layer"],"properties":{
                  "id":{"$ref":"#/components/schemas/Id"},"version":{"const":2},"layer":{"$ref":"#/components/schemas/TraceLayer"},
                  "cosine_by_layer":{"type":"array","items":{"type":"object","required":["layer","cosine"],"properties":{
@@ -2611,6 +2632,7 @@
             "last_layer": {"$ref": "#/components/schemas/TraceLayer"},
             "kernel": {"$ref": "#/components/schemas/AblationKernel"},
             "variant": {"$ref": "#/components/schemas/AblationVariant"},
+            "include_embeddings": {"const":true,"description":"Present when the indexed HF edit projected embeddings."},
             "alpha": {"type": "number", "exclusiveMinimum": 0, "maximum": 4, "default": 1}
           }},
           "pruning_trace": {"type": "object", "required": ["gguf_sha256", "manifest_sha256", "lanternfish_sha256"], "properties": {
@@ -2652,13 +2674,17 @@
       "AblationVariant": {"enum": ["plain", "projected", "norm_preserving"]},
       "AblationSearchRequest": {
         "type": "object", "additionalProperties": false,
-        "required": ["sha256", "direction_id", "seed"],
+        "required": ["sha256", "direction_id"],
         "oneOf": [
           {"required":["assets_id","trial_budget","max_children","disk_budget_bytes","behavior_direction"],
-           "not":{"anyOf":[{"required":["targets"]},{"required":["source_layer"]},{"required":["first_layer"]},{"required":["last_layer"]},{"required":["second_source_layer"]}]}},
+           "allOf":[{"required":["seed"]}],
+           "not":{"anyOf":[{"required":["targets"]},{"required":["source_layer"]},{"required":["first_layer"]},{"required":["last_layer"]},{"required":["second_source_layer"]},{"required":["qwen4"]},{"required":["marker_token"]},{"required":["include_embeddings"]},{"required":["embedding_mode"]}]}},
           {"required":["targets","source_layer"],
+           "allOf":[{"required":["seed"]}],
            "dependentRequired":{"first_layer":["last_layer"],"last_layer":["first_layer"]},
-           "not":{"anyOf":[{"required":["assets_id"]},{"required":["trial_budget"]},{"required":["max_children"]},{"required":["disk_budget_bytes"]},{"required":["behavior_direction"]}]}}
+           "not":{"anyOf":[{"required":["assets_id"]},{"required":["trial_budget"]},{"required":["max_children"]},{"required":["disk_budget_bytes"]},{"required":["behavior_direction"]},{"required":["qwen4"]},{"required":["marker_token"]},{"required":["include_embeddings"]},{"required":["embedding_mode"]}]}},
+          {"required":["qwen4","source_layer","marker_token"],
+           "not":{"anyOf":[{"required":["assets_id"]},{"required":["seed"]},{"required":["trial_budget"]},{"required":["max_children"]},{"required":["disk_budget_bytes"]},{"required":["behavior_direction"]},{"required":["targets"]},{"required":["first_layer"]},{"required":["last_layer"]},{"required":["second_source_layer"]},{"required":["last_k_direction_id"]},{"required":["registered"]},{"required":["marker"]},{"required":["marker_tokens"]}]}}
         ],
         "properties": {
           "sha256": {"$ref": "#/components/schemas/ScratchHash"},
@@ -2681,9 +2707,14 @@
           "last_layer":{"$ref":"#/components/schemas/TraceLayer"},
           "targets":{"type":"array","minItems":1,"maxItems":4,"uniqueItems":true,
             "description":"HGN only. Screen each target in the given order. Omit both layer endpoints to screen all layers.",
-            "items":{"$ref":"#/components/schemas/HgnProjectionTarget"}}
+             "items":{"$ref":"#/components/schemas/HgnProjectionTarget"}},
+           "qwen4":{"const":true,"description":"Select the indexed Qwen4 MoE forward screen."},
+           "marker_token":{"type":"integer","minimum":0,"maximum":262143,"description":"Qwen4 first-token marker ID."},
+           "include_embeddings":{"type":"boolean","default":false,"description":"Qwen4 only. Project token embeddings and PLE values in addition to mixers and MoE outputs."},
+           "embedding_mode":{"$ref":"#/components/schemas/Qwen4EmbeddingMode"}
         }
       },
+      "Qwen4EmbeddingMode":{"enum":["weight_edit","ple_output_reference"],"default":"weight_edit","description":"weight_edit hooks PLE value_proj; ple_output_reference hooks the full PLE output and is not a weight-edit prediction. The reference mode requires include_embeddings."},
       "HgnFeedback": {
         "type": "object", "required": ["schema", "encoder_sha256", "parent_sha256", "revision_sha256", "direction", "tensors"],
         "properties": {
@@ -2809,7 +2840,10 @@
         "type":"object","additionalProperties":false,"required":["name","sizes","operator","registered_at_ms"],
         "properties":{
           "name":{"$ref":"#/components/schemas/EvaluationSetName"},
-          "sizes":{"$ref":"#/components/schemas/EvaluationPartitionSizes"},
+          "sizes":{"type":"object","additionalProperties":false,"required":["tune","final_gate"],"properties":{
+            "tune":{"type":"integer","minimum":1,"maximum":512},"final_gate":{"type":"integer","minimum":0,"maximum":512}
+          }},
+          "contrast_only":{"const":true,"description":"This set has no final gate or generated marker checks. The tune count includes both fit and screen pairs."},
           "operator":{"$ref":"#/components/schemas/EvaluationSetName"},
           "registered_at_ms":{"type":"integer","minimum":0}
         }
@@ -2845,6 +2879,24 @@
         }
       },
       "EvaluationSetRegistration": {
+        "oneOf":[{"$ref":"#/components/schemas/MarkerEvaluationSetRegistration"},{"$ref":"#/components/schemas/Qwen4ContrastRegistration"}]
+      },
+      "Qwen4ContrastRegistration":{
+        "type":"object","additionalProperties":false,"required":["name","contrast_only"],"properties":{
+          "name":{"$ref":"#/components/schemas/EvaluationSetName"},
+          "contrast_only":{"type":"object","additionalProperties":false,"required":["tune_sha256","sources"],"properties":{
+            "tune_sha256":{"$ref":"#/components/schemas/Sha256"},
+            "sources":{"type":"object","additionalProperties":false,"required":["fit_positive","fit_negative","screen_positive","screen_negative"],"properties":{
+              "fit_positive":{"$ref":"#/components/schemas/Qwen4ContrastSource"},"fit_negative":{"$ref":"#/components/schemas/Qwen4ContrastSource"},
+              "screen_positive":{"$ref":"#/components/schemas/Qwen4ContrastSource"},"screen_negative":{"$ref":"#/components/schemas/Qwen4ContrastSource"}
+            }}
+          }}
+        }
+      },
+      "Qwen4ContrastSource":{"type":"object","additionalProperties":false,"required":["sha256","rows"],"properties":{
+        "sha256":{"$ref":"#/components/schemas/Sha256"},"rows":{"type":"integer","minimum":2,"maximum":512}
+      }},
+      "MarkerEvaluationSetRegistration": {
         "type":"object","additionalProperties":false,"required":["name","positive","negative","sizes","pins","classifier"],
         "properties":{
           "name":{"$ref":"#/components/schemas/EvaluationSetName"},
@@ -3252,7 +3304,7 @@
         "type": "object",
         "required": ["id", "kind", "host", "pool_slot", "state", "progress", "input_ids", "options", "cancel_requested", "has_result", "created_at", "updated_at"],
         "properties": {
-          "id": {"$ref": "#/components/schemas/Id"}, "kind": {"anyOf":[{"$ref":"#/components/schemas/JobKind"},{"enum":["scratch_gguf", "scratch_checks", "scratch_locate_edit", "scratch_hgn_ablation", "scratch_hgn_checks", "scratch_indexed_hf", "weight_spectra", "search_ablation", "screen_ablation", "screen_hgn_ablation", "heretic", "heretic_reproduce", "imported_direction"]}]},
+          "id": {"$ref": "#/components/schemas/Id"}, "kind": {"anyOf":[{"$ref":"#/components/schemas/JobKind"},{"enum":["scratch_gguf", "scratch_checks", "scratch_locate_edit", "scratch_hgn_ablation", "scratch_hgn_checks", "scratch_indexed_hf", "weight_spectra", "search_ablation", "screen_ablation", "screen_hgn_ablation", "qwen4_ablation_screen", "heretic", "heretic_reproduce", "imported_direction"]}]},
           "host": {"anyOf": [{"$ref": "#/components/schemas/HostId"}, {"const": "auto"}], "description": "Concrete worker ID, or auto before assignment of a pool conversion."},
           "requested_host": {"const": "auto", "description": "Present if auto conversion routing was requested."},
           "pool_slot": {"type": "boolean"}, "state": {"$ref": "#/components/schemas/JobState"}, "progress": {"type": "string"},
@@ -3594,6 +3646,14 @@
         "type":"object","additionalProperties":false,"required":["name"],
         "properties":{"name":{"$ref":"#/components/schemas/EvaluationSetName"},"sha256":{"$ref":"#/components/schemas/Sha256","description":"Filled by the controller from the stored tune partition; never sent by clients."}}
       },
+      "RegisteredContrastReceipt":{
+        "type":"object","additionalProperties":false,"required":["name","sha256"],"properties":{
+          "name":{"$ref":"#/components/schemas/EvaluationSetName"},"sha256":{"$ref":"#/components/schemas/Sha256"},
+          "splits":{"type":"object","additionalProperties":false,"required":["train","held_out"],"properties":{
+            "train":{"type":"integer","minimum":2,"maximum":512},"held_out":{"type":"integer","minimum":2,"maximum":512}
+          }}
+        }
+      },
       "DirectionV2Export": {
         "type":"object","additionalProperties":false,"required":["id","version","model_id","manifest","npy_base64","bytes"],
         "description":"Export of a stored fitted direction as the v2 bundle that POST /api/admin/directions/import consumes.","properties":{"id":{"$ref":"#/components/schemas/Id"},"version":{"const":2},"model_id":{"$ref":"#/components/schemas/Id"},"manifest":{"$ref":"#/components/schemas/DirectionImportManifest"},"npy_base64":{"type":"string","description":"Base64 of the one-dimensional float32 .npy vector."},"bytes":{"type":"integer","minimum":0}}
@@ -3606,17 +3666,18 @@
           "layers":{"type":"array","description":"Layers in increasing order.","minItems":1,"maxItems":64,"uniqueItems":true,"items":{"$ref":"#/components/schemas/TraceLayer"}},
           "role":{"$ref":"#/components/schemas/DirectionRole"},
           "position":{"anyOf":[{"$ref":"#/components/schemas/TracePosition"},{"type":"null"}],"description":"Explicit zero-based token index including special tokens. Without position, GGUF uses the last user token and HGN uses the last part of the chat template."},
-          "last_k":{"type":"integer","minimum":1,"maximum":16,"description":"Average the last K positions up to the GGUF last user token or the HGN template end. Defaults to 1 when position is not set. Do not use with an explicit position."},
+          "last_k":{"type":"integer","minimum":1,"maximum":16,"description":"Average the last K positions up to the GGUF last user token or the HGN or Qwen4 template end. Defaults to 1. Do not use with an explicit position."},
+          "position_from_end":{"type":"integer","minimum":0,"maximum":15,"description":"Indexed Qwen4 MoE only. Capture one token, counted backwards from the end of the generation prompt (0 is the last token). Do not combine with position or last_k."},
           "registered":{"$ref":"#/components/schemas/RegisteredContrast","description":"Operator-registered evaluation set used as a contrast source. Send only the name; the controller pins the tune digest, so the final gate stays unreachable from fitting."}
         }
       },
       "BehaviorDirectionJob": {
-        "description":"Fit per-layer directions from a reviewed contrast set. Use a Library Qwen2 GGUF or supported HGN v2 checkpoint on its CPU worker. HGN supports l_out only.",
+        "description":"Fit per-layer directions from a reviewed contrast set. Use Library Qwen2 GGUF or HGN v2, or indexed Qwen4 MoE (Library or private scratch) on its CPU source worker. Qwen4 requires a registered contrast. HGN and Qwen4 support l_out only.",
         "allOf":[{"$ref":"#/components/schemas/JobRequestFields"},{"$ref":"#/components/schemas/DefaultInputHost"},{"$ref":"#/components/schemas/NoPrompt"}],
         "required":["input_ids","options"],
         "properties":{
           "kind":{"const":"behavior_direction"},
-          "input_ids":{"minItems":1,"maxItems":1,"x-brewery-input-kinds":[["gguf","hgn","hgn-v2"]]},
+          "input_ids":{"minItems":1,"maxItems":1,"x-brewery-input-kinds":[["gguf","hgn","hgn-v2","hf"]]},
           "options":{"$ref":"#/components/schemas/BehaviorDirectionOptions"}
         }
       },
@@ -4969,6 +5030,7 @@
           {"$ref": "#/components/schemas/ImportedDirectionResult"},
           {"$ref": "#/components/schemas/AblationSearchResult"},
           {"$ref": "#/components/schemas/HgnScreenResult"},
+          {"$ref": "#/components/schemas/Qwen4ScreenResult"},
           {"$ref": "#/components/schemas/QsaTrainResult"},
           {"type": "object", "not": {"anyOf": [
             {"$ref": "#/components/schemas/CompareResult"}, {"$ref": "#/components/schemas/ConversionResult"},
@@ -4976,11 +5038,33 @@
             {"$ref": "#/components/schemas/BenchmarkResult"}, {"$ref": "#/components/schemas/TransferResult"},
              {"$ref": "#/components/schemas/CacheCleanupResult"}, {"$ref": "#/components/schemas/WeightApplyResult"},
              {"$ref": "#/components/schemas/ImportedDirectionResult"},
-             {"required": ["kind"], "properties": {"kind": {"enum": ["hf_download", "exl3_layer", "trace", "weight_spectra", "quantization_damage", "screen_hgn_ablation", "qsa_train"]}}}
+             {"required": ["kind"], "properties": {"kind": {"enum": ["hf_download", "exl3_layer", "trace", "weight_spectra", "quantization_damage", "screen_hgn_ablation", "qwen4_ablation_screen", "qsa_train"]}}}
           ]}}
         ]
       },
       "ByteCount": {"type": "integer", "minimum": 0},
+      "Qwen4ScreenResult":{
+        "type":"object","required":["kind","schema_version","release_qualified","model_id","model_sha256","runtime","runtime_sha256","transformers_revision","executable_sha256","registered","direction_id","source_layer","marker_token","include_embeddings","embedding_mode","rows"],
+        "properties":{
+          "kind":{"const":"qwen4_ablation_screen"},"schema_version":{"const":2},"release_qualified":{"const":false},
+          "model_id":{"$ref":"#/components/schemas/Id"},"model_sha256":{"$ref":"#/components/schemas/Sha256"},
+          "runtime":{"const":"qwen4_moe"},"runtime_sha256":{"$ref":"#/components/schemas/Sha256"},
+          "transformers_revision":{"type":"string"},"executable_sha256":{"$ref":"#/components/schemas/Sha256"},
+          "registered":{"$ref":"#/components/schemas/RegisteredContrastReceipt"},"direction_id":{"$ref":"#/components/schemas/Id"},
+          "source_layer":{"$ref":"#/components/schemas/TraceLayer"},"marker_token":{"type":"integer","minimum":0,"maximum":262143},
+          "include_embeddings":{"type":"boolean"},"embedding_mode":{"$ref":"#/components/schemas/Qwen4EmbeddingMode"},
+          "rows":{"type":"array","minItems":2,"maxItems":5,"description":"Stock first (alpha null), then one row per alpha in request order.",
+            "items":{"type":"object","required":["alpha","positive","negative"],"properties":{
+              "alpha":{"anyOf":[{"type":"null"},{"$ref":"#/components/schemas/ProjectionAlpha"}]},
+              "positive":{"$ref":"#/components/schemas/Qwen4ScreenStats"},"negative":{"$ref":"#/components/schemas/Qwen4ScreenStats"}
+            }}}
+        }
+      },
+      "Qwen4ScreenStats":{"type":"object","required":["n","marker_top1","marker_rate","mean_p_marker","mean_kl_first"],"properties":{
+        "n":{"type":"integer","minimum":2,"maximum":512},"marker_top1":{"type":"integer","minimum":0,"maximum":512},
+        "marker_rate":{"type":"number","minimum":0,"maximum":1},"mean_p_marker":{"type":"number","minimum":0,"maximum":1},
+        "mean_kl_first":{"type":"number","minimum":0,"description":"Mean KL from stock to projected first-token distribution, in nats."}
+      }},
       "HgnScreenResult": {
         "type":"object",
         "required":["kind","schema_version","release_qualified","model_sha256","direction_id","targets","scores","pareto","selected"],
@@ -5054,6 +5138,9 @@
             "screen_effect_not_on_pareto_front", "screen_effect_not_confirmed_by_weight_edit", "screen_effect_confirmed_by_weight_edit"]}
         }
       },
+      "DirectionAnnotation":{"type":"object","additionalProperties":false,"required":["author","created_at_ms","text"],"properties":{
+        "author":{"type":"string"},"created_at_ms":{"type":"integer","minimum":0},"text":{"type":"string"}
+      }},
       "DirectionImportManifest": {
         "type":"object","additionalProperties":false,"required":["layer","model_sha256","npy_sha256","provenance"],
         "properties":{
@@ -5090,24 +5177,30 @@
       },
       "BehaviorDirectionResult": {
         "type":"object","required":["kind","schema_version","release_qualified","model_id","model_sha256","position","behavior","contrast_sha256","executable_sha256","fit"],
-        "oneOf":[{"required":["lanternfish_commit"]},{"required":["runtime","runtime_sha256","assets_sha256"],"properties":{"schema_version":{"const":2}}}],
+        "oneOf":[{"required":["lanternfish_commit"]},{"required":["runtime","runtime_sha256","assets_sha256"],"properties":{"schema_version":{"const":2},"runtime":{"const":"hgn_cpu"}}},
+          {"required":["runtime","runtime_sha256","transformers_revision","registered","fit_cohens_d"],"properties":{"schema_version":{"const":2},"runtime":{"const":"qwen4_moe"}}}],
         "if":{"properties":{"schema_version":{"const":2}}},
         "then":{"properties":{"fit":{"properties":{"layers":{"items":{"required":["held_out_cohens_d","mean_residual_norm"]}}}}}},
         "properties":{
           "kind":{"const":"behavior_direction"},"schema_version":{"enum":[1,2]},"release_qualified":{"const":false},
           "model_id":{"$ref":"#/components/schemas/Id"},"model_sha256":{"$ref":"#/components/schemas/Sha256"},
-          "position":{"type":["integer","null"]},"last_k":{"type":"integer","minimum":1,"maximum":16},"behavior":{"$ref":"#/components/schemas/DirectionBehavior"},
+          "position":{"type":["integer","null"]},"last_k":{"type":"integer","minimum":1,"maximum":16},
+          "position_from_end":{"type":"integer","minimum":0,"maximum":15},
+          "behavior":{"anyOf":[{"type":"null"},{"$ref":"#/components/schemas/DirectionBehavior"}]},
+          "registered":{"anyOf":[{"type":"null"},{"$ref":"#/components/schemas/RegisteredContrastReceipt"}]},
+          "transformers_revision":{"type":"string"},
+          "fit_cohens_d":{"type":"array","maxItems":64,"description":"Qwen4 training Cohen's d with population variance, in fitted layer order.","items":{"type":["number","null"]}},
           "contrast_sha256":{"$ref":"#/components/schemas/Sha256"},"lanternfish_commit":{"type":"string"},
-          "runtime":{"const":"hgn_cpu"},"runtime_sha256":{"$ref":"#/components/schemas/Sha256"},
+          "runtime":{"enum":["hgn_cpu","qwen4_moe"]},"runtime_sha256":{"$ref":"#/components/schemas/Sha256"},
           "assets_sha256":{"type":"object","required":["sidecar","config","tokenizer"],"additionalProperties":{"$ref":"#/components/schemas/Sha256"}},
           "executable_sha256":{"$ref":"#/components/schemas/Sha256"},
           "fit":{"type":"object","required":["role","train_pairs","held_out_pairs","selected_layer","layers"],"properties":{
-            "role":{"$ref":"#/components/schemas/DirectionRole"},"train_pairs":{"const":12},"held_out_pairs":{"const":8},
+            "role":{"$ref":"#/components/schemas/DirectionRole"},"train_pairs":{"type":"integer","minimum":1,"maximum":512},"held_out_pairs":{"type":"integer","minimum":1,"maximum":512},
             "selected_layer":{"type":["integer","null"],"description":"Layer with the highest positive held-out Cohen's d in version 2, or the highest positive raw margin in version 1. Null if none qualifies."},"layers":{"type":"array","items":{"type":"object",
               "required":["layer","norm","unit_vector","held_out_margin"],"properties":{
                 "layer":{"$ref":"#/components/schemas/TraceLayer"},"norm":{"type":"number","minimum":0},
                 "unit_vector":{"type":["array","null"],"items":{"type":"number"}},"held_out_margin":{"type":["number","null"]},
-                "held_out_cohens_d":{"type":["number","null"],"description":"Raw margin divided by the pooled within-class sample standard deviation of held-out projections. Null if undefined."},
+                "held_out_cohens_d":{"type":["number","null"],"description":"Raw margin divided by the pooled within-class standard deviation of held-out projections. Qwen4 uses population variance; other runtimes use sample variance. Null if undefined."},
                 "mean_residual_norm":{"type":"number","minimum":0,"description":"Mean L2 norm of l_out over both held-out classes and all captured positions, after stream sum but before normalization on HGN."},
                 "negative_mean":{"type":"array","minItems":1,"maxItems":16384,"items":{"type":"number"},"description":"Mean negative-class activation over training prompts. Required for projected ablation; older artifacts omit it."}
               }}}

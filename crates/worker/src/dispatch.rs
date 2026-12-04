@@ -313,6 +313,10 @@ impl InitialRelaySlots {
 }
 
 fn stage(cfg: &Config, action: &str, dest: &str, id: &str, job: Job) -> Wire<Reply> {
+    if job.inputs.first().is_some_and(|i| brewery_worker::qwen4_direction::job(&job.kind, &i.kind)) {
+        ensure_wire(action == "start" && job.inputs.len() == 1 && job.inputs[0].host == dest,
+            "Qwen4 direction jobs require an indexed HF input on the source worker")?;
+    }
     if job.kind == brewery_worker::imatrix::JOB {
         ensure_wire(
             action == "start" && job.inputs.iter().all(|input| input.host == dest),

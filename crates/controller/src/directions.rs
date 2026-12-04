@@ -2,7 +2,8 @@
 use crate::{App, domain::State as JobState, store::Store, web::ApiError};
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    extract::{Path, Query, State, rejection::JsonRejection},
+    http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -20,6 +21,7 @@ pub fn router() -> Router<Arc<App>> {
         .route("/directions/export", get(export))
         .route("/directions/{id}/versions/{version}", get(get_version))
         .route("/admin/directions/import", post(import::upload))
+        .route("/admin/directions/{id}/versions/{version}/annotations", post(annotate))
 }
 
 async fn list(State(app): State<Arc<App>>) -> Result<Json<Value>, ApiError> {
@@ -55,11 +57,43 @@ async fn get_version(
             ));
         }
     };
-    let mut response = json!({"id":id, "version":version, "direction":result});
+    let annotations = store.direction_annotations(&id, version).map_err(ApiError::storage)?;
+    let mut response = json!({"id":id, "version":version, "direction":result, "annotations":annotations});
     if let Some(reference) = reference {
         response["reference"] = reference;
     }
     Ok(Json(response))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Annotation {
+    text: String,
+}
+
+async fn annotate(
+    State(app): State<Arc<App>>,
+    Path((id, version)): Path<(String, u32)>,
+    headers: HeaderMap,
+    body: Result<Json<Annotation>, JsonRejection>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let author = app
+        .direction_operator
+        .as_ref()
+        .and_then(|op| op.authenticate(&headers))
+        .ok_or_else(|| {
+            ApiError(StatusCode::FORBIDDEN, "direction annotations require operator credentials".into())
+        })?;
+    let Json(note) = body.map_err(|_| ApiError::bad("expected a direction annotation"))?;
+    let text = note.text.trim();
+    if text.is_empty() || text.len() > 2048 || text.contains('\0') {
+        return Err(ApiError::bad("annotation text must contain 1 to 2048 bytes"));
+    }
+    let store = app.store.lock().map_err(ApiError::storage)?;
+    load(&store, &id, version)?;
+    let entry = json!({"author":author,"created_at_ms":crate::domain::now(),"text":text});
+    store.append_direction_annotation(&id, version, &entry).map_err(ApiError::storage)?;
+    Ok((StatusCode::CREATED, Json(entry)))
 }
 
 fn compare_reference(
@@ -124,11 +158,14 @@ pub(crate) fn artifact(
 ) -> Result<Value, ApiError> {
     let mut result = load(store, id, version)?;
     if let Some(layer) = layer {
-        let row = result["fit"]["layers"]
+        let (index, row) = result["fit"]["layers"]
             .as_array()
-            .and_then(|rows| rows.iter().find(|row| row["layer"] == layer))
+            .and_then(|rows| rows.iter().enumerate().find(|(_, row)| row["layer"] == layer))
             .ok_or_else(|| ApiError::not_found("direction layer"))?;
         result["fit"]["layers"] = json!([row]);
+        if let Some(scores) = result.get_mut("fit_cohens_d") {
+            *scores = json!([scores[index]]);
+        }
     }
     Ok(result)
 }
@@ -233,7 +270,8 @@ async fn export(
         npy.extend_from_slice(&value.to_le_bytes());
     }
     let npy_sha256 = format!("{:x}", Sha256::digest(&npy));
-    let position = result["position"].as_i64().map(|v| v as i32);
+    let position = result["position"].as_i64().map(|v| v as i32)
+        .or_else(|| result["position_from_end"].as_u64().map(|p| -1 - p as i32));
     let manifest = json!({
         "layer": layer,
         "position": position,

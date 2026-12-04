@@ -58,6 +58,7 @@
 | `getJob` | `get_job` |
 | `listDirections` | `list_directions` |
 | `importDirection` | Excluded: Operator verifies and imports external directions. |
+| `appendDirectionAnnotation` | Excluded: Operator records append-only direction notes. Use `get_direction` to read notes. |
 | `exportDirection` | `export_direction` |
 | `getDirection` | `get_direction` |
 | `getTraceManifest` | `read_trace` |

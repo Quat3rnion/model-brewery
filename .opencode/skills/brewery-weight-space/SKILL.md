@@ -77,6 +77,11 @@ REST. Keep secrets out of goals, tool arguments, and outputs.
 
 ## Choose a method
 
+For indexed Qwen4 MoE, follow
+[Fit and screen indexed Qwen4 directions](../../../OPERATOR.md#fit-and-screen-indexed-qwen4-directions).
+Use `weight_edit` to screen a plain, flat edit. Report `ple_output_reference`
+as a proxy, not a prediction of edited weights.
+
 | Goal | Method |
 | --- | --- |
 | Change known weights | `apply_edit` for SafeTensors slices, low-rank updates, or projection removal. See [Scratch weight revisions](../../../OPERATOR.md#scratch-weight-revisions). |

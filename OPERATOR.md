@@ -2179,6 +2179,13 @@ Cosine comparisons that include an import require two version 2 artifacts
 with the same checkpoint hash. Import does not fit, score, or screen the
 vector. Only the REST operator client can import it.
 
+To add a correction without changing an artifact, send a JSON body such as
+`{"text":"Corrected fit Cohen d: 7.1; screen Cohen d: 8.2."}` to
+`POST /api/admin/directions/{id}/versions/{version}/annotations`. Use the
+same bearer header as for import. The response gives the author, controller
+time, and text. `get_direction` shows the notes in append order next to the
+unchanged artifact. The tool does not append notes. Do not put secrets in notes.
+
 Use `ablate_direction` with the returned ID, version 2, the manifest layer,
 and the `plain` variant. HGN uses the pinned Library root. SafeTensors must
 match the exact parent bytes, or the exact parent tree for indexed HF.
@@ -3029,12 +3036,18 @@ SHA-256. Include nested assets. The worker skips only the root
 `__pycache__/` and `.cache/huggingface/` directories. Do not include other
 files or symbolic links.
 
-Import a v2 direction for the exact tree. Call `ablate_direction` with the
+Fit or import a v2 direction for the exact tree. Call `ablate_direction` with the
 same tree hash and `plain`. The worker applies the layer kernel and alpha to
 the BF16 attention output, shared expert down projection, and fused expert
 down projection. It edits each fused expert independently along the hidden
 output axis. To select the first MTP layer, use the decoder layer count as
-its target index. The editor does not change embeddings.
+its target index. To also edit embeddings, set `include_embeddings: true`.
+The editor projects each row of the untied `embed_tokens.weight` with alpha.
+For selected decoder layers with PLE, it projects the output axis of
+`ple.value_proj.weight` with that layer's effective weight. PLE has gates
+and nonlinear depthwise convolution after `value_proj`. The edit removes
+the direction from the input to these stages, not from the final PLE output.
+The hashed n-gram tables are not changed.
 
 The worker reflinks or hardlinks unchanged files. The source and worker
 storage must support this. Keep the Library source immutable. Scratch
@@ -3046,6 +3059,100 @@ parent pin. Restore does not change the child.
 Indexed HF stays private. Brewery does not convert, check, or publish this
 scratch format. Discard hides the revision in the controller and retains the
 worker files for audit.
+
+#### Fit and screen indexed Qwen4 directions
+
+Use the CPU runtime on Frame at `/arboretum/qwen4-35b-a3b/runtime`. Its
+`uv.lock` must have SHA-256
+`824aa16281063599ce1372b49c6467a5491f734f0a0e4421320fe2b32f070874`.
+Follow the runtime README to verify the Transformers archive and install with
+`uv sync --locked --no-dev`. Use an operator-owned runtime directory.
+The engine runs Python offline in a network namespace (`unshare -Urn`).
+The stock tokenizer code runs only after all four reviewed tokenizer hashes
+match. The worker links verified files into a private staging directory.
+Keep the source immutable. If worker state is on a different filesystem
+from the checkpoint, set `BREWERY_QWEN4_DIRECTION_STAGING` in `engine_env`
+to a mode 700 worker-owned directory on the checkpoint filesystem and
+outside the approved source roots. A remote editor uses its existing
+`indexed_scratch_root` by default, if set.
+
+Prepare the contrast on Frame from the four reviewed files. This command
+checks the source hashes, keeps the original row order, and refuses overlap.
+It does not read the final-gate data. Keep the cache private.
+
+```sh
+D=/arboretum/qwen4-35b-a3b
+C=/arboretum/brewery-qwen4-direction-cache
+umask 077
+mkdir -p "$C"
+python3 -B tools/qwen4_contrast_cache.py "$D/fit" "$C/cache" > "$C/register.json"
+```
+
+Check that `contrast_only.tune_sha256` in `register.json` is
+`dc17c9f87ad92008019d5e1e0b43655ed2c0bda6be79ab6929f819a94845d2fd`.
+Send the file to `POST /api/admin/evaluation-sets` with the evaluation
+operator bearer header. Copy only `register.json` to the controller if it is
+not on Frame. The prompt text stays in the worker cache. The `201` response
+identifies `qwen4-direction-frame-v1` with 256 fit pairs and 64 screen pairs
+(320 total in `sizes.tune`), and no final gate.
+
+```sh
+curl --fail-with-body --header @evaluation-operator-header.txt \
+  --header 'Content-Type: application/json' --data-binary @register.json \
+  "$BREWERY_URL/api/admin/evaluation-sets"
+```
+
+Set `BREWERY_QWEN4_DIRECTION_RUNTIME` and
+`BREWERY_REGISTERED_EVALUATION_CACHE` in the source worker's `engine_env`
+to the absolute runtime and cache paths. Keep the cache outside all
+approved source roots. Set `BREWERY_CPU_THREADS` to the
+approved thread count. For private scratch input, make these settings on
+the remote editor worker for the revision's editor generation as well.
+Enable `qwen4_direction` in the controller source host's capabilities only
+after the worker configuration is ready. Keep this capability off pool hosts.
+
+1. Call `compute_direction` with one Library `hf` ID or private indexed
+   scratch ID. Supply the exact `model_sha256`, increasing `layers`,
+   `"role":"l_out"`, and `"registered":{"name":"qwen4-direction-frame-v1"}`. Set
+   `last_k` to 1 through 16 to average the final positions of the generation
+   prompt. To select one token, use `position_from_end` instead (0 is the
+   last token). The runtime sums the hyper-connection streams first. It
+   fits the positive mean minus the negative mean, then scores the unit
+   vector on the separate screen rows. Qwen4 Cohen's d uses population
+   variance to match the reference. `fit_cohens_d` follows the layer order.
+2. Call `search_ablation` for the same input ID and `sha256`. Set `qwen4:
+   true`, `direction_id`, `source_layer`, and `marker_token` (40 for the
+   reviewed Frame screen). Set up to four `alphas` in (0,4]; the default is
+   `[1,2]`. The screen tests all decoder mixer and MoE outputs, first with
+   stock weights and then with each alpha. It gives top-1 count and rate,
+   mean marker probability, and first-token KL(stock to projected) in nats
+   for both classes. It does not run MTP, generate text, or save a child.
+3. With `include_embeddings: true`, the default `weight_edit` mode also
+   hooks `embed_tokens` and `ple.value_proj`. It predicts a plain, flat edit
+   over all decoder layers, up to BF16 rounding. `ple_output_reference`
+   instead hooks each stream of the full PLE output. It is a reference
+   proxy that no stock weight edit can reproduce. The receipt records the
+   mode. Leave embeddings off for comparison with `screen-r3-noembed.json`.
+   These probe metrics do not qualify a release.
+
+After Frame is idle, reserve its full-model memory window. On Frame, with
+an isolated controller, the pinned Library model, and the registered cache
+above, run the parity check. Set `BREWERY_CPU_THREADS=30` in that worker
+configuration to match the reference. Keep the production controller unchanged.
+
+```sh
+D=/arboretum/qwen4-35b-a3b
+"$D/runtime/.venv/bin/python" -B qualification/qwen4_direction_parity.py \
+  --port "$ISOLATED_PORT" --model-id "$MODEL_ID" --model-sha256 "$TREE_SHA256" \
+  --reference "$D/fit"
+```
+
+The check compares L12 at the last token and L13 four tokens from the end
+to `dir/directions.json`, the saved vectors, and both no-embedding screen
+grids. `--all-positions` also checks all layers at the four individual
+positions and their mean; it repeats the full capture for each fit.
+Each job has a six-hour limit. If a job fails, read its worker log before
+you run it again.
 
 ### Review and approve
 

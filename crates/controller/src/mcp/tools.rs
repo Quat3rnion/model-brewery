@@ -356,10 +356,10 @@ impl Server {
                     "Compare pinned Library BF16 and quantized GGUFs on the same worker. Choose target_logit for logit drift or corpus_nll for mean next-token loss on all W4 held-out lines. Read the damage map after the job finishes. The job does not apply its recipe proposal."
                 }
                 "compute_direction" => {
-                    "Queue CPU behavior directions for one pinned Library Qwen2 GGUF or supported HGN v2 checkpoint. Use a reviewed contrast or one operator-registered evaluation set (registered name only; the controller pins the tune digest) and optional last_k to fit the last K positions. HGN requires l_out. Poll with get_job. Read version 2 with get_direction."
+                    "Queue CPU behavior directions for Library Qwen2 GGUF or HGN v2, or indexed Qwen4 MoE (Library or scratch). Use a reviewed contrast or an operator-registered set by name. Qwen4 requires a registered set and l_out; last_k averages the final K tokens and position_from_end selects one offset. HGN requires l_out. Poll with get_job. Read version 2 with get_direction."
                 }
                 "get_direction" => {
-                    "Read an immutable direction artifact, including operator provenance for imports. For cosine, give reference_id and reference_layer. Two fitted directions must use the same HGN checkpoint and behavior. If either is imported, both must be version 2 and use the same checkpoint hash. Imports have no measured separation scores."
+                    "Read an immutable direction artifact, its append-only operator notes, and import provenance if present. For cosine, give reference_id and reference_layer. Two fitted directions must use the same HGN checkpoint and behavior. If either is imported, both must be version 2 and use the same checkpoint hash. Imports have no measured separation scores."
                 }
                 "export_direction" => {
                     schema["properties"]["id"]["description"] =
@@ -370,7 +370,7 @@ impl Server {
                     "Save trace rules from a Brewery-fitted direction version. Project out its activation component or subtract a scaled unit vector. Pass the saved ID and version to start_trace."
                 }
                 "ablate_direction" => {
-                    "Apply a version 2 direction to the exact parent hash. Use plain for operator imports. Indexed HF Qwen4 MoE requires an import for the exact HF tree; it queues an edit on the source editor. For HGN, use a direction for the pinned Library root, plain, flat, and alpha 1. Poll get_job for scratch_id when a job is queued. HGN scratch cannot be published. Indexed HF scratch cannot be published."
+                    "Apply a version 2 direction to the exact parent hash. Use plain for operator imports. Indexed Qwen4 MoE accepts a fitted or imported direction and optionally include_embeddings. For HGN, use a direction for the pinned Library root, plain, flat, and alpha 1. Poll get_job for scratch_id when a job is queued. HGN scratch cannot be published. Indexed HF scratch cannot be published."
                 }
                 "create_scratch" => {
                     "Copy a pinned standalone SafeTensors checkpoint on a local editor. For indexed HF on an enabled remote editor, pass the exact tree SHA-256 and poll the returned job for scratch_id. Neither form changes the parent."
@@ -379,7 +379,7 @@ impl Server {
                     "Apply selected tensor operations to a private SafeTensors scratch child. For native HGN projection, use ablate_direction."
                 }
                 "search_ablation" => {
-                    "Screen reviewed slop or sycophancy fits on exact GGUF bytes, or also response_length on HGN. Set alphas in (0,4] and compare a last_k_direction_id with a single-position fit. For a registered contrast pass registered with a first-token marker and optional marker_tokens; the direction must carry the same registered fit. GGUF needs disjoint confirmation pins and checks selected children. HGN accepts second_source_layer for rank two and returns scores and a Pareto front only. HGN response_length is a first-token continuation proxy, not generated length. Read the receipt with get_job."
+                    "Screen reviewed directions. For indexed Qwen4 MoE set qwen4 to true and supply source_layer and marker_token; the forward screen uses the fitted holdout and returns marker rate and KL. The usual weight_edit mode predicts plain flat projection, including optional embeddings. ple_output_reference is a proxy. GGUF uses disjoint confirmation pins and checks selected children. HGN accepts rank two and returns scores and a Pareto front only. Read the receipt with get_job."
                 }
                 "run_heretic" => {
                     "Queue an offline Heretic GPU job on the original Library SafeTensors parent, not its scratch copy. Read get_job for scratch_id and get_scratch for the journal. Convert the byte-identical baseline and imported child with the same assets, then call run_checks."

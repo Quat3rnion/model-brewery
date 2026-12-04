@@ -12,7 +12,7 @@ impl Store {
     pub(crate) fn insert_evaluation_set(&self, row: &Record) -> Result<bool> {
         Ok(self.conn.execute(
             "INSERT INTO evaluation_sets(name, body) VALUES(?1, ?2) ON CONFLICT(name) DO NOTHING",
-            params![row.spec.name, encode(row)?],
+            params![row.name(), encode(row)?],
         )? == 1)
     }
 

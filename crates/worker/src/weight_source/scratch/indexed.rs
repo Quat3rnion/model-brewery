@@ -20,6 +20,7 @@ pub const PRIVATE: &str = "brewery-private-hf-scratch";
 pub const GGUF_SOURCE: &str = "indexed_scratch_gguf_source";
 const DELTA: &str = "indexed-delta.bin";
 const MAX_TILE: usize = 32 << 20;
+const EMBEDDING: &str = "model.language_model.embed_tokens.weight";
 
 pub fn private_path(path: &Path) -> bool {
     path.components().any(|part| part.as_os_str() == PRIVATE)
@@ -30,6 +31,8 @@ pub fn private_path(path: &Path) -> bool {
 pub struct Edit {
     pub direction: Vec<f32>,
     pub settings: ablation::Settings,
+    #[serde(default)]
+    pub include_embeddings: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -133,6 +136,8 @@ impl Report {
 struct Config {
     model_type: String,
     text_config: TextConfig,
+    #[serde(default)]
+    tie_word_embeddings: bool,
 }
 
 #[derive(Deserialize)]
@@ -143,11 +148,16 @@ struct TextConfig {
     layer_types: Vec<String>,
     #[serde(default)]
     mtp_num_hidden_layers: usize,
+    #[serde(default)]
+    ple_layer_ids: Vec<usize>,
+    #[serde(default)]
+    tie_word_embeddings: bool,
 }
 
 fn writers<'a>(
     model: &mut Checkpoint,
     plan: &'a ablation::Plan,
+    include_embeddings: bool,
 ) -> Result<BTreeMap<String, &'a ablation::Layer>> {
     let number = model
         .manifest
@@ -167,6 +177,21 @@ fn writers<'a>(
         "indexed directional edits require a Qwen4 MoE checkpoint"
     );
     let mut writers = BTreeMap::new();
+    if include_embeddings {
+        let first = plan.layers().next().context("empty projection plan")?.1;
+        let embedding = model.entries.get(EMBEDDING).context("missing token embedding")?;
+        ensure!(
+            text.ple_layer_ids.iter().all(|id| (1..=text.num_hidden_layers).contains(id)),
+            "invalid one-based Qwen4 PLE layer IDs"
+        );
+        ensure!(
+            !config.tie_word_embeddings && !text.tie_word_embeddings
+                && embedding.dtype == "BF16"
+                && matches!(embedding.shape.as_slice(), [rows, width] if *rows > 0 && *width == text.hidden_size),
+            "expected an untied BF16 token embedding of the model width"
+        );
+        writers.insert(EMBEDDING.into(), first);
+    }
     for (number, layer) in plan.layers() {
         ensure!(
             text.hidden_size == layer.hidden_size() as u64,
@@ -175,7 +200,7 @@ fn writers<'a>(
         let (prefix, attention) = if let Some(kind) = text.layer_types.get(number) {
             let stem = match kind.as_str() {
                 "linear_attention" => "linear_attn.out_proj",
-                "full_attention" => "self_attn.o_proj",
+                "full_attention" | "indexed_attention" => "self_attn.o_proj",
                 _ => anyhow::bail!("unsupported Qwen4 attention layout"),
             };
             (format!("model.language_model.layers.{number}"), stem)
@@ -187,11 +212,16 @@ fn writers<'a>(
             );
             (format!("mtp.layers.{mtp}"), "self_attn.o_proj")
         };
-        for (stem, fused) in [
+        let mut stems = vec![
             (attention, false),
             ("mlp.shared_expert.down_proj", false),
             ("mlp.experts.down_proj", true),
-        ] {
+        ];
+        // Qwen4 stores one-based PLE layer IDs in config.json.
+        if include_embeddings && number < text.num_hidden_layers && text.ple_layer_ids.contains(&(number + 1)) {
+            stems.push(("ple.value_proj", false));
+        }
+        for (stem, fused) in stems {
             let stem = format!("{prefix}.{stem}");
             ensure!(
                 !model.entries.contains_key(&format!("{stem}.bias")),
@@ -215,7 +245,7 @@ fn writers<'a>(
                 entry.dtype == "BF16"
                     && rows == text.hidden_size
                     && cols > 0
-                    && rows * cols <= (MAX_TILE / 2) as u64,
+                    && rows.checked_mul(cols).is_some_and(|n| n <= (MAX_TILE / 2) as u64),
                 "expected a bounded BF16 output matrix for {name}"
             );
             writers.insert(name, layer);
@@ -237,9 +267,9 @@ pub fn build(
         ("scratch", source, INDEXED, Some(&request.parent_sha256)),
         &mut check,
     )?;
-    let writers = plan
-        .as_ref()
-        .map(|plan| writers(&mut model, plan))
+    let writers = plan.as_ref()
+        .zip(request.edit.as_ref())
+        .map(|(plan, edit)| writers(&mut model, plan, edit.include_embeddings))
         .transpose()?
         .unwrap_or_default();
     ensure!(request.revert == undo.is_some(), "missing indexed delta");
@@ -343,7 +373,9 @@ pub fn build(
         let [.., rows, cols] = t.shape.as_slice() else {
             anyhow::bail!("invalid BF16 delta matrix");
         };
-        let matrix = rows
+        let embedding = info.name == EMBEDDING;
+        let row_group = if embedding { 1 } else { *rows };
+        let matrix = row_group
             .checked_mul(*cols)
             .and_then(|n| n.checked_mul(2))
             .filter(|n| (1..=MAX_TILE as u64).contains(n))
@@ -356,14 +388,17 @@ pub fn build(
             .get_mut(&t.file)
             .context("changed shard was not copied")?;
         let source = &mut model.files[t.file].0;
-        tile.resize(matrix, 0);
-        for at in (0..t.bytes).step_by(matrix) {
+        let step = if embedding { MAX_TILE / matrix * matrix } else { matrix };
+        for at in (0..t.bytes).step_by(step) {
+            tile.resize((t.bytes - at).min(step as u64) as usize, 0);
             check()?;
             source.seek(SeekFrom::Start(t.offset + at))?;
             source.read_exact(&mut tile)?;
             delta.write_all(&tile)?;
             if let Some(undo) = undo_file.as_mut() {
                 undo.read_exact(&mut tile)?;
+            } else if embedding {
+                writers[&info.name].apply_embedding_rows(request.edit.as_ref().unwrap().settings.alpha, &mut tile)?;
             } else {
                 writers[&info.name].apply_matrix(
                     &t.dtype,
@@ -438,7 +473,7 @@ fn reflink(source: &File, output: &File) -> bool {
     unsafe { libc::ioctl(output.as_raw_fd(), 0x4004_9409, source.as_raw_fd()) == 0 }
 }
 
-fn link(source: &File, output: &Path) -> Result<()> {
+pub(crate) fn link(source: &File, output: &Path) -> Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
     let src = CString::new(format!("/proc/self/fd/{}", source.as_raw_fd()))?;
     let dst = CString::new(output.as_os_str().as_bytes())?;

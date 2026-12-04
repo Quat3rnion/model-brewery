@@ -164,6 +164,20 @@ impl Dispatcher {
                 if job.kind == brewery_worker::weight_source::scratch::indexed::JOB {
                     return crate::scratch::indexed::wire(envelope);
                 }
+                if !envelope.scratch_pins.is_empty()
+                    && matches!(envelope.inputs.as_slice(), [i] if brewery_worker::qwen4_direction::job(&job.kind, &i.kind))
+                {
+                    let mut wire = serde_json::to_value(envelope)?;
+                    wire.as_object_mut().unwrap().remove("scratch_pins");
+                    let source = &envelope.inputs[0];
+                    if let Some(pin) = envelope.scratch_pins.get(&source.path) {
+                        wire["inputs"][0][brewery_worker::qwen4_direction::SCRATCH_PIN] = serde_json::json!(pin);
+                    }
+                    if !job.dispatch_resources.is_empty() {
+                        wire["resources"] = serde_json::to_value(job.dispatch_resources)?;
+                    }
+                    return Ok(serde_json::to_vec(&wire)?);
+                }
                 if job.remote_editor.is_some()
                     && !envelope.scratch_pins.is_empty()
                     && job.format == crate::gguf::Format::Gguf

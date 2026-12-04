@@ -1,0 +1,167 @@
+use crate::{Job, file_digest, progress::Progress};
+use anyhow::{Context, Result, ensure};
+use brewery_worker::{behavior_direction as direction, qwen4_direction as qwen, scratch_eval};
+use serde_json::{Value, json};
+use std::{
+    env, fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+const SCRIPT: &str = include_str!("qwen4_direction.py");
+
+pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
+    let [source] = job.inputs.as_slice() else {
+        anyhow::bail!("Qwen4 direction needs one direct indexed HF source");
+    };
+    ensure!(
+        job.prompt.is_none() && source.kind == "hf",
+        "expected indexed HF without an inline prompt"
+    );
+    let sha = qwen::model_sha256(&job.options)?;
+    ensure!(
+        source.sha256.as_deref() == Some(sha),
+        "Qwen4 input pin mismatch"
+    );
+    let id = source.id.as_deref().context("Qwen4 input ID missing")?;
+    let fit = (job.kind == direction::JOB)
+        .then(|| direction::Request::parse(&job.options))
+        .transpose()?;
+    let screen = (job.kind == qwen::SCREEN)
+        .then(|| qwen::Screen::parse(&job.options))
+        .transpose()?;
+    if let Some(fit) = &fit {
+        fit.check_input_kind("hf")?;
+    }
+    let registered = fit
+        .as_ref()
+        .and_then(|r| r.registered.as_ref())
+        .or_else(|| screen.as_ref().map(|r| &r.registered))
+        .context("Qwen4 direction needs a registered contrast")?;
+    let cache = PathBuf::from(
+        env::var_os(scratch_eval::registered::CACHE)
+            .context("registered contrast cache is not configured")?,
+    );
+    ensure!(
+        cache.is_absolute(),
+        "registered contrast cache must be absolute"
+    );
+    let pairs = registered.load(&cache)?;
+    let held_out = pairs
+        .iter()
+        .filter(|p| p.split == direction::Split::HeldOut)
+        .count();
+    ensure!(
+        held_out >= 2
+            && fit.as_ref().is_none_or(|_| pairs.len() - held_out >= 2)
+            && screen.as_ref().is_none_or(|s| s.held_out_pairs == held_out),
+        "Qwen4 contrast needs at least two pairs in each split and the original screen count"
+    );
+
+    let runtime = PathBuf::from(
+        env::var_os(qwen::RUNTIME_ENV).context("Qwen4 direction runtime is not configured")?,
+    );
+    ensure!(runtime.is_absolute(), "Qwen4 runtime must be absolute");
+    let (lock, stamp) = file_digest(&runtime.join("uv.lock"), "uv.lock".into())?;
+    ensure!(
+        lock.sha256 == qwen::RUNTIME_SHA256,
+        "Qwen4 runtime lock SHA-256 mismatch"
+    );
+    let archive = runtime.join(qwen::TRANSFORMERS_ARCHIVE);
+    let (package, archive_stamp) = file_digest(&archive, "transformers archive".into())?;
+    ensure!(
+        package.sha256 == qwen::TRANSFORMERS_ARCHIVE_SHA256,
+        "Qwen4 Transformers archive SHA-256 mismatch"
+    );
+    let python = runtime.join(".venv/bin/python");
+    let binary = python
+        .canonicalize()
+        .context("Qwen4 Python is not installed")?;
+    let (executable, python_stamp) = file_digest(&binary, "python".into())?;
+    let work = tempfile::Builder::new()
+        .prefix(".qwen4-direction-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(cwd)?;
+    let staged = env::var_os(qwen::STAGE_ENV)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| work.path().to_owned())
+        .join("checkpoint");
+    let input = work.path().join("request.json");
+    let script = work.path().join("direction.py");
+    let mode = if fit.is_some() { "fit" } else { "screen" };
+    let rows: Vec<_> = pairs
+        .iter()
+        .filter(|p| mode == "fit" || p.split == direction::Split::HeldOut)
+        .collect();
+    fs::write(
+        &input,
+        serde_json::to_vec(&json!({"rows":rows, "options":job.options}))?,
+    )?;
+    fs::write(&script, SCRIPT)?;
+    let mut command = Command::new("/usr/bin/unshare");
+    command
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", work.path())
+        .env("HF_HOME", work.path().join("hf"))
+        .env("HF_HUB_OFFLINE", "1")
+        .env("TRANSFORMERS_OFFLINE", "1")
+        .env("TIKTOKEN_CACHE_DIR", work.path().join("tiktoken"))
+        .env("TMPDIR", work.path())
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .env("HIP_VISIBLE_DEVICES", "")
+        .env("ROCR_VISIBLE_DEVICES", "")
+        .env("TOKENIZERS_PARALLELISM", "false")
+        .args(["-Urn", "--"])
+        .arg(python)
+        .args(["-I", "-B"])
+        .arg(script)
+        .arg(mode)
+        .arg(&staged)
+        .arg(input)
+        .arg(crate::child_threads(None)?.to_string())
+        .stdin(Stdio::null())
+        .current_dir(work.path());
+    crate::child_budget(&mut command, crate::child_threads(None)?);
+    let mut phase = progress.start("verify_input", "items", Some(1));
+    let mut result = qwen::with_checkpoint(&source.path, sha, &staged, || {
+        phase.advance(1);
+        phase.finish();
+        let (result, _) = crate::native_json_admitted(
+            &mut command,
+            &cwd.join("qwen4-direction.log"),
+            None,
+            Some((progress, "trace_prompts")),
+        )?;
+        Ok(result)
+    })?;
+    stamp.check(&runtime.join("uv.lock"))?;
+    archive_stamp.check(&archive)?;
+    python_stamp.check(&binary)?;
+    let fields = json!({
+        "kind":job.kind, "schema_version":direction::VERSION, "release_qualified":false,
+        "model_id":id, "model_sha256":sha, "runtime":qwen::RUNTIME,
+        "runtime_sha256":qwen::RUNTIME_SHA256, "transformers_revision":qwen::TRANSFORMERS_REVISION,
+        "executable_sha256":executable.sha256, "registered":registered,
+    });
+    result
+        .as_object_mut()
+        .context("missing Qwen4 result")?
+        .extend(fields.as_object().unwrap().clone());
+    if let Some(fit) = &fit {
+        result["behavior"] = Value::Null;
+        result["position"] = Value::Null;
+        result["contrast_sha256"] = json!(&registered.sha256);
+        if let Some(from_end) = fit.position_from_end {
+            result["position_from_end"] = json!(from_end);
+        } else {
+            result["last_k"] = json!(fit.last_k.unwrap_or(1));
+        }
+        fit.verify_result(&result, id, sha, "hf")?;
+    }
+    if let Some(screen) = screen {
+        screen.verify(&result, id)?;
+    }
+    Ok(result)
+}

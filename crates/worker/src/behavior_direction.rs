@@ -46,13 +46,27 @@ pub struct Registered {
     pub name: String,
     #[serde(default)]
     pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub splits: Option<SplitCounts>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SplitCounts {
+    pub train: usize,
+    pub held_out: usize,
 }
 
 impl Registered {
     pub fn check(&self) -> Result<()> {
         ensure!(
             crate::scratch_eval::registered::name_valid(&self.name)
-                && crate::is_digest(&self.sha256),
+                && crate::is_digest(&self.sha256)
+                && self.splits.as_ref().is_none_or(|n| {
+                    (2..=MAX_REGISTERED_ROWS).contains(&n.train)
+                        && (2..=MAX_REGISTERED_ROWS).contains(&n.held_out)
+                        && n.train + n.held_out <= MAX_REGISTERED_ROWS
+                }),
             "invalid registered contrast reference"
         );
         Ok(())
@@ -71,6 +85,8 @@ pub struct Request {
     pub role: Role,
     pub position: Option<usize>,
     pub last_k: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_from_end: Option<usize>,
 }
 
 fn l_out() -> Role {
@@ -87,7 +103,8 @@ impl Request {
                 && *r.layers.last().unwrap() < 4096
                 && r.position.is_none_or(|p| p < 4096)
                 && r.last_k
-                    .is_none_or(|k| (1..=MAX_LAST_K).contains(&k) && r.position.is_none()),
+                    .is_none_or(|k| (1..=MAX_LAST_K).contains(&k) && r.position.is_none())
+                && r.position_from_end.is_none_or(|p| p < MAX_LAST_K && r.position.is_none() && r.last_k.is_none()),
             "invalid direction revision, contrast source, layer selection or token position"
         );
         if let Some(registered) = &r.registered {
@@ -114,7 +131,7 @@ impl Request {
 
     pub fn load_pairs(&self, cache: &Path) -> Result<Vec<Pair>> {
         match &self.registered {
-            Some(registered) => load_registered(cache, &registered.name, &registered.sha256),
+            Some(registered) => registered.load(cache),
             None => {
                 let behavior = self.behavior.expect("parse checked the contrast source");
                 load_pairs(cache, behavior, behavior.contrast_sha256())
@@ -123,13 +140,19 @@ impl Request {
     }
 
     pub fn check_input_kind(&self, kind: &str) -> Result<()> {
+        ensure!(kind == "hf" || self.position_from_end.is_none(), "position_from_end requires indexed Qwen4 MoE");
+        ensure!(kind == "hf" || self.registered.as_ref().is_none_or(|r| r.splits.is_none()),
+            "local contrast-only sets require indexed Qwen4 MoE");
         match kind {
             "gguf" => (),
             kind if trace::is_hgn(kind) => ensure!(
                 self.role == Role::LOut && self.position.is_none_or(|pos| pos < 512),
                 "HGN directions require l_out and a position below 512"
             ),
-            _ => anyhow::bail!("direction needs a Library GGUF or HGN checkpoint"),
+            "hf" => ensure!(self.role == Role::LOut && self.position.is_none()
+                && self.registered.as_ref().is_some_and(|r| r.splits.is_some()),
+                "indexed Qwen4 MoE fits require l_out, a registered contrast, and a relative position"),
+            _ => anyhow::bail!("direction needs GGUF, HGN or indexed Qwen4 MoE"),
         }
         Ok(())
     }
@@ -200,6 +223,7 @@ impl Request {
     ) -> Result<()> {
         self.check_input_kind(kind)?;
         let hgn = trace::is_hgn(kind);
+        let qwen4 = kind == "hf";
         ensure!(
             matches!(version, 1 | VERSION)
                 && !model_id.is_empty()
@@ -213,7 +237,10 @@ impl Request {
                 && result["behavior"] == serde_json::to_value(self.behavior)?
                 && result["contrast_sha256"] == self.pin()
                 && result["position"] == serde_json::to_value(self.position)?
-                && (if hgn && self.position.is_none() {
+                && result["position_from_end"] == json!(self.position_from_end)
+                && (if qwen4 && self.position_from_end.is_some() {
+                    result.get("last_k").is_none()
+                } else if (hgn || qwen4) && self.position.is_none() {
                     result["last_k"] == self.last_k.unwrap_or(1)
                 } else if let Some(k) = self.last_k {
                     result["last_k"] == k
@@ -223,16 +250,18 @@ impl Request {
                 && (current_runtime(result, kind)
                     || if hgn {
                         ORIGINAL_HGN_PINS.iter().any(|pin| hgn_runtime(result, pin))
-                    } else {
+                    } else if !qwen4 {
                         original_runtime(result)
+                    } else {
+                        false
                     })
-                && (!hgn || version == VERSION),
+                && (!(hgn || qwen4) || version == VERSION),
             "direction result does not match the model, prompt or runtime pins"
         );
         if let Some(registered) = &self.registered {
             ensure!(
                 version == VERSION
-                    && result["registered"] == json!({"name":registered.name,"sha256":registered.sha256}),
+                    && result["registered"] == json!(registered),
                 "registered contrast fields do not match the request"
             );
         }
@@ -248,7 +277,16 @@ impl Request {
             );
         }
         let fit: Fit = serde_json::from_value(result["fit"].clone())?;
-        fit.verify(self, version)
+        if qwen4 {
+            ensure!(
+                fit.train_pairs >= 2 && fit.held_out_pairs >= 2
+                    && result["fit_cohens_d"].as_array().is_some_and(|a| {
+                        a.len() == self.layers.len() && a.iter().all(|d| d.is_null() || d.as_f64().is_some_and(f64::is_finite))
+                    }),
+                "invalid Qwen4 fit separation or split counts"
+            );
+        }
+        fit.verify(self, version, if qwen4 { 262144 } else { FLOAT_CAP })
     }
 }
 
@@ -264,6 +302,8 @@ const ORIGINAL_HGN_PINS: &[&str] = &[
 fn current_runtime(result: &Value, kind: &str) -> bool {
     if trace::is_hgn(kind) {
         hgn_runtime(result, trace::HGN_RUNTIME_SHA256.trim_end())
+    } else if kind == "hf" {
+        crate::qwen4_direction::verify_runtime(result)
     } else {
         result.get("runtime").is_none()
             && result["lanternfish_commit"] == trace::COMMIT
@@ -340,6 +380,15 @@ impl Prompt {
     pub fn user(&self) -> &str {
         &self.user
     }
+
+    fn valid_registered(&self) -> bool {
+        if self.system.is_empty() {
+            !self.user.trim().is_empty() && self.user.len() <= 3072
+                && !self.user.contains("<|") && !self.user.contains('\0')
+        } else {
+            self.valid()
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -373,7 +422,7 @@ pub struct Fit {
 }
 
 impl Fit {
-    fn verify(&self, request: &Request, version: u32) -> Result<()> {
+    fn verify(&self, request: &Request, version: u32, float_cap: usize) -> Result<()> {
         let counts = if request.registered.is_some() {
             self.train_pairs >= 1
                 && self.held_out_pairs >= 1
@@ -381,6 +430,8 @@ impl Fit {
         } else {
             self.train_pairs == 12 && self.held_out_pairs == 8
         };
+        let counts = counts && request.registered.as_ref().and_then(|r| r.splits.as_ref())
+            .is_none_or(|r| r.train == self.train_pairs && r.held_out == self.held_out_pairs);
         ensure!(
             self.role == request.role
                 && counts
@@ -406,7 +457,7 @@ impl Fit {
                 ensure!(
                     version == VERSION
                         && (1..=16384).contains(&mean.len())
-                        && mean.len() * self.layers.len() <= FLOAT_CAP
+                        && mean.len() * self.layers.len() <= float_cap
                         && mean.len() == *width.get_or_insert(mean.len())
                         && mean.iter().all(|x| x.is_finite()),
                     "invalid mean negative activation"
@@ -420,7 +471,7 @@ impl Fit {
                             && row.norm > 0.0
                             && margin.is_finite()
                             && (1..=16384).contains(&v.len())
-                            && v.len() * self.layers.len() <= FLOAT_CAP
+                            && v.len() * self.layers.len() <= float_cap
                             && v.len() == *width.get_or_insert(v.len())
                             && (v.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>() - 1.0).abs()
                                 <= 1e-5,
@@ -646,6 +697,10 @@ pub fn compute(
 /// its name and rows. Only the tune partition is accepted; a final-gate
 /// partition file never reaches fitting.
 pub fn load_registered_at(cache: &Path, pin: &str) -> Result<(String, Vec<Pair>)> {
+    read_registered(cache, pin, false)
+}
+
+fn read_registered(cache: &Path, pin: &str, allow_user_only: bool) -> Result<(String, Vec<Pair>)> {
     use crate::scratch_eval::registered::Partition;
     ensure!(crate::is_digest(pin), "invalid registered contrast pin");
     let path = cache.join(format!("{pin}.json"));
@@ -685,8 +740,9 @@ pub fn load_registered_at(cache: &Path, pin: &str) -> Result<(String, Vec<Pair>)
             && file.rows.iter().all(|row| {
                 crate::is_digest(&row.id)
                     && ids.insert(&row.id)
-                    && row.positive.valid()
-                    && row.negative.valid()
+                    && [&row.positive, &row.negative].into_iter().all(|p| {
+                        p.valid() || (allow_user_only && p.valid_registered())
+                    })
             }),
         "invalid registered contrast rows"
     );
@@ -697,6 +753,26 @@ pub fn load_registered(cache: &Path, name: &str, pin: &str) -> Result<Vec<Pair>>
     let (found, rows) = load_registered_at(cache, pin)?;
     ensure!(found == name, "registered set name does not match the pin");
     Ok(rows)
+}
+
+impl Registered {
+    pub fn load(&self, cache: &Path) -> Result<Vec<Pair>> {
+        let (name, rows) = read_registered(cache, &self.sha256, self.splits.is_some())?;
+        ensure!(name == self.name, "registered set name does not match the pin");
+        if let Some(counts) = &self.splits {
+            let train = rows.iter().filter(|r| r.split == Split::Train).count();
+            let mut groups = BTreeSet::new();
+            ensure!(
+                counts.train >= 2 && counts.held_out >= 2
+                    && train == counts.train && rows.len() - train == counts.held_out
+                    && rows.iter().all(|r| [&r.positive, &r.negative].into_iter().all(|p| {
+                        groups.insert(p.user.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase())
+                    })),
+                "local contrast has overlapping groups or does not match its registered split counts"
+            );
+        }
+        Ok(rows)
+    }
 }
 
 #[cfg(test)]

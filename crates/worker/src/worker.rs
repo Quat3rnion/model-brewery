@@ -715,9 +715,10 @@ impl Worker {
                     && r.action == "start"
                     && r.job.as_ref().is_none_or(|job| !matches!(
                         job.kind.as_str(),
-                        sensitivity::JOB | circuit::JOB | damage::JOB
+                        sensitivity::JOB | circuit::JOB | damage::JOB | qwen4_direction::SCREEN
                     ) && !scratch_eval::private_output(&job.kind)
-                        && !job.inputs.first().is_some_and(indexed_gguf_source))
+                        && !job.inputs.first().is_some_and(|input|
+                            indexed_gguf_source(input) || qwen4_direction::job(&job.kind, &input.kind)))
                     && !r.inputs.values().any(scratch_eval::granted),
                 "job output is not published"
             );
@@ -788,12 +789,12 @@ impl Worker {
         }
     }
 
-    fn indexed_gguf_input(&self, input: &Input) -> Result<Input> {
+    fn indexed_revision_input(&self, input: &Input, pin_field: &str) -> Result<Input> {
         use weight_source::scratch::indexed;
         let id = input.extra["id"]
             .as_str()
             .context("missing indexed scratch ID")?;
-        let pin = input.extra[indexed::GGUF_SOURCE]
+        let pin = input.extra[pin_field]
             .as_str()
             .filter(|sha| is_digest(sha))
             .context("missing indexed scratch SHA-256")?;
@@ -812,7 +813,7 @@ impl Worker {
                 && root.kind == "hf"
                 && root.host == input.host
                 && root.path == input.path,
-            "indexed GGUF source does not match its producer"
+            "indexed scratch source does not match its producer"
         );
         let receipt: indexed::Report = serde_json::from_value(
             row.reply
@@ -839,6 +840,33 @@ impl Worker {
         resolved.extra.insert("sha256".into(), json!(pin));
         resolved.extra.insert("bundle_sha256".into(), json!(pin));
         resolved.extra.insert("files".into(), json!(bundle.files));
+        Ok(resolved)
+    }
+
+    fn indexed_gguf_input(&self, input: &Input) -> Result<Input> {
+        self.indexed_revision_input(input, weight_source::scratch::indexed::GGUF_SOURCE)
+    }
+
+    fn qwen4_direction_input(&self, input: &Input, options: &Value) -> Result<Input> {
+        let pin = qwen4_direction::model_sha256(options)?;
+        if input.extra.contains_key(qwen4_direction::SCRATCH_PIN) {
+            ensure!(
+                self.cfg.weight_editor_host.as_ref() == Some(&input.host)
+                    && input.extra[qwen4_direction::SCRATCH_PIN] == pin,
+                "indexed Qwen4 scratch needs the original editor and tree hash"
+            );
+            return self.indexed_revision_input(input, qwen4_direction::SCRATCH_PIN);
+        }
+        ensure!(
+            self.cfg.configured_source_root(&input.path).is_some()
+                && !weight_source::scratch::indexed::private_path(&input.path),
+            "indexed Qwen4 source must be a Library checkpoint under an approved root"
+        );
+        let (path, _) = self.source(&input.path)?;
+        ensure!(!weight_source::scratch::indexed::private_path(&path), "private Qwen4 input needs its indexed producer");
+        let mut resolved = input.clone();
+        resolved.path = path;
+        resolved.extra.insert("sha256".into(), json!(pin));
         Ok(resolved)
     }
 
@@ -1191,6 +1219,7 @@ impl Worker {
                 action == "start"
                     && job.prompt.is_none()
                     && (indexed_gguf
+                        || job.inputs.first().is_some_and(|i| qwen4_direction::job(&job.kind, &i.kind))
                         || matches!(
                             job.kind.as_str(),
                             "weight_inspect"
@@ -1477,7 +1506,26 @@ impl Worker {
                 Reply::error("This worker only runs Hugging Face download jobs"),
             );
         }
-        if job.kind == behavior_direction::JOB {
+        if job.inputs.first().is_some_and(|i| qwen4_direction::job(&job.kind, &i.kind)) {
+            let cache = self.cfg.engine_env.get(scratch_eval::registered::CACHE)
+                .map(Path::new).context("registered contrast cache is not configured")?;
+            let cache_md = fs::symlink_metadata(cache)?;
+            ensure!(
+                action == "start" && job.inputs.len() == 1 && job.prompt.is_none()
+                    && self.cfg.engine_env.get(qwen4_direction::RUNTIME_ENV).is_some_and(|p| Path::new(p).is_absolute())
+                    && cache.is_absolute() && cache.canonicalize()? == cache
+                    && cache_md.is_dir() && cache_md.uid() == unsafe { libc::geteuid() }
+                    && cache_md.mode() & 0o077 == 0
+                    && !self.cfg.source_roots.iter().any(|p| cache.starts_with(p)),
+                "Qwen4 directions need a direct source, pinned CPU runtime and private registered cache"
+            );
+            if job.kind == behavior_direction::JOB {
+                behavior_direction::Request::parse(&job.options)?.check_input_kind("hf")?;
+            } else {
+                qwen4_direction::Screen::parse(&job.options)?;
+            }
+            self.qwen4_direction_input(&job.inputs[0], &job.options)?;
+        } else if job.kind == behavior_direction::JOB {
             let absolute = |key| {
                 self.cfg
                     .engine_env
@@ -2053,6 +2101,17 @@ impl Worker {
             .clone();
         ensure!(input.kind == original.kind, "resolved input kind changed");
         let job = r.job.as_ref().unwrap();
+        if qwen4_direction::job(&job.kind, &original.kind) {
+            ensure!(
+                index == 0 && r.action == "start" && provided.is_none()
+                    && to_value(&input)? == to_value(&original)?,
+                "Qwen4 directions require an unchanged direct input"
+            );
+            let resolved = self.qwen4_direction_input(&original, &job.options)?;
+            r.inputs.insert(index, resolved);
+            self.put(id, &r)?;
+            return Ok(to_value(original)?);
+        }
         if job.inputs.first().is_some_and(indexed_gguf_source) {
             ensure!(
                 provided.is_none()
