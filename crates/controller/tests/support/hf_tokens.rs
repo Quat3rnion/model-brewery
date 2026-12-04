@@ -712,7 +712,12 @@ fn loopback_sshd(app: &Fixture) -> Sshd {
          IdentityFile {}\nUserKnownHostsFile {}\nGlobalKnownHostsFile /dev/null\nIdentitiesOnly yes\n",
          app.path("ssh-client").display(), app.path("ssh-known").display())).unwrap();
     let mut proc = Sshd(
-        Command::new("/usr/bin/sshd")
+        Command::new(
+            std::env::var_os("BREWERY_TEST_SSHD").map(PathBuf::from).unwrap_or_else(|| {
+                ["/usr/sbin/sshd", "/usr/bin/sshd"].into_iter().map(PathBuf::from)
+                    .find(|path| path.is_file()).expect("install openssh-server or set BREWERY_TEST_SSHD")
+            }),
+        )
             .args([
                 "-D",
                 "-e",
