@@ -3352,21 +3352,22 @@
       },
       "ImatrixJob": {
         "description": "Collect a CPU importance matrix from one unsplit Qwen4 GGUF and one local UTF-8 calibration file on the same worker. Supply both SHA-256 pins. Success registers the matrix in the Library and records calibration, source and runtime provenance in the producing job.",
-        "allOf": [
-          {"$ref": "#/components/schemas/JobRequestFields"}, {"$ref": "#/components/schemas/NoPrompt"}, {"$ref": "#/components/schemas/DefaultInputHost"},
-          {"required": ["input_ids", "options"], "properties": {
-            "kind": {"const": "imatrix"},
-            "input_ids": {"minItems": 2, "maxItems": 2, "x-brewery-input-kinds": [["gguf"], ["imatrix-calibration"]]},
-            "options": {"type": "object", "required": ["source_sha256", "calibration_sha256", "ctx", "chunks"], "additionalProperties": false,
-              "properties": {
-                "source_sha256": {"$ref": "#/components/schemas/ScratchHash"}, "calibration_sha256": {"$ref": "#/components/schemas/ScratchHash"},
-                "ctx": {"type": "integer", "minimum": 64, "maximum": 4096, "multipleOf": 32},
-                "chunks": {"type": "integer", "minimum": 1, "maximum": 512},
-                "threads": {"$ref": "#/components/schemas/Threads"}
-              }
-            }
-          }}
-        ]
+        "allOf": [{"$ref": "#/components/schemas/JobRequestFields"}, {"$ref": "#/components/schemas/NoPrompt"}, {"$ref": "#/components/schemas/DefaultInputHost"}],
+        "required": ["input_ids", "options"],
+        "properties": {
+          "kind": {"const": "imatrix"},
+          "input_ids": {"minItems": 2, "maxItems": 2, "x-brewery-input-kinds": [["gguf"], ["imatrix-calibration"]]},
+          "options": {"$ref": "#/components/schemas/ImatrixOptions"}
+        }
+      },
+      "ImatrixOptions": {
+        "type": "object", "required": ["source_sha256", "calibration_sha256", "ctx", "chunks"], "additionalProperties": false,
+        "properties": {
+          "source_sha256": {"$ref": "#/components/schemas/ScratchHash"}, "calibration_sha256": {"$ref": "#/components/schemas/ScratchHash"},
+          "ctx": {"type": "integer", "minimum": 64, "maximum": 4096, "multipleOf": 32},
+          "chunks": {"type": "integer", "minimum": 1, "maximum": 512},
+          "threads": {"$ref": "#/components/schemas/Threads"}
+        }
       },
       "JobRequestFields": {
         "type": "object", "required": ["kind"], "additionalProperties": false,
