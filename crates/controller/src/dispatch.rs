@@ -202,6 +202,11 @@ impl Dispatcher {
                     wire["inputs"][0]
                         [brewery_worker::weight_source::scratch::indexed::GGUF_SOURCE] =
                         serde_json::json!(envelope.scratch_pins[&source.path]);
+                    if job.kind == brewery_worker::gguf_quality::STAGE
+                        && !job.dispatch_resources.is_empty()
+                    {
+                        wire["resources"] = serde_json::to_value(job.dispatch_resources)?;
+                    }
                     return Ok(serde_json::to_vec(&wire)?);
                 }
                 if job.dispatch_resources.is_empty()
