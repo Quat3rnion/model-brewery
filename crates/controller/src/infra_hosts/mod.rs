@@ -533,6 +533,7 @@ mod tests {
         let app = Arc::new(App {
             store: Mutex::new(store),
             hosts: vec![],
+            qsa_managed_hosts: Default::default(),
             settings: Default::default(),
             trace_policy: Default::default(),
             hf_tokens: crate::hf_tokens::Store::from_config(None, &data),

@@ -192,6 +192,7 @@ fn contract_covers_the_controller_operations_and_resolves_local_refs() {
             "pruneScratchExperts",
         ),
         ("get", "/api/scratch/{id}/delta", "getScratchDelta"),
+        ("post", "/api/scratch/{id}/revert_indexed", "revertIndexedScratch"),
         ("post", "/api/scratch/{id}/gguf", "convertScratchGguf"),
         ("get", "/api/scratch/{id}/checks", "getScratchChecks"),
         ("post", "/api/scratch/{id}/checks", "runScratchChecks"),
