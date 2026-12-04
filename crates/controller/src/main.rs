@@ -98,6 +98,9 @@ impl App {
             }
             host
         }));
+        for host in &mut hosts {
+            self.dispatcher.describe_hf_probe(host, None);
+        }
         Ok(hosts)
     }
 
@@ -153,6 +156,10 @@ async fn main() -> Result<(), Error> {
     );
     let ssh_hosts = Arc::new(infra_hosts::Registry::open(&data, config_value.as_ref())?);
     let remote_edit = Arc::new(remote_edit::Installer::open(&data)?);
+    let hf_probe_timeout = env_num(dispatch::HF_PROBE_TIMEOUT_SETTING, 120)?;
+    if !(1..=600).contains(&hf_probe_timeout) {
+        return Err(format!("{} must be between 1 and 600 seconds", dispatch::HF_PROBE_TIMEOUT_SETTING).into());
+    }
     let mut dispatcher = Dispatcher {
         command: env_path("BREWERY_DISPATCH", "brewery-dispatch"),
         backend: None,
@@ -161,6 +168,8 @@ async fn main() -> Result<(), Error> {
         remote_edit: remote_edit.clone(),
         launch_timeout: Duration::from_secs(env_num("BREWERY_DISPATCH_TIMEOUT_SECS", 21600)?),
         poll: Duration::from_millis(env_num("BREWERY_POLL_MS", 1000)?.max(25)),
+        hf_probe_timeout: Duration::from_secs(hf_probe_timeout),
+        hf_probes: Default::default(),
     };
     let qsa_managed_hosts = dispatcher
         .probe_qsa_hosts(&mut hosts, ssh_hosts.defined_hosts()?, &qsa_ssh_hosts)
@@ -178,6 +187,13 @@ async fn main() -> Result<(), Error> {
         Err(_) => eprintln!("Backend download storage is unavailable"),
     }
     let dispatcher = Arc::new(dispatcher);
+    if let Some(admin) = &admin {
+        let mut editor_hosts = hosts.clone();
+        editor_hosts.extend(ssh_hosts.defined_hosts()?);
+        admin
+            .probe_saved_offline_editors(&dispatcher, &editor_hosts)
+            .await?;
+    }
     let app = Arc::new(App {
         store: Mutex::new(store),
         hosts,

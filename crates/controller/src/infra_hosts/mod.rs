@@ -529,6 +529,8 @@ mod tests {
             remote_edit: Arc::new(crate::remote_edit::Installer::open(&data).unwrap()),
             launch_timeout: Duration::from_secs(1),
             poll: Duration::from_secs(1),
+            hf_probe_timeout: Duration::from_secs(120),
+            hf_probes: Default::default(),
         };
         let app = Arc::new(App {
             store: Mutex::new(store),

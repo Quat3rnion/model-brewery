@@ -11,6 +11,7 @@ fixture/ snapshot, and BREWERY_QUALITY_TEST_TOKENIZER to the reviewed assets.
 The tests require bubblewrap and permission to create namespaces.
 """
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -22,6 +23,7 @@ import sysconfig
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from urllib.error import HTTPError
 
 from local_sm120 import controller, request, save
@@ -87,7 +89,6 @@ class QualityRuntime(unittest.TestCase):
         self.root = Path(folder.name)
         self.inputs = self.root / "inputs"
         self.inputs.mkdir()
-        (self.root / "worker").mkdir(mode=0o700)
         self.bins = Path(os.environ["BREWERY_QUALITY_TEST_BINS"])
         self.fixtures = Path(os.environ["BREWERY_QUALITY_TEST_FIXTURES"])
         self.llama = Path(os.environ["BREWERY_QUALITY_TEST_LLAMA"])
@@ -95,7 +96,7 @@ class QualityRuntime(unittest.TestCase):
         self.model = Path(shutil.copy(self.fixtures / "tiny-qwen2-f32.gguf", self.inputs))
         self.corpus = self.fixtures / "wikitext-2-raw-test.txt"
 
-    def launch(self, tool=None, extra_env=None):
+    def launch(self, tool=None, extra_env=None, engine=None):
         tool = tool or self.llama / "llama-perplexity"
         env = {
             "BREWERY_CPU_THREADS": "2", "BREWERY_GGUF_QUANTIZER": str(self.llama / "llama-quantize"),
@@ -107,7 +108,7 @@ class QualityRuntime(unittest.TestCase):
         env.update(extra_env or {})
         save(self.root / "worker.json", {
             "root": str(self.root / "worker"), "source_roots": [str(self.inputs)], "disk_reserve_bytes": 0,
-            "engine": str(self.bins / "brewery-engine"), "engine_env": env,
+            "engine": str(engine or self.bins / "brewery-engine"), "engine_env": env,
         })
         save(self.root / "dispatch.json", {"hosts": {"tiny": {
             "local": True, "worker": str(self.bins / "brewery-worker"),
@@ -118,7 +119,20 @@ class QualityRuntime(unittest.TestCase):
                 "hf_generate": "BREWERY_QWEN4_REVIEWED_TOKENIZER" in env,
             },
         }}})
-        return controller(self.root, 0)
+        return controller(self.root, 0, startup_timeout=45)
+
+    def host(self, url):
+        state, _ = request(url, "state")
+        return next(host for host in state["hosts"] if host["id"] == "tiny")
+
+    def hf_readiness(self, url, timeout=120):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            host = self.host(url)
+            if "pending probe" not in host["reasons"].get("hf_generate", "").lower():
+                return host
+            time.sleep(.1)
+        self.fail("HF probe did not finish")
 
     def register(self, url, model=None, kind="gguf"):
         return request(url, "models", {"kind": kind, "host": "tiny", "path": str(model or self.model)})[0]["id"]
@@ -187,6 +201,88 @@ class QualityRuntime(unittest.TestCase):
             })
             self.assertEqual(job["state"], "failed", job)
             self.assertIn("disk reserve", job["error"].lower())
+
+    def test_paired_payload_respects_the_worker_disk_floor(self):
+        self.model = Path(shutil.copy(self.fixtures / "tiny-gpt2.gguf", self.inputs))
+        reference_file = Path(shutil.copy(self.model, self.inputs / "reference.gguf"))
+        with self.launch() as url:
+            candidate = self.register(url)
+            reference = self.register(url, reference_file)
+            # GPT-2 with 50,257 tokens, 128 context and 16 chunks writes
+            # about 96 MiB of logits, before the converter's margin.
+            payload = 20 + 4 * 128 * 16 + 2 * (50_258 + 4) * 63 * 16
+            free = shutil.disk_usage(self.root).free
+            reserve = free - (64 << 20)
+            self.assertGreater(free, max(reserve, payload))
+            self.assertLess(free, reserve + payload)
+            set_policy(url, {"disk_reserve_bytes": reserve})
+            job = terminal(url, "jobs", {
+                "kind": "gguf_quality", "input_ids": [candidate, reference],
+                "options": {
+                    "candidate_sha256": sha(self.model), "reference_sha256": sha(reference_file),
+                    "corpus_sha256": sha(self.corpus), "ctx": 128, "chunks": 16,
+                },
+            })
+            self.assertEqual(job["state"], "failed", job)
+            log = self.root / "worker" / "jobs" / job["id"] / "engine-stderr.log"
+            self.assertIn("insufficient disk for private reference logits", log.read_text())
+
+    def test_native_ppl_and_kl_use_one_scoring_thread(self):
+        tool = self.llama / "llama-perplexity"
+        args = [tool, "-m", self.model, "-f", self.corpus, "-c", "64",
+                "-b", "64", "-ub", "64", "-t", "1", "--chunks", "4",
+                "-ngl", "0", "--fit", "off", "--offline"]
+        receipt = self.root / "result.json"
+        for flags in [
+            ["--save-all-logits", "base.logits"],
+            ["--kl-divergence", "--kl-divergence-base", "base.logits"],
+        ]:
+            with self.subTest(flags=flags):
+                receipt.unlink(missing_ok=True)
+                subprocess.run(args + flags, cwd=self.root, check=True, capture_output=True,
+                               env=os.environ | {"BREWERY_LLAMA_METRICS_FILE": str(receipt)})
+                self.assertEqual(json.loads(receipt.read_text()).get("scoring_threads"), 1)
+
+    def test_unavailable_opted_in_quality_cannot_fall_back_to_verify(self):
+        libs = system_libraries(self.llama / "llama-perplexity").split(":")
+        incomplete = ":".join(path for path in libs if "ld-linux" not in path and "ld-musl" not in path)
+        self.assertNotEqual(incomplete, ":".join(libs), "fixture needs a dynamic loader")
+        with self.launch(extra_env={"BREWERY_OFFLINE_SYSTEM_LIBRARIES": incomplete}) as url:
+            state, _ = request(url, "state")
+            host = next(host for host in state["hosts"] if host["id"] == "tiny")
+            self.assertIs(host["gguf_quality_required"], True)
+            self.assertIs(host["capabilities"]["gguf_quality_ready"], False)
+            self.assertIn("OFFLINE_SYSTEM_LIBRARIES", host["reasons"]["gguf_quality_ready"])
+            model = self.register(url)
+            with self.assertRaises(HTTPError) as error:
+                request(url, "conversions", {"format": "gguf", "input_ids": [model],
+                                             "options": {"preset": "BF16"}})
+            with error.exception as response:
+                self.assertEqual(response.code, 409)
+                self.assertIn("OFFLINE_SYSTEM_LIBRARIES", response.read().decode())
+
+    def test_quality_probe_initializes_a_fresh_worker_root(self):
+        self.assertFalse((self.root / "worker").exists())
+        with self.launch() as url:
+            state, _ = request(url, "state")
+            host = next(host for host in state["hosts"] if host["id"] == "tiny")
+            self.assertIs(host["capabilities"].get("gguf_quality_ready"), True, host["reasons"])
+            self.assertEqual((self.root / "worker").stat().st_mode & 0o777, 0o700)
+
+    def test_hf_probe_is_pending_during_startup_and_has_a_bounded_timeout(self):
+        engine = self.root / "slow-probe"
+        engine.write_text("#!/bin/sh\n[ \"$1 $2\" = '--offline-inference-probe hf' ] || exit 2\n"
+                          "sleep 4\nprintf '%s\\n' '{\"ready\":true}'\n")
+        engine.chmod(0o700)
+        with patch.dict(os.environ, {"BREWERY_HF_PROBE_TIMEOUT_SECS": "2"}), self.launch(
+            engine=engine, extra_env={"BREWERY_QWEN4_REVIEWED_TOKENIZER": str(self.inputs)}
+        ) as url:
+            host = self.host(url)
+            self.assertFalse(host["capabilities"]["hf_generate"])
+            self.assertIn("pending probe", host["reasons"]["hf_generate"].lower())
+            host = self.hf_readiness(url, timeout=8)
+            self.assertFalse(host["capabilities"]["hf_generate"])
+            self.assertEqual(host["reasons"]["hf_generate"], "HF runtime probe timed out after 2 s")
 
     def test_gpt2_gate_uses_its_verified_context(self):
         from gguf import GGUFReader, GGUFWriter
@@ -294,10 +390,25 @@ class QualityRuntime(unittest.TestCase):
                         self.assertEqual(response.code, 409)
                         self.assertIn(reason, response.read().decode())
                 else:
-                    job = terminal(url, "jobs", body)
+                    try:
+                        job = terminal(url, "jobs", body)
+                    except HTTPError as error:
+                        with error:
+                            self.fail(error.read().decode())
                     log = self.root / "worker" / "jobs" / job["id"] / "engine-stderr.log"
                     self.assertEqual(job["state"], "succeeded", log.read_text() if log.is_file() else job)
                     self.assertNotIn("This is a second line.", job["result"]["text"])
+
+        omitted = setup["BREWERY_OFFLINE_SYSTEM_LIBRARIES"].split(":")
+        loader = subprocess.check_output(["readelf", "-l", server], text=True)
+        loader = re.search(r"Requesting program interpreter: ([^\]]+)", loader).group(1)
+        incomplete = ":".join(path for path in omitted if path != loader)
+        self.assertNotEqual(incomplete, ":".join(omitted), "fixture needs a dynamic loader")
+        with self.launch(extra_env=setup | {"BREWERY_OFFLINE_SYSTEM_LIBRARIES": incomplete}) as url:
+            state, _ = request(url, "state")
+            host = next(host for host in state["hosts"] if host["id"] == "tiny")
+            self.assertFalse(host["capabilities"]["gguf_generate"])
+            self.assertIn("OFFLINE_SYSTEM_LIBRARIES", host["reasons"]["gguf_generate"])
 
     def test_real_indexed_hf_checks_records_and_uses_greedy(self):
         runtime = os.getenv("BREWERY_QUALITY_TEST_HF_RUNTIME")
@@ -314,7 +425,8 @@ class QualityRuntime(unittest.TestCase):
         libraries = system_libraries(python.resolve(), site / "torch/lib/libtorch_cpu.so",
                                      *sorted((stdlib / "lib-dynload").glob("*.so")))
         libraries = ":".join(p for p in libraries.split(":") if not Path(p).is_relative_to(runtime))
-        pin = subprocess.check_output([python, "-I", "-B", "-S", helper, "--runtime-records-sha256"],
+        pin = subprocess.check_output([python.resolve(), "-I", "-B", "-S", helper,
+                                       "--runtime-records-sha256", site],
                                       text=True).strip()
         setup = {
             "BREWERY_RUNTIME_EVAL": str(helper), "BREWERY_RUNTIME_EVAL_SHA256": sha(helper),
@@ -327,6 +439,8 @@ class QualityRuntime(unittest.TestCase):
         (model / "generation_config.json").write_text('{"num_beams":4}')
         for configured in ["", "f" * 64, pin]:
             with self.launch(extra_env=setup | {"BREWERY_HF_RUNTIME_RECORDS_SHA256": configured}) as url:
+                host = self.hf_readiness(url)
+                self.assertEqual(host["capabilities"]["hf_generate"], configured == pin, host["reasons"])
                 body = {
                     "kind": "generate", "input_ids": [self.register(url, model, "hf")],
                     "options": {"model_sha256": tree_sha(model), "max_tokens": 3},
@@ -345,3 +459,23 @@ class QualityRuntime(unittest.TestCase):
                     self.assertEqual(job["result"]["runtime_records_sha256"], pin)
                     self.assertEqual(job["result"]["generation_config"]["num_beams"], 1)
                     self.assertFalse(job["result"]["generation_config"]["do_sample"])
+
+        # Check only an isolated copy of the environment. Neither file should
+        # become visible to Python's startup or import path.
+        private = self.root / "isolated-hf"
+        shutil.copytree(runtime, private, symlinks=True, copy_function=os.link)
+        venv = private / ".venv"
+        config = venv / "pyvenv.cfg"
+        config.unlink()
+        config.write_bytes((runtime / ".venv/pyvenv.cfg").read_bytes() + b"\ninclude-system-site-packages = true\n")
+        private_setup = setup | {"BREWERY_RUNTIME_EVAL_PYTHON": str(venv / "bin/python"),
+                                 "BREWERY_HF_RUNTIME_RECORDS_SHA256": pin}
+        for changed in ["pyvenv.cfg", "unrecorded.pth"]:
+            with self.subTest(changed=changed), self.launch(extra_env=private_setup) as url:
+                host = self.hf_readiness(url)
+                self.assertFalse(host["capabilities"]["hf_generate"])
+                self.assertIn("HF_RUNTIME_RECORDS_SHA256", host["reasons"]["hf_generate"])
+            if changed == "pyvenv.cfg":
+                config.unlink()
+                os.link(runtime / ".venv/pyvenv.cfg", config)
+                (venv / "lib/python3.12/site-packages/unrecorded.pth").write_text("# unrecorded startup file\n")

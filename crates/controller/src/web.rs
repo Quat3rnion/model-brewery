@@ -889,22 +889,40 @@ fn prepare_job(app: &App, store: &Store, request: NewJob) -> Result<(Job, Envelo
             .find(|effective| effective.id == host)
             .ok_or_else(|| ApiError(StatusCode::CONFLICT, "worker unavailable".into()))?;
         let capability = if offline {
+            if offline_editor.is_some() && entry.remote_editor != offline_editor {
+                return Err(ApiError(
+                    StatusCode::CONFLICT,
+                    "Enable the remote editor generation that owns this indexed HF revision.".into(),
+                ));
+            }
             inputs
                 .first()
-                .and_then(|input| brewery_worker::runtime_eval::capability(&input.kind))
+                .and_then(|input| {
+                    crate::domain::offline_capability(&input.kind, offline_editor.is_some())
+                })
                 .ok_or_else(|| {
                     ApiError::bad("offline inference needs a GGUF or indexed HF input")
                 })?
         } else {
             &request.kind
         };
-        if !entry.capabilities[capability] {
+        if entry.capabilities.get(capability) != Some(&true) {
             let message = if offline || SIMPLE_WORKFLOWS.contains(&request.kind.as_str()) {
                 entry.capability_reason(capability).text
             } else {
                 entry.reasons[&request.kind].clone()
             };
             return Err(ApiError(StatusCode::CONFLICT, message));
+        }
+        if request.kind == brewery_worker::gguf_quality::JOB
+            && entry.capabilities.get(crate::domain::GGUF_QUALITY_READY) != Some(&true)
+        {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                entry
+                    .capability_reason(crate::domain::GGUF_QUALITY_READY)
+                    .text,
+            ));
         }
         if request.kind == "benchmark" {
             entry

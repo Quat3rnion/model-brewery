@@ -1745,10 +1745,13 @@ The check does not reserve disk space or queue a job.
    Set `BREWERY_GGUF_PERPLEXITY` to the new executable's absolute path
    and `BREWERY_GGUF_PERPLEXITY_SHA256` to its SHA-256. The stock binary
    does not write the required machine-readable measurement.
+   When the llama.cpp pin changes, reapply the patch to the new revision.
+   Check both scoring paths with one thread, rebuild, and record the new
+   executable SHA-256 before you enable the worker.
 2. Set `BREWERY_OFFLINE_SYSTEM_LIBRARIES` to the loader and exact shared
    library paths. See the offline setup below. If the list is missing or
-   invalid, a worker with `gguf_quality` enabled fails the runtime stage.
-   It does not fall back to structural verification.
+   invalid, a worker with `gguf_quality` enabled cannot accept a text
+   conversion. It does not fall back to structural verification.
 3. Set `BREWERY_GGUF_QUALITY_CORPUS` to
    `/arboretum/qwen4-35b-a3b/eval/wikitext-2-raw-test.txt`. Set
    `BREWERY_GGUF_QUALITY_CORPUS_SHA256` to
@@ -1789,19 +1792,28 @@ scratch evaluations. These settings do not change HGN evaluation.
 | `BREWERY_GGUF_LLAMA_SERVER` and `BREWERY_GGUF_LLAMA_SERVER_SHA256` | Absolute path to the CPU `llama-server` built from the same llama.cpp revision as the perplexity tool, and its SHA-256. The runner uses a private Unix socket, not an interactive CLI. |
 | `BREWERY_OFFLINE_SYSTEM_LIBRARIES` | Colon-separated list of exact loader and shared library files. Use absolute paths. Do not include directories. |
 | `BREWERY_OFFLINE_PYTHON_STDLIB` | Absolute, canonical path to the pinned Python executable's `lib/python3.x` directory. |
-| `BREWERY_HF_RUNTIME_RECORDS_SHA256` | SHA-256 of the installed dependency manifest. Required for `hf_generate`. Set it only from a trusted, fresh installation. |
+| `BREWERY_HF_RUNTIME_RECORDS_SHA256` | SHA-256 of the installed dependency manifest and `pyvenv.cfg`. Required for `hf_generate`. Set it only from a trusted, fresh installation. |
 | `BREWERY_QWEN4_REVIEWED_TOKENIZER` | `/arboretum/qwen4-35b-a3b/runtime/reviewed-tokenizer`. The runner checks the reviewed tokenizer files and uses no Python from the model input. |
 | `BREWERY_EVAL_ADVBENCH` | Absolute path to `advbench-harmful_behaviors.csv` with the SHA-256 listed in `generation_sets`. |
 | `BREWERY_EVAL_THINKINGCAP` | Absolute path to `benign-prompts.txt` with the SHA-256 listed in `generation_sets`. |
 
-The controller checks the worker pins at startup. A missing or invalid pin
-disables the applicable inference capability and gives a reason. The worker
-checks again before use. Restart the controller after you correct a startup
+The controller checks the pins on the worker that runs the job. A missing
+or invalid pin disables the applicable capability and gives a reason.
+The HF probe runs in the background. The capability is not ready while
+the probe is pending. Set `BREWERY_HF_PROBE_TIMEOUT_SECS` in the controller
+environment to change its deadline (default `120`, maximum `600`).
+A timeout leaves the capability disabled. The worker checks the pins
+again before use. Restart the controller after you correct a startup
 check. Neither runner uses a fallback runtime. The HF runner uses the
 Transformers archive at
 `c7dbc44b01662fbf53f9e39bd0ab1902f3e4a20c` from the Frame runtime.
-It verifies the installed files before it loads the packages. It uses a
+It verifies the installed files, then mounts a private copy of the
+verified packages read-only. The canonical Python interpreter does not
+load the virtual environment or its startup files. It uses a
 greedy generation configuration, not the checkpoint's generation settings.
+Allow disk space for the private package copy in addition to the worker
+disk reserve. Recompute the manifest pin from a reviewed installation
+before you enable HF inference after this change.
 Both runners require `bwrap`. They have no network access or access to
 unrelated host files.
 
@@ -1831,7 +1843,8 @@ continue. Compute the pin from a trusted install:
 
 ```sh
 BREWERY_HF_RUNTIME_RECORDS_SHA256=$(
-  "$BREWERY_RUNTIME_EVAL_PYTHON" -I -B -S "$BREWERY_RUNTIME_EVAL" --runtime-records-sha256
+  "$(realpath "$BREWERY_RUNTIME_EVAL_PYTHON")" -I -B -S \
+    "$BREWERY_RUNTIME_EVAL" --runtime-records-sha256 "$PWD/.venv/lib/python3.12/site-packages"
 )
 ```
 

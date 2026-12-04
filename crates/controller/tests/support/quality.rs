@@ -1,5 +1,7 @@
 use super::*;
 
+const REAL_STARTUP_TIMEOUT: Duration = Duration::from_secs(75);
+
 #[test]
 fn conversion_eligibility_rejects_non_ternary_and_incomplete_matrix_without_queuing() {
     let mut app = Fixture::new();
@@ -8,6 +10,7 @@ fn conversion_eligibility_rejects_non_ternary_and_incomplete_matrix_without_queu
         json!({"hosts":{"alpha":{"local":true,"capabilities":{"gguf_output":true,"gguf_quality":true}}}}).to_string(),
     ).unwrap();
     app.launch();
+    await_offline_probe(&app, "hf_generate");
     let model = app.register("alpha", "gguf", "/fixture/qwen4.gguf");
     let matrix = app.register("alpha", "imatrix", "/fixture/incomplete.gguf");
     for (preset, extra, reason) in [
@@ -70,68 +73,21 @@ fn offline_generation_sets_are_listed_and_bound_to_a_pinned_model() {
 #[test]
 #[ignore = "requires brewery-dispatch and brewery-worker in BREWERY_TEST_BIN_DIR"]
 fn offline_jobs_obey_infrastructure_job_denials() {
-    let bin = PathBuf::from(std::env::var_os("BREWERY_TEST_BIN_DIR").unwrap())
-        .canonicalize()
-        .unwrap();
+    let bin = real_bin_dir();
     let mut app = Fixture::new();
     let source_dir = app.path("sources");
     fs::create_dir(&source_dir).unwrap();
     let source_path = source_dir.join("model.gguf");
     fs::write(&source_path, b"test model").unwrap();
-    // Keep inference itself deterministic; the real controller, dispatcher
-    // and worker must carry the request through to this fixture engine.
-    let engine = app.path("fixture-engine");
-    fs::write(
-        &engine,
-        "#!/bin/sh\nprintf '%s\\n' '{\"fixture_engine\":true}'\n",
-    )
-    .unwrap();
-    fs::set_permissions(&engine, fs::Permissions::from_mode(0o700)).unwrap();
-    let digest = {
-        use sha2::{Digest, Sha256};
-        format!("{:x}", Sha256::digest(fs::read(&engine).unwrap()))
-    };
-    let python = std::process::Command::new("python3")
-        .args([
-            "-I",
-            "-B",
-            "-S",
-            "-c",
-            "import sys, sysconfig; print(sys.executable); print(sysconfig.get_path('stdlib'))",
-        ])
-        .output()
-        .unwrap();
-    let output = String::from_utf8(python.stdout).unwrap();
-    let (python, stdlib) = output.trim().split_once('\n').unwrap();
-    let python_pin = {
-        use sha2::{Digest, Sha256};
-        format!("{:x}", Sha256::digest(fs::read(python).unwrap()))
-    };
-    let libraries = std::process::Command::new("ldd")
-        .arg(python)
-        .output()
-        .unwrap();
-    let libraries = String::from_utf8(libraries.stdout).unwrap();
-    let libraries = libraries
-        .split_whitespace()
-        .filter(|path| path.starts_with('/'))
-        .collect::<Vec<_>>()
-        .join(":");
+    let (engine, runtime) = fixture_runtime(&app);
+    fs::create_dir(app.path("worker")).unwrap();
+    fs::set_permissions(app.path("worker"), fs::Permissions::from_mode(0o700)).unwrap();
     let worker_config = app.path("worker.json");
     fs::write(
         &worker_config,
         json!({
             "root": app.path("worker"), "source_roots": [source_dir], "disk_reserve_bytes": 0,
-            "engine": engine,
-            "engine_env": {
-                "BREWERY_RUNTIME_EVAL": engine, "BREWERY_RUNTIME_EVAL_PYTHON": python,
-                "BREWERY_RUNTIME_EVAL_SHA256": digest,
-                "BREWERY_RUNTIME_EVAL_PYTHON_SHA256": python_pin,
-                "BREWERY_GGUF_LLAMA_SERVER": engine,
-                "BREWERY_GGUF_LLAMA_SERVER_SHA256": digest,
-                "BREWERY_OFFLINE_SYSTEM_LIBRARIES": libraries,
-                "BREWERY_OFFLINE_PYTHON_STDLIB": stdlib
-            }
+            "engine": engine, "engine_env": runtime
         })
         .to_string(),
     )
@@ -140,13 +96,18 @@ fn offline_jobs_obey_infrastructure_job_denials() {
         app.path("dispatch.json"),
         json!({
             "hosts": {"alpha": {"local": true, "worker": bin.join("brewery-worker"),
-                "config": worker_config, "capabilities": {"gguf_generate": true,
-                    "generate": true}}}
+                "config": worker_config, "capabilities": {"gguf_generate": true}}}
         })
         .to_string(),
     )
     .unwrap();
-    app.launch_with(&[("BREWERY_DISPATCH", bin.join("brewery-dispatch"))]);
+    app.launch_with_timeout(
+        &[
+            ("BREWERY_DISPATCH", bin.join("brewery-dispatch")),
+            ("TOKIO_WORKER_THREADS", "2".into()),
+        ],
+        REAL_STARTUP_TIMEOUT,
+    );
 
     let source = app.register("alpha", "gguf", source_path.to_str().unwrap());
     let generate = json!({"kind":"generate","input_ids":[source],"prompt":"Write a greeting.",
@@ -187,10 +148,457 @@ fn offline_jobs_obey_infrastructure_job_denials() {
         );
     };
 
-    set_policy(0, ["generate"]);
+    let assert_policy = |view: Value, disabled, enabled| {
+        let host = &view["hosts"][0];
+        let installed = host["installed_jobs"].as_array().unwrap();
+        let allowed = host["allowed_jobs"].as_array().unwrap();
+        assert!(installed.contains(&json!(disabled)), "{host}");
+        assert!(allowed.contains(&json!(enabled)), "{host}");
+        assert!(!allowed.contains(&json!(disabled)), "{host}");
+    };
+    let view = set_policy(0, ["generate"]);
     denied(generate.clone());
+    assert_policy(view, "generate", "evaluate");
     succeeds(evaluate.clone());
-    set_policy(1, ["evaluate"]);
+    let view = set_policy(1, ["evaluate"]);
     denied(evaluate);
+    assert_policy(view, "evaluate", "generate");
     succeeds(generate);
+}
+
+fn real_bin_dir() -> PathBuf {
+    PathBuf::from(std::env::var_os("BREWERY_TEST_BIN_DIR").unwrap())
+        .canonicalize()
+        .unwrap()
+}
+
+fn digest(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn command_output(command: &mut Command) -> String {
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{command:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn fixture_runtime(app: &Fixture) -> (PathBuf, Value) {
+    // Real routing, admission, and execution; only inference is a small fixture.
+    let engine = app.path("fixture-engine");
+    fs::write(
+        &engine,
+        r#"#!/usr/bin/python3
+import json, os, sys
+if sys.argv[1:2] == ["--offline-inference-probe"]:
+    ready = "BREWERY_RUNTIME_EVAL" in os.environ
+    print(json.dumps({"ready": True} if ready else {
+        "ready": False, "reason": "Configure BREWERY_RUNTIME_EVAL for this executor"
+    }))
+else:
+    job = json.load(sys.stdin)
+    print(json.dumps({"fixture_engine": True, "resources": job.get("resources", {})}))
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&engine, fs::Permissions::from_mode(0o700)).unwrap();
+    let records = "a".repeat(64);
+    let helper = app.path("runtime-pin.py");
+    fs::write(&helper, format!("#!/usr/bin/python3\nprint('{records}')\n")).unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    let output = command_output(Command::new("python3").args([
+        "-I",
+        "-B",
+        "-S",
+        "-c",
+        "import os, sys, sysconfig; print(os.path.realpath(sys.executable)); print(os.path.realpath(sysconfig.get_path('stdlib')))",
+    ]));
+    let (python, stdlib) = output.trim().split_once('\n').unwrap();
+    let libraries = command_output(Command::new("ldd").arg(python));
+    let libraries = libraries
+        .split_whitespace()
+        .filter(|path| path.starts_with('/'))
+        .collect::<Vec<_>>()
+        .join(":");
+    let runtime = json!({
+        "BREWERY_RUNTIME_EVAL": helper, "BREWERY_RUNTIME_EVAL_PYTHON": python,
+        "BREWERY_RUNTIME_EVAL_SHA256": digest(&fs::read(&helper).unwrap()),
+        "BREWERY_RUNTIME_EVAL_PYTHON_SHA256": digest(&fs::read(python).unwrap()),
+        "BREWERY_GGUF_LLAMA_SERVER": engine,
+        "BREWERY_GGUF_LLAMA_SERVER_SHA256": digest(&fs::read(&engine).unwrap()),
+        "BREWERY_OFFLINE_SYSTEM_LIBRARIES": libraries,
+        "BREWERY_OFFLINE_PYTHON_STDLIB": stdlib,
+        "BREWERY_QWEN4_REVIEWED_TOKENIZER": helper,
+        "BREWERY_HF_RUNTIME_RECORDS_SHA256": records,
+    });
+    (engine, runtime)
+}
+
+struct EditorFixture {
+    app: Fixture,
+    bin: PathBuf,
+    generation: uuid::Uuid,
+    ssh: PathBuf,
+    engine: PathBuf,
+    runtime: Value,
+    source: PathBuf,
+    _sshd: Sshd,
+}
+
+struct Sshd(Child);
+
+impl Drop for Sshd {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        self.0.wait().unwrap();
+    }
+}
+
+impl EditorFixture {
+    fn new() -> Self {
+        let bin = real_bin_dir();
+        let app = Fixture::new();
+        let (engine, runtime) = fixture_runtime(&app);
+        let source = app.path("sources/model");
+        fs::create_dir_all(&source).unwrap();
+
+        let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = reservation.local_addr().unwrap().port();
+        for key in ["host", "client"] {
+            command_output(
+                Command::new("ssh-keygen")
+                    .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+                    .arg(app.path(key)),
+            );
+        }
+        let key = fs::read_to_string(app.path("host.pub")).unwrap();
+        fs::write(app.path("known_hosts"), format!("alpha {key}")).unwrap();
+        let ssh = app.path("ssh");
+        fs::write(&ssh, format!(
+            "Host alpha\nHostName 127.0.0.1\nPort {port}\nUser {}\nHostKeyAlias alpha\n\
+            IdentityFile {}\nIdentitiesOnly yes\nUserKnownHostsFile {}\nGlobalKnownHostsFile /dev/null\n",
+            command_output(&mut Command::new("whoami")).trim(),
+            app.path("client").display(), app.path("known_hosts").display(),
+        )).unwrap();
+        let config = app.path("sshd.config");
+        fs::write(&config, format!(
+            "ListenAddress 127.0.0.1\nPort {port}\nHostKey {}\nAuthorizedKeysFile {}\n\
+            PidFile {}\nStrictModes no\nUsePAM no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n",
+            app.path("host").display(), app.path("client.pub").display(), app.path("sshd.pid").display(),
+        )).unwrap();
+        let log = app.path("sshd.log");
+        drop(reservation);
+        let mut sshd = Sshd(
+            Command::new("/usr/bin/sshd")
+                .args(["-D", "-e", "-f"])
+                .arg(config)
+                .stderr(fs::File::create(&log).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        wait_for(|| {
+            let text = fs::read_to_string(&log).unwrap();
+            assert!(sshd.0.try_wait().unwrap().is_none(), "{text}");
+            text.contains("Server listening on").then_some(())
+        });
+
+        Self {
+            app,
+            bin,
+            generation: uuid::Uuid::new_v4(),
+            ssh,
+            engine,
+            runtime,
+            source,
+            _sshd: sshd,
+        }
+    }
+
+    fn route(&self, lane: &str, offline: bool) -> Value {
+        let dir = self.app.path(lane);
+        fs::create_dir_all(dir.join("state")).unwrap();
+        fs::set_permissions(dir.join("state"), fs::Permissions::from_mode(0o700)).unwrap();
+        if !dir.join("brewery-worker").exists() {
+            std::os::unix::fs::symlink(self.bin.join("brewery-worker"), dir.join("brewery-worker"))
+                .unwrap();
+        }
+        let mut config = json!({
+            "root":dir.join("state"), "source_roots":[self.source.parent().unwrap()],
+            "disk_reserve_bytes":0, "engine":self.engine,
+            "engine_env":if offline { self.runtime.clone() } else { json!({}) },
+        });
+        if lane == "editor" {
+            config["weight_editor_host"] = json!("alpha");
+        }
+        fs::write(dir.join("worker.json"), config.to_string()).unwrap();
+        json!({"ssh":"alpha","ssh_config":self.ssh,
+            "remote_worker":dir.join("brewery-worker"),"remote_config":dir.join("worker.json")})
+    }
+
+    fn launch(&mut self, worker_offline: bool, quality_required: bool) {
+        let mut ordinary = self.route("ordinary", worker_offline);
+        ordinary["capabilities"] = json!({
+            "gguf_generate":true, "hf_generate":true, "gguf_quality":quality_required,
+            "gguf_hf_output":true, "gguf_output":true,
+        });
+        fs::write(
+            self.app.path("dispatch.json"),
+            json!({"hosts":{"alpha":ordinary}}).to_string(),
+        )
+        .unwrap();
+        self.app.launch_with_timeout(
+            &[
+                ("BREWERY_DISPATCH", self.bin.join("brewery-dispatch")),
+                ("TOKIO_WORKER_THREADS", "2".into()),
+                (
+                    "BREWERY_INDEXED_SCRATCH_GGUF_EDITORS",
+                    self.generation.to_string().into(),
+                ),
+            ],
+            REAL_STARTUP_TIMEOUT,
+        );
+    }
+
+    fn set_editor_ready(&self, ready: bool) {
+        let route = self.route("editor", ready);
+        let config = self
+            .app
+            .path("state/remote-edit")
+            .join(self.generation.to_string());
+        fs::create_dir_all(&config).unwrap();
+        fs::write(
+            config.join("dispatch.json"),
+            json!({"hosts":{"alpha":route}}).to_string(),
+        )
+        .unwrap();
+        // Seed a previously verified generation; the dispatcher still connects
+        // over SSH to an actual editor worker with an independent configuration.
+        let transport = json!({"alias":"alpha","config":self.ssh});
+        let policy = json!({
+            "revision":0, "paused":false, "disabled_jobs":[], "weight_editor":true,
+            "remote_editor":{
+                "generation":self.generation,"directory":self.source.parent().unwrap(),
+                "binding":digest(transport.to_string().as_bytes()),
+            }
+        });
+        rusqlite::Connection::open(self.app.path("state/admin.db"))
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO infra_host_policy(worker,body) VALUES('alpha',?)",
+                [policy.to_string()],
+            )
+            .unwrap();
+    }
+
+    fn scratch(&self) -> (String, String, String) {
+        let name = "model-00001-of-00001.safetensors";
+        let mut tensor =
+            br#"{"weight":{"dtype":"BF16","shape":[1,1],"data_offsets":[0,2]}}"#.to_vec();
+        tensor.resize(tensor.len().next_multiple_of(8), b' ');
+        let mut shard = (tensor.len() as u64).to_le_bytes().to_vec();
+        shard.extend(tensor);
+        shard.extend([0, 0]);
+        let index = json!({"weight_map":{"weight":name}}).to_string();
+        let mut entries = Vec::new();
+        for (name, content) in [
+            (name, shard.as_slice()),
+            ("model.safetensors.index.json", index.as_bytes()),
+        ] {
+            fs::write(self.source.join(name), content).unwrap();
+            entries.push(brewery_worker::Entry {
+                path: name.into(),
+                bytes: content.len() as u64,
+                sha256: digest(content),
+            });
+        }
+        let pin = brewery_worker::tree_digest(&entries);
+        let root = self
+            .app
+            .register("alpha", "hf", self.source.to_str().unwrap());
+        let job = self.app.json(
+            "POST",
+            "/api/scratch",
+            Some(json!({"parent_id":root,"parent_sha256":pin})),
+            202,
+        );
+        let job = id(&job).to_owned();
+        let result = await_terminal(&self.app, &job);
+        assert_eq!(result["state"], "succeeded", "{result}");
+        (root, job, pin)
+    }
+}
+
+fn await_terminal(app: &Fixture, job: &str) -> Value {
+    app.await_job(job, |row| {
+        matches!(
+            row["state"].as_str(),
+            Some("succeeded" | "failed" | "cancelled")
+        )
+    })
+}
+
+fn generate_job(id: &str, pin: &str) -> Value {
+    json!({"kind":"generate","input_ids":[id],"prompt":"Write a greeting.",
+           "options":{"model_sha256":pin,"max_tokens":8}})
+}
+
+fn await_offline_probe(app: &Fixture, capability: &str) -> Value {
+    let deadline = std::time::Instant::now() + REAL_STARTUP_TIMEOUT;
+    loop {
+        let state = app.json("GET", "/api/state", None, 200);
+        let host = &state["hosts"][0];
+        if host["reasons"][capability].as_str() != Some("HF runtime pending probe") {
+            return host.clone();
+        }
+        assert!(std::time::Instant::now() < deadline, "{host}");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+#[test]
+#[ignore = "requires brewery-dispatch, brewery-worker and loopback OpenSSH"]
+fn indexed_offline_dispatch_enforces_managed_resources() {
+    let mut fixture = EditorFixture::new();
+    fixture.launch(true, false);
+    fixture.set_editor_ready(true);
+    fixture.app.stop();
+    fixture.launch(true, false);
+    await_offline_probe(&fixture.app, "indexed_hf_generate");
+    let (_, scratch, pin) = fixture.scratch();
+    let app = &fixture.app;
+    let limits = |revision, resources| {
+        app.json("POST", "/api/admin/actions", Some(json!({
+            "action":"set_host_resources","worker":"alpha","revision":revision,"resources":resources,
+        })), 200);
+    };
+    let evaluate = json!({"kind":"evaluate","input_ids":[scratch],
+                          "options":{"model_sha256":pin,"evaluation_set":"thinkingcap-benign-40"}});
+    let generate = generate_job(&scratch, &pin);
+    let managed = json!({"cpu_threads":1,"min_free_ram_bytes":4096,"disk_reserve_bytes":4096});
+    limits(0, managed.clone());
+    for body in [&generate, &evaluate] {
+        let result = await_terminal(app, &app.enqueue(body.clone()));
+        assert_eq!(result["state"], "succeeded", "{result}");
+        assert_eq!(result["result"]["resources"], managed, "{result}");
+    }
+    limits(1, json!({"min_free_ram_bytes":16_u64 << 40}));
+    let result = await_terminal(app, &app.enqueue(generate));
+    assert_eq!(result["state"], "failed", "{result}");
+    assert_eq!(
+        result["error"], "Worker minimum free RAM not met",
+        "{result}"
+    );
+}
+
+#[test]
+#[ignore = "requires brewery-dispatch, brewery-worker and loopback OpenSSH"]
+fn indexed_offline_capability_follows_the_editor_not_the_worker() {
+    let mut fixture = EditorFixture::new();
+    fixture.launch(true, true);
+    fixture.set_editor_ready(false);
+    let (root, scratch, pin) = fixture.scratch();
+    let request = generate_job(&scratch, &pin);
+    let (status, message) = fixture
+        .app
+        .request("POST", "/api/jobs", Some(request.clone()), "");
+    assert_eq!(
+        status, 409,
+        "unprobed editor must not admit jobs: {message}"
+    );
+    assert!(message.contains("probe"), "{message}");
+    fixture.app.json(
+        "POST",
+        "/api/admin/actions",
+        Some(json!({"action":"set_weight_editor","worker":"alpha","revision":0,"enabled":true})),
+        200,
+    );
+    let editor = await_offline_probe(&fixture.app, "indexed_hf_generate");
+    assert!(
+        editor["reasons"]["indexed_hf_generate"]
+            .as_str()
+            .unwrap()
+            .contains("BREWERY_RUNTIME_EVAL"),
+        "{editor}"
+    );
+    fixture.app.stop();
+    fixture.launch(true, true);
+
+    await_offline_probe(&fixture.app, "hf_generate");
+    let host = await_offline_probe(&fixture.app, "indexed_hf_generate");
+    assert_eq!(host["capabilities"]["hf_generate"], true, "{host}");
+    assert_eq!(host["capabilities"]["indexed_hf_generate"], false, "{host}");
+    let reason = host["reasons"]["indexed_hf_generate"].as_str().unwrap();
+    assert!(reason.contains("BREWERY_RUNTIME_EVAL"), "{reason}");
+    let (status, message) = fixture
+        .app
+        .request("POST", "/api/jobs", Some(request.clone()), "");
+    assert_eq!(status, 409, "{message}");
+    assert!(message.contains(reason), "{message}");
+
+    fixture.app.stop();
+    fixture.set_editor_ready(true);
+    fixture.launch(false, true);
+    let app = &fixture.app;
+    await_offline_probe(app, "hf_generate");
+    let host = await_offline_probe(app, "indexed_hf_generate");
+    assert_eq!(host["capabilities"]["hf_generate"], false, "{host}");
+    assert_eq!(host["capabilities"]["indexed_hf_generate"], true, "{host}");
+    assert!(host["reasons"]["indexed_hf_generate"].is_null(), "{host}");
+    assert_eq!(host["capabilities"]["gguf_generate"], false, "{host}");
+    assert_eq!(
+        host["capabilities"]["indexed_gguf_generate"], true,
+        "{host}"
+    );
+    assert_eq!(host["capabilities"]["gguf_quality_ready"], false, "{host}");
+    assert_eq!(
+        host["capabilities"]["indexed_gguf_quality_ready"], true,
+        "{host}"
+    );
+    let (status, message) = app.request("POST", "/api/jobs", Some(generate_job(&root, &pin)), "");
+    assert_eq!(status, 409, "{message}");
+    let result = await_terminal(app, &app.enqueue(request));
+    assert_eq!(result["state"], "succeeded", "{result}");
+}
+
+#[test]
+#[ignore = "requires brewery-dispatch, brewery-worker and loopback OpenSSH"]
+fn text_gguf_conversion_refuses_an_unready_required_quality_runtime() {
+    let mut fixture = EditorFixture::new();
+    fixture.launch(false, true);
+    fixture.set_editor_ready(false);
+    let (source, scratch, pin) = fixture.scratch();
+    fixture.app.stop();
+    fixture.launch(false, true);
+    let indexed = json!({"format":"gguf","input_ids":[scratch],
+        "options":{"preset":"Q8_0","scratch_sha256":pin}});
+    let ordinary = json!({"format":"gguf","input_ids":[source],"options":{"preset":"Q8_0"}});
+    for body in [&ordinary, &indexed] {
+        let (status, message) =
+            fixture
+                .app
+                .request("POST", "/api/conversions", Some(body.clone()), "");
+        assert_eq!(status, 409, "{message}");
+        assert!(message.contains("Quality required, not ready"), "{message}");
+    }
+    let state = fixture.app.json("GET", "/api/state", None, 200);
+    let host = &state["hosts"][0];
+    assert_eq!(host["gguf_quality_required"], true, "{host}");
+    assert_eq!(host["capabilities"]["gguf_quality"], true, "{host}");
+    for key in ["gguf_quality_ready", "indexed_gguf_quality_ready"] {
+        assert_eq!(host["capabilities"][key], false, "{host}");
+        assert!(host["reasons"][key].is_string(), "{host}");
+    }
+
+    fixture.app.stop();
+    fixture.launch(false, false);
+    for body in [ordinary, indexed] {
+        let row = fixture
+            .app
+            .json("POST", "/api/conversions", Some(body), 201);
+        assert_eq!(row["quality_status"], "not_checked", "{row}");
+    }
 }

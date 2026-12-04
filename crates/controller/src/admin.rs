@@ -43,6 +43,7 @@ const PROVISION_UNAVAILABLE: &str =
 pub struct Admin {
     catalog: Catalog,
     db: Mutex<Connection>,
+    offline_editors: Mutex<BTreeMap<String, (uuid::Uuid, crate::dispatch::EditorReadiness)>>,
     changes: Semaphore,
     command: PathBuf,
     runtime_helper: Option<PathBuf>,
@@ -364,10 +365,59 @@ impl Admin {
         Ok(Some(Self {
             catalog,
             db: Mutex::new(db),
+            offline_editors: Mutex::default(),
             changes: Semaphore::new(1),
             command: command.to_owned(),
             runtime_helper,
         }))
+    }
+
+    pub(crate) async fn probe_saved_offline_editors(
+        &self,
+        dispatcher: &Arc<crate::dispatch::Dispatcher>,
+        hosts: &[Host],
+    ) -> Result<(), Error> {
+        let mut probes = tokio::task::JoinSet::new();
+        {
+            let db = self.db.lock().map_err(|_| "admin storage unavailable")?;
+            for host in hosts {
+                let policy = infra_policy::Policy::load(&db, &host.id)?;
+                if let Some(generation) = verified_editor(dispatcher, &host.id, &policy) {
+                    let dispatcher = dispatcher.clone();
+                    let id = host.id.clone();
+                    probes.spawn(async move {
+                        let readiness = dispatcher.probe_offline_editor(&id, generation).await;
+                        (id, generation, readiness)
+                    });
+                }
+            }
+        }
+        while let Some(result) = probes.join_next().await {
+            let (id, generation, readiness) = result?;
+            self.record_offline_editor(&id, generation, readiness);
+        }
+        Ok(())
+    }
+
+    fn record_offline_editor(
+        &self,
+        host: &str,
+        generation: uuid::Uuid,
+        readiness: crate::dispatch::EditorReadiness,
+    ) {
+        self.offline_editors
+            .lock()
+            .expect("editor readiness lock")
+            .insert(host.into(), (generation, readiness));
+    }
+
+    pub(crate) fn describe_offline_editor(&self, host: &mut Host, generation: uuid::Uuid) {
+        let results = self.offline_editors.lock().expect("editor readiness lock");
+        let readiness = results
+            .get(&host.id)
+            .filter(|(verified, _)| *verified == generation)
+            .map(|(_, readiness)| readiness);
+        crate::dispatch::describe_editor_readiness(host, readiness);
     }
 
     fn legacy_host(&self, db: &Connection, mut host: Host) -> Result<Option<Host>, Error> {
@@ -641,22 +691,28 @@ fn editor_available(
         || (host.id == crate::backend_hf::ID && host.capabilities["weight_inspect"])
 }
 
-fn advertise_remote(app: &App, host: &mut Host, policy: &infra_policy::Policy) -> bool {
-    let binding = app.ssh_hosts.editor_transport(&host.id);
-    if !app
+fn verified_editor(
+    dispatcher: &crate::dispatch::Dispatcher,
+    id: &str,
+    policy: &infra_policy::Policy,
+) -> Option<uuid::Uuid> {
+    let receipt = policy.remote_editor.as_ref()?;
+    let binding = dispatcher.ssh_hosts.editor_transport(id);
+    dispatcher
         .remote_edit
-        .available(policy.remote_editor.as_ref(), binding.as_ref())
-    {
+        .available(Some(receipt), binding.as_ref())
+        .then_some(receipt.generation)
+}
+
+fn advertise_remote(app: &App, host: &mut Host, policy: &infra_policy::Policy) -> bool {
+    let Some(generation) = verified_editor(&app.dispatcher, &host.id, policy) else {
         return false;
+    };
+    app.remote_edit.advertise(host, generation);
+    if let Some(admin) = &app.admin {
+        admin.describe_offline_editor(host, generation);
     }
-    app.remote_edit.advertise(
-        host,
-        policy
-            .remote_editor
-            .as_ref()
-            .expect("verified receipt")
-            .generation,
-    );
+    app.dispatcher.describe_hf_probe(host, Some(generation));
     true
 }
 
@@ -865,6 +921,14 @@ async fn apply(app: Arc<App>, action: Action) -> ApiResult<Json<Value>> {
                 saved.as_ref(),
             )
             .await;
+        let readiness = match &receipt {
+            Ok(receipt) => Some(
+                app.dispatcher
+                    .probe_offline_editor(id, receipt.generation)
+                    .await,
+            ),
+            Err(_) => None,
+        };
         {
             let _store = app.store.lock().map_err(ApiError::storage)?;
             let mut db = admin.db.lock().map_err(ApiError::storage)?;
@@ -891,11 +955,13 @@ async fn apply(app: Arc<App>, action: Action) -> ApiResult<Json<Value>> {
                 .revision
                 .checked_add(1)
                 .ok_or(ApiError::conflict("Host policy revision limit reached"))?;
+            let generation = receipt.generation;
             current.remote_editor = Some(receipt);
             current.weight_editor = Some(true);
             current.save(&tx, id).map_err(ApiError::storage)?;
             record_audit(&tx, &action, "applied")?;
             tx.commit().map_err(ApiError::storage)?;
+            admin.record_offline_editor(id, generation, readiness.expect("probed editor receipt"));
         }
         return admin.view(&app).await.map(Json).map_err(ApiError::storage);
     }
@@ -903,6 +969,19 @@ async fn apply(app: Arc<App>, action: Action) -> ApiResult<Json<Value>> {
     | Action::SetHostResources { revision, .. }
     | Action::SetWeightEditor { revision, .. } = &action
     {
+        if matches!(action, Action::SetWeightEditor { enabled: true, .. }) {
+            let generation = {
+                let db = admin.db.lock().map_err(ApiError::storage)?;
+                let policy = infra_policy::Policy::load(&db, id).map_err(ApiError::storage)?;
+                (policy.revision == *revision)
+                    .then(|| verified_editor(&app.dispatcher, id, &policy))
+                    .flatten()
+            };
+            if let Some(generation) = generation {
+                let readiness = app.dispatcher.probe_offline_editor(id, generation).await;
+                admin.record_offline_editor(id, generation, readiness);
+            }
+        }
         {
             // Serialize against queue allocation and admission.
             let _store = app.store.lock().map_err(ApiError::storage)?;

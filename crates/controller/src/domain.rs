@@ -447,6 +447,8 @@ pub struct Host {
     pub(crate) denied_job_kinds: BTreeSet<String>,
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub gguf_quality_required: bool,
     pub capabilities: BTreeMap<String, bool>,
     pub component_cpu_only: bool,
     pub reasons: BTreeMap<String, String>,
@@ -497,10 +499,31 @@ impl Reason {
     }
 }
 
+pub(crate) const GGUF_QUALITY_READY: &str = "gguf_quality_ready";
+pub(crate) const INDEXED_GGUF_QUALITY_READY: &str = "indexed_gguf_quality_ready";
+pub(crate) const INDEXED_HF_GENERATE: &str = "indexed_hf_generate";
+pub(crate) const INDEXED_GGUF_GENERATE: &str = "indexed_gguf_generate";
+
+pub(crate) fn quality_capability(indexed: bool) -> &'static str {
+    if indexed {
+        INDEXED_GGUF_QUALITY_READY
+    } else {
+        GGUF_QUALITY_READY
+    }
+}
+
+pub(crate) fn offline_capability(kind: &str, indexed: bool) -> Option<&'static str> {
+    if indexed {
+        (kind == "hf").then_some(INDEXED_HF_GENERATE)
+    } else {
+        brewery_worker::runtime_eval::capability(kind)
+    }
+}
+
 impl Host {
     pub(crate) fn has_offline_inference(&self) -> bool {
         use brewery_worker::runtime_eval::{GGUF, HF};
-        [GGUF, HF]
+        [GGUF, HF, INDEXED_HF_GENERATE]
             .iter()
             .any(|key| self.capabilities.get(*key) == Some(&true))
     }
@@ -777,6 +800,19 @@ impl Host {
                 });
             }
         }
+        let gguf_quality_required = capabilities[brewery_worker::gguf_quality::JOB];
+        for (capability, reason) in [
+            (
+                GGUF_QUALITY_READY,
+                "The worker's GGUF quality runtime probe has not run",
+            ),
+            (INDEXED_GGUF_GENERATE, "No verified editor is active"),
+            (INDEXED_HF_GENERATE, "No verified editor is active"),
+            (INDEXED_GGUF_QUALITY_READY, "No verified editor is active"),
+        ] {
+            capabilities.insert(capability.into(), false);
+            reasons.insert(capability.into(), reason.into());
+        }
         let hy4 = options
             .remove(brewery_worker::hy4::CAPABILITY)
             .unwrap_or(false);
@@ -880,6 +916,7 @@ impl Host {
             denied_job_kinds: BTreeSet::new(),
             id: id.into(),
             name,
+            gguf_quality_required,
             capabilities,
             component_cpu_only,
             reasons,
@@ -1167,7 +1204,8 @@ pub fn candidates<'a>(job: &Job, envelope: &Envelope, hosts: &'a [Host]) -> Vec<
                 let Some(input) = envelope.inputs.first() else {
                     return false;
                 };
-                let Some(cap) = brewery_worker::runtime_eval::capability(&input.kind) else {
+                let indexed = !envelope.scratch_pins.is_empty();
+                let Some(cap) = offline_capability(&input.kind, indexed) else {
                     return false;
                 };
                 host.id == job.host
@@ -1177,19 +1215,23 @@ pub fn candidates<'a>(job: &Job, envelope: &Envelope, hosts: &'a [Host]) -> Vec<
                     && host.capabilities.get(cap) == Some(&true)
                     && host.capabilities.get(brewery_worker::hy4::CAPABILITY) != Some(&true)
                     && host.capabilities.get(brewery_worker::hy4::ENCODE) != Some(&true)
-                    && (envelope.scratch_pins.is_empty()
+                    && (!indexed
                         || job.remote_editor.is_some() && host.remote_editor == job.remote_editor)
             })
             .collect();
     }
     use brewery_worker::gguf_quality::{JOB as QUALITY, STAGE as RUNTIME};
-    if job.kind == RUNTIME {
+    if job.kind == RUNTIME || job.kind == QUALITY {
         return hosts
             .iter()
             .filter(|host| {
                 host.id == job.host
                     && !host.scheduling_paused
                     && host.capabilities.get(QUALITY) == Some(&true)
+                    && host
+                        .capabilities
+                        .get(quality_capability(job.remote_editor.is_some()))
+                        == Some(&true)
                     && if job.remote_editor.is_some() {
                         host.remote_editor == job.remote_editor
                             && host
@@ -1214,7 +1256,10 @@ pub fn candidates<'a>(job: &Job, envelope: &Envelope, hosts: &'a [Host]) -> Vec<
                 host.id == job.host
                     && host.remote_editor == job.remote_editor
                     && !host.scheduling_paused
-                    && host.capabilities.get(crate::gguf::INDEXED_SCRATCH_CAPABILITY) == Some(&true)
+                    && host
+                        .capabilities
+                        .get(crate::gguf::INDEXED_SCRATCH_CAPABILITY)
+                        == Some(&true)
                     && envelope.inputs.iter().all(|input| input.host == host.id)
             })
             .collect();

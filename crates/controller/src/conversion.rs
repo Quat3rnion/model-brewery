@@ -123,12 +123,7 @@ impl Conversion {
                     row.decode_backend.as_deref(),
                     hosts,
                 );
-                let unsupported_quality = row
-                    .options
-                    .contains_key("ppl_max_ratio")
-                    .then(|| Self::quality_skip_reason(host, &envelope))
-                    .flatten()
-                    .map(|reason| Reason::link(reason, "#/convert"));
+                let unsupported_quality = row.quality_blocker(host, &envelope);
                 if let Some(reason) = reasons.into_iter().next().or(unsupported_quality) {
                     blocked.get_or_insert(reason);
                     false
@@ -151,7 +146,7 @@ impl Conversion {
             })?;
         row.host = host.id.clone();
         row.configure_quality(host, &envelope);
-        row.require_configured_quality()?;
+        row.require_configured_quality(host, &envelope)?;
         let (job, envelope) = row
             .build("inspect", envelope.inputs, None, recipe.as_ref())
             .map_err(StartError::Invalid)?;
@@ -197,7 +192,7 @@ impl Conversion {
             Self::prepare(request, vec![source], None).map_err(StartError::Invalid)?;
         row.indexed_editor = Some(generation);
         row.configure_quality(host, &env);
-        row.require_configured_quality()?;
+        row.require_configured_quality(host, &env)?;
         let (job, env) = row
             .build("inspect", env.inputs, None, recipe.as_ref())
             .map_err(StartError::Invalid)?;
@@ -584,25 +579,46 @@ impl Conversion {
             Some("Quality not checked: a vision projector is not a text model.")
         } else if conversion.options.contains_key("encoder_family") {
             Some("Quality not checked: the stock llama.cpp runner cannot load this fork format.")
-        } else if host.capabilities.get(gguf_quality::JOB) != Some(&true) {
-            Some("Quality not checked: the worker has no GGUF quality runner.")
+        } else if !host.gguf_quality_required {
+            Some("Quality not checked: GGUF quality is not enabled on this worker.")
         } else {
             None
         }
     }
 
-    fn require_configured_quality(&self) -> Result<(), StartError> {
-        if self.options.contains_key("ppl_max_ratio")
-            && self.quality_status != Some(QualityStatus::Pending)
-        {
-            return Err(StartError::Blocked(Reason::link(
-                self.quality_reason
-                    .as_deref()
-                    .unwrap_or("Select a text GGUF quality worker."),
-                "#/convert",
-            )));
+    fn quality_blocker(&self, host: &Host, conversion: &Envelope) -> Option<Reason> {
+        if self.format.is_hgn() {
+            return None;
         }
-        Ok(())
+        if let Some(reason) = Self::quality_skip_reason(host, conversion) {
+            return self
+                .options
+                .contains_key("ppl_max_ratio")
+                .then(|| Reason::link(reason, "#/convert"));
+        }
+        let capability = crate::domain::quality_capability(self.indexed_editor.is_some());
+        let blocked = if host.capabilities.get(gguf_quality::JOB) != Some(&true) {
+            Some(host.capability_reason(gguf_quality::JOB).text)
+        } else if host.capabilities.get(capability) != Some(&true) {
+            Some(host.capability_reason(capability).text)
+        } else {
+            None
+        };
+        blocked.map(|reason| {
+            Reason::link(
+                &format!("Quality required, not ready: {reason}"),
+                "#/convert",
+            )
+        })
+    }
+
+    fn require_configured_quality(
+        &self,
+        host: &Host,
+        conversion: &Envelope,
+    ) -> Result<(), StartError> {
+        self.quality_blocker(host, conversion)
+            .map_or(Ok(()), |reason| Err(StartError::Blocked(reason)))
     }
 
     pub(crate) fn runtime_gate(&self, verified: &Value) -> gguf_quality::Gate {

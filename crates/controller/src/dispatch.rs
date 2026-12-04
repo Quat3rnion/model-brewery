@@ -1,6 +1,9 @@
 use crate::{
     App, Error, backend_hf,
-    domain::{Envelope, Job, ProgressDetail, State, candidates},
+    domain::{
+        Envelope, GGUF_QUALITY_READY, Host, INDEXED_GGUF_GENERATE, INDEXED_GGUF_QUALITY_READY,
+        INDEXED_HF_GENERATE, Job, ProgressDetail, State, candidates,
+    },
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, value::RawValue};
@@ -8,7 +11,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     process::Stdio,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
@@ -20,6 +23,38 @@ use tokio::{
 
 const RESULT_LIMIT: usize = 32 * 1024 * 1024;
 const SHORT_RPC: Duration = Duration::from_secs(30);
+const OFFLINE_PROBE_FAILED: &str =
+    "Pinned offline runtime probe did not pass; check the executor configuration";
+pub(crate) const HF_PROBE_PENDING: &str = "HF runtime pending probe";
+pub(crate) const HF_PROBE_TIMEOUT_SETTING: &str = "BREWERY_HF_PROBE_TIMEOUT_SECS";
+
+type Readiness = Result<(), String>;
+pub(crate) type EditorReadiness = [Readiness; 2];
+type ProbeResult = Arc<Mutex<Readiness>>;
+pub(crate) type HfProbes = Mutex<BTreeMap<(String, Option<uuid::Uuid>), ProbeResult>>;
+
+fn describe_readiness(host: &mut Host, capability: &str, result: &Readiness) {
+    host.capabilities.insert(capability.into(), result.is_ok());
+    match result {
+        Ok(()) => {
+            host.reasons.remove(capability);
+        }
+        Err(reason) => {
+            host.reasons.insert(capability.into(), reason.clone());
+        }
+    }
+}
+
+pub(crate) fn describe_editor_readiness(host: &mut Host, readiness: Option<&EditorReadiness>) {
+    let unprobed = Err("The indexed editor's pinned offline runtime probe has not run".into());
+    for (index, capability) in [INDEXED_GGUF_GENERATE, INDEXED_GGUF_QUALITY_READY]
+    .into_iter()
+    .enumerate()
+    {
+        describe_readiness(host, capability, readiness.map_or(&unprobed, |r| &r[index]));
+    }
+    describe_readiness(host, INDEXED_HF_GENERATE, &unprobed);
+}
 
 pub struct Dispatcher {
     pub command: PathBuf,
@@ -29,6 +64,8 @@ pub struct Dispatcher {
     pub remote_edit: Arc<crate::remote_edit::Installer>,
     pub launch_timeout: Duration,
     pub poll: Duration,
+    pub hf_probe_timeout: Duration,
+    pub hf_probes: HfProbes,
 }
 
 #[derive(Deserialize)]
@@ -158,60 +195,95 @@ impl Dispatcher {
         verified
     }
 
-    pub(crate) async fn probe_offline_inference(&self, hosts: &mut [crate::domain::Host]) {
+    pub(crate) async fn probe_offline_inference(&self, hosts: &mut [Host]) {
         use brewery_worker::runtime_eval::{GGUF, HF};
         let mut probes = JoinSet::new();
-        for (index, host) in hosts.iter().enumerate() {
-            for (capability, kind) in [(GGUF, "gguf"), (HF, "hf")] {
-                if host.capabilities.get(capability) != Some(&true) {
+        for (index, host) in hosts.iter_mut().enumerate() {
+            describe_readiness(
+                host,
+                GGUF_QUALITY_READY,
+                &Err("GGUF quality is not enabled on this worker".into()),
+            );
+            for (capability, kind, enabled) in [
+                (GGUF, "gguf", host.capabilities.get(GGUF) == Some(&true)),
+                (GGUF_QUALITY_READY, "quality", host.gguf_quality_required),
+            ] {
+                if !enabled {
                     continue;
                 }
                 let host = host.id.clone();
                 let dispatch = self.command.clone();
+                let config = self.ssh_hosts.config_for(&[&host]);
                 probes.spawn(async move {
-                    let read = async {
-                        let mut child = Command::new(dispatch)
-                            .args(["offline-inference-probe", &host, kind])
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::piped())
-                            .stderr(Stdio::null())
-                            .kill_on_drop(true)
-                            .spawn()?;
-                        let stdout = child.stdout.take().expect("piped stdout");
-                        let (bytes, status) =
-                            tokio::try_join!(read_limited(stdout, 4096), child.wait())?;
-                        Ok::<_, std::io::Error>(
-                            status
-                                .success()
-                                .then(|| serde_json::from_slice::<Value>(&bytes).ok())
-                                .flatten(),
-                        )
+                    let result = match config {
+                        Ok(config) => {
+                            offline_probe(&dispatch, &host, kind, config.as_deref(), SHORT_RPC)
+                                .await
+                        }
+                        Err(_) => Err(OFFLINE_PROBE_FAILED.into()),
                     };
-                    let result = timeout(SHORT_RPC, read)
-                        .await
-                        .ok()
-                        .and_then(Result::ok)
-                        .flatten();
                     (index, capability, result)
                 });
             }
         }
         while let Some(Ok((index, capability, result))) = probes.join_next().await {
-            if let Some(result) = &result {
-                if result["ready"] == true {
-                    continue;
-                }
+            describe_readiness(&mut hosts[index], capability, &result);
+        }
+        for host in hosts {
+            if host.capabilities.get(HF) == Some(&true) {
+                let config = self.ssh_hosts.config_for(&[&host.id]);
+                self.start_hf_probe(host.id.clone(), None, config.map_err(|_| ()));
+                self.describe_hf_probe(host, None);
             }
-            let host = &mut hosts[index];
-            host.capabilities.insert(capability.into(), false);
-            let reason = result
-                .as_ref()
-                .and_then(|value| value["reason"].as_str())
-                .filter(|s| s.len() <= 256 && !s.chars().any(char::is_control))
-                .unwrap_or(
-                    "Pinned offline runtime probe did not pass; check the worker configuration",
-                );
-            host.reasons.insert(capability.into(), reason.into());
+        }
+    }
+
+    pub(crate) async fn probe_offline_editor(&self, host: &str, id: uuid::Uuid) -> EditorReadiness {
+        let config = self.remote_edit.config_for(id);
+        self.start_hf_probe(host.to_owned(), Some(id), Ok(Some(config.clone())));
+        let probe = |kind| offline_probe(&self.command, host, kind, Some(&config), SHORT_RPC);
+        let (gguf, quality) = tokio::join!(probe("gguf"), probe("quality"));
+        [gguf, quality]
+    }
+
+    fn start_hf_probe(
+        &self,
+        host: String,
+        editor: Option<uuid::Uuid>,
+        config: Result<Option<PathBuf>, ()>,
+    ) {
+        let result = Arc::new(Mutex::new(Err(HF_PROBE_PENDING.into())));
+        {
+            let mut probes = self.hf_probes.lock().expect("HF probe lock");
+            probes.retain(|(id, route), _| id != &host || route.is_some() != editor.is_some());
+            probes.insert((host.clone(), editor), result.clone());
+        }
+        let dispatch = self.command.clone();
+        let deadline = self.hf_probe_timeout;
+        tokio::spawn(async move {
+            let ready = match config {
+                Ok(config) => {
+                    offline_probe(&dispatch, &host, "hf", config.as_deref(), deadline).await
+                }
+                Err(()) => Err(OFFLINE_PROBE_FAILED.into()),
+            };
+            *result.lock().expect("HF probe result lock") = ready;
+        });
+    }
+
+    pub(crate) fn describe_hf_probe(&self, host: &mut Host, editor: Option<uuid::Uuid>) {
+        let probes = self.hf_probes.lock().expect("HF probe lock");
+        if let Some(result) = probes.get(&(host.id.clone(), editor)) {
+            let capability = if editor.is_some() {
+                INDEXED_HF_GENERATE
+            } else {
+                brewery_worker::runtime_eval::HF
+            };
+            describe_readiness(
+                host,
+                capability,
+                &result.lock().expect("HF probe result lock"),
+            );
         }
     }
 
@@ -426,6 +498,62 @@ impl Dispatcher {
             return Err(format!("{action} exited {status}: {}", bounded(&text, 2048)).into());
         }
         Ok(serde_json::from_slice(&stdout)?)
+    }
+}
+
+async fn offline_probe(
+    dispatch: &std::path::Path,
+    host: &str,
+    kind: &str,
+    config: Option<&std::path::Path>,
+    deadline: Duration,
+) -> Readiness {
+    let read = async {
+        let mut command = Command::new(dispatch);
+        if let Some(config) = config {
+            command.env("BREWERY_DISPATCH_CONFIG", config);
+        }
+        command.args(["offline-inference-probe", host, kind]);
+        if kind == "hf" {
+            command.arg(deadline.as_secs().to_string());
+        }
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let stdout = child.stdout.take().expect("piped stdout");
+        let (bytes, status) = tokio::try_join!(read_limited(stdout, 4096), child.wait())?;
+        Ok::<_, std::io::Error>(
+            status
+                .success()
+                .then(|| serde_json::from_slice::<Value>(&bytes).ok())
+                .flatten(),
+        )
+    };
+    let result = match timeout(deadline, read).await {
+        Ok(result) => result.ok().flatten(),
+        Err(_) if kind == "hf" => {
+            return Err(format!(
+                "HF runtime probe timed out after {} s",
+                deadline.as_secs()
+            ));
+        }
+        Err(_) => None,
+    };
+    if result
+        .as_ref()
+        .is_some_and(|result| result["ready"] == true)
+    {
+        Ok(())
+    } else {
+        Err(result
+            .as_ref()
+            .and_then(|value| value["reason"].as_str())
+            .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
+            .unwrap_or(OFFLINE_PROBE_FAILED)
+            .into())
     }
 }
 
@@ -694,6 +822,10 @@ async fn drive(
                 && let Some(host) = hosts.iter_mut().find(|h| h.id == job.host)
             {
                 dispatch.remote_edit.advertise(host, generation);
+                if let Some(admin) = &app.admin {
+                    admin.describe_offline_editor(host, generation);
+                }
+                dispatch.describe_hf_probe(host, Some(generation));
             }
             let allowed = candidates(&job, &envelope, &hosts)
                 .iter()
