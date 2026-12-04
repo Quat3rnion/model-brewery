@@ -1,4 +1,4 @@
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use std::{
@@ -34,7 +34,7 @@ fn register(root: &Path, snapshot: &Path, port: u16) -> Output {
     let config = root.join("hf-policy.json");
     fs::write(
         &config,
-        json!([{"hfr":"/bin/false","max_bytes":10000,"fixture_port":port},
+        json!([{"hfr":"/bin/false","max_bytes":(16<<20),"fixture_port":port},
              root.join("unused-stage"), 0])
         .to_string(),
     )
@@ -151,4 +151,75 @@ fn checks_both_shards_of_an_existing_snapshot_and_returns_an_offline_receipt() {
         serde_json::from_slice::<Value>(&checked.stdout).unwrap(),
         json!({"verified":true})
     );
+}
+
+#[test]
+fn registration_rejects_inventory_changes_during_verification() {
+    use std::{ffi::CString, io::Read, os::fd::FromRawFd, os::unix::ffi::OsStrExt};
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let root = dir.path();
+    let snapshot = root.join("snapshot");
+    fs::create_dir(&snapshot).unwrap();
+    let bytes = vec![42u8; 8 << 20];
+    let path = snapshot.join(SHARDS[1].0);
+    fs::write(&path, &bytes).unwrap();
+    fs::write(snapshot.join(SHARDS[0].0), SHARDS[0].1).unwrap();
+    let files = [(SHARDS[0].0, SHARDS[0].1), (SHARDS[1].0, bytes.as_slice())];
+    let rows: Vec<_> = files
+        .into_iter()
+        .map(|(path, bytes)| {
+            json!({
+                "type":"file","path":path,"size":bytes.len(),"oid":git_blob(bytes),
+                "lfs":{"size":bytes.len(),"oid":sha256(bytes)}
+            })
+        })
+        .collect();
+    let hub = Server::http("127.0.0.1:0").unwrap();
+    let port = hub.server_addr().to_ip().unwrap().port();
+    let server = thread::spawn(move || {
+        for _ in 0..2 {
+            let request = hub.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            let body = if request.url().contains("/revision/") {
+                json!({"id":"owner/model","sha":COMMIT,"private":false,"gated":false})
+            } else {
+                json!(rows)
+            };
+            request
+                .respond(Response::from_string(body.to_string()))
+                .unwrap();
+        }
+    });
+    let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+    assert!(fd >= 0);
+    let name = CString::new(path.as_os_str().as_bytes()).unwrap();
+    assert!(unsafe { libc::inotify_add_watch(fd, name.as_ptr(), libc::IN_OPEN) } >= 0);
+    let root_copy = snapshot.clone();
+    let mutation = thread::spawn(move || {
+        let mut watch = unsafe { fs::File::from_raw_fd(fd) };
+        let mut poll = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(
+            unsafe { libc::poll(&mut poll, 1, 8000) },
+            1,
+            "engine did not reach hashing"
+        );
+        assert!(watch.read(&mut [0u8; 512]).unwrap() > 0);
+        // The first shard has already been hashed. Replace it with identical
+        // bytes in a different inode and add an unexpected file.
+        let replacement = root_copy.join("replacement");
+        fs::write(&replacement, SHARDS[0].1).unwrap();
+        fs::rename(replacement, root_copy.join(SHARDS[0].0)).unwrap();
+        fs::write(root_copy.join("extra.txt"), "unattested").unwrap();
+    });
+    let result = register(root, &snapshot, port);
+    server.join().unwrap();
+    mutation.join().unwrap();
+    assert!(
+        !result.status.success(),
+        "snapshot changed but a receipt was issued"
+    );
+    assert!(result.stdout.is_empty());
 }

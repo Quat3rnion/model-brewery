@@ -1,28 +1,27 @@
 //! Stage a pinned artifact, commit to a fixed Hub origin, then check that commit.
 use crate::{
-    hf_download::{auth, inventory, metadata_client, page, ModelInfo},
-    progress::Progress,
     Job,
+    hf_download::{ModelInfo, auth, inventory, metadata_client, page},
+    progress::Progress,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use brewery_worker::{
-    available,
+    Entry, available,
     hf_download::{
-        is_commit, safe_tree_path, split_gguf, FileIdentity, PublishConfig, PublishSpec, Spec,
-        FILE_LIMIT, MAX_FILES, PUBLISH, SPLIT_THRESHOLD,
+        FILE_LIMIT, FileIdentity, MAX_FILES, PUBLISH, PublishConfig, PublishSpec, SPLIT_THRESHOLD,
+        Spec, is_commit, safe_tree_path, split_gguf,
     },
     tree_digest,
     weight_source::open_regular_linked,
-    Entry,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
-    fs::{self, OpenOptions},
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File, OpenOptions},
     io::Read,
-    os::unix::fs::MetadataExt,
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::Path,
     process::{Command, Stdio},
 };
@@ -128,27 +127,44 @@ fn gguf_names(path: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
-fn copy_or_link(from: &Path, to: &Path, expected: u64, reserve: u64) -> Result<()> {
-    match fs::hard_link(from, to) {
-        Ok(()) => Ok(()),
-        Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
-            let mut input = open_regular_linked(from)?;
-            ensure!(
-                available(to.parent().context("invalid publication stage")?)?
-                    .saturating_sub(reserve)
-                    >= expected,
-                "insufficient disk space to copy a publication file"
-            );
-            let mut output = OpenOptions::new().create_new(true).write(true).open(to)?;
-            ensure!(
-                std::io::copy(&mut (&mut input).take(expected), &mut output)? == expected
-                    && input.read(&mut [0])? == 0,
-                "source size changed while copying"
-            );
-            Ok(())
-        }
-        Err(error) => Err(error.into()),
+fn private_copy(mut input: File, to: &Path, expected: u64, reserve: u64) -> Result<()> {
+    let mut output = OpenOptions::new().create_new(true).write(true).open(to)?;
+    // Linux FICLONE: an independent copy-on-write inode, never a hard link.
+    if unsafe { libc::ioctl(output.as_raw_fd(), libc::FICLONE, input.as_raw_fd()) } != 0 {
+        ensure!(
+            available(to.parent().context("invalid publication stage")?)?.saturating_sub(reserve)
+                >= expected,
+            "insufficient disk space to copy a publication file"
+        );
+        ensure!(
+            std::io::copy(&mut (&mut input).take(expected), &mut output)? == expected
+                && input.read(&mut [0])? == 0,
+            "source size changed while copying"
+        );
     }
+    ensure!(
+        output.metadata()?.len() == expected,
+        "source size changed while staging"
+    );
+    Ok(())
+}
+
+fn check_gguf_set(root: &Path, names: &[String]) -> Result<()> {
+    for (i, name) in names.iter().enumerate() {
+        let (count, index) = crate::gguf::split_metadata(open_regular_linked(&root.join(name))?)?;
+        if names.len() == 1 {
+            ensure!(
+                split_gguf(name).is_none() && count.unwrap_or(1) == 1 && index.unwrap_or(0) == 0,
+                "GGUF split metadata indicates a missing or misnamed shard"
+            );
+        } else {
+            ensure!(
+                count == Some(names.len() as u64) && index == Some(i as u64),
+                "GGUF split metadata disagrees with staged shards"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn card(spec: &PublishSpec, kind: &str) -> String {
@@ -216,7 +232,7 @@ fn split(
                 .all(|(i, name)| { split_gguf(name) == Some((prefix, i + 1, names.len())) }),
         "llama-gguf-split did not produce a complete set"
     );
-    Ok(())
+    check_gguf_set(dir, &names)
 }
 
 pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
@@ -232,7 +248,8 @@ pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
     let threshold = cfg.fixture_split_bytes.unwrap_or(SPLIT_THRESHOLD);
     let home = tempfile::tempdir_in(cwd)?;
     let stage = home.path().join("upload");
-    fs::create_dir(&stage)?;
+    let pinned = home.path().join("pinned");
+    fs::create_dir(&pinned)?;
     let (root, names) = match input.kind.as_str() {
         "hf" => (input.path.as_path(), tree(&input.path, true)?),
         "safetensors" => {
@@ -268,9 +285,11 @@ pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
     );
     let mut phase = pg.start("hf_publish_stage", "files", Some(names.len() as u64));
     let mut source = Vec::with_capacity(names.len());
+    let mut expected = BTreeMap::new();
     let mut total = 0u64;
     for name in &names {
-        let size = open_regular_linked(&root.join(name))?.metadata()?.len();
+        let input_file = open_regular_linked(&root.join(name))?;
+        let size = input_file.metadata()?.len();
         total = total
             .checked_add(size)
             .context("publication size overflow")?;
@@ -278,9 +297,12 @@ pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
             total <= cfg.max_bytes,
             "publication exceeds worker size limit"
         );
-        let file = identity(root, name)?.entry;
-        ensure!(file.bytes == size, "publication file size changed");
-        source.push(file);
+        let dest = pinned.join(name);
+        fs::create_dir_all(dest.parent().context("invalid destination")?)?;
+        private_copy(input_file, &dest, size, reserve)?;
+        let file = identity(&pinned, name)?;
+        source.push(file.entry.clone());
+        expected.insert(name.clone(), file);
         phase.advance(1);
     }
     let source_sha256 = if input.kind == "hf" || source.len() > 1 {
@@ -292,19 +314,24 @@ pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
         source_sha256 == spec.source_sha256,
         "source SHA-256 does not match publication pin"
     );
+    if input.kind == "gguf" {
+        check_gguf_set(&pinned, &names)?;
+    }
     let was_split = source.len() == 1 && input.kind == "gguf" && source[0].bytes > threshold;
     if was_split {
+        fs::create_dir(&stage)?;
         split(
             &cfg,
-            &input.path,
+            &pinned.join(&source[0].path),
             &stage.join(input.path.file_stem().context("invalid GGUF name")?),
             source[0].bytes,
             reserve,
         )?;
-        ensure!(
-            identity(root, &source[0].path)?.entry == source[0],
-            "GGUF source changed during split"
-        );
+        fs::remove_dir_all(&pinned)?;
+        expected.clear();
+        for name in tree(&stage, false)? {
+            expected.insert(name.clone(), identity(&stage, &name)?);
+        }
     } else {
         for file in &source {
             if file.path == "README.md" {
@@ -314,36 +341,19 @@ pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
                 file.bytes <= FILE_LIMIT && (input.kind != "gguf" || file.bytes <= threshold),
                 "publication file is too large; reshard SafeTensors or split the original GGUF"
             );
-            let dest = stage.join(&file.path);
-            fs::create_dir_all(dest.parent().context("invalid destination")?)?;
-            copy_or_link(&root.join(&file.path), &dest, file.bytes, reserve)?;
         }
+        fs::rename(&pinned, &stage)?;
     }
     fs::write(stage.join("README.md"), card(&spec, &input.kind))?;
-    let mut expected = BTreeMap::new();
+    expected.insert("README.md".into(), identity(&stage, "README.md")?);
     let mut published_bytes = 0u64;
-    for name in tree(&stage, false)? {
-        let file = identity(&stage, &name)?;
+    for file in expected.values() {
         published_bytes = published_bytes
             .checked_add(file.entry.bytes)
             .context("publication size overflow")?;
         ensure!(
             file.entry.bytes <= FILE_LIMIT && published_bytes <= cfg.max_bytes,
             "staged publication exceeds worker or Hub limits"
-        );
-        expected.insert(name, file);
-    }
-    if !was_split {
-        ensure!(
-            source
-                .iter()
-                .filter(|file| file.path != "README.md")
-                .all(|file| {
-                    expected
-                        .get(&file.path)
-                        .is_some_and(|staged| staged.entry == *file)
-                }),
-            "staged publication differs from the pinned source"
         );
     }
     phase.finish();
@@ -416,7 +426,7 @@ pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
             filename: None,
         },
         Some(&token),
-        true,
+        Some(&expected.keys().map(String::as_str).collect::<BTreeSet<_>>()),
         None,
     )?;
     let mut files = Vec::with_capacity(expected.len());

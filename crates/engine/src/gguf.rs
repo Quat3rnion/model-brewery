@@ -1,7 +1,7 @@
 //! Check metadata that affects the set of files and the trace engine selected.
 //! The native reader still validates tensor metadata and loads the model.
-use anyhow::{bail, ensure, Context, Result};
-use serde_json::{json, Value};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
@@ -11,6 +11,42 @@ use std::{
 
 pub fn trace_metadata(path: &Path, attested_shards: usize) -> Result<Value> {
     let file = File::open(path)?;
+    let metadata = read_metadata(file, true)?;
+    let (arch, variant, template) = (metadata.arch, metadata.variant, metadata.template);
+    ensure!(
+        arch.as_deref().is_some_and(|a| !a.is_empty()),
+        "GGUF architecture missing"
+    );
+    ensure!(
+        arch.as_deref() != Some("deepseek4") || variant.as_deref() != Some("v41_flash"),
+        "native routing captures are not supported by GGUF compare"
+    );
+    ensure!(
+        metadata.split.0.unwrap_or(1).max(1) == attested_shards as u64
+            && metadata.split.1.unwrap_or(0) == 0,
+        "GGUF split metadata disagrees with staged shards"
+    );
+    let template_sha = template
+        .as_ref()
+        .map(|s| format!("{:x}", Sha256::digest(s.as_bytes())));
+    Ok(
+        json!({"architecture":arch,"embedded_default_template_sha256":template_sha,
+              "staged_shards":attested_shards}),
+    )
+}
+
+struct Metadata {
+    arch: Option<String>,
+    variant: Option<String>,
+    template: Option<String>,
+    split: (Option<u64>, Option<u64>),
+}
+
+pub(crate) fn split_metadata(file: File) -> Result<(Option<u64>, Option<u64>)> {
+    Ok(read_metadata(file, false)?.split)
+}
+
+fn read_metadata(file: File, trace: bool) -> Result<Metadata> {
     let limit = file.metadata()?.len().min(128 << 20);
     let mut r = BufReader::new(file);
     let mut magic = [0; 4];
@@ -28,7 +64,7 @@ pub fn trace_metadata(path: &Path, attested_shards: usize) -> Result<Value> {
         let key = read_string(&mut r, limit, 4096)?;
         let ty = number(&mut r, 4)?;
         match key.as_str() {
-            "general.architecture" | "deepseek4.variant" | "tokenizer.chat_template" => {
+            "general.architecture" | "deepseek4.variant" | "tokenizer.chat_template" if trace => {
                 let dst = match key.as_str() {
                     "general.architecture" => &mut arch,
                     "deepseek4.variant" => &mut variant,
@@ -86,25 +122,12 @@ pub fn trace_metadata(path: &Path, attested_shards: usize) -> Result<Value> {
             "GGUF metadata exceeds inspection bounds"
         );
     }
-    ensure!(
-        arch.as_deref().is_some_and(|a| !a.is_empty()),
-        "GGUF architecture missing"
-    );
-    ensure!(
-        arch.as_deref() != Some("deepseek4") || variant.as_deref() != Some("v41_flash"),
-        "native routing captures are not supported by GGUF compare"
-    );
-    ensure!(
-        split_count.unwrap_or(1).max(1) == attested_shards as u64 && split_index.unwrap_or(0) == 0,
-        "GGUF split metadata disagrees with staged shards"
-    );
-    let template_sha = template
-        .as_ref()
-        .map(|s| format!("{:x}", Sha256::digest(s.as_bytes())));
-    Ok(
-        json!({"architecture":arch,"embedded_default_template_sha256":template_sha,
-              "staged_shards":attested_shards}),
-    )
+    Ok(Metadata {
+        arch,
+        variant,
+        template,
+        split: (split_count, split_index),
+    })
 }
 
 pub(crate) fn scalar_width(ty: u64) -> Result<u64> {

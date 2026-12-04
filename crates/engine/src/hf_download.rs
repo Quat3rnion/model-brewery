@@ -1,15 +1,15 @@
 //! Fetch public model snapshots with a provisioned, pinned hfr executable.
 pub(crate) mod auth;
 
-use crate::{progress::Progress, Job};
-use anyhow::{ensure, Context, Result};
+use crate::{Job, progress::Progress};
+use anyhow::{Context, Result, ensure};
 use brewery_worker::{
-    absolute, available, decode_limited,
-    hf_download::{is_commit, safe_tree_path, Config, FileIdentity, Spec, REGISTER},
-    is_digest, tree_digest, Entry,
+    Entry, absolute, available, decode_limited,
+    hf_download::{Config, FileIdentity, REGISTER, Spec, is_commit, safe_tree_path},
+    is_digest, tree_digest,
 };
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use std::{
@@ -132,7 +132,7 @@ pub(super) fn inventory(
     origin: String,
     spec: &Spec,
     token: Option<&str>,
-    publish: bool,
+    published_paths: Option<&BTreeSet<&str>>,
     fixture_xet_cas_port: Option<u16>,
 ) -> Result<Inventory> {
     let client = metadata_client();
@@ -142,7 +142,7 @@ pub(super) fn inventory(
     ensure!(
         info.id.eq_ignore_ascii_case(&spec.repo_id)
             && is_commit(&info.sha)
-            && (publish
+            && (published_paths.is_some()
                 || (!info.private
                     && (info.gated == false
                         || (token.is_some()
@@ -162,8 +162,13 @@ pub(super) fn inventory(
     };
     let mut listed = BTreeSet::new();
     for _ in 0..32 {
-        let (rows, next): (Vec<Row>, _) = page(&client, &url, token)?;
+        let (rows, next): (Vec<Value>, _) = page(&client, &url, token)?;
         for row in rows {
+            let path = row["path"].as_str();
+            if published_paths.is_some_and(|paths| path.is_none_or(|name| !paths.contains(name))) {
+                continue;
+            }
+            let row: Row = serde_json::from_value(row).context("invalid Hub tree entry")?;
             if let Some(name) = &spec.filename {
                 if &row.path != name {
                     continue;
@@ -255,10 +260,21 @@ impl Inventory {
 }
 
 fn scan(root: &Path, inv: &Inventory, partial: bool, existing: bool) -> Result<(u64, u64)> {
-    ensure!(
-        fs::symlink_metadata(root)?.is_dir(),
-        "unsafe download stage"
-    );
+    scan_with_identity(root, inv, partial, existing, None)
+}
+
+fn scan_with_identity(
+    root: &Path,
+    inv: &Inventory,
+    partial: bool,
+    existing: bool,
+    mut identity: Option<&mut BTreeMap<PathBuf, Stamp>>,
+) -> Result<(u64, u64)> {
+    let root_meta = fs::symlink_metadata(root)?;
+    ensure!(root_meta.is_dir(), "unsafe download stage");
+    if let Some(identity) = &mut identity {
+        identity.insert(PathBuf::new(), Stamp::new(&root_meta));
+    }
     let dirs = inv.dirs();
     let mut stack = vec![root.to_path_buf()];
     let (mut bytes, mut files) = (0u64, 0u64);
@@ -282,6 +298,9 @@ fn scan(root: &Path, inv: &Inventory, partial: bool, existing: bool) -> Result<(
                     continue;
                 }
                 ensure!(dirs.contains(name), "unexpected directory in download");
+                if let Some(identity) = &mut identity {
+                    identity.insert(name.into(), Stamp::new(&md));
+                }
                 stack.push(path);
             } else {
                 ensure!(
@@ -295,6 +314,9 @@ fn scan(root: &Path, inv: &Inventory, partial: bool, existing: bool) -> Result<(
                     );
                     bytes += expected.bytes;
                     files += 1;
+                    if let Some(identity) = &mut identity {
+                        identity.insert(name.into(), Stamp::new(&md));
+                    }
                 } else if partial {
                     let (name, journal) =
                         if let Some(name) = name.strip_suffix(".incomplete.chunks") {
@@ -608,7 +630,10 @@ fn verify(
     pg: &Progress,
     existing: bool,
 ) -> Result<Vec<FileIdentity>> {
-    scan(data, inv, false, existing)?;
+    let snapshot = existing.then(|| snapshot_identity(data, inv)).transpose()?;
+    if !existing {
+        scan(data, inv, false, false)?;
+    }
     let mut phase = pg.start_for(
         "hf_download_verify",
         "bytes",
@@ -627,6 +652,12 @@ fn verify(
             meta.is_file() && (existing || meta.nlink() == 1) && meta.len() == expected.bytes,
             "unexpected download file metadata"
         );
+        if let Some(expected) = &snapshot {
+            ensure!(
+                expected.get(Path::new(name)) == Some(&Stamp::new(&meta)),
+                "snapshot file changed before hashing"
+            );
+        }
         let mut git = expected.lfs.is_none().then(|| {
             let mut git = Sha1::new();
             git.update(format!("blob {}\0", expected.bytes));
@@ -666,6 +697,11 @@ fn verify(
         }
         if !existing {
             f.sync_all()?;
+        } else {
+            ensure!(
+                Stamp::new(&meta) == Stamp::new(&f.metadata()?),
+                "snapshot file changed during hashing"
+            );
         }
         files.push(FileIdentity::new(
             Entry {
@@ -678,7 +714,12 @@ fn verify(
         ));
         phase.file_done();
     }
-    if !existing {
+    if let Some(initial) = snapshot {
+        ensure!(
+            snapshot_identity(data, inv)? == initial,
+            "snapshot inventory or file identity changed during verification"
+        );
+    } else {
         for dir in inv.dirs().iter().rev() {
             File::open(data.join(dir))?.sync_all()?;
         }
@@ -686,6 +727,33 @@ fn verify(
     }
     phase.finish();
     Ok(files)
+}
+
+#[derive(PartialEq, Eq)]
+struct Stamp {
+    inode: (u64, u64),
+    bytes: u64,
+    mode: u32,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl Stamp {
+    fn new(m: &fs::Metadata) -> Self {
+        Self {
+            inode: (m.dev(), m.ino()),
+            bytes: m.len(),
+            mode: m.mode(),
+            modified: (m.mtime(), m.mtime_nsec()),
+            changed: (m.ctime(), m.ctime_nsec()),
+        }
+    }
+}
+
+fn snapshot_identity(root: &Path, inv: &Inventory) -> Result<BTreeMap<PathBuf, Stamp>> {
+    let mut stamps = BTreeMap::new();
+    scan_with_identity(root, inv, false, true, Some(&mut stamps))?;
+    Ok(stamps)
 }
 
 pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
@@ -728,7 +796,7 @@ pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
         cfg.endpoint(),
         &spec,
         token.as_deref(),
-        false,
+        None,
         cfg.fixture_xet_cas_port,
     )?;
     step.finish();
