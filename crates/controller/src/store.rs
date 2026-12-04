@@ -503,6 +503,17 @@ impl Store {
                         .ok_or("conversion receipt missing")?;
                     model.job_id = Some(producer.clone());
                     model.attest_output(&result["artifact"]);
+                    if row.format == crate::gguf::Format::Gguf {
+                        model.quality_status = row
+                            .quality_status
+                            .or(Some(conversion::QualityStatus::NotChecked));
+                        model.quality_reason = row.quality_reason.clone().or_else(|| {
+                            row.quality_status.is_none().then(|| {
+                                "Quality not checked: this workflow predates the runtime gate."
+                                    .into()
+                            })
+                        });
+                    }
                     Some((model, new_model))
                 } else if new_model {
                     return Err("verified conversion output missing".into());
@@ -760,6 +771,10 @@ impl Store {
         job: &Job,
         result: &Value,
     ) -> Result<std::result::Result<Option<NextConversion>, String>> {
+        if job.kind == brewery_worker::gguf_quality::STAGE {
+            let gate = self.envelope(&job.id)?.options;
+            return Ok(crate::gguf::runtime_verification(job, &gate, result).map(|_| None));
+        }
         let inspect_id = &row.job_ids["inspect"];
         let inspect = self.envelope(inspect_id)?;
         let inspected = if job.id == *inspect_id {
@@ -772,6 +787,45 @@ impl Store {
         } else {
             None
         };
+        let after_verify = || -> Result<std::result::Result<Option<NextConversion>, String>> {
+            let inputs = self.envelope(&job.id)?;
+            Ok((|| {
+                crate::gguf::verification(
+                    result,
+                    published.as_ref().ok_or("prior GGUF artifact missing")?,
+                    &row.host,
+                )?;
+                if row.quality_status != Some(conversion::QualityStatus::Pending) {
+                    return Ok(None);
+                }
+                let options = serde_json::to_value(row.runtime_gate(result))
+                    .map_err(|_| "invalid GGUF runtime gate")?;
+                brewery_worker::gguf_quality::Gate::parse(&options).map_err(|e| e.to_string())?;
+                let (mut child, mut envelope) = crate::domain::NewJob {
+                    kind: "verify".into(),
+                    host: Some(row.host.clone()),
+                    input_ids: job.input_ids.clone(),
+                    options: Default::default(),
+                    prompt: None,
+                    prompt_id: None,
+                }
+                .build_for(
+                    row.host.clone(),
+                    inputs.inputs,
+                    None,
+                    crate::gguf::Format::Gguf,
+                )?;
+                child.kind = brewery_worker::gguf_quality::STAGE.into();
+                child.remote_editor = row.indexed_editor;
+                child.profile_revision.clone_from(&job.profile_revision);
+                child.options = options.as_object().unwrap().clone();
+                envelope.kind.clone_from(&child.kind);
+                envelope.options.clone_from(&child.options);
+                envelope.scratch_pins = inputs.scratch_pins;
+                Ok(Some((child, envelope, None)))
+            })())
+        };
+        let runtime = (job.kind == "verify").then(after_verify).transpose()?;
         if let Some(policy) = inspect.options.get("layer_recipe") {
             return Ok((|| {
                 crate::gguf::layer_receipt(job, result, policy)?;
@@ -795,14 +849,7 @@ impl Store {
                         ("convert", None)
                     }
                     "convert" => ("verify", Some(crate::gguf::artifact(job, result)?)),
-                    "verify" => {
-                        crate::gguf::verification(
-                            result,
-                            published.as_ref().ok_or("prior GGUF artifact missing")?,
-                            &row.host,
-                        )?;
-                        return Ok(None);
-                    }
+                    "verify" => return runtime.expect("GGUF verify result"),
                     _ => return Err("unexpected GGUF layer recipe stage".into()),
                 };
                 let (next, envelope) = row.build(
@@ -875,22 +922,69 @@ impl Store {
                     ("convert", None)
                 }
                 "convert" => ("verify", Some(crate::gguf::artifact(job, result)?)),
-                "verify" => {
-                    crate::gguf::verification(
-                        result,
-                        published.as_ref().ok_or("prior GGUF artifact missing")?,
-                        &row.host,
-                    )?;
-                    return Ok(None);
-                }
+                "verify" => return runtime.expect("GGUF verify result"),
                 _ => return Err("unexpected GGUF stage".into()),
             };
             let recipe = serde_json::to_value(selection).map_err(|_| "invalid GGUF policy")?;
             let (next, envelope) = row.build(stage, inspect.inputs, artifact, Some(&recipe))?;
             // The private dispatcher can use the successful producer's output
-            // before it is registered; only independent verification publishes it.
+            // before it is registered; only all required checks publish it.
             Ok(Some((next, envelope, None)))
         })())
+    }
+
+    /// A measurement job alone is not a publication check. Only a completed
+    /// conversion's mandatory runtime stage may authorize its exact output.
+    #[allow(dead_code)] // Consumed by the HF publication workstream.
+    pub(crate) fn gguf_runtime_evidence(
+        &self,
+        model_id: &str,
+        sha256: &str,
+    ) -> Result<Option<Value>> {
+        if !brewery_worker::is_digest(sha256) {
+            return Ok(None);
+        }
+        let result: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT j.result FROM conversions c JOIN jobs j ON c.current_job=j.id
+             WHERE c.state='succeeded' AND j.state='succeeded'
+             AND json_extract(c.body,'$.quality_status')='passed'
+             AND json_extract(c.body,'$.stage')='runtime'
+             AND (json_extract(c.body,'$.artifact_model_id')=?1
+               OR (json_extract(c.body,'$.indexed_editor') IS NOT NULL
+                 AND json_extract(c.body,'$.input_ids[0]')=?1))
+             AND json_extract(j.result,'$.candidate_sha256')=?2
+             AND json_extract(j.result,'$.passed')=1
+             ORDER BY j.seq DESC LIMIT 1",
+                params![model_id, sha256],
+                |row| row.get(0),
+            )
+            .optional()?;
+        result
+            .map(|raw| {
+                let report: Value = serde_json::from_str(&raw)?;
+                Ok(Value::Object(
+                    [
+                        "candidate_sha256",
+                        "reference_sha256",
+                        "corpus_sha256",
+                        "ctx",
+                        "chunks",
+                        "candidate_ppl",
+                        "reference_ppl",
+                        "ppl_ratio",
+                        "max_ratio",
+                        "llama_cpp_revision",
+                        "executable_sha256",
+                        "release_qualified",
+                    ]
+                    .into_iter()
+                    .map(|key| (key.into(), report[key].clone()))
+                    .collect(),
+                ))
+            })
+            .transpose()
     }
     pub fn job_result(&self, id: &str) -> Result<Option<Value>> {
         read_one(

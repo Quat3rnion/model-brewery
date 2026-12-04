@@ -56,6 +56,8 @@ use std::{
 
 #[path = "support/conversions.rs"]
 mod conversions;
+#[path = "support/quality.rs"]
+mod quality;
 
 #[path = "support/eligibility.rs"]
 mod eligibility;

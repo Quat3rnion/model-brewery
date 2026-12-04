@@ -313,10 +313,22 @@ impl InitialRelaySlots {
 }
 
 fn stage(cfg: &Config, action: &str, dest: &str, id: &str, job: Job) -> Wire<Reply> {
+    if brewery_worker::runtime_eval::requested(&job.kind, &job.options) {
+        ensure_wire(
+            action == "start" && job.inputs.len() == 1 && job.inputs[0].host == dest,
+            "offline inference requires one direct model on the source worker",
+        )?;
+    }
     if job.kind == brewery_worker::imatrix::JOB {
         ensure_wire(
             action == "start" && job.inputs.iter().all(|input| input.host == dest),
             "imatrix requires direct inputs on the source worker",
+        )?;
+    }
+    if job.kind == brewery_worker::gguf_quality::JOB {
+        ensure_wire(
+            action == "start" && job.inputs.iter().all(|input| input.host == dest),
+            "paired GGUF quality requires direct inputs on the source worker",
         )?;
     }
     if matches!(
@@ -596,6 +608,14 @@ fn run() -> Wire<Value> {
                 decode_limited(std::io::stdin().lock(), SUGGEST_JSON_LIMIT)?;
             request.check()?;
             cfg.rpc(dest, Rpc::DirectionModel(request))
+        }
+        [action, dest, id] if action == "gguf-eligibility" => {
+            token(id)?;
+            let cfg = config(dest)?;
+            let job: Job = decode_limited(std::io::stdin().lock(), 32 << 10)?;
+            ensure_wire(job.inputs.iter().all(|input| &input.host == dest),
+                "eligibility needs direct inputs on the source worker")?;
+            cfg.rpc(dest, Rpc::GgufEligibility(job))
         }
         [action, dest] if action == "stat" => {
             let cfg = config(dest)?;

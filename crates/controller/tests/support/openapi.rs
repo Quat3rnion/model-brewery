@@ -354,7 +354,8 @@ fn contract_covers_the_controller_operations_and_resolves_local_refs() {
             "screen_hgn_ablation",
             "heretic",
             "heretic_reproduce",
-            "imported_direction"
+            "imported_direction",
+            "runtime"
         ])
     );
     assert_eq!(
@@ -423,9 +424,17 @@ fn every_live_job_kind_has_one_typed_create_variant() {
         .iter()
         .map(|variant| {
             let schema = resolve(&contract, &variant["$ref"]);
-            let kind = schema["properties"]["kind"]["const"].as_str().unwrap();
+            let fields = if schema["properties"].is_object() {
+                &schema["properties"]
+            } else {
+                schema["allOf"].as_array().and_then(|parts|
+                    parts.iter().find_map(|part| part.get("properties")))
+                    .expect("job schema must declare its properties")
+            };
+            let kind = fields["kind"]["const"].as_str().unwrap();
             assert_eq!(mapping[kind], variant["$ref"]);
-            let options = resolve(&contract, &schema["properties"]["options"]["$ref"]);
+            let options = fields["options"].get("$ref")
+                .map_or(&fields["options"], |reference| resolve(&contract, reference));
             assert_eq!(options["type"], "object");
             assert!(
                 options["additionalProperties"] == false
@@ -573,7 +582,13 @@ fn managed_gguf_layer_recipe_is_discoverable_and_round_trips() {
         &contract,
         &request_schema["then"]["then"]["properties"]["options"]["$ref"],
     );
-    assert_closed_fields(recipe_options, &request["options"]);
+    let mut required_recipe_options = recipe_options.clone();
+    assert_eq!(
+        required_recipe_options["properties"]
+            .as_object_mut().unwrap().remove("ppl_max_ratio").unwrap()["$ref"],
+        "#/components/schemas/GgufPplMaxRatio"
+    );
+    assert_closed_fields(&required_recipe_options, &request["options"]);
     let recipe = resolve(
         &contract,
         &recipe_options["properties"]["layer_recipe"]["$ref"],

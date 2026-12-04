@@ -752,12 +752,25 @@ fn prepare_job(app: &App, store: &Store, request: NewJob) -> Result<(Job, Envelo
         return Err(ApiError::bad("unknown job kind or too many inputs"));
     }
     let mut scratch_pins = BTreeMap::new();
+    let offline = brewery_worker::runtime_eval::requested(
+        &request.kind,
+        &Value::Object(request.options.clone()),
+    );
+    let mut offline_editor = None;
     let mut sensitivity_revision = None;
     let inputs = request
         .input_ids
         .iter()
         .map(|id| {
             let model = if let Some(model) = store.model(id).map_err(ApiError::storage)? {
+                model
+            } else if offline && request.input_ids.len() == 1 {
+                let pin = request.options["model_sha256"]
+                    .as_str()
+                    .ok_or_else(|| ApiError::bad("expected an indexed scratch SHA-256"))?;
+                let (model, editor) = crate::scratch::indexed::gguf_source(store, id, pin)?;
+                scratch_pins.insert(model.path.clone(), pin.to_owned());
+                offline_editor = Some(editor);
                 model
             } else if matches!(
                 request.kind.as_str(),
@@ -875,9 +888,19 @@ fn prepare_job(app: &App, store: &Store, request: NewJob) -> Result<(Job, Envelo
             .iter()
             .find(|effective| effective.id == host)
             .ok_or_else(|| ApiError(StatusCode::CONFLICT, "worker unavailable".into()))?;
-        if !entry.capabilities[&request.kind] {
-            let message = if SIMPLE_WORKFLOWS.contains(&request.kind.as_str()) {
-                entry.capability_reason(&request.kind).text
+        let capability = if offline {
+            inputs
+                .first()
+                .and_then(|input| brewery_worker::runtime_eval::capability(&input.kind))
+                .ok_or_else(|| {
+                    ApiError::bad("offline inference needs a GGUF or indexed HF input")
+                })?
+        } else {
+            &request.kind
+        };
+        if !entry.capabilities[capability] {
+            let message = if offline || SIMPLE_WORKFLOWS.contains(&request.kind.as_str()) {
+                entry.capability_reason(capability).text
             } else {
                 entry.reasons[&request.kind].clone()
             };
@@ -915,16 +938,15 @@ fn prepare_job(app: &App, store: &Store, request: NewJob) -> Result<(Job, Envelo
     let request = if request.kind == brewery_worker::behavior_direction::JOB
         && request.options.get("registered").is_some()
     {
-        let options = crate::registered_evaluation::resolve_registered_pin(
-            &store,
-            request.options.clone(),
-        )
-        .map_err(ApiError::bad)?;
+        let options =
+            crate::registered_evaluation::resolve_registered_pin(&store, request.options.clone())
+                .map_err(ApiError::bad)?;
         request.with_options(options)
     } else {
         request
     };
-    let (job, mut envelope) = request.build(host, inputs, prompt).map_err(ApiError::bad)?;
+    let (mut job, mut envelope) = request.build(host, inputs, prompt).map_err(ApiError::bad)?;
+    job.remote_editor = offline_editor;
     envelope.scratch_pins = scratch_pins;
     if job.kind == sensitivity::JOB {
         crate::sensitivity::prepare(&mut envelope, sensitivity_revision.as_deref())?;
@@ -1303,9 +1325,36 @@ async fn conversion_eligibility(
     payload: std::result::Result<Json<NewConversion>, JsonRejection>,
 ) -> Result<Json<Value>> {
     let request = read(payload)?;
-    let store = app.store.lock().map_err(ApiError::storage)?;
-    let decision = match admit_conversion(&app, &store, request, &[]) {
-        Ok(Ok(_)) => eligibility::Entry::new(vec![]),
+    let admitted = {
+        let store = app.store.lock().map_err(ApiError::storage)?;
+        admit_conversion(&app, &store, request, &[])
+    };
+    let decision = match admitted {
+        Ok(Ok((row, job, envelope))) => {
+            let reason = if crate::gguf::needs_eligibility_probe(&row, &envelope) {
+                if envelope.inputs.iter().any(|input| input.host != job.host) {
+                    Some("Put the source and imatrix on the destination worker before checking architecture eligibility.".into())
+                } else if let Ok(_permit) = app.gguf_eligibility_slot.try_acquire() {
+                    match app.dispatcher.gguf_eligibility(&job, &envelope).await {
+                        Ok(value) if value["eligible"] == true => None,
+                        Ok(value) if value["eligible"] == false => Some(value["reason"].as_str()
+                            .filter(|text| text.len() <= 512 && !text.chars().any(char::is_control))
+                            .unwrap_or("The worker could not confirm preset eligibility.").to_owned()),
+                        _ => Some("The worker could not check GGUF preset eligibility. Check the worker and quantizer.".into()),
+                    }
+                } else {
+                    Some("A GGUF eligibility check is already running. Try again.".into())
+                }
+            } else {
+                None
+            };
+            eligibility::Entry::new(
+                reason
+                    .map(|message| Reason::link(&message, "#/convert"))
+                    .into_iter()
+                    .collect(),
+            )
+        }
         Ok(Err(reason)) => eligibility::Entry::new(vec![reason]),
         Err(error) if error.0.is_client_error() => {
             eligibility::Entry::new(vec![Reason::link(&error.1, "#/convert")])

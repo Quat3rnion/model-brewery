@@ -2,13 +2,13 @@ pub(crate) mod inventory;
 mod layer_recipe;
 
 use crate::{
-    Job, bounded, child_budget, child_threads, converter, integrity, progress::Progress, write_json,
+    bounded, child_budget, child_threads, converter, integrity, progress::Progress, write_json, Job,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{bail, ensure, Context, Result};
 use brewery_worker::ROCMFPX_REVISION;
 use inventory::{Model, Namespace, Types};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     env, fs,
@@ -95,7 +95,7 @@ pub(crate) struct Tool {
 }
 
 impl Tool {
-    fn open(var: &str) -> Result<Self> {
+    pub(crate) fn open(var: &str) -> Result<Self> {
         let path = env::var_os(var)
             .map(PathBuf::from)
             .with_context(|| format!("{var} is required"))?;
@@ -250,6 +250,15 @@ impl Tool {
 }
 
 pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
+    run_inner(job, cwd, progress, false)
+}
+
+pub fn eligibility(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
+    run_inner(job, cwd, progress, true)?;
+    Ok(json!({"eligible":true}))
+}
+
+fn run_inner(job: &Job, cwd: &Path, progress: &Progress, probe: bool) -> Result<Value> {
     if job.options.get("layer_recipe").is_some() {
         return layer_recipe::run(job, cwd, progress);
     }
@@ -414,7 +423,11 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         None
     };
     let threads = child_threads(options.threads)?;
-    let ids = integrity::check_inputs(&job.inputs, progress)?;
+    let ids = if probe {
+        Vec::new()
+    } else {
+        integrity::check_inputs(&job.inputs, progress)?
+    };
     ensure!(
         job.inputs
             .iter()
@@ -422,7 +435,11 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
             .all(|(input, id)| input.kind != "gguf" || id.files.len() == 1),
         "split GGUF is not supported"
     );
-    let source_sha = integrity::source_hash(&job.inputs, &ids, &roles);
+    let source_sha = if probe {
+        String::new()
+    } else {
+        integrity::source_hash(&job.inputs, &ids, &roles)
+    };
     let _phase = progress.start(
         match kind {
             "inspect" => "inspect",
@@ -483,6 +500,14 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
                     && imatrix.is_none(),
                 "Qwen4 GGUF supports BF16, Q8_0, Q6_K, Q5_K_M and Q4_K_M without overrides or imatrix"
             );
+        }
+        if probe {
+            ensure!(supported, "the selected architecture cannot export to GGUF");
+            ensure!(
+                !tensors_need_ternary(&options) && imatrix.is_none(),
+                "check ternary or imatrix coverage against a registered floating-point GGUF, not an HF export"
+            );
+            return Ok(Value::Null);
         }
         exporter_sha = Some(exporter.sha.clone());
         if !supported && kind != "inspect" {
@@ -586,6 +611,12 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         artifact = report_artifact(cwd, progress, &report, kind)?;
     } else {
         let fp = Model::open(&fp_path, Namespace::Stock)?;
+        if probe && tensors_need_ternary(&options) {
+            ensure!(
+                matches!(fp.architecture.as_str(), "bitnet" | "bitnet2"),
+                "ternary presets require a ternary-trained architecture"
+            );
+        }
         fp.check_stock_source()?;
         ensure!(
             fp.tensors
@@ -613,7 +644,9 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         if fp.architecture == "qwen4exp" && !qwen4 {
             ensure!(qwen4_gguf, "qwen4exp requires the pinned upstream encoder");
         }
-        let prepared = if let Some((index, path)) = imatrix {
+        let prepared = if probe {
+            imatrix.map(|(_, path)| path)
+        } else if let Some((index, path)) = imatrix {
             // Do not embed a registered source path into GGUF imatrix metadata.
             let dest = work.join("imatrix.data");
             fs::copy(path, &dest)?;
@@ -719,7 +752,11 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
                 .arg(&temp_output)
                 .arg(&options.gguf_type)
                 .arg(threads.to_string());
-            let (stdout, stderr) = quantizer.capture(&mut cmd, work)?;
+            let (stdout, stderr) = if probe {
+                quantizer.capture_for(&mut cmd, work, Duration::from_secs(20))?
+            } else {
+                quantizer.capture(&mut cmd, work)?
+            };
             let log = String::from_utf8([stdout, stderr].concat())
                 .context("invalid GGUF tool log encoding")?;
             let rejected = log.lines().find(|line| {
@@ -751,6 +788,34 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         } else {
             quant(true)?
         };
+        if probe {
+            let needed = expected
+                .iter()
+                .filter(|(name, ty)| {
+                    let input = &fp.tensors[*name];
+                    input.ty != **ty
+                        && !matches!(name.as_str(), "token_embd.weight" | "output.weight")
+                        && (matches!(**ty, 16..=19 | 22 | 29) || **ty == 10 && preset == 21)
+                })
+                .collect::<Vec<_>>();
+            if !needed.is_empty() {
+                let path = imatrix
+                    .map(|(_, path)| path)
+                    .context("the quantizer requires imatrix coverage")?;
+                let coverage = Model::read_imatrix(path)
+                    .context("expected GGUF imatrix coverage from the pinned collector")?;
+                for (name, _) in needed {
+                    let input = &fp.tensors[name];
+                    let covered = coverage.get(name).is_some_and(|shape| {
+                        shape[0] == input.shape[0]
+                            && shape.get(1).copied().unwrap_or(1)
+                                == input.shape.get(2).copied().unwrap_or(1)
+                    });
+                    ensure!(covered, "missing imatrix coverage for tensor {name}");
+                }
+            }
+            return Ok(Value::Null);
+        }
         if fork {
             ensure!(
                 expected.values().any(|ty| (100..=104).contains(ty)),
@@ -847,7 +912,13 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     )
 }
 
-fn export(
+fn tensors_need_ternary(options: &Options) -> bool {
+    std::iter::once(&options.gguf_type)
+        .chain(options.tensor_types.values())
+        .any(|name| matches!(name.as_str(), "TQ1_0" | "TQ2_0"))
+}
+
+pub(crate) fn export(
     tool: &Tool,
     work: &Path,
     threads: usize,

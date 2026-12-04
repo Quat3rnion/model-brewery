@@ -40,6 +40,14 @@ if sys.argv[1] == "qsa-probe":
         print('{"schema":"brewery.qsa-probe.v1","ready":true}')
         sys.exit(0)
     sys.exit(1)
+if sys.argv[1] == "gguf-eligibility":
+    request = json.load(sys.stdin)
+    assert request["kind"] == "inspect"
+    reason = ("ternary presets require a ternary-trained architecture"
+              if request["options"]["gguf_type"] == "TQ2_0"
+              else "missing imatrix coverage for tensor blk.0.ffn_up.weight")
+    print(json.dumps({"eligible": False, "reason": reason}))
+    sys.exit(0)
 if sys.argv[1] == "suggest-paths":
     action, host = sys.argv[1:]
     payload = json.load(sys.stdin)
@@ -519,6 +527,17 @@ else:
     if action == "start" and (root / "conversion-fixture").exists():
         kind = envelope["kind"]
         result.update(kind=kind, source_sha256="a" * 64)
+        if kind == "runtime":
+            gate = envelope["options"]
+            ratio = 24.0 if (root / "quality-collapse").exists() else 1.2
+            result.update(
+                backend="cpu", candidate_sha256=gate["candidate_sha256"],
+                source_sha256=gate["source_sha256"], reference_sha256="c" * 64,
+                corpus_sha256="d" * 64, executable_sha256="e" * 64,
+                llama_cpp_revision="72a780e6a6b5e64aee96379f67765760003d7948",
+                ctx=2048, chunks=16, max_ratio=gate["max_ratio"], reference_ppl=6.0,
+                candidate_ppl=6.0 * ratio, ppl_ratio=ratio,
+                passed=ratio <= gate["max_ratio"], release_qualified=False)
         gguf = envelope["options"].get("output_format") == "gguf"
         if gguf:
             result.update(output_format="gguf", gguf_type=envelope["options"]["gguf_type"], release_qualified=False)

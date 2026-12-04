@@ -4,6 +4,28 @@ const ACCEPT: &str = "Accept: application/json, text/event-stream\r\n";
 const VERSION: &str = "MCP-Protocol-Version: 2025-06-18\r\n";
 
 #[test]
+fn mcp_queues_paired_gguf_quality_and_lists_generation_sets() {
+    let mut app = Fixture::new();
+    fs::write(app.path("dispatch.json"), json!({"hosts":{"alpha":{
+        "local":true,"capabilities":{"gguf_quality":true}
+    }}}).to_string()).unwrap();
+    app.launch();
+    let sets = call(&app, "list_evaluation_sets", json!({}));
+    assert_eq!(sets["result"]["structuredContent"]["generation_sets"][1]["id"], "thinkingcap-benign-40");
+    let candidate = app.register("alpha", "gguf", "/approved/candidate.gguf");
+    let reference = app.register("alpha", "gguf", "/approved/reference.gguf");
+    let receipt = call(&app, "create_job", json!({
+        "kind":"gguf_quality", "idempotency_key":"gguf-quality-paired", "input_ids":[candidate, reference],
+        "options":{"candidate_sha256":"a".repeat(64), "reference_sha256":"b".repeat(64),
+            "corpus_sha256":"c".repeat(64), "ctx":256, "chunks":1}
+    }));
+    assert_eq!(receipt["result"]["isError"], false, "{receipt}");
+    let id = receipt["result"]["structuredContent"]["id"].as_str().unwrap();
+    let job = app.await_job(id, |job| job["state"] == "succeeded");
+    assert_eq!(job["result"]["envelope"]["options"]["reference_sha256"], "b".repeat(64));
+}
+
+#[test]
 fn mcp_traces_hgn_v2_on_its_non_hy4_library_worker() {
     let mut app = Fixture::new();
     fs::write(

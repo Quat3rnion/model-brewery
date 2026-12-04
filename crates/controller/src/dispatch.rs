@@ -52,6 +52,22 @@ struct WorkerReply {
 }
 
 impl Dispatcher {
+    pub(crate) async fn gguf_eligibility(
+        &self,
+        job: &Job,
+        envelope: &Envelope,
+    ) -> Result<Value, Error> {
+        self.invoke(
+            "gguf-eligibility",
+            job,
+            Some(envelope),
+            Some(serde_json::to_vec(envelope)?),
+            SHORT_RPC,
+            2048,
+        )
+        .await
+    }
+
     pub(crate) async fn direction_model(
         &self,
         job: &Job,
@@ -166,8 +182,19 @@ impl Dispatcher {
                 }
                 if job.remote_editor.is_some()
                     && !envelope.scratch_pins.is_empty()
-                    && job.format == crate::gguf::Format::Gguf
-                    && matches!(job.kind.as_str(), "inspect" | "plan" | "convert" | "verify")
+                    && (job.format == crate::gguf::Format::Gguf
+                        && matches!(
+                            job.kind.as_str(),
+                            "inspect"
+                                | "plan"
+                                | "convert"
+                                | "verify"
+                                | brewery_worker::gguf_quality::STAGE
+                        )
+                        || brewery_worker::runtime_eval::requested(
+                            &job.kind,
+                            &Value::Object(envelope.options.clone()),
+                        ))
                 {
                     let mut wire = serde_json::to_value(envelope)?;
                     wire.as_object_mut().unwrap().remove("scratch_pins");

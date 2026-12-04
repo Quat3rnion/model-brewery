@@ -219,6 +219,7 @@ pub(crate) struct Summary {
 #[derive(Serialize)]
 struct List {
     sets: Vec<Summary>,
+    generation_sets: &'static [brewery_worker::runtime_eval::Set],
 }
 
 pub fn router() -> Router<Arc<App>> {
@@ -270,6 +271,7 @@ async fn list(State(app): State<Arc<App>>) -> Result<Json<List>, ApiError> {
     let store = app.store.lock().map_err(ApiError::storage)?;
     Ok(Json(List {
         sets: store.evaluation_sets().map_err(ApiError::storage)?,
+        generation_sets: brewery_worker::runtime_eval::SETS,
     }))
 }
 

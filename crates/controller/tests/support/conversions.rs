@@ -1,6 +1,73 @@
 use super::*;
 
 #[test]
+fn gguf_runtime_gate_is_mandatory_when_enabled_and_withholds_bad_artifacts() {
+    let mut app = Fixture::new();
+    fs::write(
+        app.path("dispatch.json"),
+        json!({"hosts":{
+            "alpha":{"local":true,"capabilities":{"gguf_output":true,"gguf_quality":true}},
+            "beta":{"local":true,"capabilities":{"gguf_output":true}}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    app.launch();
+    app.touch("conversion-fixture");
+    let source = app.register("alpha", "gguf", "/source/base.gguf");
+    let fallback = app.register("beta", "gguf", "/source/base.gguf");
+    let convert = |source: &str, preset, ratio| {
+        let mut request = json!({"format":"gguf","input_ids":[source],"options":{"preset":preset}});
+        if let Some(ratio) = ratio {
+            request["options"]["ppl_max_ratio"] = json!(ratio);
+        }
+        let queued = app.json("POST", "/api/conversions", Some(request), 201);
+        await_conversion(&app, &queued)
+    };
+    let pass = convert(&source, "Q8_0", None);
+    assert_eq!(pass["state"], "succeeded", "{pass}");
+    assert_eq!(pass["stage"], "runtime");
+    assert_eq!(pass["quality_status"], "passed");
+    assert!(pass["artifact_model_id"].is_string());
+    assert_eq!(
+        app.detail(pass["job_ids"]["runtime"].as_str().unwrap())["result"]["max_ratio"],
+        3.0
+    );
+    app.touch("quality-collapse");
+    for preset in ["Q1_0", "TQ1_0", "TQ2_0"] {
+        let failed = convert(&source, preset, None);
+        assert_eq!(failed["state"], "failed", "{failed}");
+        assert_eq!(failed["quality_status"], "failed");
+        assert!(
+            failed["error"]
+                .as_str()
+                .unwrap()
+                .contains("perplexity ratio")
+        );
+        assert_eq!(failed["stage"], "runtime");
+        assert!(failed.get("artifact_model_id").is_none());
+    }
+    app.remove("quality-collapse");
+    let strict = convert(&source, "Q8_0", Some(1.1));
+    assert_eq!(strict["quality_status"], "failed", "{strict}");
+    assert!(strict.get("artifact_model_id").is_none());
+    let unchecked = convert(&fallback, "Q8_0", None);
+    assert_eq!(unchecked["state"], "succeeded", "{unchecked}");
+    assert_eq!(unchecked["stage"], "verify");
+    assert_eq!(unchecked["quality_status"], "not_checked");
+    let models = app.json("GET", "/api/models", None, 200);
+    for result in [&pass, &unchecked] {
+        let artifact = models
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == result["artifact_model_id"])
+            .unwrap();
+        assert_eq!(artifact["quality_status"], result["quality_status"]);
+    }
+}
+
+#[test]
 fn layer_recipe_requires_an_explicitly_capable_source_worker() {
     let mut app = Fixture::new();
     fs::write(

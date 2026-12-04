@@ -71,7 +71,14 @@ describe('workflow parsing', () => {
   it('active only while running', () => {
     expect(isActiveConversion(parseConversion(wf())!)).toBe(true);
     expect(isActiveConversion(parseConversion(wf({ state: 'succeeded', stage: 'verify' }))!)).toBe(false);
-    expect(STAGES).toEqual(['inspect', 'plan', 'convert', 'verify']);
+    expect(STAGES).toEqual(['inspect', 'plan', 'convert', 'verify', 'runtime']);
+  });
+  it('shows the gated runtime stage without inventing a check for structural-only outputs', () => {
+    const gated = parseConversion(wf({ stage: 'runtime', state: 'failed', quality_status: 'failed', job_ids: { inspect: 'i', plan: 'p', convert: 'c', verify: 'v', runtime: 'r' } }))!;
+    expect(stageRows(gated, {}).at(-1)).toEqual({ stage: 'runtime', status: 'failed', jobId: 'r' });
+    const structural = parseConversion(wf({ stage: 'verify', state: 'succeeded', quality_status: 'not_checked', quality_reason: 'Quality not checked: no runner.' }))!;
+    expect(stageRows(structural, {}).at(-1)?.stage).toEqual('verify');
+    expect(structural.qualityReason).toEqual('Quality not checked: no runner.');
   });
 });
 

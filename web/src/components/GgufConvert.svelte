@@ -160,7 +160,7 @@
   <SelectionReview missing={missingMatrix} acknowledge={(shown) => {
     if (shown.some(item => item.id === draft.imatrix)) selectMatrix('');
   }} focusRemaining={() => typeSelect} focusRestored={() => typeSelect?.labels?.[0]} />
-  <p class="xs muted">The output is a single .gguf file on the worker, registered in the Library when the workflow finishes. The workflow runs inspect, plan, convert and verify like an HGN conversion.</p>
+  <p class="xs muted">The workflow runs inspect, plan, convert and verify. If the worker supports the GGUF quality check, it also tests text output in the CPU runtime before it adds the file to the Library.</p>
   <Submit {blockers} busy={starter.busy} onclick={start}>Start GGUF conversion</Submit>
   <div aria-live="polite" class="xs">
     {#if starter.error}<p class="note bad" role="alert">{starter.error}</p>

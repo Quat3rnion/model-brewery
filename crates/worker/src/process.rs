@@ -175,7 +175,9 @@ pub fn supervise(w: &Worker, id: &str) -> Result<()> {
     if (matches!(
         job.kind.as_str(),
         trace::JOB | behavior_direction::JOB | sensitivity::JOB | circuit::JOB | damage::JOB
-    ) || scratch_eval::private_output(&job.kind)
+    ) || matches!(job.kind.as_str(), gguf_quality::STAGE | gguf_quality::JOB)
+        || runtime_eval::requested(&job.kind, &job.options)
+        || scratch_eval::private_output(&job.kind)
         || job.kind == weight_source::scratch::indexed::JOB)
         && created_work
         && (r.cancel || result.is_err())
@@ -656,6 +658,8 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         c
     } else if let Some(queue) = w.cfg.hf_gguf_build_queue.as_ref().filter(|_| {
         job.kind == imatrix::JOB
+            || matches!(job.kind.as_str(), gguf_quality::JOB | gguf_quality::STAGE)
+            || runtime_eval::requested(&job.kind, &job.options)
             || (matches!(job.kind.as_str(), "inspect" | "plan" | "convert" | "verify")
                 && job.options["output_format"] == "gguf"
                 && job.inputs.first().is_some_and(|input| {
@@ -926,6 +930,7 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         }
     }
     if let Some(policy) = &w.cfg.managed_settings
+        && !runtime_eval::requested(&job.kind, &job.options)
         && matches!(
             job.kind.as_str(),
             "benchmark" | "baseline" | "evaluate" | "generate"

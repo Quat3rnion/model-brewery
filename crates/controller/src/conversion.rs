@@ -4,6 +4,7 @@ use crate::domain::{
 };
 use crate::gguf::{Format, Selection};
 use crate::profiles::Profile;
+use brewery_worker::gguf_quality;
 use brewery_worker::hgn_recipe;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -56,6 +57,19 @@ pub struct Conversion {
     profile_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) indexed_editor: Option<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_status: Option<QualityStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_reason: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum QualityStatus {
+    NotChecked,
+    Pending,
+    Passed,
+    Failed,
 }
 
 pub enum StartError {
@@ -109,7 +123,13 @@ impl Conversion {
                     row.decode_backend.as_deref(),
                     hosts,
                 );
-                if let Some(reason) = reasons.into_iter().next() {
+                let unsupported_quality = row
+                    .options
+                    .contains_key("ppl_max_ratio")
+                    .then(|| Self::quality_skip_reason(host, &envelope))
+                    .flatten()
+                    .map(|reason| Reason::link(reason, "#/convert"));
+                if let Some(reason) = reasons.into_iter().next().or(unsupported_quality) {
                     blocked.get_or_insert(reason);
                     false
                 } else {
@@ -130,6 +150,8 @@ impl Conversion {
                 }))
             })?;
         row.host = host.id.clone();
+        row.configure_quality(host, &envelope);
+        row.require_configured_quality()?;
         let (job, envelope) = row
             .build("inspect", envelope.inputs, None, recipe.as_ref())
             .map_err(StartError::Invalid)?;
@@ -148,15 +170,22 @@ impl Conversion {
             || request.input_ids.len() != 1
             || request.host.as_ref().is_some_and(|h| h != &source.host)
             || request.options.contains_key("layer_recipe")
-            || request.options.get("preset").is_some_and(|preset|
-                !matches!(preset.as_str(), Some("BF16" | "Q8_0" | "Q6_K" | "Q5_K_M" | "Q4_K_M")))
+            || request.options.get("preset").is_some_and(|preset| {
+                !matches!(
+                    preset.as_str(),
+                    Some("BF16" | "Q8_0" | "Q6_K" | "Q5_K_M" | "Q4_K_M")
+                )
+            })
         {
             return Err(StartError::Invalid(
                 "indexed scratch GGUF needs one pinned scratch source and its own worker without a saved profile".into(),
             ));
         }
         if host.remote_editor != Some(generation)
-            || host.capabilities.get(crate::gguf::INDEXED_SCRATCH_CAPABILITY) != Some(&true)
+            || host
+                .capabilities
+                .get(crate::gguf::INDEXED_SCRATCH_CAPABILITY)
+                != Some(&true)
             || host.scheduling_paused
         {
             return Err(StartError::Blocked(Reason::link(
@@ -167,6 +196,8 @@ impl Conversion {
         let (mut row, _, env, recipe) =
             Self::prepare(request, vec![source], None).map_err(StartError::Invalid)?;
         row.indexed_editor = Some(generation);
+        row.configure_quality(host, &env);
+        row.require_configured_quality()?;
         let (job, env) = row
             .build("inspect", env.inputs, None, recipe.as_ref())
             .map_err(StartError::Invalid)?;
@@ -222,8 +253,9 @@ impl Conversion {
         }
         let layer_recipe = request.options.get("layer_recipe");
         if let Some(policy) = layer_recipe {
-            if request.options.len() != 1
-                || request.profile_revision.is_some()
+            if request.options.keys().any(|key| {
+                key != "layer_recipe" && !(request.format == Format::Gguf && key == "ppl_max_ratio")
+            }) || request.profile_revision.is_some()
                 || request.decode_backend.is_some()
             {
                 return Err("layer_recipe cannot be combined with other options, a profile or a decode backend".into());
@@ -259,7 +291,7 @@ impl Conversion {
                 || request.options.keys().any(|key| {
                     !matches!(
                         key.as_str(),
-                        "preset" | "threads" | "component" | "scratch_sha256"
+                        "preset" | "threads" | "component" | "scratch_sha256" | "ppl_max_ratio"
                     )
                 })
                 || request
@@ -268,7 +300,8 @@ impl Conversion {
                     .is_some_and(|value| !value.as_u64().is_some_and(|n| (1..=64).contains(&n)))
             {
                 return Err(
-                    "GGUF conversion accepts only preset, threads and component options".into(),
+                    "GGUF conversion accepts preset, threads, component and ppl_max_ratio options"
+                        .into(),
                 );
             }
             let selection = if let Some(profile) = profile {
@@ -298,6 +331,11 @@ impl Conversion {
         } else {
             None
         };
+        if request.options.get("ppl_max_ratio").is_some_and(|value| {
+            request.format.is_hgn() || !value.as_f64().is_some_and(gguf_quality::valid_ratio)
+        }) {
+            return Err("ppl_max_ratio requires GGUF and a number from 1 through 100".into());
+        }
         if profile.is_some() && request.format.is_hgn() {
             if request.options.contains_key("profile") {
                 return Err("profile_revision cannot be combined with options.profile".into());
@@ -331,6 +369,8 @@ impl Conversion {
             profile_revision: profile.map(|profile| profile.revision().into()),
             profile_name: profile.map(|profile| profile.name().into()),
             indexed_editor: None,
+            quality_status: None,
+            quality_reason: None,
         };
         // Validate the complete conversion options and role layout before
         // choosing a worker or enqueuing the first stage.
@@ -523,7 +563,86 @@ impl Conversion {
         self.updated_at = now();
     }
 
+    fn configure_quality(&mut self, host: &Host, conversion: &Envelope) {
+        if self.format.is_hgn() {
+            return;
+        }
+        self.quality_reason = Self::quality_skip_reason(host, conversion).map(str::to_owned);
+        self.quality_status = Some(if self.quality_reason.is_none() {
+            QualityStatus::Pending
+        } else {
+            QualityStatus::NotChecked
+        });
+    }
+
+    fn quality_skip_reason(host: &Host, conversion: &Envelope) -> Option<&'static str> {
+        if conversion
+            .options
+            .get("component")
+            .is_some_and(|c| c == "mmproj")
+        {
+            Some("Quality not checked: a vision projector is not a text model.")
+        } else if conversion.options.contains_key("encoder_family") {
+            Some("Quality not checked: the stock llama.cpp runner cannot load this fork format.")
+        } else if host.capabilities.get(gguf_quality::JOB) != Some(&true) {
+            Some("Quality not checked: the worker has no GGUF quality runner.")
+        } else {
+            None
+        }
+    }
+
+    fn require_configured_quality(&self) -> Result<(), StartError> {
+        if self.options.contains_key("ppl_max_ratio")
+            && self.quality_status != Some(QualityStatus::Pending)
+        {
+            return Err(StartError::Blocked(Reason::link(
+                self.quality_reason
+                    .as_deref()
+                    .unwrap_or("Select a text GGUF quality worker."),
+                "#/convert",
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn runtime_gate(&self, verified: &Value) -> gguf_quality::Gate {
+        gguf_quality::Gate {
+            candidate_sha256: verified["inputs"][1]["sha256"]
+                .as_str()
+                .unwrap_or_default()
+                .into(),
+            source_sha256: verified["source_sha256"]
+                .as_str()
+                .unwrap_or_default()
+                .into(),
+            max_ratio: self
+                .options
+                .get("ppl_max_ratio")
+                .and_then(Value::as_f64)
+                .unwrap_or(gguf_quality::DEFAULT_MAX_RATIO),
+            threads: self.options.get("threads").and_then(Value::as_u64),
+            qwen4_export: verified["report"]["hf_export"]["architecture"]
+                == "Qwen4MoeForConditionalGeneration",
+        }
+    }
+
     pub fn finish(&mut self, state: State, error: Option<String>) {
+        if self.quality_status == Some(QualityStatus::Pending) {
+            match (self.stage.as_str(), state) {
+                (gguf_quality::STAGE, State::Succeeded) => {
+                    self.quality_status = Some(QualityStatus::Passed)
+                }
+                (gguf_quality::STAGE, State::Failed) => {
+                    self.quality_status = Some(QualityStatus::Failed)
+                }
+                _ => {
+                    self.quality_status = Some(QualityStatus::NotChecked);
+                    self.quality_reason = Some(
+                        "Quality not checked: the workflow ended before the check passed.".into(),
+                    );
+                }
+            }
+        }
         self.state = state;
         self.error = error;
         self.updated_at = now();

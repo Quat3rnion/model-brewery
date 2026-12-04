@@ -310,10 +310,10 @@ impl Server {
                     "Read the workbench snapshot: hosts, capabilities, reasons, eligibility, models, prompts, job summaries, and event_cursor. Before submitting work, use capabilities_only to check the target worker without reading unrelated job or model records."
                 }
                 "create_conversion" => {
-                    "Queue one inspect, plan, convert, and verify workflow. Check the source worker's capabilities and reasons with get_state first; use check_conversion_eligibility for this request. Use the GGUF catalog for GGUF presets and the profile catalog for editable HGN tensors. Save the idempotency_key and request. Replay with the same key and arguments; never use a new key to retry. Poll get_conversion. Stop on failure; report the error and child job ID. A succeeded workflow is not quality evidence and is not release-qualified."
+                    "Queue inspect, plan, convert and verify. For stock text GGUF on a quality worker, the runtime stage must pass before registration. Check get_state, check_conversion_eligibility and the applicable catalog first. Save the idempotency_key and request. Retry only with the same key and arguments. Poll get_conversion. Report the failed stage and job ID. Success is not release qualification."
                 }
                 "get_conversion" => {
-                    "Read state, stage, job_ids, and compact stage_progress. Returns error or artifact_model_id when present. Running includes a queued child. Use get_job for a full receipt, including the private export path when there is no Library artifact. Stop on failure. Success is not quality evidence and is not release-qualified."
+                    "Read state, stage, job_ids, stage_progress and GGUF quality_status. not_checked means structural-only. Use get_job for the runtime metrics or private export receipt. Running includes a queued child. Stop on failure. Success is not release qualification."
                 }
                 "cancel_conversion" | "cancel_job" => {
                     "Request cancellation only if the user asks or your own submission was incorrect. Poll until terminal; a timeout does not prove cancellation."
@@ -325,10 +325,13 @@ impl Server {
                     "Read the HGN tensor catalog and its digest. Use only editable tensors for a custom profile. Custom HGN profiles need an HF source and CPU backends."
                 }
                 "check_conversion_eligibility" => {
-                    "Check source, options and worker admission without starting a conversion. A positive check does not reserve a worker or disk space. Report blockers instead of bypassing them."
+                    "Check source, options and worker admission without queuing a job. For ternary or imatrix selections the worker checks architecture and coverage. A positive check does not reserve compute or disk. Report blockers."
                 }
                 "create_job" => {
-                    "Queue one job using the controller's per-kind validation and admission. Check get_state first. Use create_conversion for a normal conversion and transfer_preview before transfer. Retry only with the same key and arguments. Poll get_job. Results are not release-qualified."
+                    "Queue one job. Check get_state first. For paired GGUF perplexity and KL use kind gguf_quality. For pinned CPU generate or evaluate, provide options.model_sha256 and use list_evaluation_sets to select an evaluation_set. Use create_conversion for a normal conversion. Retry only with the same key and arguments. Poll get_job. Results are not release-qualified."
+                }
+                "list_evaluation_sets" => {
+                    "List operator-registered contrast sets and built-in generation_sets. Use a generation set ID with create_job kind evaluate on a pinned GGUF or indexed HF input."
                 }
                 "create_sae" | "create_sae_version" | "import_crosscoder" => {
                     "Save a pinned artifact from metadata and base64 SafeTensors bytes. The MCP request limit is 256 KiB; use the workbench multipart API for larger files. Results are not release-qualified."

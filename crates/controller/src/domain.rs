@@ -32,6 +32,7 @@ pub const KINDS: &[&str] = &[
     brewery_worker::exl3_layer::JOB,
     brewery_worker::qsa::JOB,
     brewery_worker::imatrix::JOB,
+    brewery_worker::gguf_quality::JOB,
 ];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -56,6 +57,10 @@ pub struct Model {
     pub job_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qsa_provenance: Option<QsaProvenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_status: Option<crate::conversion::QualityStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -151,6 +156,8 @@ impl NewModel {
             reason: unknown_availability_reason(),
             job_id: None,
             qsa_provenance: None,
+            quality_status: None,
+            quality_reason: None,
         })
     }
 }
@@ -666,6 +673,18 @@ impl Host {
                 });
             }
         }
+        for capability in [
+            brewery_worker::runtime_eval::GGUF,
+            brewery_worker::runtime_eval::HF,
+        ] {
+            let enabled = options.remove(capability).unwrap_or(false);
+            capabilities.insert(capability.into(), enabled);
+            if !enabled {
+                reasons.entry(capability.into()).or_insert_with(|| {
+                    "Configure the pinned CPU generation runtime on this worker".into()
+                });
+            }
+        }
         let native = brewery_worker::hgn_recipe::CAPABILITY;
         let native_enabled = options.remove(native).unwrap_or(false) && config["local"] == true;
         capabilities.insert(native.into(), native_enabled);
@@ -711,6 +730,7 @@ impl Host {
                     | brewery_worker::exl3_layer::JOB
                     | brewery_worker::qsa::JOB
                     | brewery_worker::imatrix::JOB
+                    | brewery_worker::gguf_quality::JOB
             ) || crate::weights::is_kind(kind);
             let enabled = options.remove(kind).unwrap_or(!opt_in)
                 && (kind != "benchmark" || benchmark_configured);
@@ -735,6 +755,8 @@ impl Host {
                         "Configure and verify the QSA GPU runtime and opt in on this worker"
                     } else if kind == brewery_worker::imatrix::JOB {
                         "Configure the pinned CPU importance-matrix collector and opt in on this worker"
+                    } else if kind == brewery_worker::gguf_quality::JOB {
+                        "Configure pinned CPU llama-perplexity and a held-out corpus on this worker"
                     } else if crate::weights::is_kind(kind) {
                         "Weight editing is not configured on this worker"
                     } else if opt_in {
@@ -1127,6 +1149,52 @@ pub fn manual_registration_blocker(host: &str, kind: &str) -> Option<Reason> {
 // Prefer the source host if eligible, avoiding a transfer. Selection of an
 // *idle* host occurs in the scheduler, not during POST.
 pub fn candidates<'a>(job: &Job, envelope: &Envelope, hosts: &'a [Host]) -> Vec<&'a Host> {
+    if brewery_worker::runtime_eval::requested(&job.kind, &Value::Object(envelope.options.clone()))
+    {
+        return hosts
+            .iter()
+            .filter(|host| {
+                let Some(input) = envelope.inputs.first() else {
+                    return false;
+                };
+                let Some(cap) = brewery_worker::runtime_eval::capability(&input.kind) else {
+                    return false;
+                };
+                host.id == job.host
+                    && input.host == host.id
+                    && !host.scheduling_paused
+                    && host.capabilities.get(cap) == Some(&true)
+                    && host.capabilities.get(brewery_worker::hy4::CAPABILITY) != Some(&true)
+                    && host.capabilities.get(brewery_worker::hy4::ENCODE) != Some(&true)
+                    && if envelope.scratch_pins.is_empty() {
+                        host.remote_editor.is_none()
+                    } else {
+                        job.remote_editor.is_some() && host.remote_editor == job.remote_editor
+                    }
+            })
+            .collect();
+    }
+    use brewery_worker::gguf_quality::{JOB as QUALITY, STAGE as RUNTIME};
+    if job.kind == RUNTIME {
+        return hosts
+            .iter()
+            .filter(|host| {
+                host.id == job.host
+                    && !host.scheduling_paused
+                    && host.capabilities.get(QUALITY) == Some(&true)
+                    && if job.remote_editor.is_some() {
+                        host.remote_editor == job.remote_editor
+                            && host
+                                .capabilities
+                                .get(crate::gguf::INDEXED_SCRATCH_CAPABILITY)
+                                == Some(&true)
+                            && envelope.inputs.iter().all(|input| input.host == host.id)
+                    } else {
+                        input_blocker(job, envelope, hosts).is_none()
+                    }
+            })
+            .collect();
+    }
     if job.remote_editor.is_some()
         && job.format == crate::gguf::Format::Gguf
         && matches!(job.kind.as_str(), "inspect" | "plan" | "convert" | "verify")
@@ -1340,6 +1408,26 @@ impl NewJob {
             }
         }
         let main = inputs.first().map_or("", |m| &m.kind);
+        if brewery_worker::runtime_eval::requested(&self.kind, &Value::Object(self.options.clone()))
+        {
+            use brewery_worker::runtime_eval;
+            if inputs.len() != 1
+                || inputs[0].host != host
+                || runtime_eval::capability(main).is_none()
+            {
+                return Err(
+                    "offline inference needs one GGUF or indexed HF input on its source worker"
+                        .into(),
+                );
+            }
+            runtime_eval::Options::parse(
+                &self.kind,
+                &Value::Object(self.options.clone()),
+                prompt.as_deref(),
+            )
+            .map_err(|e| e.to_string())?;
+            return Ok(self.records(host, inputs, prompt, format));
+        }
         let second = inputs.get(1).map_or("", |m| &m.kind);
         let n = inputs.len();
         if self.kind != brewery_worker::qsa::JOB
@@ -1424,6 +1512,12 @@ impl NewJob {
                         && second == brewery_worker::imatrix::CALIBRATION
                         && inputs.iter().all(|m| m.host == host)
                 }
+                brewery_worker::gguf_quality::JOB => {
+                    n == 2
+                        && main == "gguf"
+                        && second == "gguf"
+                        && inputs.iter().all(|m| m.host == host)
+                }
                 "weight_inspect" | "weight_propose" | "weight_apply" => weight_source && n == 1,
                 brewery_worker::exl3_layer::JOB => {
                     n == 1 && main == "safetensors" && host == inputs[0].host && host != "auto"
@@ -1481,6 +1575,9 @@ impl NewJob {
                     .map_err(|e| format!("{e:#}"))?;
             } else if self.kind == brewery_worker::imatrix::JOB {
                 brewery_worker::imatrix::Options::parse(&Value::Object(self.options.clone()))
+                    .map_err(|e| format!("{e:#}"))?;
+            } else if self.kind == brewery_worker::gguf_quality::JOB {
+                brewery_worker::gguf_quality::Options::parse(&Value::Object(self.options.clone()))
                     .map_err(|e| format!("{e:#}"))?;
             } else if crate::weights::is_kind(&self.kind) {
                 if inputs.iter().any(|input| input.host != host) {

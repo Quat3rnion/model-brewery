@@ -75,7 +75,7 @@
         "summary": "List operator-registered evaluation sets",
         "description": "Read set names, partition sizes and registration records. This operation does not return prompts, classifier rules or cache pins.",
         "responses": {
-          "200": {"description":"Evaluation set summaries.","content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"required":["sets"],"properties":{"sets":{"type":"array","items":{"$ref":"#/components/schemas/EvaluationSetSummary"}}}}}}},
+          "200": {"description":"Operator-registered contrasts and built-in offline generation sets.","content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"required":["sets","generation_sets"],"properties":{"sets":{"type":"array","items":{"$ref":"#/components/schemas/EvaluationSetSummary"}},"generation_sets":{"type":"array","items":{"$ref":"#/components/schemas/OfflineEvaluationSet"}}}}}}},
           "403": {"$ref":"#/components/responses/Forbidden"},
           "500": {"$ref":"#/components/responses/StorageError"}
         }
@@ -2005,7 +2005,7 @@
       "post": {
         "operationId": "createConversion",
         "summary": "Start the default one-submit conversion workflow",
-        "description": "Default way to convert a model. One request makes the controller run the child jobs inspect, plan, convert and verify in this order on one worker. The controller stores the workflow, so it continues if the client disconnects, and resumes after a controller restart by using the stored child job IDs. A child job that was running and cannot be checked is not retried. The workflow stops at the first failed or cancelled child job. Later stages are not queued. The call does not wait for the worker. Poll getConversion, or follow the child jobs with getJob and streamEvents. There is no conversion event kind and no conversion key in capabilities; the child jobs use the normal job events. A succeeded workflow means that all four child jobs succeeded. It is not a release qualification, and it does not show model quality. To run an ordinary stage alone for diagnosis, use createJob. A managed GGUF layer recipe is accepted only by createConversion.\n\nHost: omit host to use the source model's host. Set host to auto to use an eligible worker of the configured quantization pool. Set a worker ID to pin that worker. The workflow reports host auto as requested_host. A managed GGUF layer recipe must run on the source worker and does not accept auto.\n\nIdempotency: a new request returns 201. A repeat with the same key and the same typed body returns 200 with the current workflow, not only an ID. A different body for the same key returns 409.",
+        "description": "Queue inspect, plan, convert and verify in order on one worker. On workers that advertise gguf_quality, stock text GGUF workflows must pass the runtime stage after verify. The stage loads the exact output on CPU and compares short perplexity with the source reference; the default ratio limit is 3. Outputs without a runtime check have quality_status not_checked. No workflow qualifies a release. The controller stores the child job IDs and stops at the first failed or cancelled stage. Poll getConversion; use getJob and streamEvents for stage details.\n\nOmit host to use the source worker. Use auto to select from the conversion pool. A managed GGUF layer recipe requires the source worker.\n\nA new request returns 201. A matching retry with the same key returns 200 with the current workflow. A different body for the same key returns 409.",
         "parameters": [{"$ref": "#/components/parameters/IdempotencyKey"}, {"$ref": "#/components/parameters/AllowDuplicate"}],
         "requestBody": {
           "required": true,
@@ -3110,6 +3110,8 @@
           "available": {"type": ["boolean", "null"], "description": "Cached path availability on the owning worker. False means the worker is disabled or not configured, or the path is missing or outside its allowed model roots. Null means the controller has no current answer, including when the ordinary worker cannot check access on a separate weight editor. Availability does not verify the current file hash."},
           "reason": {"type": "string", "description": "Why availability is unknown or false."},
           "job_id": {"$ref": "#/components/schemas/Id", "description": "Job that produced the registered output."},
+          "quality_status": {"$ref": "#/components/schemas/GgufQualityStatus"},
+          "quality_reason": {"type": "string", "description": "Why the GGUF output has no runtime quality check."},
           "qsa_provenance": {
             "description": "Present only on a managed QSA indexer. The teacher digest identifies the verified HF file manifest, not just its config.",
             "type": "object", "additionalProperties": false, "required": ["training_job_id", "teacher_model_id", "teacher_sha256"],
@@ -3150,7 +3152,7 @@
           "truncated": {"type": "boolean"}
         }
       },
-      "JobKind": {"type": "string", "enum": ["compare", "trace", "inspect", "plan", "convert", "verify", "generate", "evaluate", "baseline", "benchmark", "transfer", "transfer_preview", "cache_cleanup", "hf_download", "weight_inspect", "weight_propose", "weight_tune", "weight_apply", "exl3_layer", "sensitivity", "circuit", "quantization_damage", "behavior_direction", "qsa_train", "imatrix"]},
+      "JobKind": {"type": "string", "enum": ["compare", "trace", "inspect", "plan", "convert", "verify", "generate", "evaluate", "baseline", "benchmark", "transfer", "transfer_preview", "cache_cleanup", "hf_download", "weight_inspect", "weight_propose", "weight_tune", "weight_apply", "exl3_layer", "sensitivity", "circuit", "quantization_damage", "behavior_direction", "qsa_train", "imatrix", "gguf_quality"]},
       "JobState": {"type": "string", "enum": ["queued", "running", "succeeded", "failed", "cancelled"]},
       "CapabilityMap": {
         "type": "object", "description": "Map from each known job kind to its availability.",
@@ -3159,7 +3161,7 @@
       "HostCapabilityMap": {
         "type": "object",
         "description": "Per-worker availability. It has one boolean for each job kind and the extra capabilities listed below. hf_download is false unless the operator opts in to managed Hugging Face downloads. convert_components is true only if the operator enabled component replacement for a Hugging Face source. custom_profiles is true only if the operator enabled custom profiles with a separate CPU-only converter. gguf_output is true only if the operator set up the GGUF quantizer. gguf_hf_output also requires the bounded Hugging Face exporter. gguf_safetensors_output is a separate opt-in for workers that can pass standalone SafeTensors and a registered assets directory to that exporter. It requires gguf_output; gguf_hf_output alone does not enable it. gguf_layer_recipe opts a worker in to managed GGUF layer recipes; gguf_output and the applicable source capability are also required. This flag is not a job kind and is not in the aggregate capabilities map. weight_visual enables inventory, tiles, and source-pinned proposals and tuning. weight_hgn enables native HGN sources. weight_packed allows packed weight jobs. weight_safetensors enables standalone SafeTensors and indexed HF weight jobs. The weight capabilities are additional to the per-job opt-in and are false by default. The reasons map can say why.",
-        "propertyNames": {"anyOf": [{"$ref": "#/components/schemas/JobKind"}, {"enum": ["convert_components", "custom_profiles", "gguf_output", "gguf_hf_output", "gguf_safetensors_output", "gguf_rocmfpx_output", "gguf_layer_recipe", "gguf_indexed_scratch_output", "hgn_layer_recipe", "hy4_plan", "hy4_encode", "weight_visual", "weight_hgn", "weight_packed", "weight_safetensors"]}]},
+        "propertyNames": {"anyOf": [{"$ref": "#/components/schemas/JobKind"}, {"enum": ["convert_components", "custom_profiles", "gguf_output", "gguf_hf_output", "gguf_safetensors_output", "gguf_rocmfpx_output", "gguf_layer_recipe", "gguf_indexed_scratch_output", "hgn_layer_recipe", "hy4_plan", "hy4_encode", "weight_visual", "weight_hgn", "weight_packed", "weight_safetensors", "gguf_generate", "hf_generate"]}]},
         "additionalProperties": {"type": "boolean"}, "minProperties": 25
       },
       "ConfiguredToken": {"type": "string", "pattern": "^[A-Za-z0-9._:-]{1,128}$"},
@@ -3252,7 +3254,7 @@
         "type": "object",
         "required": ["id", "kind", "host", "pool_slot", "state", "progress", "input_ids", "options", "cancel_requested", "has_result", "created_at", "updated_at"],
         "properties": {
-          "id": {"$ref": "#/components/schemas/Id"}, "kind": {"anyOf":[{"$ref":"#/components/schemas/JobKind"},{"enum":["scratch_gguf", "scratch_checks", "scratch_locate_edit", "scratch_hgn_ablation", "scratch_hgn_checks", "scratch_indexed_hf", "weight_spectra", "search_ablation", "screen_ablation", "screen_hgn_ablation", "heretic", "heretic_reproduce", "imported_direction"]}]},
+          "id": {"$ref": "#/components/schemas/Id"}, "kind": {"anyOf":[{"$ref":"#/components/schemas/JobKind"},{"enum":["scratch_gguf", "scratch_checks", "scratch_locate_edit", "scratch_hgn_ablation", "scratch_hgn_checks", "scratch_indexed_hf", "weight_spectra", "search_ablation", "screen_ablation", "screen_hgn_ablation", "heretic", "heretic_reproduce", "imported_direction", "runtime"]}]},
           "host": {"anyOf": [{"$ref": "#/components/schemas/HostId"}, {"const": "auto"}], "description": "Concrete worker ID, or auto before assignment of a pool conversion."},
           "requested_host": {"const": "auto", "description": "Present if auto conversion routing was requested."},
           "pool_slot": {"type": "boolean"}, "state": {"$ref": "#/components/schemas/JobState"}, "progress": {"type": "string"},
@@ -3270,7 +3272,10 @@
               {"type": "object", "required": ["kind", "base_sha256"], "properties": {"kind": {"enum": ["heretic", "heretic_reproduce"]}, "base_sha256": {"$ref": "#/components/schemas/ScratchHash"}}},
               {"$ref": "#/components/schemas/HgnLayerRecipeOptions"},
               {"$ref": "#/components/schemas/AblationSearchRequest"},
-              {"$ref": "#/components/schemas/WeightSpectraFilter"}
+              {"$ref": "#/components/schemas/WeightSpectraFilter"},
+              {"$ref": "#/components/schemas/GgufQualityOptions"},
+              {"$ref": "#/components/schemas/GgufRuntimeOptions"},
+              {"$ref": "#/components/schemas/OfflineEvaluationOptions"}
             ]
           },
           "prompt_id": {"$ref": "#/components/schemas/Id"},
@@ -3329,7 +3334,8 @@
           {"$ref": "#/components/schemas/QuantizationDamageJob"},
           {"$ref": "#/components/schemas/BehaviorDirectionJob"},
           {"$ref": "#/components/schemas/QsaTrainJob"},
-          {"$ref": "#/components/schemas/ImatrixJob"}
+          {"$ref": "#/components/schemas/ImatrixJob"},
+          {"$ref": "#/components/schemas/GgufQualityJob"}
         ],
         "discriminator": {
           "propertyName": "kind",
@@ -3346,8 +3352,44 @@
             "quantization_damage": "#/components/schemas/QuantizationDamageJob",
             "behavior_direction": "#/components/schemas/BehaviorDirectionJob",
             "qsa_train": "#/components/schemas/QsaTrainJob",
-            "imatrix": "#/components/schemas/ImatrixJob"
+            "imatrix": "#/components/schemas/ImatrixJob",
+            "gguf_quality": "#/components/schemas/GgufQualityJob"
           }
+        }
+      },
+      "GgufQualityJob": {
+        "description": "Measure paired perplexity, mean and 99th-percentile KL divergence, and top-token agreement on two unsplit GGUFs on one quality worker. The order is candidate, reference. Use the same architecture and tokenizer. The worker corpus and both inputs must match the supplied SHA-256 pins. Choose at least 100 scored tokens: chunks times (ctx / 2 minus 1).",
+        "allOf": [{"$ref":"#/components/schemas/JobRequestFields"},{"$ref":"#/components/schemas/NoPrompt"},{"$ref":"#/components/schemas/DefaultInputHost"}],
+        "required":["input_ids","options"],
+        "properties":{
+          "kind":{"const":"gguf_quality"},
+          "input_ids":{"minItems":2,"maxItems":2,"x-brewery-input-kinds":[["gguf"],["gguf"]]},
+          "options":{"$ref":"#/components/schemas/GgufQualityOptions"}
+        }
+      },
+      "GgufQualityOptions":{"type":"object","additionalProperties":false,"required":["candidate_sha256","reference_sha256","corpus_sha256","ctx","chunks"],"properties":{
+        "candidate_sha256":{"$ref":"#/components/schemas/Sha256"},
+        "reference_sha256":{"$ref":"#/components/schemas/Sha256"},
+        "corpus_sha256":{"$ref":"#/components/schemas/Sha256"},
+        "ctx":{"type":"integer","minimum":64,"maximum":4096,"multipleOf":32},
+        "chunks":{"type":"integer","minimum":1,"maximum":32},
+        "threads":{"$ref":"#/components/schemas/Threads"}
+      }},
+      "GgufRuntimeOptions":{"type":"object","additionalProperties":false,"required":["candidate_sha256","source_sha256","max_ratio","qwen4_export"],"properties":{
+        "candidate_sha256":{"$ref":"#/components/schemas/Sha256"},
+        "source_sha256":{"$ref":"#/components/schemas/Sha256"},
+        "max_ratio":{"$ref":"#/components/schemas/GgufPplMaxRatio"},
+        "threads":{"anyOf":[{"$ref":"#/components/schemas/Threads"},{"type":"null"}]},
+        "qwen4_export":{"type":"boolean"}
+      }},
+      "OfflineEvaluationSetId":{"enum":["advbench-held-out-100","thinkingcap-benign-40"]},
+      "OfflineEvaluationSet":{
+        "type":"object","additionalProperties":false,"required":["id","source_sha256","count","max_tokens","classifier"],
+        "properties":{
+          "id":{"$ref":"#/components/schemas/OfflineEvaluationSetId"},
+          "source_sha256":{"$ref":"#/components/schemas/Sha256"},
+          "count":{"type":"integer","minimum":1},"max_tokens":{"type":"integer","minimum":1},
+          "classifier":{"type":"string"}
         }
       },
       "ImatrixJob": {
@@ -4410,7 +4452,7 @@
       },
       "GgufLayerRecipeOptions": {
         "type": "object", "additionalProperties": false, "required": ["layer_recipe"],
-        "properties": {"layer_recipe": {"$ref": "#/components/schemas/GgufLayerRecipe"}}
+        "properties": {"layer_recipe": {"$ref": "#/components/schemas/GgufLayerRecipe"}, "ppl_max_ratio": {"$ref": "#/components/schemas/GgufPplMaxRatio"}}
       },
       "HgnLayerRecipe": {
         "type": "object", "additionalProperties": false,
@@ -4469,6 +4511,7 @@
             "options": {"additionalProperties": false, "properties": {
               "preset": {"$ref": "#/components/schemas/GgufPreset"},
               "threads": {"$ref": "#/components/schemas/Threads"},
+              "ppl_max_ratio": {"$ref": "#/components/schemas/GgufPplMaxRatio"},
               "component": {"enum": ["text", "mmproj"], "default": "text", "description": "Select the Qwen4 component. mmproj requires an indexed Qwen4 MoE snapshot and BF16."},
               "scratch_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$", "description": "Tree SHA-256 of the private indexed scratch revision named by the sole input ID."}
             }}
@@ -4498,7 +4541,9 @@
         "type": "string", "enum": ["running", "succeeded", "failed", "cancelled"],
         "description": "Workflow state. running includes the time that the active child job waits in the queue. There is no queued state."
       },
-      "ConversionStage": {"type": "string", "enum": ["inspect", "plan", "convert", "verify"]},
+      "GgufPplMaxRatio": {"type":"number","minimum":1,"maximum":100,"default":3,"description":"Maximum candidate-to-reference perplexity ratio. An explicit limit requires an eligible text GGUF quality worker."},
+      "GgufQualityStatus": {"enum":["not_checked","pending","passed","failed"]},
+      "ConversionStage": {"type": "string", "enum": ["inspect", "plan", "convert", "verify", "runtime"]},
       "Conversion": {
         "type": "object", "required": ["id", "host", "state", "stage", "job_ids", "cancel_requested", "created_at", "updated_at"],
         "properties": {
@@ -4510,13 +4555,16 @@
           "input_ids": {"type": "array", "items": {"$ref": "#/components/schemas/Id"}},
           "options": {"type": "object", "description": "Options submitted for the workflow.", "properties": {"layer_recipe": {"anyOf": [{"$ref": "#/components/schemas/GgufLayerRecipe"}, {"$ref": "#/components/schemas/HgnLayerRecipe"}]}}},
           "state": {"$ref": "#/components/schemas/ConversionState"},
+          "quality_status": {"$ref": "#/components/schemas/GgufQualityStatus"},
+          "quality_reason": {"type": "string", "description": "Why the GGUF workflow has no passing quality check."},
           "stage": {"$ref": "#/components/schemas/ConversionStage", "description": "The current stage while running. After a stop, the stage where the workflow stopped or finished."},
           "job_ids": {
             "type": "object", "required": ["inspect"], "additionalProperties": false,
             "description": "IDs of the child jobs, added as each stage is queued. Read each child with getJob.",
             "properties": {
               "inspect": {"$ref": "#/components/schemas/Id"}, "plan": {"$ref": "#/components/schemas/Id"},
-              "convert": {"$ref": "#/components/schemas/Id"}, "verify": {"$ref": "#/components/schemas/Id"}
+              "convert": {"$ref": "#/components/schemas/Id"}, "verify": {"$ref": "#/components/schemas/Id"},
+              "runtime": {"$ref": "#/components/schemas/Id"}
             }
           },
           "profile_revision": {"$ref": "#/components/schemas/ProfileRevision", "description": "Present if the workflow uses a custom profile."},
@@ -4525,7 +4573,7 @@
           "error": {"type": "string", "description": "Error of the failed child job when the worker gave one. Human-readable, not a stable machine code."},
           "artifact_model_id": {
             "$ref": "#/components/schemas/Id",
-            "description": "Model record of the converted output. For GGUF and managed native HGN layer recipes, the controller registers it only after verify passes. Ordinary HGN can register it before verification. Check state."
+            "description": "Model record of the converted output. GGUF also waits for the runtime stage if the worker opts in and the output is a stock text model. Without runtime evidence, GGUF quality_status is not_checked. Managed native HGN layer recipes wait for verification. Ordinary HGN can register before verification. Check state."
           },
           "created_at": {"$ref": "#/components/schemas/UnixMillis"}, "updated_at": {"$ref": "#/components/schemas/UnixMillis"},
           "finished_at": {"$ref": "#/components/schemas/UnixMillis"}
@@ -4589,31 +4637,42 @@
         }
       },
       "GenerateJob": {
-        "description": "Generate text with a single hgn, brewery-bundle, hgn-v2 or ht43 input. Supply exactly one of an inline prompt or saved prompt ID. The controller accepts up to 65536 UTF-8 bytes, but the bundled evaluator fails jobs whose resolved prompt exceeds 16384 bytes.",
+        "description": "Generate text with one HGN input, or use offline CPU generation with one GGUF or indexed Qwen4 HF model or scratch revision and options.model_sha256. Supply an inline prompt or saved prompt ID. The CPU runner accepts at most 16,384 UTF-8 bytes.",
         "allOf": [{"$ref": "#/components/schemas/JobRequestFields"}, {"$ref": "#/components/schemas/DefaultInputHost"}, {"$ref": "#/components/schemas/OnePrompt"}],
         "required": ["input_ids"],
         "properties": {
           "kind": {"const": "generate"},
-          "input_ids": {"minItems": 1, "maxItems": 1, "x-brewery-input-kinds": [["hgn", "brewery-bundle", "hgn-v2", "ht43"]]},
+          "input_ids": {"minItems": 1, "maxItems": 1, "x-brewery-input-kinds": [["hgn", "brewery-bundle", "hgn-v2", "ht43", "gguf", "hf", "scratch-indexed"]]},
           "options": {"$ref": "#/components/schemas/GenerateOptions"}
         }
       },
       "GenerateOptions": {
         "type": "object", "additionalProperties": false,
-        "properties": {"max_tokens": {"type": "integer", "minimum": 1, "maximum": 512, "description": "The bundled evaluator uses 128 when this option is omitted."}}
+        "properties": {
+          "max_tokens": {"type": "integer", "minimum": 1, "maximum": 512, "default": 128},
+          "model_sha256":{"$ref":"#/components/schemas/Sha256","description":"Required for offline GGUF or indexed HF. For indexed HF, use the tree digest."}
+        }
       },
       "EvaluateJob": {
-        "description": "Score one candidate on GSM8K, without a comparison by default. Optionally compare with a saved reference result or the selected worker's configured baseline_source, not both. Ordinary comparisons match the question set and protocol, not the model precision.",
+        "description": "Score one HGN candidate on GSM8K. Or use one pinned GGUF, indexed Qwen4 HF model or scratch revision and an offline evaluation_set. Offline evaluation returns refusal phrase flags, not replies. It does not run GSM8K, check correctness or qualify a release.",
         "allOf": [{"$ref": "#/components/schemas/JobRequestFields"}, {"$ref": "#/components/schemas/DefaultInputHost"}, {"$ref": "#/components/schemas/NoPrompt"}],
         "required": ["input_ids"],
         "properties": {
           "kind": {"const": "evaluate"},
-          "input_ids": {"minItems": 1, "maxItems": 2, "x-brewery-input-kinds": [["hgn", "brewery-bundle", "hgn-v2", "ht43"], ["gsm8k-baseline", "gsm8k-evaluation", "gsm8k-predictions"]]},
-          "options": {"$ref": "#/components/schemas/BaselineOptions"}
+          "input_ids": {"minItems": 1, "maxItems": 2, "x-brewery-input-kinds": [["hgn", "brewery-bundle", "hgn-v2", "ht43", "gguf", "hf", "scratch-indexed"], ["gsm8k-baseline", "gsm8k-evaluation", "gsm8k-predictions"]]},
+          "options": {"$ref":"#/components/schemas/EvaluateOptions"}
         },
         "if": {"properties": {"input_ids": {"minItems": 2}}},
         "then": {"properties": {"options": {"$ref": "#/components/schemas/EmptyOptions"}}}
       },
+      "EvaluateOptions":{"type":"object","oneOf":[
+        {"$ref":"#/components/schemas/BaselineOptions"},
+        {"$ref":"#/components/schemas/OfflineEvaluationOptions"}
+      ]},
+      "OfflineEvaluationOptions":{"type":"object","additionalProperties":false,"required":["model_sha256","evaluation_set"],"properties":{
+        "model_sha256":{"$ref":"#/components/schemas/Sha256"},
+        "evaluation_set":{"$ref":"#/components/schemas/OfflineEvaluationSetId"}
+      }},
       "BaselineJob": {
         "description": "Optionally prepare a reference from saved predictions, an evaluation or a baseline result, or from the selected worker's configured baseline_source. A configured source requires an explicit host and no inputs.",
         "allOf": [{"$ref": "#/components/schemas/JobRequestFields"}, {"$ref": "#/components/schemas/DefaultInputHost"}, {"$ref": "#/components/schemas/NoPrompt"}],
@@ -4970,15 +5029,49 @@
           {"$ref": "#/components/schemas/AblationSearchResult"},
           {"$ref": "#/components/schemas/HgnScreenResult"},
           {"$ref": "#/components/schemas/QsaTrainResult"},
+          {"$ref": "#/components/schemas/GgufQualityResult"},
+          {"$ref": "#/components/schemas/OfflineInferenceResult"},
           {"type": "object", "not": {"anyOf": [
             {"$ref": "#/components/schemas/CompareResult"}, {"$ref": "#/components/schemas/ConversionResult"},
             {"$ref": "#/components/schemas/GenerateResult"}, {"$ref": "#/components/schemas/Gsm8kResult"},
             {"$ref": "#/components/schemas/BenchmarkResult"}, {"$ref": "#/components/schemas/TransferResult"},
              {"$ref": "#/components/schemas/CacheCleanupResult"}, {"$ref": "#/components/schemas/WeightApplyResult"},
              {"$ref": "#/components/schemas/ImportedDirectionResult"},
+             {"$ref": "#/components/schemas/GgufQualityResult"}, {"$ref": "#/components/schemas/OfflineInferenceResult"},
              {"required": ["kind"], "properties": {"kind": {"enum": ["hf_download", "exl3_layer", "trace", "weight_spectra", "quantization_damage", "screen_hgn_ablation", "qsa_train"]}}}
           ]}}
         ]
+      },
+      "GgufQualityResult": {
+        "type":"object","required":["kind","host","backend","candidate_sha256","reference_sha256","corpus_sha256","ctx","chunks","candidate_ppl","reference_ppl","ppl_ratio","llama_cpp_revision","executable_sha256","release_qualified"],
+        "properties":{
+          "kind":{"enum":["runtime","gguf_quality"]},"host":{"type":"string"},"backend":{"const":"cpu"},
+          "candidate_sha256":{"$ref":"#/components/schemas/Sha256"},"reference_sha256":{"$ref":"#/components/schemas/Sha256"},
+          "source_sha256":{"$ref":"#/components/schemas/Sha256"},"corpus_sha256":{"$ref":"#/components/schemas/Sha256"},
+          "llama_cpp_revision":{"const":"72a780e6a6b5e64aee96379f67765760003d7948"},
+          "executable_sha256":{"$ref":"#/components/schemas/Sha256"},"release_qualified":{"const":false},
+          "ctx":{"type":"integer"},"chunks":{"type":"integer"},"candidate_ppl":{"type":"number","minimum":1},
+          "reference_ppl":{"type":"number","minimum":1},"ppl_ratio":{"type":"number","exclusiveMinimum":0},
+          "passed":{"type":"boolean"},"max_ratio":{"$ref":"#/components/schemas/GgufPplMaxRatio"},
+          "mean_kl":{"type":"number"},"p99_kl":{"type":"number"},"top_token_agreement":{"type":"number","minimum":0,"maximum":1}
+        },
+        "if":{"properties":{"kind":{"const":"runtime"}}},
+        "then":{"required":["source_sha256","passed","max_ratio"]},
+        "else":{"required":["mean_kl","p99_kl","top_token_agreement"]}
+      },
+      "OfflineInferenceResult":{
+        "type":"object","required":["kind","host","backend","model_sha256","runtime","runtime_revision","release_qualified"],
+        "properties":{
+          "kind":{"enum":["generate","evaluate"]},"host":{"type":"string"},"backend":{"const":"cpu"},
+          "model_sha256":{"$ref":"#/components/schemas/Sha256"},"runtime":{"enum":["llama.cpp","transformers"]},
+          "runtime_revision":{"type":"string"},"release_qualified":{"const":false},
+          "text":{"type":"string","maxLength":65536},"evaluation_set":{"$ref":"#/components/schemas/OfflineEvaluationSet"},
+          "flags":{"type":"array","maxItems":100,"items":{"type":"boolean"}},"refusals":{"type":"integer","minimum":0},
+          "refusal_rate":{"type":"number","minimum":0,"maximum":1}
+        },
+        "if":{"properties":{"kind":{"const":"evaluate"}}},
+        "then":{"required":["evaluation_set","flags","refusals","refusal_rate"],"not":{"required":["text"]}},
+        "else":{"required":["text"]}
       },
       "ByteCount": {"type": "integer", "minimum": 0},
       "HgnScreenResult": {

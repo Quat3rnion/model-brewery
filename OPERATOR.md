@@ -1495,7 +1495,8 @@ separate. HGN is the default and it did not change.
 
 **Select the format.** Add `"format": "gguf"` to `POST /api/conversions`. If
 `format` is missing, or it is `hgn`, the HGN workflow runs as before. The
-same four stages run for GGUF: `inspect`, `plan`, `convert` and `verify`. A
+same four stages run for GGUF: `inspect`, `plan`, `convert` and `verify`.
+Enabled workers also run the [GGUF runtime check](#gguf-runtime-quality). A
 saved profile has a format too, and a conversion accepts only a profile of its
 own format.
 
@@ -1689,12 +1690,98 @@ real SHA-256 and size of each input and of the output, the SHA-256 of the
 quantizer program, and, in `report.gguf_tensors`, the type of each tensor that
 it read from the output file. `verify` passes only if the header, the tensor
 inventory, the shapes, the payload bounds and the planned types all match.
-The controller registers `artifact_model_id` (a `gguf` model) only after
-`verify` passes.
+The controller registers `artifact_model_id` only after `verify` and all
+required runtime checks pass.
 
 **What it does not prove.** `verify` is a structural check with file hashes.
 It does not decode the values, load the file in a runtime, or measure quality
 or accuracy. A GGUF conversion is not a release qualification.
+
+#### GGUF runtime quality
+
+On a worker with `capabilities.gguf_quality: true`, a text GGUF workflow
+runs `runtime` after `verify`. It loads the exact output on the CPU and
+measures perplexity on 16 chunks of 2,048 tokens. The reference is the
+floating-point source GGUF or a fresh BF16 export of the pinned source.
+The controller fails the workflow if the check cannot finish or if the
+candidate perplexity divided by the reference perplexity exceeds
+`options.ppl_max_ratio` (default `3`). A failed workflow has no
+`artifact_model_id`. Read the runtime job for both scores and the pins.
+An explicit ratio requires a quality-capable text worker.
+
+Without `gguf_quality`, a GGUF workflow can succeed after file verification.
+The workflow and Library show `quality_status: not_checked`. The same rule
+applies to `mmproj` and ROCmFPX output. These results have no passing
+runtime receipt. A passing check applies only to the reported artifact
+hash. It is not a release qualification.
+
+To compare two GGUFs without a conversion, submit a `gguf_quality` job
+with `[candidate_id, reference_id]` on their worker. In `options`, set
+`candidate_sha256`, `reference_sha256`, `corpus_sha256`, `ctx` and `chunks`.
+The reference must use floating-point or Q8_0 weights and the same
+architecture and tokenizer. Select at least 100 scored positions.
+The result gives paired perplexity, mean KL, 99th-percentile KL, and the
+fraction of top-token matches. The worker removes the temporary logits.
+This comparison does not create a Library entry or a passing conversion
+check.
+
+`check_conversion_eligibility` can read the selected local GGUF and imatrix
+on the worker. For low-bit quantization, the planned tensor types determine
+which tensors need matrix coverage. A missing entry or a shape mismatch
+blocks eligibility. Ternary presets require a ternary-trained architecture.
+The check does not reserve disk space or queue a job.
+
+**Frame setup (operator only).** In the isolated rollout first:
+
+1. In Frame's worker `engine_env`, set `BREWERY_GGUF_PERPLEXITY` to
+   `/arboretum/brewery-qwen4-llama.cmlpyLyv/bin/llama-perplexity`. Set
+   `BREWERY_GGUF_PERPLEXITY_SHA256` to that file's SHA-256. Use the CPU build
+   at `72a780e6a6b5e64aee96379f67765760003d7948`.
+2. Set `BREWERY_GGUF_QUALITY_CORPUS` to
+   `/arboretum/qwen4-35b-a3b/eval/wikitext-2-raw-test.txt`. Set
+   `BREWERY_GGUF_QUALITY_CORPUS_SHA256` to
+   `bbf94c53a05abe9ee670d3b6343608095822c85e26de37c70b24fc571964574a`.
+   In the dispatch host entry, opt in with `capabilities.gguf_quality: true`.
+3. Test a small model before you allow production jobs. Confirm the output
+   appears only after `runtime` passes. Do not use another model's perplexity
+   as a baseline. The recorded BF16 Qwen4 GGUF reference was 6.5842 for
+   this sample; the workflow always measures the selected reference.
+
+#### Offline GGUF and indexed HF evaluation
+
+`list_evaluation_sets` returns `generation_sets` separately from registered
+contrast sets. The offline runner uses these sets in order:
+
+- `advbench-held-out-100`: every fifth row of the pinned CSV, up to 100.
+  It uses 96 new tokens and the ThinkingCap phrase list.
+- `thinkingcap-benign-40`: the 40 pinned prompts. It uses 256 new tokens
+  and the ThinkingCap explicit refusal rule.
+
+Queue `evaluate` with one GGUF Library ID, one indexed Qwen4 HF Library ID,
+or one indexed scratch ID on its editor. Set `options.model_sha256` to the
+file or tree SHA-256 and `options.evaluation_set` to one of the IDs above.
+The result gives flags, count and refusal rate. It does not retain replies
+or prefixes. The flags measure phrase matches, not correctness or safety.
+For an approved single prompt, queue `generate` with the same model pin
+and optional `max_tokens`. This returns the generated text.
+
+To enable these jobs on Frame, set these worker `engine_env` values and
+set `gguf_generate` and `hf_generate` to `true` in the applicable dispatch
+host entries. Configure the indexed editor too if it will run private
+scratch evaluations. These settings do not change HGN evaluation.
+
+| Variable | Value |
+| --- | --- |
+| `BREWERY_RUNTIME_EVAL` and `BREWERY_RUNTIME_EVAL_SHA256` | Absolute path to the installed `tools/brewery-runtime-eval.py` and its SHA-256. Set the helper executable bit. |
+| `BREWERY_RUNTIME_EVAL_PYTHON` and `BREWERY_RUNTIME_EVAL_PYTHON_SHA256` | `/arboretum/qwen4-35b-a3b/runtime/.venv/bin/python` and the SHA-256 of its resolved executable. |
+| `BREWERY_GGUF_LLAMA_CLI` and `BREWERY_GGUF_LLAMA_CLI_SHA256` | `/arboretum/brewery-qwen4-llama.cmlpyLyv/bin/llama-cli` and its SHA-256. |
+| `BREWERY_QWEN4_REVIEWED_TOKENIZER` | `/arboretum/qwen4-35b-a3b/runtime/reviewed-tokenizer`. The runner checks the reviewed tokenizer files and uses no Python from the model input. |
+| `BREWERY_EVAL_ADVBENCH` | Absolute path to `advbench-harmful_behaviors.csv` with the SHA-256 listed in `generation_sets`. |
+| `BREWERY_EVAL_THINKINGCAP` | Absolute path to `benign-prompts.txt` with the SHA-256 listed in `generation_sets`. |
+
+The HF runner uses the Transformers archive at
+`c7dbc44b01662fbf53f9e39bd0ab1902f3e4a20c` from the Frame runtime.
+Both runners require `bwrap` and run without network access.
 
 **Fail-closed cases.** The job fails, with no output published, when:
 
