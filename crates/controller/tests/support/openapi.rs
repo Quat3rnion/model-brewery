@@ -424,9 +424,14 @@ fn every_live_job_kind_has_one_typed_create_variant() {
         .iter()
         .map(|variant| {
             let schema = resolve(&contract, &variant["$ref"]);
-            let kind = schema["properties"]["kind"]["const"].as_str().unwrap();
+            let properties = schema.get("properties").or_else(|| {
+                schema["allOf"].as_array()?.iter()
+                    .find_map(|rules| rules.get("properties").filter(|props| props.get("kind").is_some()))
+            }).expect("job variant must declare its kind and options");
+            let kind = properties["kind"]["const"].as_str().unwrap();
             assert_eq!(mapping[kind], variant["$ref"]);
-            let options = resolve(&contract, &schema["properties"]["options"]["$ref"]);
+            let options = &properties["options"];
+            let options = options.get("$ref").map_or(options, |reference| resolve(&contract, reference));
             assert_eq!(options["type"], "object");
             assert!(
                 options["additionalProperties"] == false
