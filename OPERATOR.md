@@ -4460,7 +4460,8 @@ not a Hugging Face token.
    has publication enabled.
 2. Create the worker's `token_file` parent with mode `0700`, outside
    source roots, controller state served by the web server, and worker
-   state. If `hf_download` uses credentials on the same worker, give
+   state. Do not put symlinks to locations outside the web asset directory
+   in that directory. If `hf_download` uses credentials on the same worker, give
    both sections the same `token_file`. Use the operator bearer and
    `PUT /api/settings/{host}/hf-token` with `{"token":...}` to set the
    scoped Hugging Face access token. Give publication tokens write access
@@ -4485,7 +4486,8 @@ not a Hugging Face token.
    If there is no pass, the operator can send `override_reason` after
    review. The card and receipt record the override. During publication,
    the worker makes private copies of the files and splits a single GGUF
-   above 48 GB. A SafeTensors shard
+   above 48 GB. The generated card counts toward the limit of 4,096 files
+   in one publication. A SafeTensors shard
    above 50 GB must be split before submission. The worker creates the
    model card and independently checks all uploaded files at the returned
    Hub commit. An upload error, verification error, or cancel request does

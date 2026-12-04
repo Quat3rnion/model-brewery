@@ -535,6 +535,9 @@ fn allocate(app: &App) -> Result<Vec<Job>, Error> {
             break;
         }
         let Some((host, slot)) = eligible.into_iter().find_map(|host| {
+            if app.hf_tokens.mutating(&host.id) {
+                return None;
+            }
             let cap = if pool_slot {
                 host.effective_resources().concurrency.unwrap_or(1)
             } else {

@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs, io,
     path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard},
 };
 
 pub struct Store {
@@ -13,6 +15,7 @@ pub struct Store {
     worker_settings: BTreeSet<String>,
     enrolled: BTreeMap<String, EnrolledCapabilities>,
     dist: PathBuf,
+    mutations: Mutex<BTreeSet<String>>,
 }
 
 #[derive(Deserialize)]
@@ -58,11 +61,19 @@ struct Worker {
 }
 
 impl Worker {
-    fn token_path(&self) -> Option<&Path> {
+    fn token_paths(&self) -> impl Iterator<Item = &Path> {
         self.hf_publish
-            .as_ref()
+            .iter()
             .map(|c| c.token_file.as_path())
-            .or_else(|| self.hf_download.as_ref()?.token_file.as_deref())
+            .chain(
+                self.hf_download
+                    .iter()
+                    .filter_map(|c| c.token_file.as_deref()),
+            )
+    }
+
+    fn token_path(&self) -> Option<&Path> {
+        self.token_paths().next()
     }
 
     fn protected(&self) -> impl Iterator<Item = &Path> {
@@ -83,6 +94,52 @@ impl Worker {
 fn overlaps(a: &Path, b: &Path) -> bool {
     let intersects = |b: &Path| a.starts_with(b) || b.starts_with(a);
     intersects(b) || b.canonicalize().is_ok_and(|real| intersects(&real))
+}
+
+fn serves_private_paths(dist: &Path, parent: &Path) -> io::Result<bool> {
+    let root = match dist.canonicalize() {
+        Ok(root) => root,
+        Err(err)
+            if err.kind() == io::ErrorKind::NotFound
+                && dist
+                    .symlink_metadata()
+                    .is_err_and(|err| err.kind() == io::ErrorKind::NotFound) =>
+        {
+            return Ok(overlaps(parent, dist));
+        }
+        Err(err) => return Err(err),
+    };
+    if overlaps(parent, &root) {
+        return Ok(true);
+    }
+    let mut pending = vec![root.clone()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let ty = entry.file_type()?;
+            if ty.is_symlink() && !entry.path().canonicalize()?.starts_with(&root) {
+                return Ok(true);
+            }
+            if ty.is_dir() {
+                pending.push(entry.path());
+            }
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) struct Mutation<'a> {
+    active: &'a Mutex<BTreeSet<String>>,
+    host: &'a str,
+}
+
+impl Drop for Mutation<'_> {
+    fn drop(&mut self) {
+        self.active
+            .lock()
+            .expect("HF token reservations")
+            .remove(self.host);
+    }
 }
 
 #[derive(Deserialize)]
@@ -109,6 +166,7 @@ impl Store {
             worker_settings: Default::default(),
             enrolled: Default::default(),
             dist: std::path::absolute(dist).unwrap_or_else(|_| dist.to_owned()),
+            mutations: Default::default(),
         };
         if let Some(hosts) = config.and_then(|v| v["hosts"].as_object()) {
             for (id, host) in hosts {
@@ -153,6 +211,31 @@ impl Store {
 
     pub fn uses_worker_settings(&self, id: &str) -> bool {
         self.worker_settings.contains(id) || self.enrolled.contains_key(id)
+    }
+
+    /// Check and reserve under the controller store lock, also used by the
+    /// allocator. Keep the reservation until the remote mutation returns.
+    pub(crate) fn reserve<'a>(
+        &'a self,
+        host: &'a str,
+        _store: &MutexGuard<'_, crate::store::Store>,
+    ) -> Option<Mutation<'a>> {
+        let inserted = self
+            .mutations
+            .lock()
+            .expect("HF token reservations")
+            .insert(host.into());
+        inserted.then(|| Mutation {
+            active: &self.mutations,
+            host,
+        })
+    }
+
+    pub(crate) fn mutating(&self, host: &str) -> bool {
+        self.mutations
+            .lock()
+            .expect("HF token reservations")
+            .contains(host)
     }
 
     pub fn add_local(&mut self, id: &str, host: &Value) {
@@ -201,7 +284,7 @@ impl Store {
         };
         if absolute(path).is_err()
             || parent.canonicalize().ok().as_deref() != Some(parent)
-            || overlaps(parent, &self.dist)
+            || serves_private_paths(&self.dist, parent).unwrap_or(true)
             || own.protected().any(|root| overlaps(parent, root))
         {
             return false;
@@ -214,7 +297,7 @@ impl Store {
                     && other.token.as_deref() != Some(path)
                     && operational::read::<Worker>(&other.config).is_ok_and(|worker| {
                         worker.root != own.root
-                            && worker.token_path() != Some(path)
+                            && !worker.token_paths().any(|slot| slot == path)
                             && !worker.protected().any(|root| overlaps(parent, root))
                     })
             })
@@ -230,10 +313,6 @@ impl Store {
         let own = operational::read::<Worker>(&entry.config).ok()?;
         let config = own.hf_download.as_ref()?;
         config.validate().ok()?;
-        let dist = self
-            .dist
-            .canonicalize()
-            .unwrap_or_else(|_| self.dist.clone());
         if own.hf_publish.is_some()
             || config.token_file.as_deref() != Some(path)
             || own.admission.is_some()
@@ -241,7 +320,7 @@ impl Store {
             || own.pinned_publication.is_some()
             || !own.source_roots.is_empty()
             || !own.engine_env.is_empty()
-            || parent.starts_with(dist)
+            || serves_private_paths(&self.dist, parent).unwrap_or(true)
             || parent.starts_with(&own.root)
         {
             return None;
@@ -252,12 +331,12 @@ impl Store {
                     || other.token.as_deref() == Some(path)
                     || operational::read::<Worker>(&other.config).is_ok_and(|other| {
                         other.root == own.root
-                            || parent.starts_with(other.root)
+                            || parent.starts_with(&other.root)
                             || other
                                 .source_roots
                                 .iter()
                                 .any(|root| parent.starts_with(root))
-                            || other.hf_download.and_then(|c| c.token_file).as_deref() == Some(path)
+                            || other.token_paths().any(|slot| slot == path)
                     }))
             {
                 return None;

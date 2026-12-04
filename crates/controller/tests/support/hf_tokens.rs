@@ -74,15 +74,20 @@ fn worker_managed_token_cannot_be_written_below_web_dist_or_another_source() {
         dispatcher.is_file() && worker.is_file(),
         "build both real worker binaries first"
     );
-    for existing_source in [false, true] {
+    for protection in ["dist", "other-source", "dist-alias"] {
+        let existing_source = protection == "other-source";
         let mut app = Fixture::new();
-        let slot = if existing_source {
-            app.path("sources")
-        } else {
-            app.path("dist/slot")
+        let slot = match protection {
+            "dist" => app.path("dist/slot"),
+            "other-source" => app.path("sources"),
+            _ => app.path("outside"),
         };
         fs::create_dir(&slot).unwrap();
         fs::set_permissions(&slot, fs::Permissions::from_mode(0o700)).unwrap();
+        if protection == "dist-alias" {
+            fs::create_dir(app.path("dist/assets")).unwrap();
+            std::os::unix::fs::symlink(&slot, app.path("dist/assets/alias")).unwrap();
+        }
         let config = app.path("alpha.json");
         let other = app.path("beta.json");
         let operator = app.path("operator");
@@ -125,7 +130,8 @@ fn worker_managed_token_cannot_be_written_below_web_dist_or_another_source() {
         assert_eq!(
             app.request("PUT", ALPHA, Some(json!({"token":TOKEN})), &bearer)
                 .0,
-            409
+            409,
+            "{protection}"
         );
         assert!(!slot.join("token").exists());
         let (_, response) = app.request("GET", LIST, None, &bearer);
@@ -141,8 +147,150 @@ fn worker_managed_token_cannot_be_written_below_web_dist_or_another_source() {
 }
 
 #[test]
+fn legacy_download_slot_cannot_change_another_workers_publish_token() {
+    let (mut app, token_file) = fixture();
+    let config = app.path("publish.json");
+    fs::write(
+        &config,
+        json!({"root":app.path("publish"),"engine":"/bin/false",
+            "hf_publish":{"python":"/bin/false","token_file":token_file,"max_bytes":1024}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let dispatch = app.path("dispatch.json");
+    let mut settings: Value = serde_json::from_slice(&fs::read(&dispatch).unwrap()).unwrap();
+    settings["hosts"]["publisher"] = json!({"local":true,"worker":"/bin/false",
+        "config":config,"hf_token_settings":true,"capabilities":{"publish_hf":true}});
+    fs::write(dispatch, settings.to_string()).unwrap();
+    fs::write(&token_file, TOKEN).unwrap();
+    fs::set_permissions(&token_file, fs::Permissions::from_mode(0o600)).unwrap();
+    app.launch();
+    assert_eq!(
+        app.request("PUT", ALPHA, Some(json!({"token":REPLACEMENT})), "")
+            .0,
+        409
+    );
+    assert_eq!(app.request("DELETE", ALPHA, Some(json!({})), "").0, 409);
+    assert_eq!(fs::read_to_string(token_file).unwrap(), TOKEN);
+}
+
+#[test]
+#[ignore = "requires matching brewery-dispatch and brewery-worker beside the controller binary"]
+fn download_only_ssh_settings_do_not_require_a_token_slot_on_the_editor() {
+    use sha2::{Digest, Sha256};
+    let bins = std::path::Path::new(env!("CARGO_BIN_EXE_brewery"))
+        .parent()
+        .unwrap();
+    let worker = bins.join("brewery-worker");
+    let dispatcher = bins.join("brewery-dispatch");
+    assert!(worker.is_file() && dispatcher.is_file());
+    let mut app = Fixture::new();
+    let slot = app.path("credentials");
+    fs::create_dir(&slot).unwrap();
+    fs::set_permissions(&slot, fs::Permissions::from_mode(0o700)).unwrap();
+    let token = slot.join("token");
+    let operator = app.path("operator");
+    let key = "a".repeat(64);
+    fs::write(
+        &operator,
+        json!({"operator":"fixture","token":key}).to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(&operator, fs::Permissions::from_mode(0o600)).unwrap();
+    let base = app.path("base");
+    fs::create_dir(&base).unwrap();
+    let config = base.join("worker.json");
+    let remote_worker = base.join("brewery-worker");
+    std::os::unix::fs::symlink(&worker, &remote_worker).unwrap();
+    fs::write(
+        &config,
+        json!({"root":app.path("download-state"),"engine":"/bin/false",
+        "hf_download":{"hfr":"/bin/false","max_bytes":1024,"token_file":token}})
+        .to_string(),
+    )
+    .unwrap();
+    let _sshd = loopback_sshd(&app);
+    let ssh = app.path("ssh-client.conf");
+    fs::write(
+        app.path("dispatch.json"),
+        json!({"hosts":{"alpha":{
+            "ssh":"fixture-ssh","ssh_config":ssh,"remote_worker":remote_worker,
+            "remote_config":config,"hf_token_settings":true,"capabilities":{"hf_download":true}
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let env = [
+        ("BREWERY_HF_OPERATOR_FILE", operator),
+        ("BREWERY_DISPATCH", dispatcher),
+    ];
+    app.launch_with(&env);
+    app.stop();
+    let generation = "d1a19b51-ea33-4ae9-91fa-ce91f0677e8f";
+    let lane = app.path(&format!("state/remote-edit/{generation}/dispatch.json"));
+    fs::create_dir(lane.parent().unwrap()).unwrap();
+    let editor = app.path("editor.json");
+    fs::write(
+        &editor,
+        json!({"root":app.path("editor-state"),"engine":"/bin/false",
+        "weight_editor_host":"alpha"})
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        lane,
+        json!({"hosts":{"alpha":{"local":true,"worker":worker,"config":editor}}}).to_string(),
+    )
+    .unwrap();
+    let transport = json!({"alias":"fixture-ssh","config":ssh});
+    let binding = format!("{:x}", Sha256::digest(transport.to_string().as_bytes()));
+    let admin = rusqlite::Connection::open(app.path("state/admin.db")).unwrap();
+    admin.execute("INSERT INTO infra_host_policy(worker,body) VALUES ('alpha',?1)", [
+        json!({"revision":1,"paused":false,"disabled_jobs":[],"weight_editor":true,"remote_editor":{
+            "generation":generation,"directory":"/models","binding":binding
+        }}).to_string()
+    ]).unwrap();
+    drop(admin);
+    app.launch_with(&env);
+    let bearer = format!("Authorization: Bearer {key}\r\n");
+    let status = |configured| json!({"hosts":[{"id":"alpha","configured":configured}]});
+    let (code, reply) = app.request("GET", LIST, None, &bearer);
+    assert_eq!(code, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&reply).unwrap(),
+        status(false)
+    );
+    for value in [TOKEN, REPLACEMENT] {
+        assert_eq!(
+            app.request("PUT", ALPHA, Some(json!({"token":value})), &bearer)
+                .0,
+            200
+        );
+        assert_eq!(fs::read_to_string(&token).unwrap(), value);
+    }
+    let (_, reply) = app.request("GET", LIST, None, &bearer);
+    assert_eq!(serde_json::from_str::<Value>(&reply).unwrap(), status(true));
+    assert_eq!(
+        app.request("DELETE", ALPHA, Some(json!({})), &bearer).0,
+        200
+    );
+    assert!(!token.exists());
+}
+
+#[test]
 #[ignore = "requires matching brewery-dispatch and brewery-worker beside the controller binary"]
 fn removing_token_reaches_indexed_publication_executor() {
+    indexed_token_removal(false);
+}
+
+#[test]
+#[ignore = "requires matching brewery-dispatch and brewery-worker beside the controller binary"]
+fn indexed_publication_cannot_commit_with_a_token_being_removed() {
+    indexed_token_removal(true);
+}
+
+fn indexed_token_removal(concurrent: bool) {
     use sha2::{Digest, Sha256};
     let bins = std::path::Path::new(env!("CARGO_BIN_EXE_brewery"))
         .parent()
@@ -276,8 +424,84 @@ fn removing_token_reaches_indexed_publication_executor() {
     );
     let mut config: Value = serde_json::from_slice(&fs::read(&edit_cfg).unwrap()).unwrap();
     config["hf_publish"]["token_file"] = json!(base.join("token"));
+    let mut hub = None;
+    if concurrent {
+        let gate = base_cfg.with_file_name("brewery-worker");
+        fs::remove_file(&gate).unwrap();
+        fs::write(
+            &gate,
+            format!(
+                r#"#!/usr/bin/python3
+import json,pathlib,subprocess,sys,time
+raw=sys.stdin.buffer.read()
+j=json.loads(raw)
+if j.get('op')=='hf_token' and j.get('action')=='remove':
+    pathlib.Path({ready:?}).touch()
+    while not pathlib.Path({resume:?}).exists():
+        time.sleep(.01)
+sys.exit(subprocess.run([{worker:?}, 'rpc'], input=raw).returncode)
+"#,
+                ready = app.path("delete-ready"),
+                resume = app.path("resume-delete"),
+                worker = worker
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&gate, fs::Permissions::from_mode(0o700)).unwrap();
+        let (proc, client, port) = delayed_fake_hub(&app);
+        hub = Some(proc);
+        config["hf_publish"]["python"] = json!(client);
+        config["hf_publish"]["fixture_port"] = json!(port);
+    }
     fs::write(&edit_cfg, config.to_string()).unwrap();
     app.json("GET", LIST, None, 200);
+    let publish_headers = format!("{credential}Idempotency-Key: after-removal\r\n");
+    let body = json!({
+        "model_id":scratch,"source_sha256":pin,"repo_id":"org/fixture","override_reason":"Fixture check"
+    });
+    if concurrent {
+        let mut removal = app.open_request("DELETE", ALPHA, Some(json!({})), &credential);
+        wait_for(|| app.path("delete-ready").exists().then_some(()));
+        let (code, reply) = app.request(
+            "POST",
+            "/api/admin/hf-publish",
+            Some(body),
+            &publish_headers,
+        );
+        if code == 201 {
+            let reply: Value = serde_json::from_str(&reply).unwrap();
+            let id = reply["id"].as_str().unwrap();
+            // Give the allocator a chance to start the job while removal is held.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !app.path("upload-ready").exists() && Instant::now() < deadline {
+                sleep(Duration::from_millis(20));
+            }
+            app.touch("resume-delete");
+            let mut response = String::new();
+            removal.read_to_string(&mut response).unwrap();
+            app.touch("resume-upload");
+            let terminal = app.await_job(id, |job| {
+                matches!(job["state"].as_str(), Some("succeeded" | "failed"))
+            });
+            if app.path("committed").exists() {
+                assert_eq!(terminal["state"], "succeeded", "{terminal}");
+            }
+            assert!(
+                !response.starts_with("HTTP/1.0 200") || !app.path("committed").exists(),
+                "DELETE succeeded and an upload with the removed token committed: {response}"
+            );
+        } else {
+            app.touch("resume-delete");
+            app.touch("resume-upload");
+            assert_eq!(code, 409, "{reply}");
+            let mut response = String::new();
+            removal.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.0 200"), "{response}");
+            assert!(!app.path("committed").exists());
+        }
+        drop(hub);
+        return;
+    }
     let removed = app.request("DELETE", ALPHA, Some(json!({})), &credential);
     assert_eq!(
         removed.0, 200,
@@ -285,10 +509,12 @@ fn removing_token_reaches_indexed_publication_executor() {
         removed.1
     );
     assert!(!base.join("token").exists());
-    let publish_headers = format!("{credential}Idempotency-Key: after-removal\r\n");
-    let (status, reply) = app.request("POST", "/api/admin/hf-publish", Some(json!({
-        "model_id":scratch,"source_sha256":pin,"repo_id":"org/fixture","override_reason":"Fixture check"
-    })), &publish_headers);
+    let (status, reply) = app.request(
+        "POST",
+        "/api/admin/hf-publish",
+        Some(body),
+        &publish_headers,
+    );
     assert_eq!(status, 201, "{reply}");
     let reply: Value = serde_json::from_str(&reply).unwrap();
     let id = reply["id"].as_str().unwrap();
@@ -299,6 +525,75 @@ fn removing_token_reaches_indexed_publication_executor() {
         stderr.contains("configure the worker Hugging Face token"),
         "{stderr}"
     );
+}
+
+fn delayed_fake_hub(app: &Fixture) -> (Sshd, PathBuf, u16) {
+    let script = app.path("fake-hub");
+    fs::write(&script, format!(r#"#!/usr/bin/python3
+import hashlib,json,pathlib,sys,time,urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import parse_qs
+
+root = pathlib.Path({root:?})
+commit, head = '2'*40, '1'*40
+if sys.argv[1:]==['serve']:
+    class Hub(BaseHTTPRequestHandler):
+        def reply(self, body):
+            assert self.headers['Authorization']=='Bearer '+{token:?}
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(body)
+        def do_GET(self):
+            if '/revision/' in self.path:
+                sha = head if self.path.endswith('/main') else commit
+                self.reply(json.dumps(dict(id='org/fixture',sha=sha,private=True,gated=False)).encode())
+            else:
+                assert '/tree/'+commit+'?' in self.path
+                self.reply((root/'rows').read_bytes())
+        def do_POST(self):
+            assert self.headers['Authorization']=='Bearer '+{token:?}
+            data=self.rfile.read(int(self.headers['Content-Length']))
+            if self.path != '/upload':
+                assert self.path.endswith('/paths-info/'+commit)
+                rows=json.loads((root/'rows').read_bytes())
+                assert set(parse_qs(data.decode())['paths'])=={{row['path'] for row in rows}}
+                self.reply(json.dumps(rows).encode())
+                return
+            (root/'upload-ready').touch()
+            while not (root/'resume-upload').exists():
+                time.sleep(.01)
+            rows=[]
+            for name,data in json.loads(data).items():
+                data=bytes.fromhex(data)
+                row=dict(type='file',path=name,size=len(data),
+                    oid=hashlib.sha1(('blob %d\0'%len(data)).encode()+data).hexdigest())
+                if name.endswith('.safetensors'):
+                    row['lfs']=dict(oid=hashlib.sha256(data).hexdigest(),size=len(data))
+                rows.append(row)
+            (root/'rows').write_text(json.dumps(rows))
+            (root/'committed').touch()
+            self.reply(commit.encode())
+    with HTTPServer(('127.0.0.1',0),Hub) as hub:
+        (root/'hub-port').write_text(str(hub.server_port))
+        hub.serve_forever()
+else:
+    j=json.load(sys.stdin)
+    assert j['parent']==head
+    files={{name:pathlib.Path(name).read_bytes().hex() for name in j['files']}}
+    req=urllib.request.Request(j['endpoint']+'/upload',data=json.dumps(files).encode(),
+        headers={{'Authorization':'Bearer '+j['token']}})
+    print(urllib.request.build_opener(urllib.request.ProxyHandler({{}})).open(req).read().decode())
+"#, root=app.root.path(), token=TOKEN)).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    let server = Sshd(
+        Command::new(&script)
+            .arg("serve")
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let port = wait_for(|| fs::read_to_string(app.path("hub-port")).ok()?.parse().ok());
+    (server, script, port)
 }
 
 struct Sshd(Child);
