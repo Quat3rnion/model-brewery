@@ -25,6 +25,8 @@ pub const KINDS: &[&str] = &[
     "transfer_preview",
     "cache_cleanup",
     "hf_download",
+    brewery_worker::hf_download::REGISTER,
+    brewery_worker::hf_download::PUBLISH,
     "weight_inspect",
     "weight_propose",
     "weight_tune",
@@ -703,6 +705,8 @@ impl Host {
                     | "baseline"
                     | "benchmark"
                     | "hf_download"
+                    | brewery_worker::hf_download::REGISTER
+                    | brewery_worker::hf_download::PUBLISH
                     | brewery_worker::trace::JOB
                     | brewery_worker::sensitivity::JOB
                     | brewery_worker::circuit::JOB
@@ -719,8 +723,8 @@ impl Host {
                 reasons.entry(kind.into()).or_insert_with(|| {
                     if kind == "benchmark" {
                         "Configure benchmark targets and suites and opt in on this worker"
-                    } else if kind == "hf_download" {
-                        "Configure Hugging Face downloads and opt in on this worker"
+                    } else if matches!(kind, "hf_download" | brewery_worker::hf_download::REGISTER | brewery_worker::hf_download::PUBLISH) {
+                        "Configure Hugging Face jobs and opt in on this worker"
                     } else if kind == brewery_worker::trace::JOB {
                         "Configure a pinned CPU trace runtime and opt in on this worker"
                     } else if matches!(kind, brewery_worker::sensitivity::JOB | brewery_worker::damage::JOB) {
@@ -1127,6 +1131,13 @@ pub fn manual_registration_blocker(host: &str, kind: &str) -> Option<Reason> {
 // Prefer the source host if eligible, avoiding a transfer. Selection of an
 // *idle* host occurs in the scheduler, not during POST.
 pub fn candidates<'a>(job: &Job, envelope: &Envelope, hosts: &'a [Host]) -> Vec<&'a Host> {
+    if job.kind == brewery_worker::hf_download::PUBLISH {
+        return hosts.iter().filter(|host| {
+            host.id == job.host && !host.scheduling_paused && host.capabilities[&job.kind]
+                && job.remote_editor.is_none_or(|editor| host.remote_editor == Some(editor))
+                && matches!(envelope.inputs.as_slice(), [input] if input.host == host.id)
+        }).collect();
+    }
     if job.remote_editor.is_some()
         && job.format == crate::gguf::Format::Gguf
         && matches!(job.kind.as_str(), "inspect" | "plan" | "convert" | "verify")
@@ -1418,6 +1429,7 @@ impl NewJob {
                 }
                 "transfer" | "transfer_preview" => (1..=32).contains(&n),
                 "cache_cleanup" | "benchmark" | "hf_download" => n == 0,
+                brewery_worker::hf_download::REGISTER => n == 1 && main == "hf" && inputs[0].host == host,
                 brewery_worker::imatrix::JOB => {
                     n == 2
                         && main == "gguf"
@@ -1597,6 +1609,11 @@ fn check_options(job: &str, options: &Map<String, Value>, inputs: &[Model]) -> R
         return brewery_worker::hf_download::Spec::parse(&Value::Object(options.clone()))
             .map(|_| ())
             .map_err(|_| "invalid Hugging Face download options".into());
+    }
+    if job == brewery_worker::hf_download::REGISTER {
+        return brewery_worker::hf_download::Spec::registration(&Value::Object(options.clone()))
+            .map(|_| ())
+            .map_err(|_| "Hugging Face registration requires a repository and full commit".into());
     }
     if job == brewery_worker::behavior_direction::JOB {
         let request =

@@ -1,20 +1,35 @@
+pub use brewery_worker::private_file::PrivateFile;
 use brewery_worker::{absolute, hf_download, operational};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
-    fs::{self, File, OpenOptions},
-    io::{self, Read as _, Write as _},
-    os::{
-        fd::AsRawFd as _,
-        unix::fs::{MetadataExt as _, OpenOptionsExt as _},
-    },
     path::{Path, PathBuf},
 };
 
 pub struct Store {
     local: BTreeMap<String, Entry>,
+    worker_settings: std::collections::BTreeSet<String>,
+    enrolled: BTreeMap<String, EnrolledCapabilities>,
     dist: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct EnrolledCapabilities {
+    hf_download: bool,
+    hf_register: bool,
+    publish_hf: bool,
+}
+
+impl Default for EnrolledCapabilities {
+    fn default() -> Self {
+        Self {
+            hf_download: false,
+            hf_register: false,
+            publish_hf: false,
+        }
+    }
 }
 
 struct Entry {
@@ -55,14 +70,53 @@ impl Store {
     pub fn from_config(config: Option<&Value>, dist: &Path) -> Self {
         let mut store = Self {
             local: BTreeMap::new(),
+            worker_settings: Default::default(),
+            enrolled: Default::default(),
             dist: std::path::absolute(dist).unwrap_or_else(|_| dist.to_owned()),
         };
         if let Some(hosts) = config.and_then(|v| v["hosts"].as_object()) {
             for (id, host) in hosts {
+                if host["hf_token_settings"] == true
+                    && (host["capabilities"]["hf_download"] == true
+                        || host["capabilities"]["publish_hf"] == true
+                        || host["capabilities"]["hf_register"] == true)
+                {
+                    store.worker_settings.insert(id.clone());
+                }
                 store.add_local(id, host);
             }
         }
         store
+    }
+
+    pub fn set_enrolled(&mut self, config: Option<&Value>) -> Result<(), crate::Error> {
+        if let Some(hosts) = config.and_then(|config| config.get("hf_ssh_hosts")) {
+            self.enrolled = serde_json::from_value(hosts.clone())?;
+            for id in self.enrolled.keys() {
+                brewery_worker::token(id)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn advertise_enrolled(&self, host: &mut crate::domain::Host) {
+        let Some(caps) = self.enrolled.get(&host.id) else {
+            return;
+        };
+        for (kind, enabled) in [
+            (hf_download::DOWNLOAD, caps.hf_download),
+            (hf_download::REGISTER, caps.hf_register),
+            (hf_download::PUBLISH, caps.publish_hf),
+        ] {
+            if enabled {
+                host.capabilities.insert(kind.into(), true);
+                host.reasons.remove(kind);
+            }
+        }
+    }
+
+    pub fn uses_worker_settings(&self, id: &str) -> bool {
+        self.worker_settings.contains(id) || self.enrolled.contains_key(id)
     }
 
     pub fn add_local(&mut self, id: &str, host: &Value) {
@@ -133,110 +187,5 @@ impl Store {
             }
         }
         Some(path)
-    }
-}
-
-fn unsafe_path() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        "credential storage is not private",
-    )
-}
-
-pub struct PrivateFile {
-    directory: File,
-    path: PathBuf,
-}
-
-impl PrivateFile {
-    pub fn open(path: &Path) -> io::Result<Self> {
-        let parent = path.parent().ok_or_else(unsafe_path)?;
-        let directory = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(parent)?;
-        let metadata = directory.metadata()?;
-        // Bind every operation to the checked directory inode, not a
-        // re-resolved pathname. Requiring its actual path rejects symlinked parents.
-        let dir_fd = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
-        if metadata.uid() != unsafe { libc::geteuid() }
-            || metadata.mode() & 0o7777 != 0o700
-            || fs::read_link(&dir_fd)?.as_os_str() != parent.as_os_str()
-        {
-            return Err(unsafe_path());
-        }
-        let path = dir_fd.join(path.file_name().ok_or_else(unsafe_path)?);
-        Ok(Self { directory, path })
-    }
-
-    pub fn configured(&self) -> io::Result<bool> {
-        match fs::symlink_metadata(&self.path) {
-            Ok(metadata)
-                if metadata.is_file()
-                    && metadata.uid() == unsafe { libc::geteuid() }
-                    && metadata.mode() & 0o7777 == 0o600
-                    && metadata.nlink() == 1 =>
-            {
-                Ok(true)
-            }
-            Ok(_) => Err(unsafe_path()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e),
-        }
-    }
-
-    pub fn change(&self, token: Option<&str>) -> io::Result<bool> {
-        let present = self.configured()?;
-        if let Some(token) = token {
-            let next = self
-                .path
-                .with_file_name(format!(".hf-token-{}", uuid::Uuid::new_v4()));
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&next)?;
-            let replaced = (|| {
-                file.write_all(token.as_bytes())?;
-                file.sync_all()?;
-                fs::rename(&next, &self.path)
-            })();
-            if replaced.is_err() {
-                let _ = fs::remove_file(next);
-            }
-            replaced?;
-            self.directory.sync_all()?;
-        } else if present {
-            fs::remove_file(&self.path)?;
-            self.directory.sync_all()?;
-        }
-        Ok(token.is_some())
-    }
-
-    pub fn read(&self, limit: u64) -> io::Result<Option<String>> {
-        let file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&self.path)
-        {
-            Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        let m = file.metadata()?;
-        if !m.is_file()
-            || m.uid() != unsafe { libc::geteuid() }
-            || m.mode() & 0o7777 != 0o600
-            || m.nlink() != 1
-            || m.len() > limit
-        {
-            return Err(unsafe_path());
-        }
-        let mut data = String::new();
-        file.take(limit + 1).read_to_string(&mut data)?;
-        if data.len() as u64 > limit {
-            return Err(unsafe_path());
-        }
-        Ok(Some(data))
     }
 }

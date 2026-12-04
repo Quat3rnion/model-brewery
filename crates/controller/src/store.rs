@@ -314,6 +314,36 @@ impl Store {
             |row| row.get(0),
         )?)
     }
+
+    /// Integration seam for the GGUF runtime gate (t_96b63e72). Only the
+    /// required child of a completed conversion counts, not an arbitrary
+    /// measurement, and no paths or prompt data enter the model card.
+    pub fn hf_runtime_evidence(&self, model_id: &str, sha256: &str) -> Result<Option<Value>> {
+        let result: Option<String> = self.conn.query_row(
+            "SELECT j.result FROM conversions c JOIN jobs j ON c.current_job=j.id
+             WHERE c.state='succeeded' AND j.state='succeeded'
+               AND json_extract(c.body,'$.quality_status')='passed'
+               AND json_extract(c.body,'$.stage')='runtime'
+               AND json_extract(c.body,'$.job_ids.runtime')=j.id
+               AND json_extract(j.body,'$.cancel_requested')=0
+               AND (json_extract(c.body,'$.artifact_model_id')=?1
+                 OR (json_extract(c.body,'$.indexed_editor') IS NOT NULL
+                   AND json_extract(c.body,'$.input_ids[0]')=?1))
+               AND json_extract(j.result,'$.candidate_sha256')=?2
+               AND json_extract(j.result,'$.passed')=1
+             ORDER BY j.seq DESC LIMIT 1",
+            params![model_id, sha256],
+            |row| row.get(0),
+        ).optional()?;
+        result.map(|raw| {
+            let value: Value = serde_json::from_str(&raw)?;
+            Ok(Value::Object([
+                "candidate_sha256", "reference_sha256", "corpus_sha256", "ctx", "chunks",
+                "candidate_ppl", "reference_ppl", "ppl_ratio", "max_ratio", "llama_cpp_revision",
+                "executable_sha256", "release_qualified",
+            ].into_iter().map(|key| (key.into(), value[key].clone())).collect()))
+        }).transpose()
+    }
     pub fn models(&self) -> Result<Vec<Model>> {
         read_list(&self.conn, "SELECT body FROM models ORDER BY rowid", [])
     }
@@ -1063,6 +1093,9 @@ impl Store {
     }
     pub fn update(&mut self, job: &mut Job, mut result: Option<Value>) -> Result<()> {
         // One transaction: no reader can see a terminal success without its immutable result.
+        if job.kind == brewery_worker::hf_download::PUBLISH && job.state == State::Succeeded {
+            crate::hf_publish::settle(job, &self.envelope(&job.id)?, &mut result);
+        }
         let mut scratch = None;
         let mut scratch_guard = None;
         let mut heretic_output = None;
@@ -1361,6 +1394,35 @@ impl Store {
                     "UPDATE scratch_revisions SET body=? WHERE id=? AND state='scratch'",
                     params![encode(&row)?, row.id],
                 )?;
+            }
+        }
+        if job.kind == brewery_worker::hf_download::REGISTER && job.state == State::Succeeded {
+            let envelope: Envelope = read_one(&tx, "SELECT envelope FROM jobs WHERE id = ?", &job.id)?
+                .ok_or("missing registration envelope")?;
+            let pinned = envelope.inputs.first().ok_or("missing registration input")?;
+            let checked = read_one::<Model>(&tx, "SELECT body FROM models WHERE id = ?", &pinned.id)?.filter(|current| {
+                current.path == pinned.path && current.kind == pinned.kind && current.host == pinned.host
+                    && current.sha256 == pinned.sha256
+            });
+            match (checked, job.cancel_requested) {
+                (Some(mut model), false)
+                    if crate::hf_download::verified_registration(
+                        job, result.as_ref().unwrap_or(&Value::Null), &model
+                    ).is_ok() =>
+                {
+                    model.job_id = Some(job.id.clone());
+                    model.attest_output(&result.as_ref().expect("validated receipt")["artifact"]);
+                    tx.execute("UPDATE models SET body=? WHERE id=?", params![encode(&model)?, model.id])?;
+                }
+                (_, cancelled) => {
+                    job.state = if cancelled { State::Cancelled } else { State::Failed };
+                    job.progress = "Hugging Face snapshot receipt was not registered".into();
+                    if !cancelled {
+                        job.error = Some("Snapshot receipt or current Library entry did not match".into());
+                    }
+                    job.has_result = false;
+                    result = None;
+                }
             }
         }
         if let Some(mut model) = artifact {

@@ -231,7 +231,10 @@ class Smoke:
         return json.loads(raw)
 
     def models(self):
-        return {m["id"]: m for m in self.call("state")["models"]}
+        # Availability is probed asynchronously. Compare the durable
+        # Library records, not status fields that can change during a job.
+        return {m["id"]: {k: v for k, v in m.items() if k not in ("available", "reason")}
+                for m in self.call("state")["models"]}
 
     def submit(self, label, options, host=HOST, status=201):
         body = {"kind": "hf_download", "host": host, "input_ids": [], "options": options}
@@ -289,6 +292,13 @@ class Smoke:
                            for name, data in sorted(expected_files.items())).encode()).hexdigest()
         )
         need(artifact["sha256"] == expected_digest, f"{ident}: wrong artifact digest")
+        files = {row["path"]: row for row in result["files"]}
+        need(set(files) == set(expected_files), f"{ident}: receipt has the wrong file inventory")
+        for name, data in expected_files.items():
+            digest = sha256(data).hexdigest()
+            need(files[name]["sha256"] == digest and files[name]["bytes"] == len(data)
+                 and files[name]["lfs_sha256"] == (digest if name.endswith(".safetensors") else None),
+                 f"{ident}: wrong receipt hash for {name}")
         models = self.models()
         model_id = result["library_model_id"]
         need(set(models) == set(models_before) | {model_id} and model_id not in models_before

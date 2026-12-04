@@ -420,24 +420,42 @@ else:
             if capture_queries:
                 score["capture"] = 0.5
                 del score["capture_unavailable_reason"]
-    if action == "start" and envelope["kind"] == "hf_download":
-        assert envelope["inputs"] == [] and "prompt" not in envelope
+    if action == "start" and envelope["kind"] in ("hf_download", "hf_register"):
+        existing = envelope["kind"] == "hf_register"
+        assert len(envelope["inputs"]) == int(existing) and "prompt" not in envelope
         options = envelope["options"]
         filename = options.get("filename")
         kind = "hf" if filename is None else "gguf" if filename.endswith(".gguf") else "safetensors"
-        result = dict(kind="hf_download", repo_id=options["repo_id"],
+        files = [dict(path=filename or "weights.safetensors", bytes=17, sha256="a" * 64,
+                      git_oid="b" * 40, lfs_sha256="a" * 64)]
+        sha = "a" * 64 if filename else hf_manifest(files)["sha256"]
+        result = dict(kind=envelope["kind"], repo_id=options["repo_id"],
                       revision=options.get("revision", "main"),
                       commit="0123456789abcdef0123456789abcdef01234567",
-                      verified=True, artifact=dict(kind=kind,
+                      verified=True, files=files, artifact=dict(kind=kind,
                           path=f"/worker/jobs/{job_id}/work/download" + (f"/{filename}" if filename else ""),
-                          sha256="a" * 64, bytes=17))
+                          sha256=sha, bytes=17))
         if filename is not None:
             result["filename"] = filename
+        if existing:
+            result["library_model_id"] = envelope["inputs"][0]["id"]
+            result["artifact"]["path"] = envelope["inputs"][0]["path"]
         fixture = root / "hf-receipt-override.json"
         if fixture.exists():
             overrides = json.loads(fixture.read_text())
             result["artifact"].update(overrides.pop("artifact", {}))
             result.update(overrides)
+    if action == "start" and envelope["kind"] == "publish_hf":
+        options = envelope["options"]
+        result = dict(
+            kind="publish_hf", repo_id=options["repo_id"], commit="c" * 40, verified=True,
+            model_id=envelope["inputs"][0]["id"], source_sha256=options["source_sha256"],
+            files=[dict(path="model.safetensors",bytes=10,sha256="a"*64,git_oid="b"*40,lfs_sha256="a"*64),
+                   dict(path="README.md",bytes=12,sha256="a"*64,git_oid="c"*40,lfs_sha256=None)],
+            runtime_check=options.get("runtime_check"), provenance=options.get("provenance"),
+            override_reason=options.get("override_reason"), operator=options["operator"],
+            release_qualified=False,
+        )
     if action == "start" and envelope["kind"].startswith("weight_") and (root / "weight-fixture").exists():
         kind = envelope["kind"]
         result["kind"] = kind

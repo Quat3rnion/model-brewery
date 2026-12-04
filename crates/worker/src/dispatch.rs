@@ -313,6 +313,12 @@ impl InitialRelaySlots {
 }
 
 fn stage(cfg: &Config, action: &str, dest: &str, id: &str, job: Job) -> Wire<Reply> {
+    if matches!(job.kind.as_str(), hf_download::REGISTER | hf_download::PUBLISH) {
+        ensure_wire(
+            action == "start" && matches!(job.inputs.as_slice(), [i] if i.host == dest),
+            "Hugging Face job requires a direct artifact on the selected worker",
+        )?;
+    }
     if job.kind == brewery_worker::imatrix::JOB {
         ensure_wire(
             action == "start" && job.inputs.iter().all(|input| input.host == dest),
@@ -573,6 +579,10 @@ fn config(dest: &str) -> Wire<Config> {
 fn run() -> Wire<Value> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
+        [action, dest] if action == "hf-token" => {
+            let request = decode_limited(std::io::stdin().lock(), 2048)?;
+            config(dest)?.rpc(dest, Rpc::HfToken(request))
+        }
         [action, dest] if action == "qsa-probe" => config(dest)?.rpc(dest, Rpc::QsaProbe),
         [action, dest] if action == "suggest-paths" => {
             let cfg = config(dest)?;

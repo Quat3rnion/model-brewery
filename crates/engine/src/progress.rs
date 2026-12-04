@@ -73,6 +73,10 @@ pub(crate) struct Progress {
 }
 
 impl Progress {
+    pub(crate) fn disabled() -> Self {
+        Self { root: None }
+    }
+
     pub(crate) fn new(root: &Path, inputs: impl IntoIterator<Item = impl AsRef<Path>>) -> Self {
         // Public CLI invocations need not use an isolated work directory. Do not
         // change an input tree (or overwrite an input named progress.json).

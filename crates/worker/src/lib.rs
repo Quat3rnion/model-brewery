@@ -11,6 +11,7 @@ pub mod hgn_recipe;
 pub mod hy4;
 pub mod locate_edit;
 pub mod operational;
+pub mod private_file;
 pub mod qsa;
 pub mod resources;
 pub mod scratch_eval;
@@ -311,6 +312,7 @@ pub struct Bundle {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Rpc {
     QsaProbe,
+    HfToken(hf_download::TokenRequest),
     Prepare {
         id: String,
         action: String,

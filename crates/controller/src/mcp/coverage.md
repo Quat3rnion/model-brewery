@@ -94,6 +94,7 @@
 | `getAgentSession` | Excluded: Workbench agent session management. |
 | `cancelAgentSession` | Excluded: Workbench agent session management. |
 | `getHfTokenStatus` | Excluded: Hugging Face credential management. |
+| `publishHf` | Excluded: Only the operator can upload artifacts to Hugging Face. |
 | `setHfToken` | Excluded: Hugging Face credential management. |
 | `removeHfToken` | Excluded: Hugging Face credential management. |
 | `planModelDirectory` | Excluded: Operator reviews directory grants. |

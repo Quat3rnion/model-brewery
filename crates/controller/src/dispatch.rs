@@ -52,6 +52,32 @@ struct WorkerReply {
 }
 
 impl Dispatcher {
+    pub async fn hf_token(
+        &self,
+        host: &str,
+        request: brewery_worker::hf_download::TokenRequest,
+    ) -> Result<bool, Error> {
+        let mut command = Command::new(&self.command);
+        if let Some(config) = self.ssh_hosts.config_for(&[host])? {
+            command.env("BREWERY_DISPATCH_CONFIG", config);
+        }
+        let payload = serde_json::to_vec(&request)?;
+        let mut child = command.args(["hf-token", host])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+            .kill_on_drop(true).spawn()?;
+        let mut stdin = child.stdin.take().expect("piped credential input");
+        let stdout = child.stdout.take().expect("piped credential status");
+        let io = async {
+            let send = async move { stdin.write_all(&payload).await };
+            tokio::try_join!(send, read_limited(stdout, 64), child.wait())
+        };
+        let (_, response, status) = timeout(SHORT_RPC, io).await??;
+        if !status.success() {
+            return Err("worker credential status unavailable".into());
+        }
+        Ok(serde_json::from_slice(&response)?)
+    }
+
     pub(crate) async fn direction_model(
         &self,
         job: &Job,
@@ -653,14 +679,14 @@ async fn drive(
                     Succeeded => {
                         if interrupt
                             && !current.cancel_requested
-                            && matches!(job.kind.as_str(), "hf_download" | brewery_worker::qsa::JOB)
+                            && matches!(job.kind.as_str(), "hf_download" | brewery_worker::hf_download::REGISTER | brewery_worker::qsa::JOB)
                         {
                             update(
                                 app,
                                 &job,
                                 State::Failed,
-                                if job.kind == "hf_download" {
-                                    "Interrupted Hugging Face download was not registered"
+                                if job.kind != brewery_worker::qsa::JOB {
+                                    "Interrupted Hugging Face job was not registered"
                                 } else {
                                     "Interrupted QSA indexer was not registered"
                                 },

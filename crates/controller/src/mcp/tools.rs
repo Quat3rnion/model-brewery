@@ -328,7 +328,7 @@ impl Server {
                     "Check source, options and worker admission without starting a conversion. A positive check does not reserve a worker or disk space. Report blockers instead of bypassing them."
                 }
                 "create_job" => {
-                    "Queue one job using the controller's per-kind validation and admission. Check get_state first. Use create_conversion for a normal conversion and transfer_preview before transfer. Retry only with the same key and arguments. Poll get_job. Results are not release-qualified."
+                    "Queue one job using the controller's per-kind validation and admission. Check get_state first. Use create_conversion for a normal conversion and transfer_preview before transfer. Use hf_register to verify an existing Library snapshot against a full Hub commit; it keeps the Library ID. Hugging Face publication is operator-only. Retry only with the same key and arguments. Poll get_job. Results are not release-qualified."
                 }
                 "create_sae" | "create_sae_version" | "import_crosscoder" => {
                     "Save a pinned artifact from metadata and base64 SafeTensors bytes. The MCP request limit is 256 KiB; use the workbench multipart API for larger files. Results are not release-qualified."

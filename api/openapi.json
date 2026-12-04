@@ -1707,11 +1707,33 @@
         "responses": {"200": {"$ref": "#/components/responses/AgentSessionDetail"}, "404": {"$ref": "#/components/responses/NotFound"}}
       }
     },
+    "/api/admin/hf-publish": {
+      "post": {
+        "operationId": "publishHf",
+        "summary": "Queue a verified Hugging Face publication",
+        "description": "Operator only. Select a Library or scratch ID, exact source SHA-256 and existing destination model repo. The job uses the source worker's write token. It requires a passing runtime record for the exact hash or an operator override reason. A result attests uploaded files at a pinned Hub commit, not a release qualification.",
+        "security": [{"HfOperatorBearer": []}],
+        "parameters": [{"$ref": "#/components/parameters/IdempotencyKey", "required": true}],
+        "requestBody": {"required": true, "x-brewery-max-body-bytes": 4096, "content": {"application/json": {"schema": {"$ref":"#/components/schemas/HfPublishRequest"}}}},
+        "responses": {
+          "200": {"description":"Replay of the same key and body.", "content":{"application/json":{"schema":{"type":"object","required":["id"],"properties":{"id":{"$ref":"#/components/schemas/Id"}}}}}},
+          "201": {"description":"A publish_hf job was queued.", "content":{"application/json":{"schema":{"$ref":"#/components/schemas/Job"}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "409": {"description":"No passing runtime check, stale hash, unavailable worker, or a different request uses the same key.", "content":{"application/json":{"schema":{"$ref":"#/components/schemas/Error"}}}},
+          "413": {"$ref": "#/components/responses/PayloadTooLarge"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "422": {"$ref": "#/components/responses/InvalidJsonData"},
+          "500": {"$ref": "#/components/responses/StorageError"}
+        }
+      }
+    },
     "/api/settings/hf-tokens": {
       "get": {
         "operationId": "getHfTokenStatus",
         "summary": "List Hugging Face credential status for eligible workers",
-        "description": "Lists the built-in backend downloader if available, and any opted-in dedicated local download workers with private credential storage. Returns only the worker ID and whether its token file is configured. Does not read the token or test it with Hugging Face. Uses the normal Settings access rules.",
+        "description": "Lists the built-in backend downloader and opted-in local download workers. An HF operator bearer also includes enabled worker-managed token stores, including SSH stores. Returns configured status only. Does not test the token with Hugging Face.",
         "responses": {
           "200": {"description": "Credential status, never credential values or paths.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/HfTokenStatusList"}}}},
           "403": {"$ref": "#/components/responses/Forbidden"},
@@ -1723,7 +1745,7 @@
       "put": {
         "operationId": "setHfToken",
         "summary": "Set or replace the write-only Hugging Face token",
-        "description": "Uses the normal Settings access rules. Use backend-hf for the built-in downloader. The backend manages its token in private controller storage without worker enrollment. An opted-in dedicated local worker can also use this route if its operator configures matching private credential paths. The controller writes the token to an owner-only file and never returns it. Saving does not run a job or test the token.",
+        "description": "Use backend-hf for the built-in downloader. Dedicated local download workers use matching private credential paths. Send an HF operator bearer for all token writes when an HF operator file is configured. It is required for worker-managed stores, including SSH. Saving does not run a job, expose the token or test it.",
         "parameters": [{"name": "host", "in": "path", "required": true, "schema": {"$ref": "#/components/schemas/HostId"}}],
         "requestBody": {
           "required": true, "x-brewery-max-body-bytes": 2048,
@@ -1745,7 +1767,7 @@
       "delete": {
         "operationId": "removeHfToken",
         "summary": "Remove the configured Hugging Face token",
-        "description": "Uses the normal Settings access rules. Send an empty JSON object. Removal is safe to repeat. Future downloads from this worker use anonymous access. No token is returned.",
+        "description": "Send an empty JSON object. Send the HF operator bearer if an HF operator file is configured. Worker-managed stores, including SSH, always require it. Removal is safe to repeat. Downloads can use anonymous access. Publication requires a token. No token is returned.",
         "parameters": [{"name": "host", "in": "path", "required": true, "schema": {"$ref": "#/components/schemas/HostId"}}],
         "requestBody": {
           "required": true, "x-brewery-max-body-bytes": 2048,
@@ -2109,6 +2131,7 @@
   "components": {
     "securitySchemes": {
       "EvaluationOperatorBearer": {"type":"http","scheme":"bearer","description":"Operator-only token from the private evaluation operator credential file."},
+      "HfOperatorBearer": {"type":"http","scheme":"bearer","description":"Operator-only bearer from BREWERY_HF_OPERATOR_FILE, not the Hugging Face token."},
       "DirectionOperatorBearer": {"type":"http","scheme":"bearer","description":"Operator-only token from BREWERY_DIRECTION_OPERATOR_FILE."}
     },
     "requestBodies": {
@@ -3150,7 +3173,7 @@
           "truncated": {"type": "boolean"}
         }
       },
-      "JobKind": {"type": "string", "enum": ["compare", "trace", "inspect", "plan", "convert", "verify", "generate", "evaluate", "baseline", "benchmark", "transfer", "transfer_preview", "cache_cleanup", "hf_download", "weight_inspect", "weight_propose", "weight_tune", "weight_apply", "exl3_layer", "sensitivity", "circuit", "quantization_damage", "behavior_direction", "qsa_train", "imatrix"]},
+      "JobKind": {"type": "string", "enum": ["compare", "trace", "inspect", "plan", "convert", "verify", "generate", "evaluate", "baseline", "benchmark", "transfer", "transfer_preview", "cache_cleanup", "hf_download", "hf_register", "publish_hf", "weight_inspect", "weight_propose", "weight_tune", "weight_apply", "exl3_layer", "sensitivity", "circuit", "quantization_damage", "behavior_direction", "qsa_train", "imatrix"]},
       "JobState": {"type": "string", "enum": ["queued", "running", "succeeded", "failed", "cancelled"]},
       "CapabilityMap": {
         "type": "object", "description": "Map from each known job kind to its availability.",
@@ -3322,6 +3345,7 @@
           {"$ref": "#/components/schemas/EvaluateJob"}, {"$ref": "#/components/schemas/BaselineJob"}, {"$ref": "#/components/schemas/BenchmarkJob"},
           {"$ref": "#/components/schemas/TransferJob"}, {"$ref": "#/components/schemas/TransferPreviewJob"}, {"$ref": "#/components/schemas/CacheCleanupJob"},
           {"$ref": "#/components/schemas/HfDownloadJob"},
+          {"$ref": "#/components/schemas/HfRegisterJob"},
           {"$ref": "#/components/schemas/WeightInspectJob"}, {"$ref": "#/components/schemas/WeightProposeJob"},
           {"$ref": "#/components/schemas/WeightTuneJob"}, {"$ref": "#/components/schemas/WeightApplyJob"},
           {"$ref": "#/components/schemas/Exl3LayerJob"}, {"$ref": "#/components/schemas/TraceJob"},
@@ -3339,6 +3363,7 @@
             "evaluate": "#/components/schemas/EvaluateJob", "baseline": "#/components/schemas/BaselineJob", "benchmark": "#/components/schemas/BenchmarkJob",
             "transfer": "#/components/schemas/TransferJob", "transfer_preview": "#/components/schemas/TransferPreviewJob", "cache_cleanup": "#/components/schemas/CacheCleanupJob",
             "hf_download": "#/components/schemas/HfDownloadJob",
+            "hf_register": "#/components/schemas/HfRegisterJob",
             "weight_inspect": "#/components/schemas/WeightInspectJob", "weight_propose": "#/components/schemas/WeightProposeJob",
             "weight_tune": "#/components/schemas/WeightTuneJob", "weight_apply": "#/components/schemas/WeightApplyJob",
             "exl3_layer": "#/components/schemas/Exl3LayerJob", "trace": "#/components/schemas/TraceJob",
@@ -4672,6 +4697,31 @@
         "required": ["options"],
         "properties": {"kind": {"const": "hf_download"}, "input_ids": {"maxItems": 0}, "options": {"$ref": "#/components/schemas/HfDownloadOptions"}}
       },
+      "HfRegisterJob": {
+        "description": "Verify one existing Library HF tree on its worker against all files in an immutable public Hub commit. Creates a receipt, not a second Library entry. Does not change the snapshot files.",
+        "allOf": [{"$ref":"#/components/schemas/JobRequestFields"},{"$ref":"#/components/schemas/DefaultInputHost"},{"$ref":"#/components/schemas/NoPrompt"}],
+        "required": ["input_ids", "options"],
+        "properties": {
+          "kind":{"const":"hf_register"},
+          "input_ids":{"minItems":1,"maxItems":1},
+          "options":{"$ref":"#/components/schemas/HfRegisterOptions"}
+        }
+      },
+      "HfRegisterOptions":{
+        "type":"object","additionalProperties":false,"required":["repo_id","revision"],"properties":{
+          "repo_id":{"$ref":"#/components/schemas/HfRepoId"}, "revision":{"$ref":"#/components/schemas/HfCommit"}
+        }
+      },
+      "HfCommit":{"type":"string","minLength":40,"maxLength":40,"pattern":"^[0-9a-f]{40}$"},
+      "HfPublishRequest":{
+        "type":"object","additionalProperties":false,"required":["model_id","repo_id","source_sha256"],
+        "properties":{
+          "model_id":{"$ref":"#/components/schemas/Id"},
+          "repo_id":{"allOf":[{"$ref":"#/components/schemas/HfRepoId"},{"pattern":"/"}]},
+          "source_sha256":{"$ref":"#/components/schemas/Sha256"},
+          "override_reason":{"type":"string","minLength":1,"maxLength":512}
+        }
+      },
       "QsaTrainJob": {
         "description": "Train Qwen QSA indexers offline. In order, provide one registered hf teacher, one qsa-corpus for training and a separate qsa-corpus for held-out evaluation. All inputs must be on the same worker. Omit host to use that worker. Requires a ready QSA GPU runtime; no transfer, prompt, conversion or application.",
         "allOf": [{"$ref": "#/components/schemas/JobRequestFields"}, {"$ref": "#/components/schemas/DefaultInputHost"}, {"$ref": "#/components/schemas/NoPrompt"}],
@@ -4862,10 +4912,11 @@
         ]
       },
       "HfDownloadResult": {
-        "description": "Verified download registered in the Library. The artifact path is under this job's managed download directory on the worker.",
+        "description": "Verified download or verified existing snapshot. The receipt lists the SHA-256 of each file and its pinned Git and LFS identities.",
         "type": "object", "additionalProperties": false, "required": ["kind", "repo_id", "revision", "commit", "verified", "artifact", "library_model_id"],
         "properties": {
-          "kind": {"const": "hf_download"}, "verified": {"const": true},
+          "kind": {"enum":["hf_download","hf_register"]}, "verified": {"const": true},
+          "files": {"$ref":"#/components/schemas/HfReceiptFiles"},
           "repo_id": {"$ref": "#/components/schemas/HfRepoId"}, "revision": {"$ref": "#/components/schemas/HfRevision"},
           "commit": {"type": "string", "minLength": 40, "maxLength": 40, "pattern": "^[0-9a-f]{40}$"},
           "filename": {"$ref": "#/components/schemas/HfFilename"}, "library_model_id": {"$ref": "#/components/schemas/Id"},
@@ -4880,7 +4931,28 @@
         },
         "if": {"required": ["filename"]},
         "then": {"properties": {"artifact": {"properties": {"kind": {"enum": ["gguf", "safetensors"]}}}}},
-        "else": {"properties": {"artifact": {"properties": {"kind": {"const": "hf"}}}}}
+        "else": {"properties": {"artifact": {"properties": {"kind": {"const": "hf"}}}}},
+        "allOf": [
+          {"if":{"properties":{"kind":{"const":"hf_register"}}},"then":{"required":["files"],"not":{"required":["filename"]}}}
+        ]
+      },
+      "HfReceiptFiles": {
+        "type":"array","minItems":1,"maxItems":4096,
+        "items":{"type":"object","additionalProperties":false,"required":["path","bytes","sha256","git_oid","lfs_sha256"],
+          "properties":{
+            "path":{"type":"string","minLength":1,"maxLength":512}, "bytes":{"$ref":"#/components/schemas/ByteCount"},
+            "sha256":{"$ref":"#/components/schemas/Sha256"}, "git_oid":{"$ref":"#/components/schemas/HfCommit"},
+            "lfs_sha256":{"anyOf":[{"$ref":"#/components/schemas/Sha256"},{"type":"null"}]}
+          }}
+      },
+      "HfPublishResult": {
+        "type":"object","additionalProperties":false,"required":["kind","repo_id","commit","verified","model_id","source_sha256","files","runtime_check","override_reason","provenance","operator","release_qualified"],
+        "properties":{
+          "kind":{"const":"publish_hf"}, "repo_id":{"$ref":"#/components/schemas/HfRepoId"}, "commit":{"$ref":"#/components/schemas/HfCommit"},
+          "verified":{"const":true}, "model_id":{"$ref":"#/components/schemas/Id"}, "source_sha256":{"$ref":"#/components/schemas/Sha256"},
+          "files":{"$ref":"#/components/schemas/HfReceiptFiles"}, "runtime_check":{"type":["object","null"]}, "override_reason":{"type":["string","null"]},
+          "provenance":{"type":["object","null"]}, "operator":{"type":"string"}, "release_qualified":{"const":false}
+        }
       },
       "WeightSpectraFilter": {
         "type": "object", "additionalProperties": false,
@@ -4961,6 +5033,7 @@
           {"$ref": "#/components/schemas/CacheCleanupResult"},
           {"$ref": "#/components/schemas/WeightApplyResult"},
           {"$ref": "#/components/schemas/HfDownloadResult"},
+          {"$ref": "#/components/schemas/HfPublishResult"},
           {"$ref": "#/components/schemas/Exl3LayerResult"},
           {"$ref": "#/components/schemas/TraceResult"},
           {"$ref": "#/components/schemas/WeightSpectraResult"},
@@ -4976,7 +5049,7 @@
             {"$ref": "#/components/schemas/BenchmarkResult"}, {"$ref": "#/components/schemas/TransferResult"},
              {"$ref": "#/components/schemas/CacheCleanupResult"}, {"$ref": "#/components/schemas/WeightApplyResult"},
              {"$ref": "#/components/schemas/ImportedDirectionResult"},
-             {"required": ["kind"], "properties": {"kind": {"enum": ["hf_download", "exl3_layer", "trace", "weight_spectra", "quantization_damage", "screen_hgn_ablation", "qsa_train"]}}}
+             {"required": ["kind"], "properties": {"kind": {"enum": ["hf_download", "hf_register", "publish_hf", "exl3_layer", "trace", "weight_spectra", "quantization_damage", "screen_hgn_ablation", "qsa_train"]}}}
           ]}}
         ]
       },

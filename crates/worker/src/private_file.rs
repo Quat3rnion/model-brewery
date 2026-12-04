@@ -1,0 +1,105 @@
+//! Write-only worker settings use a private directory and atomic replacement.
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read as _, Write as _},
+    os::{
+        fd::AsRawFd as _,
+        unix::fs::{MetadataExt as _, OpenOptionsExt as _},
+    },
+    path::{Path, PathBuf},
+};
+
+fn unsafe_path() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "credential storage is not private",
+    )
+}
+
+pub struct PrivateFile {
+    directory: File,
+    path: PathBuf,
+}
+
+impl PrivateFile {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let parent = path.parent().ok_or_else(unsafe_path)?;
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(parent)?;
+        let metadata = directory.metadata()?;
+        // Bind all later operations to this canonical private directory inode.
+        let dir_fd = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
+        if metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.mode() & 0o7777 != 0o700
+            || fs::read_link(&dir_fd)?.as_os_str() != parent.as_os_str()
+        {
+            return Err(unsafe_path());
+        }
+        Ok(Self {
+            directory,
+            path: dir_fd.join(path.file_name().ok_or_else(unsafe_path)?),
+        })
+    }
+
+    pub fn configured(&self) -> io::Result<bool> {
+        match fs::symlink_metadata(&self.path) {
+            Ok(md)
+                if md.is_file()
+                    && md.uid() == unsafe { libc::geteuid() }
+                    && md.mode() & 0o7777 == 0o600
+                    && md.nlink() == 1 =>
+            {
+                Ok(true)
+            }
+            Ok(_) => Err(unsafe_path()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn change(&self, token: Option<&str>) -> io::Result<bool> {
+        let present = self.configured()?;
+        if let Some(token) = token {
+            let mut file = tempfile::Builder::new()
+                .prefix(".credential-")
+                .tempfile_in(self.path.parent().ok_or_else(unsafe_path)?)?;
+            file.write_all(token.as_bytes())?;
+            file.as_file().sync_all()?;
+            file.persist(&self.path).map_err(|e| e.error)?;
+            self.directory.sync_all()?;
+        } else if present {
+            fs::remove_file(&self.path)?;
+            self.directory.sync_all()?;
+        }
+        Ok(token.is_some())
+    }
+
+    pub fn read(&self, limit: u64) -> io::Result<Option<String>> {
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&self.path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let m = file.metadata()?;
+        if !m.is_file()
+            || m.uid() != unsafe { libc::geteuid() }
+            || m.mode() & 0o7777 != 0o600
+            || m.nlink() != 1
+            || m.len() > limit
+        {
+            return Err(unsafe_path());
+        }
+        let mut data = String::new();
+        file.take(limit + 1).read_to_string(&mut data)?;
+        if data.len() as u64 > limit {
+            return Err(unsafe_path());
+        }
+        Ok(Some(data))
+    }
+}

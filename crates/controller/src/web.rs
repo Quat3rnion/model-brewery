@@ -125,6 +125,7 @@ pub fn router(app: Shared, listen: SocketAddr, dist: PathBuf) -> Router {
         )
         .merge(crate::admin::router())
         .merge(crate::registered_evaluation::router())
+        .merge(crate::hf_publish::router())
         .merge(crate::interventions::router())
         .merge(crate::sae::router())
         .merge(crate::crosscoder::router())
@@ -416,12 +417,18 @@ async fn put_settings(
     Ok(Json(json!(view)))
 }
 
-async fn get_hf_tokens(State(app): State<Shared>) -> Result<Json<Value>> {
-    let _store = app.store.lock().map_err(ApiError::storage)?;
+async fn get_hf_tokens(State(app): State<Shared>, headers: HeaderMap) -> Result<Json<Value>> {
     let hosts = app.effective_hosts().map_err(ApiError::storage)?;
     let mut statuses = Vec::new();
     for host in &hosts {
-        if host.capabilities["hf_download"]
+        if app.hf_tokens.uses_worker_settings(&host.id) {
+            if crate::hf_publish::authenticate(&app, &headers).is_ok()
+                && hf_token_enabled(host)
+                && let Ok(configured) = app.dispatcher.hf_token(&host.id, brewery_worker::hf_download::TokenRequest::Status).await
+            {
+                statuses.push(hf_tokens::Status { id: &host.id, configured });
+            }
+        } else if host.capabilities["hf_download"]
             && let Some(path) = app.hf_tokens.file(&host.id)
             && let Ok(configured) =
                 hf_tokens::PrivateFile::open(path).and_then(|file| file.configured())
@@ -438,11 +445,18 @@ async fn get_hf_tokens(State(app): State<Shared>) -> Result<Json<Value>> {
 async fn set_hf_token(
     State(app): State<Shared>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     payload: std::result::Result<Json<Box<RawValue>>, JsonRejection>,
 ) -> Result<Json<Value>> {
     let set: hf_tokens::Set = read_hf_token_request(payload)?;
     if !brewery_worker::hf_download::valid_token(&set.token) {
         return Err(ApiError::bad("invalid Hugging Face token format"));
+    }
+    if app.hf_operator.is_some() {
+        crate::hf_publish::authenticate(&app, &headers)?;
+    }
+    if app.hf_tokens.uses_worker_settings(&id) {
+        return worker_hf_token(&app, &id, &headers, brewery_worker::hf_download::TokenRequest::Set { token: set.token }).await;
     }
     change_hf_token(&app, &id, Some(&set.token))
 }
@@ -450,10 +464,40 @@ async fn set_hf_token(
 async fn remove_hf_token(
     State(app): State<Shared>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     payload: std::result::Result<Json<Box<RawValue>>, JsonRejection>,
 ) -> Result<Json<Value>> {
     let _: hf_tokens::Remove = read_hf_token_request(payload)?;
+    if app.hf_operator.is_some() {
+        crate::hf_publish::authenticate(&app, &headers)?;
+    }
+    if app.hf_tokens.uses_worker_settings(&id) {
+        return worker_hf_token(&app, &id, &headers, brewery_worker::hf_download::TokenRequest::Remove).await;
+    }
     change_hf_token(&app, &id, None)
+}
+
+fn hf_token_enabled(host: &crate::domain::Host) -> bool {
+    ["hf_download", brewery_worker::hf_download::REGISTER, brewery_worker::hf_download::PUBLISH]
+        .into_iter().any(|kind| host.capabilities[kind])
+}
+
+async fn worker_hf_token(
+    app: &App, id: &str, headers: &HeaderMap, request: brewery_worker::hf_download::TokenRequest,
+) -> Result<Json<Value>> {
+    crate::hf_publish::authenticate(app, headers)?;
+    if !app.effective_hosts().map_err(ApiError::storage)?
+        .iter().any(|host| host.id == id && hf_token_enabled(host))
+    {
+        return Err(ApiError(StatusCode::CONFLICT, "worker is not enabled for Hugging Face token settings".into()));
+    }
+    if app.store.lock().map_err(ApiError::storage)?.host_has_jobs(id).map_err(ApiError::storage)? {
+        return Err(ApiError(StatusCode::CONFLICT, "worker has queued or running jobs".into()));
+    }
+    let configured = app.dispatcher.hf_token(id, request).await.map_err(|_| ApiError(
+        StatusCode::SERVICE_UNAVAILABLE, "Hugging Face token storage unavailable or worker busy".into()
+    ))?;
+    Ok(Json(json!(hf_tokens::Status { id, configured })))
 }
 
 pub(crate) fn read_hf_token_request<T: serde::de::DeserializeOwned>(
@@ -748,6 +792,9 @@ pub(crate) async fn add_job(
 }
 
 fn prepare_job(app: &App, store: &Store, request: NewJob) -> Result<(Job, Envelope)> {
+    if request.kind == brewery_worker::hf_download::PUBLISH {
+        return Err(ApiError(StatusCode::FORBIDDEN, "use the operator-only Hugging Face publish route".into()));
+    }
     if request.input_ids.len() > 32 || !KINDS.contains(&request.kind.as_str()) {
         return Err(ApiError::bad("unknown job kind or too many inputs"));
     }

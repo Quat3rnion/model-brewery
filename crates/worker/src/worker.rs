@@ -44,6 +44,7 @@ struct Config {
     pinned_publication: Option<publication::Pin>,
     managed_settings: Option<operational::Policy>,
     hf_download: Option<hf_download::Config>,
+    hf_publish: Option<hf_download::PublishConfig>,
     backend_weight_download_root: Option<PathBuf>,
     backend_weight_calibration_root: Option<PathBuf>,
     resource_bounds: Option<resources::Bounds>,
@@ -442,21 +443,45 @@ impl Config {
         }
         if let Some(download) = &cfg.hf_download {
             download.validate()?;
-            ensure!(
-                download
-                    .token_file
-                    .as_ref()
-                    .is_none_or(|p| !p.starts_with(&cfg.root)),
-                "Hugging Face credentials must stay outside worker state"
-            );
-            ensure!(
+            ensure!(download.allow_other_jobs || (
                 cfg.pinned_publication.is_none()
                     && cfg.admission.is_none()
                     && cfg.managed_settings.is_none()
                     && cfg.source_roots.is_empty()
-                    && cfg.engine_env.is_empty(),
+                    && cfg.engine_env.is_empty()
+                    && cfg.hf_publish.is_none()),
                 "Hugging Face downloads require a dedicated worker"
             );
+        }
+        if let Some(publish) = &cfg.hf_publish {
+            publish.validate()?;
+            ensure!(
+                cfg.hf_download.as_ref().is_none_or(|download| download.token_file.as_ref() == Some(&publish.token_file))
+                    && cfg.scratch_access.is_none()
+                    && cfg.hy4_plan.is_none()
+                    && cfg.backend_weight_download_root.is_none(),
+                "Hugging Face jobs must share one per-worker credential store"
+            );
+            if let Some(root) = &publish.scratch_root {
+                operational::private_root(root)?;
+                let cache = cfg.cache_dir();
+                ensure!([&cfg.root, &cache].into_iter()
+                    .chain(cfg.source_roots.iter())
+                    .chain(cfg.source_grants.iter().map(|grant| &grant.path))
+                    .all(|other| !root.starts_with(other) && !other.starts_with(root)),
+                    "Private publication scratch must be outside ordinary source and worker roots");
+            }
+        }
+        if let Some(path) = cfg.hf_token_path() {
+            let parent = path.parent().context("invalid Hugging Face credential path")?;
+            let cache = cfg.cache_dir();
+            let paths = [&cfg.root, &cache].into_iter()
+                .chain(cfg.source_roots.iter())
+                .chain(cfg.source_grants.iter().map(|grant| &grant.path))
+                .chain(cfg.indexed_scratch_root.iter())
+                .chain(cfg.hf_publish.iter().flat_map(|publish| publish.scratch_root.iter()));
+            ensure!(paths.into_iter().all(|root| !parent.starts_with(root) && !root.starts_with(parent)),
+                "Hugging Face credentials must stay outside worker state and source roots");
         }
         if let Some(root) = &cfg.backend_weight_download_root {
             operational::private_root(root)?;
@@ -485,6 +510,11 @@ impl Config {
             );
         }
         Ok((cfg, path))
+    }
+
+    fn hf_token_path(&self) -> Option<&Path> {
+        self.hf_publish.as_ref().map(|cfg| cfg.token_file.as_path())
+            .or_else(|| self.hf_download.as_ref()?.token_file.as_deref())
     }
 }
 
@@ -868,6 +898,46 @@ impl Worker {
         resolved.extra.insert("id".into(), input.extra["id"].clone());
         resolved.extra.insert("sha256".into(), a["sha256"].clone());
         Ok(resolved)
+    }
+
+    fn hf_publish_source(&self, input: &Input, spec: &hf_download::PublishSpec) -> Result<PathBuf> {
+        if let Some(producer) = &spec.producer {
+            if input.kind == "hf" {
+                ensure!(input.extra["id"] == *producer, "HF scratch producer changed");
+                let mut pinned = input.clone();
+                pinned.extra.insert(weight_source::scratch::indexed::GGUF_SOURCE.into(), json!(spec.source_sha256));
+                return Ok(self.indexed_gguf_input(&pinned)?.path);
+            }
+            ensure!(input.kind == "gguf", "invalid scratch publication kind");
+            let row = self.require(producer)?;
+            let a = row.reply.result.as_ref().context("missing private GGUF receipt")?;
+            let root = row.job.as_ref().filter(|job| job.kind == "convert")
+                .and_then(|job| job.inputs.first()).context("missing private GGUF source")?;
+            let path = self.directory(producer)?.join("work/converted.gguf");
+            ensure!(row.reply.state == "succeeded" && !row.cancel && row.action == "start"
+                && root.extra["id"] == input.extra["id"] && indexed_gguf_source(root)
+                && a["file_verification"]["status"] == "passed"
+                && a["artifact"]["kind"] == "gguf" && a["artifact"]["path"].as_str().map(Path::new) == Some(&path)
+                && a["artifact"]["sha256"] == spec.source_sha256,
+                "private GGUF receipt does not match the selected revision and hash");
+            cache::no_symlink_open(&path, libc::O_RDONLY)?;
+            return Ok(path);
+        }
+        let scratch_root = self.cfg.hf_publish.as_ref().and_then(|cfg| cfg.scratch_root.as_ref())
+            .filter(|root| input.path.starts_with(root));
+        let Some(scratch_root) = scratch_root else {
+            return Ok(self.source(&input.path)?.0);
+        };
+        let id = input.extra["id"].as_str().context("missing scratch ID")?;
+        token(id)?;
+        let name = match input.kind.as_str() {
+            "gguf" => "model.gguf",
+            "safetensors" => weight_source::scratch::MODEL,
+            _ => bail!("invalid local scratch publication kind"),
+        };
+        ensure!(input.path == scratch_root.join(id).join(name), "invalid local scratch publication path");
+        cache::no_symlink_open(&input.path, libc::O_RDONLY)?;
+        Ok(input.path.clone())
     }
 
     fn hgn_source(&self, input: &Input, producer: Option<&str>, hash: &str) -> Result<PathBuf> {
@@ -1457,6 +1527,30 @@ impl Worker {
                 Reply::error("unsupported backend weight job"),
             );
         }
+        if job.kind == hf_download::REGISTER {
+            let reply = if self.cfg.hf_download.as_ref().is_some_and(|config| config.allow_other_jobs)
+                && action == "start" && job.prompt.is_none()
+                && matches!(job.inputs.as_slice(), [input] if input.kind == "hf")
+                && hf_download::Spec::registration(&job.options).is_ok()
+            {
+                Reply::new("queued", "waiting for snapshot verification")
+            } else {
+                Reply::error("Hugging Face registration requires a configured worker, one HF input and a full commit")
+            };
+            return self.record_prepare(id, action, job, reply);
+        }
+        if job.kind == hf_download::PUBLISH {
+            let reply = if self.cfg.hf_publish.is_some()
+                && action == "start" && job.prompt.is_none()
+                && matches!(job.inputs.as_slice(), [input] if matches!(input.kind.as_str(), "hf" | "safetensors" | "gguf"))
+                && hf_download::PublishSpec::parse(&job.options).is_ok()
+            {
+                Reply::new("queued", "waiting to publish to Hugging Face")
+            } else {
+                Reply::error("Hugging Face publication needs an enabled worker, one artifact, and verified admission")
+            };
+            return self.record_prepare(id, action, job, reply);
+        }
         if job.kind == "hf_download" {
             let reply = if self.cfg.hf_download.is_none() {
                 Reply::error("Hugging Face downloads are not configured on this worker")
@@ -1469,7 +1563,7 @@ impl Worker {
             };
             return self.record_prepare(id, action, job, reply);
         }
-        if self.cfg.hf_download.is_some() {
+        if self.cfg.hf_download.as_ref().is_some_and(|config| !config.allow_other_jobs) {
             return self.record_prepare(
                 id,
                 action,
@@ -2053,6 +2147,27 @@ impl Worker {
             .clone();
         ensure!(input.kind == original.kind, "resolved input kind changed");
         let job = r.job.as_ref().unwrap();
+        if job.kind == hf_download::REGISTER {
+            ensure!(
+                index == 0 && provided.is_none() && r.action == "start"
+                    && to_value(&input)? == to_value(&original)?
+                    && self.source(&input.path).is_ok(),
+                "registration requires an unchanged, authorized direct input"
+            );
+            r.inputs.insert(index, original.clone());
+            self.put(id, &r)?;
+            return Ok(to_value(original)?);
+        }
+        if job.kind == hf_download::PUBLISH {
+            ensure!(index == 0 && provided.is_none() && r.action == "start"
+                && to_value(&input)? == to_value(&original)?,
+                "publication requires an unchanged direct input");
+            let spec = hf_download::PublishSpec::parse(&job.options)?;
+            input.path = self.hf_publish_source(&input, &spec)?;
+            r.inputs.insert(index, input);
+            self.put(id, &r)?;
+            return Ok(to_value(original)?);
+        }
         if job.inputs.first().is_some_and(indexed_gguf_source) {
             ensure!(
                 provided.is_none()
@@ -2830,6 +2945,31 @@ impl Worker {
         };
         let state = self.state_lock()?;
         match request {
+            Rpc::HfToken(request) => {
+                use hf_download::TokenRequest::*;
+                let path = self.cfg.hf_token_path().context("Hugging Face settings are unavailable")?;
+                let private = private_file::PrivateFile::open(path)
+                    .map_err(|_| anyhow::anyhow!("Hugging Face token storage unavailable"))?;
+                if !matches!(request, Status) {
+                    for entry in fs::read_dir(&self.jobs)? {
+                        let entry = entry?;
+                        if let Some(id) = entry.file_name().to_str().filter(|id| token(id).is_ok())
+                            && self.get(id)?.is_some_and(|r| matches!(r.reply.state.as_str(), "queued" | "running"))
+                        {
+                            bail!("worker has queued or running jobs");
+                        }
+                    }
+                }
+                let result = match request {
+                    Status => private.configured(),
+                    Set { token } => {
+                        ensure!(hf_download::valid_token(&token), "invalid Hugging Face token format");
+                        private.change(Some(&token))
+                    }
+                    Remove => private.change(None),
+                };
+                Ok(json!(result.map_err(|_| anyhow::anyhow!("Hugging Face token storage unavailable"))?))
+            }
             Rpc::Prepare { id, action, job } => Ok(to_value(self.prepare(&id, action, job)?)?),
             Rpc::Status { .. } => unreachable!(),
             Rpc::Cancel { id } => Ok(to_value(self.cancel(&id)?)?),

@@ -16,6 +16,7 @@ mod feed;
 mod findings;
 mod gguf;
 mod hf_download;
+mod hf_publish;
 mod hf_tokens;
 mod idempotency;
 mod infra_hosts;
@@ -64,6 +65,7 @@ struct App {
     trace_policy: brewery_worker::trace::Policy,
     dispatcher: Arc<Dispatcher>,
     hf_tokens: hf_tokens::Store,
+    hf_operator: Option<registered_evaluation::Operator>,
     agent: agent::Service,
     backend_download: bool,
     backend_calibration: Option<PathBuf>,
@@ -86,6 +88,7 @@ impl App {
     fn defined_hosts(&self) -> Result<Vec<Host>, Error> {
         let mut hosts = self.hosts.clone();
         hosts.extend(self.ssh_hosts.defined_hosts()?.into_iter().map(|mut host| {
+            self.hf_tokens.advertise_enrolled(&mut host);
             if host
                 .provision_binding
                 .as_ref()
@@ -166,6 +169,7 @@ async fn main() -> Result<(), Error> {
         .await;
     let admin = admin::Admin::from_env(&data, &hosts, config.as_deref(), &dispatcher.command)?;
     let mut hf_tokens = hf_tokens::Store::from_config(config_value.as_ref(), &dist);
+    hf_tokens.set_enrolled(config_value.as_ref())?;
     match backend_hf::Lane::prepare(&data, &dist).await {
         Ok(Some(lane)) => {
             hosts.push(lane.host()?);
@@ -184,6 +188,7 @@ async fn main() -> Result<(), Error> {
         trace_policy: settings::trace_policy(config_value.as_ref())?,
         dispatcher: dispatcher.clone(),
         hf_tokens,
+        hf_operator: registered_evaluation::Operator::from_env("BREWERY_HF_OPERATOR_FILE")?,
         agent: agent::Service::new(&data, &dist)?,
         backend_download: dispatcher.backend.is_some(),
         backend_calibration: dispatcher
