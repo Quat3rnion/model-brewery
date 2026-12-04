@@ -234,7 +234,8 @@ impl Store {
             .dist
             .canonicalize()
             .unwrap_or_else(|_| self.dist.clone());
-        if config.token_file.as_deref() != Some(path)
+        if own.hf_publish.is_some()
+            || config.token_file.as_deref() != Some(path)
             || own.admission.is_some()
             || own.managed_settings.is_some()
             || own.pinned_publication.is_some()

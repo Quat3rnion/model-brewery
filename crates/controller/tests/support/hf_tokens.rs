@@ -405,6 +405,31 @@ fn fixture() -> (Fixture, PathBuf) {
 }
 
 #[test]
+fn legacy_token_panel_does_not_manage_a_publication_slot() {
+    let (mut app, token_file) = fixture();
+    let config = app.path("downloader.json");
+    let mut worker: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    worker["hf_publish"] = json!({"python":"/bin/false","token_file":token_file,"max_bytes":1024});
+    fs::write(config, worker.to_string()).unwrap();
+    let operator = app.path("operator");
+    fs::write(
+        &operator,
+        json!({"operator":"fixture","token":"e".repeat(64)}).to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(&operator, fs::Permissions::from_mode(0o600)).unwrap();
+    app.launch_with(&[("BREWERY_HF_OPERATOR_FILE", operator)]);
+    let origin = format!(
+        "Origin: http://{}\r\nSec-Fetch-Site: same-origin\r\n",
+        app.addr.unwrap()
+    );
+    let (status, reply) = app.request("PUT", ALPHA, Some(json!({"token":TOKEN})), &origin);
+    assert_eq!(status, 409, "{reply}");
+    assert!(!token_file.exists());
+    assert_eq!(app.json("GET", LIST, None, 200), json!({"hosts":[]}));
+}
+
+#[test]
 fn hf_token_is_write_only_and_rotates_across_restart() {
     let (mut app, token_file) = fixture();
     app.launch();
