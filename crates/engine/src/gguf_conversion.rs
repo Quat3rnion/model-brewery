@@ -471,7 +471,7 @@ fn run_inner(job: &Job, cwd: &Path, progress: &Progress, probe: bool) -> Result<
             "HF source must be an indexed snapshot directory"
         );
         let exporter = Tool::open("BREWERY_GGUF_HF_EXPORTER")?;
-        let inspect = export(
+        let inspect = export_with_timeout(
             &exporter,
             work,
             threads,
@@ -481,6 +481,11 @@ fn run_inner(job: &Job, cwd: &Path, progress: &Progress, probe: bool) -> Result<
             scratch_private,
             options.component.as_deref(),
             None,
+            if probe {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_secs(12 * 3600)
+            },
         )?;
         let supported = inspect["export_supported"]
             .as_bool()
@@ -504,27 +509,33 @@ fn run_inner(job: &Job, cwd: &Path, progress: &Progress, probe: bool) -> Result<
         if probe {
             ensure!(supported, "the selected architecture cannot export to GGUF");
             ensure!(
-                !tensors_need_ternary(&options) && imatrix.is_none(),
-                "check ternary or imatrix coverage against a registered floating-point GGUF, not an HF export"
+                !tensors_need_ternary(&options),
+                "check ternary eligibility against a registered floating-point GGUF, not an HF export"
             );
-            return Ok(Value::Null);
+            if imatrix.is_none() {
+                return Ok(Value::Null);
+            }
         }
         exporter_sha = Some(exporter.sha.clone());
         if !supported && kind != "inspect" {
             bail!("HF architecture cannot be exported to a single supported GGUF");
         }
-        if supported && (verify || kind == "convert") {
-            let estimate = ids[0]
-                .bytes
-                .checked_mul(4)
-                .context("HF disk estimate overflow")?;
-            ensure!(
-                converter::disk_preflight(cwd, estimate)?["fits"] == true,
-                "insufficient disk for transient HF export and GGUF output"
-            );
+        if supported && (probe || verify || kind == "convert") {
             let export_dir = work.join("hf-export");
-            ids.iter().try_for_each(integrity::Identity::check)?;
-            export(
+            if !probe {
+                let estimate = ids[0]
+                    .bytes
+                    .checked_mul(4)
+                    .context("HF disk estimate overflow")?;
+                ensure!(
+                    converter::disk_preflight(cwd, estimate)?["fits"] == true,
+                    "insufficient disk for transient HF export and GGUF output"
+                );
+                ids.iter().try_for_each(integrity::Identity::check)?;
+            }
+            // An imatrix probe only reaches the bounded dense exporters.
+            // Use the transient weights for the same layout check as GGUF input.
+            export_with_timeout(
                 &exporter,
                 work,
                 threads,
@@ -533,7 +544,16 @@ fn run_inner(job: &Job, cwd: &Path, progress: &Progress, probe: bool) -> Result<
                 Some(&export_dir),
                 scratch_private,
                 options.component.as_deref(),
-                qwen4.then_some(ids[0].sha256.as_str()),
+                if qwen4 {
+                    Some(ids[0].sha256.as_str())
+                } else {
+                    None
+                },
+                if probe {
+                    Duration::from_secs(10)
+                } else {
+                    Duration::from_secs(12 * 3600)
+                },
             )?;
             fp_path = export_dir.join("model.gguf");
             ensure!(
@@ -565,7 +585,7 @@ fn run_inner(job: &Job, cwd: &Path, progress: &Progress, probe: bool) -> Result<
     } else {
         "expected_gguf_tensors"
     };
-    let estimate_only = needs_exporter && matches!(kind, "inspect" | "plan");
+    let estimate_only = !probe && needs_exporter && matches!(kind, "inspect" | "plan");
     let temp_output = work.join("model.gguf");
     let mut report = json!({"kind":kind,"source_format":source.kind,"gguf_type":options.gguf_type,
         "requested_tensor_types":options.tensor_types,"hf_export":hf,"tensor_payloads_read":false});
@@ -753,7 +773,7 @@ fn run_inner(job: &Job, cwd: &Path, progress: &Progress, probe: bool) -> Result<
                 .arg(&options.gguf_type)
                 .arg(threads.to_string());
             let (stdout, stderr) = if probe {
-                quantizer.capture_for(&mut cmd, work, Duration::from_secs(20))?
+                quantizer.capture_for(&mut cmd, work, Duration::from_secs(10))?
             } else {
                 quantizer.capture(&mut cmd, work)?
             };
@@ -929,6 +949,32 @@ pub(crate) fn export(
     component: Option<&str>,
     source_tree_sha256: Option<&str>,
 ) -> Result<Value> {
+    export_with_timeout(
+        tool,
+        work,
+        threads,
+        source,
+        assets,
+        output,
+        scratch_private,
+        component,
+        source_tree_sha256,
+        Duration::from_secs(12 * 3600),
+    )
+}
+
+fn export_with_timeout(
+    tool: &Tool,
+    work: &Path,
+    threads: usize,
+    source: &Path,
+    assets: Option<&Path>,
+    output: Option<&Path>,
+    scratch_private: bool,
+    component: Option<&str>,
+    source_tree_sha256: Option<&str>,
+    timeout: Duration,
+) -> Result<Value> {
     let mut cmd = tool.command(work, threads);
     for name in [
         "BREWERY_GGUF_PYTHON",
@@ -968,7 +1014,7 @@ pub(crate) fn export(
     if let Some(output) = output {
         cmd.arg("--output").arg(output);
     }
-    let (stdout, _) = tool.capture(&mut cmd, work)?;
+    let (stdout, _) = tool.capture_for(&mut cmd, work, timeout)?;
     let receipt: Value = serde_json::from_slice(&stdout).context("invalid HF exporter receipt")?;
     ensure!(
         assets.is_none() || receipt["source_format"] == "safetensors",
