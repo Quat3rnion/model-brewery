@@ -237,6 +237,10 @@ impl Dispatcher {
                 if job.kind == brewery_worker::weight_source::scratch::indexed::JOB {
                     return crate::scratch::indexed::wire(envelope);
                 }
+                let offline = brewery_worker::runtime_eval::requested(
+                    &job.kind,
+                    &Value::Object(envelope.options.clone()),
+                );
                 if job.remote_editor.is_some()
                     && !envelope.scratch_pins.is_empty()
                     && (job.format == crate::gguf::Format::Gguf
@@ -248,10 +252,7 @@ impl Dispatcher {
                                 | "verify"
                                 | brewery_worker::gguf_quality::STAGE
                         )
-                        || brewery_worker::runtime_eval::requested(
-                            &job.kind,
-                            &Value::Object(envelope.options.clone()),
-                        ))
+                        || offline)
                 {
                     let mut wire = serde_json::to_value(envelope)?;
                     wire.as_object_mut().unwrap().remove("scratch_pins");
@@ -259,8 +260,8 @@ impl Dispatcher {
                     wire["inputs"][0]
                         [brewery_worker::weight_source::scratch::indexed::GGUF_SOURCE] =
                         serde_json::json!(envelope.scratch_pins[&source.path]);
-                    if job.kind == brewery_worker::gguf_quality::STAGE
-                        && !job.dispatch_resources.is_empty()
+                    if !job.dispatch_resources.is_empty()
+                        && (job.kind == brewery_worker::gguf_quality::STAGE || offline)
                     {
                         wire["resources"] = serde_json::to_value(job.dispatch_resources)?;
                     }
