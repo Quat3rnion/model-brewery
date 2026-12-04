@@ -241,14 +241,30 @@ class HfGguf(unittest.TestCase):
                     prov = created["result"]["provenance"]
                     self.assertEqual((prov["source_sha256"], prov["calibration_sha256"], prov["ctx"], prov["chunks"]),
                                      (fp_sha, txt_sha, 64, 2))
-                    flow, _ = request(url, "conversions", {"format":"gguf", "input_ids":[model["id"], created["result"]["library_model_id"]],
-                                                           "options":{"preset":"Q5_1"}})
-                    until = time.monotonic() + 150
-                    while flow["state"] == "running" and time.monotonic() < until:
-                        time.sleep(.25)
-                        flow, _ = request(url, "conversions/" + flow["id"])
-                    log = root / "worker/jobs" / flow["job_ids"][flow["stage"]] / "engine-stderr.log"
-                    self.assertEqual(flow["state"], "succeeded", (flow, log.read_text() if log.is_file() else None))
+                    for preset in ("IQ3_XXS", "Q2_0", "Q5_1"):
+                        with self.subTest(preset=preset):
+                            flow, _ = request(url, "conversions", {"format":"gguf", "input_ids":[model["id"], created["result"]["library_model_id"]],
+                                                                   "options":{"preset":preset}})
+                            until = time.monotonic() + 150
+                            while flow["state"] == "running" and time.monotonic() < until:
+                                time.sleep(.25)
+                                flow, _ = request(url, "conversions/" + flow["id"])
+                            job_id = flow["job_ids"][flow["stage"]]
+                            log = root / "worker/jobs" / job_id / "engine-stderr.log"
+                            self.assertEqual(flow["state"], "succeeded", (flow, log.read_text() if log.is_file() else None))
+                            verified, _ = request(url, "jobs/" + job_id)
+                            types = {row["name"]: row["current_type"]
+                                     for row in verified["result"]["report"]["gguf_tensors"]}
+                            if preset == "IQ3_XXS":
+                                self.assertEqual(types["output_hc_down.weight"], "BF16")
+                                self.assertEqual(types["output_hc_up.weight"], "BF16")
+                                self.assertEqual(types["blk.2.nextn.eh_proj.weight"], "BF16")
+                                self.assertEqual(types["blk.2.nextn.hc_head_down.weight"], "BF16")
+                                self.assertEqual(types["blk.2.nextn.hc_head_up.weight"], "BF16")
+                                self.assertIn("IQ3_XXS", types.values())
+                            if preset == "Q2_0":
+                                self.assertEqual(types["per_layer_token_embd.weight"], "Q8_0")
+                                self.assertIn("Q2_0", types.values())
 
             # Exercise the editor worker's public CLI. It may open the private
             # revision only from its producer and matching tree SHA-256.

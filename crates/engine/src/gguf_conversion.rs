@@ -544,6 +544,11 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     let temp_output = work.join("model.gguf");
     let mut report = json!({"kind":kind,"source_format":source.kind,"gguf_type":options.gguf_type,
         "requested_tensor_types":options.tensor_types,"hf_export":hf,"tensor_payloads_read":false});
+    if matches!(options.gguf_type.as_str(), "Q1_0" | "TQ1_0" | "TQ2_0") {
+        report["quality_warning"] = json!(
+            "If the checkpoint was not trained for this quantization, output quality can collapse. Check perplexity and generation before distribution."
+        );
+    }
     if qwen4 {
         report["component"] = json!(if mmproj { "mmproj" } else { "text" });
     }
@@ -657,7 +662,7 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
                 }
             }
             if (qwen4 && matches!(preset, 15 | 17 | 18)
-                || qwen4_gguf && !matches!(preset, 1 | 32 | 2 | 3 | 7 | 8 | 9 | 25 | 38 | 40 | 41))
+                || qwen4_gguf && !matches!(preset, 1 | 32 | 2 | 3 | 7 | 8 | 9 | 25 | 38 | 40))
                 && !options
                     .tensor_types
                     .contains_key("per_layer_token_embd.weight")
@@ -670,6 +675,45 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
             {
                 cmd.args(["--tensor-type", "^per_layer_token_embd\\.weight$=Q8_0"]);
                 planned_overrides.insert("per_layer_token_embd.weight".into(), "Q8_0".into());
+            }
+            if qwen4_gguf
+                && matches!(
+                    options.gguf_type.as_str(),
+                    "IQ1_S"
+                        | "IQ1_M"
+                        | "IQ2_XXS"
+                        | "IQ2_XS"
+                        | "IQ2_S"
+                        | "IQ2_M"
+                        | "IQ3_XXS"
+                        | "Q2_K_S"
+                )
+            {
+                // The pinned collector omits these Qwen4 head and NextN
+                // projections. Keep source precision, not invented statistics.
+                for (name, tensor) in &fp.tensors {
+                    let nextn = name
+                        .strip_prefix("blk.")
+                        .and_then(|name| name.split_once('.'));
+                    if (matches!(
+                        name.as_str(),
+                        "output_hc_down.weight" | "output_hc_up.weight"
+                    ) || nextn.is_some_and(|(layer, role)| {
+                        layer.parse::<u32>().is_ok()
+                            && matches!(
+                                role,
+                                "nextn.eh_proj.weight"
+                                    | "nextn.hc_head_down.weight"
+                                    | "nextn.hc_head_up.weight"
+                            )
+                    })) && !planned_overrides.contains_key(name)
+                    {
+                        let ty = Namespace::Stock.spec(tensor.ty)?.1;
+                        cmd.arg("--tensor-type")
+                            .arg(format!("^{}$={ty}", escape_exact(name)));
+                        planned_overrides.insert(name.clone(), ty.into());
+                    }
+                }
             }
             cmd.arg(&fp_path)
                 .arg(&temp_output)

@@ -169,11 +169,11 @@ printf '%s\n' '{"source_format":"safetensors","export_supported":true,"expected_
         json!({"kind":"safetensors","host":"fixture","path":source}),
         json!({"kind":"assets","host":"fixture","path":assets}),
     ];
-    let inspect = |inputs: Vec<Value>| {
+    let inspect = |inputs: Vec<Value>, preset: &str| {
         let output = stage(
             root,
             "inspect",
-            json!({"output_format":"gguf","gguf_type":"Q8_0"}),
+            json!({"output_format":"gguf","gguf_type":preset}),
             inputs,
             &quantizer,
         );
@@ -181,7 +181,7 @@ printf '%s\n' '{"source_format":"safetensors","export_supported":true,"expected_
         output
     };
     let digest = || {
-        let output = inspect(inputs.clone());
+        let output = inspect(inputs.clone(), "Q8_0");
         assert!(
             output.status.success(),
             "{}",
@@ -190,6 +190,7 @@ printf '%s\n' '{"source_format":"safetensors","export_supported":true,"expected_
         let result: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(result["report"]["source_format"], "safetensors");
         assert_eq!(result["inputs"][1]["kind"], "assets");
+        assert!(result["report"].get("quality_warning").is_none());
         result["source_sha256"].clone()
     };
     let initial = digest();
@@ -197,9 +198,20 @@ printf '%s\n' '{"source_format":"safetensors","export_supported":true,"expected_
     assert_eq!(digest(), initial);
     fs::write(assets.join("config.json"), b"changed explicit metadata").unwrap();
     assert_ne!(digest(), initial);
+    for preset in ["Q1_0", "TQ1_0", "TQ2_0"] {
+        let output = inspect(inputs.clone(), preset);
+        assert!(output.status.success());
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(
+            result["report"]["quality_warning"]
+                .as_str()
+                .is_some_and(|warning| warning.contains("checkpoint was not trained")),
+            "missing quality warning for {preset}"
+        );
+    }
     let mut bad_pin = inputs;
     bad_pin[1]["bundle_sha256"] = json!("a".repeat(64));
-    let output = inspect(bad_pin);
+    let output = inspect(bad_pin, "Q8_0");
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("bundle SHA-256 mismatch"));
 }
