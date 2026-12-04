@@ -98,6 +98,7 @@ fn gguf(tensor: u8) -> Vec<u8> {
 }
 
 #[test]
+#[ignore = "requires bubblewrap and permission to unshare the network namespace"]
 fn gguf_quality_reports_paired_ppl_kl_and_pins_the_inputs() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -105,7 +106,7 @@ fn gguf_quality_reports_paired_ppl_kl_and_pins_the_inputs() {
     let reference = root.join("reference.gguf");
     fs::write(&candidate, gguf(1)).unwrap();
     fs::write(&reference, gguf(2)).unwrap();
-    let mut request = json!({
+    let request = json!({
         "candidate_sha256":sha(&gguf(1)), "reference_sha256":sha(&gguf(2)),
         "corpus_sha256":sha(b"test text from a pinned fixture\n"), "ctx":256, "chunks":1
     });
@@ -134,7 +135,20 @@ fn gguf_quality_reports_paired_ppl_kl_and_pins_the_inputs() {
         "72a780e6a6b5e64aee96379f67765760003d7948"
     );
     assert_eq!(report["release_qualified"], false);
-    request["candidate_sha256"] = json!("f".repeat(64));
+}
+
+#[test]
+fn gguf_quality_rejects_a_changed_candidate_before_runtime() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let candidate = root.join("candidate.gguf");
+    let reference = root.join("reference.gguf");
+    fs::write(&candidate, gguf(1)).unwrap();
+    fs::write(&reference, gguf(2)).unwrap();
+    let request = json!({
+        "candidate_sha256":"f".repeat(64), "reference_sha256":sha(&gguf(2)),
+        "corpus_sha256":sha(b"test text from a pinned fixture\n"), "ctx":256, "chunks":1
+    });
     let changed = run(root, "gguf_quality", request, [&candidate, &reference]);
     assert!(!changed.status.success());
     assert!(String::from_utf8_lossy(&changed.stderr).contains("candidate SHA-256 mismatch"));

@@ -1166,11 +1166,8 @@ pub fn candidates<'a>(job: &Job, envelope: &Envelope, hosts: &'a [Host]) -> Vec<
                     && host.capabilities.get(cap) == Some(&true)
                     && host.capabilities.get(brewery_worker::hy4::CAPABILITY) != Some(&true)
                     && host.capabilities.get(brewery_worker::hy4::ENCODE) != Some(&true)
-                    && if envelope.scratch_pins.is_empty() {
-                        host.remote_editor.is_none()
-                    } else {
-                        job.remote_editor.is_some() && host.remote_editor == job.remote_editor
-                    }
+                    && (envelope.scratch_pins.is_empty()
+                        || job.remote_editor.is_some() && host.remote_editor == job.remote_editor)
             })
             .collect();
     }
