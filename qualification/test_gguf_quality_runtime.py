@@ -4,6 +4,11 @@ Set BREWERY_QUALITY_TEST_BINS, BREWERY_QUALITY_TEST_FIXTURES and
 BREWERY_QUALITY_TEST_LLAMA to directories with the worker binaries,
 tiny-qwen2-f32.gguf / tiny-gpt2.gguf / wikitext-2-raw-test.txt, and the
 pinned llama-quantize / patched llama-perplexity builds.
+Set BREWERY_QUALITY_TEST_SERVER to enable the tiny-evaluation.gguf test.
+For the indexed HF test, set BREWERY_QUALITY_TEST_HF_RUNTIME to a reviewed
+runtime directory with .venv, the pinned archive and a tiny two-shard
+fixture/ snapshot, and BREWERY_QUALITY_TEST_TOKENIZER to the reviewed assets.
+The tests require bubblewrap and permission to create namespaces.
 """
 import hashlib
 import os
@@ -52,6 +57,13 @@ def terminal(url, path, body):
             return row
         time.sleep(.25)
     raise AssertionError(f"{path} did not finish: {row}")
+
+
+def set_policy(url, limits):
+    request(url, "admin/actions", {
+        "action": "set_host_resources", "worker": "tiny", "revision": 0,
+        "resources": limits,
+    })
 
 
 def set_name(path, name):
@@ -159,6 +171,22 @@ class QualityRuntime(unittest.TestCase):
                 self.assertEqual(flow["stage"], "runtime", flow)
                 self.assertEqual(flow["state"], "failed", flow)
                 self.assertNotIn("artifact_model_id", flow)
+
+    def test_real_dispatch_enforces_paired_quality_disk_reserve(self):
+        reference_file = Path(shutil.copy(self.model, self.inputs / "reference.gguf"))
+        with self.launch() as url:
+            candidate = self.register(url)
+            reference = self.register(url, reference_file)
+            set_policy(url, {"disk_reserve_bytes": 1 << 50})
+            job = terminal(url, "jobs", {
+                "kind": "gguf_quality", "input_ids": [candidate, reference],
+                "options": {
+                    "candidate_sha256": sha(self.model), "reference_sha256": sha(reference_file),
+                    "corpus_sha256": sha(self.corpus), "ctx": 64, "chunks": 4,
+                },
+            })
+            self.assertEqual(job["state"], "failed", job)
+            self.assertIn("disk reserve", job["error"].lower())
 
     def test_gpt2_gate_uses_its_verified_context(self):
         from gguf import GGUFReader, GGUFWriter
