@@ -57,19 +57,50 @@ impl Dispatcher {
         host: &str,
         request: brewery_worker::hf_download::TokenRequest,
     ) -> Result<bool, Error> {
+        self.call_hf_token(host, None, request).await
+    }
+
+    pub async fn shared_hf_token_slot(
+        &self,
+        host: &str,
+        editor: uuid::Uuid,
+    ) -> Result<bool, Error> {
+        use brewery_worker::hf_download::TokenRequest::Slot;
+        let (normal, generation): (String, String) = tokio::try_join!(
+            self.call_hf_token(host, None, Slot),
+            self.call_hf_token(host, Some(editor), Slot),
+        )?;
+        Ok(brewery_worker::is_digest(&normal) && normal == generation)
+    }
+
+    async fn call_hf_token<T: serde::de::DeserializeOwned>(
+        &self,
+        host: &str,
+        editor: Option<uuid::Uuid>,
+        request: brewery_worker::hf_download::TokenRequest,
+    ) -> Result<T, Error> {
         let mut command = Command::new(&self.command);
-        if let Some(config) = self.ssh_hosts.config_for(&[host])? {
+        if let Some(editor) = editor {
+            command.env(
+                "BREWERY_DISPATCH_CONFIG",
+                self.remote_edit.config_for(editor),
+            );
+        } else if let Some(config) = self.ssh_hosts.config_for(&[host])? {
             command.env("BREWERY_DISPATCH_CONFIG", config);
         }
         let payload = serde_json::to_vec(&request)?;
-        let mut child = command.args(["hf-token", host])
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
-            .kill_on_drop(true).spawn()?;
+        let mut child = command
+            .args(["hf-token", host])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
         let mut stdin = child.stdin.take().expect("piped credential input");
         let stdout = child.stdout.take().expect("piped credential status");
         let io = async {
             let send = async move { stdin.write_all(&payload).await };
-            tokio::try_join!(send, read_limited(stdout, 64), child.wait())
+            tokio::try_join!(send, read_limited(stdout, 128), child.wait())
         };
         let (_, response, status) = timeout(SHORT_RPC, io).await??;
         if !status.success() {
@@ -174,6 +205,22 @@ impl Dispatcher {
         job: &Job,
         envelope: Option<&Envelope>,
     ) -> Result<WorkerReply, Error> {
+        if action == "start"
+            && job.kind == brewery_worker::hf_download::PUBLISH
+            && let Some(editor) = job.remote_editor
+            && !self
+                .shared_hf_token_slot(&job.host, editor)
+                .await
+                .unwrap_or(false)
+        {
+            return Ok(WorkerReply {
+                state: WorkerState::Failed,
+                progress: "Hugging Face token slot unavailable".into(),
+                progress_detail: None,
+                result: None,
+                error: Some("The worker and its editor generation must share the same Hugging Face token slot".into()),
+            });
+        }
         let duration = if envelope.is_some() {
             self.launch_timeout
         } else {

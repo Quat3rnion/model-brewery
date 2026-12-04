@@ -76,11 +76,14 @@ pub(super) struct Bundle {
 impl Bundle {
     pub(super) fn hf_runtime_check(&self, row: &Revision, pin: &str) -> Option<Value> {
         let report = self.measured_report.as_ref()?;
-        if self.schema != SCHEMA || self.parent_sha256 != row.provenance.parent_sha256
-            || self.revision_sha256 != row.sha256 || report.revision_sha256 != row.sha256
-            || !matches!(self.integrity, Check::Passed) || !matches!(self.smoke, Check::Passed)
+        if self.schema != SCHEMA
+            || self.parent_sha256 != row.provenance.parent_sha256
+            || self.revision_sha256 != row.sha256
+            || report.revision_sha256 != row.sha256
+            || !matches!(self.integrity, Check::Passed)
+            || !matches!(self.smoke, Check::Passed)
             || !matches!(self.behavior, Check::Passed)
-            || (pin != row.sha256 && pin != report.revision_gguf_sha256)
+            || pin != report.revision_gguf_sha256
         {
             return None;
         }

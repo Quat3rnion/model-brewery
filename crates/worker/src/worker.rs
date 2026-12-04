@@ -1257,10 +1257,16 @@ impl Worker {
             self.indexed_gguf_input(&job.inputs[0])?;
         }
         if let Some(host) = &self.cfg.weight_editor_host {
+            let indexed_publish = job.kind == hf_download::PUBLISH
+                && self.cfg.hf_publish.is_some()
+                && matches!(job.inputs.as_slice(), [input] if matches!(input.kind.as_str(), "hf" | "gguf"))
+                && hf_download::PublishSpec::parse(&job.options)
+                    .is_ok_and(|spec| spec.producer.is_some());
             ensure!(
                 action == "start"
                     && job.prompt.is_none()
                     && (indexed_gguf
+                        || indexed_publish
                         || matches!(
                             job.kind.as_str(),
                             "weight_inspect"
@@ -2947,14 +2953,24 @@ impl Worker {
         match request {
             Rpc::HfToken(request) => {
                 use hf_download::TokenRequest::*;
-                let path = self.cfg.hf_token_path().context("Hugging Face settings are unavailable")?;
+                let path = self
+                    .cfg
+                    .hf_token_path()
+                    .context("Hugging Face settings are unavailable")?;
                 let private = private_file::PrivateFile::open(path)
                     .map_err(|_| anyhow::anyhow!("Hugging Face token storage unavailable"))?;
+                if matches!(request, Slot) {
+                    return Ok(json!(private.slot_id().map_err(|_| anyhow::anyhow!(
+                        "Hugging Face token storage unavailable"
+                    ))?));
+                }
                 if !matches!(request, Status) {
                     for entry in fs::read_dir(&self.jobs)? {
                         let entry = entry?;
                         if let Some(id) = entry.file_name().to_str().filter(|id| token(id).is_ok())
-                            && self.get(id)?.is_some_and(|r| matches!(r.reply.state.as_str(), "queued" | "running"))
+                            && self.get(id)?.is_some_and(|r| {
+                                matches!(r.reply.state.as_str(), "queued" | "running")
+                            })
                         {
                             bail!("worker has queued or running jobs");
                         }
@@ -2963,12 +2979,18 @@ impl Worker {
                 let result = match request {
                     Status => private.configured(),
                     Set { token } => {
-                        ensure!(hf_download::valid_token(&token), "invalid Hugging Face token format");
+                        ensure!(
+                            hf_download::valid_token(&token),
+                            "invalid Hugging Face token format"
+                        );
                         private.change(Some(&token))
                     }
                     Remove => private.change(None),
+                    Slot => unreachable!(),
                 };
-                Ok(json!(result.map_err(|_| anyhow::anyhow!("Hugging Face token storage unavailable"))?))
+                Ok(json!(result.map_err(|_| anyhow::anyhow!(
+                    "Hugging Face token storage unavailable"
+                ))?))
             }
             Rpc::Prepare { id, action, job } => Ok(to_value(self.prepare(&id, action, job)?)?),
             Rpc::Status { .. } => unreachable!(),

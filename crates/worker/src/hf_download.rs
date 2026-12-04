@@ -209,6 +209,7 @@ pub fn valid_token(s: &str) -> bool {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TokenRequest {
     Status,
+    Slot,
     Set { token: String },
     Remove,
 }

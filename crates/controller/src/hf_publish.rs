@@ -26,6 +26,8 @@ struct Request {
     model_id: String,
     repo_id: String,
     source_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    producer_job_id: Option<String>,
     override_reason: Option<String>,
 }
 
@@ -74,39 +76,55 @@ async fn submit(
         .map_err(|e| ApiError::bad(e.to_string()))?;
     brewery_worker::token(&request.model_id)
         .map_err(|_| ApiError::bad("invalid Library or scratch ID"))?;
+    if let Some(id) = &request.producer_job_id {
+        brewery_worker::token(id).map_err(|_| ApiError::bad("invalid producer_job_id"))?;
+    }
     let store = app.store.lock().map_err(ApiError::storage)?;
     if let Some(response) = replay(&store, submission.as_ref())? {
         return Ok(response);
     }
-    let (input, producer, editor, provenance, scratch_check) = if let Some(model) =
-        store.model(&request.model_id).map_err(ApiError::storage)?
-    {
-        if !matches!(model.kind.as_str(), "hf" | "safetensors" | "gguf") {
-            return Err(ApiError::bad(
-                "publish requires a SafeTensors or GGUF artifact",
-            ));
-        }
-        if model
-            .sha256
-            .as_deref()
-            .is_some_and(|pin| pin != options.source_sha256)
-        {
-            return Err(blocked("publish requires the current Library SHA-256"));
-        }
-        let provenance = library_origin(&store, &model)?;
-        (model, None, None, provenance, None)
-    } else {
-        let source = scratch::hf_publish_source(&store, &request.model_id, &options.source_sha256)?;
-        (
-            source.model,
-            source.producer,
-            source.editor,
-            source.provenance,
-            source.runtime_check,
-        )
-    };
-    let runtime_check =
-        passing_runtime_check(&store, &request.model_id, &options.source_sha256)?.or(scratch_check);
+    let (input, producer, editor, provenance, runtime_check) =
+        if let Some(model) = store.model(&request.model_id).map_err(ApiError::storage)? {
+            if request.producer_job_id.is_some() {
+                return Err(ApiError::bad(
+                    "producer_job_id selects a private indexed GGUF export only",
+                ));
+            }
+            if !matches!(model.kind.as_str(), "hf" | "safetensors" | "gguf") {
+                return Err(ApiError::bad(
+                    "publish requires a SafeTensors or GGUF artifact",
+                ));
+            }
+            if model
+                .sha256
+                .as_deref()
+                .is_some_and(|pin| pin != options.source_sha256)
+            {
+                return Err(blocked("publish requires the current Library SHA-256"));
+            }
+            let provenance = library_origin(&store, &model)?;
+            let check = match (&model.job_id, model.kind.as_str()) {
+                (Some(producer), "gguf") => store
+                    .hf_runtime_evidence(producer, &model.id, &options.source_sha256)
+                    .map_err(ApiError::storage)?,
+                _ => None,
+            };
+            (model, None, None, provenance, check)
+        } else {
+            let source = scratch::hf_publish_source(
+                &store,
+                &request.model_id,
+                &options.source_sha256,
+                request.producer_job_id.as_deref(),
+            )?;
+            (
+                source.model,
+                source.producer,
+                source.editor,
+                source.provenance,
+                source.runtime_check,
+            )
+        };
     if runtime_check.is_none() && options.override_reason.is_none() {
         return Err(blocked(
             "no passing runtime check for this exact artifact; provide an operator override reason to publish anyway",
@@ -177,15 +195,6 @@ pub(crate) fn library_origin(store: &Store, model: &Model) -> Result<Option<Valu
     Ok(Some(
         json!({"library_model_id":model.id,"producer_job_id":producer,"upstream":upstream}),
     ))
-}
-
-fn passing_runtime_check(store: &Store, model_id: &str, sha256: &str) -> Result<Option<Value>> {
-    // The runtime workflow workstream will supply this lookup. Keep the
-    // admission contract limited to the exact artifact identity and one
-    // card-safe record. No caller can create a passing record in this API.
-    store
-        .hf_runtime_evidence(model_id, sha256)
-        .map_err(ApiError::storage)
 }
 
 pub(crate) fn settle(job: &mut Job, envelope: &Envelope, result: &mut Option<Value>) {

@@ -424,9 +424,17 @@ async fn get_hf_tokens(State(app): State<Shared>, headers: HeaderMap) -> Result<
         if app.hf_tokens.uses_worker_settings(&host.id) {
             if crate::hf_publish::authenticate(&app, &headers).is_ok()
                 && hf_token_enabled(host)
-                && let Ok(configured) = app.dispatcher.hf_token(&host.id, brewery_worker::hf_download::TokenRequest::Status).await
+                && app.hf_tokens.worker_slot_allowed(&host.id)
+                && hf_shared_slot(&app, host).await.is_ok()
+                && let Ok(configured) = app
+                    .dispatcher
+                    .hf_token(&host.id, brewery_worker::hf_download::TokenRequest::Status)
+                    .await
             {
-                statuses.push(hf_tokens::Status { id: &host.id, configured });
+                statuses.push(hf_tokens::Status {
+                    id: &host.id,
+                    configured,
+                });
             }
         } else if host.capabilities["hf_download"]
             && let Some(path) = app.hf_tokens.file(&host.id)
@@ -452,11 +460,14 @@ async fn set_hf_token(
     if !brewery_worker::hf_download::valid_token(&set.token) {
         return Err(ApiError::bad("invalid Hugging Face token format"));
     }
-    if app.hf_operator.is_some() {
-        crate::hf_publish::authenticate(&app, &headers)?;
-    }
     if app.hf_tokens.uses_worker_settings(&id) {
-        return worker_hf_token(&app, &id, &headers, brewery_worker::hf_download::TokenRequest::Set { token: set.token }).await;
+        return worker_hf_token(
+            &app,
+            &id,
+            &headers,
+            brewery_worker::hf_download::TokenRequest::Set { token: set.token },
+        )
+        .await;
     }
     change_hf_token(&app, &id, Some(&set.token))
 }
@@ -468,35 +479,82 @@ async fn remove_hf_token(
     payload: std::result::Result<Json<Box<RawValue>>, JsonRejection>,
 ) -> Result<Json<Value>> {
     let _: hf_tokens::Remove = read_hf_token_request(payload)?;
-    if app.hf_operator.is_some() {
-        crate::hf_publish::authenticate(&app, &headers)?;
-    }
     if app.hf_tokens.uses_worker_settings(&id) {
-        return worker_hf_token(&app, &id, &headers, brewery_worker::hf_download::TokenRequest::Remove).await;
+        return worker_hf_token(
+            &app,
+            &id,
+            &headers,
+            brewery_worker::hf_download::TokenRequest::Remove,
+        )
+        .await;
     }
     change_hf_token(&app, &id, None)
 }
 
 fn hf_token_enabled(host: &crate::domain::Host) -> bool {
-    ["hf_download", brewery_worker::hf_download::REGISTER, brewery_worker::hf_download::PUBLISH]
-        .into_iter().any(|kind| host.capabilities[kind])
+    [
+        "hf_download",
+        brewery_worker::hf_download::REGISTER,
+        brewery_worker::hf_download::PUBLISH,
+    ]
+    .into_iter()
+    .any(|kind| host.capabilities[kind])
+}
+
+async fn hf_shared_slot(app: &App, host: &crate::domain::Host) -> Result<()> {
+    if let Some(editor) = host.remote_editor
+        && !app
+            .dispatcher
+            .shared_hf_token_slot(&host.id, editor)
+            .await
+            .unwrap_or(false)
+    {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "the worker and its editor generation must share the same Hugging Face token slot"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 async fn worker_hf_token(
-    app: &App, id: &str, headers: &HeaderMap, request: brewery_worker::hf_download::TokenRequest,
+    app: &App,
+    id: &str,
+    headers: &HeaderMap,
+    request: brewery_worker::hf_download::TokenRequest,
 ) -> Result<Json<Value>> {
     crate::hf_publish::authenticate(app, headers)?;
-    if !app.effective_hosts().map_err(ApiError::storage)?
-        .iter().any(|host| host.id == id && hf_token_enabled(host))
+    let host = app
+        .effective_hosts()
+        .map_err(ApiError::storage)?
+        .into_iter()
+        .find(|host| host.id == id && hf_token_enabled(host));
+    let Some(host) = host.filter(|_| app.hf_tokens.worker_slot_allowed(id)) else {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "worker is not enabled for Hugging Face token settings".into(),
+        ));
+    };
+    if app
+        .store
+        .lock()
+        .map_err(ApiError::storage)?
+        .host_has_jobs(id)
+        .map_err(ApiError::storage)?
     {
-        return Err(ApiError(StatusCode::CONFLICT, "worker is not enabled for Hugging Face token settings".into()));
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "worker has queued or running jobs".into(),
+        ));
     }
-    if app.store.lock().map_err(ApiError::storage)?.host_has_jobs(id).map_err(ApiError::storage)? {
-        return Err(ApiError(StatusCode::CONFLICT, "worker has queued or running jobs".into()));
-    }
-    let configured = app.dispatcher.hf_token(id, request).await.map_err(|_| ApiError(
-        StatusCode::SERVICE_UNAVAILABLE, "Hugging Face token storage unavailable or worker busy".into()
-    ))?;
+    hf_shared_slot(app, &host).await?;
+    let configured = app.dispatcher.hf_token(id, request).await.map_err(|_| {
+        ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Hugging Face token storage unavailable or worker busy".into(),
+        )
+    })?;
     Ok(Json(json!(hf_tokens::Status { id, configured })))
 }
 

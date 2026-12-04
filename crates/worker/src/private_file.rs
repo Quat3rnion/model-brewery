@@ -1,10 +1,14 @@
 //! Write-only worker settings use a private directory and atomic replacement.
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read as _, Write as _},
     os::{
         fd::AsRawFd as _,
-        unix::fs::{MetadataExt as _, OpenOptionsExt as _},
+        unix::{
+            ffi::OsStrExt as _,
+            fs::{MetadataExt as _, OpenOptionsExt as _},
+        },
     },
     path::{Path, PathBuf},
 };
@@ -57,6 +61,19 @@ impl PrivateFile {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),
         }
+    }
+
+    /// Compare executor slots without reading the credential or sending its
+    /// path. Only workers sharing this host, directory inode and leaf match.
+    pub fn slot_id(&self) -> io::Result<String> {
+        let directory = self.directory.metadata()?;
+        let mut hash = Sha256::new();
+        hash.update(b"brewery-hf-token-slot-v1\0");
+        hash.update(fs::read("/proc/sys/kernel/random/boot_id")?);
+        hash.update(directory.dev().to_be_bytes());
+        hash.update(directory.ino().to_be_bytes());
+        hash.update(self.path.file_name().ok_or_else(unsafe_path)?.as_bytes());
+        Ok(format!("{:x}", hash.finalize()))
     }
 
     pub fn change(&self, token: Option<&str>) -> io::Result<bool> {

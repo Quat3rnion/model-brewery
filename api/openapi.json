@@ -1711,7 +1711,7 @@
       "post": {
         "operationId": "publishHf",
         "summary": "Queue a verified Hugging Face publication",
-        "description": "Operator only. Select a Library or scratch ID, exact source SHA-256 and existing destination model repo. The job uses the source worker's write token. It requires a passing runtime record for the exact hash or an operator override reason. A result attests uploaded files at a pinned Hub commit, not a release qualification.",
+        "description": "Operator only. Select a Library or scratch ID, exact source SHA-256 and existing destination model repo. The job uses the source worker's write token. It requires a passing runtime record for the selected output, its producer and its hash, or an operator override reason. A result attests uploaded files at a pinned Hub commit, not a release qualification.",
         "security": [{"HfOperatorBearer": []}],
         "parameters": [{"$ref": "#/components/parameters/IdempotencyKey", "required": true}],
         "requestBody": {"required": true, "x-brewery-max-body-bytes": 4096, "content": {"application/json": {"schema": {"$ref":"#/components/schemas/HfPublishRequest"}}}},
@@ -1745,7 +1745,7 @@
       "put": {
         "operationId": "setHfToken",
         "summary": "Set or replace the write-only Hugging Face token",
-        "description": "Use backend-hf for the built-in downloader. Dedicated local download workers use matching private credential paths. Send an HF operator bearer for all token writes when an HF operator file is configured. It is required for worker-managed stores, including SSH. Saving does not run a job, expose the token or test it.",
+        "description": "Use backend-hf for the built-in downloader. Dedicated local download workers use matching private credential paths. Send an HF operator bearer for worker-managed stores, including SSH. Saving does not run a job, expose the token or test it.",
         "parameters": [{"name": "host", "in": "path", "required": true, "schema": {"$ref": "#/components/schemas/HostId"}}],
         "requestBody": {
           "required": true, "x-brewery-max-body-bytes": 2048,
@@ -1767,7 +1767,7 @@
       "delete": {
         "operationId": "removeHfToken",
         "summary": "Remove the configured Hugging Face token",
-        "description": "Send an empty JSON object. Send the HF operator bearer if an HF operator file is configured. Worker-managed stores, including SSH, always require it. Removal is safe to repeat. Downloads can use anonymous access. Publication requires a token. No token is returned.",
+        "description": "Send an empty JSON object. Send an HF operator bearer for worker-managed stores, including SSH. Removal is safe to repeat. Downloads can use anonymous access. Publication requires a token. No token is returned.",
         "parameters": [{"name": "host", "in": "path", "required": true, "schema": {"$ref": "#/components/schemas/HostId"}}],
         "requestBody": {
           "required": true, "x-brewery-max-body-bytes": 2048,
@@ -4719,6 +4719,7 @@
           "model_id":{"$ref":"#/components/schemas/Id"},
           "repo_id":{"allOf":[{"$ref":"#/components/schemas/HfRepoId"},{"pattern":"/"}]},
           "source_sha256":{"$ref":"#/components/schemas/Sha256"},
+          "producer_job_id":{"$ref":"#/components/schemas/Id","description":"Select one private indexed GGUF export when more than one has the same SHA-256."},
           "override_reason":{"type":"string","minLength":1,"maxLength":512}
         }
       },

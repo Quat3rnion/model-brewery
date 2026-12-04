@@ -3,13 +3,14 @@ use brewery_worker::{absolute, hf_download, operational};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
 pub struct Store {
     local: BTreeMap<String, Entry>,
-    worker_settings: std::collections::BTreeSet<String>,
+    local_ids: BTreeSet<String>,
+    worker_settings: BTreeSet<String>,
     enrolled: BTreeMap<String, EnrolledCapabilities>,
     dist: PathBuf,
 }
@@ -41,13 +42,47 @@ struct Entry {
 struct Worker {
     root: PathBuf,
     hf_download: Option<hf_download::Config>,
+    hf_publish: Option<hf_download::PublishConfig>,
     admission: Option<PathBuf>,
     managed_settings: Option<Value>,
     pinned_publication: Option<Value>,
     #[serde(default)]
     source_roots: Vec<PathBuf>,
     #[serde(default)]
+    source_grants: Vec<brewery_worker::source_grants::SourceGrant>,
+    indexed_scratch_root: Option<PathBuf>,
+    backend_weight_download_root: Option<PathBuf>,
+    backend_weight_calibration_root: Option<PathBuf>,
+    #[serde(default)]
     engine_env: BTreeMap<String, String>,
+}
+
+impl Worker {
+    fn token_path(&self) -> Option<&Path> {
+        self.hf_publish
+            .as_ref()
+            .map(|c| c.token_file.as_path())
+            .or_else(|| self.hf_download.as_ref()?.token_file.as_deref())
+    }
+
+    fn protected(&self) -> impl Iterator<Item = &Path> {
+        std::iter::once(self.root.as_path())
+            .chain(self.source_roots.iter().map(PathBuf::as_path))
+            .chain(self.source_grants.iter().map(|grant| grant.path.as_path()))
+            .chain(self.indexed_scratch_root.as_deref())
+            .chain(self.backend_weight_download_root.as_deref())
+            .chain(self.backend_weight_calibration_root.as_deref())
+            .chain(
+                self.hf_publish
+                    .as_ref()
+                    .and_then(|cfg| cfg.scratch_root.as_deref()),
+            )
+    }
+}
+
+fn overlaps(a: &Path, b: &Path) -> bool {
+    let intersects = |b: &Path| a.starts_with(b) || b.starts_with(a);
+    intersects(b) || b.canonicalize().is_ok_and(|real| intersects(&real))
 }
 
 #[derive(Deserialize)]
@@ -70,6 +105,7 @@ impl Store {
     pub fn from_config(config: Option<&Value>, dist: &Path) -> Self {
         let mut store = Self {
             local: BTreeMap::new(),
+            local_ids: Default::default(),
             worker_settings: Default::default(),
             enrolled: Default::default(),
             dist: std::path::absolute(dist).unwrap_or_else(|_| dist.to_owned()),
@@ -123,6 +159,7 @@ impl Store {
         if host["local"] != true || !host["ssh"].is_null() || !host["ssh_config"].is_null() {
             return;
         }
+        self.local_ids.insert(id.into());
         let (Some(worker), Some(config)) = (host["worker"].as_str(), host["config"].as_str())
         else {
             return;
@@ -142,6 +179,45 @@ impl Store {
                 token,
             },
         );
+    }
+
+    /// The local dispatcher runs with the controller UID. Check its selected
+    /// slot against the served directory and every configured local source.
+    pub fn worker_slot_allowed(&self, id: &str) -> bool {
+        if !self.local_ids.contains(id) {
+            return true;
+        }
+        let Some(entry) = self.local.get(id) else {
+            return false;
+        };
+        let Ok(own) = operational::read::<Worker>(&entry.config) else {
+            return false;
+        };
+        let Some(path) = own.token_path() else {
+            return false;
+        };
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        if absolute(path).is_err()
+            || parent.canonicalize().ok().as_deref() != Some(parent)
+            || overlaps(parent, &self.dist)
+            || own.protected().any(|root| overlaps(parent, root))
+        {
+            return false;
+        }
+        self.local
+            .iter()
+            .filter(|(other_id, _)| *other_id != id)
+            .all(|(_, other)| {
+                other.config != entry.config
+                    && other.token.as_deref() != Some(path)
+                    && operational::read::<Worker>(&other.config).is_ok_and(|worker| {
+                        worker.root != own.root
+                            && worker.token_path() != Some(path)
+                            && !worker.protected().any(|root| overlaps(parent, root))
+                    })
+            })
     }
 
     // Both operator-owned configs must opt in to the same path. An SSH

@@ -4452,8 +4452,9 @@ not a Hugging Face token.
    if you publish GGUF files larger than 48 GB. Give absolute paths to a
    trusted Python with `huggingface_hub` and `hf_xet`, and to
    `llama-gguf-split`. On an indexed scratch editor, set `hf_publish` in
-  the editor generation's worker config. For local scratch on the same
-  machine, set `hf_publish.scratch_root` to the private controller scratch
+   the editor generation's worker config. The editor and its normal worker
+   must use the same credential file. For local scratch on the same
+   machine, set `hf_publish.scratch_root` to the private controller scratch
    directory. Do not add that directory to `source_roots`. The built-in
    download lane does not publish. Use a Library path on a worker that
    has publication enabled.
@@ -4477,12 +4478,14 @@ not a Hugging Face token.
    hash for a single file. For a complete split set, give the tree hash
    and use the first part as the Library path. For indexed SafeTensors,
    give the tree hash. For a scratch conversion, give its exported GGUF
-   hash, not the SafeTensors tree hash.
-5. Wait for the result. A passing runtime check must match the exact hash.
+   hash, not the SafeTensors tree hash. If more than one indexed scratch
+   export has that hash, send the selected conversion's `producer_job_id`.
+5. Wait for the result. A passing runtime check must match the selected
+   GGUF output, its producer, and its hash.
    If there is no pass, the operator can send `override_reason` after
    review. The card and receipt record the override. During publication,
-   the worker creates a private stage, copies files if a hard link crosses
-   a filesystem, and splits a single GGUF above 48 GB. A SafeTensors shard
+   the worker makes private copies of the files and splits a single GGUF
+   above 48 GB. A SafeTensors shard
    above 50 GB must be split before submission. The worker creates the
    model card and independently checks all uploaded files at the returned
    Hub commit. An upload error, verification error, or cancel request does
