@@ -4,6 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     fs::File,
     io::{BufReader, Read, Seek},
     path::Path,
@@ -11,7 +12,7 @@ use std::{
 
 pub fn trace_metadata(path: &Path, attested_shards: usize) -> Result<Value> {
     let file = File::open(path)?;
-    let metadata = read_metadata(file, true)?;
+    let (metadata, _, _) = read_metadata(file, true)?;
     let (arch, variant, template) = (metadata.arch, metadata.variant, metadata.template);
     ensure!(
         arch.as_deref().is_some_and(|a| !a.is_empty()),
@@ -40,13 +41,48 @@ struct Metadata {
     variant: Option<String>,
     template: Option<String>,
     split: (Option<u64>, Option<u64>),
+    split_tensors: Option<u64>,
 }
 
-pub(crate) fn split_metadata(file: File) -> Result<(Option<u64>, Option<u64>)> {
-    Ok(read_metadata(file, false)?.split)
+pub(crate) const MAX_TENSORS: usize = 1_000_000;
+
+pub(crate) struct Shard {
+    pub count: Option<u64>,
+    pub index: Option<u64>,
+    pub total_tensors: Option<u64>,
+    pub tensors: BTreeSet<String>,
 }
 
-fn read_metadata(file: File, trace: bool) -> Result<Metadata> {
+pub(crate) fn shard(file: File) -> Result<Shard> {
+    let (metadata, mut r, (limit, tensor_count)) = read_metadata(file, false)?;
+    ensure!(
+        tensor_count <= MAX_TENSORS as u64,
+        "GGUF tensor count exceeds inspection bounds"
+    );
+    let mut tensors = BTreeSet::new();
+    for _ in 0..tensor_count {
+        let name = read_string(&mut r, limit, 64)?;
+        ensure!(
+            !name.is_empty() && !name.contains('\0') && tensors.insert(name),
+            "invalid or duplicate GGUF tensor name"
+        );
+        let dims = number(&mut r, 4)?;
+        ensure!(
+            (1..=4).contains(&dims),
+            "invalid GGUF tensor dimension count"
+        );
+        // Dimension sizes, type and offset. The native loader validates data.
+        skip(&mut r, limit, 8 * dims + 4 + 8)?;
+    }
+    Ok(Shard {
+        count: metadata.split.0,
+        index: metadata.split.1,
+        total_tensors: metadata.split_tensors,
+        tensors,
+    })
+}
+
+fn read_metadata(file: File, trace: bool) -> Result<(Metadata, BufReader<File>, (u64, u64))> {
     let limit = file.metadata()?.len().min(128 << 20);
     let mut r = BufReader::new(file);
     let mut magic = [0; 4];
@@ -55,11 +91,12 @@ fn read_metadata(file: File, trace: bool) -> Result<Metadata> {
         &magic == b"GGUF" && matches!(number(&mut r, 4)?, 2 | 3),
         "unsupported GGUF header"
     );
-    ensure!(number(&mut r, 8)? > 0, "GGUF contains no tensors");
+    let tensors = number(&mut r, 8)?;
     let count = number(&mut r, 8)?;
     ensure!(count < 65536, "too many GGUF metadata fields");
     let (mut arch, mut variant, mut template, mut split_count, mut split_index) =
         (None, None, None, None, None);
+    let mut split_tensors = None;
     for _ in 0..count {
         let key = read_string(&mut r, limit, 4096)?;
         let ty = number(&mut r, 4)?;
@@ -92,6 +129,19 @@ fn read_metadata(file: File, trace: bool) -> Result<Metadata> {
                 ensure!(dst.is_none(), "duplicate {key}");
                 *dst = Some(number(&mut r, width)?);
             }
+            "split.tensors.count" => {
+                // llama-gguf-split writes this as int32.
+                ensure!(
+                    ty == 5 && split_tensors.is_none(),
+                    "invalid or duplicate {key} metadata"
+                );
+                let total = number(&mut r, 4)?;
+                ensure!(
+                    (1..=MAX_TENSORS as u64).contains(&total),
+                    "invalid GGUF split tensor count"
+                );
+                split_tensors = Some(total);
+            }
             _ if ty == 9 => {
                 let member = number(&mut r, 4)?;
                 let size = number(&mut r, 8)?;
@@ -122,12 +172,24 @@ fn read_metadata(file: File, trace: bool) -> Result<Metadata> {
             "GGUF metadata exceeds inspection bounds"
         );
     }
-    Ok(Metadata {
-        arch,
-        variant,
-        template,
-        split: (split_count, split_index),
-    })
+    ensure!(
+        tensors > 0
+            || (split_count.is_some_and(|count| count > 1)
+                && split_index == Some(0)
+                && split_tensors.is_some()),
+        "GGUF contains no tensors"
+    );
+    Ok((
+        Metadata {
+            arch,
+            variant,
+            template,
+            split: (split_count, split_index),
+            split_tensors,
+        },
+        r,
+        (limit, tensors),
+    ))
 }
 
 pub(crate) fn scalar_width(ty: u64) -> Result<u64> {

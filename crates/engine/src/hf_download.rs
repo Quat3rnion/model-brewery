@@ -114,9 +114,105 @@ pub(super) fn page<T: DeserializeOwned>(
             Ok(url.into())
         })
         .transpose()?;
-    let body = decode_limited(response.body_mut().as_reader(), METADATA_LIMIT)
-        .map_err(|_| anyhow::anyhow!("invalid or oversized Hub metadata"))?;
+    let body = metadata_body(&mut response)?;
     Ok((body, next))
+}
+
+fn metadata_body<T: DeserializeOwned>(
+    response: &mut ureq::http::Response<ureq::Body>,
+) -> Result<T> {
+    decode_limited(response.body_mut().as_reader(), METADATA_LIMIT)
+        .map_err(|_| anyhow::anyhow!("invalid or oversized Hub metadata"))
+}
+
+impl Row {
+    fn file(self) -> Result<(String, Expected)> {
+        ensure!(
+            self.kind == "file" && is_commit(&self.oid),
+            "Hub tree lacks a Git blob identity"
+        );
+        let lfs = self
+            .lfs
+            .map(|lfs| -> Result<String> {
+                ensure!(
+                    is_digest(&lfs.oid) && lfs.size == self.size,
+                    "invalid Hub LFS identity or size"
+                );
+                Ok(lfs.oid)
+            })
+            .transpose()?;
+        ensure!(
+            self.xet
+                .as_deref()
+                .is_none_or(|hash| is_digest(hash) && lfs.is_some()),
+            "invalid Hub Xet hash or missing independent LFS checksum"
+        );
+        Ok((
+            self.path,
+            Expected {
+                bytes: self.size,
+                blob: self.oid,
+                lfs,
+                xet: self.xet,
+            },
+        ))
+    }
+}
+
+/// The Hub accepts up to 1,000 paths; smaller batches also bound the response
+/// size. Each batch must return exactly its requested files at the commit.
+pub(super) fn committed_paths(
+    client: &ureq::Agent,
+    endpoint: &str,
+    repo: &str,
+    commit: &str,
+    token: &str,
+    paths: &[&str],
+) -> Result<BTreeMap<String, Expected>> {
+    ensure!(is_commit(commit), "invalid publication commit");
+    let mut bearer = ureq::http::HeaderValue::from_str(&format!("Bearer {token}"))
+        .map_err(|_| anyhow::anyhow!("invalid Hub credential"))?;
+    bearer.set_sensitive(true);
+    let url = format!("{endpoint}/api/models/{repo}/paths-info/{commit}");
+    let mut files = BTreeMap::new();
+    for batch in paths.chunks(256) {
+        let mut pending: BTreeSet<_> = batch.iter().copied().collect();
+        ensure!(
+            pending.len() == batch.len() && pending.iter().all(|name| safe_tree_path(name)),
+            "invalid publication verification paths"
+        );
+        let mut response = client
+            .post(&url)
+            .header("Authorization", bearer.clone())
+            .send_form(
+                batch
+                    .iter()
+                    .map(|name| ("paths", *name))
+                    .chain([("expand", "false")]),
+            )
+            .map_err(|_| anyhow::anyhow!("Hub path metadata request failed"))?;
+        ensure!(
+            response.status() == 200,
+            "unexpected Hub path metadata status"
+        );
+        let rows: Vec<Row> = metadata_body(&mut response)?;
+        for row in rows {
+            ensure!(
+                pending.remove(row.path.as_str()),
+                "unexpected or duplicate Hub verification path"
+            );
+            let (path, file) = row.file()?;
+            ensure!(
+                files.insert(path, file).is_none(),
+                "duplicate Hub verification path"
+            );
+        }
+        ensure!(
+            pending.is_empty(),
+            "published commit is missing a staged file"
+        );
+    }
+    Ok(files)
 }
 
 pub(super) fn metadata_client() -> ureq::Agent {
@@ -132,7 +228,6 @@ pub(super) fn inventory(
     origin: String,
     spec: &Spec,
     token: Option<&str>,
-    published_paths: Option<&BTreeSet<&str>>,
     fixture_xet_cas_port: Option<u16>,
 ) -> Result<Inventory> {
     let client = metadata_client();
@@ -142,11 +237,10 @@ pub(super) fn inventory(
     ensure!(
         info.id.eq_ignore_ascii_case(&spec.repo_id)
             && is_commit(&info.sha)
-            && (published_paths.is_some()
-                || (!info.private
-                    && (info.gated == false
-                        || (token.is_some()
-                            && matches!(info.gated.as_str(), Some("auto" | "manual"))))))
+            && (!info.private
+                && (info.gated == false
+                    || (token.is_some()
+                        && matches!(info.gated.as_str(), Some("auto" | "manual")))))
             && (!is_commit(&spec.revision) || spec.revision == info.sha),
         "Hub did not identify an accessible immutable public model"
     );
@@ -162,13 +256,8 @@ pub(super) fn inventory(
     };
     let mut listed = BTreeSet::new();
     for _ in 0..32 {
-        let (rows, next): (Vec<Value>, _) = page(&client, &url, token)?;
+        let (rows, next): (Vec<Row>, _) = page(&client, &url, token)?;
         for row in rows {
-            let path = row["path"].as_str();
-            if published_paths.is_some_and(|paths| path.is_none_or(|name| !paths.contains(name))) {
-                continue;
-            }
-            let row: Row = serde_json::from_value(row).context("invalid Hub tree entry")?;
             if let Some(name) = &spec.filename {
                 if &row.path != name {
                     continue;
@@ -183,35 +272,8 @@ pub(super) fn inventory(
             if row.kind == "directory" {
                 continue;
             }
-            ensure!(
-                row.kind == "file" && is_commit(&row.oid),
-                "Hub tree lacks a Git blob identity"
-            );
-            let lfs = row
-                .lfs
-                .map(|lfs| -> Result<String> {
-                    ensure!(
-                        is_digest(&lfs.oid) && lfs.size == row.size,
-                        "invalid Hub LFS identity or size"
-                    );
-                    Ok(lfs.oid)
-                })
-                .transpose()?;
-            ensure!(
-                row.xet
-                    .as_deref()
-                    .is_none_or(|hash| is_digest(hash) && lfs.is_some()),
-                "invalid Hub Xet hash or missing independent LFS checksum"
-            );
-            inventory.files.insert(
-                row.path,
-                Expected {
-                    bytes: row.size,
-                    blob: row.oid,
-                    lfs,
-                    xet: row.xet,
-                },
-            );
+            let (path, file) = row.file()?;
+            inventory.files.insert(path, file);
         }
         match next {
             None => {
@@ -796,7 +858,6 @@ pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
         cfg.endpoint(),
         &spec,
         token.as_deref(),
-        None,
         cfg.fixture_xet_cas_port,
     )?;
     step.finish();

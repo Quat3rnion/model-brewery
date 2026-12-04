@@ -1,7 +1,7 @@
 //! Stage a pinned artifact, commit to a fixed Hub origin, then check that commit.
 use crate::{
     Job,
-    hf_download::{ModelInfo, auth, inventory, metadata_client, page},
+    hf_download::{ModelInfo, auth, committed_paths, metadata_client, page},
     progress::Progress,
 };
 use anyhow::{Context, Result, ensure};
@@ -9,7 +9,7 @@ use brewery_worker::{
     Entry, available,
     hf_download::{
         FILE_LIMIT, FileIdentity, MAX_FILES, PUBLISH, PublishConfig, PublishSpec, SPLIT_THRESHOLD,
-        Spec, is_commit, safe_tree_path, split_gguf,
+        is_commit, safe_tree_path, split_gguf,
     },
     tree_digest,
     weight_source::open_regular_linked,
@@ -149,22 +149,43 @@ fn private_copy(mut input: File, to: &Path, expected: u64, reserve: u64) -> Resu
     Ok(())
 }
 
-fn check_gguf_set(root: &Path, names: &[String]) -> Result<()> {
+fn check_gguf_set(root: &Path, names: &[String]) -> Result<BTreeSet<String>> {
+    let mut tensors = BTreeSet::new();
+    let mut total = None;
     for (i, name) in names.iter().enumerate() {
-        let (count, index) = crate::gguf::split_metadata(open_regular_linked(&root.join(name))?)?;
+        let shard = crate::gguf::shard(open_regular_linked(&root.join(name))?)?;
         if names.len() == 1 {
             ensure!(
-                split_gguf(name).is_none() && count.unwrap_or(1) == 1 && index.unwrap_or(0) == 0,
+                split_gguf(name).is_none()
+                    && shard.count.unwrap_or(1) == 1
+                    && shard.index.unwrap_or(0) == 0,
                 "GGUF split metadata indicates a missing or misnamed shard"
             );
         } else {
             ensure!(
-                count == Some(names.len() as u64) && index == Some(i as u64),
+                shard.count == Some(names.len() as u64) && shard.index == Some(i as u64),
                 "GGUF split metadata disagrees with staged shards"
+            );
+            let reported = shard
+                .total_tensors
+                .context("missing GGUF split tensor count")?;
+            ensure!(
+                *total.get_or_insert(reported) == reported,
+                "GGUF split tensor counts disagree"
+            );
+        }
+        for name in shard.tensors {
+            ensure!(
+                tensors.len() < crate::gguf::MAX_TENSORS && tensors.insert(name),
+                "duplicate GGUF tensor across split shards or too many tensors"
             );
         }
     }
-    Ok(())
+    ensure!(
+        total.is_none_or(|total| total == tensors.len() as u64),
+        "GGUF split tensor inventory is incomplete"
+    );
+    Ok(tensors)
 }
 
 fn card(spec: &PublishSpec, kind: &str) -> String {
@@ -176,7 +197,9 @@ fn card(spec: &PublishSpec, kind: &str) -> String {
     let mut card = format!(
         "---\nlibrary_name: {library}\n---\n\n# {}\n\nPublished with Model Brewery. This artifact is not release-qualified.\n\
          \nSource SHA-256: `{}`\n\n## Provenance\n\n```json\n{}\n```\n",
-        spec.repo_id, spec.source_sha256, spec.provenance.as_ref().unwrap_or(&Value::Null),
+        spec.repo_id,
+        spec.source_sha256,
+        spec.provenance.as_ref().unwrap_or(&Value::Null),
     );
     if let Some(check) = &spec.runtime_check {
         card.push_str(&format!(
@@ -199,7 +222,7 @@ fn split(
     output: &Path,
     size: u64,
     reserve: u64,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let exe = cfg
         .gguf_split
         .as_ref()
@@ -232,7 +255,7 @@ fn split(
                 .all(|(i, name)| { split_gguf(name) == Some((prefix, i + 1, names.len())) }),
         "llama-gguf-split did not produce a complete set"
     );
-    check_gguf_set(dir, &names)
+    Ok(names)
 }
 
 pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
@@ -314,22 +337,26 @@ pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
         source_sha256 == spec.source_sha256,
         "source SHA-256 does not match publication pin"
     );
-    if input.kind == "gguf" {
-        check_gguf_set(&pinned, &names)?;
-    }
+    let original_tensors = (input.kind == "gguf")
+        .then(|| check_gguf_set(&pinned, &names))
+        .transpose()?;
     let was_split = source.len() == 1 && input.kind == "gguf" && source[0].bytes > threshold;
     if was_split {
         fs::create_dir(&stage)?;
-        split(
+        let names = split(
             &cfg,
             &pinned.join(&source[0].path),
             &stage.join(input.path.file_stem().context("invalid GGUF name")?),
             source[0].bytes,
             reserve,
         )?;
+        ensure!(
+            Some(check_gguf_set(&stage, &names)?) == original_tensors,
+            "GGUF split tensor inventory differs from the original"
+        );
         fs::remove_dir_all(&pinned)?;
         expected.clear();
-        for name in tree(&stage, false)? {
+        for name in names {
             expected.insert(name.clone(), identity(&stage, &name)?);
         }
     } else {
@@ -346,6 +373,7 @@ pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
     }
     fs::write(stage.join("README.md"), card(&spec, &input.kind))?;
     expected.insert("README.md".into(), identity(&stage, "README.md")?);
+    ensure!(expected.len() <= MAX_FILES, "too many files in publication");
     let mut published_bytes = 0u64;
     for file in expected.values() {
         published_bytes = published_bytes
@@ -418,21 +446,17 @@ pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
     );
     upload.finish();
     let mut verify = pg.start("hf_publish_verify", "files", Some(expected.len() as u64));
-    let remote = inventory(
-        endpoint,
-        &Spec {
-            repo_id: spec.repo_id.clone(),
-            revision: commit.into(),
-            filename: None,
-        },
-        Some(&token),
-        Some(&expected.keys().map(String::as_str).collect::<BTreeSet<_>>()),
-        None,
+    let remote = committed_paths(
+        &client,
+        &endpoint,
+        &spec.repo_id,
+        commit,
+        &token,
+        &expected.keys().map(String::as_str).collect::<Vec<_>>(),
     )?;
     let mut files = Vec::with_capacity(expected.len());
     for (name, file) in expected {
         let remote = remote
-            .files
             .get(&name)
             .context("published commit is missing a staged file")?;
         let weights = name.ends_with(".gguf") || name.ends_with(".safetensors");

@@ -28,19 +28,48 @@ fn digest(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
 }
 
-fn tiny_gguf(split: Option<(u16, u16)>) -> Vec<u8> {
+fn real_split_fixture() -> (Vec<u8>, Vec<u8>) {
+    // Generated on Frame with llama-gguf-split 72a780e6a (build 12974):
+    // --split --no-tensor-first-split tiny.gguf tiny
+    let first = include_bytes!("fixtures/hf-publish/tiny-00001-of-00002.gguf");
+    let second = include_bytes!("fixtures/hf-publish/tiny-00002-of-00002.gguf");
+    assert_eq!(
+        digest(first),
+        "d1214446e7a72947fc3164a760d427be2934b58c8e70fc2b5974d8a5a228e749"
+    );
+    assert_eq!(
+        digest(second),
+        "77bb1ff59c3e4271506b3feb220d3c8d7974aa40e56002ab54e635e311230c92"
+    );
+    (first.to_vec(), second.to_vec())
+}
+
+fn tiny_gguf(split: Option<(u16, u16, u32)>, tensors: &[&str]) -> Vec<u8> {
     let mut bytes = b"GGUF".to_vec();
     bytes.extend(3u32.to_le_bytes());
-    bytes.extend(1u64.to_le_bytes());
-    bytes.extend(if split.is_some() { 2u64 } else { 0 }.to_le_bytes());
-    if let Some((index, count)) = split {
+    bytes.extend((tensors.len() as u64).to_le_bytes());
+    bytes.extend(if split.is_some() { 3u64 } else { 0 }.to_le_bytes());
+    if let Some((index, count, total)) = split {
         for (key, value) in [("split.no", index), ("split.count", count)] {
             bytes.extend((key.len() as u64).to_le_bytes());
             bytes.extend(key.as_bytes());
             bytes.extend(2u32.to_le_bytes());
             bytes.extend(value.to_le_bytes());
         }
+        bytes.extend(19u64.to_le_bytes());
+        bytes.extend(b"split.tensors.count");
+        bytes.extend(5u32.to_le_bytes());
+        bytes.extend(total.to_le_bytes());
     }
+    for (i, name) in tensors.iter().enumerate() {
+        bytes.extend((name.len() as u64).to_le_bytes());
+        bytes.extend(name.as_bytes());
+        bytes.extend(1u32.to_le_bytes());
+        bytes.extend(1u64.to_le_bytes());
+        bytes.extend(0u32.to_le_bytes());
+        bytes.extend((i as u64 * 32).to_le_bytes());
+    }
+    bytes.resize(bytes.len().next_multiple_of(32) + tensors.len() * 32, 0);
     bytes
 }
 
@@ -52,6 +81,13 @@ enum Case {
     BadSplit,
     HiddenSplit,
     RemoteMismatch,
+    ManyRemotePages,
+    DuplicateTensor,
+    WrongTensorTotal,
+    MissingTensor,
+    SubstitutedTensor,
+    MetadataOnly,
+    FileLimit,
 }
 
 #[test]
@@ -84,13 +120,60 @@ fn remote_lfs_mismatch_cannot_return_success() {
     publish(Case::RemoteMismatch);
 }
 
+#[test]
+fn publication_checks_staged_paths_without_paging_through_unrelated_files() {
+    publish(Case::ManyRemotePages);
+}
+
+#[test]
+fn split_publication_checks_the_combined_tensor_inventory() {
+    for case in [
+        Case::DuplicateTensor,
+        Case::WrongTensorTotal,
+        Case::MissingTensor,
+        Case::SubstitutedTensor,
+    ] {
+        publish(case);
+    }
+}
+
+#[test]
+fn accepts_real_llama_split_with_a_metadata_only_first_shard() {
+    publish(Case::MetadataOnly);
+}
+
+#[test]
+fn generated_readme_counts_toward_the_publication_file_limit() {
+    publish(Case::FileLimit);
+}
+
 fn publish(case: Case) {
     let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let dir = tmp.path();
-    let input = dir.join("weights.gguf");
-    let original = tiny_gguf(matches!(case, Case::HiddenSplit).then_some((0, 2)));
-    fs::write(&input, &original).unwrap();
-    let sha = digest(&original);
+    let tree = matches!(case, Case::FileLimit);
+    let input = dir.join(if tree { "snapshot" } else { "weights.gguf" });
+    let original = tiny_gguf(
+        matches!(case, Case::HiddenSplit).then_some((0, 2, 2)),
+        &["weight.a", "weight.b"],
+    );
+    let sha = if tree {
+        fs::create_dir(&input).unwrap();
+        let entries: Vec<_> = (0..4096)
+            .map(|i| {
+                let path = format!("part-{i:04}.safetensors");
+                fs::write(input.join(&path), b"x").unwrap();
+                brewery_worker::Entry {
+                    path,
+                    bytes: 1,
+                    sha256: digest(b"x"),
+                }
+            })
+            .collect();
+        brewery_worker::tree_digest(&entries)
+    } else {
+        fs::write(&input, &original).unwrap();
+        digest(&original)
+    };
     let state = dir.join("work");
     fs::create_dir(&state).unwrap();
     let key = dir.join("secret");
@@ -99,11 +182,39 @@ fn publish(case: Case) {
     let key = key.join("hub-token");
     fs::write(&key, TOKEN).unwrap();
     fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
-    let a = tiny_gguf(Some((0, 2)));
-    let b = tiny_gguf(Some((
-        if matches!(case, Case::BadSplit) { 0 } else { 1 },
-        2,
-    )));
+    let (a, b) = if matches!(case, Case::MetadataOnly) {
+        real_split_fixture()
+    } else {
+        let a = tiny_gguf(
+            Some((
+                0,
+                2,
+                if matches!(case, Case::MissingTensor) {
+                    3
+                } else {
+                    2
+                },
+            )),
+            &["weight.a"],
+        );
+        let names: &[&str] = match case {
+            Case::DuplicateTensor => &["weight.a"],
+            Case::SubstitutedTensor => &["weight.c"],
+            _ => &["weight.b"],
+        };
+        let total = if matches!(case, Case::WrongTensorTotal | Case::MissingTensor) {
+            3
+        } else {
+            2
+        };
+        (
+            a,
+            tiny_gguf(
+                Some((if matches!(case, Case::BadSplit) { 0 } else { 1 }, 2, total)),
+                names,
+            ),
+        )
+    };
     fs::write(dir.join("one"), &a).unwrap();
     fs::write(dir.join("two"), &b).unwrap();
     let splitter = fixture_script(
@@ -153,14 +264,39 @@ exec(sys.argv[4])
     if matches!(case, Case::Mutation) {
         fs::write(dir.join("weights.mutate"), "").unwrap();
     }
-    let split = matches!(case, Case::Retry | Case::BadSplit);
+    let split = matches!(
+        case,
+        Case::Retry
+            | Case::BadSplit
+            | Case::DuplicateTensor
+            | Case::WrongTensorTotal
+            | Case::MissingTensor
+            | Case::SubstitutedTensor
+            | Case::MetadataOnly
+    );
+    let invalid = matches!(
+        case,
+        Case::BadSplit
+            | Case::HiddenSplit
+            | Case::DuplicateTensor
+            | Case::WrongTensorTotal
+            | Case::MissingTensor
+            | Case::SubstitutedTensor
+            | Case::FileLimit
+    );
     let hub = Server::http("127.0.0.1:0").unwrap();
     let port = hub.server_addr().to_ip().unwrap().port();
     let expected = original.clone();
     let server = thread::spawn(move || {
         let mut uploaded = BTreeMap::<String, Vec<u8>>::new();
         let mut uploads = 0;
-        for _ in 0..(if matches!(case, Case::Retry) { 5 } else { 4 }) {
+        for _ in 0..(if matches!(case, Case::ManyRemotePages) {
+            40
+        } else if matches!(case, Case::Retry) {
+            5
+        } else {
+            4
+        }) {
             let Some(mut request) = hub.recv_timeout(Duration::from_secs(3)).unwrap() else {
                 break;
             };
@@ -174,7 +310,8 @@ exec(sys.argv[4])
                     .as_str(),
                 format!("Bearer {TOKEN}")
             );
-            let response = match request.url() {
+            let route = request.url().to_owned();
+            let response = match route.as_str() {
                 "/api/models/org/published/revision/main" => Response::from_string(
                     json!({"id":"org/published","sha":HEAD,"private":true,"gated":false})
                         .to_string(),
@@ -197,35 +334,54 @@ exec(sys.argv[4])
                             .to_string(),
                     )
                 }
-                url if url
-                    == format!(
-                        "/api/models/org/published/tree/{COMMIT}?recursive=true&expand=false"
-                    ) =>
+                url if url.starts_with(&format!("/api/models/org/published/tree/{COMMIT}?"))
+                    || url == format!("/api/models/org/published/paths-info/{COMMIT}") =>
                 {
-                    let mut rows: Vec<_> = uploaded.iter().map(|(path,data)| {
+                    let scoped = url.contains("/paths-info/");
+                    let page: u32 = url
+                        .split("cursor=")
+                        .nth(1)
+                        .and_then(|p| p.parse().ok())
+                        .unwrap_or(0);
+                    if scoped {
+                        assert_eq!(request.method(), &tiny_http::Method::Post);
+                        let mut body = String::new();
+                        request.as_reader().read_to_string(&mut body).unwrap();
+                        let paths: Vec<_> = url::form_urlencoded::parse(body.as_bytes())
+                            .filter_map(|(k, v)| (k == "paths").then(|| v.into_owned()))
+                            .collect();
+                        assert_eq!(paths, uploaded.keys().cloned().collect::<Vec<_>>());
+                    }
+                    let mut rows: Vec<_> = uploaded.iter().filter(|_| page == 0).map(|(path,data)| {
                         let mut sha = Sha1::new();
                         sha.update(format!("blob {}\0",data.len()));
                         sha.update(data);
                         let mut row = json!({"type":"file","path":path,"size":data.len(),"oid":format!("{:x}",sha.finalize())});
-                        if path.ends_with(".gguf") {
+                        if path.ends_with(".gguf") || path.ends_with(".safetensors") {
                             let oid = if matches!(case, Case::RemoteMismatch) {"f".repeat(64)} else {digest(data)};
                             row["lfs"] = json!({"oid":oid,"size":data.len()});
                         }
                         row
                     }).collect();
-                    if matches!(case, Case::Unrelated) {
+                    if !scoped && matches!(case, Case::Unrelated | Case::ManyRemotePages) {
                         rows.push(
                             json!({"type":"file","path":"café.txt","size":1,"oid":"0".repeat(40)}),
                         );
                     }
-                    Response::from_string(json!(rows).to_string())
+                    let mut response = Response::from_string(json!(rows).to_string());
+                    if !scoped && matches!(case, Case::ManyRemotePages) && page < 35 {
+                        response.add_header(tiny_http::Header::from_bytes("Link", format!(
+                            "<http://127.0.0.1:{port}/api/models/org/published/tree/{COMMIT}?cursor={}>; rel=\"next\"", page+1
+                        )).unwrap());
+                    }
+                    response
                 }
                 other => panic!("unexpected route {other}"),
             };
             request.respond(response).unwrap();
         }
-        if matches!(case, Case::BadSplit | Case::HiddenSplit) {
-            assert_eq!(uploads, 0, "invalid split reached commit");
+        if invalid {
+            assert_eq!(uploads, 0, "invalid publication reached commit");
         } else {
             assert_eq!(uploads, if matches!(case, Case::Retry) { 2 } else { 1 });
             if split {
@@ -252,7 +408,7 @@ exec(sys.argv[4])
     fs::write(
         &policy,
         json!([{
-        "python":python,"gguf_split":splitter,"token_file":key,"max_bytes":1024,
+        "python":python,"gguf_split":splitter,"token_file":key,"max_bytes":8192,
         "fixture_port":port,"fixture_split_bytes":if split {10} else {1024}
     },0])
         .to_string(),
@@ -272,7 +428,7 @@ exec(sys.argv[4])
         .write_all(
             json!({
                 "kind":"publish_hf",
-                "inputs":[{"id":"demo","kind":"gguf","path":input,"host":"frame"}],
+                "inputs":[{"id":"demo","kind":if tree {"hf"} else {"gguf"},"path":input,"host":"frame"}],
                 "options":{"repo_id":"org/published","source_sha256":sha,
                     "operator":"fixture", "override_reason":"Synthetic smoke test"}
             })
@@ -281,17 +437,17 @@ exec(sys.argv[4])
         )
         .unwrap();
     let out = cmd.wait_with_output().unwrap();
-    if matches!(
-        case,
-        Case::BadSplit | Case::HiddenSplit | Case::RemoteMismatch
-    ) {
+    if invalid || matches!(case, Case::RemoteMismatch) {
+        server.join().unwrap();
         assert!(
             !out.status.success(),
             "invalid publication returned success: {:?}",
             out.stdout
         );
         assert!(out.stdout.is_empty());
-        server.join().unwrap();
+        if matches!(case, Case::FileLimit) {
+            assert!(String::from_utf8_lossy(&out.stderr).contains("too many files"));
+        }
         return;
     }
     assert!(
