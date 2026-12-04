@@ -274,6 +274,12 @@ pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
         std::env::var_os("BREWERY_HF_PUBLISH_CONFIG").context("publication is not configured")?;
     let (cfg, reserve): (PublishConfig, u64) = brewery_worker::load(Path::new(&policy))?;
     cfg.validate()?;
+    // A remote settings RPC can outlive the controller's deadline. Do not
+    // let it change the slot once this engine starts staging the artifact.
+    let slot = brewery_worker::private_file::PrivateFile::open(&cfg.token_file)
+        .context("Hugging Face credential storage unavailable")?;
+    slot.pin_for_publication()
+        .context("Hugging Face credential slot is busy")?;
     let threshold = cfg.fixture_split_bytes.unwrap_or(SPLIT_THRESHOLD);
     let home = tempfile::tempdir_in(cwd)?;
     let stage = home.path().join("upload");
@@ -392,10 +398,6 @@ pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
     }
     phase.finish();
     let endpoint = cfg.endpoint();
-    let slot = brewery_worker::private_file::PrivateFile::open(&cfg.token_file)
-        .context("Hugging Face credential storage unavailable")?;
-    slot.pin_for_publication()
-        .context("Hugging Face credential slot is busy")?;
     ensure!(
         unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } == 0,
         "cannot protect Hub credential process"

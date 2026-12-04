@@ -52,6 +52,8 @@ jobs:
             removing_token_reaches_indexed_publication_executor \
             indexed_publication_cannot_commit_with_a_token_being_removed \
             timed_out_ssh_delete_cannot_remove_the_token_read_by_an_active_upload \
+            timed_out_ssh_delete_cannot_remove_the_token_during_staging \
+            timed_out_ssh_delete_cannot_remove_a_replacement_token \
             download_only_ssh_settings_do_not_require_a_token_slot_on_the_editor \
             worker_managed_token_cannot_be_written_below_web_dist_or_another_source \
             static_token_aliases_are_not_served_and_do_not_block_removal \

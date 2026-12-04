@@ -2964,7 +2964,7 @@ impl Worker {
                         "Hugging Face token storage unavailable"
                     ))?));
                 }
-                if !matches!(request, Status) {
+                if !matches!(request, Status | Generation) {
                     for entry in fs::read_dir(&self.jobs)? {
                         let entry = entry?;
                         if let Some(id) = entry.file_name().to_str().filter(|id| token(id).is_ok())
@@ -2985,7 +2985,13 @@ impl Worker {
                         );
                         private.change(Some(&token))
                     }
-                    Remove => private.change(None),
+                    Remove { generation } => {
+                        ensure!(is_digest(&generation), "invalid credential generation");
+                        private.remove_generation(&generation)
+                    }
+                    Generation => return Ok(json!(private.generation().map_err(|_| {
+                        anyhow::anyhow!("Hugging Face token storage unavailable")
+                    })?)),
                     Slot => unreachable!(),
                 };
                 Ok(json!(result.map_err(|_| anyhow::anyhow!(

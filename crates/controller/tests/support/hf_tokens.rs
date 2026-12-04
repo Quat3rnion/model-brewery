@@ -402,23 +402,46 @@ fn download_only_ssh_settings_do_not_require_a_token_slot_on_the_editor() {
 #[test]
 #[ignore = "requires matching brewery-dispatch and brewery-worker beside the controller binary"]
 fn removing_token_reaches_indexed_publication_executor() {
-    indexed_token_removal(false, false);
+    indexed_token_removal(Removal::Done);
 }
 
 #[test]
 #[ignore = "requires matching brewery-dispatch and brewery-worker beside the controller binary"]
 fn indexed_publication_cannot_commit_with_a_token_being_removed() {
-    indexed_token_removal(true, false);
+    indexed_token_removal(Removal::Pending);
 }
 
 #[test]
 #[ignore = "requires matching real binaries and a loopback sshd"]
 fn timed_out_ssh_delete_cannot_remove_the_token_read_by_an_active_upload() {
-    indexed_token_removal(true, true);
+    indexed_token_removal(Removal::Upload);
 }
 
-fn indexed_token_removal(concurrent: bool, timeout: bool) {
+#[test]
+#[ignore = "requires matching real binaries and a loopback sshd"]
+fn timed_out_ssh_delete_cannot_remove_the_token_during_staging() {
+    indexed_token_removal(Removal::Staging);
+}
+
+#[test]
+#[ignore = "requires matching real binaries and a loopback sshd"]
+fn timed_out_ssh_delete_cannot_remove_a_replacement_token() {
+    indexed_token_removal(Removal::Replaced);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Removal {
+    Done,
+    Pending,
+    Upload,
+    Staging,
+    Replaced,
+}
+
+fn indexed_token_removal(removal: Removal) {
     use sha2::{Digest, Sha256};
+    let concurrent = removal != Removal::Done;
+    let timeout = matches!(removal, Removal::Upload | Removal::Staging | Removal::Replaced);
     let bins = std::path::Path::new(env!("CARGO_BIN_EXE_brewery"))
         .parent()
         .unwrap();
@@ -529,6 +552,40 @@ fn indexed_token_removal(concurrent: bool, timeout: bool) {
                      "changed_tensors":0,"changed_bytes":0,"delta_bytes":0,"delta_sha256":pin}
         }}}
     }).to_string()).unwrap();
+    let (pin, producer) = if removal == Removal::Staging {
+        let producer = "22222222-2222-4222-8222-222222222222";
+        let verify = "33333333-3333-4333-8333-333333333333";
+        let gguf = include_bytes!("../../../engine/tests/fixtures/hf-publish/merged.gguf");
+        let pin = format!("{:x}", Sha256::digest(gguf));
+        let work = app.path(&format!("editor-state/jobs/{producer}/work"));
+        fs::create_dir_all(&work).unwrap();
+        let output = work.join("converted.gguf");
+        fs::write(&output, gguf).unwrap();
+        let artifact = json!({"kind":"gguf","sha256":pin,"path":output,"bytes":gguf.len()});
+        fs::write(work.parent().unwrap().join("state.json"), json!({
+            "job":{"kind":"convert","inputs":[{"id":scratch,"kind":"hf","host":"alpha","path":snapshot,
+                "indexed_scratch_gguf_source":entry.sha256}]},
+            "action":"start","cancel":false,"inputs":{},"pins":[],
+            "reply":{"state":"succeeded","progress":"fixture","result":{
+                "artifact":artifact,"file_verification":{"status":"passed"}
+            }}
+        }).to_string()).unwrap();
+        let db = rusqlite::Connection::open(app.path("state/controller.db")).unwrap();
+        db.execute("INSERT INTO jobs(id,state,body,envelope,result) VALUES (?1,'succeeded',?2,'{}',?3)",
+            (producer, json!({"kind":"convert","cancel_requested":false}).to_string(),
+            json!({"artifact":artifact}).to_string())).unwrap();
+        db.execute("INSERT INTO jobs(id,state,body,envelope) VALUES (?1,'succeeded',?2,?3)",
+            (verify, json!({"kind":"verify","cancel_requested":false}).to_string(),
+            json!({"inputs":[{"id":scratch},{"id":"output"}]}).to_string())).unwrap();
+        db.execute("INSERT INTO conversions(id,state,current_job,body) VALUES (?1,'succeeded',?2,?3)",
+            (producer, verify, json!({"id":producer,"host":"alpha","state":"succeeded","stage":"verify",
+                "job_ids":{"convert":producer,"verify":verify},"input_ids":[scratch],"options":{},
+                "cancel_requested":false,"created_at":1,"updated_at":1,"indexed_editor":generation
+            }).to_string())).unwrap();
+        (pin, Some(producer))
+    } else {
+        (pin, None)
+    };
     let editor_config = app.path(&format!("state/remote-edit/{generation}/dispatch.json"));
     fs::create_dir(editor_config.parent().unwrap()).unwrap();
     fs::write(editor_config, dispatch(&edit_cfg).to_string()).unwrap();
@@ -565,8 +622,11 @@ j=json.loads(raw)
 if j.get('op')=='hf_token' and j.get('action')=='remove':
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
     pathlib.Path({ready:?}).touch()
-    while not pathlib.Path({resume:?}).exists():
+    until=time.monotonic()+55
+    while not pathlib.Path({resume:?}).exists() and time.monotonic()<until:
         time.sleep(.01)
+    if not pathlib.Path({resume:?}).exists():
+        sys.exit(1)
     code=subprocess.run([{worker:?}, 'rpc'], input=raw, stdout=subprocess.DEVNULL if {timed_out} else None).returncode
     pathlib.Path({finished:?}).write_text(str(code))
     sys.exit(code)
@@ -586,31 +646,79 @@ sys.exit(subprocess.run([{worker:?}, 'rpc'], input=raw).returncode)
         config["hf_publish"]["python"] = json!(client);
         config["hf_publish"]["fixture_port"] = json!(port);
     }
+    if removal == Removal::Staging {
+        for (suffix, bytes) in [
+            ("00001", include_bytes!("../../../engine/tests/fixtures/hf-publish/tiny-00001-of-00002.gguf").as_slice()),
+            ("00002", include_bytes!("../../../engine/tests/fixtures/hf-publish/tiny-00002-of-00002.gguf").as_slice()),
+        ] {
+            fs::write(app.path(&format!("staged-{suffix}")), bytes).unwrap();
+        }
+        let splitter = app.path("splitter");
+        fs::write(&splitter, r#"#!/bin/sh
+set -eu
+root="${0%/*}"
+touch "$root/staging-ready"
+for i in $(seq 1 500); do
+    if [ -f "$root/resume-staging" ]; then
+        cp "$root/staged-00001" "$5-00001-of-00002.gguf"
+        cp "$root/staged-00002" "$5-00002-of-00002.gguf"
+        exit 0
+    fi
+    sleep .02
+done
+exit 1
+"#).unwrap();
+        fs::set_permissions(&splitter, fs::Permissions::from_mode(0o700)).unwrap();
+        config["hf_publish"]["gguf_split"] = json!(splitter);
+        config["hf_publish"]["fixture_split_bytes"] = json!(128);
+        config["hf_publish"]["max_bytes"] = json!(4096);
+    }
     fs::write(&edit_cfg, config.to_string()).unwrap();
     app.json("GET", LIST, None, 200);
     let publish_headers = format!("{credential}Idempotency-Key: after-removal\r\n");
-    let body = json!({
+    let mut body = json!({
         "model_id":scratch,"source_sha256":pin,"repo_id":"org/fixture","override_reason":"Fixture check"
     });
+    if let Some(producer) = producer {
+        body["producer_job_id"] = json!(producer);
+    }
     if concurrent {
-        let mut removal = app.open_request("DELETE", ALPHA, Some(json!({})), &credential);
+        let mut request = app.open_request("DELETE", ALPHA, Some(json!({})), &credential);
         wait_for(|| app.path("delete-ready").exists().then_some(()));
         if timeout {
-            removal.set_read_timeout(Some(Duration::from_secs(45))).unwrap();
+            request.set_read_timeout(Some(Duration::from_secs(45))).unwrap();
             let mut response = String::new();
-            removal.read_to_string(&mut response).unwrap();
+            request.read_to_string(&mut response).unwrap();
             assert!(response.starts_with("HTTP/1.0 503"), "{response}");
+            if removal == Removal::Replaced {
+                let (status, reply) = app.request("PUT", ALPHA, Some(json!({"token":REPLACEMENT})), &credential);
+                assert_eq!(status, 200, "{reply}");
+                app.touch("resume-delete");
+                wait_for(|| app.path("delete-finished").exists().then_some(()));
+                assert_eq!(fs::read_to_string(base.join("token")).ok().as_deref(), Some(REPLACEMENT),
+                    "late remote DELETE removed the replacement token");
+                return;
+            }
             let (code, reply) = app.request("POST", "/api/admin/hf-publish", Some(body), &publish_headers);
             assert_eq!(code, 201, "{reply}");
             let reply: Value = serde_json::from_str(&reply).unwrap();
-            wait_for(|| app.path("upload-ready").exists().then_some(()));
+            let marker = if removal == Removal::Staging { "staging-ready" } else { "upload-ready" };
+            wait_for(|| {
+                if app.path(marker).exists() {
+                    return Some(());
+                }
+                let detail = app.detail(id(&reply));
+                assert_ne!(detail["state"], "failed", "{detail}");
+                None
+            });
             app.touch("resume-delete");
             wait_for(|| app.path("delete-finished").exists().then_some(()));
             let token_survived = base.join("token").exists();
+            app.touch("resume-staging");
             app.touch("resume-upload");
-            let done = app.await_job(reply["id"].as_str().unwrap(), |job| job["state"] == "succeeded");
+            assert!(token_survived, "late remote DELETE removed the token at {marker}");
+            let done = app.await_job(id(&reply), |job| matches!(job["state"].as_str(), Some("succeeded" | "failed")));
             assert_eq!(done["result"]["verified"], true);
-            assert!(token_survived, "late remote DELETE removed the token during upload");
             return;
         }
         let (code, reply) = app.request(
@@ -629,7 +737,7 @@ sys.exit(subprocess.run([{worker:?}, 'rpc'], input=raw).returncode)
             }
             app.touch("resume-delete");
             let mut response = String::new();
-            removal.read_to_string(&mut response).unwrap();
+            request.read_to_string(&mut response).unwrap();
             app.touch("resume-upload");
             let terminal = app.await_job(id, |job| {
                 matches!(job["state"].as_str(), Some("succeeded" | "failed"))
@@ -646,7 +754,7 @@ sys.exit(subprocess.run([{worker:?}, 'rpc'], input=raw).returncode)
             app.touch("resume-upload");
             assert_eq!(code, 409, "{reply}");
             let mut response = String::new();
-            removal.read_to_string(&mut response).unwrap();
+            request.read_to_string(&mut response).unwrap();
             assert!(response.starts_with("HTTP/1.0 200"), "{response}");
             assert!(!app.path("committed").exists());
         }
@@ -718,7 +826,7 @@ if sys.argv[1:]==['serve']:
                 data=bytes.fromhex(data)
                 row=dict(type='file',path=name,size=len(data),
                     oid=hashlib.sha1(('blob %d\0'%len(data)).encode()+data).hexdigest())
-                if name.endswith('.safetensors'):
+                if name.endswith(('.safetensors', '.gguf')):
                     row['lfs']=dict(oid=hashlib.sha256(data).hexdigest(),size=len(data))
                 rows.append(row)
             (root/'rows').write_text(json.dumps(rows))

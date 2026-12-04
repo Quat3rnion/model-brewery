@@ -60,6 +60,18 @@ impl Dispatcher {
         self.call_hf_token(host, None, request).await
     }
 
+    pub async fn remove_hf_token(&self, host: &str) -> Result<bool, Error> {
+        use brewery_worker::hf_download::TokenRequest::{Generation, Remove};
+        let generation: Option<String> = self.call_hf_token(host, None, Generation).await?;
+        match generation {
+            Some(generation) if brewery_worker::is_digest(&generation) => {
+                self.hf_token(host, Remove { generation }).await
+            }
+            Some(_) => Err("worker credential generation unavailable".into()),
+            None => Ok(false),
+        }
+    }
+
     pub async fn shared_hf_token_slot(
         &self,
         host: &str,

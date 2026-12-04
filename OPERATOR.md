@@ -4467,7 +4467,9 @@ not a Hugging Face token.
    `PUT /api/settings/{host}/hf-token` with `{"token":...}` to set the
    scoped Hugging Face access token. Give publication tokens write access
    only to the intended Hub repos. Send credentials from private inputs,
-   not command arguments, job JSON, or agent chat.
+   not command arguments, job JSON, or agent chat. A publication locks
+   the credential slot from staging through verification. A delayed
+   removal cannot delete a token set after that removal started.
 3. Create or select the destination model repo. Review its current
    contents, visibility, and the source license before publishing. The
    job adds or replaces its file paths on `main`. It does not delete other

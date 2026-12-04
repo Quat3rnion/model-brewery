@@ -210,8 +210,9 @@ pub fn valid_token(s: &str) -> bool {
 pub enum TokenRequest {
     Status,
     Slot,
+    Generation,
     Set { token: String },
-    Remove,
+    Remove { generation: String },
 }
 
 impl std::fmt::Debug for TokenRequest {

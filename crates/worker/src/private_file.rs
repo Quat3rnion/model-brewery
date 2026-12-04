@@ -49,6 +49,10 @@ impl PrivateFile {
     }
 
     pub fn configured(&self) -> io::Result<bool> {
+        Ok(self.credential_metadata()?.is_some())
+    }
+
+    fn credential_metadata(&self) -> io::Result<Option<fs::Metadata>> {
         match fs::symlink_metadata(&self.path) {
             Ok(md)
                 if md.is_file()
@@ -56,10 +60,10 @@ impl PrivateFile {
                     && md.mode() & 0o7777 == 0o600
                     && md.nlink() == 1 =>
             {
-                Ok(true)
+                Ok(Some(md))
             }
             Ok(_) => Err(unsafe_path()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -78,8 +82,36 @@ impl PrivateFile {
     }
 
     pub fn change(&self, token: Option<&str>) -> io::Result<bool> {
+        self.mutate(|| self.change_locked(token))
+    }
+
+    /// An opaque identity for the current atomically replaced file, not a
+    /// hash of the token. Re-setting the same token creates a new generation.
+    pub fn generation(&self) -> io::Result<Option<String>> {
+        let Some(metadata) = self.credential_metadata()? else {
+            return Ok(None);
+        };
+        let mut hash = Sha256::new();
+        hash.update(b"brewery-hf-token-generation-v1\0");
+        hash.update(self.slot_id()?);
+        hash.update(metadata.dev().to_be_bytes());
+        hash.update(metadata.ino().to_be_bytes());
+        hash.update(metadata.ctime().to_be_bytes());
+        hash.update(metadata.ctime_nsec().to_be_bytes());
+        Ok(Some(format!("{:x}", hash.finalize())))
+    }
+
+    pub fn remove_generation(&self, expected: &str) -> io::Result<bool> {
+        self.mutate(|| match self.generation()?.as_deref() {
+            None => Ok(false),
+            Some(current) if current == expected => self.change_locked(None),
+            Some(_) => Err(io::Error::other("credential generation changed")),
+        })
+    }
+
+    fn mutate(&self, change: impl FnOnce() -> io::Result<bool>) -> io::Result<bool> {
         FileExt::try_lock_exclusive(&self.directory)?;
-        let result = self.change_locked(token);
+        let result = change();
         FileExt::unlock(&self.directory)?;
         result
     }
