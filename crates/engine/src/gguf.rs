@@ -117,6 +117,7 @@ pub(crate) fn shard(file: File) -> Result<Shard> {
     }
     if tensor_count > 0 {
         let data = align(r.stream_position()?, metadata.alignment)?;
+        let payload = align(payload, metadata.alignment)?;
         ensure!(
             data.checked_add(payload).is_some_and(|end| end <= bytes),
             "GGUF tensor payload is truncated"
@@ -180,7 +181,7 @@ fn read_metadata(file: File, trace: bool) -> Result<(Metadata, BufReader<File>, 
                     "invalid or duplicate {key} metadata"
                 );
                 let n = number(&mut r, 4)?;
-                ensure!(n.is_power_of_two() && n <= 4096, "invalid GGUF alignment");
+                ensure!(n.is_power_of_two(), "invalid GGUF alignment");
                 alignment = Some(n);
             }
             "split.tensors.count" => {

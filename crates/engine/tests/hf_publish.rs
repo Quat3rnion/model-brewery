@@ -44,11 +44,16 @@ fn real_split_fixture() -> (Vec<u8>, Vec<u8>) {
     (first.to_vec(), second.to_vec())
 }
 
-fn tiny_gguf(split: Option<(u16, u16, u32)>, tensors: &[&str]) -> Vec<u8> {
+fn tiny_gguf(
+    split: Option<(u16, u16, u32)>,
+    tensors: &[&str],
+    alignment: Option<u32>,
+) -> Vec<u8> {
     let mut bytes = b"GGUF".to_vec();
     bytes.extend(3u32.to_le_bytes());
     bytes.extend((tensors.len() as u64).to_le_bytes());
-    bytes.extend(if split.is_some() { 3u64 } else { 0 }.to_le_bytes());
+    let fields = 3 * u64::from(split.is_some()) + 2 * u64::from(alignment.is_some());
+    bytes.extend(fields.to_le_bytes());
     if let Some((index, count, total)) = split {
         for (key, value) in [("split.no", index), ("split.count", count)] {
             bytes.extend((key.len() as u64).to_le_bytes());
@@ -61,15 +66,31 @@ fn tiny_gguf(split: Option<(u16, u16, u32)>, tensors: &[&str]) -> Vec<u8> {
         bytes.extend(5u32.to_le_bytes());
         bytes.extend(total.to_le_bytes());
     }
+    if let Some(alignment) = alignment {
+        bytes.extend(20u64.to_le_bytes());
+        bytes.extend(b"general.architecture");
+        bytes.extend(8u32.to_le_bytes());
+        bytes.extend(5u64.to_le_bytes());
+        bytes.extend(b"llama");
+        bytes.extend(17u64.to_le_bytes());
+        bytes.extend(b"general.alignment");
+        bytes.extend(4u32.to_le_bytes());
+        bytes.extend(alignment.to_le_bytes());
+    }
+    // Keep the tensor layout otherwise valid when testing invalid metadata.
+    let stride = match alignment {
+        Some(8192) => 8192,
+        _ => 32,
+    };
     for (i, name) in tensors.iter().enumerate() {
         bytes.extend((name.len() as u64).to_le_bytes());
         bytes.extend(name.as_bytes());
         bytes.extend(1u32.to_le_bytes());
         bytes.extend(1u64.to_le_bytes());
         bytes.extend(0u32.to_le_bytes());
-        bytes.extend((i as u64 * 32).to_le_bytes());
+        bytes.extend(((i * stride) as u64).to_le_bytes());
     }
-    bytes.resize(bytes.len().next_multiple_of(32) + tensors.len() * 32, 0);
+    bytes.resize(bytes.len().next_multiple_of(stride) + tensors.len() * stride, 0);
     bytes
 }
 
@@ -90,6 +111,9 @@ enum Case {
     FileLimit,
     TruncatedOutput,
     TruncatedInput,
+    TruncatedPadding,
+    Alignment8192,
+    InvalidAlignment(u32),
     WrongSplitType,
     Merged,
     LargeDestination,
@@ -103,6 +127,52 @@ fn split_payload_extents_must_fit_in_the_input() {
 #[test]
 fn split_payload_extents_must_fit_in_the_output() {
     publish(Case::TruncatedOutput);
+}
+
+#[test]
+fn split_payload_must_include_final_padding() {
+    publish(Case::TruncatedPadding);
+}
+
+#[test]
+fn publication_accepts_8192_alignment_but_rejects_invalid_values() {
+    publish(Case::InvalidAlignment(0));
+    publish(Case::InvalidAlignment(3));
+    publish(Case::Alignment8192);
+}
+
+#[test]
+fn comparison_parses_8192_alignment_but_rejects_invalid_values() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let root = tmp.path();
+    let model = root.join("weights.gguf");
+    let input = json!({"kind":"gguf","host":"frame","path":model});
+    let request = json!({"kind":"compare","inputs":[input,input],"options":{},"prompt":"fixture"});
+
+    for (alignment, diagnostic) in [
+        (0, "invalid GGUF alignment"),
+        (3, "invalid GGUF alignment"),
+        // Comparison resolves the backend only after it parses both headers.
+        (8192, "invalid BREWERY_LANTERNFISH executable"),
+    ] {
+        fs::write(&model, tiny_gguf(None, &["weight.a"], Some(alignment))).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_brewery-engine"))
+            .current_dir(root)
+            .env("BREWERY_LANTERNFISH", root.join("missing-backend"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{request}").unwrap();
+        let out = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && out.stdout.is_empty() && stderr.contains(diagnostic),
+            "alignment {alignment}: {stderr}"
+        );
+        assert!(!root.join("comparison").exists());
+    }
 }
 
 #[test]
@@ -181,11 +251,20 @@ fn publish(case: Case) {
     let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let dir = tmp.path();
     let tree = matches!(case, Case::FileLimit);
-    let presplit = matches!(case, Case::TruncatedInput | Case::WrongSplitType);
+    let presplit = matches!(
+        case,
+        Case::TruncatedInput | Case::TruncatedPadding | Case::WrongSplitType
+    );
     let input = dir.join(if tree { "snapshot" } else if presplit { "weights-00001-of-00002.gguf" } else { "weights.gguf" });
+    let alignment = match case {
+        Case::Alignment8192 => Some(8192),
+        Case::InvalidAlignment(n) => Some(n),
+        _ => None,
+    };
     let mut original = tiny_gguf(
         matches!(case, Case::HiddenSplit).then_some((0, 2, 2)),
-        &["weight.a", "weight.b"],
+        if alignment.is_some() { &["weight.a"] } else { &["weight.a", "weight.b"] },
+        alignment,
     );
     if matches!(case, Case::Merged) {
         original = include_bytes!("fixtures/hf-publish/merged.gguf").to_vec();
@@ -232,6 +311,7 @@ fn publish(case: Case) {
                 },
             )),
             &["weight.a"],
+            None,
         );
         let names: &[&str] = match case {
             Case::DuplicateTensor => &["weight.a"],
@@ -248,11 +328,15 @@ fn publish(case: Case) {
             tiny_gguf(
                 Some((if matches!(case, Case::BadSplit) { 0 } else { 1 }, 2, total)),
                 names,
+                None,
             ),
         )
     };
     if matches!(case, Case::TruncatedInput | Case::TruncatedOutput) {
         b.truncate(b.len() - 31); // table remains intact; F32 payload loses three bytes
+    }
+    if matches!(case, Case::TruncatedPadding) {
+        b.pop(); // keep the full F32 payload; remove only the last byte of padding
     }
     if matches!(case, Case::WrongSplitType) {
         let type_offset = 24 + 8 + "split.no".len();
@@ -338,6 +422,8 @@ exec(sys.argv[4])
             | Case::FileLimit
             | Case::TruncatedInput
             | Case::TruncatedOutput
+            | Case::TruncatedPadding
+            | Case::InvalidAlignment(_)
             | Case::WrongSplitType
     );
     let hub = Server::http("127.0.0.1:0").unwrap();
@@ -463,11 +549,13 @@ exec(sys.argv[4])
         }
     });
     let policy = dir.join("publish.json");
+    let max_bytes = if alignment.is_some() { 32 << 10 } else { 8192 };
+    let threshold = if split { 10 } else if alignment.is_some() { max_bytes } else { 1024 };
     fs::write(
         &policy,
         json!([{
-        "python":python,"gguf_split":splitter,"token_file":key,"max_bytes":8192,
-        "fixture_port":port,"fixture_split_bytes":if split {10} else {1024}
+        "python":python,"gguf_split":splitter,"token_file":key,"max_bytes":max_bytes,
+        "fixture_port":port,"fixture_split_bytes":threshold
     },0])
         .to_string(),
     )
@@ -505,6 +593,15 @@ exec(sys.argv[4])
         assert!(out.stdout.is_empty());
         if matches!(case, Case::FileLimit) {
             assert!(String::from_utf8_lossy(&out.stderr).contains("too many files"));
+        }
+        let diagnostic = match case {
+            Case::TruncatedPadding => Some("GGUF tensor payload is truncated"),
+            Case::InvalidAlignment(_) => Some("invalid GGUF alignment"),
+            _ => None,
+        };
+        if let Some(diagnostic) = diagnostic {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains(diagnostic), "{stderr}");
         }
         return;
     }
