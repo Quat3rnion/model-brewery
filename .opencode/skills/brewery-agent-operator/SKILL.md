@@ -184,10 +184,11 @@ Add `"format": "gguf"` only when the user asks for GGUF. Without `format`,
 the HGN workflow runs as before. Do not mix the two: a saved profile must
 have the same format as the conversion.
 
-1. Check the host `capabilities`: `gguf_output` for all sources, plus
+1. Check the host `capabilities`: `gguf_output` for Library sources, plus
    `gguf_hf_output` for HF or `gguf_safetensors_output` for standalone
-   SafeTensors. If a required capability is false, stop and report the `reasons`
-   entry. Do not try to enable it.
+   SafeTensors. For private indexed scratch, check
+   `gguf_indexed_scratch_output` instead. If a required capability is false,
+   stop and report the `reasons` entry. Do not try to enable it.
 2. `GET /api/profiles/gguf-catalog`. Use only a `preset` or tensor type from
    it. There is no `IQ1_XXS` and no F32 preset. Do not invent a name.
 3. For a floating-point GGUF or supported HF source, `input_ids` starts
@@ -200,10 +201,10 @@ have the same format as the conversion.
    with `POST /api/profiles` and `"format":"gguf"` (`preset`, up to 256
    exact-tensor `overrides`), then send `profile_revision`, not `preset`.
    Floating-point presets take no overrides.
-5. The workbench cannot yet publish Flash-Next as a verified GGUF pair.
-   The bounded exporter supports specific dense Qwen2 and GPT-2 layouts;
-   check the architecture and tokenizer limits in `OPERATOR.md`. Report a failure; do not
-   work around it.
+5. For indexed Qwen4 MoE, read `OPERATOR.md` under “Indexed Qwen4 MoE” for
+   the text and `mmproj` presets, runtime pin and scratch request. A private
+   export returns a file in the convert job result, not a Library model.
+   Other architectures keep their existing limits.
 
 Report what the result shows: the output SHA-256 and size, the quantizer
 SHA-256, and the tensor types read from the file (`report.gguf_tensors`).

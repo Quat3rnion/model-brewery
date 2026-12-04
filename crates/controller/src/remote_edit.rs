@@ -219,6 +219,14 @@ impl Installer {
             host.capabilities.insert(cap.into(), true);
             host.reasons.remove(cap);
         }
+        if env::var("BREWERY_INDEXED_SCRATCH_GGUF_EDITORS").is_ok_and(|values| {
+            values
+                .split(',')
+                .any(|value| Uuid::parse_str(value) == Ok(generation))
+        }) {
+            host.capabilities
+                .insert(crate::gguf::INDEXED_SCRATCH_CAPABILITY.into(), true);
+        }
     }
 
     pub async fn setup(

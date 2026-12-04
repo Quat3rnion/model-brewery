@@ -1338,6 +1338,22 @@ fn admit_conversion(
     {
         return Err(ApiError::bad("unknown worker host"));
     }
+    if let Some(pin) = request.options.get("scratch_sha256") {
+        let pin = pin
+            .as_str()
+            .ok_or_else(|| ApiError::bad("expected an indexed scratch SHA-256"))?;
+        let (source, generation) =
+            crate::scratch::indexed::gguf_source(store, &request.input_ids[0], pin)?;
+        let host = hosts
+            .iter()
+            .find(|host| host.id == source.host)
+            .ok_or_else(|| ApiError::bad("scratch source worker is no longer configured"))?;
+        return match Conversion::start_indexed_scratch(request, source, host, generation) {
+            Ok(admitted) => Ok(Ok(admitted)),
+            Err(StartError::Invalid(message)) => Err(ApiError::bad(message)),
+            Err(StartError::Blocked(reason)) => Ok(Err(reason)),
+        };
+    }
     let inputs = request
         .input_ids
         .iter()

@@ -654,6 +654,25 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
                 .env("OMP_NUM_THREADS", "1");
         }
         c
+    } else if let Some(queue) = w.cfg.hf_gguf_build_queue.as_ref().filter(|_| {
+        matches!(job.kind.as_str(), "inspect" | "plan" | "convert" | "verify")
+            && job.options["output_format"] == "gguf"
+            && job.inputs.first().is_some_and(|input| input.kind == "hf")
+    }) {
+        let mut c = Command::new(queue);
+        c.args(["run", "--resource", "build", "--flock", "build", "--holder"])
+            .arg(format!("brewery-hf-gguf-{id}"))
+            .args([
+                "--purpose",
+                "Brewery HF GGUF stage",
+                "--wait",
+                "600",
+                "--max-hold",
+                "10800",
+                "--",
+            ])
+            .arg(&w.cfg.engine);
+        c
     } else if let Some(wrapper) = w.cfg.admission.as_ref().filter(|_| {
         gradient_backend.map_or(
             gpu_edit

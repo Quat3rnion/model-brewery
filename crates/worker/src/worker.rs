@@ -35,6 +35,7 @@ struct Config {
     indexed_scratch_root: Option<PathBuf>,
     engine: PathBuf,
     admission: Option<PathBuf>,
+    hf_gguf_build_queue: Option<PathBuf>,
     exl3_gpu_queue: Option<PathBuf>,
     #[serde(default = "reserve")]
     disk_reserve_bytes: u64,
@@ -198,6 +199,10 @@ fn standalone_gguf(job: &Job) -> bool {
             .is_some_and(|input| input.kind == "safetensors")
 }
 
+fn indexed_gguf_source(input: &Input) -> bool {
+    input.extra.contains_key(weight_source::scratch::indexed::GGUF_SOURCE)
+}
+
 impl Config {
     fn configured_source_root(&self, path: &Path) -> Option<&Path> {
         self.source_roots
@@ -236,6 +241,9 @@ impl Config {
             .context("set BREWERY_WORKER_CONFIG")?
             .canonicalize()?;
         let cfg: Config = load(&path)?;
+        if let Some(queue) = &cfg.hf_gguf_build_queue {
+            absolute(queue)?;
+        }
         if let Some(root) = &cfg.indexed_scratch_root {
             absolute(root)?;
             ensure!(
@@ -708,9 +716,8 @@ impl Worker {
                     && r.job.as_ref().is_none_or(|job| !matches!(
                         job.kind.as_str(),
                         sensitivity::JOB | circuit::JOB | damage::JOB
-                    ) && !scratch_eval::private_output(
-                        &job.kind
-                    ))
+                    ) && !scratch_eval::private_output(&job.kind)
+                        && !job.inputs.first().is_some_and(indexed_gguf_source))
                     && !r.inputs.values().any(scratch_eval::granted),
                 "job output is not published"
             );
@@ -779,6 +786,88 @@ impl Worker {
             Some(root) => Ok(root.join(id)),
             None => Ok(self.directory(id)?.join("work")),
         }
+    }
+
+    fn indexed_gguf_input(&self, input: &Input) -> Result<Input> {
+        use weight_source::scratch::indexed;
+        let id = input.extra["id"]
+            .as_str()
+            .context("missing indexed scratch ID")?;
+        let pin = input.extra[indexed::GGUF_SOURCE]
+            .as_str()
+            .filter(|sha| is_digest(sha))
+            .context("missing indexed scratch SHA-256")?;
+        let row = self.require(id)?;
+        let root = row
+            .job
+            .as_ref()
+            .filter(|job| job.kind == indexed::JOB)
+            .and_then(|job| job.inputs.first())
+            .context("missing indexed scratch producer")?;
+        ensure!(
+            row.reply.state == "succeeded"
+                && !row.cancel
+                && row.action == "start"
+                && input.kind == "hf"
+                && root.kind == "hf"
+                && root.host == input.host
+                && root.path == input.path,
+            "indexed GGUF source does not match its producer"
+        );
+        let receipt: indexed::Report = serde_json::from_value(
+            row.reply
+                .result
+                .context("missing indexed scratch receipt")?["report"]
+                .clone(),
+        )?;
+        let bundle = Bundle {
+            entry: ".".into(),
+            digest: receipt.revision_sha256,
+            files: receipt.child,
+        };
+        bundle.validate()?;
+        ensure!(
+            bundle.digest == pin,
+            "indexed scratch SHA-256 does not match its producer"
+        );
+        let path = self.indexed_work(id)?.join(indexed::PRIVATE);
+        cache::no_symlink_open(&path, libc::O_PATH)?;
+        let mut resolved = input.clone();
+        resolved.path = path;
+        resolved.extra.clear();
+        resolved.extra.insert("id".into(), json!(id));
+        resolved.extra.insert("sha256".into(), json!(pin));
+        resolved.extra.insert("bundle_sha256".into(), json!(pin));
+        resolved.extra.insert("files".into(), json!(bundle.files));
+        Ok(resolved)
+    }
+
+    fn indexed_gguf_output(&self, input: &Input, source: &Input) -> Result<Input> {
+        let producer = input.path.strip_prefix(&self.jobs)?.components().next()
+            .and_then(|p| p.as_os_str().to_str()).context("missing GGUF producer")?;
+        let path = self.directory(producer)?.join("work/converted.gguf");
+        let row = self.require(producer)?;
+        ensure!(
+            row.reply.state == "succeeded" && !row.cancel && row.action == "start"
+                && row.job.as_ref().is_some_and(|job| job.kind == "convert"
+                    && job.inputs.first().is_some_and(|first| to_value(first).ok() == to_value(source).ok()))
+                && input.kind == "gguf" && input.path == path,
+            "private GGUF verification must use this revision's converted output"
+        );
+        let result = row.reply.result.context("missing private GGUF conversion receipt")?;
+        let a = &result["artifact"];
+        ensure!(
+            result["file_verification"]["status"] == "passed" && a["kind"] == "gguf"
+                && a["path"].as_str().map(Path::new) == Some(&path)
+                && a["bytes"].as_u64().is_some_and(|bytes| bytes > 0)
+                && a["sha256"].as_str().is_some_and(is_digest),
+            "invalid private GGUF conversion receipt"
+        );
+        let mut resolved = input.clone();
+        resolved.extra.clear();
+        resolved.extra.insert("id".into(), input.extra["id"].clone());
+        resolved.extra.insert("sha256".into(), a["sha256"].clone());
+        Ok(resolved)
     }
 
     fn hgn_source(&self, input: &Input, producer: Option<&str>, hash: &str) -> Result<PathBuf> {
@@ -1055,18 +1144,38 @@ impl Worker {
             token(&input.kind)?;
             absolute(&input.path)?;
         }
+        let indexed_gguf = job.inputs.first().is_some_and(indexed_gguf_source);
+        if indexed_gguf {
+            ensure!(
+                self.cfg.weight_editor_host.is_some()
+                    && self
+                        .cfg
+                        .engine_env
+                        .contains_key("BREWERY_QWEN4_QUANTIZER_SHA256")
+                    && self.cfg.pinned_publication.is_none()
+                    && job.options["output_format"] == "gguf"
+                    && job.options.get("layer_recipe").is_none()
+                    && job.options.get("imatrix").is_none()
+                    && matches!(job.kind.as_str(), "inspect" | "plan" | "convert" | "verify")
+                    && job.inputs.len() == 1 + usize::from(job.kind == "verify")
+                    && (job.kind != "verify" || job.inputs[1].kind == "gguf"),
+                "indexed scratch GGUF requires the configured direct editor"
+            );
+            self.indexed_gguf_input(&job.inputs[0])?;
+        }
         if let Some(host) = &self.cfg.weight_editor_host {
             ensure!(
                 action == "start"
                     && job.prompt.is_none()
-                    && matches!(
-                        job.kind.as_str(),
-                        "weight_inspect"
-                            | "weight_propose"
-                            | "weight_tune"
-                            | "weight_apply"
-                            | weight_source::scratch::indexed::JOB
-                    )
+                    && (indexed_gguf
+                        || matches!(
+                            job.kind.as_str(),
+                            "weight_inspect"
+                                | "weight_propose"
+                                | "weight_tune"
+                                | "weight_apply"
+                                | weight_source::scratch::indexed::JOB
+                        ))
                     && job.inputs.iter().all(|input| &input.host == host),
                 "Remote editor allows only direct weight jobs on its own host"
             );
@@ -1921,6 +2030,23 @@ impl Worker {
             .clone();
         ensure!(input.kind == original.kind, "resolved input kind changed");
         let job = r.job.as_ref().unwrap();
+        if job.inputs.first().is_some_and(indexed_gguf_source) {
+            ensure!(
+                provided.is_none()
+                    && r.action == "start"
+                    && to_value(&input)? == to_value(&original)?,
+                "indexed GGUF requires an unchanged direct input"
+            );
+            let resolved = if index == 0 {
+                self.indexed_gguf_input(&original)?
+            } else {
+                self.indexed_gguf_output(&original, &job.inputs[0])?
+            };
+            r.inputs.insert(index, resolved);
+            self.put(id, &r)?;
+            // The dispatcher must not receive the private path.
+            return Ok(to_value(original)?);
+        }
         if job.kind == weight_source::scratch::indexed::JOB {
             ensure!(
                 index == 0 && provided.is_none() && to_value(&input)? == to_value(&original)?,

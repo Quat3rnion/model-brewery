@@ -26,10 +26,14 @@ import tempfile
 
 COMMIT = "184f6536024668e8908ab8c86033d56708e62b40"
 CODE_SHA = "fdb7c0fd39b826727012ba3cd9031818dde766b3b7dc4cc400e67f551a2ca35d"
+QWEN4_COMMIT = "72a780e6a6b5e64aee96379f67765760003d7948"
+QWEN4_CODE_SHA = "3ae23062f7947e183b635260cd09051d7fa29934961f32ef5f7bcc10729280b6"
+QWEN4 = "Qwen4MoeForConditionalGeneration"
 MIB = 1 << 20
 MAX_EXPORT = 512 * MIB
 MAX_SCRATCH_EXPORT = 1100 * MIB
 MAX_HEADER = 16 * MIB
+MAX_QWEN4_EXPORT = 160 << 30
 DTYPE = {"BF16": 2, "F16": 2, "F32": 4, "I64": 8}
 ASSETS = frozenset("config.json tokenizer.json tokenizer_config.json chat_template.jinja merges.txt "
                    "generation_config.json vocab.json preprocessor_config.json video_preprocessor_config.json "
@@ -69,12 +73,13 @@ def read_json(path):
     return result
 
 
-def stamp(path):
-    return file_stamp(path.lstat(), path.name)
+def stamp(path, allow_links=False):
+    return file_stamp(path.lstat(), path.name, allow_links)
 
 
-def file_stamp(s, name):
-    need(stat.S_ISREG(s.st_mode) and s.st_nlink == 1, f"expected non-aliased regular file: {name}")
+def file_stamp(s, name, allow_links=False):
+    need(stat.S_ISREG(s.st_mode) and (allow_links or s.st_nlink == 1),
+         f"expected non-aliased regular file: {name}")
     return (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
 
 
@@ -122,6 +127,32 @@ def selected_paths(source, assets):
         paths["model.safetensors"] = source
     else:
         need(source.is_dir(), "standalone SafeTensors requires a separate --assets directory")
+        config = source / "config.json"
+        stamp(config, allow_links=True)
+        if read_json(config).get("architectures") == [QWEN4]:
+            # Pin only the converter's data inputs. Never mount the source's
+            # Python, tiktoken model, caches or remote-code tokenizer metadata.
+            tokenizer_assets = {"tokenizer.json", "tokenizer_config.json", "chat_template.jinja",
+                                "merges.txt", "vocab.json", "special_tokens_map.json", "added_tokens.json"}
+            root_assets = ASSETS - tokenizer_assets - {"processor_config.json"}
+            for path in source.iterdir():
+                if path.suffix == ".safetensors":
+                    need(re.fullmatch(r"model-\d{5}-of-\d{5}\.safetensors", path.name),
+                         f"unexpected Qwen4 shard filename: {path.name}")
+                if path.name in root_assets or path.name == INDEX or path.suffix == ".safetensors":
+                    need(len(paths) < 496, "too many Qwen4 source files")
+                    paths[path.name] = path
+            need(INDEX in paths, "Qwen4 GGUF requires a shard index")
+            compat = source / "tokenizer-compat"
+            need(compat.resolve(strict=True) == compat and compat.is_dir(),
+                 "Qwen4 GGUF requires a local tokenizer-compat directory")
+            for name in sorted(tokenizer_assets):
+                path = compat / name
+                if os.path.lexists(path):
+                    paths[f"tokenizer-compat/{name}"] = path
+            need({"tokenizer-compat/tokenizer.json", "tokenizer-compat/tokenizer_config.json"} <= paths.keys(),
+                 "missing Qwen4 tokenizer-compat files")
+            return paths
     for path in (assets or source).iterdir():
         need(len(paths) < 512, "too many source files")
         if assets is not None:
@@ -135,7 +166,8 @@ def selected_paths(source, assets):
 def inventory(source, paths=None):
     if paths is None:
         paths = selected_paths(source, None)
-    files = {name: stamp(path) for name, path in paths.items()}
+    qwen4 = "tokenizer-compat/tokenizer.json" in paths
+    files = {name: stamp(path, qwen4) for name, path in paths.items()}
     need("config.json" in files, "missing config.json")
     shards = {name for name in files if name.endswith(".safetensors")}
     need(bool(shards), "missing safetensors")
@@ -150,6 +182,18 @@ def inventory(source, paths=None):
         if name in ("config.json", "tokenizer_config.json", "processor_config.json"):
             metadata = config if name == "config.json" else read_json(paths[name])
             need("auto_map" not in metadata and "custom_pipelines" not in metadata, f"remote code metadata: {name}")
+    if "tokenizer-compat/tokenizer.json" in files:
+        for name in files:
+            if name.startswith("tokenizer-compat/"):
+                need(files[name][2] <= MAX_HEADER, f"oversized asset: {name}")
+        tok = read_json(paths["tokenizer-compat/tokenizer_config.json"])
+        need(tok.get("tokenizer_class") in ("Qwen2Tokenizer", "Qwen2TokenizerFast", "PreTrainedTokenizerFast",
+                                           "TokenizersBackend")
+             and "auto_map" not in tok, "Qwen4 tokenizer-compat requires a built-in tokenizer")
+        tokenizer = read_json(paths["tokenizer-compat/tokenizer.json"]).get("model")
+        need(isinstance(tokenizer, dict) and tokenizer.get("type") == "BPE"
+             and isinstance(tokenizer.get("vocab"), dict) and bool(tokenizer["vocab"]),
+             "Qwen4 tokenizer-compat requires a local BPE vocabulary")
     names = {}
     tensors = {}
     for file in sorted(shards):
@@ -283,9 +327,11 @@ def qwen4exp(arch, config, tensors, shard_names):
 
     Recipe axes use source order. Output dimensions use GGML order.
     """
-    conditional = arch == "Qwen4ExpForConditionalGeneration"
+    moe = arch == QWEN4
+    conditional = moe or arch == "Qwen4ExpForConditionalGeneration"
     text = config.get("text_config", config)
-    need(isinstance(text, dict) and text.get("model_type") in ("qwen4_exp_text", "qwen4_exp"),
+    need(isinstance(text, dict) and (text.get("model_type") == "qwen4_moe_text" and config.get("model_type") == "qwen4_moe"
+         if moe else text.get("model_type") in ("qwen4_exp_text", "qwen4_exp")),
          "invalid Qwen4Exp text_config")
     need(not any(c.get("quantization_config") or c.get("tie_word_embeddings") for c in (config, text))
          and not text.get("attention_bias") and not text.get("mtp_use_dedicated_embeddings")
@@ -358,6 +404,13 @@ def qwen4exp(arch, config, tensors, shard_names):
         source(name, shape)
         emit(out, shape if dims is None else dims, [name], *ops)
 
+    def merge(out, names):
+        parts = [target.pop(name) for name in names]
+        dims = parts[0]["gguf_dimensions"][::-1]
+        dims[0] = sum(part["gguf_dimensions"][-1] for part in parts)
+        emit(out, dims, [name for part in parts for name in part["sources"]],
+             op("transform_and_concat", axis=0, parts=parts))
+
     plus_one = op("add", value=1)
 
     def hc_mix(src, out, injection=False):
@@ -371,6 +424,9 @@ def qwen4exp(arch, config, tensors, shard_names):
         out = f"blk.{bid}."
         hc_mix(src + "attn_hyper_connection.", out + "hc_attn", injection=True)
         hc_mix(src + "mlp_hyper_connection.", out + "hc_ffn", injection=True)
+        if moe:
+            for sub in ("hc_attn", "hc_ffn"):
+                merge(out + sub + "_down_inject.weight", [out + sub + n for n in ("_down.weight", "_inject.weight")])
         mlp = src + "mlp."
         for name, dest, shape in (
             ("gate.weight", "ffn_gate_inp", [experts, h]),
@@ -429,6 +485,9 @@ def qwen4exp(arch, config, tensors, shard_names):
             op("squeeze", axis=1), *reorder(0, vd, qk), dims=[qk + v, kernel])
         one(a + "norm.weight", out + "ssm_norm.weight", [vd])
         one(a + "out_proj.weight", out + "ssm_out.weight", [h, v], *reorder(1, vd))
+        if moe:
+            merge(out + "attn_qkv_gate.weight", [out + k for k in ("attn_qkv.weight", "attn_gate.weight")])
+            merge(out + "ssm_beta_alpha.weight", [out + k for k in ("ssm_beta.weight", "ssm_alpha.weight")])
 
     one(lm + "embed_tokens.weight", "token_embd.weight", [vocab, h])
     one("lm_head.weight", "output.weight", [vocab, h])
@@ -572,7 +631,7 @@ def inspect(source, outtype, paths=None, scratch_private=False):
               "input_bytes": total, "required_roles": sorted(roles), "role_tensor_counts": roles,
               "export_supported": False, "llama_cpp_commit": COMMIT, "tensor_payloads_read": False,
               "export_runtime_checked": False}
-    if arch in EXP:
+    if arch in EXP or arch == QWEN4:
         plan = qwen4exp(arch, config, tensors, shard_names)
         counts = {}
         for entry in plan["sources"].values():
@@ -580,6 +639,14 @@ def inspect(source, outtype, paths=None, scratch_private=False):
             counts[role] = counts.get(role, 0) + 1
         report.update(source_coverage_plan=plan, required_roles=sorted(counts), role_tensor_counts=counts,
                       reason="Qwen4Exp sidecar coverage is planned from headers only; export is not proven")
+        if arch == QWEN4:
+            need(INDEX in files and "tokenizer-compat/tokenizer.json" in files,
+                 "Qwen4 GGUF requires an indexed HF source with tokenizer-compat")
+            need(total <= MAX_QWEN4_EXPORT, "Qwen4 HF input exceeds 160 GiB")
+            report.pop("reason")
+            report.update(export_supported=True, llama_cpp_commit=QWEN4_COMMIT,
+                          expected_gguf_tensors={n: t["gguf_dimensions"] for n, t in plan["artifacts"]["model"]["tensors"].items()},
+                          expected_mmproj_tensors={n: t["gguf_dimensions"] for n, t in plan["artifacts"]["mmproj"]["tensors"].items()})
     elif arch in (None, "GPT2Model"):
         report["reason"] = ("GPT-2 GGUF requires an explicit GPT2LMHeadModel architecture; "
                             "an undeclared or bare transformer does not establish a language-model head")
@@ -620,18 +687,19 @@ def inspect(source, outtype, paths=None, scratch_private=False):
     return report, files
 
 
-def copy_pinned(root, target):
+def copy_pinned(root, target, qwen4=False):
+    commit, code_sha, count = (QWEN4_COMMIT, QWEN4_CODE_SHA, 153) if qwen4 else (COMMIT, CODE_SHA, 124)
     def git(*args):
         return subprocess.check_output(
             ["/usr/bin/git", "-C", str(root), *args],
             env={"PATH": "/usr/bin", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
                  "GIT_OPTIONAL_LOCKS": "0"}, timeout=15, text=True,
         ).strip()
-    need(git("rev-parse", "HEAD") == COMMIT, "llama.cpp checkout is not at the pinned revision")
-    names = git("ls-tree", "-r", "--name-only", COMMIT, "--", "convert_hf_to_gguf.py",
+    need(git("rev-parse", "HEAD") == commit, "llama.cpp checkout is not at the pinned revision")
+    names = git("ls-tree", "-r", "--name-only", commit, "--", "convert_hf_to_gguf.py",
                 "conversion", "gguf-py/gguf").splitlines()
     names = [name for name in names if name.endswith(".py")]
-    need(len(names) == 124, "llama.cpp Python inventory differs")
+    need(len(names) == count, "llama.cpp Python inventory differs")
     digest = hashlib.sha256()
     for name in sorted(names):
         src = root / name
@@ -641,7 +709,8 @@ def copy_pinned(root, target):
         dst = target / name
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_bytes(raw)
-    need(digest.hexdigest() == CODE_SHA, "llama.cpp Python files differ from pin")
+    need(digest.hexdigest() == code_sha, "llama.cpp Python files differ from pin")
+    return code_sha
 
 
 def source_identity(files, paths, assets, snapshot=None):
@@ -709,6 +778,11 @@ def compile_layer_recipe(report, recipe):
 
 
 def output_tensor_type(name, dims, outtype, arch):
+    if arch == "qwen4exp" and name.endswith((".ffn_gate_inp.weight", ".ffn_gate_inp_shexp.weight",
+                                            ".ssm_conv1d.weight")):
+        return 0
+    if arch == "clip" and name in ("v.patch_embd.weight", "v.patch_embd.weight.1", "v.position_embd.weight"):
+        return 1 if outtype == "f16" and name.startswith("v.patch_embd.") else 0
     return 0 if len(dims) == 1 or (arch == "gpt2" and name == "position_embd.weight") else (
         30 if outtype == "bf16" else 1)
 
@@ -768,9 +842,13 @@ def gguf_inventory(path, outtype, expected, arch="qwen2", expected_types=None):
         need(props.get("general.architecture") == (8, arch), "incorrect GGUF architecture")
         need(props.get("general.file_type") == (4, RECIPE_TYPES[outtype.upper()][1]),
              "incorrect GGUF file type")
-        tokenizer_models = ((8, "gpt2"), (8, "llama")) if arch == "llama" else ((8, "gpt2"),)
-        need(props.get("tokenizer.ggml.model") in tokenizer_models
-             and props.get("tokenizer.ggml.tokens", (None,))[0] == 9, "missing GGUF tokenizer")
+        if arch == "clip":
+            need(props.get("clip.projector_type") == (8, "qwen3vl_merger")
+                 and props.get("clip.has_vision_encoder") == (7, 1), "incorrect GGUF vision projector")
+        else:
+            tokenizer_models = ((8, "gpt2"), (8, "llama")) if arch == "llama" else ((8, "gpt2"),)
+            need(props.get("tokenizer.ggml.model") in tokenizer_models
+                 and props.get("tokenizer.ggml.tokens", (None,))[0] == 9, "missing GGUF tokenizer")
         need(not any(k.startswith("split.") for k in props), "split output is unsupported")
         align = props.get("general.alignment", (4, 32))
         need(align[0] == 4 and align[1] == 32, "unexpected GGUF alignment")
@@ -796,7 +874,8 @@ def gguf_inventory(path, outtype, expected, arch="qwen2", expected_types=None):
     return types
 
 
-def export(source, output, report, files, paths, assets, scratch_private=False):
+def export(source, output, report, files, paths, assets, scratch_private=False, mmproj=False,
+           source_tree_sha256=None):
     need(report["export_supported"], report.get("reason", "unsupported source"))
     need(output.is_absolute() and output.parent.resolve(strict=True) == output.parent
          and output.name not in ("", ".", "..") and not os.path.lexists(output),
@@ -804,29 +883,38 @@ def export(source, output, report, files, paths, assets, scratch_private=False):
     need(not output.is_relative_to(source) and not (assets and output.is_relative_to(assets)), "output overlaps source")
     # Both the converter spool and final GGUF may widen F16/BF16 vectors to F32.
     # Count the known output tensor bytes twice, plus room for metadata.
-    arch = {"GPT2LMHeadModel": "gpt2", "LlamaForCausalLM": "llama",
-            "Qwen2ForCausalLM": "qwen2"}[report["architecture"]]
+    qwen4 = report["architecture"] == QWEN4
+    arch = {"GPT2LMHeadModel": "gpt2", "LlamaForCausalLM": "llama", "Qwen2ForCausalLM": "qwen2",
+            QWEN4: "clip" if mmproj else "qwen4exp"}[report["architecture"]]
+    expected = report["expected_mmproj_tensors" if mmproj else "expected_gguf_tensors"]
     expected_types = report.get("expected_ggml_types")
     output_bytes = sum(tensor_bytes(dims, expected_types[name] if expected_types is not None else
                                    output_tensor_type(name, dims, report["outtype"], arch))
-                       for name, dims in report["expected_gguf_tensors"].items())
+                       for name, dims in expected.items())
     required = 2 * output_bytes + 128 * MIB + (report["input_bytes"] if expected_types is not None else 0)
     need(shutil.disk_usage(output.parent).free >= required, f"need {required} bytes of scratch space")
-    python = Path(os.environ.get("BREWERY_GGUF_PYTHON", "/usr/bin/python3"))
-    llama = Path(os.environ.get("BREWERY_LLAMA_CPP", "/arboretum/llama.cpp"))
+    python = Path(os.environ.get("BREWERY_QWEN4_PYTHON" if qwen4 else "BREWERY_GGUF_PYTHON", "/usr/bin/python3"))
+    llama = Path(os.environ.get("BREWERY_QWEN4_LLAMA_CPP" if qwen4 else "BREWERY_LLAMA_CPP", "/arboretum/llama.cpp"))
     need(python.is_absolute() and python.is_file() and llama.is_absolute() and llama.resolve(strict=True) == llama,
          "invalid operator Python or llama.cpp path")
+    if qwen4:
+        pin = os.environ.get("BREWERY_QWEN4_PYTHON_SHA256", "")
+        with python.open("rb") as file:
+            need(re.fullmatch(r"[a-f0-9]{64}", pin) and hashlib.file_digest(file, "sha256").hexdigest() == pin,
+                 "Qwen4 Python executable SHA-256 mismatch")
     with tempfile.TemporaryDirectory(prefix=".gguf-stage-", dir=output.parent) as tmp:
         scratch = Path(tmp)
         code, work, final = (scratch / n for n in ("code", "work", "final"))
         work.mkdir()
         final.mkdir()
-        copy_pinned(llama, code)
+        code_sha = copy_pinned(llama, code, qwen4)
         command = ["/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session",
                    "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib",
                    "--symlink", "usr/lib", "/lib64", "--proc", "/proc", "--dev", "/dev",
                    "--ro-bind", str(code), "/exporter", "--dir", "/input",
                    "--bind", str(work), "/work", "--chdir", "/work"]
+        if qwen4:
+            command += ["--dir", "/input/tokenizer-compat"]
         input_paths = paths
         if expected_types is not None:
             # Mount private copies of the bytes checked against the recipe,
@@ -839,7 +927,7 @@ def export(source, output, report, files, paths, assets, scratch_private=False):
         # Expose only inventoried filenames. In particular a new pickle or
         # local Python module added to the source cannot enter this namespace.
         for name in sorted(files):
-            need(stamp(paths[name]) == files[name], f"source changed: {name}")
+            need(stamp(paths[name], qwen4) == files[name], f"source changed: {name}")
             command += ["--ro-bind", str(input_paths[name]), f"/input/{name}"]
         if not python.is_relative_to("/usr"):
             runtime = python.parent.parent
@@ -848,7 +936,22 @@ def export(source, output, report, files, paths, assets, scratch_private=False):
                  "Python must be inside a dedicated operator runtime")
             command += ["--ro-bind", str(runtime), str(runtime)]
             resolved = python.resolve(strict=True)
-            need(resolved.is_relative_to(runtime) or resolved.is_relative_to("/usr"), "Python symlink leaves runtime")
+            if qwen4 and not (resolved.is_relative_to(runtime) or resolved.is_relative_to("/usr")):
+                base = Path(os.environ["BREWERY_QWEN4_PYTHON_BASE"])
+                need(base.is_absolute() and base.resolve(strict=True) == base
+                     and resolved.parent == base / "bin" and (base / "lib").is_dir()
+                     and not any(base == Path(p) for p in ("/", "/home", "/opt", "/arboretum", "/usr", "/mnt"))
+                     and not (base.is_relative_to(source) or source.is_relative_to(base)),
+                     "invalid operator Qwen4 Python base")
+                command += ["--ro-bind", str(base), str(base)]
+                target = Path(os.readlink(python))
+                if target.is_absolute() and target.parent.parent != base:
+                    alias = target.parent.parent
+                    need(alias.parent == base.parent and alias.resolve() == base,
+                         "invalid operator Qwen4 Python base alias")
+                    command += ["--symlink", base.name, str(alias)]
+            else:
+                need(resolved.is_relative_to(runtime) or resolved.is_relative_to("/usr"), "Python symlink leaves runtime")
         bootstrap = (
             "import runpy,sys,torch; "
             "assert torch.version.cuda is None and torch.version.hip is None, 'CPU-only torch required'; "
@@ -857,6 +960,26 @@ def export(source, output, report, files, paths, assets, scratch_private=False):
             "original(*a,**dict(k,trust_remote_code=False,local_files_only=True))); "
             "sys.path.insert(0,'/exporter'); "
         )
+        if qwen4:
+            # Transformers 4.57 calls the same local HF fast tokenizer by a
+            # different class name than Transformers 5.x.
+            bootstrap += (
+                "import json; auto=transformers.AutoTokenizer.from_pretrained; "
+                "compat=json.load(open('/input/tokenizer-compat/tokenizer_config.json')); "
+                "transformers.AutoTokenizer.from_pretrained=classmethod(lambda cls,p,*a,**k:"
+                "transformers.Qwen2TokenizerFast.from_pretrained(p,*a,**dict(k,trust_remote_code=False,local_files_only=True)) "
+                "if str(p)=='/input/tokenizer-compat' and compat.get('tokenizer_class')=='TokenizersBackend' else auto(p,*a,**k)); "
+            )
+            if source_tree_sha256:
+                bootstrap += (
+                    "from conversion.base import ModelBase; "
+                    "original_metadata=ModelBase.prepare_metadata; "
+                    "def add_brewery_metadata(self, vocab_only):\n"
+                    " original_metadata(self, vocab_only)\n"
+                    f" self.gguf_writer.add_string('brewery.source_tree_sha256', {source_tree_sha256!r})\n"
+                    f" self.gguf_writer.add_string('brewery.llama_cpp_revision', {QWEN4_COMMIT!r})\n"
+                    "ModelBase.prepare_metadata=add_brewery_metadata\n"
+                ).replace("def add_brewery_metadata", "\ndef add_brewery_metadata")
         if expected_types is not None:
             (code / "layer-types.json").write_text(json.dumps(expected_types))
             bootstrap += (
@@ -869,22 +992,24 @@ def export(source, output, report, files, paths, assets, scratch_private=False):
         command += ["--", str(python), "-I", "-B", "-c", bootstrap,
                     "/exporter/convert_hf_to_gguf.py", "--disable-mistral-community-chat-template",
                     "--use-temp-file", "--outfile", "/work/model.gguf", "--outtype", report["outtype"], "/input"]
+        if mmproj:
+            command.append("--mmproj")
         env = {"PATH": "/usr/bin", "HOME": "/work", "USER": "brewery", "TMPDIR": "/work", "HF_HOME": "/work",
                "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "HF_DATASETS_OFFLINE": "1",
                "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "2", "OPENBLAS_NUM_THREADS": "2"}
 
         def limits():
-            ceiling = MAX_SCRATCH_EXPORT if scratch_private else MAX_EXPORT
+            ceiling = MAX_QWEN4_EXPORT if qwen4 else MAX_SCRATCH_EXPORT if scratch_private else MAX_EXPORT
             resource.setrlimit(resource.RLIMIT_FSIZE, (ceiling * 2 + 64 * MIB,) * 2)
-            resource.setrlimit(resource.RLIMIT_AS, (6 << 30,) * 2)
-            resource.setrlimit(resource.RLIMIT_NOFILE, (256, 256))
+            resource.setrlimit(resource.RLIMIT_AS, ((384 if qwen4 else 6) << 30,) * 2)
+            resource.setrlimit(resource.RLIMIT_NOFILE, ((1024 if qwen4 else 256),) * 2)
 
         # Keep exporter stdout separate from the adapter's receipt.
         subprocess.run(command, env=env, stdin=subprocess.DEVNULL, stdout=sys.stderr,
-                       check=True, timeout=600, preexec_fn=limits)
-        need({n: stamp(p) for n, p in selected_paths(source, assets).items()} == files, "source changed during export")
+                       check=True, timeout=7200 if qwen4 else 600, preexec_fn=limits)
+        need({n: stamp(p, qwen4) for n, p in selected_paths(source, assets).items()} == files, "source changed during export")
         model = work / "model.gguf"
-        inventory_out = gguf_inventory(model, report["outtype"], report["expected_gguf_tensors"], arch, expected_types)
+        inventory_out = gguf_inventory(model, report["outtype"], expected, arch, expected_types)
         with model.open("rb") as f:
             sha256 = hashlib.file_digest(f, "sha256").hexdigest()
             os.fsync(f.fileno())
@@ -896,9 +1021,10 @@ def export(source, output, report, files, paths, assets, scratch_private=False):
             err = ctypes.get_errno()
             raise OSError(err, os.strerror(err), str(output))
     return {**report, **({"tokenizer_compatibility_checked": True} if arch == "gpt2" else {}),
+             **({"gguf_architecture": arch} if qwen4 else {}),
              "kind": "export-layer-recipe" if expected_types is not None else "export",
              "tensor_payloads_read": True, "export_runtime_checked": True,
-            "exporter_sha256": CODE_SHA,
+             "exporter_sha256": code_sha,
             "artifact": {"path": str(output / "model.gguf"), "sha256": sha256, "bytes": size},
             "gguf_inventory": inventory_out}
 
@@ -912,6 +1038,8 @@ def main():
     parser.add_argument("--outtype", choices=("bf16", "f16"), help="uniform floating type for inspect/export")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--recipe", type=Path, help="source-bound JSON layer recipe")
+    parser.add_argument("--gguf-component", choices=("text", "mmproj"), default="text")
+    parser.add_argument("--source-tree-sha256")
     parser.add_argument("--scratch-private", action="store_true",
                         help="allow larger and tied models for private standalone BF16 evaluation")
     args = parser.parse_args()
@@ -931,6 +1059,12 @@ def main():
         need(source.is_absolute() and source.resolve(strict=True) == source, "source must be an absolute canonical path")
         paths = selected_paths(source, args.assets)
         report, files = inspect(source, args.outtype or "bf16", paths, args.scratch_private)
+        qwen4 = report["architecture"] == QWEN4
+        mmproj = args.gguf_component == "mmproj"
+        need(not mmproj or (qwen4 and not need_identity), "mmproj requires indexed Qwen4 MoE")
+        need(not qwen4 or not need_identity, "layer recipes do not support indexed Qwen4 MoE")
+        need(args.source_tree_sha256 is None or (qwen4 and is_export and
+             re.fullmatch(r"[a-f0-9]{64}", args.source_tree_sha256)), "invalid Qwen4 source identity")
         report["source_format"] = "safetensors" if args.assets else "hf"
         if need_identity:
             need(args.assets is not None or INDEX in files, "layer recipes require indexed HF or standalone SafeTensors")
@@ -939,11 +1073,12 @@ def main():
                           kind="source-digest", tensor_payloads_read=True)
             if layer_recipe:
                 report = compile_layer_recipe(report, read_json(args.recipe))
-        need({n: stamp(p) for n, p in selected_paths(source, args.assets).items()} == files, "source changed during inspection")
+        need({n: stamp(p, qwen4) for n, p in selected_paths(source, args.assets).items()} == files, "source changed during inspection")
         if is_export:
-            report = export(source, args.output, report, files, paths, args.assets, args.scratch_private)
+            report = export(source, args.output, report, files, paths, args.assets, args.scratch_private, mmproj,
+                            args.source_tree_sha256)
         print(json.dumps(report, sort_keys=True, allow_nan=False))
-    except (OSError, ValueError, TypeError, RecursionError, subprocess.SubprocessError) as err:
+    except (OSError, ValueError, TypeError, KeyError, RecursionError, subprocess.SubprocessError) as err:
         sys.exit(f"HF GGUF export blocked: {err}")
 
 

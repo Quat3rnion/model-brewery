@@ -1521,7 +1521,7 @@ source below. It is not a production worker or a release qualification step.
 | Source | Rule |
 | --- | --- |
 | `gguf` | One file. It must hold only F32, F16 or BF16 weights (and integer tensors). A quantized or split GGUF is refused. The host needs `capabilities.gguf_output`. |
-| `hf` | The host needs `gguf_hf_output` as well. The exporter accepts only bounded Qwen2 and GPT-2 model forms with exact tensor names and shapes. See the limits below. |
+| `hf` | A Library source needs `gguf_hf_output` as well. The exporter checks exact tensor names and shapes for supported Qwen2, GPT-2 and indexed Qwen4 MoE model forms. See the limits below. |
 | `safetensors` | Set `input_ids` to `[weights, assets, optional imatrix]`. Register `weights` as one standalone `.safetensors` file and `assets` as a `kind=assets` directory. Keep all inputs on one worker. Include `config.json`, `tokenizer.json` and `tokenizer_config.json` in `assets`. The worker does not read adjacent files. The host also needs `gguf_safetensors_output`. |
 | `hgn` | Refused. |
 
@@ -1741,10 +1741,39 @@ These checks cover only the tested inputs and BF16 output. They do not
 establish universal runtime support, universal input acceptance, general
 quantization coverage, model quality or release qualification.
 
-The `qwen4_exp` Flash-Next checkpoint remains unsupported for GGUF export.
-Inspection can report its text, projector, MTP and engram tensors, but it does
-not write GGUF files for them. Native text-plus-`mmproj` export and runtime
-pairing remain pending.
+**Indexed Qwen4 MoE.** The `Qwen4MoeForConditionalGeneration` checkpoint with
+`model_type: qwen4_moe` supports separate `text` and `mmproj` outputs.
+The text file includes the PLE table and MTP head. Use `BF16`, `Q8_0`,
+`Q6_K`, `Q5_K_M` or `Q4_K_M` for text. For `mmproj`, set
+`options: {"component":"mmproj","preset":"BF16"}`. Do not supply an imatrix
+or a saved profile. For a private indexed scratch source, set `input_ids` to
+the scratch ID alone and add `options.scratch_sha256` from the revision.
+Its own editor generation must advertise `gguf_indexed_scratch_output`.
+The verified file stays off the Library. Read its path, byte count and SHA-256
+from the convert job, and the tensor types from the verify job.
+
+Use llama.cpp `72a780e6a6b5e64aee96379f67765760003d7948` for Qwen4. Set
+`BREWERY_QWEN4_LLAMA_CPP`, `BREWERY_QWEN4_PYTHON`, `BREWERY_QWEN4_PYTHON_SHA256`,
+`BREWERY_QWEN4_QUANTIZER` and `BREWERY_QWEN4_QUANTIZER_SHA256` in the worker
+engine environment. A venv with an external interpreter needs
+`BREWERY_QWEN4_PYTHON_BASE`, the absolute canonical path to its dedicated
+Python installation. The converter runs without network access. The worker
+can set `hf_gguf_build_queue` to a resource-queue executable to run the HF
+GGUF engine under the shared build gate. Set
+`BREWERY_INDEXED_SCRATCH_GGUF_EDITORS` on the controller to a comma-separated
+list of editor generations with this runtime installed.
+
+The indexed snapshot must provide `tokenizer-compat` and at most 160 GiB
+of converter inputs. Source Python is not loaded. GGUF output is unsplit;
+allow at least four times the source size plus the configured disk reserve
+and space for existing outputs. For K-quants, the 128-wide PLE table uses
+`Q8_0` because K-quant blocks need 256 weights per row. Precision-sensitive
+or block-incompatible tensors can retain a floating type. Check the type of
+each tensor in `report.gguf_tensors`. Both output forms carry
+`brewery.source_tree_sha256` and `brewery.llama_cpp_revision`.
+
+The `qwen4_exp` Flash-Next checkpoint remains inspection-only. Qwen4 MoE
+support does not add export for `Qwen4ExpForConditionalGeneration`.
 
 ### Job kinds
 
