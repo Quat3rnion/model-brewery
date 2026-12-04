@@ -92,6 +92,13 @@ One submit runs `inspect`, `plan`, `convert` and `verify` on one worker. The
 controller stores the workflow, so it survives a client disconnect and a
 controller restart.
 
+With MCP, use `get_state` for capabilities and `check_conversion_eligibility`
+to check the request. Pass the same fields to `create_conversion`, plus
+`idempotency_key`. Use `list_conversions`, `get_conversion`, `get_job` and
+`cancel_conversion` instead of the CLI commands below. Read the catalogs
+with `get_gguf_catalog` and `get_profile_catalog`. Use `save_profile` to save
+a requested custom profile.
+
 1. Register the source (and auxiliary inputs) as models. Check
    the host `capabilities` and `reasons` first; a `409` has the reason.
 2. Write the request JSON: `input_ids`, optional `options` (as for

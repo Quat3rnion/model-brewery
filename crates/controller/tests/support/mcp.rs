@@ -373,6 +373,344 @@ pub(super) fn call(t: &Fixture, name: &str, arguments: Value) -> Value {
 }
 
 #[test]
+fn mcp_conversion_create_replays_the_http_submission() {
+    let mut t = Fixture::new();
+    fs::write(
+        t.path("dispatch.json"),
+        r#"{"hosts":{"alpha":{"local":true,"capabilities":{"gguf_output":true}}}}"#,
+    )
+    .unwrap();
+    t.touch("hold");
+    t.launch();
+    let source = t.register("alpha", "gguf", "/models/source.gguf");
+    let body = json!({"input_ids":[source],"format":"gguf","host":"alpha",
+        "options":{"preset":"Q8_0","threads":2}});
+    assert_eq!(
+        call(&t, "create_conversion", body.clone())["error"]["code"],
+        -32602
+    );
+    let mut args = body.clone();
+    args["idempotency_key"] = json!("bad key");
+    assert_eq!(
+        call(&t, "create_conversion", args.clone())["error"]["code"],
+        -32602
+    );
+    let (status, created) = t.request(
+        "POST",
+        "/api/conversions",
+        Some(body),
+        "Idempotency-Key: conversion-mcp-test\r\n",
+    );
+    assert_eq!(status, 201, "{created}");
+    let created: Value = serde_json::from_str(&created).unwrap();
+    let inspect = created["job_ids"]["inspect"].as_str().unwrap();
+    t.await_job(inspect, |job| job["progress"] == "worker progress");
+
+    args["idempotency_key"] = json!("conversion-mcp-test");
+    let reply = call(&t, "create_conversion", args.clone());
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    let original = t.json(
+        "GET",
+        &format!("/api/conversions/{}", id(&created)),
+        None,
+        200,
+    );
+    assert_eq!(reply["result"]["structuredContent"], original);
+    args["idempotency_key"] = json!("conversion-mcp-match");
+    let duplicate = call(&t, "create_conversion", args.clone());
+    assert_eq!(duplicate["result"]["isError"], false, "{duplicate}");
+    assert_eq!(
+        duplicate["result"]["structuredContent"]["id"],
+        created["id"]
+    );
+    assert_eq!(
+        duplicate["result"]["structuredContent"]["duplicate_of"],
+        true
+    );
+    args["idempotency_key"] = json!("conversion-mcp-test");
+    args["options"]["preset"] = json!("Q4_K_M");
+    let conflict = call(&t, "create_conversion", args.clone());
+    assert_eq!(conflict["result"]["isError"], true, "{conflict}");
+    assert_eq!(
+        conflict["result"]["structuredContent"],
+        json!({"status":409,"details":{"error":"Idempotency-Key already used for a different request"}})
+    );
+    args["idempotency_key"] = json!("conversion-mcp-new");
+    let new = call(&t, "create_conversion", args);
+    assert_eq!(new["result"]["isError"], false, "{new}");
+    assert_ne!(new["result"]["structuredContent"]["id"], created["id"]);
+    assert_eq!(
+        t.json("GET", "/api/state", None, 200)["jobs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn mcp_conversion_lists_reads_and_cancels_one_workflow() {
+    let mut t = Fixture::new();
+    t.touch("hold");
+    t.touch("conversion-fixture");
+    t.launch();
+    let ok = |name, args| {
+        let reply = call(&t, name, args);
+        assert_eq!(reply["result"]["isError"], false, "{name}: {reply}");
+        reply["result"]["structuredContent"].clone()
+    };
+    assert_eq!(ok("list_conversions", json!({})), json!({"conversions":[]}));
+    let source = t.register("alpha", "gguf", "/models/source.gguf");
+    let created = t.json(
+        "POST",
+        "/api/conversions",
+        Some(json!({"input_ids":[source],"decode_backend":"cpu"})),
+        201,
+    );
+    let args = json!({"id":created["id"]});
+    let inspect = created["job_ids"]["inspect"].as_str().unwrap();
+    t.await_job(inspect, |job| job["progress"] == "worker progress");
+    assert_eq!(
+        ok("get_conversion", args.clone())["stage_progress"],
+        json!({"inspect":{"state":"running","progress":"worker progress"}})
+    );
+    let sample =
+        json!({"phase":"hash_input","unit":"bytes","completed":4,"total":8,"updated_at_ms":1});
+    fs::write(
+        t.path("progress-reply.json"),
+        json!({"state":"running","progress":"hashing","progress_detail":sample}).to_string(),
+    )
+    .unwrap();
+    t.await_job(inspect, |job| job["progress"] == "hashing");
+    assert_eq!(
+        ok("get_conversion", args.clone())["stage_progress"]["inspect"]["progress_detail"],
+        sample
+    );
+    t.remove("progress-reply.json");
+    assert_eq!(
+        ok("cancel_conversion", args.clone())["cancel_requested"],
+        true
+    );
+    let cancelled = wait_for(|| {
+        let row = ok("get_conversion", args.clone());
+        (row["state"] == "cancelled").then_some(row)
+    });
+    assert_eq!(cancelled["stage"], "inspect");
+    assert_eq!(cancelled["job_ids"], created["job_ids"]);
+    assert_eq!(cancelled["stage_progress"]["inspect"]["state"], "cancelled");
+    assert_eq!(ok("cancel_conversion", args)["state"], "cancelled");
+    assert_eq!(
+        ok("list_conversions", json!({}))["conversions"][0]["state"],
+        "cancelled"
+    );
+    for tool in ["get_conversion", "cancel_conversion"] {
+        let reply = call(
+            &t,
+            tool,
+            json!({"id":"00000000-0000-0000-0000-000000000001"}),
+        );
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert_eq!(
+            reply["result"]["structuredContent"],
+            json!({"status":404,"details":{"error":"conversion not found"}})
+        );
+    }
+
+    t.remove("hold");
+    let second = t.json(
+        "POST",
+        "/api/conversions",
+        Some(json!({"input_ids":[source],"decode_backend":"cpu","options":{"seed":1}})),
+        201,
+    );
+    let done = wait_for(|| {
+        let row = ok("get_conversion", json!({"id":second["id"]}));
+        (row["state"] != "running").then_some(row)
+    });
+    assert_eq!(done["state"], "succeeded", "{done}");
+    assert_eq!(done["stage"], "verify");
+    assert!(done["artifact_model_id"].is_string());
+    for stage in ["inspect", "plan", "convert", "verify"] {
+        assert!(done["job_ids"][stage].is_string());
+        assert_eq!(done["stage_progress"][stage]["state"], "succeeded");
+    }
+}
+
+#[test]
+fn mcp_conversion_catalogs_are_read_only() {
+    let mut t = Fixture::new();
+    t.launch();
+    let (status, body) = t.request(
+        "POST",
+        "/mcp",
+        Some(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})),
+        &format!("{ACCEPT}{VERSION}"),
+    );
+    assert_eq!(status, 200, "{body}");
+    let catalog: Value = serde_json::from_str(&body).unwrap();
+    let tools = catalog["result"]["tools"].as_array().unwrap();
+    for (name, read_only) in [
+        ("cancel_conversion", false),
+        ("create_conversion", false),
+        ("get_conversion", true),
+        ("list_conversions", true),
+        ("get_gguf_catalog", true),
+        ("get_profile_catalog", true),
+    ] {
+        let tool = tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("{name} is missing"));
+        assert_eq!(tool["annotations"]["readOnlyHint"], read_only);
+        if name == "create_conversion" {
+            let schema = &tool["inputSchema"];
+            assert_eq!(schema["required"], json!(["input_ids", "idempotency_key"]));
+            for field in [
+                "format",
+                "options",
+                "host",
+                "profile_revision",
+                "decode_backend",
+                "allow_duplicate",
+            ] {
+                assert!(schema["properties"].get(field).is_some(), "{field}");
+            }
+        }
+    }
+    for (tool, route) in [
+        ("get_gguf_catalog", "/api/profiles/gguf-catalog"),
+        ("get_profile_catalog", "/api/profiles/catalog"),
+    ] {
+        let reply = call(&t, tool, json!({}));
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        assert_eq!(
+            reply["result"]["structuredContent"],
+            t.json("GET", route, None, 200)
+        );
+    }
+    for forbidden in ["approve_publish", "import_direction", "get_settings"] {
+        let reply = call(&t, forbidden, json!({}));
+        assert_eq!(
+            reply["error"],
+            json!({"code":-32602,"message":"unknown tool"})
+        );
+    }
+    assert!(t.launches().is_empty());
+}
+
+#[test]
+fn mcp_workbench_workflow_checks_capability_and_reuses_http_admission() {
+    let mut t = Fixture::new();
+    t.touch("hold");
+    t.launch();
+    let ok = |name, args| {
+        let reply = call(&t, name, args);
+        assert_eq!(reply["result"]["isError"], false, "{name}: {reply}");
+        reply["result"]["structuredContent"].clone()
+    };
+    let state = ok("get_state", json!({}));
+    assert!(state["event_cursor"].is_number());
+    let beta = state["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|host| host["id"] == "beta")
+        .unwrap();
+    assert_eq!(beta["capabilities"]["plan"], false);
+    assert_eq!(beta["reasons"]["plan"], "not installed");
+    let paths = ok("suggest_paths", json!({"host":"alpha","prefix":"/models/"}));
+    assert_eq!(paths["items"][0]["path"], "/models/demo model.gguf");
+    let source = t.register("alpha", "gguf", "/models/base.gguf");
+    let input = json!({"input_ids":[source]});
+    assert_eq!(
+        ok("check_conversion_eligibility", input.clone()),
+        t.json("POST", "/api/conversions/eligibility", Some(input), 200)
+    );
+    assert!(t.launches().is_empty());
+    let job_args = json!({"kind":"inspect","input_ids":[source],"idempotency_key":"mcp-inspect"});
+    let job = ok("create_job", job_args.clone());
+    assert_eq!(job["kind"], "inspect");
+    assert_eq!(ok("create_job", job_args)["id"], job["id"]);
+    let denied = call(
+        &t,
+        "create_job",
+        json!({"kind":"plan","input_ids":[t.register("beta", "gguf", "/models/base.gguf")],
+            "idempotency_key":"mcp-plan"}),
+    );
+    assert_eq!(denied["result"]["structuredContent"]["status"], 409);
+    assert_eq!(
+        ok("cancel_job", json!({"id":job["id"]}))["cancel_requested"],
+        true
+    );
+    let id = json!({"id":"00000000-0000-0000-0000-000000000001"});
+    for name in [
+        "get_scratch_delta",
+        "read_tensor_sensitivity",
+        "read_circuit",
+    ] {
+        let reply = call(&t, name, id.clone());
+        assert_eq!(reply["result"]["isError"], true, "{name}: {reply}");
+        assert_eq!(
+            reply["result"]["structuredContent"]["status"], 404,
+            "{name}: {reply}"
+        );
+    }
+    let reply = call(
+        &t,
+        "revert_indexed_scratch",
+        json!({
+            "id":id["id"],"sha256":"a".repeat(64),"idempotency_key":"revert-missing"
+        }),
+    );
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert_eq!(
+        reply["result"]["structuredContent"]["status"], 400,
+        "{reply}"
+    );
+}
+
+#[test]
+fn mcp_manages_prompts_models_and_profile_revisions() {
+    let mut t = Fixture::new();
+    t.launch();
+    let ok = |name, args| {
+        let reply = call(&t, name, args);
+        assert_eq!(reply["result"]["isError"], false, "{name}: {reply}");
+        reply["result"]["structuredContent"].clone()
+    };
+    let prompt = ok(
+        "create_prompt",
+        json!({"name":"Trial","text":"original","idempotency_key":"mcp-prompt"}),
+    );
+    let updated = ok(
+        "update_prompt",
+        json!({"id":prompt["id"],"name":"Trial","text":"updated"}),
+    );
+    assert_eq!(updated["id"], prompt["id"]);
+    assert_eq!(ok("get_state", json!({}))["prompts"], json!([updated]));
+    assert_eq!(ok("delete_prompt", json!({"id":prompt["id"]})), json!({}));
+    assert_eq!(ok("get_state", json!({}))["prompts"], json!([]));
+
+    let path = t.path("keep.gguf");
+    fs::write(&path, "keep these model bytes").unwrap();
+    let model = t.register("alpha", "gguf", path.to_str().unwrap());
+    assert_eq!(ok("forget_model", json!({"id":model})), json!({}));
+    assert_eq!(ok("list_models", json!({}))["models"], json!([]));
+    assert_eq!(fs::read_to_string(path).unwrap(), "keep these model bytes");
+
+    let fields = json!({"format":"gguf","name":"Fixture","preset":"Q4_K_M","overrides":{}});
+    let profile = ok("save_profile", fields.clone());
+    assert_eq!(ok("save_profile", fields), profile);
+    assert_eq!(ok("list_profiles", json!({}))["profiles"], json!([profile]));
+    let options = ok(
+        "get_profile_export_options",
+        json!({"revision":profile["revision"]}),
+    );
+    assert_eq!(options["encoder"], "gguf");
+    assert!(t.launches().is_empty());
+}
+
+#[test]
 fn mcp_queue_duplicate_requires_explicit_opt_out() {
     let mut t = Fixture::new();
     fs::write(

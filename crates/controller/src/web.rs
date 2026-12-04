@@ -13,7 +13,7 @@ use crate::{
     suggestions::{self, SuggestError, Suggestions},
 };
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{DefaultBodyLimit, Path, Query, Request, State, rejection::JsonRejection},
     http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
     middleware::{self, Next},
@@ -1396,14 +1396,29 @@ async fn list_conversions(State(app): State<Shared>) -> Result<Json<Vec<Conversi
 async fn get_conversion(
     State(app): State<Shared>,
     Path(id): Path<String>,
-) -> Result<Json<Conversion>> {
+    caller: Option<Extension<crate::findings::Caller>>,
+) -> Result<Json<Value>> {
     let store = app.store.lock().map_err(ApiError::storage)?;
-    Ok(Json(
-        store
-            .conversion(&id)
-            .map_err(ApiError::storage)?
-            .ok_or_else(|| ApiError::not_found("conversion"))?,
-    ))
+    let row = store
+        .conversion(&id)
+        .map_err(ApiError::storage)?
+        .ok_or_else(|| ApiError::not_found("conversion"))?;
+    let mut data = serde_json::to_value(&row).map_err(ApiError::storage)?;
+    if caller.is_some() {
+        let mut stages = serde_json::Map::new();
+        // At most four primary-key reads. Do not read job receipts or events.
+        for (stage, id) in &row.job_ids {
+            if let Some(job) = store.job(id).map_err(ApiError::storage)? {
+                let mut progress = json!({"state":job.state, "progress":job.progress});
+                if let Some(detail) = job.progress_detail {
+                    progress["progress_detail"] = json!(detail);
+                }
+                stages.insert(stage.clone(), progress);
+            }
+        }
+        data["stage_progress"] = Value::Object(stages);
+    }
+    Ok(Json(data))
 }
 
 async fn cancel_conversion(

@@ -46,12 +46,13 @@ fn backend_downloads_without_a_configured_worker() {
     assert_eq!(state["hosts"][0]["capabilities"]["weight_inspect"], true);
     assert_eq!(state["hosts"][0]["capabilities"]["weight_tune"], true);
     assert_eq!(state["hosts"][0]["capabilities"]["weight_packed"], true);
-    let calibration = app.json(
-        "POST",
-        "/api/models/weight-calibration",
-        Some(json!({"name":"Train","activations":[[1,0],[0,1]],"targets":[[2,3],[2,3]]})),
-        201,
+    let reply = super::mcp::call(
+        &app,
+        "register_weight_calibration",
+        json!({"name":"Train","activations":[[1,0],[0,1]],"targets":[[2,3],[2,3]]}),
     );
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    let calibration = &reply["result"]["structuredContent"];
     assert_eq!(calibration["host"], "backend-hf");
     assert_eq!(calibration["kind"], "weight-calibration");
     for bad in [

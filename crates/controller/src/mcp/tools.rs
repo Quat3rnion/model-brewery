@@ -2,8 +2,9 @@ use crate::idempotency;
 use axum::{
     Router,
     body::{Body, to_bytes},
-    http::{Method, Request, header},
+    http::{Method, Request, StatusCode, header},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Map, Value, json};
 use std::{collections::BTreeMap, time::Duration};
 use tokio::time::{Instant, sleep_until};
@@ -15,11 +16,46 @@ const WAIT_MS_MAX: u64 = 5000;
 
 // Never select a route from a client-supplied URL, method or operation ID.
 const ROUTES: &[(&str, &str, &str)] = &[
+    ("get_state", "get", "/api/state"),
+    ("suggest_paths", "post", "/api/suggestions/paths"),
     ("list_models", "get", "/api/models"),
     ("lineage", "get", "/api/models/{id}/lineage"),
     ("register_model", "post", "/api/models"),
+    ("forget_model", "delete", "/api/models/{id}"),
+    (
+        "register_weight_calibration",
+        "post",
+        "/api/models/weight-calibration",
+    ),
+    ("create_prompt", "post", "/api/prompts"),
+    ("update_prompt", "put", "/api/prompts/{id}"),
+    ("delete_prompt", "delete", "/api/prompts/{id}"),
+    ("list_conversions", "get", "/api/conversions"),
+    ("get_conversion", "get", "/api/conversions/{id}"),
+    ("create_conversion", "post", "/api/conversions"),
+    ("cancel_conversion", "post", "/api/conversions/{id}/cancel"),
+    (
+        "check_conversion_eligibility",
+        "post",
+        "/api/conversions/eligibility",
+    ),
+    ("get_gguf_catalog", "get", "/api/profiles/gguf-catalog"),
+    ("get_profile_catalog", "get", "/api/profiles/catalog"),
+    ("list_profiles", "get", "/api/profiles"),
+    ("save_profile", "post", "/api/profiles"),
+    (
+        "get_profile_export_options",
+        "get",
+        "/api/profiles/{revision}/export-options",
+    ),
     ("list_scratch", "get", "/api/scratch"),
     ("get_scratch", "get", "/api/scratch/{id}"),
+    ("get_scratch_delta", "get", "/api/scratch/{id}/delta"),
+    (
+        "revert_indexed_scratch",
+        "post",
+        "/api/scratch/{id}/revert_indexed",
+    ),
     ("run_heretic", "post", "/api/scratch/heretic"),
     (
         "reproduce_heretic",
@@ -45,7 +81,13 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ),
     ("steer_feature", "post", "/api/jobs"),
     ("tensor_sensitivity", "post", "/api/jobs"),
+    (
+        "read_tensor_sensitivity",
+        "get",
+        "/api/jobs/{id}/sensitivity",
+    ),
     ("find_circuit", "post", "/api/jobs"),
+    ("read_circuit", "get", "/api/jobs/{id}/circuit"),
     ("quantization_damage_map", "post", "/api/jobs"),
     (
         "read_quantization_damage",
@@ -55,6 +97,8 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("read_feature_trace", "get", "/api/jobs/{id}/trace/features"),
     ("routing_atlas", "get", "/api/jobs/{id}/trace/routing-atlas"),
     ("get_job", "get", "/api/jobs/{id}"),
+    ("create_job", "post", "/api/jobs"),
+    ("cancel_job", "post", "/api/jobs/{id}/cancel"),
     ("list_interventions", "get", "/api/interventions"),
     ("create_intervention", "post", "/api/interventions"),
     (
@@ -106,7 +150,26 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("diff_behavior", "get", "/api/diff/behavior"),
     ("read_token_loss_diff", "get", "/api/diff/token-loss"),
     ("weight_spectra", "post", "/api/weight-spectra"),
+    ("list_saes", "get", "/api/saes"),
+    ("create_sae", "post", "/api/saes"),
+    ("create_sae_version", "post", "/api/saes/{id}/versions"),
+    (
+        "get_sae_version",
+        "get",
+        "/api/saes/{id}/versions/{version}",
+    ),
+    (
+        "export_sae_weights",
+        "get",
+        "/api/saes/{id}/versions/{version}/safetensors",
+    ),
+    ("import_crosscoder", "post", "/api/crosscoders"),
     ("crosscoder_diff", "get", "/api/crosscoders/{id}"),
+    (
+        "export_crosscoder_weights",
+        "get",
+        "/api/crosscoders/{id}/safetensors",
+    ),
     (
         "request_publish",
         "post",
@@ -121,14 +184,74 @@ const TRACE_VIEWS: &[(&str, &str)] = &[
     ("model_logits", "/api/jobs/{id}/trace/model-logits"),
 ];
 
+#[cfg(test)]
+#[test]
+fn every_http_operation_has_an_mcp_tool_or_an_exclusion() {
+    let contract: Value = serde_json::from_str(API).unwrap();
+    let mut expected: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for &(name, method, path) in ROUTES {
+        let operation = contract["paths"][path][method]["operationId"]
+            .as_str()
+            .unwrap();
+        expected.entry(operation).or_default().push(name);
+    }
+    for &(_, path) in TRACE_VIEWS {
+        let operation = contract["paths"][path]["get"]["operationId"]
+            .as_str()
+            .unwrap();
+        expected.entry(operation).or_default().push("read_trace");
+    }
+    let mut documented = BTreeMap::new();
+    for line in include_str!("coverage.md").lines().skip(4) {
+        let mut cells = line.trim_matches('|').split('|').map(str::trim);
+        let id = cells.next().unwrap().trim_matches('`');
+        let coverage = cells.next().unwrap();
+        assert!(cells.next().is_none(), "{line}");
+        assert!(documented.insert(id, coverage).is_none(), "duplicate {id}");
+    }
+    for path in object(&contract["paths"]).values() {
+        for operation in object(path).values() {
+            let id = operation["operationId"].as_str().unwrap();
+            let coverage = documented
+                .remove(id)
+                .unwrap_or_else(|| panic!("unclassified operation {id}"));
+            if let Some(names) = expected.remove(id) {
+                let tools: Vec<_> = coverage
+                    .split(", ")
+                    .map(|name| name.trim_matches('`'))
+                    .collect();
+                assert_eq!(tools, names, "{id}");
+            } else {
+                assert!(
+                    coverage
+                        .strip_prefix("Excluded: ")
+                        .is_some_and(|reason| !reason.is_empty()),
+                    "{id}: {coverage}"
+                );
+            }
+        }
+    }
+    assert!(expected.is_empty());
+    assert!(documented.is_empty(), "stale rows: {documented:?}");
+}
+
 struct Route {
     fixed_kind: Option<&'static str>,
     path: &'static str,
-    write: bool,
+    method: Method,
+    read_only: bool,
+    body: BodyKind,
     path_params: Vec<String>,
     query_params: Vec<String>,
     schema: Value,
     description: String,
+}
+
+#[derive(Clone, Copy)]
+enum BodyKind {
+    None,
+    Json,
+    Multipart,
 }
 
 pub(crate) struct Server {
@@ -179,6 +302,39 @@ impl Server {
         for (&name, route) in &routes {
             let mut schema = route.schema.clone();
             let description = match name {
+                "get_state" => {
+                    "Read the workbench snapshot: hosts, capabilities, reasons, eligibility, models, prompts, job summaries, and event_cursor. Check the target worker's capabilities before submitting a job or conversion."
+                }
+                "create_conversion" => {
+                    "Queue one inspect, plan, convert, and verify workflow. Check the source worker's capabilities and reasons with get_state first; use check_conversion_eligibility for this request. Use the GGUF catalog for GGUF presets and the profile catalog for editable HGN tensors. Save the idempotency_key and request. Replay with the same key and arguments; never use a new key to retry. Poll get_conversion. Stop on failure; report the error and child job ID. A succeeded workflow is not quality evidence and is not release-qualified."
+                }
+                "get_conversion" => {
+                    "Read state, stage, job_ids, and compact stage_progress. Returns error or artifact_model_id when present. Running includes a queued child. Use get_job for a full receipt, including the private export path when there is no Library artifact. Stop on failure. Success is not quality evidence and is not release-qualified."
+                }
+                "cancel_conversion" | "cancel_job" => {
+                    "Request cancellation only if the user asks or your own submission was incorrect. Poll until terminal; a timeout does not prove cancellation."
+                }
+                "get_gguf_catalog" => {
+                    "Read the pinned GGUF presets and tensor types. Use only catalog entries and supply an imatrix when the entry requires it. A catalog entry does not prove worker or source support."
+                }
+                "get_profile_catalog" => {
+                    "Read the HGN tensor catalog and its digest. Use only editable tensors for a custom profile. Custom HGN profiles need an HF source and CPU backends."
+                }
+                "check_conversion_eligibility" => {
+                    "Check source, options and worker admission without starting a conversion. A positive check does not reserve a worker or disk space. Report blockers instead of bypassing them."
+                }
+                "create_job" => {
+                    "Queue one job using the controller's per-kind validation and admission. Check get_state first. Use create_conversion for a normal conversion and transfer_preview before transfer. Retry only with the same key and arguments. Poll get_job. Results are not release-qualified."
+                }
+                "create_sae" | "create_sae_version" | "import_crosscoder" => {
+                    "Save a pinned artifact from metadata and base64 SafeTensors bytes. The MCP request limit is 256 KiB; use the workbench multipart API for larger files. Results are not release-qualified."
+                }
+                "forget_model" => {
+                    "Remove a Library record only. Does not delete worker files. Use only when requested."
+                }
+                "export_sae_weights" | "export_crosscoder_weights" => {
+                    "Check that the artifact exists and return a relative workbench URL for its SafeTensors download."
+                }
                 "start_trace" => {
                     "Queue a CPU trace for one Library GGUF or HGN v2, or one scratch revision with private GGUF. Use a reviewed version 2 direction: options.gguf_projection needs the A5 runtime and supports one direction; options.hgn_projection accepts second_source_layer for orthogonal rank two. Alpha is in (0,4]. HGN accepts up to 2048 tokens. Poll with get_job."
                 }
@@ -190,7 +346,7 @@ impl Server {
                     "Queue empirical Fisher sensitivity on the pinned W4 held-out corpus for one GGUF or private scratch GGUF. Select layers or exact tensor names. Poll with get_job. Results are not release-qualified."
                 }
                 "find_circuit" => {
-                    "Queue a CPU sweep of activation sites for one pinned GGUF (Library or private scratch) and two equal-length prompts. Measure the top sites with independent activation patches. Poll with get_job. Cite the saved artifact at /api/jobs/{id}/circuit."
+                    "Queue a CPU sweep of activation sites for one pinned GGUF (Library or private scratch) and two equal-length prompts. Measure the top sites with independent activation patches. Poll with get_job and read the saved artifact with read_circuit."
                 }
                 "quantization_damage_map" => {
                     "Compare pinned Library BF16 and quantized GGUFs on the same worker. Choose target_logit for logit drift or corpus_nll for mean next-token loss on all W4 held-out lines. Read the damage map after the job finishes. The job does not apply its recipe proposal."
@@ -202,7 +358,8 @@ impl Server {
                     "Read an immutable direction artifact, including operator provenance for imports. For cosine, give reference_id and reference_layer. Two fitted directions must use the same HGN checkpoint and behavior. If either is imported, both must be version 2 and use the same checkpoint hash. Imports have no measured separation scores."
                 }
                 "export_direction" => {
-                    schema["properties"]["id"]["description"] = json!("Fitted direction job ID to export.");
+                    schema["properties"]["id"]["description"] =
+                        json!("Fitted direction job ID to export.");
                     "Export a stored Brewery-fitted direction as the v2 bundle (model_id, manifest, base64 float32 .npy) that the operator import route consumes. Read-only; imported directions cannot be exported."
                 }
                 "create_direction_intervention" => {
@@ -244,12 +401,7 @@ impl Server {
                 }
                 _ => &route.description,
             };
-            tools.push(tool(
-                name,
-                description,
-                schema,
-                !route.write || name == "plan_experts",
-            ));
+            tools.push(tool(name, description, schema, route.read_only));
         }
         let variants: Vec<_> = trace_views
             .iter()
@@ -359,6 +511,9 @@ impl Server {
         };
         let data = match name {
             "list_models" => json!({"models":result}),
+            "list_conversions" => json!({"conversions":result}),
+            "list_profiles" => json!({"profiles":result}),
+            "list_saes" => json!({"saes":result}),
             "list_scratch" => json!({"revisions":result}),
             "list_interventions" => json!({"interventions":result}),
             "list_findings" => json!({"findings":result}),
@@ -376,17 +531,28 @@ impl Server {
         body: Vec<u8>,
         caller: crate::findings::Caller,
     ) -> Result<Value, Value> {
+        // Verify large downloads by reading their metadata instead of fetching
+        // the binary just to discard it. Control vectors validate on export.
+        let metadata = path.strip_suffix("/safetensors");
         let mut request = Request::builder()
-            .method(if route.write {
-                Method::POST
-            } else {
-                Method::GET
-            })
-            .uri(path)
+            .method(route.method.clone())
+            .uri(metadata.unwrap_or(path))
             .extension(caller);
-        if route.write {
-            request = request.header(header::CONTENT_TYPE, "application/json");
-        }
+        let body = match route.body {
+            BodyKind::None => body,
+            BodyKind::Json => {
+                request = request.header(header::CONTENT_TYPE, "application/json");
+                body
+            }
+            BodyKind::Multipart => {
+                let (boundary, body) = multipart(&body)?;
+                request = request.header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                );
+                body
+            }
+        };
         if let Some(key) = key {
             request = request.header("Idempotency-Key", key);
         }
@@ -405,7 +571,13 @@ impl Server {
             .await
             .expect("Axum Router has an infallible service error type");
         let status = response.status();
-        if status.is_success() && !route.write && route.path.ends_with("/gguf") {
+        if status == StatusCode::NO_CONTENT {
+            return Ok(json!({}));
+        }
+        if status.is_success()
+            && route.read_only
+            && (route.path.ends_with("/gguf") || metadata.is_some())
+        {
             // Export has validated the rules. The client downloads the binary
             // separately through the workbench, not as a JSON tool result.
             return Ok(json!({"url":format!("/api{path}")}));
@@ -438,12 +610,33 @@ impl Route {
             .as_str()
             .expect("tool source operation")
             .into();
-        let write = method == "post";
+        let read_only = method == "get"
+            || matches!(
+                path,
+                "/api/suggestions/paths"
+                    | "/api/conversions/eligibility"
+                    | "/api/scratch/experts/{id}/plan"
+            );
+        let body = resolve(contract, &operation["requestBody"]);
+        let mut body_kind = BodyKind::None;
         let mut schema = if let Some(kind) = fixed_kind {
+            body_kind = BodyKind::Json;
             fixed_job_schema(contract, kind)
-        } else if write {
-            let body = resolve(contract, &operation["requestBody"]);
-            resolve(contract, &body["content"]["application/json"]["schema"])
+        } else if let Some(schema) = body["content"]["application/json"].get("schema") {
+            body_kind = BodyKind::Json;
+            match path {
+                "/api/jobs" => job_schema(contract, schema),
+                "/api/profiles" => profile_schema(contract, schema),
+                _ => resolve(contract, schema),
+            }
+        } else if let Some(schema) = body["content"]["multipart/form-data"].get("schema") {
+            body_kind = BodyKind::Multipart;
+            let mut schema = resolve(contract, schema);
+            schema["properties"]["weights"] = json!({
+                "type":"string", "contentEncoding":"base64",
+                "description":"Base64 SafeTensors bytes. The MCP request limit is 256 KiB including metadata; upload larger files with the workbench API."
+            });
+            schema
         } else {
             json!({"type":"object"})
         };
@@ -468,10 +661,12 @@ impl Route {
                         query_params.push(original_name.into());
                         original_name
                     }
-                    Some("header") if write && original_name == "Idempotency-Key" => {
+                    Some("header") if method == "post" && original_name == "Idempotency-Key" => {
                         "idempotency_key"
                     }
-                    Some("header") if write && original_name == "Brewery-Allow-Duplicate" => {
+                    Some("header")
+                        if method == "post" && original_name == "Brewery-Allow-Duplicate" =>
+                    {
                         definition = json!({
                             "type": "boolean",
                             "default": false,
@@ -496,17 +691,20 @@ impl Route {
                 }
             }
         }
-        assert!(
-            !write
-                || properties.contains_key("idempotency_key")
-                || path == "/api/scratch/experts/{id}/plan"
-        );
         schema["properties"] = json!(properties);
         schema["required"] = json!(required);
         schema["additionalProperties"] = json!(false);
         Self {
             fixed_kind,
-            write,
+            method: match method {
+                "get" => Method::GET,
+                "post" => Method::POST,
+                "put" => Method::PUT,
+                "delete" => Method::DELETE,
+                _ => panic!("unsupported OpenAPI method"),
+            },
+            read_only,
+            body: body_kind,
             path: path.strip_prefix("/api").unwrap(),
             path_params,
             query_params,
@@ -550,11 +748,16 @@ impl Route {
         for name in &self.path_params {
             let value = args.remove(name).ok_or("missing path argument")?;
             let value = match name.as_str() {
-                "id" if self.schema["properties"][name]["format"] == "sha256" => value
-                    .as_str()
-                    .filter(|id| brewery_worker::is_digest(id))
-                    .ok_or("id must be a SHA-256 digest")?
-                    .to_owned(),
+                "id" | "revision"
+                    if name == "revision"
+                        || self.schema["properties"][name]["format"] == "sha256" =>
+                {
+                    value
+                        .as_str()
+                        .filter(|id| brewery_worker::is_digest(id))
+                        .ok_or("argument must be a SHA-256 digest")?
+                        .to_owned()
+                }
                 "id" => {
                     let id = value.as_str().ok_or("id must be a controller UUID")?;
                     uuid::Uuid::try_parse(id)
@@ -598,7 +801,7 @@ impl Route {
                 separator = '&';
             }
         }
-        let body = if self.write {
+        let body = if !matches!(self.body, BodyKind::None) {
             if let Some(kind) = self.fixed_kind {
                 args.insert("kind".into(), json!(kind));
             }
@@ -608,6 +811,66 @@ impl Route {
         };
         Ok((path, key, allow_duplicate, body))
     }
+}
+
+fn multipart(body: &[u8]) -> Result<(String, Vec<u8>), Value> {
+    let value: Value = serde_json::from_slice(body).expect("serialized multipart arguments");
+    let weights = value["weights"]
+        .as_str()
+        .and_then(|text| STANDARD.decode(text).ok())
+        .ok_or_else(|| failure(400, "weights must be base64 SafeTensors bytes"))?;
+    let metadata = value["metadata"].to_string();
+    // Never interpolate caller-controlled header fields. Use a delimiter
+    // absent from both parts, including arbitrary binary weights.
+    let boundary = loop {
+        let candidate = format!("brewery-{}", uuid::Uuid::new_v4());
+        if !metadata.contains(&candidate)
+            && !weights
+                .windows(candidate.len())
+                .any(|bytes| bytes == candidate.as_bytes())
+        {
+            break candidate;
+        }
+    };
+    let mut parts = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"metadata\"\r\n\r\n{metadata}\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"weights\"\r\n\r\n"
+    )
+    .into_bytes();
+    parts.extend(weights);
+    parts.extend(format!("\r\n--{boundary}--\r\n").bytes());
+    Ok((boundary, parts))
+}
+
+fn job_schema(contract: &Value, schema: &Value) -> Value {
+    let mut result = resolve(
+        contract,
+        &contract["components"]["schemas"]["JobRequestFields"],
+    );
+    let mut variants = resolve(contract, &schema["oneOf"]);
+    for variant in variants.as_array_mut().expect("job variants") {
+        // The outer schema closes the body and includes MCP header arguments.
+        // The repeated HTTP base in each branch must not reject those headers.
+        for rules in variant["allOf"].as_array_mut().expect("job rules") {
+            object_mut(rules).remove("additionalProperties");
+        }
+    }
+    result["oneOf"] = variants;
+    result
+}
+
+fn profile_schema(contract: &Value, schema: &Value) -> Value {
+    let mut result = resolve(contract, schema);
+    let mut props: Map<String, Value> = Map::new();
+    for variant in result["oneOf"].as_array().expect("profile variants") {
+        for key in object(&variant["properties"]).keys() {
+            // Validation and format-specific properties remain in oneOf.
+            props.insert(key.clone(), json!({}));
+        }
+    }
+    result["type"] = json!("object");
+    result["properties"] = json!(props);
+    result
 }
 
 fn fixed_job_schema(contract: &Value, kind: &str) -> Value {

@@ -261,7 +261,7 @@
       "post": {
         "operationId": "sendMcpMessage",
         "summary": "Send one MCP JSON-RPC message",
-        "description": "Stateless MCP Streamable HTTP, protocol 2025-06-18. Send Accept: application/json, text/event-stream and Content-Type: application/json. Send MCP-Protocol-Version: 2025-06-18 after initialize. Use tools/list to discover tool input schemas. Each write tool requires idempotency_key. No settings, worker administration, publish approval, or deploy tool is available.",
+        "description": "Stateless MCP Streamable HTTP, protocol 2025-06-18. Send Accept: application/json, text/event-stream and Content-Type: application/json. Send MCP-Protocol-Version: 2025-06-18 after initialize. Use tools/list to discover tool input schemas. Tools backed by routes that accept Idempotency-Key require idempotency_key. No settings, worker administration, publish approval, or deploy tool is available.",
         "parameters": [
           {"name": "MCP-Protocol-Version", "in": "header", "schema": {"const": "2025-06-18"}}
         ],
