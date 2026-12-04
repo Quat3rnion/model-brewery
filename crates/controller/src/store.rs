@@ -938,7 +938,8 @@ impl Store {
     #[allow(dead_code)] // Consumed by the HF publication workstream.
     pub(crate) fn gguf_runtime_evidence(
         &self,
-        model_id: &str,
+        producer_job_id: &str,
+        output_model_id: &str,
         sha256: &str,
     ) -> Result<Option<Value>> {
         if !brewery_worker::is_digest(sha256) {
@@ -951,26 +952,57 @@ impl Store {
              WHERE c.state='succeeded' AND j.state='succeeded'
              AND json_extract(c.body,'$.quality_status')='passed'
              AND json_extract(c.body,'$.stage')='runtime'
-             AND (json_extract(c.body,'$.artifact_model_id')=?1
+             AND json_extract(c.body,'$.job_ids.runtime')=j.id
+             AND json_extract(j.body,'$.cancel_requested')=0
+             AND json_extract(c.body,'$.job_ids.convert')=?1
+             AND ((json_extract(c.body,'$.indexed_editor') IS NULL
+                 AND json_extract(c.body,'$.artifact_model_id')=?2)
                OR (json_extract(c.body,'$.indexed_editor') IS NOT NULL
-                 AND json_extract(c.body,'$.input_ids[0]')=?1))
-             AND json_extract(j.result,'$.candidate_sha256')=?2
+                 AND json_extract(j.envelope,'$.inputs[1].id')=?2))
+             AND json_extract(j.result,'$.candidate_sha256')=?3
              AND json_extract(j.result,'$.passed')=1
+             AND json_extract(j.result,'$.reference_receipt.status')='approved'
+             AND json_extract(j.result,'$.scored_tokens')>=100
              ORDER BY j.seq DESC LIMIT 1",
-                params![model_id, sha256],
+                params![producer_job_id, output_model_id, sha256],
                 |row| row.get(0),
             )
             .optional()?;
         result
             .map(|raw| {
-                let report: Value = serde_json::from_str(&raw)?;
+                let mut report: Value = serde_json::from_str(&raw)?;
+                if let Some(reference) = report
+                    .get_mut("reference_receipt")
+                    .and_then(Value::as_object_mut)
+                {
+                    reference.retain(|key, _| {
+                        matches!(
+                            key.as_str(),
+                            "status"
+                                | "basis"
+                                | "sha256"
+                                | "ppl"
+                                | "max_ppl"
+                                | "ctx"
+                                | "chunks"
+                                | "scored_tokens"
+                                | "corpus_sha256"
+                                | "llama_cpp_revision"
+                                | "executable_sha256"
+                        )
+                    });
+                }
                 Ok(Value::Object(
                     [
                         "candidate_sha256",
                         "reference_sha256",
+                        "reference_receipt",
                         "corpus_sha256",
                         "ctx",
                         "chunks",
+                        "scored_tokens",
+                        "candidate_context",
+                        "reference_context",
                         "candidate_ppl",
                         "reference_ppl",
                         "ppl_ratio",
@@ -1536,6 +1568,70 @@ fn save_conversion(tx: &Transaction<'_>, row: &Conversion) -> Result<()> {
         params![row.state.key(), row.current_job(), encode(row)?, row.id],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod runtime_evidence_tests {
+    use super::*;
+
+    #[test]
+    fn indexed_gguf_runtime_evidence_requires_exact_output_identity() {
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let sha256 = "a".repeat(64);
+        // The two output artifacts have identical bytes and share a scratch
+        // source, but only B ran and passed the mandatory runtime check.
+        for (key, stage, passed) in [("a", "verify", false), ("b", "runtime", true)] {
+            let producer = format!("producer-{key}");
+            let end_job = format!("{stage}-{key}");
+            let output = format!("output-{key}");
+            let conversion_id = format!("conversion-{key}");
+            let result = json!({"candidate_sha256":sha256,"passed":passed,"scored_tokens":16368,
+                "reference_receipt":{"status":"approved","sha256":sha256,"path":"/private/model.gguf"}});
+            let envelope = json!({"inputs":[{"id":"scratch"},{"id":output}]});
+            store.conn.execute(
+                "INSERT INTO jobs(id,state,body,envelope,result) VALUES (?1,'succeeded',?2,?3,?4)",
+                params![end_job, r#"{"cancel_requested":false}"#, encode(&envelope).unwrap(),
+                    encode(&result).unwrap()],
+            ).unwrap();
+            let body = json!({"stage":stage,"indexed_editor":"fixture","input_ids":["scratch"],
+                "quality_status":if passed {"passed"} else {"not_checked"},
+                "job_ids":{"convert":producer,(stage):end_job}});
+            store.conn.execute(
+                "INSERT INTO conversions(id,state,current_job,body) VALUES (?1,'succeeded',?2,?3)",
+                params![conversion_id, end_job, encode(&body).unwrap()],
+            ).unwrap();
+        }
+
+        let different_sha = "b".repeat(64);
+        for (producer, output, digest) in [
+            ("producer-a", "output-a", &sha256),
+            ("producer-a", "output-b", &sha256),
+            ("producer-b", "output-a", &sha256),
+            ("producer-b", "scratch", &sha256),
+            ("producer-b", "output-b", &different_sha),
+        ] {
+            assert!(
+                store
+                    .gguf_runtime_evidence(producer, output, digest)
+                    .unwrap()
+                    .is_none(),
+                "unexpected evidence for {producer}/{output}/{digest}"
+            );
+        }
+        let evidence = store
+            .gguf_runtime_evidence("producer-b", "output-b", &sha256)
+            .unwrap()
+            .unwrap();
+        assert_eq!(evidence["candidate_sha256"], sha256);
+        assert_eq!(
+            evidence["reference_receipt"],
+            json!({"status":"approved","sha256":sha256})
+        );
+    }
 }
 
 fn insert_job(tx: &Transaction<'_>, job: &Job, envelope: &Envelope) -> Result<()> {
