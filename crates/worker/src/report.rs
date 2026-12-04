@@ -120,6 +120,7 @@ pub fn engine_exit(base: &Path, status: ExitStatus) -> String {
         "GGUF inference is unavailable: BREWERY_GGUF_LLAMA_SERVER_SHA256 does not match the configured executable"
     } else if log.lines().any(|s| {
         s == "installed hf runtime record sha-256 mismatch"
+            || s.starts_with("brewery-engine: brewery_hf_runtime_records_sha256: installed hf runtime record sha-256 mismatch:")
             || (s.starts_with("brewery-engine: offline tool failed (")
                 && s.ends_with("): installed hf runtime record sha-256 mismatch"))
     }) {

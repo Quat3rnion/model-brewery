@@ -2,11 +2,11 @@
 
 from contextlib import chdir, nullcontext, redirect_stdout
 import base64
-import builtins
 import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -100,6 +100,7 @@ class InstalledRuntimeTests(unittest.TestCase):
             site = venv / "lib/python3.12/site-packages"
             info = site / "transformers-5.27.0.dev0.dist-info"
             info.mkdir(parents=True)
+            (venv / "pyvenv.cfg").write_text("include-system-site-packages = false\n")
             package = site / "transformers"
             package.mkdir()
             archive = root / f"transformers-{runtime.TRANSFORMERS}.tar.gz"
@@ -119,40 +120,15 @@ class InstalledRuntimeTests(unittest.TestCase):
                     out.write(f"{path.relative_to(site)},sha256={digest.decode()},{len(data)}\n")
                 out.write(f"{record.relative_to(site)},,\n")
             sha = hashlib.sha256(record.read_bytes()).hexdigest()
-            manifest = json.dumps({info.name: sha}, separators=(",", ":")).encode()
+            manifest = json.dumps({info.name: sha, "pyvenv.cfg":
+                hashlib.sha256((venv / "pyvenv.cfg").read_bytes()).hexdigest()},
+                sort_keys=True, separators=(",", ":")).encode()
             entry = package / "__init__.py"
             entry.write_bytes(b"fixture = None\n")
-            model = root / "model"
-            model.mkdir()
-            (model / "config.json").write_text(json.dumps({
-                "model_type": "qwen4_moe", "architectures": ["Qwen4MoeForConditionalGeneration"],
-            }))
-            (model / "model.safetensors.index.json").write_text(json.dumps({
-                "weight_map": {"weight": "fixture.safetensors"},
-            }))
-            (model / "fixture.safetensors").touch()
-            request = {"kind": "generate", "format": "hf", "model": str(model),
-                       "threads": 1, "tokenizer": str(root / "tokenizer"),
-                       "runtime_records_sha256": hashlib.sha256(manifest).hexdigest(),
-                       "prompt": "fixture", "max_tokens": 16}
-            real_import = builtins.__import__
-
-            def guard_import(name, *args, **kwargs):
-                if name == "torch":
-                    self.fail("tampered installation reached third-party imports")
-                return real_import(name, *args, **kwargs)
-
-            with (chdir(root), patch.object(sys, "version_info", (3, 12, 13)),
-                  patch.object(sys, "executable", str(venv / "bin/python")),
-                  patch.object(sys, "prefix", str(venv)), patch.object(sys, "path", [*sys.path, str(site)]),
-                  patch.object(runtime, "TOKENIZER", {}),
-                  patch.object(builtins, "__import__", guard_import),
-                  patch.object(runtime, "ARCHIVE_SHA", hashlib.sha256(archive.read_bytes()).hexdigest()),
-                  self.assertRaisesRegex(ValueError, "installed HF runtime RECORD SHA-256 mismatch")):
-                Path("request.json").write_text(json.dumps(request))
-                runtime.main()
+            pin = hashlib.sha256(manifest).hexdigest()
+            with self.assertRaisesRegex(ValueError, "installed HF runtime RECORD SHA-256 mismatch"):
+                runtime.installed_runtime(site, pin)
             entry.write_bytes(entries[entry])
-            pin = request["runtime_records_sha256"]
             self.assertEqual(runtime.installed_runtime(site, pin), pin)
 
 
@@ -225,10 +201,14 @@ class HfGenerationTests(unittest.TestCase):
                   patch.object(sys, "prefix", str(root / ".venv")),
                   patch.object(sys, "path", sys.path.copy()),
                   patch.object(sys, "pycache_prefix", None),
+                  patch.dict(os.environ, {
+                      "BREWERY_OFFLINE_PYTHON_STDLIB": str(Path(os.__file__).parent),
+                      "BREWERY_VERIFIED_HF_PACKAGES": str(root / "packages"),
+                      "BREWERY_VERIFIED_HF_ARCHIVE": str(root / f"transformers-{runtime.TRANSFORMERS}.tar.gz"),
+                  }),
                   patch.dict(sys.modules, {"torch": torch, "transformers": transformers,
                                            tokenizer_module.__name__: tokenizer_module}),
                   patch.object(runtime, "verify"),
-                  patch.object(runtime, "installed_runtime", create=True),
                   patch.object(importlib.metadata, "distribution", return_value=distribution),
                   patch.object(importlib.metadata, "version", return_value="0.14.0")):
                 Path("request.json").write_text(json.dumps(request))

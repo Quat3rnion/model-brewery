@@ -14,6 +14,7 @@ import re
 import socket
 import subprocess
 import sys
+import sysconfig
 import time
 from types import ModuleType
 
@@ -60,6 +61,7 @@ def installed_runtime(site, pin=None):
         venv = site.parents[2]
         records = {path.parent.name: path.read_bytes() for path in site.glob("*.dist-info/RECORD")}
         manifest = {name: hashlib.sha256(data).hexdigest() for name, data in records.items()}
+        manifest["pyvenv.cfg"] = hashlib.sha256((venv / "pyvenv.cfg").read_bytes()).hexdigest()
         digest = hashlib.sha256(
             json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
@@ -106,8 +108,7 @@ def installed_runtime(site, pin=None):
 def runtime_site():
     if sys.version_info[:3] != (3, 12, 13):
         raise ValueError("expected Frame Python 3.12.13")
-    venv = Path(sys.executable).parent.parent.resolve()
-    return venv / "lib/python3.12/site-packages"
+    return Path(os.environ["BREWERY_VERIFIED_HF_PACKAGES"])
 
 
 def hf_generation_settings(limit):
@@ -119,21 +120,32 @@ def hf_generation_settings(limit):
     }
 
 
-def hf_generator(path, tokenizer_path, threads, records_pin):
+def load_hf_runtime():
     site = runtime_site()
-    archive = site.parents[3] / f"transformers-{TRANSFORMERS}.tar.gz"
+    archive = Path(os.environ["BREWERY_VERIFIED_HF_ARCHIVE"])
     verify(archive, ARCHIVE_SHA)
-    if not isinstance(records_pin, str) or not re.fullmatch("[0-9a-f]{64}", records_pin):
-        raise InstalledRuntimeError()
-    installed_runtime(site, records_pin)
     cache = Path.cwd() / "unpopulated-pycache"
     cache.mkdir(mode=0o700)
     sys.pycache_prefix = str(cache)
-    sys.path.append(str(site))
+    # Do not process site.py or use virtual-environment discovery.
+    stdlib = Path(os.environ["BREWERY_OFFLINE_PYTHON_STDLIB"])
+    sys.path[:] = [str(stdlib), str(stdlib / "lib-dynload"), str(site)]
     distribution = importlib.metadata.distribution("transformers")
     origin = json.loads(distribution.read_text("direct_url.json"))
     if distribution.version != "5.27.0.dev0" or origin["url"] != archive.as_uri():
         raise ValueError("expected Transformers installed from the pinned archive")
+    import torch
+    from transformers import GenerationConfig, Qwen4MoeForConditionalGeneration, tokenization_python
+
+    if torch.__version__ != "2.14.1+cpu" or importlib.metadata.version("tiktoken") != "0.14.0":
+        raise ValueError("expected the pinned CPU dependencies")
+    return torch, GenerationConfig, Qwen4MoeForConditionalGeneration, tokenization_python
+
+
+def hf_generator(path, tokenizer_path, threads, records_pin):
+    if not isinstance(records_pin, str) or not re.fullmatch("[0-9a-f]{64}", records_pin):
+        raise InstalledRuntimeError()
+    torch, GenerationConfig, Qwen4MoeForConditionalGeneration, tokenization_python = load_hf_runtime()
     for name, pin in TOKENIZER.items():
         verify(tokenizer_path / name, pin)
     with (path / "config.json").open(encoding="utf-8") as file:
@@ -150,11 +162,6 @@ def hf_generator(path, tokenizer_path, threads, records_pin):
     ):
         raise ValueError("HF generation requires a flat SafeTensors shard index")
 
-    import torch
-    from transformers import GenerationConfig, Qwen4MoeForConditionalGeneration, tokenization_python
-
-    if torch.__version__ != "2.14.1+cpu" or importlib.metadata.version("tiktoken") != "0.14.0":
-        raise ValueError("expected the pinned CPU dependencies")
     torch.set_num_threads(threads)
     sys.modules.setdefault("transformers.tokenization_utils", tokenization_python)
     package = ModuleType("_reviewed_qwen4")
@@ -312,10 +319,18 @@ if __name__ == "__main__":
     try:
         if not sys.flags.isolated or not sys.flags.no_site or not sys.dont_write_bytecode:
             raise ValueError("use Python with -I -B -S")
-        if sys.argv[1:] == ["--runtime-records-sha256"]:
-            print(installed_runtime(runtime_site()))
+        if len(sys.argv) == 3 and sys.argv[1] == "--runtime-records-sha256":
+            print(installed_runtime(Path(sys.argv[2])))
         else:
-            main()
+            if Path(sysconfig.get_path("stdlib")).resolve() != Path(os.environ["BREWERY_OFFLINE_PYTHON_STDLIB"]):
+                raise ValueError("offline Python stdlib does not match")
+            if sys.argv[1:] == ["--probe", "hf"]:
+                load_hf_runtime()
+                print("ready")
+            elif sys.argv[1:] == ["--probe", "gguf"]:
+                print("ready")
+            else:
+                main()
     except InstalledRuntimeError as error:
         sys.exit(str(error))
     except (Exception, KeyboardInterrupt) as error:

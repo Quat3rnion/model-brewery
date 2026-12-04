@@ -41,22 +41,10 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     let scratch = tempfile::Builder::new()
         .prefix(".runtime-eval-")
         .tempdir_in(cwd)?;
-    let work = scratch.path();
+    let work = &scratch.path().join("work");
+    fs::create_dir(work)?;
     let threads = child_threads(None)?;
-    let helper = Tool::pinned(
-        work,
-        HELPER,
-        HELPER_PIN,
-        "runtime_eval.py",
-        "inference helper",
-    )?;
-    let python = path_env(PYTHON)?;
-    let python_binary = python.canonicalize()?;
-    let (python_file, python_stamp) = integrity::file_digest(&python_binary, "python".into())?;
-    ensure!(
-        env::var(PYTHON_PIN).as_deref() == Ok(python_file.sha256.as_str()),
-        "Python executable SHA-256 mismatch"
-    );
+    let runtime = Runtime::prepare(&input.kind, work)?;
     let set = options.set();
     if let Some(set) = set {
         let path = path_env(if set.id == SETS[0].id {
@@ -93,43 +81,12 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         "kind":job.kind, "model":input.path, "format":input.kind, "threads":threads,
         "prompt":job.prompt, "max_tokens":budget, "set":set
     });
-    let stdlib = path_env(OFFLINE_PYTHON_STDLIB)?;
-    let python_prefix = python_binary
-        .parent()
-        .and_then(Path::parent)
-        .context("invalid offline Python executable path")?;
-    ensure!(
-        stdlib.parent() == Some(python_prefix.join("lib").as_path())
-            && stdlib
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("python3."))
-            && integrity::canonical(&stdlib)?.is_dir(),
-        "expected the offline interpreter's Python standard library directory"
-    );
-    let venv = python
-        .parent()
-        .and_then(Path::parent)
-        .context("invalid offline Python venv executable path")?;
-    let mut resources = vec![python_binary.clone(), stdlib];
-    let (revision, tool_sha) = if input.kind == "gguf" {
+    let mut resources = Vec::new();
+    let (revision, tool_sha) = if let Some(server) = &runtime.server {
         resources.push(input.path.clone());
-        let server = Tool::pinned(work, LLAMA, LLAMA_PIN, "llama-server", "llama-server")?;
-        gguf_quality::check_revision(&server, work, threads)?;
         request["server"] = json!(server.path());
-        (brewery_worker::gguf_quality::REVISION, Some(server.sha))
+        (brewery_worker::gguf_quality::REVISION, Some(&server.sha))
     } else {
-        ensure!(
-            venv.join("pyvenv.cfg").is_file(),
-            "indexed HF generation requires the dedicated venv"
-        );
-        // Preserve the venv's actual interpreter symlink and its RECORD closure.
-        resources.push(venv.to_path_buf());
-        let archive = venv
-            .parent()
-            .context("missing offline HF runtime root")?
-            .join(format!("transformers-{TRANSFORMERS}.tar.gz"));
-        resources.push(archive);
         resources.extend(hf_model_files(&input.path)?);
         let tokenizer = path_env(HF_TOKENIZER)?;
         resources.extend(
@@ -142,44 +99,23 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
             .map(|name| tokenizer.join(name)),
         );
         request["tokenizer"] = json!(tokenizer);
-        let pin =
-            env::var(HF_RECORDS_PIN).with_context(|| format!("{HF_RECORDS_PIN} is required"))?;
-        ensure!(
-            brewery_worker::is_digest(&pin),
-            "{HF_RECORDS_PIN} must be lowercase hexadecimal SHA-256"
-        );
-        request["runtime_records_sha256"] = json!(pin);
+        request["runtime_records_sha256"] = json!(runtime.records_pin);
         (TRANSFORMERS, None)
     };
     crate::write_json(&work.join("request.json"), &request)?;
-    let mounts: Vec<_> = resources
-        .iter()
-        .map(|path| (path.as_path(), path.as_path()))
-        .collect();
-    let mut cmd = gguf_quality::sandbox(work, &mounts)?;
-    cmd.env("HF_HUB_OFFLINE", "1")
-        .env("TRANSFORMERS_OFFLINE", "1")
-        .env("HF_HOME", work.join("hf"))
-        .env("TIKTOKEN_CACHE_DIR", work.join("tiktoken"))
-        .arg(if input.kind == "hf" {
-            &python
-        } else {
-            &python_binary
-        })
-        .args(["-I", "-B", "-S"])
-        .arg(helper.path());
+    let mut cmd = runtime.command(work, &resources)?;
     child_budget(&mut cmd, threads);
     ids[0].check()?;
     let phase = progress.start("cpu_inference", "items", None);
-    let (out, _) = helper.capture(&mut cmd, work)?;
+    let (out, _) = runtime.helper.capture(&mut cmd, work)?;
     let output: Value = serde_json::from_slice(&out).context("invalid inference receipt")?;
     ids[0].check()?;
-    python_stamp.check(&python.canonicalize()?)?;
+    runtime.python_stamp.check(&runtime.python)?;
     let mut result = json!({
         "kind":job.kind, "host":input.host, "backend":"cpu", "model_sha256":ids[0].sha256,
         "runtime":if input.kind == "gguf" { "llama.cpp" } else { "transformers" },
-        "runtime_revision":revision, "helper_sha256":helper.sha,
-        "executable_sha256":tool_sha, "python_sha256":python_file.sha256,
+        "runtime_revision":revision, "helper_sha256":runtime.helper.sha,
+        "executable_sha256":tool_sha, "python_sha256":runtime.python_sha,
         "decoding":"greedy; reasoning off", "threads":threads, "release_qualified":false
     });
     if input.kind == "hf" {
@@ -212,6 +148,154 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     }
     drop(phase);
     Ok(result)
+}
+
+struct Runtime {
+    helper: Tool,
+    python: PathBuf,
+    python_sha: String,
+    python_stamp: integrity::Stamp,
+    stdlib: PathBuf,
+    server: Option<Tool>,
+    archive: Option<PathBuf>,
+    packages: Option<PathBuf>,
+    records_pin: Option<String>,
+}
+
+impl Runtime {
+    fn prepare(kind: &str, work: &Path) -> Result<Self> {
+        let config = env::vars_os()
+            .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+            .collect();
+        configured(kind, &config)?;
+        let helper = Tool::pinned(
+            work,
+            HELPER,
+            HELPER_PIN,
+            "runtime_eval.py",
+            "inference helper",
+        )
+        .with_context(|| format!("{HELPER_PIN} does not match its configured file"))?;
+        let configured_python = path_env(PYTHON)?;
+        let python = configured_python.canonicalize()?;
+        let bin = python.parent().context("invalid canonical Python path")?;
+        let prefix = bin.parent().context("invalid canonical Python prefix")?;
+        // A canonical executable inside a copied venv is not a base interpreter.
+        // Also reject a dangling symlink at either CPython discovery location.
+        for dir in [bin, prefix] {
+            ensure!(
+                fs::symlink_metadata(dir.join("pyvenv.cfg"))
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+                "{PYTHON} must resolve to a base interpreter, not a virtual environment"
+            );
+        }
+        let (python_file, python_stamp) = integrity::file_digest(&python, "python".into())?;
+        ensure!(
+            env::var(PYTHON_PIN).as_deref() == Ok(python_file.sha256.as_str()),
+            "{PYTHON_PIN} does not match its configured file"
+        );
+        let stdlib = path_env(OFFLINE_PYTHON_STDLIB)?;
+        let (mut server, mut archive, mut packages, mut records_pin) = (None, None, None, None);
+        if kind == "gguf" {
+            let tool = Tool::pinned(work, LLAMA, LLAMA_PIN, "llama-server", "llama-server")
+                .with_context(|| format!("{LLAMA_PIN} does not match the configured executable"))?;
+            gguf_quality::check_revision(&tool, work, child_threads(None)?).with_context(|| {
+                format!("{OFFLINE_SYSTEM_LIBRARIES} or the pinned llama-server is unusable")
+            })?;
+            server = Some(tool);
+        } else {
+            let venv = configured_python
+                .parent()
+                .and_then(Path::parent)
+                .context("missing dedicated HF installation")?;
+            archive = Some(
+                venv.parent()
+                    .context("missing offline HF runtime root")?
+                    .join(format!("transformers-{TRANSFORMERS}.tar.gz")),
+            );
+            let pin = env::var(HF_RECORDS_PIN)?;
+            let staged = work
+                .parent()
+                .context("missing private runtime root")?
+                .join("packages");
+            fs::create_dir(&staged)?;
+            crate::runtime_packages::stage(venv, &staged, &pin).with_context(|| {
+                format!("{HF_RECORDS_PIN}: installed HF runtime RECORD SHA-256 mismatch")
+            })?;
+            packages = Some(staged);
+            records_pin = Some(pin);
+        }
+        Ok(Self {
+            helper,
+            python,
+            python_sha: python_file.sha256,
+            python_stamp,
+            stdlib,
+            server,
+            archive,
+            packages,
+            records_pin,
+        })
+    }
+
+    fn command(&self, work: &Path, resources: &[PathBuf]) -> Result<std::process::Command> {
+        let mut mounts: Vec<_> = resources
+            .iter()
+            .map(|path| (path.as_path(), path.as_path()))
+            .collect();
+        for path in [&self.python, &self.stdlib]
+            .into_iter()
+            .chain(self.archive.iter())
+            .chain(self.packages.iter())
+        {
+            mounts.push((path, path));
+        }
+        let unreviewed = ["site-packages", "dist-packages"].map(|name| self.stdlib.join(name));
+        let masks: Vec<_> = unreviewed.into_iter().filter(|p| p.exists()).collect();
+        let mut cmd = gguf_quality::sandbox_with_masks(work, &mounts, &masks)?;
+        if let Some((archive, packages)) = self.archive.as_ref().zip(self.packages.as_ref()) {
+            cmd.env("BREWERY_VERIFIED_HF_ARCHIVE", archive)
+                .env("BREWERY_VERIFIED_HF_PACKAGES", packages);
+        }
+        self.python_stamp.check(&self.python)?;
+        cmd.env("HF_HUB_OFFLINE", "1")
+            .env("TRANSFORMERS_OFFLINE", "1")
+            .env(OFFLINE_PYTHON_STDLIB, &self.stdlib)
+            .env("HF_HOME", work.join("hf"))
+            .env("TIKTOKEN_CACHE_DIR", work.join("tiktoken"))
+            .arg(&self.python)
+            .args(["-I", "-B", "-S"])
+            .arg(self.helper.path());
+        Ok(cmd)
+    }
+}
+
+pub(crate) fn probe(kind: &str) -> Result<()> {
+    let folder = tempfile::tempdir_in(env::current_dir()?)?;
+    let work = folder.path().join("work");
+    fs::create_dir(&work)?;
+    if kind == "quality" {
+        return gguf_quality::probe(&work);
+    }
+    let runtime = Runtime::prepare(kind, &work)?;
+    let check = || -> Result<()> {
+        let mut command = runtime.command(&work, &[])?;
+        child_budget(&mut command, 1);
+        let (out, _) = runtime.helper.capture_for(
+            command.args(["--probe", kind]),
+            &work,
+            // The worker applies the configured whole-probe timeout,
+            // including staging and interpreter launch.
+            std::time::Duration::from_secs(if kind == "hf" { 600 } else { 20 }),
+        )?;
+        ensure!(out == b"ready\n", "unexpected readiness receipt");
+        Ok(())
+    };
+    check().with_context(|| {
+        format!(
+            "{OFFLINE_SYSTEM_LIBRARIES} or {OFFLINE_PYTHON_STDLIB} cannot load the pinned runtime"
+        )
+    })
 }
 
 fn hf_generation_settings(max_new_tokens: u64) -> Value {

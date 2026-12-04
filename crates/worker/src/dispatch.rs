@@ -587,7 +587,11 @@ fn run() -> Wire<Value> {
     match args.as_slice() {
         [action, dest] if action == "qsa-probe" => config(dest)?.rpc(dest, Rpc::QsaProbe),
         [action, dest, kind] if action == "offline-inference-probe" => {
-            config(dest)?.rpc(dest, Rpc::OfflineInferenceProbe { kind: kind.clone() })
+            config(dest)?.rpc(dest, Rpc::OfflineInferenceProbe { kind: kind.clone(), timeout_secs: None })
+        }
+        [action, dest, kind, seconds] if action == "offline-inference-probe" && kind == "hf" => {
+            let timeout_secs = seconds.parse::<u64>().context("invalid offline probe timeout")?;
+            config(dest)?.rpc(dest, Rpc::OfflineInferenceProbe { kind: kind.clone(), timeout_secs: Some(timeout_secs) })
         }
         [action, dest] if action == "suggest-paths" => {
             let cfg = config(dest)?;

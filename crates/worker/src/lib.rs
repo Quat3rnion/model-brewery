@@ -313,7 +313,11 @@ pub struct Bundle {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Rpc {
     QsaProbe,
-    OfflineInferenceProbe { kind: String },
+    OfflineInferenceProbe {
+        kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_secs: Option<u64>,
+    },
     Prepare {
         id: String,
         action: String,

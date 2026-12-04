@@ -1,16 +1,18 @@
 use crate::{
-    Job, child_threads, converter,
+    child_threads, converter,
     gguf_conversion::{
-        Tool, export,
+        export,
         inventory::{Model, Namespace},
+        Tool,
     },
     integrity,
     progress::Progress,
+    Job,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use brewery_worker::gguf_quality::*;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     env, fs,
     io::Read,
@@ -319,6 +321,8 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
             .vocab_size
             .context("missing reference vocabulary")?;
         let expected = logits_size(ctx, chunks, vocab);
+        // Worker supplies its effective floor to the shared preflight.
+        // Check the payload and reserve together, not as two independent tests.
         ensure!(
             expected <= LOGITS_LIMIT && converter::disk_preflight(cwd, expected)?["fits"] == true,
             "insufficient disk for private reference logits"
@@ -403,9 +407,17 @@ fn stage_corpus(work: &Path, requested: Option<&str>) -> Result<String> {
 }
 
 pub(crate) fn sandbox(work: &Path, inputs: &[(&Path, &Path)]) -> Result<Command> {
+    sandbox_with_masks(work, inputs, &[])
+}
+
+pub(crate) fn sandbox_with_masks(
+    work: &Path,
+    inputs: &[(&Path, &Path)],
+    empty_dirs: &[PathBuf],
+) -> Result<Command> {
     // Provision the loader and individual system libraries used by the pinned tools.
     // Shared system directories and files from any other job stay outside the namespace.
-    use brewery_worker::runtime_eval::{OFFLINE_SYSTEM_LIBRARIES, library_paths};
+    use brewery_worker::runtime_eval::{library_paths, OFFLINE_SYSTEM_LIBRARIES};
     let libraries = env::var(OFFLINE_SYSTEM_LIBRARIES).unwrap_or_default();
     let mut cmd = Command::new("/usr/bin/bwrap");
     cmd.current_dir(work)
@@ -431,12 +443,18 @@ pub(crate) fn sandbox(work: &Path, inputs: &[(&Path, &Path)]) -> Result<Command>
         ]);
     for library in library_paths(&libraries)? {
         // Use the loader's expected filename, even if the host uses a symlink.
-        cmd.arg("--ro-bind").arg(library.canonicalize()?).arg(library);
+        cmd.arg("--ro-bind")
+            .arg(library.canonicalize()?)
+            .arg(library);
     }
     for (source, destination) in inputs {
         integrity::canonical(source)?;
         ensure!(destination.is_absolute(), "sandbox mount must be absolute");
         cmd.arg("--ro-bind").arg(source).arg(destination);
+    }
+    for dir in empty_dirs {
+        cmd.arg("--tmpfs").arg(dir);
+        cmd.arg("--remount-ro").arg(dir);
     }
     cmd.arg("--bind")
         .arg(work)
@@ -469,6 +487,33 @@ pub(crate) fn check_revision(tool: &Tool, work: &Path, threads: usize) -> Result
                     .is_some_and(|(_, sha)| sha.len() >= 8 && REVISION.starts_with(sha))
         }),
         "llama.cpp must be revision {REVISION}"
+    );
+    Ok(())
+}
+
+pub(crate) fn probe(work: &Path) -> Result<()> {
+    stage_corpus(work, None)?;
+    let tool = Tool::pinned(work, TOOL, TOOL_PIN, "llama-perplexity", "llama-perplexity")
+        .with_context(|| format!("{TOOL_PIN} does not match the configured executable"))?;
+    check_revision(&tool, work, 1).with_context(|| {
+        format!(
+            "{} or the pinned llama-perplexity is unusable",
+            brewery_worker::runtime_eval::OFFLINE_SYSTEM_LIBRARIES
+        )
+    })?;
+    let mut command = sandbox(work, &[])?;
+    let (out, _) = tool
+        .capture_for(
+            command
+                .arg(tool.path())
+                .arg("--brewery-measurement-version"),
+            work,
+            Duration::from_secs(5),
+        )
+        .context("the pinned llama-perplexity needs the Brewery measurement patch")?;
+    ensure!(
+        out == b"brewery.llama.measurement.v1\n",
+        "invalid llama-perplexity measurement protocol"
     );
     Ok(())
 }

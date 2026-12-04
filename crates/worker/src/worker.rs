@@ -3096,74 +3096,64 @@ impl Worker {
 mod process;
 mod report;
 
-fn offline_inference_probe(kind: &str) -> Result<Value> {
-    use runtime_eval::*;
-    use sha2::{Digest, Sha256};
-
-    let (cfg, _) = Config::load()?;
-    let verify = |path: &str, pin: &str| -> Result<()> {
-        let mut file = File::open(&cfg.engine_env[path])?;
-        let mut hash = Sha256::new();
-        let metadata = file.metadata()?;
-        use std::os::unix::fs::PermissionsExt;
-        ensure!(
-            metadata.is_file() && metadata.permissions().mode() & 0o111 != 0,
-            "not an executable regular file"
-        );
-        std::io::copy(&mut file, &mut hash)?;
-        ensure!(
-            cfg.engine_env[pin] == format!("{:x}", hash.finalize()),
-            "SHA-256 mismatch"
-        );
-        Ok(())
-    };
-    let check = || -> Result<()> {
-        configured(kind, &cfg.engine_env)?;
-        for (path, pin) in [(HELPER, HELPER_PIN), (PYTHON, PYTHON_PIN)] {
-            verify(path, pin)
-                .map_err(|_| anyhow::anyhow!("{pin} does not match its configured file"))?;
+fn offline_inference_probe(kind: &str, timeout_secs: Option<u64>) -> Result<Value> {
+    ensure!(matches!(kind, "gguf" | "hf" | "quality"), "invalid offline runtime kind");
+    let Worker { cfg, .. } = Worker::open()?;
+    let work = tempfile::Builder::new().prefix(".offline-probe-").tempdir_in(&cfg.root)?;
+    let mut command = Command::new(&cfg.engine);
+    command
+        .current_dir(work.path())
+        .env_clear()
+        .envs(&cfg.engine_env)
+        .env("BREWERY_CONVERTER_DISK_RESERVE_BYTES", cfg.disk_reserve_bytes.to_string())
+        .args(["--offline-inference-probe", kind])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    // The transport can time out before the worker's engine responds.
+    // Do not leave the engine running if this RPC is killed.
+    let parent = std::process::id() as libc::pid_t;
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() != parent {
+                return Err(std::io::Error::other("offline runtime probe parent exited"));
+            }
+            Ok(())
+        });
+    }
+    let timeout = timeout_secs.unwrap_or(if kind == "hf" { 120 } else { 30 });
+    ensure!(
+        (1..=if kind == "hf" { 600 } else { 30 }).contains(&timeout),
+        "invalid offline runtime probe timeout"
+    );
+    let mut out = tempfile::tempfile_in(work.path())?;
+    let mut child = command.stdout(out.try_clone()?).spawn()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            ensure!(status.success(), "offline runtime probe failed");
+            use std::io::Seek;
+            out.rewind()?;
+            return decode_limited(out, 4096);
         }
-        let python = || {
-            let mut command = Command::new(&cfg.engine_env[PYTHON]);
-            command
-                .env_clear()
-                .args(["-I", "-B", "-S"])
-                .stdin(Stdio::null())
-                .stderr(Stdio::null());
-            command
-        };
-        let stdlib = python()
-            .args(["-c", "import sysconfig; print(sysconfig.get_path('stdlib'))"])
-            .output();
-        ensure!(
-            stdlib.is_ok_and(|out| out.status.success()
-                && std::str::from_utf8(&out.stdout).is_ok_and(|path|
-                    Path::new(path.trim()).canonicalize().is_ok_and(|path|
-                        path == Path::new(&cfg.engine_env[OFFLINE_PYTHON_STDLIB])))),
-            "{OFFLINE_PYTHON_STDLIB} does not match the configured interpreter"
-        );
-        if kind == "gguf" {
-            verify(LLAMA, LLAMA_PIN).map_err(|_| {
-                anyhow::anyhow!("{LLAMA_PIN} does not match the configured executable")
-            })?;
-        } else {
-            let output = python()
-                .arg(&cfg.engine_env[HELPER])
-                .arg("--runtime-records-sha256")
-                .output();
-            ensure!(
-                output.is_ok_and(|out| out.status.success()
-                    && std::str::from_utf8(&out.stdout)
-                        .is_ok_and(|pin| pin.trim() == cfg.engine_env[HF_RECORDS_PIN])),
-                "{HF_RECORDS_PIN} does not match the installed runtime"
-            );
+        if out.metadata()?.len() > 4096 {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("offline runtime probe output exceeded its limit");
         }
-        Ok(())
-    };
-    Ok(match check() {
-        Ok(()) => json!({"ready":true}),
-        Err(error) => json!({"ready":false,"reason":error.to_string()}),
-    })
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(json!({"ready":false,"reason":if kind == "hf" {
+                format!("HF runtime probe timed out after {timeout} s")
+            } else {
+                "Pinned offline runtime probe timed out".into()
+            }}));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 fn main() {
@@ -3176,7 +3166,7 @@ fn main() {
             [op] if op == "rpc" => {
                 let request = decode(std::io::stdin().lock())?;
                 let value = match request {
-                    Rpc::OfflineInferenceProbe { kind } => offline_inference_probe(&kind)?,
+                    Rpc::OfflineInferenceProbe { kind, timeout_secs } => offline_inference_probe(&kind, timeout_secs)?,
                     // Do not initialize or lock worker state for this read-only RPC.
                     Rpc::QsaProbe => {
                         let (cfg, _) = Config::load()?;

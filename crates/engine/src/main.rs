@@ -19,6 +19,7 @@ mod progress;
 mod qsa;
 mod recipe;
 mod runtime_eval;
+mod runtime_packages;
 mod scratch_checks;
 mod scratch_locate;
 mod sensitivity;
@@ -474,6 +475,16 @@ fn main() {
             println!("{value}");
             0
         })
+    } else if env::args().nth(1).as_deref() == Some("--offline-inference-probe") {
+        (|| -> Result<i32> {
+            let kind = env::args().nth(2).context("missing offline runtime kind")?;
+            let receipt = match runtime_eval::probe(&kind) {
+                Ok(()) => json!({"ready":true}),
+                Err(error) => json!({"ready":false,"reason":error.to_string()}),
+            };
+            println!("{receipt}");
+            Ok(0)
+        })()
     } else if env::args().skip(1).eq(["--gguf-eligibility"]) {
         (|| {
             let job: Job = serde_json::from_slice(&bounded(io::stdin().lock(), 32 << 10)?)?;
