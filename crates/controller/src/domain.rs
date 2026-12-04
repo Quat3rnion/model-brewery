@@ -367,6 +367,9 @@ pub struct Envelope {
     // Library metadata or letting job options supply the pin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qsa_teacher_sha256: Option<String>,
+    // Library identity at registration admission, not a worker input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hf_register_input_sha256: Option<String>,
 }
 
 fn serialize_worker_inputs<S: serde::Serializer>(
@@ -1532,6 +1535,11 @@ impl NewJob {
         } else {
             None
         };
+        let hf_register_input_sha256 = if self.kind == brewery_worker::hf_download::REGISTER {
+            inputs.first().and_then(|input| input.sha256.clone())
+        } else {
+            None
+        };
         let envelope = Envelope {
             kind: envelope_kind,
             inputs,
@@ -1540,6 +1548,7 @@ impl NewJob {
             scratch_pins: Default::default(),
             heretic_runs: None,
             qsa_teacher_sha256,
+            hf_register_input_sha256,
         };
         let requested_host = (host == "auto").then(|| host.clone());
         let job = Job {

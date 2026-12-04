@@ -253,12 +253,14 @@ impl Dispatcher {
                 if job.dispatch_resources.is_empty()
                     && !job.scratch_job
                     && envelope.qsa_teacher_sha256.is_none()
+                    && envelope.hf_register_input_sha256.is_none()
                 {
                     Ok(serde_json::to_vec(envelope)?)
                 } else {
                     let mut wire = serde_json::to_value(envelope)?;
                     wire.as_object_mut().unwrap().remove("scratch_pins");
                     wire.as_object_mut().unwrap().remove("heretic_runs");
+                    wire.as_object_mut().unwrap().remove("hf_register_input_sha256");
                     if let Some(pin) = wire.as_object_mut().unwrap().remove("qsa_teacher_sha256") {
                         if job.kind != brewery_worker::qsa::JOB || envelope.inputs.is_empty() {
                             return Err(

@@ -1447,7 +1447,7 @@ impl Store {
             let pinned = envelope.inputs.first().ok_or("missing registration input")?;
             let checked = read_one::<Model>(&tx, "SELECT body FROM models WHERE id = ?", &pinned.id)?.filter(|current| {
                 current.path == pinned.path && current.kind == pinned.kind && current.host == pinned.host
-                    && current.sha256 == pinned.sha256
+                    && current.sha256 == envelope.hf_register_input_sha256
             });
             match (checked, job.cancel_requested) {
                 (Some(mut model), false)

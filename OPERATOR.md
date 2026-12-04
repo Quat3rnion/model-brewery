@@ -4425,7 +4425,8 @@ full 40-character commit. The worker reads the tree from an approved
 source root. It checks every Hub file and rejects all other entries
 except root `.cache` and `__pycache__` directories, which it ignores.
 Keep the files unchanged during this job. The controller attaches the
-receipt and digest to the same Library entry only on success.
+receipt and digest to the same Library entry only on success. You can
+verify that entry again, but registration cannot replace its pinned digest.
 
 Use `get_job` to save `result` as JSON. It contains the pinned commit and
 `files`: local SHA-256, Git blob ID, and LFS SHA-256 when applicable. To
@@ -4481,8 +4482,9 @@ not a Hugging Face token.
    give the tree hash. For a scratch conversion, give its exported GGUF
    hash, not the SafeTensors tree hash. If more than one indexed scratch
    export has that hash, send the selected conversion's `producer_job_id`.
-5. Wait for the result. A passing runtime check must match the selected
-   GGUF output, its producer, and its hash.
+5. Wait for the result. A passing runtime verdict must meet its quality
+   threshold and match the selected GGUF output, its producer, and its
+   hash. An offline scratch measurement alone does not count as a pass.
    If there is no pass, the operator can send `override_reason` after
    review. The card and receipt record the override. During publication,
    the worker makes private copies of the files and splits a single GGUF

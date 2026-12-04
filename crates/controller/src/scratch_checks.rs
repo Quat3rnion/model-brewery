@@ -74,28 +74,6 @@ pub(super) struct Bundle {
 }
 
 impl Bundle {
-    pub(super) fn hf_runtime_check(&self, row: &Revision, pin: &str) -> Option<Value> {
-        let report = self.measured_report.as_ref()?;
-        if self.schema != SCHEMA
-            || self.parent_sha256 != row.provenance.parent_sha256
-            || self.revision_sha256 != row.sha256
-            || report.revision_sha256 != row.sha256
-            || !matches!(self.integrity, Check::Passed)
-            || !matches!(self.smoke, Check::Passed)
-            || !matches!(self.behavior, Check::Passed)
-            || pin != report.revision_gguf_sha256
-        {
-            return None;
-        }
-        Some(json!({
-            "candidate_sha256":pin, "check_bundle_id":self.id,
-            "job_id":self.measured_job_id.as_ref()?, "runtime_sha256":report.runner_sha256,
-            "revision_gguf_sha256":report.revision_gguf_sha256,
-            "perplexity":report.metrics.iter().find(|metric| metric.name == "perplexity"),
-            "release_qualified":false
-        }))
-    }
-
     pub(super) fn finding_receipt(&self) -> Option<(&str, Value)> {
         let report = self.measured_report.as_ref()?;
         Some((

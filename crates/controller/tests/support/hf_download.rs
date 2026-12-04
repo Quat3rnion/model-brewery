@@ -194,6 +194,63 @@ fn attaches_the_pinned_snapshot_receipt_to_the_existing_library_entry() {
 }
 
 #[test]
+#[ignore = "requires matching real dispatcher, worker, and engine binaries"]
+fn re_registering_a_pinned_snapshot_preserves_its_library_identity() {
+    let mut app = Fixture::new();
+    let bins = std::path::Path::new(env!("CARGO_BIN_EXE_brewery")).parent().unwrap();
+    let sources = app.path("sources");
+    let snapshot = sources.join("snapshot");
+    fs::create_dir_all(&snapshot).unwrap();
+    fs::write(snapshot.join("model.safetensors"), b"tiny").unwrap();
+    let hub = app.path("registration-hub.py");
+    fs::write(&hub, format!(r#"
+import hashlib,json,pathlib,sys
+from http.server import BaseHTTPRequestHandler,HTTPServer
+class Hub(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == '/api/models/org/model/revision/{COMMIT}':
+            body=dict(id='org/model',sha='{COMMIT}',private=False,gated=False)
+        else:
+            assert self.path == '/api/models/org/model/tree/{COMMIT}?recursive=true&expand=false'
+            body=[dict(type='file',path='model.safetensors',size=4,
+                       oid=hashlib.sha1(b'blob 4\0tiny').hexdigest(),
+                       lfs=dict(oid=hashlib.sha256(b'tiny').hexdigest(),size=4))]
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(json.dumps(body).encode())
+with HTTPServer(('127.0.0.1',0),Hub) as server:
+    pathlib.Path(sys.argv[1]).write_text(str(server.server_port))
+    server.serve_forever()
+"#)).unwrap();
+    struct Hub(Child);
+    impl Drop for Hub {
+        fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); }
+    }
+    let port_file = app.path("hub-port");
+    let _hub = Hub(Command::new("/usr/bin/python3").arg(hub).arg(&port_file)
+        .stderr(Stdio::null()).spawn().unwrap());
+    let port: u16 = wait_for(|| fs::read_to_string(&port_file).ok()?.parse().ok());
+    let config = app.path("worker.json");
+    fs::write(&config, json!({"root":app.path("worker"),"engine":bins.join("brewery-engine"),
+        "source_roots":[sources],"disk_reserve_bytes":0,
+        "hf_download":{"hfr":"/bin/false","fixture_port":port,"max_bytes":1024,"allow_other_jobs":true}}).to_string()).unwrap();
+    fs::write(app.path("dispatch.json"), json!({"hosts":{"beta":{
+        "local":true,"worker":bins.join("brewery-worker"),"config":config,"capabilities":{"hf_register":true}
+    }}}).to_string()).unwrap();
+    app.launch_with(&[("BREWERY_DISPATCH", bins.join("brewery-dispatch"))]);
+    let model = app.register("beta", "hf", snapshot.to_str().unwrap());
+    let body = json!({"kind":"hf_register","input_ids":[model],
+        "options":{"repo_id":"org/model","revision":COMMIT}});
+    let first = terminal(&app, &app.enqueue(body.clone()));
+    assert_eq!(first["state"], "succeeded", "{first}");
+    let again = terminal(&app, &app.enqueue(body));
+    assert_eq!(again["state"], "succeeded", "{again}");
+    assert_eq!(again["result"]["artifact"]["sha256"], first["result"]["artifact"]["sha256"]);
+    assert_eq!(library(&app)[0]["id"], model);
+    assert_eq!(library(&app)[0]["job_id"], again["id"]);
+}
+
+#[test]
 fn publish_is_operator_only_and_needs_runtime_evidence_or_a_reason() {
     let mut app = fixture();
     let operator = app.path("operator");
@@ -461,7 +518,7 @@ fn same_hash_private_ggufs_cannot_share_runtime_evidence() {
 }
 
 #[test]
-fn scratch_runtime_pass_applies_only_to_the_gguf_that_ran() {
+fn scratch_measurement_without_a_thresholded_verdict_needs_an_override() {
     let mut app = fixture();
     let operator = app.path("operator");
     let key = "e".repeat(64);
@@ -478,6 +535,10 @@ fn scratch_runtime_pass_applies_only_to_the_gguf_that_ran() {
     let safe = "a".repeat(64);
     let gguf = "b".repeat(64);
     seed_hf_scratch(&app, id, &parent, "beta", &safe, &gguf, None);
+    let db = rusqlite::Connection::open(app.path("state/controller.db")).unwrap();
+    db.execute("UPDATE scratch_revisions SET body=json_set(body,'$.check_bundle.measured_report.metrics',json(?1)) WHERE id=?2",
+        (json!([{"name":"perplexity","parent":2.0,"child":2000.0,"better":"lower"}]).to_string(), id)).unwrap();
+    drop(db);
     app.launch_with(&[("BREWERY_HF_OPERATOR_FILE", operator)]);
     let path = "/api/admin/hf-publish";
     let header = format!("Authorization: Bearer {key}\r\nIdempotency-Key: exact-runtime-pin\r\n");
@@ -485,9 +546,13 @@ fn scratch_runtime_pass_applies_only_to_the_gguf_that_ran() {
     let (status, reply) = app.request("POST", path, body(&safe), &header);
     assert_eq!(status, 409, "{reply}");
     let (status, reply) = app.request("POST", path, body(&gguf), &header);
+    assert_eq!(status, 409, "{reply}");
+    let mut overridden = body(&gguf).unwrap();
+    overridden["override_reason"] = json!("Fixture operator reviewed the regression");
+    let (status, reply) = app.request("POST", path, Some(overridden), &header);
     assert_eq!(status, 201, "{reply}");
     let job: Value = serde_json::from_str(&reply).unwrap();
-    assert_eq!(job["options"]["runtime_check"]["candidate_sha256"], gguf);
+    assert!(job["options"]["runtime_check"].is_null());
 }
 
 #[test]

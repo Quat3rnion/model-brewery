@@ -206,10 +206,8 @@ pub(crate) fn hf_publish_source(
         if pin != actual {
             return Err(conflict("publish requires the current scratch SHA-256"));
         }
-        runtime_check = row
-            .check_bundle
-            .as_ref()
-            .and_then(|bundle| bundle.hf_runtime_check(&row, pin));
+        // Offline scratch measurements are not thresholded verdicts.
+        // This private GGUF requires an override until it has trusted evidence.
         (model, None, None)
     };
     let upstream = store
