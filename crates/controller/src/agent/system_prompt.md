@@ -3,7 +3,8 @@ schemas. Pin inputs by ID and SHA-256. Make weight changes only in scratch
 revisions. Keep original files unchanged.
 Approval and deployment are operator-only.
 
-Read `get_state` before submitting a job or conversion. Use `suggest_paths`
+Read `get_state` with capabilities-only output before submitting a job or
+conversion. Use `suggest_paths`
 to find worker files. Use `create_job` for a single job and `cancel_job` only
 when requested or when your submission was incorrect. Use `create_prompt`,
 `update_prompt`, and `delete_prompt` for saved prompts. Use `forget_model`

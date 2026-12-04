@@ -303,7 +303,11 @@ impl Server {
             let mut schema = route.schema.clone();
             let description = match name {
                 "get_state" => {
-                    "Read the workbench snapshot: hosts, capabilities, reasons, eligibility, models, prompts, job summaries, and event_cursor. Check the target worker's capabilities before submitting a job or conversion."
+                    schema["properties"]["capabilities_only"] = json!({
+                        "type":"boolean", "default":false,
+                        "description":"Read only worker capabilities, reasons and admission choices, the aggregate capabilities, and the event cursor."
+                    });
+                    "Read the workbench snapshot: hosts, capabilities, reasons, eligibility, models, prompts, job summaries, and event_cursor. Before submitting work, use capabilities_only to check the target worker without reading unrelated job or model records."
                 }
                 "create_conversion" => {
                     "Queue one inspect, plan, convert, and verify workflow. Check the source worker's capabilities and reasons with get_state first; use check_conversion_eligibility for this request. Use the GGUF catalog for GGUF presets and the profile catalog for editable HGN tensors. Save the idempotency_key and request. Replay with the same key and arguments; never use a new key to retry. Poll get_conversion. Stop on failure; report the error and child job ID. A succeeded workflow is not quality evidence and is not release-qualified."
@@ -459,6 +463,13 @@ impl Server {
         } else {
             self.routes.get(name).ok_or("unknown tool")?
         };
+        let capabilities_only = if name == "get_state" {
+            args.remove("capabilities_only").map_or(Ok(false), |flag| {
+                flag.as_bool().ok_or("capabilities_only must be a boolean")
+            })?
+        } else {
+            false
+        };
         let wait_ms = if name == "get_job" {
             args.remove("wait_ms").map_or(Ok(0), |ms| {
                 ms.as_u64()
@@ -510,6 +521,7 @@ impl Server {
             sleep_until(deadline.min(Instant::now() + Duration::from_millis(250))).await;
         };
         let data = match name {
+            "get_state" if capabilities_only => compact_capabilities(result),
             "list_models" => json!({"models":result}),
             "list_conversions" => json!({"conversions":result}),
             "list_profiles" => json!({"profiles":result}),
@@ -811,6 +823,14 @@ impl Route {
         };
         Ok((path, key, allow_duplicate, body))
     }
+}
+
+fn compact_capabilities(mut state: Value) -> Value {
+    let mut hosts = state["hosts"].take();
+    for host in hosts.as_array_mut().expect("workbench hosts") {
+        object_mut(host).remove("capability_reasons");
+    }
+    json!({"hosts":hosts,"capabilities":state["capabilities"].take(),"event_cursor":state["event_cursor"].take()})
 }
 
 fn multipart(body: &[u8]) -> Result<(String, Vec<u8>), Value> {

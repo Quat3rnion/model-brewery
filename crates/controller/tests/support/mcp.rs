@@ -610,6 +610,9 @@ fn mcp_workbench_workflow_checks_capability_and_reuses_http_admission() {
     };
     let state = ok("get_state", json!({}));
     assert!(state["event_cursor"].is_number());
+    let compact = ok("get_state", json!({"capabilities_only":true}));
+    assert_eq!(compact["event_cursor"], state["event_cursor"]);
+    assert!(compact.get("jobs").is_none());
     let beta = state["hosts"]
         .as_array()
         .unwrap()
@@ -618,6 +621,15 @@ fn mcp_workbench_workflow_checks_capability_and_reuses_http_admission() {
         .unwrap();
     assert_eq!(beta["capabilities"]["plan"], false);
     assert_eq!(beta["reasons"]["plan"], "not installed");
+    let compact_beta = compact["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|host| host["id"] == "beta")
+        .unwrap();
+    assert_eq!(compact_beta["capabilities"], beta["capabilities"]);
+    assert_eq!(compact_beta["reasons"], beta["reasons"]);
+    assert!(compact_beta.get("capability_reasons").is_none());
     let paths = ok("suggest_paths", json!({"host":"alpha","prefix":"/models/"}));
     assert_eq!(paths["items"][0]["path"], "/models/demo model.gguf");
     let source = t.register("alpha", "gguf", "/models/base.gguf");
