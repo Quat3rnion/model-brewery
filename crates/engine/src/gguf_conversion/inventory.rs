@@ -125,6 +125,8 @@ pub(crate) struct Model {
     pub(crate) architecture: String,
     pub(crate) tensors: BTreeMap<String, Tensor>,
     ftype: Option<u64>,
+    pub(super) brewery_source_tree: Option<String>,
+    pub(super) brewery_converter_revision: Option<String>,
     pub(crate) align: u64,
     pub(crate) data: u64,
     pub(crate) table: u64,
@@ -158,6 +160,7 @@ impl Model {
         );
         let mut fields = BTreeSet::new();
         let (mut architecture, mut ftype, mut alignment) = (None, None, 32);
+        let (mut brewery_source_tree, mut brewery_converter_revision) = (None, None);
         for _ in 0..nk {
             let key = read_string(&mut r, limit, 4096)?;
             ensure!(fields.insert(key.clone()), "duplicate GGUF metadata key");
@@ -166,6 +169,15 @@ impl Model {
                 "general.architecture" => {
                     ensure!(ty == 8, "invalid GGUF architecture");
                     architecture = Some(read_string(&mut r, limit, 128)?);
+                }
+                "brewery.source_tree_sha256" | "brewery.llama_cpp_revision" => {
+                    ensure!(ty == 8, "invalid Brewery source provenance");
+                    let value = Some(read_string(&mut r, limit, 64)?);
+                    if key == "brewery.source_tree_sha256" {
+                        brewery_source_tree = value;
+                    } else {
+                        brewery_converter_revision = value;
+                    }
                 }
                 "general.file_type" | "general.alignment" => {
                     ensure!(ty == 4, "invalid GGUF integer metadata");
@@ -276,6 +288,8 @@ impl Model {
             architecture,
             tensors,
             ftype,
+            brewery_source_tree,
+            brewery_converter_revision,
             align: alignment,
             data,
             table,
@@ -395,10 +409,14 @@ impl Model {
                 .tensors
                 .get(name)
                 .with_context(|| format!("missing GGUF output tensor {name}"))?;
-            ensure!(
-                out.shape == t.shape,
-                "GGUF tensor shape mismatch for {name}"
-            );
+            // The pinned Qwen4 quantizer writes the GGML canonical rank for
+            // the shared-expert gate, eliding its trailing singleton axis.
+            let qwen4_gate = self.architecture == "qwen4exp"
+                && matches!(preset, 7 | 15 | 17 | 18)
+                && name.ends_with(".ffn_gate_inp_shexp.weight")
+                && t.shape.len() == 2 && t.shape[1] == 1
+                && out.shape == t.shape[..1];
+            ensure!(out.shape == t.shape || qwen4_gate, "GGUF tensor shape mismatch for {name}");
             ensure!(
                 out.ty == types[name],
                 "GGUF tensor type mismatch for {name}"

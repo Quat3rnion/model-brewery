@@ -75,6 +75,15 @@ fn parent(store: &Store, id: &str, pin: &str) -> Result<Parent> {
     Ok((model, root_sha, producer))
 }
 
+pub(crate) fn gguf_source(store: &Store, id: &str, pin: &str) -> Result<(Model, Uuid)> {
+    let (mut model, _, producer) = parent(store, id, pin)?;
+    let (id, editor) =
+        producer.ok_or_else(|| ApiError::bad("select an indexed HF scratch revision"))?;
+    model.id = id;
+    model.name = format!("Indexed scratch revision ({})", model.id);
+    Ok((model, editor))
+}
+
 pub(super) fn copy(app: &App, request: Create, headers: &HeaderMap) -> Result<Response> {
     let (request, submission) =
         read_submission(headers, "scratch-indexed-copy", Ok(Json(request)))?;

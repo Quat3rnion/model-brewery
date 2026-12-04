@@ -157,7 +157,10 @@ impl Store {
             "SELECT EXISTS(SELECT 1 FROM jobs j WHERE j.state IN ('queued','running')
              AND (json_extract(j.body,'$.scratch_job') = 1
                   OR json_extract(j.body,'$.kind') = ?3
-                  OR json_extract(j.body,'$.kind') = 'search_ablation')
+                  OR json_extract(j.body,'$.kind') = 'search_ablation'
+                  OR (json_extract(j.body,'$.format') = 'gguf'
+                      AND json_extract(j.body,'$.remote_editor') IS NOT NULL
+                      AND json_extract(j.envelope,'$.scratch_pins') IS NOT NULL))
              AND (?2 IS NULL OR json_extract(j.body,'$.kind') = ?2)
              AND (EXISTS(SELECT 1 FROM json_each(j.body,'$.input_ids') WHERE value = ?1)
                   OR (json_extract(j.body,'$.kind') IN (?4, ?5)
@@ -483,7 +486,7 @@ impl Store {
                     }
                 }
             };
-            let verified_output = if row.state == State::Succeeded {
+            let verified_output = if row.state == State::Succeeded && row.indexed_editor.is_none() {
                 let new_model =
                     row.format == crate::gguf::Format::Gguf || row.native_layer_recipe();
                 let model = if new_model {
@@ -823,6 +826,29 @@ impl Store {
             }
             let selection = row.gguf_selection(&inspect, profile.as_ref())?;
             selection.receipt(job, result)?;
+            let qwen4 = result["report"]["hf_export"]["architecture"] == "Qwen4MoeForConditionalGeneration";
+            if qwen4 && job.profile_revision.is_some() {
+                return Err("Qwen4 MoE GGUF does not accept saved profiles".into());
+            }
+            if row.indexed_editor.is_some() {
+                let source = &inspect.inputs[0];
+                if !qwen4 || result["inputs"][0]["id"] != source.id
+                    || result["inputs"][0]["sha256"].as_str()
+                        != inspect.scratch_pins.get(&source.path).map(String::as_str)
+                {
+                    return Err(
+                        "GGUF stage did not attest the pinned indexed scratch revision".into(),
+                    );
+                }
+            }
+            let component = inspect.options.get("component");
+            if component.is_some_and(|c| c == "mmproj")
+                && (result["backend_receipt"]["requested_options"]["component"] != "mmproj"
+                    || result["report"]["hf_export"]["architecture"]
+                        != "Qwen4MoeForConditionalGeneration")
+            {
+                return Err("worker did not attest the requested Qwen4 vision projector".into());
+            }
             if job.id != *inspect_id {
                 let inspected = inspected.as_ref().unwrap_or(&Value::Null);
                 conversion::same_component_source(inspected, result)?;
@@ -831,6 +857,12 @@ impl Store {
                         != result["backend_receipt"]["executable_sha256"]
                 {
                     return Err("ROCmFPX executable changed after inspection".into());
+                }
+                if inspected["report"]["hf_export"]["architecture"]
+                    == "Qwen4MoeForConditionalGeneration"
+                    && inspected["backend_receipt"] != result["backend_receipt"]
+                {
+                    return Err("Qwen4 converter or quantizer changed after inspection".into());
                 }
             }
             let (stage, artifact) = match job.kind.as_str() {

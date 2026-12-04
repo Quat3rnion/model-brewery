@@ -1,11 +1,13 @@
 """Offline adapter contract tests; the tiny fixtures use real safetensors bytes."""
 import json
 import math
+import os
 from pathlib import Path
 import runpy
 import struct
 import subprocess
 import tempfile
+import time
 import unittest
 
 
@@ -21,7 +23,16 @@ def shard(path, tensors):
         offset += size
     raw = json.dumps(header).encode()
     raw += b" " * (-len(raw) % 8)
-    path.write_bytes(struct.pack("<Q", len(raw)) + raw + bytes(offset))
+    with path.open("wb") as file:
+        file.write(struct.pack("<Q", len(raw)) + raw)
+        start = file.tell()
+        file.truncate(start + offset)
+        constants = {"layer_multipliers": (13, 17, 19), "ngram_heads_offsets": (0, 2, 4, 6),
+                     "ngram_heads_vocab_sizes": (2, 2, 2, 2)}
+        for name, entry in header.items():
+            if entry["dtype"] == "I64" and (values := constants.get(name.rsplit(".", 1)[-1])):
+                file.seek(start + entry["data_offsets"][0])
+                file.write(struct.pack(f"<{len(values)}q", *values))
 
 
 def fixture(root, arch, tensors, *, sharded=False, **config):
@@ -37,7 +48,7 @@ def fixture(root, arch, tensors, *, sharded=False, **config):
     (root / "model.safetensors.index.json").write_text(json.dumps({"weight_map": index}))
 
 
-def flash_next():
+def flash_next(*, quantizable=False):
     text = dict(model_type="qwen4_exp_text", hidden_size=8, vocab_size=16,
                 hc_count=2, hc_lowrank=3, num_hidden_layers=2,
                 num_attention_heads=2, num_key_value_heads=1, head_dim=4,
@@ -53,44 +64,54 @@ def flash_next():
     vision = dict(depth=1, hidden_size=4, num_heads=2, out_hidden_size=8, intermediate_size=6,
                   patch_size=2, temporal_patch_size=2, in_channels=3, spatial_merge_size=2,
                   num_position_embeddings=4, deepstack_visual_indexes=[])
+    if quantizable:
+        text.update(hidden_size=256, hc_lowrank=256, head_dim=128, moe_intermediate_size=256,
+                    shared_expert_intermediate_size=256, linear_key_head_dim=64,
+                    linear_value_head_dim=64, ple_embed_dim=512)
+        vision["out_hidden_size"] = 256
+    h = text["hidden_size"]
+    rank, head, ffn, shared = (text[k] for k in (
+        "hc_lowrank", "head_dim", "moe_intermediate_size", "shared_expert_intermediate_size"))
+    kd, vd, ple_width = (text[k] for k in ("linear_key_head_dim", "linear_value_head_dim", "ple_embed_dim"))
+    qkv = 4 * kd + 4 * vd
     lm = "model.language_model."
     mixer = "hyper_connection_mixer."
-    mix = {"hc_norm.weight": [16], "input_mix_weight_down.weight": [3, 16],
-           "input_mix_weight_up.weight": [16, 3]}
-    shapes = {lm + "embed_tokens.weight": [16, 8], "lm_head.weight": [16, 8],
-              "mtp.fc_embedding.weight": [8, 8], "mtp.fc_hidden.weight": [8, 8],
-              "mtp.pre_fc_norm_embedding.weight": [8], "mtp.pre_fc_norm_hidden.weight": [16]}
+    mix = {"hc_norm.weight": [2 * h], "input_mix_weight_down.weight": [rank, 2 * h],
+           "input_mix_weight_up.weight": [2 * h, rank]}
+    shapes = {lm + "embed_tokens.weight": [16, h], "lm_head.weight": [16, h],
+              "mtp.fc_embedding.weight": [h, h], "mtp.fc_hidden.weight": [h, h],
+              "mtp.pre_fc_norm_embedding.weight": [h], "mtp.pre_fc_norm_hidden.weight": [2 * h]}
     for prefix in (lm, "mtp."):
         shapes.update({prefix + mixer + k: v for k, v in mix.items()})
     for layer in (lm + "layers.0.", lm + "layers.1.", "mtp.layers.0."):
         for hc in ("attn_hyper_connection.", "mlp_hyper_connection."):
             shapes.update({layer + hc + k: v for k, v in mix.items()})
-            shapes[layer + hc + "block_inject_weight.weight"] = [2, 16]
+            shapes[layer + hc + "block_inject_weight.weight"] = [2, 2 * h]
         for key, dims in {
-            "experts.gate_up_proj": [3, 8, 8], "experts.down_proj": [3, 8, 4],
-            "gate.weight": [3, 8], "shared_expert_gate.weight": [1, 8],
-            "shared_expert.gate_proj.weight": [5, 8], "shared_expert.up_proj.weight": [5, 8],
-            "shared_expert.down_proj.weight": [8, 5],
+            "experts.gate_up_proj": [3, 2 * ffn, h], "experts.down_proj": [3, h, ffn],
+            "gate.weight": [3, h], "shared_expert_gate.weight": [1, h],
+            "shared_expert.gate_proj.weight": [shared, h], "shared_expert.up_proj.weight": [shared, h],
+            "shared_expert.down_proj.weight": [h, shared],
         }.items():
             shapes[layer + "mlp." + key] = dims
         if layer == lm + "layers.0.":
             prefix = layer + "linear_attn."
-            attn = {"A_log": [4], "dt_bias": [4], "conv1d.weight": [16, 1, 3],
-                    "in_proj_a.weight": [4, 8], "in_proj_b.weight": [4, 8], "in_proj_z.weight": [8, 8],
-                    "in_proj_qkv.weight": [16, 8], "norm.weight": [2], "out_proj.weight": [8, 8]}
+            attn = {"A_log": [4], "dt_bias": [4], "conv1d.weight": [qkv, 1, 3],
+                    "in_proj_a.weight": [4, h], "in_proj_b.weight": [4, h], "in_proj_z.weight": [4 * vd, h],
+                    "in_proj_qkv.weight": [qkv, h], "norm.weight": [vd], "out_proj.weight": [h, 4 * vd]}
         else:
             prefix = layer + "self_attn."
-            attn = {"q_proj.weight": [16, 8], "k_proj.weight": [4, 8], "v_proj.weight": [4, 8],
-                    "o_proj.weight": [8, 8], "q_norm.weight": [4], "k_norm.weight": [4],
-                    "indexer.index_qk_proj.weight": [6, 8], "indexer.q_layernorm.weight": [2],
+            attn = {"q_proj.weight": [4 * head, h], "k_proj.weight": [head, h], "v_proj.weight": [head, h],
+                    "o_proj.weight": [h, 2 * head], "q_norm.weight": [head], "k_norm.weight": [head],
+                    "indexer.index_qk_proj.weight": [6, h], "indexer.q_layernorm.weight": [2],
                     "indexer.k_layernorm.weight": [2]}
         shapes.update({prefix + k: v for k, v in attn.items()})
     ple = lm + "layers.0.ple."
     for key, dims in {
-        "key_proj.weight": [16, 8], "value_proj.weight": [8, 8], "norm_key.weight": [16],
-        "norm_query.weight": [16], "norm_conv.weight": [16], "conv1d.weight": [16, 1, 3],
-        "ple_embedding.ngram_embedding.shard_1.weight": [3, 2],
-        "ple_embedding.ngram_embedding.shard_0.weight": [5, 2],
+        "key_proj.weight": [2 * h, ple_width], "value_proj.weight": [h, ple_width], "norm_key.weight": [2 * h],
+        "norm_query.weight": [2 * h], "norm_conv.weight": [2 * h], "conv1d.weight": [2 * h, 1, 3],
+        "ple_embedding.ngram_embedding.shard_1.weight": [3, ple_width // 4],
+        "ple_embedding.ngram_embedding.shard_0.weight": [5, ple_width // 4],
     }.items():
         shapes[ple + key] = dims
     vis = "model.visual."
@@ -101,7 +122,7 @@ def flash_next():
         "blocks.0.norm1": [4], "blocks.0.norm2": [4], "blocks.0.attn.proj": [4, 4],
         "blocks.0.attn.qkv": [12, 4], "blocks.0.mlp.linear_fc1": [6, 4],
         "blocks.0.mlp.linear_fc2": [4, 6], "merger.norm": [4],
-        "merger.linear_fc1": [16, 16], "merger.linear_fc2": [8, 16],
+        "merger.linear_fc1": [16, 16], "merger.linear_fc2": [h, 16],
     }.items():
         shapes[vis + key + ".weight"] = dims
         shapes[vis + key + ".bias"] = dims[:1]
@@ -112,6 +133,158 @@ def flash_next():
 
 
 class HfGguf(unittest.TestCase):
+    @unittest.skipUnless(os.getenv("BREWERY_QWEN4_FIXTURE_TOKENIZER") and os.getenv("BREWERY_QWEN4_TEST_BINS"),
+                         "requires the Qwen4 compatibility tokenizer and pinned CPU tools")
+    def test_qwen4_two_shard_exports_real_text_and_projector(self):
+        import shutil
+
+        with tempfile.TemporaryDirectory(dir="/arboretum") as tmp:
+            root = Path(tmp)
+            source = root / "snapshot"
+            source.mkdir()
+            tensors, config = flash_next(quantizable=True)
+            config.update(model_type="qwen4_moe", image_token_id=248056)
+            config["text_config"].update(model_type="qwen4_moe_text", vocab_size=248320,
+                                         max_position_embeddings=64, rms_norm_eps=1e-6,
+                                         rope_parameters={"rope_theta": 10000, "mrope_interleaved": True,
+                                                          "mrope_section": [1, 1, 0], "rope_type": "default"})
+            tensors = [(name, [248320, 256], 248320 * 512) if name.endswith("embed_tokens.weight")
+                       or name == "lm_head.weight" else entry for entry in tensors for name in entry[:1]]
+            fixture(source, "Qwen4MoeForConditionalGeneration", tensors, sharded=True, **config)
+            (source / "preprocessor_config.json").write_text(
+                '{"image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5]}')
+            shutil.copytree(os.environ["BREWERY_QWEN4_FIXTURE_TOKENIZER"], source / "tokenizer-compat")
+            for role, arch, tensor in (("text", "qwen4exp", "blk.2.nextn.eh_proj.weight"),
+                                       ("mmproj", "clip", "mm.2.weight")):
+                dest = root / role
+                result = subprocess.run([CLI, "export", "--source", source, "--output", dest, "--gguf-component", role,
+                                         "--source-tree-sha256", "1" * 64],
+                                        capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr.decode()[-4000:])
+                receipt = json.loads(result.stdout)
+                self.assertEqual(receipt["gguf_architecture"], arch)
+                self.assertIn(tensor, receipt["gguf_inventory"])
+                with (dest / "model.gguf").open("rb") as file:
+                    raw = file.read(32 << 20)
+                self.assertEqual(raw[:4], b"GGUF")
+                self.assertIn(b"brewery.source_tree_sha256", raw)
+                self.assertIn(b"1" * 64, raw)
+
+            from local_sm120 import controller, request, save
+
+            bins = Path(os.environ["BREWERY_QWEN4_TEST_BINS"])
+            (root / "bin").symlink_to(bins)
+            (root / "worker").mkdir(mode=0o700)
+            env = {k: v for k, v in os.environ.items() if k in (
+                "BREWERY_QWEN4_LLAMA_CPP", "BREWERY_QWEN4_PYTHON",
+                "BREWERY_QWEN4_PYTHON_BASE", "BREWERY_QWEN4_PYTHON_SHA256",
+                "BREWERY_QWEN4_QUANTIZER", "BREWERY_QWEN4_QUANTIZER_SHA256")}
+            env.update(BREWERY_GGUF_HF_EXPORTER=str(CLI), BREWERY_CPU_THREADS="2",
+                       BREWERY_GGUF_QUANTIZER=env["BREWERY_QWEN4_QUANTIZER"])
+            save(root / "worker.json", {"root": str(root / "worker"), "source_roots": [str(source)],
+                                        "engine": str(bins / "brewery-engine"), "engine_env": env})
+            save(root / "dispatch.json", {"hosts": {"fixture": {
+                "local": True, "worker": str(bins / "brewery-worker"), "config": str(root / "worker.json"),
+                "capabilities": {"inspect": True, "plan": True, "convert": True, "verify": True,
+                                 "gguf_output": True, "gguf_hf_output": True}}}})
+            with controller(root, 0) as url:
+                model, _ = request(url, "models", {"kind": "hf", "host": "fixture", "path": str(source)})
+                for component, preset in [("text", p) for p in ("BF16", "Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M")] + [("mmproj", "BF16")]:
+                    flow, _ = request(url, "conversions", {
+                        "format": "gguf", "input_ids": [model["id"]],
+                        "options": {"preset": preset, "component": component}})
+                    until = time.monotonic() + 150
+                    while flow["state"] == "running" and time.monotonic() < until:
+                        time.sleep(.25)
+                        flow, _ = request(url, "conversions/" + flow["id"])
+                    log = root / "worker/jobs" / flow["job_ids"][flow["stage"]] / "engine-stderr.log"
+                    self.assertEqual(flow["state"], "succeeded", (flow, log.read_text() if log.is_file() else None))
+                    self.assertEqual(set(flow["job_ids"]), {"inspect", "plan", "convert", "verify"})
+                    detail, _ = request(url, "jobs/" + flow["job_ids"]["verify"])
+                    self.assertEqual(detail["result"]["report"]["architecture"],
+                                     "qwen4exp" if component == "text" else "clip")
+                    self.assertEqual(detail["result"]["file_verification"]["status"], "passed")
+                    types = {row["name"]: row["current_type"] for row in detail["result"]["report"]["gguf_tensors"]}
+                    if component == "text":
+                        self.assertEqual(types["per_layer_token_embd.weight"], "BF16" if preset == "BF16" else "Q8_0")
+                        self.assertIn(preset.removesuffix("_M"), types.values())
+                    else:
+                        self.assertEqual(types["v.patch_embd.weight"], "F32")
+
+            # Exercise the editor worker's public CLI. It may open the private
+            # revision only from its producer and matching tree SHA-256.
+            import hashlib
+            worker = root / "editor"
+            worker.mkdir(mode=0o700)
+            config_path = root / "editor.json"
+            save(config_path, {"root": str(worker), "source_roots": [str(source)],
+                               "engine": str(bins / "brewery-engine"), "engine_env": env,
+                               "weight_editor_host": "fixture"})
+            dispatch = root / "editor-dispatch.json"
+            save(dispatch, {"hosts": {"fixture": {"local": True, "worker": str(bins / "brewery-worker"),
+                                                 "config": str(config_path)}}})
+
+            def dispatch_cli(action, ident, payload=None):
+                out = subprocess.run([bins / "brewery-dispatch", action, "fixture", ident],
+                                     input=json.dumps(payload) if payload else None, capture_output=True, text=True,
+                                     env={**os.environ, "BREWERY_DISPATCH_CONFIG": str(dispatch)})
+                self.assertEqual(out.returncode, 0, out.stderr)
+                return json.loads(out.stdout)
+
+            def job(ident, options, inputs, kind):
+                result = dispatch_cli("start", ident, {"kind": kind, "options": options, "inputs": inputs})
+                until = time.monotonic() + 150
+                while result["state"] in ("queued", "running") and time.monotonic() < until:
+                    time.sleep(.2)
+                    result = dispatch_cli("status", ident)
+                log = worker / "jobs" / ident / "engine-stderr.log"
+                self.assertEqual(result["state"], "succeeded", (result, log.read_text() if log.is_file() else None))
+                return result["result"]
+
+            digest = hashlib.sha256()
+            for p in sorted(p for p in source.rglob("*") if p.is_file()):
+                with p.open("rb") as file:
+                    sha = hashlib.file_digest(file, "sha256").hexdigest()
+                digest.update(f"{p.relative_to(source)}\0{p.stat().st_size}\0{sha}\n".encode())
+            pin = digest.hexdigest()
+            original = {"kind": "hf", "host": "fixture", "path": str(source), "id": "library-input"}
+            child = job("fixture-child", {"parent_sha256": pin}, [original], "scratch_indexed_hf")
+            self.assertEqual(child["report"]["revision_sha256"], pin)
+            scratch = {**original, "id": "fixture-child", "indexed_scratch_gguf_source": pin}
+            opts = {"output_format": "gguf", "gguf_type": "BF16", "component": "mmproj"}
+            exported = job("fixture-convert", opts, [scratch], "convert")
+            output = {"kind": "gguf", "host": "fixture", "path": exported["artifact"]["path"], "id": "projector"}
+            verified = job("fixture-verify", opts, [scratch, output], "verify")
+            self.assertEqual(verified["inputs"][0]["id"], "fixture-child")
+            self.assertEqual(verified["inputs"][0]["sha256"], pin)
+            self.assertEqual(verified["file_verification"]["status"], "passed")
+            self.assertEqual(verified["report"]["architecture"], "clip")
+
+    def test_indexed_qwen4_moe_plans_text_and_mmproj_without_loading_source_code(self):
+        with tempfile.TemporaryDirectory(dir="/arboretum") as tmp:
+            source = Path(tmp)
+            tensors, config = flash_next()
+            config["model_type"] = "qwen4_moe"
+            config["text_config"]["model_type"] = "qwen4_moe_text"
+            fixture(source, "Qwen4MoeForConditionalGeneration", tensors, sharded=True, **config)
+            compat = source / "tokenizer-compat"
+            compat.mkdir()
+            (compat / "tokenizer.json").write_text('{"model":{"type":"BPE","vocab":{"x":0}}}')
+            (compat / "tokenizer_config.json").write_text('{"tokenizer_class":"Qwen2Tokenizer"}')
+            (source / "tokenizer_config.json").write_text('{"auto_map":{"AutoTokenizer":"untrusted.Tokenizer"}}')
+            (source / "untrusted.py").write_text('raise RuntimeError("must not execute")')
+            run = subprocess.run([CLI, "inspect", "--source", source], capture_output=True)
+            self.assertEqual(run.returncode, 0, run.stderr.decode())
+            report = json.loads(run.stdout)
+            self.assertTrue(report["export_supported"])
+            self.assertFalse(report["tensor_payloads_read"])
+            self.assertEqual(report["llama_cpp_commit"], "72a780e6a6b5e64aee96379f67765760003d7948")
+            text = report["expected_gguf_tensors"]
+            self.assertEqual(text["per_layer_token_embd.weight"], [2, 8])
+            self.assertEqual(text["blk.2.nextn.eh_proj.weight"], [16, 8])
+            self.assertEqual(text["blk.0.attn_qkv_gate.weight"], [8, 24])
+            self.assertEqual(report["expected_mmproj_tensors"]["mm.2.weight"], [16, 8])
+
     def test_qwen4exp_inventory_never_silently_drops_roles(self):
         with tempfile.TemporaryDirectory(dir="/arboretum") as tmp:
             root = Path(tmp)

@@ -1122,6 +1122,22 @@ pub fn manual_registration_blocker(host: &str, kind: &str) -> Option<Reason> {
 // Prefer the source host if eligible, avoiding a transfer. Selection of an
 // *idle* host occurs in the scheduler, not during POST.
 pub fn candidates<'a>(job: &Job, envelope: &Envelope, hosts: &'a [Host]) -> Vec<&'a Host> {
+    if job.remote_editor.is_some()
+        && job.format == crate::gguf::Format::Gguf
+        && matches!(job.kind.as_str(), "inspect" | "plan" | "convert" | "verify")
+        && !envelope.scratch_pins.is_empty()
+    {
+        return hosts
+            .iter()
+            .filter(|host| {
+                host.id == job.host
+                    && host.remote_editor == job.remote_editor
+                    && !host.scheduling_paused
+                    && host.capabilities.get(crate::gguf::INDEXED_SCRATCH_CAPABILITY) == Some(&true)
+                    && envelope.inputs.iter().all(|input| input.host == host.id)
+            })
+            .collect();
+    }
     if job.kind == brewery_worker::ablation_search::hgn::JOB {
         return hosts
             .iter()

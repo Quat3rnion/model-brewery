@@ -11,6 +11,7 @@ pub const CATALOG_JSON: &str = include_str!("gguf_catalog.json");
 pub const STANDALONE_CAPABILITY: &str = "gguf_safetensors_output";
 pub const ROCMFPX_CAPABILITY: &str = "gguf_rocmfpx_output";
 pub const LAYER_RECIPE_CAPABILITY: &str = "gguf_layer_recipe";
+pub const INDEXED_SCRATCH_CAPABILITY: &str = "gguf_indexed_scratch_output";
 
 pub fn layer_recipe(value: &Value) -> Result<(), String> {
     #[derive(Deserialize)]

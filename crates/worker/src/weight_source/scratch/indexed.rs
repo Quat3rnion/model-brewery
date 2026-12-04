@@ -17,6 +17,7 @@ use std::{
 
 pub const JOB: &str = "scratch_indexed_hf";
 pub const PRIVATE: &str = "brewery-private-hf-scratch";
+pub const GGUF_SOURCE: &str = "indexed_scratch_gguf_source";
 const DELTA: &str = "indexed-delta.bin";
 const MAX_TILE: usize = 32 << 20;
 

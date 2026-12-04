@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     env, fs,
-    io::{Read, Seek},
+    io::{Read, Seek, SeekFrom},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -71,6 +71,8 @@ const ROCMFPX_PRESETS: &[(&str, u64)] = &[
     ("Q3_0_ROCMFPX", 112),
 ];
 const LOG_LIMIT: u64 = 8 << 20;
+const QWEN4: &str = "Qwen4MoeForConditionalGeneration";
+const QWEN4_REVISION: &str = "72a780e6a6b5e64aee96379f67765760003d7948";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -83,6 +85,7 @@ struct Options {
     threads: Option<u64>,
     encoder_family: Option<String>,
     encoder_revision: Option<String>,
+    component: Option<String>,
 }
 
 pub(crate) struct Tool {
@@ -224,7 +227,7 @@ impl Tool {
             match child.try_wait()? {
                 Some(exit) => {
                     if !exit.success() {
-                        err.rewind()?;
+                        err.seek(SeekFrom::Start(err.metadata()?.len().saturating_sub(2048)))?;
                         let mut diagnostic = Vec::new();
                         (&mut err).take(2048).read_to_end(&mut diagnostic)?;
                         bail!(
@@ -385,10 +388,14 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     );
     let scratch = tempfile::Builder::new().prefix(".gguf-").tempdir_in(cwd)?;
     let work = scratch.path();
-    let quantizer = if fork {
-        Tool::rocmfpx(work)?
+    let legacy_quantizer = if source.kind != "hf" {
+        Some(if fork {
+            Tool::rocmfpx(work)?
+        } else {
+            Tool::open("BREWERY_GGUF_QUANTIZER")?
+        })
     } else {
-        Tool::open("BREWERY_GGUF_QUANTIZER")?
+        None
     };
     let threads = child_threads(options.threads)?;
     let ids = integrity::check_inputs(&job.inputs, progress)?;
@@ -414,6 +421,17 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     let mut hf = Value::Null;
     let mut fp_path = source.path.clone();
     let needs_exporter = source.kind == "hf" || standalone;
+    let mmproj = options.component.as_deref() == Some("mmproj");
+    ensure!(
+        options
+            .component
+            .as_deref()
+            .is_none_or(|c| matches!(c, "text" | "mmproj"))
+            && (options.component.is_none() || source.kind == "hf")
+            && (!mmproj || (preset == 32 && imatrix.is_none() && !fork)),
+        "invalid GGUF component selection"
+    );
+    let mut qwen4 = false;
     if needs_exporter {
         ensure!(
             standalone || integrity::canonical(&source.path)?.is_dir(),
@@ -428,11 +446,28 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
             assets,
             None,
             scratch_private,
+            options.component.as_deref(),
+            None,
         )?;
         let supported = inspect["export_supported"]
             .as_bool()
             .context("invalid HF GGUF inspection receipt")?;
         hf = inspect;
+        qwen4 = hf["architecture"] == QWEN4 && supported;
+        ensure!(
+            !mmproj || qwen4,
+            "mmproj requires an indexed Qwen4 MoE source"
+        );
+        if qwen4 {
+            ensure!(
+                hf["llama_cpp_commit"] == QWEN4_REVISION
+                    && !fork
+                    && matches!(preset, 7 | 15 | 17 | 18 | 32)
+                    && options.tensor_types.is_empty()
+                    && imatrix.is_none(),
+                "Qwen4 GGUF supports BF16, Q8_0, Q6_K, Q5_K_M and Q4_K_M without overrides or imatrix"
+            );
+        }
         exporter_sha = Some(exporter.sha.clone());
         if !supported && kind != "inspect" {
             bail!("HF architecture cannot be exported to a single supported GGUF");
@@ -456,6 +491,8 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
                 assets,
                 Some(&export_dir),
                 scratch_private,
+                options.component.as_deref(),
+                qwen4.then_some(ids[0].sha256.as_str()),
             )?;
             fp_path = export_dir.join("model.gguf");
             ensure!(
@@ -465,29 +502,52 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
             );
         }
     }
+    let quantizer = if mmproj {
+        None
+    } else if qwen4 {
+        Some(Tool::pinned(
+            work,
+            "BREWERY_QWEN4_QUANTIZER",
+            "BREWERY_QWEN4_QUANTIZER_SHA256",
+            "qwen4-quantize",
+            "Qwen4 quantizer",
+        )?)
+    } else if legacy_quantizer.is_some() {
+        legacy_quantizer
+    } else if fork {
+        Some(Tool::rocmfpx(work)?)
+    } else {
+        Some(Tool::open("BREWERY_GGUF_QUANTIZER")?)
+    };
+    let inventory_key = if mmproj {
+        "expected_mmproj_tensors"
+    } else {
+        "expected_gguf_tensors"
+    };
     let estimate_only = needs_exporter && matches!(kind, "inspect" | "plan");
     let temp_output = work.join("model.gguf");
     let mut report = json!({"kind":kind,"source_format":source.kind,"gguf_type":options.gguf_type,
         "requested_tensor_types":options.tensor_types,"hf_export":hf,"tensor_payloads_read":false});
+    if qwen4 {
+        report["component"] = json!(if mmproj { "mmproj" } else { "text" });
+    }
     let mut file_verification = json!({"status":"not_performed"});
     let artifact;
     let mut disk;
     if estimate_only {
         let supported = hf["export_supported"] == true;
         if supported {
-            let tensors = inventory::hf_inventory(&hf["expected_gguf_tensors"])?;
+            let tensors = inventory::hf_inventory(&hf[inventory_key])?;
             for name in options.tensor_types.keys() {
                 ensure!(
                     tensors.contains_key(name),
                     "unknown exact GGUF tensor override {name}"
                 );
             }
-            report["gguf_tensors"] = json!(
-                tensors
-                    .iter()
-                    .map(|(name, shape)| json!({"name":name,"shape":shape,"current_type":null}))
-                    .collect::<Vec<_>>()
-            );
+            report["gguf_tensors"] = json!(tensors
+                .iter()
+                .map(|(name, shape)| json!({"name":name,"shape":shape,"current_type":null}))
+                .collect::<Vec<_>>());
         }
         report["planning_scope"] = json!(
             "GGUF tensor names and dimensions only; type layout confirmed after transient FP export"
@@ -513,7 +573,7 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
             "source GGUF must contain only F32/F16/BF16 weights and integral tensors"
         );
         if needs_exporter {
-            let names = inventory::hf_inventory(&hf["expected_gguf_tensors"])?;
+            let names = inventory::hf_inventory(&hf[inventory_key])?;
             ensure!(
                 fp.tensors
                     .iter()
@@ -544,6 +604,7 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
             None
         };
         let quant = |dry: bool| -> Result<Types> {
+            let quantizer = quantizer.as_ref().context("GGUF quantizer is missing")?;
             let mut cmd = quantizer.command(work, threads);
             if dry {
                 cmd.arg("--dry-run");
@@ -559,6 +620,29 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
                 };
                 cmd.arg("--tensor-type")
                     .arg(format!("^{}$={ty}", escape_exact(name)));
+            }
+            // The Qwen4-35B PLE table has 128 weights per row. K-quants
+            // require 256, while Q8_0 needs 32; explicitly plan Q8_0 instead
+            // of allowing a silent upstream fallback for this known tensor.
+            let mut planned_overrides = options.tensor_types.clone();
+            if qwen4 && matches!(preset, 7 | 15 | 17 | 18) {
+                for name in fp
+                    .tensors
+                    .keys()
+                    .filter(|name| name.ends_with(".ple_conv1d.weight"))
+                {
+                    cmd.arg("--tensor-type")
+                        .arg(format!("^{}$=BF16", escape_exact(name)));
+                    planned_overrides.insert(name.clone(), "BF16".into());
+                }
+            }
+            if qwen4
+                && matches!(preset, 15 | 17 | 18)
+                && fp.tensors["per_layer_token_embd.weight"].shape[0].is_multiple_of(32)
+                && !fp.tensors["per_layer_token_embd.weight"].shape[0].is_multiple_of(256)
+            {
+                cmd.args(["--tensor-type", "^per_layer_token_embd\\.weight$=Q8_0"]);
+                planned_overrides.insert("per_layer_token_embd.weight".into(), "Q8_0".into());
             }
             cmd.arg(&fp_path)
                 .arg(&temp_output)
@@ -580,12 +664,20 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
                 "GGUF quantizer reported a fallback or missing importance matrix"
             );
             if dry {
-                fp.parse_plan(&log, &options.tensor_types, namespace)
+                fp.parse_plan(&log, &planned_overrides, namespace)
             } else {
                 Ok(BTreeMap::new())
             }
         };
-        let expected = quant(true)?;
+        let direct = mmproj || qwen4 && preset == 32;
+        let expected = if direct {
+            fp.tensors
+                .iter()
+                .map(|(name, t)| (name.clone(), t.ty))
+                .collect()
+        } else {
+            quant(true)?
+        };
         if fork {
             ensure!(
                 expected.values().any(|ty| (100..=104).contains(ty)),
@@ -604,7 +696,11 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         if kind == "convert" || verify {
             if !verify {
                 ensure!(disk["fits"] == true, "insufficient disk for GGUF output");
-                quant(false)?;
+                if direct {
+                    fs::rename(&fp_path, &temp_output)?;
+                } else {
+                    quant(false)?;
+                }
             }
             let path = if verify {
                 &job.inputs[1].path
@@ -624,6 +720,13 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
             };
             let actual = Model::open(path, namespace)?;
             fp.verify(&actual, &expected, preset)?;
+            if qwen4 {
+                ensure!(
+                    actual.brewery_source_tree.as_deref() == Some(&ids[0].sha256)
+                        && actual.brewery_converter_revision.as_deref() == Some(QWEN4_REVISION),
+                    "GGUF does not attest the pinned source tree and converter revision"
+                );
+            }
             report["gguf_tensors"] = actual.summary(&BTreeMap::new(), namespace);
             report["passed"] = json!(true);
             report["tensor_payloads_read"] = json!(true);
@@ -646,8 +749,12 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     }
     disk["scope"] = json!("GGUF payload estimate plus 5% and 64 MiB; not a disk reservation");
     ids.iter().try_for_each(integrity::Identity::check)?;
-    let mut backend_receipt = json!({"tool":"llama-quantize","executable_sha256":quantizer.sha,
+    let mut backend_receipt = json!({"tool":if mmproj || qwen4 && preset == 32 { "gguf-export-hf" } else { "llama-quantize" },
+        "executable_sha256":quantizer.as_ref().map(|tool| &tool.sha).or(exporter_sha.as_ref()),
         "hf_exporter_sha256":exporter_sha,"threads":threads,"requested_options":job.options});
+    if qwen4 {
+        backend_receipt["llama_cpp_revision"] = json!(QWEN4_REVISION);
+    }
     if fork {
         backend_receipt["encoder_family"] = json!("rocmfpx");
         backend_receipt["encoder_revision"] = json!(ROCMFPX_REVISION);
@@ -671,13 +778,24 @@ fn export(
     assets: Option<&Path>,
     output: Option<&Path>,
     scratch_private: bool,
+    component: Option<&str>,
+    source_tree_sha256: Option<&str>,
 ) -> Result<Value> {
     let mut cmd = tool.command(work, threads);
-    for name in ["BREWERY_GGUF_PYTHON", "BREWERY_LLAMA_CPP"] {
+    for name in [
+        "BREWERY_GGUF_PYTHON",
+        "BREWERY_LLAMA_CPP",
+        "BREWERY_QWEN4_LLAMA_CPP",
+        "BREWERY_QWEN4_PYTHON",
+        "BREWERY_QWEN4_PYTHON_BASE",
+    ] {
         if let Some(value) = env::var_os(name) {
             ensure!(Path::new(&value).is_absolute(), "{name} must be absolute");
             cmd.env(name, value);
         }
+    }
+    if let Some(pin) = env::var_os("BREWERY_QWEN4_PYTHON_SHA256") {
+        cmd.env("BREWERY_QWEN4_PYTHON_SHA256", pin);
     }
     cmd.arg(if output.is_some() {
         "export"
@@ -692,6 +810,12 @@ fn export(
     }
     if scratch_private {
         cmd.arg("--scratch-private");
+    }
+    if let Some(component) = component {
+        cmd.args(["--gguf-component", component]);
+    }
+    if let Some(sha) = source_tree_sha256 {
+        cmd.args(["--source-tree-sha256", sha]);
     }
     if let Some(output) = output {
         cmd.arg("--output").arg(output);

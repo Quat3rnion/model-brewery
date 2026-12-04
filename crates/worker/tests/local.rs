@@ -273,6 +273,7 @@ fn indexed_scratch_edits_bf16_residual_writers_and_restores_parent() {
     let mut config: Value = serde_json::from_slice(&fs::read(&rig.b).unwrap()).unwrap();
     config["weight_editor_host"] = json!("b");
     config["indexed_scratch_root"] = json!(backing);
+    config["engine_env"]["BREWERY_QWEN4_QUANTIZER_SHA256"] = json!("1".repeat(64));
     fs::write(&rig.b, config.to_string()).unwrap();
     let submit = |id: &str, options: Value| {
         let wire = json!({"kind":"scratch_indexed_hf","options":options,
@@ -325,6 +326,20 @@ fn indexed_scratch_edits_bf16_residual_writers_and_restores_parent() {
     );
     assert_eq!(fixture_tree_pin(&snapshot), pin);
     assert_eq!(fixture_tree_pin(&child_path), edit["revision_sha256"]);
+    let prepare_gguf = |id: &str, producer: &str, pin: &Value| {
+        let job = json!({
+            "kind":"inspect","options":{"output_format":"gguf","gguf_type":"BF16"},
+            "inputs":[{"id":producer,"host":"b","path":snapshot,"kind":"hf",
+              "indexed_scratch_gguf_source":pin}]
+        });
+        testrpc_prepare(&rig, id, job)
+    };
+    assert_eq!(
+        prepare_gguf("snapshot-gguf", "snapshot-edit", &edit["revision_sha256"])["ok"]["state"],
+        "queued"
+    );
+    assert!(prepare_gguf("snapshot-wrong-pin", "snapshot-edit", &json!(pin))["error"].is_string());
+    assert!(prepare_gguf("snapshot-wrong-producer", "missing", &edit["revision_sha256"])["error"].is_string());
     assert!(!child_path.join(".cache").exists());
     assert_eq!(
         fs::read(child_path.join("tokenizer-compat/tokenizer.json")).unwrap(),
@@ -361,6 +376,14 @@ fn indexed_scratch_edits_bf16_residual_writers_and_restores_parent() {
     let restored_path = backing.join("snapshot-revert/brewery-private-hf-scratch");
     assert_eq!(restored["revision_sha256"], pin);
     assert_eq!(fixture_tree_pin(&restored_path), pin);
+}
+
+fn testrpc_prepare(rig: &Rig, id: &str, job: Value) -> Value {
+    rig.rpc_raw(&serde_json::to_value(Rpc::Prepare {
+        id: id.into(),
+        action: "start".into(),
+        job: serde_json::from_value(job).unwrap(),
+    }).unwrap())
 }
 
 #[test]

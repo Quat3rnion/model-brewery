@@ -54,6 +54,8 @@ pub struct Conversion {
     profile_revision: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     profile_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) indexed_editor: Option<uuid::Uuid>,
 }
 
 pub enum StartError {
@@ -133,6 +135,43 @@ impl Conversion {
             .map_err(StartError::Invalid)?;
         row.job_ids.insert(row.stage.clone(), job.id.clone());
         Ok((row, job, envelope))
+    }
+
+    pub(crate) fn start_indexed_scratch(
+        request: NewConversion,
+        source: Model,
+        host: &Host,
+        generation: uuid::Uuid,
+    ) -> Result<(Self, Job, Envelope), StartError> {
+        if request.format != Format::Gguf
+            || request.profile_revision.is_some()
+            || request.input_ids.len() != 1
+            || request.host.as_ref().is_some_and(|h| h != &source.host)
+            || request.options.contains_key("layer_recipe")
+            || request.options.get("preset").is_some_and(|preset|
+                !matches!(preset.as_str(), Some("BF16" | "Q8_0" | "Q6_K" | "Q5_K_M" | "Q4_K_M")))
+        {
+            return Err(StartError::Invalid(
+                "indexed scratch GGUF needs one pinned scratch source and its own worker without a saved profile".into(),
+            ));
+        }
+        if host.remote_editor != Some(generation)
+            || host.capabilities.get(crate::gguf::INDEXED_SCRATCH_CAPABILITY) != Some(&true)
+            || host.scheduling_paused
+        {
+            return Err(StartError::Blocked(Reason::link(
+                "Configure indexed scratch GGUF for the source editor generation.",
+                "#/settings/infrastructure",
+            )));
+        }
+        let (mut row, _, env, recipe) =
+            Self::prepare(request, vec![source], None).map_err(StartError::Invalid)?;
+        row.indexed_editor = Some(generation);
+        let (job, env) = row
+            .build("inspect", env.inputs, None, recipe.as_ref())
+            .map_err(StartError::Invalid)?;
+        row.job_ids.insert(row.stage.clone(), job.id.clone());
+        Ok((row, job, env))
     }
 
     pub(crate) fn host_blockers(
@@ -217,16 +256,20 @@ impl Conversion {
         }
         let gguf = if request.format == Format::Gguf && layer_recipe.is_none() {
             if request.decode_backend.is_some()
-                || request
-                    .options
-                    .keys()
-                    .any(|key| !matches!(key.as_str(), "preset" | "threads"))
+                || request.options.keys().any(|key| {
+                    !matches!(
+                        key.as_str(),
+                        "preset" | "threads" | "component" | "scratch_sha256"
+                    )
+                })
                 || request
                     .options
                     .get("threads")
                     .is_some_and(|value| !value.as_u64().is_some_and(|n| (1..=64).contains(&n)))
             {
-                return Err("GGUF conversion accepts only preset and threads options".into());
+                return Err(
+                    "GGUF conversion accepts only preset, threads and component options".into(),
+                );
             }
             let selection = if let Some(profile) = profile {
                 if request.options.contains_key("preset") {
@@ -243,6 +286,14 @@ impl Conversion {
             };
             selection.validate_revision()?;
             selection.inputs(&inputs, false)?;
+            if let Some(component) = request.options.get("component")
+                && (source.kind != "hf"
+                    || !matches!(component.as_str(), Some("text" | "mmproj"))
+                    || profile.is_some()
+                    || (component == "mmproj" && (selection.preset != "BF16" || inputs.len() != 1)))
+            {
+                return Err("GGUF component selection requires an HF source without a saved profile; mmproj requires BF16 without an imatrix".into());
+            }
             Some(selection)
         } else {
             None
@@ -279,6 +330,7 @@ impl Conversion {
             artifact_model_id: None,
             profile_revision: profile.map(|profile| profile.revision().into()),
             profile_name: profile.map(|profile| profile.name().into()),
+            indexed_editor: None,
         };
         // Validate the complete conversion options and role layout before
         // choosing a worker or enqueuing the first stage.
@@ -354,7 +406,10 @@ impl Conversion {
                 serde_json::from_value(recipe.ok_or("GGUF policy missing")?.clone())
                     .map_err(|_| "invalid GGUF policy")?;
             let matrix = selection.inputs(&inputs, verify)?;
-            let options = selection.options(self.options.get("threads"), matrix);
+            let mut options = selection.options(self.options.get("threads"), matrix);
+            if let Some(component) = self.options.get("component") {
+                options.insert("component".into(), component.clone());
+            }
             let (mut job, mut envelope) = NewJob {
                 kind: stage.into(),
                 host: Some(self.host.clone()),
@@ -367,6 +422,16 @@ impl Conversion {
             job.profile_revision.clone_from(&self.profile_revision);
             job.options =
                 Map::from_iter([("preset".into(), Value::from(selection.preset.clone()))]);
+            if let Some(editor) = self.indexed_editor {
+                job.remote_editor = Some(editor);
+                envelope.scratch_pins.insert(
+                    envelope.inputs[0].path.clone(),
+                    self.options["scratch_sha256"]
+                        .as_str()
+                        .ok_or("missing scratch pin")?
+                        .into(),
+                );
+            }
             envelope.options = options;
             return Ok((job, envelope));
         }
