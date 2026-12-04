@@ -17,6 +17,7 @@ const WAIT_MS_MAX: u64 = 5000;
 // Never select a route from a client-supplied URL, method or operation ID.
 const ROUTES: &[(&str, &str, &str)] = &[
     ("get_state", "get", "/api/state"),
+    ("get_release_activation", "get", "/api/releases/activation"),
     ("suggest_paths", "post", "/api/suggestions/paths"),
     ("list_models", "get", "/api/models"),
     ("lineage", "get", "/api/models/{id}/lineage"),

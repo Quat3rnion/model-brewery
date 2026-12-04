@@ -66,6 +66,19 @@ mod exl3_layer;
 #[path = "support/qsa.rs"]
 mod qsa;
 
+#[test]
+fn release_activation_status_is_read_only_over_http_and_mcp() {
+    let mut app = Fixture::new();
+    app.launch();
+    let status = app.json("GET", "/api/releases/activation", None, 200);
+    assert_eq!(status, json!({"state":"disabled"}));
+    assert_eq!(
+        mcp::call(&app, "get_release_activation", json!({}))["result"]["structuredContent"],
+        status
+    );
+    app.json("POST", "/api/releases/activation", Some(json!({})), 405);
+}
+
 struct Fixture {
     root: tempfile::TempDir,
     addr: Option<SocketAddr>,

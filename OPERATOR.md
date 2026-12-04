@@ -26,6 +26,7 @@ HGN tracing, dataset preparation, and base-model fine-tuning are not in v1.
 - [Requirements](#requirements)
 - [Build](#build)
 - [Run the controller](#run-the-controller)
+- [Activate a release when idle](#activate-a-release-when-idle)
 - [Set up workers](#set-up-workers)
 - [Operator paths and environment](#operator-paths-and-environment)
 - [Job flow](#job-flow)
@@ -266,6 +267,66 @@ colors, typography, and control styles in `web/src/app.css` for new views.
 For web page development, run `npm --prefix web run dev`. Vite serves the page
 on port 5174 and proxies `/api` to the controller. Set `BREWERY_CONTROLLER`
 if the controller uses another address.
+
+## Activate a release when idle
+
+Use the local operator shell. HTTP and MCP can read the status, but cannot
+register or change a release.
+
+1. For the first installation only, use the approved, idle maintenance
+   handoff to install a controller that supports queued activation. Put
+   `Environment=BREWERY_RELEASE_ACTIVATION=1` under `[Service]` in a new drop-in
+   for that unit. Keep the old drop-ins, data directory, and workflow lock.
+   After startup, `GET /api/releases/activation` must return `idle`. An old
+   controller with no status route cannot drain itself.
+2. Build and stage the release in a new, private directory. Write the commit
+   SHA to `REVISION` and the file hashes to `SHA256SUMS`. The list must include
+   the executable `bin/brewery`. Do not change staged files after registration.
+   For a LAN bridge, add the exact canonical path of the candidate executable
+   to its `--exe` trust list before the cutover. Keep the previous path in that
+   list for rollback. Use `systemctl --user cat model-brewery-lan-bridge.service`
+   to find the effective command. Add a drop-in that resets `ExecStart` and
+   sets the same command with the new `--exe` argument. Reload systemd and
+   restart the bridge. The activator does not change or restart the bridge.
+3. Run this command on the controller host. Use the unit's actual data directory,
+   port, and workflow lock. This example uses the LAN standby unit.
+
+   ```sh
+   python3 -B deploy/lan/release_activation.py \
+     --unit model-brewery-lan-standby.service \
+     --data /mnt/games/model-brewery/local-sm120/controller --port 4141 \
+     --workflow-lock /mnt/games/model-brewery/local-sm120/workflow.lock \
+     "$RELEASE"
+   ```
+
+   Keep the command running, or run it in a separate user service with
+   `systemd-run --user`. Keep that service separate from the controller unit.
+   Use `--drain-timeout` and `--startup-timeout` to set time limits in seconds.
+4. Read `GET /api/releases/activation` or MCP `get_release_activation`.
+   `draining` means the controller is finishing admitted work. New mutations
+   return `503`. You can still cancel a job, conversion, or agent session
+   during the drain. `ready` means there is no queued or running work.
+   `activating` means the command is switching the controller. Expect a
+   short HTTP and MCP outage. On `succeeded`, retry a rejected submission
+   with its original idempotency key.
+
+The command writes only `99-brewery-release-activation.conf` in the controller
+unit's drop-in directory. It does not change other drop-ins or set new worker
+paths. It saves SQLite backups of `controller.db` and `admin.db` if present,
+the old managed drop-in if present, and HTTP and MCP checks under
+`$RELEASE/activation/<id>/`. `aborted` means no release switch occurred.
+`rolled_back` means a check failed and the previous controller and databases
+are active again. Both return a nonzero exit code.
+
+If the host stops or the command is killed during `activating`, new writes
+stay blocked. For that state or `rollback_failed`, use the matching activation
+directory to recover. Stop the unit. Restore `standby.before.conf` to the
+managed drop-in path, or remove that drop-in if no backup exists. If the
+candidate started, restore each `*.before.db` to its original name in the
+data directory after you remove its stale `-wal`, `-shm`, and `-journal`
+files. Reload systemd, reset the failed unit, and start the previous release.
+Check jobs, models, settings, and MCP against the `*.before.json` files before
+you move `release-activation.json` out of the data directory to admit writes.
 
 ## Set up workers
 

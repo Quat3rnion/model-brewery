@@ -763,6 +763,7 @@ async fn state(State(app): State<Arc<App>>) -> ApiResult<Json<Value>> {
 
 async fn change(
     State(app): State<Arc<App>>,
+    lease: Option<axum::Extension<crate::release_activation::MutationLease>>,
     action: Result<Json<Action>, JsonRejection>,
 ) -> ApiResult<Json<Value>> {
     configured(&app)?;
@@ -770,9 +771,12 @@ async fn change(
         action.map_err(|_| ApiError(StatusCode::BAD_REQUEST, "Invalid administration action"))?;
     // Keep an accepted management action scoped to the controller, not to the
     // browser connection. A disconnect cannot cause two helpers to overlap.
-    tokio::spawn(apply(app, action))
-        .await
-        .map_err(ApiError::storage)?
+    tokio::spawn(async move {
+        let _lease = lease;
+        apply(app, action).await
+    })
+    .await
+    .map_err(ApiError::storage)?
 }
 
 async fn apply(app: Arc<App>, action: Action) -> ApiResult<Json<Value>> {

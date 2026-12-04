@@ -69,6 +69,32 @@
         }
       }
     },
+    "/api/releases/activation": {
+      "get": {
+        "operationId": "getReleaseActivation",
+        "summary": "Read the release activation status",
+        "description": "Read the current or most recent activation. A local operator registers releases outside HTTP and MCP. During a drain, mutation requests return 503. A ready state means there are no queued or running jobs or conversions and earlier mutations have finished.",
+        "responses": {
+          "200": {
+            "description": "Activation status. ID, release, and message are present after registration. Busy is present during the drain and cutover.",
+            "content": {"application/json": {"schema": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["state"],
+              "properties": {
+                "state": {"type": "string", "enum": ["disabled", "idle", "draining", "ready", "activating", "succeeded", "aborted", "rolled_back", "rollback_failed"]},
+                "id": {"type": "string", "format": "uuid"},
+                "release": {"type": "string"},
+                "message": {"type": "string"},
+                "busy": {"type": "boolean"}
+              }
+            }}}
+          },
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "500": {"$ref": "#/components/responses/StorageError"}
+        }
+      }
+    },
     "/api/evaluation-sets": {
       "get": {
         "operationId": "listEvaluationSets",
@@ -1140,6 +1166,7 @@
           "422": {"$ref": "#/components/responses/InvalidJsonData"},
           "500": {"$ref": "#/components/responses/StorageError"},
           "502": {"$ref": "#/components/responses/TraceReadFailed"},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"},
           "504": {"description": "The patch source read timed out.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }
@@ -2052,7 +2079,8 @@
           "413": {"$ref": "#/components/responses/PayloadTooLarge"},
           "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
           "422": {"$ref": "#/components/responses/InvalidJsonData"},
-          "500": {"$ref": "#/components/responses/StorageError"}
+          "500": {"$ref": "#/components/responses/StorageError"},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"}
         }
       },
       "get": {
@@ -2169,6 +2197,10 @@
       }
     },
     "responses": {
+      "ReleaseDraining": {
+        "description": "The controller is draining for release activation. Check getReleaseActivation before retrying with the same idempotency key.",
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+      },
       "FindingVersion": {"description":"Finding version; only a running replay can progress to ready or failed.","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Finding"}}}},
       "CrosscoderReport": {"description":"Immutable experimental crosscoder report.","content":{"application/json":{"schema":{"$ref":"#/components/schemas/CrosscoderReport"}}}},
       "AgentProviderStatus": {"description": "Provider settings and key status. Does not contain a key or file path.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AgentProviderStatus"}}}},

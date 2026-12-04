@@ -117,3 +117,4 @@
 | `listConversions` | `list_conversions` |
 | `getConversion` | `get_conversion` |
 | `cancelConversion` | `cancel_conversion` |
+| `getReleaseActivation` | `get_release_activation` |

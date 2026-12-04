@@ -52,6 +52,10 @@ pub fn router(app: Shared, listen: SocketAddr, dist: PathBuf) -> Router {
             }),
         )
         .route("/state", get(state))
+        .route(
+            "/releases/activation",
+            get(crate::release_activation::status),
+        )
         .route("/conversions/eligibility", post(conversion_eligibility))
         .route("/settings", get(get_settings))
         .route(
@@ -143,10 +147,17 @@ pub fn router(app: Shared, listen: SocketAddr, dist: PathBuf) -> Router {
             )
         })
         .layer(DefaultBodyLimit::max(256 * 1024))
+        .layer(middleware::from_fn_with_state(
+            app.clone(),
+            crate::release_activation::admission,
+        ))
         .with_state(app.clone());
     let mcp = Arc::new(crate::mcp::Server::new(api.clone()));
+    let agent = crate::agent::router(app.clone(), mcp.clone()).layer(
+        middleware::from_fn_with_state(app, crate::release_activation::admission),
+    );
     Router::new()
-        .nest("/api", api.merge(crate::agent::router(app, mcp.clone())))
+        .nest("/api", api.merge(agent))
         .merge(crate::mcp::router(mcp))
         .fallback_service(ServeDir::new(dist))
         .layer(middleware::from_fn_with_state(listen, guard))

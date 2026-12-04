@@ -28,6 +28,7 @@ mod profiles;
 mod qsa;
 mod remote_edit;
 mod registered_evaluation;
+mod release_activation;
 mod routing_atlas;
 mod sae;
 mod scratch;
@@ -80,6 +81,7 @@ struct App {
     feed_subscribers: Arc<tokio::sync::Semaphore>,
     scratch_slots: Arc<tokio::sync::Semaphore>,
     diffs: diff::Service,
+    activation: release_activation::Activation,
 }
 
 impl App {
@@ -111,6 +113,10 @@ impl App {
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
+    if env::args_os().nth(1).as_deref() == Some("--release-activation-protocol".as_ref()) {
+        println!("brewery-release-activation-v1");
+        return Ok(());
+    }
     let listen: SocketAddr = env::var("BREWERY_LISTEN")
         .unwrap_or_else(|_| "127.0.0.1:4141".into())
         .parse()?;
@@ -142,6 +148,7 @@ async fn main() -> Result<(), Error> {
     let qsa_ssh_hosts = qsa_ssh_opt_ins(config_value.as_ref())?;
     let dist = env_path("BREWERY_WEB_DIST", "web/dist");
     let store = Store::open(&data)?;
+    let activation = release_activation::Activation::new(&data)?;
     let local_edit = Arc::new(
         local_edit::Lanes::prepare(&data, &dist, config_value.as_ref())
             .await
@@ -211,6 +218,7 @@ async fn main() -> Result<(), Error> {
         feed_subscribers: Arc::new(tokio::sync::Semaphore::new(feed::SUBSCRIBERS)),
         scratch_slots: Arc::new(tokio::sync::Semaphore::new(1)),
         diffs: diff::Service::default(),
+        activation,
     });
     let listener = TcpListener::bind(listen).await?;
     let addr = listener.local_addr()?;
