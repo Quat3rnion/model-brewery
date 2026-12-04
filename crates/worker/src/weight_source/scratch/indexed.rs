@@ -78,14 +78,21 @@ pub struct Report {
 
 impl Report {
     pub fn verify(&self, request: &Request) -> Result<()> {
+        self.verify_bound(
+            &request.parent_sha256,
+            request.edit.is_some() || request.revert,
+        )
+    }
+
+    pub fn verify_bound(&self, parent_sha256: &str, edited: bool) -> Result<()> {
         for (files, digest) in [
-            (&self.parent, &request.parent_sha256),
-            (&self.child, &self.revision_sha256),
+            (&self.parent, parent_sha256),
+            (&self.child, self.revision_sha256.as_str()),
         ] {
             Bundle {
                 entry: ".".into(),
                 files: files.clone(),
-                digest: digest.clone(),
+                digest: digest.into(),
             }
             .validate()?;
         }
@@ -110,7 +117,7 @@ impl Report {
                 .map(|f| (&f.path, f.bytes))
                 .eq(self.child.iter().map(|f| (&f.path, f.bytes)))
                 && self.delta.schema == "brewery.indexed-scratch-delta.v1"
-                && self.delta.parent_sha256 == request.parent_sha256
+                && self.delta.parent_sha256 == parent_sha256
                 && self.delta.revision_sha256 == self.revision_sha256
                 && self.delta.changed_tensors == self.tensors.len()
                 && self.delta.changed_bytes == written
@@ -121,12 +128,203 @@ impl Report {
                     .iter()
                     .zip(&self.child)
                     .all(|(a, b)| { a.sha256 == b.sha256 || a.path.ends_with(".safetensors") })
-                && (request.edit.is_some() || request.revert || self.parent == self.child)
+                && (edited || self.parent == self.child)
                 && self.tensors.windows(2).all(|w| w[0].name < w[1].name),
             "indexed scratch receipt does not match its inputs"
         );
         Ok(())
     }
+}
+
+pub fn bytes(path: &Path) -> Result<u64> {
+    crate::weight_spectra::source::indexed_bytes(path)
+}
+
+/// Import modified payloads into the parent's exact layout and record undo bytes.
+pub fn import_export(
+    source: &Path,
+    parent_sha256: &str,
+    export: &Path,
+    export_sha256: &str,
+    work: &Path,
+    reserve: u64,
+    mut check: impl FnMut() -> Result<()>,
+) -> Result<Report> {
+    let mut parent =
+        Checkpoint::open(("parent", source, INDEXED, Some(parent_sha256)), &mut check)?;
+    let mut edit = Checkpoint::open(("export", export, INDEXED, Some(export_sha256)), &mut check)?;
+    let config = parent
+        .manifest
+        .iter()
+        .position(|file| file.path == "config.json")
+        .context("missing HF config.json")?;
+    let file = &mut parent.files[config].0;
+    file.rewind()?;
+    let config: serde_json::Value = crate::decode_limited(file, 1 << 20)?;
+    // The pinned Qwen4 class does not load MTP. Retain those weights in
+    // the original shards instead of treating their omission as an edit.
+    let retained = |name: &str| config["model_type"] == "qwen4_moe" && name.starts_with("mtp.");
+    ensure!(
+        parent
+            .entries
+            .keys()
+            .filter(|name| !retained(name))
+            .eq(edit.entries.keys()),
+        "Heretic changed the indexed tensor inventory"
+    );
+    let bytes = parent.manifest.iter().map(|file| file.bytes).sum::<u64>();
+    crate::resources::disk_check(work, reserve.saturating_add(bytes.saturating_mul(2)))?;
+    let dest = work.join(PRIVATE);
+    fs::create_dir(&dest)?;
+    let mut child = parent.manifest.clone();
+    let mut targets = BTreeMap::new();
+    let mut delta = new_file(&work.join(DELTA))?;
+    let mut tensors = Vec::new();
+    let (mut original, mut replacement) = (vec![0; MAX_TILE], vec![0; MAX_TILE]);
+    for (name, t) in &parent.entries {
+        if retained(name) {
+            continue;
+        }
+        let incoming = &edit.entries[name];
+        ensure!(
+            t.dtype == incoming.dtype && t.shape == incoming.shape && t.bytes == incoming.bytes,
+            "Heretic changed the shape or dtype of {name}"
+        );
+        let mut changed = false;
+        let from = &mut parent.files[t.file].0;
+        let to = &mut edit.files[incoming.file].0;
+        for tile in (0..t.bytes).step_by(MAX_TILE) {
+            check()?;
+            let len = (t.bytes - tile).min(MAX_TILE as u64) as usize;
+            let (old, new) = (&mut original[..len], &mut replacement[..len]);
+            from.seek(SeekFrom::Start(t.offset + tile))?;
+            to.seek(SeekFrom::Start(incoming.offset + tile))?;
+            from.read_exact(old)?;
+            to.read_exact(new)?;
+            if old != new {
+                ensure!(
+                    t.dtype == "BF16" && matches!(t.shape.len(), 2 | 3),
+                    "Heretic changed a non-BF16 matrix: {name}"
+                );
+                ensure!(
+                    new.chunks_exact(2)
+                        .all(|pair| u16::from_le_bytes([pair[0], pair[1]]) & 0x7f80 != 0x7f80),
+                    "Heretic exported a non-finite value in {name}"
+                );
+                if !changed {
+                    // Export the whole tensor as undo data, including earlier identical tiles.
+                    from.seek(SeekFrom::Start(t.offset))?;
+                    copy_exact(from, &mut delta, t.bytes, &mut check)?;
+                    changed = true;
+                }
+                if let std::collections::btree_map::Entry::Vacant(slot) = targets.entry(t.file) {
+                    let mut target = new_file(&dest.join(&child[t.file].path))?;
+                    if !reflink(from, &target) {
+                        from.rewind()?;
+                        copy_exact(from, &mut target, child[t.file].bytes, &mut check)?;
+                    }
+                    slot.insert(target);
+                }
+                let target = targets.get_mut(&t.file).unwrap();
+                target.seek(SeekFrom::Start(t.offset + tile))?;
+                target.write_all(new)?;
+            }
+        }
+        if changed {
+            tensors.push(TensorInfo {
+                name: name.clone(),
+                shape: t.shape.clone(),
+                dtype: t.dtype.clone(),
+            });
+        }
+    }
+    ensure!(!tensors.is_empty(), "Heretic export has no changed weights");
+    edit.verify_unchanged()?;
+    parent.verify_unchanged()?;
+    for (index, entry) in child.iter_mut().enumerate() {
+        check()?;
+        if let Some(mut target) = targets.remove(&index) {
+            target.sync_all()?;
+            entry.sha256 = digest(&mut target, &mut check)?;
+        } else {
+            let output = dest.join(&entry.path);
+            fs::create_dir_all(output.parent().unwrap())?;
+            let (src, old) = &mut parent.files[index];
+            // Copy small assets to keep them independent of any same-owner
+            // changes to the original directory. Share unchanged weight shards.
+            let mut target = new_file(&output)?;
+            if !reflink(src, &target) {
+                if entry.path.ends_with(".safetensors") {
+                    drop(target);
+                    fs::remove_file(&output)?;
+                    link(src, &output)?;
+                    let meta = super::super::open_regular_linked(&output)?.metadata()?;
+                    ensure!(
+                        (meta.dev(), meta.ino()) == (old.dev(), old.ino()),
+                        "shard link changed source"
+                    );
+                } else {
+                    src.rewind()?;
+                    std::io::copy(src, &mut target)?;
+                    ensure!(
+                        digest(&mut target, &mut check)? == entry.sha256,
+                        "HF asset changed"
+                    );
+                    target.sync_all()?;
+                }
+            } else {
+                target.sync_all()?;
+            }
+        }
+    }
+    for (file, before) in &parent.files {
+        let after = file.metadata()?;
+        ensure!(
+            (before.len(), before.mtime(), before.mtime_nsec())
+                == (after.len(), after.mtime(), after.mtime_nsec()),
+            "HF parent changed during import"
+        );
+    }
+    delta.sync_all()?;
+    let changed_bytes = delta.metadata()?.len();
+    let revision_sha256 = tree_digest(&child);
+    let report = Report {
+        revision_sha256: revision_sha256.clone(),
+        parent: parent.manifest,
+        child,
+        delta: Summary {
+            schema: "brewery.indexed-scratch-delta.v1".into(),
+            parent_sha256: parent_sha256.into(),
+            revision_sha256,
+            changed_tensors: tensors.len(),
+            changed_bytes,
+            delta_bytes: changed_bytes,
+            delta_sha256: digest(&mut delta, &mut check)?,
+        },
+        tensors,
+    };
+    report.verify_bound(parent_sha256, true)?;
+    sync_dirs(&dest)?;
+    File::open(work)?.sync_all()?;
+    Ok(report)
+}
+
+fn copy_exact(
+    from: &mut File,
+    to: &mut File,
+    bytes: u64,
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<()> {
+    let mut left = bytes;
+    let mut buf = vec![0; (1 << 20).min(bytes as usize)];
+    while left != 0 {
+        check()?;
+        let part = left.min(buf.len() as u64) as usize;
+        from.read_exact(&mut buf[..part])?;
+        to.write_all(&buf[..part])?;
+        left -= part as u64;
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]

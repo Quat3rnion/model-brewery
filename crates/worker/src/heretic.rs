@@ -8,7 +8,12 @@ pub const RUN: &str = "heretic";
 pub const REPRODUCE: &str = "heretic_reproduce";
 pub const RUNTIME: &str = "BREWERY_HERETIC_RUNTIME";
 pub const COMMIT: &str = "4f89482c0d63f2552a582215939910f9f45a3e5f";
+pub const TRANSFORMERS_COMMIT: &str = "c7dbc44b01662fbf53f9e39bd0ab1902f3e4a20c";
 pub const MAX_REQUEST: usize = 128 << 10;
+
+pub fn indexed(kind: &str, input: &str) -> bool {
+    kind == RUN && input == "hf"
+}
 
 pub fn job(kind: &str) -> bool {
     matches!(kind, RUN | REPRODUCE)
@@ -133,6 +138,17 @@ impl Options {
                 && journal["effective_config"].is_string(),
             "invalid Heretic export or provenance receipt"
         );
+        if let Some(source_format) = journal.get("source_format") {
+            ensure!(
+                self.kind == RUN
+                    && source_format == "indexed_hf"
+                    && runtime["transformers_commit"] == TRANSFORMERS_COMMIT
+                    && runtime["bridge_sha256"]
+                        .as_str()
+                        .is_some_and(crate::is_digest),
+                "invalid indexed Heretic export receipt"
+            );
+        }
         if self.kind == RUN {
             ensure!(
                 journal["seed"] == self.invocation["seed"]

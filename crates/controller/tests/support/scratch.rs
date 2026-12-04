@@ -71,6 +71,68 @@ fn sha(bytes: &[u8]) -> String {
 }
 
 #[test]
+fn heretic_accepts_the_tree_pin_of_a_local_indexed_hf_parent() {
+    let mut t = Test::new();
+    let source = fixture(&t, &[1., 2., 3., 4., 5., 6.]);
+    let root = t.root.path();
+    let snapshot = source.parent().unwrap().join("indexed");
+    fs::create_dir(&snapshot).unwrap();
+    fs::copy(&source, snapshot.join("model.safetensors")).unwrap();
+    fs::write(
+        snapshot.join("model.safetensors.index.json"),
+        br#"{"weight_map":{"w":"model.safetensors"}}"#,
+    )
+    .unwrap();
+    let files =
+        ["model.safetensors", "model.safetensors.index.json"].map(|name| brewery_worker::Entry {
+            path: name.into(),
+            bytes: snapshot.join(name).metadata().unwrap().len(),
+            sha256: sha(&fs::read(snapshot.join(name)).unwrap()),
+        });
+    let runtime = root.join("runtime");
+    fs::create_dir_all(runtime.join("venv/bin")).unwrap();
+    fs::create_dir(runtime.join("runs")).unwrap();
+    for name in ["identity.json", "run.py", "venv/bin/heretic"] {
+        fs::write(runtime.join(name), "").unwrap();
+    }
+    let config = root.join("scratch-worker.json");
+    let mut worker: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    worker["admission"] = json!(root.join("dispatch"));
+    worker["engine_env"] = json!({"BREWERY_HERETIC_RUNTIME":runtime,"BREWERY_ALLOW_GPU_LOAD":"1"});
+    fs::write(config, worker.to_string()).unwrap();
+    t.launch();
+    assert_eq!(
+        t.request(
+            "/api/admin/actions",
+            "",
+            Some(json!({
+                "action":"set_weight_editor", "worker":"existing", "revision":0, "enabled":true
+            }))
+        )
+        .0,
+        200
+    );
+    let (201, parent) = t.request(
+        "/api/models",
+        "",
+        Some(json!({
+            "host":"existing", "kind":"hf", "path":snapshot
+        })),
+    ) else {
+        panic!("register indexed HF fixture");
+    };
+    let (status, reply) = t.request(
+        "/api/scratch/heretic",
+        "",
+        Some(json!({
+            "parent_id":parent["id"], "base_sha256":brewery_worker::tree_digest(&files),
+            "profile":"indexed-fixture", "trials":1, "trial_index":0, "seed":0
+        })),
+    );
+    assert_eq!(status, 202, "{reply}");
+}
+
+#[test]
 fn lineage_returns_same_evidence_via_mcp_without_writing_records() {
     let mut t = Test::new();
     let base_path = fixture(&t, &[3., 1., -2., 2., 1., 4.]);

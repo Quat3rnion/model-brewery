@@ -554,7 +554,7 @@
       "post": {
         "operationId": "runHeretic",
         "summary": "Queue a pinned Heretic run that imports a private scratch child",
-        "description": "Use one Library SafeTensors file on an enabled local GPU lane. Select an operator-installed offline profile. Read the returned job with getJob, then convert and check the scratch child. This operation does not publish.",
+        "description": "Use one Library SafeTensors file, indexed HF Library tree, or local indexed Heretic scratch revision on an enabled local GPU lane. Send the file SHA-256 or indexed tree SHA-256 as base_sha256. Indexed inputs supply their own assets. Select an operator-installed offline profile. Read the returned job with getJob and inspect the private scratch child. This operation does not publish.",
         "parameters": [{"$ref": "#/components/parameters/ScratchKey"}],
         "requestBody": {"required": true, "content": {"application/json": {"schema": {
           "type": "object", "additionalProperties": false,

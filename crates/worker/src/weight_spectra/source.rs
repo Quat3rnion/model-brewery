@@ -330,6 +330,22 @@ impl Checkpoint {
     }
 }
 
+pub(crate) fn indexed_bytes(path: &Path) -> Result<u64> {
+    let mut paths = Vec::new();
+    indexed_paths(path, path, 0, &mut 0, &mut paths)?;
+    ensure!(
+        paths.iter().any(|p| p == &path.join(INDEX))
+            && (1..=MAX_FILES).contains(&paths.iter().filter(|p| is_shard(p)).count()),
+        "Invalid indexed SafeTensors tree"
+    );
+    paths.iter().try_fold(0u64, |bytes, path| {
+        bytes
+            .checked_add(open_regular_linked(path)?.metadata()?.len())
+            .filter(|&bytes| bytes <= MAX_TOTAL_BYTES)
+            .context("Checkpoint exceeds 256 GiB")
+    })
+}
+
 pub(super) fn float_width(dtype: &str) -> Option<usize> {
     match dtype {
         "F32" => Some(4),

@@ -382,7 +382,7 @@ impl Server {
                     "Screen reviewed slop or sycophancy fits on exact GGUF bytes, or also response_length on HGN. Set alphas in (0,4] and compare a last_k_direction_id with a single-position fit. For a registered contrast pass registered with a first-token marker and optional marker_tokens; the direction must carry the same registered fit. GGUF needs disjoint confirmation pins and checks selected children. HGN accepts second_source_layer for rank two and returns scores and a Pareto front only. HGN response_length is a first-token continuation proxy, not generated length. Read the receipt with get_job."
                 }
                 "run_heretic" => {
-                    "Queue an offline Heretic GPU job on the original Library SafeTensors parent, not its scratch copy. Read get_job for scratch_id and get_scratch for the journal. Convert the byte-identical baseline and imported child with the same assets, then call run_checks."
+                    "Queue an offline Heretic GPU job on a Library SafeTensors file, indexed HF Library tree, or local indexed Heretic scratch revision. Use the file or tree SHA-256 as base_sha256. Indexed inputs supply their own assets. Read get_job for scratch_id and get_scratch for the journal."
                 }
                 "reproduce_heretic" => {
                     "Import a verified community Heretic v4 manifest using a matching pinned Library SafeTensors download. A Brewery journal is not a v4 manifest. Read get_job for the scratch child and use run_checks after conversion."
