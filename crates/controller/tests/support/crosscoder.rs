@@ -19,6 +19,7 @@ fn weights() -> Vec<u8> {
 
 #[test]
 fn crosscoder_report_is_bound_to_both_trace_revisions_and_readable_with_mcp() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
     let mut t = Fixture::new();
     fs::write(
         t.path("dispatch.json"),
@@ -65,7 +66,13 @@ fn crosscoder_report_is_bound_to_both_trace_revisions_and_readable_with_mcp() {
     meta["pairs"][1]["child_job_id"] = make_trace(&child, "different text");
     import(&meta, &blob, 400);
     meta["pairs"][1]["child_job_id"] = child_trace;
-    let artifact = import(&meta, &blob, 201);
+    let reply = super::mcp::call(
+        &t,
+        "import_crosscoder",
+        json!({"metadata":meta,"weights":STANDARD.encode(&blob)}),
+    );
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    let artifact = reply["result"]["structuredContent"].clone();
     assert_eq!(import(&meta, &blob, 200), artifact);
     assert_eq!(artifact["version"], 1);
     assert_eq!(artifact["qualification"], "not release-qualified");
@@ -96,6 +103,16 @@ fn crosscoder_report_is_bound_to_both_trace_revisions_and_readable_with_mcp() {
         "reading a stored report must preserve the full-precision decoder norm"
     );
     assert_eq!(t.bytes("GET", &format!("{path}/safetensors")), (200, blob));
+    let download = super::mcp::call(
+        &t,
+        "export_crosscoder_weights",
+        json!({"id":artifact["id"]}),
+    );
+    assert_eq!(download["result"]["isError"], false, "{download}");
+    assert_eq!(
+        download["result"]["structuredContent"]["url"],
+        format!("{path}/safetensors")
+    );
     let mcp = super::mcp::call(&t, "crosscoder_diff", json!({"id":artifact["id"]}));
     assert_eq!(mcp["result"]["isError"], false, "{mcp}");
     assert_eq!(mcp["result"]["structuredContent"], artifact);

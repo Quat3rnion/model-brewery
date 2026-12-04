@@ -60,6 +60,7 @@ pub(super) fn upload(
 
 #[test]
 fn sae_version_pins_feature_reads_and_decoder_steering() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
     let mut app = Fixture::new();
     fs::write(
         app.path("dispatch.json"),
@@ -76,20 +77,37 @@ fn sae_version_pins_feature_reads_and_decoder_steering() {
     });
     let blob = weights();
     upload(&app, "/api/saes", &meta, &blob[..blob.len() - 1], 400);
-    let artifact = upload(&app, "/api/saes", &meta, &blob, 201);
+    let call = |name, args| {
+        let reply = super::mcp::call(&app, name, args);
+        assert_eq!(reply["result"]["isError"], false, "{name}: {reply}");
+        reply["result"]["structuredContent"].clone()
+    };
+    let artifact = call(
+        "create_sae",
+        json!({"metadata":meta,"weights":STANDARD.encode(&blob),"idempotency_key":"sae-fixture"}),
+    );
     assert_eq!(upload(&app, "/api/saes", &meta, &blob, 200), artifact);
     let versions = format!("/api/saes/{}/versions", id(&artifact));
     meta["activation"] = json!({"kind":"relu"});
-    let v2 = upload(&app, &versions, &meta, &blob, 201);
+    let v2 = call(
+        "create_sae_version",
+        json!({"id":artifact["id"],"metadata":meta,"weights":STANDARD.encode(&blob),
+            "idempotency_key":"sae-version"}),
+    );
     assert_eq!(v2["version"], 2);
     assert_eq!(
         app.json("GET", &format!("{versions}/1"), None, 200),
         artifact
     );
-    let (status, exported) = app.bytes("GET", &format!("{versions}/1/safetensors"));
+    let selector = json!({"id":artifact["id"],"version":1});
+    assert_eq!(call("get_sae_version", selector.clone()), artifact);
+    let download = call("export_sae_weights", selector);
+    assert_eq!(download["url"], format!("{versions}/1/safetensors"));
+    let (status, exported) = app.bytes("GET", download["url"].as_str().unwrap());
     assert_eq!(status, 200);
     assert_eq!(exported, blob);
     assert_eq!(app.json("GET", "/api/saes", None, 200), json!([v2]));
+    assert_eq!(call("list_saes", json!({})), json!({"saes":[v2]}));
 
     let mut request = json!({"kind":"trace","input_ids":[model],"prompt":"one two",
         "options":{"layers":[0],"roles":["l_out"],"positions":[0,1],"top_k":2,

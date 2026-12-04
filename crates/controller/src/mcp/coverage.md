@@ -1,0 +1,119 @@
+# HTTP operation coverage in MCP
+
+| OpenAPI operationId | MCP tool or exclusion |
+| --- | --- |
+| `getOpenApi` | Excluded: HTTP contract discovery; MCP uses `tools/list`. |
+| `getInterpBenchmark` | `interp_benchmark` |
+| `getState` | `get_state` |
+| `listEvaluationSets` | `list_evaluation_sets` |
+| `registerEvaluationSet` | Excluded: Operator registers reviewed evaluation sets. |
+| `listFindings` | `list_findings` |
+| `createFinding` | `create_finding` |
+| `getFinding` | `get_finding` |
+| `addFindingEvidence` | `add_evidence` |
+| `replayFinding` | `replay_finding` |
+| `streamEvents` | Excluded: SSE transport; poll with `get_state`, `get_job`, or `get_conversion`. |
+| `suggestPaths` | `suggest_paths` |
+| `registerWeightCalibration` | `register_weight_calibration` |
+| `getMcpStream` | Excluded: MCP transport, not a tool. |
+| `sendMcpMessage` | Excluded: MCP transport, not a tool. |
+| `listModels` | `list_models` |
+| `createModel` | `register_model` |
+| `deleteModel` | `forget_model` |
+| `readLineage` | `lineage` |
+| `queueWeightSpectra` | `weight_spectra` |
+| `diffTensors` | `diff_tensors` |
+| `diffTraces` | `diff_traces` |
+| `diffBehavior` | `diff_behavior` |
+| `diffTokenLoss` | `read_token_loss_diff` |
+| `listScratch` | `list_scratch` |
+| `createScratch` | `create_scratch` |
+| `mergeModels` | `merge_models` |
+| `runHeretic` | `run_heretic` |
+| `reproduceHeretic` | `reproduce_heretic` |
+| `compileProgram` | `compile_program` |
+| `runProgram` | `run_program` |
+| `getScratch` | `get_scratch` |
+| `editScratch` | `apply_edit` |
+| `ablateScratchDirection` | `ablate_direction` |
+| `searchAblation` | `search_ablation` |
+| `pruneScratch` | `prune_model` |
+| `planScratchExperts` | `plan_experts` |
+| `pruneScratchExperts` | `prune_experts` |
+| `getScratchDelta` | `get_scratch_delta` |
+| `revertIndexedScratch` | `revert_indexed_scratch` |
+| `romeEdit` | `rome_edit` |
+| `memitEdit` | `memit_edit` |
+| `alphaEdit` | `alphaedit_edit` |
+| `convertScratchGguf` | `convert_scratch_gguf` |
+| `getScratchChecks` | `get_checks` |
+| `runScratchChecks` | `run_checks` |
+| `discardScratch` | `discard_scratch` |
+| `requestScratchPublish` | `request_publish` |
+| `approveScratch` | Excluded: Operator approves publication. |
+| `createPrompt` | `create_prompt` |
+| `updatePrompt` | `update_prompt` |
+| `deletePrompt` | `delete_prompt` |
+| `createJob` | `start_trace`, `compute_direction`, `steer_feature`, `tensor_sensitivity`, `find_circuit`, `quantization_damage_map`, `create_job` |
+| `getJob` | `get_job` |
+| `listDirections` | `list_directions` |
+| `importDirection` | Excluded: Operator verifies and imports external directions. |
+| `exportDirection` | `export_direction` |
+| `getDirection` | `get_direction` |
+| `getTraceManifest` | `read_trace` |
+| `getTensorSensitivity` | `read_tensor_sensitivity` |
+| `getCircuit` | `read_circuit` |
+| `getQuantizationDamage` | `read_quantization_damage` |
+| `getTraceTensor` | `read_trace` |
+| `readFeatureTrace` | `read_feature_trace` |
+| `getTraceLogitLens` | `read_trace` |
+| `getTraceModelLogits` | `read_trace` |
+| `getRoutingAtlas` | `routing_atlas` |
+| `listInterventions` | `list_interventions` |
+| `createIntervention` | `create_intervention`, `create_direction_intervention` |
+| `createInterventionVersion` | `new_intervention_version` |
+| `getInterventionVersion` | `get_intervention` |
+| `exportInterventionGguf` | `export_control_vector` |
+| `listSaes` | `list_saes` |
+| `createSae` | `create_sae` |
+| `createSaeVersion` | `create_sae_version` |
+| `getSaeVersion` | `get_sae_version` |
+| `exportSaeWeights` | `export_sae_weights` |
+| `importCrosscoder` | `import_crosscoder` |
+| `getCrosscoderDiff` | `crosscoder_diff` |
+| `exportCrosscoderWeights` | `export_crosscoder_weights` |
+| `cancelJob` | `cancel_job` |
+| `getSettings` | Excluded: Operator worker settings. |
+| `putSettings` | Excluded: Operator worker settings. |
+| `getAgentProvider` | Excluded: Operator provider settings. |
+| `putAgentProvider` | Excluded: Operator provider settings. |
+| `setAgentProviderKey` | Excluded: Provider credential management. |
+| `removeAgentProviderKey` | Excluded: Provider credential management. |
+| `listAgentSessions` | Excluded: Workbench agent session management. |
+| `startAgentSession` | Excluded: Workbench agent session management. |
+| `getAgentSession` | Excluded: Workbench agent session management. |
+| `cancelAgentSession` | Excluded: Workbench agent session management. |
+| `getHfTokenStatus` | Excluded: Hugging Face credential management. |
+| `setHfToken` | Excluded: Hugging Face credential management. |
+| `removeHfToken` | Excluded: Hugging Face credential management. |
+| `planModelDirectory` | Excluded: Operator reviews directory grants. |
+| `confirmModelDirectory` | Excluded: Operator confirms directory grants. |
+| `getAdminState` | Excluded: Infrastructure administration. |
+| `applyAdminAction` | Excluded: Infrastructure administration. |
+| `listSshIdentities` | Excluded: SSH credential management. |
+| `probeSshHostKey` | Excluded: Operator verifies SSH host keys. |
+| `listSshHosts` | Excluded: SSH host administration. |
+| `createSshHost` | Excluded: SSH host administration. |
+| `updateSshHost` | Excluded: SSH host administration. |
+| `removeSshHost` | Excluded: SSH host administration. |
+| `provisionSshHost` | Excluded: Operator provisions SSH hosts. |
+| `getProfileCatalog` | `get_profile_catalog` |
+| `getGgufCatalog` | `get_gguf_catalog` |
+| `getProfileExportOptions` | `get_profile_export_options` |
+| `listProfiles` | `list_profiles` |
+| `saveProfile` | `save_profile` |
+| `checkConversionEligibility` | `check_conversion_eligibility` |
+| `createConversion` | `create_conversion` |
+| `listConversions` | `list_conversions` |
+| `getConversion` | `get_conversion` |
+| `cancelConversion` | `cancel_conversion` |

@@ -1982,9 +1982,21 @@ workers, or deploy.
    acknowledgement if it is necessary. The operator reviews the request
    separately. Results are not release-qualified.
 
-For every write tool, set `idempotency_key` before the call. Use a new key
-for each intended write. Use the same key and arguments for a retry.
+When a tool requires `idempotency_key`, set it before the call. Use a new
+key for each intended creation. Use the same key and arguments for a retry.
 The controller uses its normal admission, validation, and replay rules.
+
+For conversions, use `get_state` to check the worker and
+`check_conversion_eligibility` to check the request. Submit once with
+`create_conversion`. Use `list_conversions` to find a workflow and
+`get_conversion` to read its state and stage progress. Use `get_job` for
+the full receipt. Stop on failure. A succeeded workflow is not quality
+evidence and is not release-qualified. Use `cancel_conversion` only when
+requested or when your submission was incorrect.
+
+See the [HTTP operation coverage table](crates/controller/src/mcp/coverage.md)
+for the tools and exclusions. MCP artifact uploads accept base64 SafeTensors
+within the MCP request limit. Use multipart HTTP for larger files.
 
 Tools that submit to `/api/jobs` or `/api/conversions`, including
 `start_trace` and `steer_feature`, accept the optional boolean

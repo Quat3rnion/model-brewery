@@ -1291,73 +1291,34 @@ fn mcp_scratch_workflow_stops_at_publish_request() {
     assert!(init["result"]["capabilities"]["tools"].is_object());
     let list = rpc("tools/list", json!({}));
     let listed = list["result"]["tools"].as_array().unwrap();
-    let mut names: Vec<_> = listed
+    let names: std::collections::BTreeSet<_> = listed
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    names.sort_unstable();
+    // The operation coverage test checks the route inventory. Keep this
+    // endpoint assertion tied to the scratch workflow and its trust boundary.
+    assert_eq!(names.len(), listed.len(), "duplicate MCP tool name");
+    for name in [
+        "ablate_direction",
+        "apply_edit",
+        "create_scratch",
+        "convert_scratch_gguf",
+        "get_checks",
+        "get_scratch",
+        "request_publish",
+        "run_checks",
+    ] {
+        assert!(names.contains(name), "missing scratch tool: {name}");
+    }
     assert_eq!(
         names,
-        [
-            "ablate_direction",
-            "add_evidence",
-            "alphaedit_edit",
-            "apply_edit",
-            "compile_program",
-            "compute_direction",
-            "convert_scratch_gguf",
-            "create_direction_intervention",
-            "create_finding",
-            "create_intervention",
-            "create_scratch",
-            "crosscoder_diff",
-            "diff_behavior",
-            "diff_tensors",
-            "diff_traces",
-            "discard_scratch",
-            "export_control_vector",
-            "export_direction",
-            "find_circuit",
-            "get_checks",
-            "get_direction",
-            "get_finding",
-            "get_intervention",
-            "get_job",
-            "get_scratch",
-            "interp_benchmark",
-            "lineage",
-            "list_directions",
-            "list_evaluation_sets",
-            "list_findings",
-            "list_interventions",
-            "list_models",
-            "list_scratch",
-            "memit_edit",
-            "merge_models",
-            "new_intervention_version",
-            "plan_experts",
-            "prune_experts",
-            "prune_model",
-            "quantization_damage_map",
-            "read_feature_trace",
-            "read_quantization_damage",
-            "read_token_loss_diff",
-            "read_trace",
-            "register_model",
-            "replay_finding",
-            "reproduce_heretic",
-            "request_publish",
-            "rome_edit",
-            "routing_atlas",
-            "run_checks",
-            "run_heretic",
-            "run_program",
-            "search_ablation",
-            "start_trace",
-            "steer_feature",
-            "tensor_sensitivity",
-            "weight_spectra",
-        ]
+        include_str!("../../src/mcp/coverage.md")
+            .lines()
+            .skip(4)
+            .map(|row| row.split('|').nth(2).unwrap().trim())
+            .filter(|coverage| !coverage.starts_with("Excluded: "))
+            .flat_map(|coverage| coverage.split(", ").map(|tool| tool.trim_matches('`')))
+            .collect()
     );
     for tool in listed {
         let schema = &tool["inputSchema"];
@@ -1490,6 +1451,8 @@ fn mcp_scratch_workflow_stops_at_publish_request() {
                     | "tensor_sensitivity"
                     | "find_circuit"
                     | "quantization_damage_map"
+                    | "create_job"
+                    | "create_conversion"
             )
         ) {
             let flag = &schema["properties"]["allow_duplicate"];
