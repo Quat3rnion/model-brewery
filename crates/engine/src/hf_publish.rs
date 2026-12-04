@@ -1,7 +1,7 @@
 //! Stage a pinned artifact, commit to a fixed Hub origin, then check that commit.
 use crate::{
     Job,
-    hf_download::{ModelInfo, auth, committed_paths, metadata_client, page},
+    hf_download::{committed_paths, metadata_client, page},
     progress::Progress,
 };
 use anyhow::{Context, Result, ensure};
@@ -29,6 +29,12 @@ use std::{
 struct LocalFile {
     entry: Entry,
     git_oid: String,
+}
+
+#[derive(serde::Deserialize)]
+struct Destination {
+    id: String,
+    sha: String,
 }
 
 fn identity(root: &Path, name: &str) -> Result<LocalFile> {
@@ -157,7 +163,7 @@ fn check_gguf_set(root: &Path, names: &[String]) -> Result<BTreeSet<String>> {
         if names.len() == 1 {
             ensure!(
                 split_gguf(name).is_none()
-                    && shard.count.unwrap_or(1) == 1
+                    && shard.count.unwrap_or(1) <= 1
                     && shard.index.unwrap_or(0) == 0,
                 "GGUF split metadata indicates a missing or misnamed shard"
             );
@@ -386,13 +392,24 @@ pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
     }
     phase.finish();
     let endpoint = cfg.endpoint();
-    let token = auth::read_token(&cfg.token_file)?
+    let slot = brewery_worker::private_file::PrivateFile::open(&cfg.token_file)
+        .context("Hugging Face credential storage unavailable")?;
+    slot.pin_for_publication()
+        .context("Hugging Face credential slot is busy")?;
+    ensure!(
+        unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } == 0,
+        "cannot protect Hub credential process"
+    );
+    let token = slot
+        .read(256)
+        .context("Hugging Face credential storage unavailable")?
+        .filter(|token| brewery_worker::hf_download::valid_token(token))
         .context("configure the worker Hugging Face token in Settings")?;
     let client = metadata_client();
     let upload = pg.start("hf_publish_upload", "items", None);
-    let (info, _): (ModelInfo, _) = page(
+    let (info, _): (Destination, _) = page(
         &client,
-        &format!("{endpoint}/api/models/{}/revision/main", spec.repo_id),
+        &format!("{endpoint}/api/models/{}/revision/main?expand=sha", spec.repo_id),
         Some(&token),
     )?;
     ensure!(

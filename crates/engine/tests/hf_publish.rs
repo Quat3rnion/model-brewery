@@ -88,6 +88,36 @@ enum Case {
     SubstitutedTensor,
     MetadataOnly,
     FileLimit,
+    TruncatedOutput,
+    TruncatedInput,
+    WrongSplitType,
+    Merged,
+    LargeDestination,
+}
+
+#[test]
+fn split_payload_extents_must_fit_in_the_input() {
+    publish(Case::TruncatedInput);
+}
+
+#[test]
+fn split_payload_extents_must_fit_in_the_output() {
+    publish(Case::TruncatedOutput);
+}
+
+#[test]
+fn split_indices_and_counts_must_be_uint16() {
+    publish(Case::WrongSplitType);
+}
+
+#[test]
+fn accepts_a_real_merged_gguf_with_split_count_zero() {
+    publish(Case::Merged);
+}
+
+#[test]
+fn main_preflight_requests_only_the_commit_sha() {
+    publish(Case::LargeDestination);
 }
 
 #[test]
@@ -151,11 +181,17 @@ fn publish(case: Case) {
     let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let dir = tmp.path();
     let tree = matches!(case, Case::FileLimit);
-    let input = dir.join(if tree { "snapshot" } else { "weights.gguf" });
-    let original = tiny_gguf(
+    let presplit = matches!(case, Case::TruncatedInput | Case::WrongSplitType);
+    let input = dir.join(if tree { "snapshot" } else if presplit { "weights-00001-of-00002.gguf" } else { "weights.gguf" });
+    let mut original = tiny_gguf(
         matches!(case, Case::HiddenSplit).then_some((0, 2, 2)),
         &["weight.a", "weight.b"],
     );
+    if matches!(case, Case::Merged) {
+        original = include_bytes!("fixtures/hf-publish/merged.gguf").to_vec();
+        // Frame's llama-gguf-split 72a780e6a --merge on the fixture above.
+        assert_eq!(digest(&original), "e333f6c832e9f01946a23c6d4b1b54ea9c5046c4d1b785430a48d7b4ccaac297");
+    }
     let sha = if tree {
         fs::create_dir(&input).unwrap();
         let entries: Vec<_> = (0..4096)
@@ -170,10 +206,10 @@ fn publish(case: Case) {
             })
             .collect();
         brewery_worker::tree_digest(&entries)
-    } else {
+    } else if !presplit {
         fs::write(&input, &original).unwrap();
         digest(&original)
-    };
+    } else { String::new() };
     let state = dir.join("work");
     fs::create_dir(&state).unwrap();
     let key = dir.join("secret");
@@ -182,7 +218,7 @@ fn publish(case: Case) {
     let key = key.join("hub-token");
     fs::write(&key, TOKEN).unwrap();
     fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
-    let (a, b) = if matches!(case, Case::MetadataOnly) {
+    let (mut a, mut b) = if matches!(case, Case::MetadataOnly) {
         real_split_fixture()
     } else {
         let a = tiny_gguf(
@@ -215,6 +251,22 @@ fn publish(case: Case) {
             ),
         )
     };
+    if matches!(case, Case::TruncatedInput | Case::TruncatedOutput) {
+        b.truncate(b.len() - 31); // table remains intact; F32 payload loses three bytes
+    }
+    if matches!(case, Case::WrongSplitType) {
+        let type_offset = 24 + 8 + "split.no".len();
+        a[type_offset..type_offset+4].copy_from_slice(&4u32.to_le_bytes());
+        a.splice(type_offset+6..type_offset+6, [0, 0]);
+    }
+    let sha = if presplit {
+        let files = [("weights-00001-of-00002.gguf", &a), ("weights-00002-of-00002.gguf", &b)];
+        let entries = files.map(|(path, bytes)| {
+            fs::write(dir.join(path), bytes).unwrap();
+            brewery_worker::Entry {path: path.into(), bytes: bytes.len() as u64, sha256:digest(bytes)}
+        });
+        brewery_worker::tree_digest(&entries)
+    } else { sha };
     fs::write(dir.join("one"), &a).unwrap();
     fs::write(dir.join("two"), &b).unwrap();
     let splitter = fixture_script(
@@ -273,6 +325,7 @@ exec(sys.argv[4])
             | Case::MissingTensor
             | Case::SubstitutedTensor
             | Case::MetadataOnly
+            | Case::TruncatedOutput
     );
     let invalid = matches!(
         case,
@@ -283,6 +336,9 @@ exec(sys.argv[4])
             | Case::MissingTensor
             | Case::SubstitutedTensor
             | Case::FileLimit
+            | Case::TruncatedInput
+            | Case::TruncatedOutput
+            | Case::WrongSplitType
     );
     let hub = Server::http("127.0.0.1:0").unwrap();
     let port = hub.server_addr().to_ip().unwrap().port();
@@ -312,10 +368,12 @@ exec(sys.argv[4])
             );
             let route = request.url().to_owned();
             let response = match route.as_str() {
-                "/api/models/org/published/revision/main" => Response::from_string(
-                    json!({"id":"org/published","sha":HEAD,"private":true,"gated":false})
-                        .to_string(),
-                ),
+                "/api/models/org/published/revision/main" if matches!(case, Case::LargeDestination) =>
+                    Response::from_string(json!({"id":"org/published","sha":HEAD,"siblings":[{"rfilename":"x".repeat(5<<20)}]}).to_string()),
+                "/api/models/org/published/revision/main?expand=sha" if matches!(case, Case::LargeDestination) =>
+                    Response::from_string(json!({"id":"org/published","sha":HEAD}).to_string()),
+                "/api/models/org/published/revision/main" | "/api/models/org/published/revision/main?expand=sha" =>
+                    Response::from_string(json!({"id":"org/published","sha":HEAD,"private":true,"gated":false}).to_string()),
                 "/upload" => {
                     let mut data = String::new();
                     request.as_reader().read_to_string(&mut data).unwrap();

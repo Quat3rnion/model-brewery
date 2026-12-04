@@ -1,4 +1,5 @@
 //! Write-only worker settings use a private directory and atomic replacement.
+use fs2::FileExt;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
@@ -77,6 +78,19 @@ impl PrivateFile {
     }
 
     pub fn change(&self, token: Option<&str>) -> io::Result<bool> {
+        FileExt::try_lock_exclusive(&self.directory)?;
+        let result = self.change_locked(token);
+        FileExt::unlock(&self.directory)?;
+        result
+    }
+
+    /// Share the credential directory lock for the entire publication, not
+    /// just the read. A delayed mutation on another executor then fails busy.
+    pub fn pin_for_publication(&self) -> io::Result<()> {
+        FileExt::try_lock_shared(&self.directory)
+    }
+
+    fn change_locked(&self, token: Option<&str>) -> io::Result<bool> {
         let present = self.configured()?;
         if let Some(token) = token {
             let mut file = tempfile::Builder::new()

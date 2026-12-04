@@ -194,6 +194,8 @@ dependencies = [
  "fs2",
  "futures-util",
  "libc",
+ "mime_guess",
+ "percent-encoding",
  "reqwest",
  "rusqlite",
  "serde",

@@ -1,5 +1,5 @@
 pub use brewery_worker::private_file::PrivateFile;
-use brewery_worker::{absolute, hf_download, operational};
+use brewery_worker::{absolute, hf_download};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -61,6 +61,12 @@ struct Worker {
 }
 
 impl Worker {
+    fn load(entry: &Entry) -> Result<Self, anyhow::Error> {
+        // Match the dispatch worker: canonicalize the config path before
+        // opening and decoding it. A symlink can be a valid config alias.
+        brewery_worker::load(&entry.config.canonicalize()?)
+    }
+
     fn token_paths(&self) -> impl Iterator<Item = &Path> {
         self.hf_publish
             .iter()
@@ -214,7 +220,8 @@ impl Store {
     }
 
     /// Check and reserve under the controller store lock, also used by the
-    /// allocator. Keep the reservation until the remote mutation returns.
+    /// allocator. Keep the reservation through the RPC. The credential lock
+    /// protects publication if the worker outlives the RPC deadline.
     pub(crate) fn reserve<'a>(
         &'a self,
         host: &'a str,
@@ -266,14 +273,14 @@ impl Store {
 
     /// The local dispatcher runs with the controller UID. Check its selected
     /// slot against the served directory and every configured local source.
-    pub fn worker_slot_allowed(&self, id: &str) -> bool {
+    pub fn worker_slot_allowed(&self, id: &str, removing: bool) -> bool {
         if !self.local_ids.contains(id) {
             return true;
         }
         let Some(entry) = self.local.get(id) else {
             return false;
         };
-        let Ok(own) = operational::read::<Worker>(&entry.config) else {
+        let Ok(own) = Worker::load(entry) else {
             return false;
         };
         let Some(path) = own.token_path() else {
@@ -284,7 +291,7 @@ impl Store {
         };
         if absolute(path).is_err()
             || parent.canonicalize().ok().as_deref() != Some(parent)
-            || serves_private_paths(&self.dist, parent).unwrap_or(true)
+            || (!removing && serves_private_paths(&self.dist, parent).unwrap_or(true))
             || own.protected().any(|root| overlaps(parent, root))
         {
             return false;
@@ -295,7 +302,7 @@ impl Store {
             .all(|(_, other)| {
                 other.config != entry.config
                     && other.token.as_deref() != Some(path)
-                    && operational::read::<Worker>(&other.config).is_ok_and(|worker| {
+                    && Worker::load(other).is_ok_and(|worker| {
                         worker.root != own.root
                             && !worker.token_paths().any(|slot| slot == path)
                             && !worker.protected().any(|root| overlaps(parent, root))
@@ -305,12 +312,12 @@ impl Store {
 
     // Both operator-owned configs must opt in to the same path. An SSH
     // alias, an ordinary compute worker or a second local alias cannot use it.
-    pub fn file(&self, id: &str) -> Option<&Path> {
+    pub fn file(&self, id: &str, removing: bool) -> Option<&Path> {
         let entry = self.local.get(id)?;
         let path = entry.token.as_deref()?;
         let parent = path.parent()?;
         absolute(path).ok()?;
-        let own = operational::read::<Worker>(&entry.config).ok()?;
+        let own = Worker::load(entry).ok()?;
         let config = own.hf_download.as_ref()?;
         config.validate().ok()?;
         if own.hf_publish.is_some()
@@ -320,7 +327,7 @@ impl Store {
             || own.pinned_publication.is_some()
             || !own.source_roots.is_empty()
             || !own.engine_env.is_empty()
-            || serves_private_paths(&self.dist, parent).unwrap_or(true)
+            || (!removing && serves_private_paths(&self.dist, parent).unwrap_or(true))
             || parent.starts_with(&own.root)
         {
             return None;
@@ -329,14 +336,14 @@ impl Store {
             if other_id != id
                 && (other.config == entry.config
                     || other.token.as_deref() == Some(path)
-                    || operational::read::<Worker>(&other.config).is_ok_and(|other| {
-                        other.root == own.root
-                            || parent.starts_with(&other.root)
-                            || other
+                    || !Worker::load(other).is_ok_and(|other| {
+                        other.root != own.root
+                            && !parent.starts_with(&other.root)
+                            && !other
                                 .source_roots
                                 .iter()
                                 .any(|root| parent.starts_with(root))
-                            || other.token_paths().any(|slot| slot == path)
+                            && !other.token_paths().any(|slot| slot == path)
                     }))
             {
                 return None;

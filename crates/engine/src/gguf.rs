@@ -1,5 +1,6 @@
 //! Check metadata that affects the set of files and the trace engine selected.
 //! The native reader still validates tensor metadata and loads the model.
+use crate::gguf_conversion::inventory::{Namespace, Tensor, align};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -42,6 +43,7 @@ struct Metadata {
     template: Option<String>,
     split: (Option<u64>, Option<u64>),
     split_tensors: Option<u64>,
+    alignment: u64,
 }
 
 pub(crate) const MAX_TENSORS: usize = 1_000_000;
@@ -54,14 +56,16 @@ pub(crate) struct Shard {
 }
 
 pub(crate) fn shard(file: File) -> Result<Shard> {
+    let bytes = file.metadata()?.len();
     let (metadata, mut r, (limit, tensor_count)) = read_metadata(file, false)?;
     ensure!(
         tensor_count <= MAX_TENSORS as u64,
         "GGUF tensor count exceeds inspection bounds"
     );
     let mut tensors = BTreeSet::new();
+    let mut payload = 0;
     for _ in 0..tensor_count {
-        let name = read_string(&mut r, limit, 64)?;
+        let name = read_string(&mut r, limit, 63)?;
         ensure!(
             !name.is_empty() && !name.contains('\0') && tensors.insert(name),
             "invalid or duplicate GGUF tensor name"
@@ -71,8 +75,52 @@ pub(crate) fn shard(file: File) -> Result<Shard> {
             (1..=4).contains(&dims),
             "invalid GGUF tensor dimension count"
         );
-        // Dimension sizes, type and offset. The native loader validates data.
-        skip(&mut r, limit, 8 * dims + 4 + 8)?;
+        let mut shape = Vec::with_capacity(dims as usize);
+        for _ in 0..dims {
+            let n = number(&mut r, 8)?;
+            ensure!((1..=i64::MAX as u64).contains(&n), "invalid GGUF tensor size");
+            shape.push(n);
+        }
+        let ty = number(&mut r, 4)?;
+        let offset = number(&mut r, 8)?;
+        let namespace = if (100..=104).contains(&ty) {
+            Namespace::RocmFpx
+        } else {
+            Namespace::Stock
+        };
+        let tensor = Tensor { shape, ty, offset };
+        ensure!(
+            offset == align(payload, metadata.alignment)? && r.stream_position()? <= limit,
+            "invalid GGUF tensor offset or table size"
+        );
+        let bytes = if let Some((block, width)) = match ty {
+            // These storage types are not selectable conversion targets.
+            9 => Some((32, 36)),    // Q8_1
+            15 => Some((256, 292)), // Q8_K
+            28 => Some((1, 8)),     // F64
+            43 => Some((1, 1)),     // F8_E4M3
+            _ => None,
+        } {
+            ensure!(tensor.shape[0] % block == 0, "invalid GGUF tensor row size");
+            tensor.shape[1..].iter().try_fold(
+                (tensor.shape[0] / block)
+                    .checked_mul(width)
+                    .context("GGUF tensor size overflow")?,
+                |n, dim| n.checked_mul(*dim).context("GGUF tensor size overflow"),
+            )?
+        } else {
+            tensor.bytes(ty, namespace)?
+        };
+        payload = offset
+            .checked_add(bytes)
+            .context("GGUF tensor extent overflow")?;
+    }
+    if tensor_count > 0 {
+        let data = align(r.stream_position()?, metadata.alignment)?;
+        ensure!(
+            data.checked_add(payload).is_some_and(|end| end <= bytes),
+            "GGUF tensor payload is truncated"
+        );
     }
     Ok(Shard {
         count: metadata.split.0,
@@ -97,6 +145,7 @@ fn read_metadata(file: File, trace: bool) -> Result<(Metadata, BufReader<File>, 
     let (mut arch, mut variant, mut template, mut split_count, mut split_index) =
         (None, None, None, None, None);
     let mut split_tensors = None;
+    let mut alignment = None;
     for _ in 0..count {
         let key = read_string(&mut r, limit, 4096)?;
         let ty = number(&mut r, 4)?;
@@ -119,15 +168,20 @@ fn read_metadata(file: File, trace: bool) -> Result<(Metadata, BufReader<File>, 
                 } else {
                     &mut split_index
                 };
-                let width = match ty {
-                    0 => 1,
-                    2 => 2,
-                    4 => 4,
-                    10 => 8,
-                    _ => bail!("invalid {key} type"),
-                };
-                ensure!(dst.is_none(), "duplicate {key}");
-                *dst = Some(number(&mut r, width)?);
+                ensure!(
+                    ty == 2 && dst.is_none(),
+                    "invalid or duplicate {key} metadata"
+                );
+                *dst = Some(number(&mut r, 2)?);
+            }
+            "general.alignment" => {
+                ensure!(
+                    ty == 4 && alignment.is_none(),
+                    "invalid or duplicate {key} metadata"
+                );
+                let n = number(&mut r, 4)?;
+                ensure!(n.is_power_of_two() && n <= 4096, "invalid GGUF alignment");
+                alignment = Some(n);
             }
             "split.tensors.count" => {
                 // llama-gguf-split writes this as int32.
@@ -186,6 +240,7 @@ fn read_metadata(file: File, trace: bool) -> Result<(Metadata, BufReader<File>, 
             template,
             split: (split_count, split_index),
             split_tensors,
+            alignment: alignment.unwrap_or(32),
         },
         r,
         (limit, tensors),
