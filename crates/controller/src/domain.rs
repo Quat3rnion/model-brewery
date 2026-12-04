@@ -443,6 +443,8 @@ pub struct Host {
     pub remote_editor: Option<uuid::Uuid>,
     #[serde(skip)]
     pub(crate) provision_binding: Option<String>,
+    #[serde(skip)]
+    pub(crate) denied_job_kinds: BTreeSet<String>,
     pub id: String,
     pub name: String,
     pub capabilities: BTreeMap<String, bool>,
@@ -496,6 +498,13 @@ impl Reason {
 }
 
 impl Host {
+    pub(crate) fn has_offline_inference(&self) -> bool {
+        use brewery_worker::runtime_eval::{GGUF, HF};
+        [GGUF, HF]
+            .iter()
+            .any(|key| self.capabilities.get(*key) == Some(&true))
+    }
+
     pub fn capability_reason(&self, kind: &str) -> Reason {
         let detail = self.reasons.get(kind);
         if let Some(reason) = self.capability_reasons.get(kind)
@@ -868,6 +877,7 @@ impl Host {
             local_edit: false,
             remote_editor: None,
             provision_binding: None,
+            denied_job_kinds: BTreeSet::new(),
             id: id.into(),
             name,
             capabilities,
@@ -1163,6 +1173,7 @@ pub fn candidates<'a>(job: &Job, envelope: &Envelope, hosts: &'a [Host]) -> Vec<
                 host.id == job.host
                     && input.host == host.id
                     && !host.scheduling_paused
+                    && !host.denied_job_kinds.contains(&job.kind)
                     && host.capabilities.get(cap) == Some(&true)
                     && host.capabilities.get(brewery_worker::hy4::CAPABILITY) != Some(&true)
                     && host.capabilities.get(brewery_worker::hy4::ENCODE) != Some(&true)

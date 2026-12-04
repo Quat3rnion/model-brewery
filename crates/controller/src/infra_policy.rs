@@ -46,8 +46,12 @@ impl Policy {
 
     pub(super) fn restrict(&self, host: &mut Host) -> Result<(), Error> {
         host.scheduling_paused |= self.paused;
+        // Record denials even if the HGN capability is off. Offline inference
+        // advertises a separate capability for each input format.
+        host.denied_job_kinds
+            .extend(self.disabled_jobs.iter().cloned());
         for kind in &self.disabled_jobs {
-            if let Some(enabled @ true) = host.capabilities.get_mut(kind) {
+            if let Some(enabled) = host.capabilities.get_mut(kind) {
                 *enabled = false;
                 host.reasons
                     .insert(kind.clone(), "Disabled by infrastructure job policy".into());
@@ -67,7 +71,10 @@ pub(super) fn job_kinds(host: &Host) -> Vec<&'static str> {
     KINDS
         .iter()
         .copied()
-        .filter(|kind| host.capabilities.get(*kind) == Some(&true))
+        .filter(|kind| {
+            host.capabilities.get(*kind) == Some(&true)
+                || matches!(*kind, "generate" | "evaluate") && host.has_offline_inference()
+        })
         .collect()
 }
 
