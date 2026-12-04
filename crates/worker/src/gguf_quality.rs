@@ -11,7 +11,18 @@ pub const CORPUS_PIN: &str = "BREWERY_GGUF_QUALITY_CORPUS_SHA256";
 pub const REVISION: &str = crate::imatrix::REVISION;
 pub const GATE_CTX: u64 = 2048;
 pub const GATE_CHUNKS: u64 = 16;
+pub const MIN_SCORED_TOKENS: u64 = 100;
+pub const MAX_REFERENCE_PPL: f64 = 1000.0;
 pub const DEFAULT_MAX_RATIO: f64 = 3.0;
+
+pub fn gate_context(candidate: u64, reference: u64) -> Option<u64> {
+    let ctx = GATE_CTX.min(candidate).min(reference) / 32 * 32;
+    (ctx >= 64).then_some(ctx)
+}
+
+pub fn scored_tokens(ctx: u64, chunks: u64) -> u64 {
+    (ctx / 2).saturating_sub(1).saturating_mul(chunks)
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,7 +45,7 @@ impl Options {
                 && (64..=4096).contains(&options.ctx)
                 && options.ctx.is_multiple_of(32)
                 && (1..=32).contains(&options.chunks)
-                && options.chunks * (options.ctx / 2 - 1) >= 100
+                && scored_tokens(options.ctx, options.chunks) >= MIN_SCORED_TOKENS
                 && options.threads.is_none_or(|n| (1..=64).contains(&n)),
             "GGUF quality needs SHA-256 pins, ctx 64..4096 in multiples of 32, chunks 1..32, at least 100 scored tokens, and optional threads 1..64"
         );

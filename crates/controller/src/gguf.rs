@@ -374,7 +374,15 @@ pub fn runtime_verification(
             .filter(|p| p.is_finite() && *p >= 1.0)
             .ok_or_else(attested)
     };
-    let ratio = ppl("candidate_ppl")? / ppl("reference_ppl")?;
+    let reference_ppl = ppl("reference_ppl")?;
+    let ratio = ppl("candidate_ppl")? / reference_ppl;
+    let reference = &result["reference_receipt"];
+    let ctx = result["candidate_context"]
+        .as_u64()
+        .zip(result["reference_context"].as_u64())
+        .and_then(|(candidate, reference)| gate_context(candidate, reference))
+        .ok_or_else(attested)?;
+    let tokens = scored_tokens(ctx, GATE_CHUNKS);
     if result["kind"] != STAGE
         || result["host"] != job.host
         || result["backend"] != "cpu"
@@ -384,8 +392,29 @@ pub fn runtime_verification(
             .iter()
             .all(|key| result[*key].as_str().is_some_and(valid_revision))
         || result["llama_cpp_revision"] != REVISION
-        || result["ctx"] != GATE_CTX
+        || result["ctx"] != ctx
         || result["chunks"] != GATE_CHUNKS
+        || result["scored_tokens"] != tokens
+        || tokens < MIN_SCORED_TOKENS
+        || reference_ppl > MAX_REFERENCE_PPL
+        || reference["status"] != "approved"
+        || !matches!(
+            reference["basis"].as_str(),
+            Some("floating_point_source" | "fresh_bf16_export")
+        )
+        || reference["ppl"].as_f64() != Some(reference_ppl)
+        || reference["max_ppl"].as_f64() != Some(MAX_REFERENCE_PPL)
+        || reference["sha256"] != result["reference_sha256"]
+        || ![
+            "ctx",
+            "chunks",
+            "scored_tokens",
+            "corpus_sha256",
+            "llama_cpp_revision",
+            "executable_sha256",
+        ]
+        .iter()
+        .all(|key| reference[*key] == result[*key])
         || result["max_ratio"].as_f64() != Some(gate.max_ratio)
         || result["ppl_ratio"]
             .as_f64()

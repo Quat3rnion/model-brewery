@@ -1,9 +1,8 @@
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::Write,
-    os::unix::fs::PermissionsExt,
     path::Path,
     process::{Command, Output, Stdio},
 };
@@ -13,38 +12,35 @@ fn sha(bytes: &[u8]) -> String {
 }
 
 fn run(root: &Path, kind: &str, options: Value, models: [&Path; 2]) -> Output {
-    let script = r#"#!/bin/sh
-case "$*" in
-  --version) printf '%s\n' 'version: 1.1.0-dev (build 12974, commit 72a780e6a)' >&2; exit 0;;
-esac
-mode=ppl
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --save-all-logits)
-      printf '_logits_\000\001\000\000\004\000\000\000\001\000\000\000' > "$2"
-      truncate -s 3076 "$2"; shift;;
-    --kl-divergence) mode=kl;;
-  esac
-  shift
-done
-if [ "$mode" = kl ]; then
-  printf '%s\n' 'Mean PPL(Q)                   : 17.5 ± 0.1' \
-    'Mean PPL(base)                : 7 ± 0.1' 'Mean    KLD: 0.23 ± 0.01' \
-    '99.0%   KLD: 2.10' 'Same top p: 71.25 ± 0.5 %'
-else
-  printf '%s\n' 'perplexity: calculating perplexity over 1 chunks, n_ctx=256, batch_size=256, n_seq=1' \
-    'perplexity: 0.04 seconds per pass - ETA Final estimate: PPL = 7 +/- 0.1' >&2
-fi
-"#;
     let tool = root.join("perplexity");
-    fs::write(&tool, script).unwrap();
-    fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
+    let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../qualification/gguf_measurement_fixture.c");
+    assert!(
+        Command::new("cc")
+            .arg(src)
+            .arg("-o")
+            .arg(&tool)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let deps = Command::new("ldd").arg(&tool).output().unwrap();
+    let deps = String::from_utf8(deps.stdout).unwrap();
+    let libraries = deps
+        .split_whitespace()
+        .filter(|name| name.starts_with('/'))
+        .collect::<Vec<_>>()
+        .join(":");
     let corpus = root.join("held-out.txt");
     fs::write(&corpus, "test text from a pinned fixture\n").unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_brewery-engine"))
         .current_dir(root)
-        .env("BREWERY_GGUF_PERPLEXITY", tool)
-        .env("BREWERY_GGUF_PERPLEXITY_SHA256", sha(script.as_bytes()))
+        .env("BREWERY_GGUF_PERPLEXITY", &tool)
+        .env(
+            "BREWERY_GGUF_PERPLEXITY_SHA256",
+            sha(&fs::read(&tool).unwrap()),
+        )
+        .env("BREWERY_OFFLINE_SYSTEM_LIBRARIES", libraries)
         .env("BREWERY_GGUF_QUALITY_CORPUS", &corpus)
         .env(
             "BREWERY_GGUF_QUALITY_CORPUS_SHA256",
@@ -76,10 +72,13 @@ fn gguf(tensor: u8) -> Vec<u8> {
     let mut out = b"GGUF".to_vec();
     out.extend(3u32.to_le_bytes());
     out.extend(1u64.to_le_bytes());
-    out.extend(2u64.to_le_bytes());
+    out.extend(3u64.to_le_bytes());
     str(&mut out, b"general.architecture");
     out.extend(8u32.to_le_bytes());
     str(&mut out, b"qwen4exp");
+    str(&mut out, b"qwen4exp.context_length");
+    out.extend(4u32.to_le_bytes());
+    out.extend(256u32.to_le_bytes());
     str(&mut out, b"tokenizer.ggml.tokens");
     out.extend(9u32.to_le_bytes());
     out.extend(8u32.to_le_bytes());

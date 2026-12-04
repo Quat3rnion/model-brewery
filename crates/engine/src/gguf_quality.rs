@@ -1,17 +1,16 @@
 use crate::{
-    child_threads, converter,
+    Job, child_threads, converter,
     gguf_conversion::{
-        export,
+        Tool, export,
         inventory::{Model, Namespace},
-        Tool,
     },
     integrity,
     progress::Progress,
-    Job,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use brewery_worker::gguf_quality::*;
-use serde_json::{json, Value};
+use serde::Deserialize;
+use serde_json::{Value, json};
 use std::{
     env, fs,
     io::Read,
@@ -24,6 +23,45 @@ use std::{
 const LOGITS_LIMIT: u64 = 24 << 30;
 const CORPUS_LIMIT: u64 = 8 << 20;
 const TIME_LIMIT: Duration = Duration::from_secs(12 * 3600);
+const RESULT_FILE: &str = "measurement.json";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Measurement {
+    schema: String,
+    status: String,
+    mode: String,
+    ctx: u64,
+    chunks: u64,
+    scored_tokens: u64,
+    ppl: f64,
+    mean_kl: Option<f64>,
+    p99_kl: Option<f64>,
+    top_token_agreement: Option<f64>,
+}
+
+fn measurement(file: &fs::File, mode: &str, ctx: u64, chunks: u64) -> Result<Measurement> {
+    let mut data = Vec::new();
+    file.take(4097).read_to_end(&mut data)?;
+    ensure!(
+        (1..=4096).contains(&data.len()),
+        "missing or oversized llama-perplexity measurement"
+    );
+    let result: Measurement = serde_json::from_slice(&data)?;
+    ensure!(
+        result.schema == "brewery.llama.measurement.v1"
+            && result.status == "complete"
+            && result.mode == mode
+            && result.ctx == ctx
+            && result.chunks == chunks
+            && result.scored_tokens == scored_tokens(ctx, chunks)
+            && result.scored_tokens >= MIN_SCORED_TOKENS
+            && result.ppl.is_finite()
+            && result.ppl >= 1.0,
+        "invalid or incomplete llama-perplexity measurement"
+    );
+    Ok(result)
+}
 
 pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     let gate = (job.kind == STAGE)
@@ -45,9 +83,9 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
             },
         "GGUF quality needs two GGUF files or a conversion output and its original source"
     );
-    let (ctx, chunks, threads) = match (&paired, &gate) {
-        (Some(opts), _) => (opts.ctx, opts.chunks, opts.threads),
-        (_, Some(gate)) => (GATE_CTX, GATE_CHUNKS, gate.threads),
+    let (chunks, threads) = match (&paired, &gate) {
+        (Some(opts), _) => (opts.chunks, opts.threads),
+        (_, Some(gate)) => (GATE_CHUNKS, gate.threads),
         _ => unreachable!(),
     };
     let threads = child_threads(threads)?;
@@ -143,6 +181,22 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     };
     let candidate_meta = Model::open(candidate, Namespace::Stock)?;
     let reference_meta = Model::open(&reference, Namespace::Stock)?;
+    let candidate_context = candidate_meta
+        .context_length
+        .context("missing candidate context length")?;
+    let reference_context = reference_meta
+        .context_length
+        .context("missing reference context length")?;
+    let ctx = if let Some(opts) = &paired {
+        ensure!(
+            opts.ctx <= candidate_context.min(reference_context),
+            "requested context exceeds model training context"
+        );
+        opts.ctx
+    } else {
+        gate_context(candidate_context, reference_context)
+            .context("no comparable conversion context")?
+    };
     ensure!(
         candidate_meta.architecture == reference_meta.architecture
             && candidate_meta
@@ -155,16 +209,27 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         reference_meta
             .tensors
             .values()
-            .all(|t| matches!(t.ty, 0 | 1 | 8 | 24..=27 | 30)),
-        "GGUF quality reference must use floating-point weights or Q8_0"
+            .all(|t| matches!(t.ty, 0 | 1 | 24..=27 | 30) || gate.is_none() && t.ty == 8)
+            && reference_meta
+                .tensors
+                .values()
+                .any(|t| matches!(t.ty, 0 | 1 | 8 | 30)),
+        "conversion reference must be floating point; paired jobs also accept Q8_0"
     );
     let corpus_sha = stage_corpus(work, paired.as_ref().map(|o| o.corpus_sha256.as_str()))?;
     let tool = Tool::pinned(work, TOOL, TOOL_PIN, "llama-perplexity", "llama-perplexity")?;
     check_revision(&tool, work, threads)?;
     ids.iter().try_for_each(integrity::Identity::check)?;
     let phase = progress.start("runtime_quality", "items", None);
-    let run = |path: &Path, flags: &[&str]| -> Result<String> {
-        let mut cmd = sandbox(work);
+    let run = |path: &Path, flags: &[&str]| -> Result<Measurement> {
+        let receipt = work.join(RESULT_FILE);
+        let result = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&receipt)?;
+        let mut cmd = sandbox(work, &[(path, path)])?;
+        cmd.env("BREWERY_LLAMA_METRICS_FILE", RESULT_FILE);
         cmd.arg(tool.path());
         crate::child_budget(&mut cmd, threads);
         cmd.arg("-m")
@@ -209,29 +274,38 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
                 });
             }
         }
-        let log = output(&tool, &mut cmd, work)?;
-        if !flags.contains(&"--kl-divergence") {
-            let marker =
-                format!("perplexity: calculating perplexity over {chunks} chunks, n_ctx={ctx},");
-            ensure!(
-                log.lines().any(|line| line.starts_with(&marker)),
-                "llama-perplexity did not process the requested sample"
-            );
-        }
-        Ok(log)
+        tool.capture_for(&mut cmd, work, TIME_LIMIT)?;
+        let mode = if flags.contains(&"--kl-divergence") {
+            "kl"
+        } else {
+            "ppl"
+        };
+        let report = measurement(&result, mode, ctx, chunks)?;
+        fs::remove_file(receipt)?;
+        Ok(report)
     };
     let mut report = json!({
         "kind":job.kind, "host":inputs[0].host, "backend":"cpu",
         "candidate_sha256":candidate_sha, "reference_sha256":reference_sha,
         "corpus_sha256":corpus_sha, "ctx":ctx, "chunks":chunks, "threads":threads,
+        "candidate_context":candidate_context, "reference_context":reference_context,
+        "scored_tokens":scored_tokens(ctx, chunks),
         "llama_cpp_revision":REVISION, "executable_sha256":tool.sha,
         "release_qualified":false,
     });
     let (candidate_ppl, reference_ppl) = if gate.is_some() {
-        (
-            metric(&run(candidate, &[])?, "Final estimate: PPL =")?,
-            metric(&run(&reference, &[])?, "Final estimate: PPL =")?,
-        )
+        let reference_ppl = run(&reference, &[])?.ppl;
+        ensure!(
+            reference_ppl <= MAX_REFERENCE_PPL,
+            "reference perplexity {reference_ppl:.4} exceeds the absolute sanity limit {MAX_REFERENCE_PPL}"
+        );
+        report["reference_receipt"] = json!({
+            "status":"approved", "basis":if inputs[0].kind == "gguf" {"floating_point_source"} else {"fresh_bf16_export"},
+            "sha256":reference_sha, "ppl":reference_ppl, "max_ppl":MAX_REFERENCE_PPL,
+            "ctx":ctx, "chunks":chunks, "scored_tokens":scored_tokens(ctx, chunks),
+            "corpus_sha256":corpus_sha, "llama_cpp_revision":REVISION, "executable_sha256":tool.sha,
+        });
+        (run(candidate, &[])?.ppl, reference_ppl)
     } else {
         let vocab = reference_meta
             .vocab_size
@@ -241,9 +315,9 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
             expected <= LOGITS_LIMIT && converter::disk_preflight(cwd, expected)?["fits"] == true,
             "insufficient disk for private reference logits"
         );
-        run(&reference, &["--save-all-logits", "reference.logits"])?;
+        let reference_ppl = run(&reference, &["--save-all-logits", "reference.logits"])?.ppl;
         check_logits(&work.join("reference.logits"), ctx, chunks, vocab)?;
-        let log = run(
+        let candidate = run(
             candidate,
             &[
                 "--kl-divergence",
@@ -251,22 +325,24 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
                 "reference.logits",
             ],
         )?;
-        let mean = metric(&log, "Mean    KLD:")?;
-        let p99 = metric(&log, "99.0%   KLD:")?;
-        let agreement = metric(&log, "Same top p:")?;
-        ensure!(
-            (0.0..=100.0).contains(&agreement),
-            "invalid top-token agreement"
-        );
+        let mean = candidate
+            .mean_kl
+            .filter(|x| x.is_finite())
+            .context("invalid mean KL")?;
+        let p99 = candidate
+            .p99_kl
+            .filter(|x| x.is_finite())
+            .context("invalid P99 KL")?;
+        let agreement = candidate
+            .top_token_agreement
+            .filter(|x| (0.0..=1.0).contains(x))
+            .context("invalid top-token agreement")?;
         // Finite-resolution logit storage may put small negative KL estimates
         // in individual results. Keep the measured values, without clamping.
         report["mean_kl"] = json!(mean);
         report["p99_kl"] = json!(p99);
-        report["top_token_agreement"] = json!(agreement / 100.0);
-        (
-            metric(&log, "Mean PPL(Q)                   :")?,
-            metric(&log, "Mean PPL(base)                :")?,
-        )
+        report["top_token_agreement"] = json!(agreement);
+        (candidate.ppl, reference_ppl)
     };
     let ratio = candidate_ppl / reference_ppl;
     ensure!(
@@ -318,11 +394,15 @@ fn stage_corpus(work: &Path, requested: Option<&str>) -> Result<String> {
     Ok(pin)
 }
 
-pub(crate) fn sandbox(work: &Path) -> Command {
+pub(crate) fn sandbox(work: &Path, inputs: &[(&Path, &Path)]) -> Result<Command> {
+    // Provision the loader and individual system libraries used by the pinned tools.
+    // Shared system directories and files from any other job stay outside the namespace.
+    use brewery_worker::runtime_eval::{OFFLINE_SYSTEM_LIBRARIES, library_paths};
+    let libraries = env::var(OFFLINE_SYSTEM_LIBRARIES).unwrap_or_default();
     let mut cmd = Command::new("/usr/bin/bwrap");
     cmd.current_dir(work)
         .env_clear()
-        .env("PATH", "/usr/bin:/bin")
+        .env("PATH", "")
         .env("HOME", work)
         .env("TMPDIR", work)
         .env("LC_ALL", "C.UTF-8")
@@ -332,22 +412,31 @@ pub(crate) fn sandbox(work: &Path) -> Command {
         .env("GGML_VK_VISIBLE_DEVICES", "")
         .args([
             "--unshare-net",
+            "--unshare-pid",
+            "--unshare-ipc",
             "--die-with-parent",
-            "--ro-bind",
-            "/",
-            "/",
+            "--new-session",
             "--proc",
             "/proc",
             "--dev",
             "/dev",
-            "--bind",
-        ])
+        ]);
+    for library in library_paths(&libraries)? {
+        // Use the loader's expected filename, even if the host uses a symlink.
+        cmd.arg("--ro-bind").arg(library.canonicalize()?).arg(library);
+    }
+    for (source, destination) in inputs {
+        integrity::canonical(source)?;
+        ensure!(destination.is_absolute(), "sandbox mount must be absolute");
+        cmd.arg("--ro-bind").arg(source).arg(destination);
+    }
+    cmd.arg("--bind")
         .arg(work)
         .arg(work)
         .args(["--chdir"])
         .arg(work)
         .arg("--");
-    cmd
+    Ok(cmd)
 }
 
 fn output(tool: &Tool, cmd: &mut Command, work: &Path) -> Result<String> {
@@ -360,7 +449,9 @@ fn output(tool: &Tool, cmd: &mut Command, work: &Path) -> Result<String> {
 }
 
 pub(crate) fn check_revision(tool: &Tool, work: &Path, threads: usize) -> Result<()> {
-    let log = output(tool, tool.command(work, threads).arg("--version"), work)?;
+    let mut cmd = sandbox(work, &[])?;
+    crate::child_budget(&mut cmd, threads);
+    let log = output(tool, cmd.arg(tool.path()).arg("--version"), work)?;
     ensure!(
         log.lines().any(|line| {
             line.starts_with("version: ")
@@ -396,23 +487,4 @@ fn check_logits(path: &Path, ctx: u64, chunks: u64, vocab: u64) -> Result<()> {
         "incomplete reference logits"
     );
     Ok(())
-}
-
-fn metric(log: &str, prefix: &str) -> Result<f64> {
-    // The pinned binary writes the start and end of its ETA line to
-    // different streams. Its final estimate can follow the ETA prefix.
-    let mut lines = log.match_indices(prefix)
-        .filter(|(offset, _)| *offset == 0 || log.as_bytes()[*offset - 1].is_ascii_whitespace())
-        .map(|(offset, _)| &log[offset + prefix.len()..]);
-    let n = lines
-        .next()
-        .and_then(|s| s.split_whitespace().next())
-        .and_then(|s| s.parse::<f64>().ok())
-        .filter(|n| n.is_finite())
-        .with_context(|| format!("missing or invalid llama-perplexity metric: {prefix}"))?;
-    ensure!(
-        lines.next().is_none(),
-        "ambiguous llama-perplexity metric: {prefix}"
-    );
-    Ok(n)
 }

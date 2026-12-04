@@ -132,6 +132,7 @@ pub(crate) struct Model {
     matrix_ctx: Option<u64>,
     pub(crate) tokenizer: BTreeMap<String, [u8; 32]>,
     pub(crate) vocab_size: Option<u64>,
+    pub(crate) context_length: Option<u64>,
     pub(crate) align: u64,
     pub(crate) data: u64,
     pub(crate) table: u64,
@@ -207,6 +208,7 @@ impl Model {
         let mut fields = BTreeSet::new();
         let mut tokenizer = BTreeMap::new();
         let mut vocab_size = None;
+        let mut contexts = BTreeMap::new();
         let (mut architecture, mut ftype, mut alignment) = (None, None, 32);
         let (mut brewery_source_tree, mut brewery_converter_revision) = (None, None);
         let (mut matrix_chunks, mut matrix_ctx, mut matrix_type) = (None, None, false);
@@ -232,6 +234,10 @@ impl Model {
                 "general.architecture" => {
                     ensure!(ty == 8, "invalid GGUF architecture");
                     architecture = Some(read_string(&mut r, limit, 128)?);
+                }
+                _ if !imatrix && ty == 4 && key.ends_with(".context_length") => {
+                    contexts.insert(key, number(&mut r, 4)?);
+                    continue;
                 }
                 "brewery.source_tree_sha256" | "brewery.llama_cpp_revision" => {
                     ensure!(ty == 8, "invalid Brewery source provenance");
@@ -310,6 +316,9 @@ impl Model {
                 .context("missing/invalid GGUF architecture")?
         };
         let table = r.stream_position()?;
+        let context_length = contexts
+            .get(&format!("{architecture}.context_length"))
+            .copied();
         let mut spans = Vec::new();
         let mut tensors = BTreeMap::new();
         for _ in 0..nt {
@@ -379,6 +388,7 @@ impl Model {
             matrix_ctx,
             tokenizer,
             vocab_size,
+            context_length,
             align: alignment,
             data,
             table,
@@ -404,14 +414,15 @@ impl Model {
     }
 
     pub(super) fn summary(&self, types: &Types, target: Namespace) -> Value {
-        json!(self
-            .tensors
-            .iter()
-            .map(|(name, t)| json!({
-                "name":name,"shape":t.shape,"current_type":self.namespace.spec(t.ty).unwrap().1,
-                "planned_type":types.get(name).and_then(|id|target.spec(*id).ok()).map(|s|s.1)
-            }))
-            .collect::<Vec<_>>())
+        json!(
+            self.tensors
+                .iter()
+                .map(|(name, t)| json!({
+                    "name":name,"shape":t.shape,"current_type":self.namespace.spec(t.ty).unwrap().1,
+                    "planned_type":types.get(name).and_then(|id|target.spec(*id).ok()).map(|s|s.1)
+                }))
+                .collect::<Vec<_>>()
+        )
     }
 
     pub(super) fn parse_plan(

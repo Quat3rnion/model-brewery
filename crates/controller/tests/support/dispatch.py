@@ -536,8 +536,15 @@ else:
                 corpus_sha256="d" * 64, executable_sha256="e" * 64,
                 llama_cpp_revision="72a780e6a6b5e64aee96379f67765760003d7948",
                 ctx=2048, chunks=16, max_ratio=gate["max_ratio"], reference_ppl=6.0,
+                scored_tokens=16368, candidate_context=4096, reference_context=4096,
                 candidate_ppl=6.0 * ratio, ppl_ratio=ratio,
                 passed=ratio <= gate["max_ratio"], release_qualified=False)
+            result["reference_receipt"] = {
+                **{key: result[key] for key in ("ctx", "chunks", "scored_tokens", "corpus_sha256",
+                                               "llama_cpp_revision", "executable_sha256")},
+                "status": "approved", "basis": "floating_point_source",
+                "ppl": 6.0, "max_ppl": 1000.0, "sha256": result["reference_sha256"],
+            }
         gguf = envelope["options"].get("output_format") == "gguf"
         if gguf:
             result.update(output_format="gguf", gguf_type=envelope["options"]["gguf_type"], release_qualified=False)
