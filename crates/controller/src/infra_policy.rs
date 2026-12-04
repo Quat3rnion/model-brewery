@@ -72,8 +72,9 @@ pub(super) fn job_kinds(host: &Host) -> Vec<&'static str> {
         .iter()
         .copied()
         .filter(|kind| {
-            host.capabilities.get(*kind) == Some(&true)
-                || matches!(*kind, "generate" | "evaluate") && host.has_offline_inference()
+            !host.denied_job_kinds.contains(*kind)
+                && (host.capabilities.get(*kind) == Some(&true)
+                    || matches!(*kind, "generate" | "evaluate") && host.has_offline_inference())
         })
         .collect()
 }
