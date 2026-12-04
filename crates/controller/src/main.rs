@@ -59,6 +59,7 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 struct App {
     store: Mutex<Store>,
     hosts: Vec<Host>,
+    configured_offline_hosts: BTreeSet<String>,
     qsa_managed_hosts: BTreeMap<String, String>,
     settings: settings::Managed,
     trace_policy: brewery_worker::trace::Policy,
@@ -174,6 +175,12 @@ async fn main() -> Result<(), Error> {
     let qsa_managed_hosts = dispatcher
         .probe_qsa_hosts(&mut hosts, ssh_hosts.defined_hosts()?, &qsa_ssh_hosts)
         .await;
+    // Startup probes can turn off admission but do not change what was installed.
+    let configured_offline_hosts = hosts
+        .iter()
+        .filter(|host| host.has_offline_inference())
+        .map(|host| host.id.clone())
+        .collect();
     dispatcher.probe_offline_inference(&mut hosts).await;
     let admin = admin::Admin::from_env(&data, &hosts, config.as_deref(), &dispatcher.command)?;
     let mut hf_tokens = hf_tokens::Store::from_config(config_value.as_ref(), &dist);
@@ -197,6 +204,7 @@ async fn main() -> Result<(), Error> {
     let app = Arc::new(App {
         store: Mutex::new(store),
         hosts,
+        configured_offline_hosts,
         qsa_managed_hosts,
         settings: settings::Managed::from_config(config_value.as_ref()),
         trace_policy: settings::trace_policy(config_value.as_ref())?,

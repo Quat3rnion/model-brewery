@@ -3097,15 +3097,26 @@ mod process;
 mod report;
 
 fn offline_inference_probe(kind: &str, timeout_secs: Option<u64>) -> Result<Value> {
-    ensure!(matches!(kind, "gguf" | "hf" | "quality"), "invalid offline runtime kind");
-    let Worker { cfg, .. } = Worker::open()?;
-    let work = tempfile::Builder::new().prefix(".offline-probe-").tempdir_in(&cfg.root)?;
+    let pin = match kind {
+        "gguf" => runtime_eval::LLAMA_PIN,
+        "hf" => runtime_eval::HF_RECORDS_PIN,
+        "quality" => gguf_quality::TOOL_PIN,
+        _ => bail!("invalid offline runtime kind"),
+    };
+    let worker = Worker::open()?;
+    let cfg = &worker.cfg;
+    let work = tempfile::Builder::new()
+        .prefix(".offline-probe-")
+        .tempdir_in(&cfg.root)?;
     let mut command = Command::new(&cfg.engine);
     command
         .current_dir(work.path())
         .env_clear()
         .envs(&cfg.engine_env)
-        .env("BREWERY_CONVERTER_DISK_RESERVE_BYTES", cfg.disk_reserve_bytes.to_string())
+        .env(
+            "BREWERY_CONVERTER_DISK_RESERVE_BYTES",
+            worker.disk_floor(None).to_string(),
+        )
         .args(["--offline-inference-probe", kind])
         .stdin(Stdio::null())
         .stderr(Stdio::null());
@@ -3136,7 +3147,19 @@ fn offline_inference_probe(kind: &str, timeout_secs: Option<u64>) -> Result<Valu
             ensure!(status.success(), "offline runtime probe failed");
             use std::io::Seek;
             out.rewind()?;
-            return decode_limited(out, 4096);
+            let mut reply: Value = decode_limited(out, 4096)?;
+            let object = reply
+                .as_object_mut()
+                .context("invalid offline runtime probe reply")?;
+            // The configured pin is independent of the engine's receipt.
+            // Never accept an expected pin supplied by the engine.
+            object.remove("expected_sha256");
+            if object.get("ready") == Some(&Value::Bool(true))
+                && let Some(expected) = cfg.engine_env.get(pin).filter(|s| is_digest(s))
+            {
+                object.insert("expected_sha256".into(), json!(expected));
+            }
+            return Ok(reply);
         }
         if out.metadata()?.len() > 4096 {
             let _ = child.kill();

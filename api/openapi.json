@@ -3209,6 +3209,7 @@
           "id": {"$ref": "#/components/schemas/HostId"}, "name": {"$ref": "#/components/schemas/Name"},
           "capabilities": {"$ref": "#/components/schemas/HostCapabilityMap"},
           "gguf_quality_required": {"type": "boolean", "description": "Operator opt-in. A failed readiness probe does not remove the quality requirement."},
+          "runtime_engine_versions": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Engine versions from successful sandboxed runtime probes, keyed by capability."},
           "component_cpu_only": {"type": "boolean", "description": "If true, this worker accepts only the cpu backend for inspect, plan, convert and verify, including the decode_backend of a conversion workflow. Default false."},
           "reasons": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Configured capability diagnostics, keyed by capability name."},
           "capability_reasons": {"type": "object", "additionalProperties": {"$ref": "#/components/schemas/FixReason"}, "description": "Setup blockers for disabled capabilities, keyed by capability name."},

@@ -96,7 +96,7 @@ class QualityRuntime(unittest.TestCase):
         self.model = Path(shutil.copy(self.fixtures / "tiny-qwen2-f32.gguf", self.inputs))
         self.corpus = self.fixtures / "wikitext-2-raw-test.txt"
 
-    def launch(self, tool=None, extra_env=None, engine=None):
+    def configure(self, tool=None, extra_env=None, engine=None, worker_settings=None):
         tool = tool or self.llama / "llama-perplexity"
         env = {
             "BREWERY_CPU_THREADS": "2", "BREWERY_GGUF_QUANTIZER": str(self.llama / "llama-quantize"),
@@ -109,7 +109,7 @@ class QualityRuntime(unittest.TestCase):
         save(self.root / "worker.json", {
             "root": str(self.root / "worker"), "source_roots": [str(self.inputs)], "disk_reserve_bytes": 0,
             "engine": str(engine or self.bins / "brewery-engine"), "engine_env": env,
-        })
+        } | (worker_settings or {}))
         save(self.root / "dispatch.json", {"hosts": {"tiny": {
             "local": True, "worker": str(self.bins / "brewery-worker"),
             "config": str(self.root / "worker.json"),
@@ -119,7 +119,18 @@ class QualityRuntime(unittest.TestCase):
                 "hf_generate": "BREWERY_QWEN4_REVIEWED_TOKENIZER" in env,
             },
         }}})
+
+    def launch(self, tool=None, extra_env=None, engine=None):
+        self.configure(tool, extra_env, engine)
         return controller(self.root, 0, startup_timeout=45)
+
+    def probe(self, kind):
+        result = subprocess.run(
+            [self.bins / "brewery-dispatch", "offline-inference-probe", "tiny", kind],
+            env=os.environ | {"BREWERY_DISPATCH_CONFIG": str(self.root / "dispatch.json")},
+            capture_output=True, check=True, timeout=130,
+        )
+        return json.loads(result.stdout)
 
     def host(self, url):
         state, _ = request(url, "state")
@@ -269,6 +280,92 @@ class QualityRuntime(unittest.TestCase):
             self.assertIs(host["capabilities"].get("gguf_quality_ready"), True, host["reasons"])
             self.assertEqual((self.root / "worker").stat().st_mode & 0o777, 0o700)
 
+    def test_hf_probe_keeps_the_worker_disk_floor(self):
+        _, setup, pin = self.hf_setup()
+        setup["BREWERY_HF_RUNTIME_RECORDS_SHA256"] = pin
+        self.configure(extra_env=setup)
+        baseline = self.probe("hf")
+        self.assertIs(baseline["ready"], True, baseline)
+
+        # The real HF closure fits with the base reserve (zero). No disk
+        # allocation is necessary to make it fail with the configured floor.
+        floor = shutil.disk_usage(self.root).free + (1 << 30)
+        self.configure(extra_env=setup, worker_settings={
+            "resource_bounds": {"disk_reserve_bytes": {"min": floor, "max": floor}},
+        })
+        probe = self.probe("hf")
+        self.assertIs(probe["ready"], False, probe)
+        self.assertEqual(probe["reason"], "insufficient disk for verified HF runtime")
+
+    def assert_probe_receipt(self, kind, field, digest):
+        reply = self.probe(kind)
+        self.assertIs(reply["ready"], True, reply)
+        self.assertEqual(reply.get("expected_sha256"), digest, reply)
+        self.assertIn("receipt", reply)
+        receipt = reply["receipt"]
+        self.assertRegex(receipt["engine_version"], r"^\d+\.\d+\.\d+")
+        self.assertEqual(receipt, {
+            "schema_version": 1, "kind": kind, "engine_version": receipt["engine_version"],
+            "sandboxed": True, "pins": {field: digest},
+        })
+
+    def test_quality_probe_attests_its_perplexity_pin(self):
+        self.configure()
+        self.assert_probe_receipt("quality", "llama_perplexity_sha256", sha(self.llama / "llama-perplexity"))
+
+    def test_gguf_probe_attests_its_server_pin(self):
+        setup = self.gguf_setup()
+        self.configure(extra_env=setup)
+        self.assert_probe_receipt("gguf", "llama_server_sha256", setup["BREWERY_GGUF_LLAMA_SERVER_SHA256"])
+
+    def test_hf_probe_attests_its_records_pin(self):
+        _, setup, pin = self.hf_setup()
+        setup["BREWERY_HF_RUNTIME_RECORDS_SHA256"] = pin
+        self.configure(extra_env=setup)
+        self.assert_probe_receipt("hf", "hf_records_sha256", pin)
+
+    def test_controller_checks_runtime_probe_receipts(self):
+        # Exercise malformed and legacy engine replies through the actual
+        # worker and dispatcher. Valid replies from the real engine are
+        # covered by the probe tests above.
+        engine = self.root / "probe-responder"
+        approved = {
+            "schema_version": 1, "kind": "quality", "engine_version": "1.2.3",
+            "sandboxed": True, "pins": {"llama_perplexity_sha256": sha(self.llama / "llama-perplexity")},
+        }
+        key = "gguf_quality_ready"
+        for receipt, reason in [
+            (None, "editor runtime predates the sandboxed probe; update it"),
+            (approved | {"schema_version": 2}, "Unsupported offline runtime probe receipt schema version"),
+            (approved | {"kind": "gguf"}, "Offline runtime probe receipt kind does not match the request"),
+            (approved | {"sandboxed": False}, "Offline runtime probe receipt is not sandboxed"),
+            (approved | {"pins": {}}, "Offline runtime probe receipt is missing its kind-specific SHA-256"),
+            (approved | {"pins": {"llama_perplexity_sha256": "f" * 64}},
+             "Offline runtime probe receipt SHA-256 does not match the configured pin"),
+            (approved | {"engine_version": ""}, "Offline runtime probe receipt has no valid engine version"),
+            (approved, "Offline runtime probe reply has no valid expected SHA-256"),
+            (approved, None),
+        ]:
+            reply = {"ready": True}
+            overrides = {}
+            if receipt is not None:
+                reply["receipt"] = receipt
+                # Even a matching sibling from the engine cannot supply
+                # a missing worker pin or override a different one.
+                reply["expected_sha256"] = receipt["pins"].get("llama_perplexity_sha256")
+            if reason == "Offline runtime probe reply has no valid expected SHA-256":
+                overrides["BREWERY_GGUF_PERPLEXITY_SHA256"] = ""
+            engine.write_text(f"#!/bin/sh\nprintf '%s\\n' '{json.dumps(reply)}'\n")
+            engine.chmod(0o700)
+            with self.subTest(reason=reason), self.launch(engine=engine, extra_env=overrides) as url:
+                host = self.host(url)
+                self.assertEqual(host["capabilities"][key], reason is None, host["reasons"].get(key))
+                if reason is None:
+                    self.assertEqual(host["runtime_engine_versions"][key], "1.2.3")
+                else:
+                    self.assertEqual(host["reasons"][key], reason)
+                    self.assertNotIn(key, host.get("runtime_engine_versions", {}))
+
     def test_hf_probe_is_pending_during_startup_and_has_a_bounded_timeout(self):
         engine = self.root / "slow-probe"
         engine.write_text("#!/bin/sh\n[ \"$1 $2\" = '--offline-inference-probe hf' ] || exit 2\n"
@@ -353,7 +450,7 @@ class QualityRuntime(unittest.TestCase):
             self.assertEqual(job["result"]["reference_ppl"], 7)
             self.assertEqual(job["result"]["ppl_ratio"], 2.5)
 
-    def test_real_offline_gguf_multiline_and_server_pin(self):
+    def gguf_setup(self):
         server_path = os.getenv("BREWERY_QUALITY_TEST_SERVER")
         if not server_path:
             self.skipTest("requires the pinned llama-server")
@@ -361,7 +458,7 @@ class QualityRuntime(unittest.TestCase):
         python = Path(sys.executable)
         stdlib = Path(sysconfig.get_path("stdlib")).resolve()
         helper = self.helper()
-        setup = {
+        return {
             "BREWERY_RUNTIME_EVAL": str(helper), "BREWERY_RUNTIME_EVAL_SHA256": sha(helper),
             "BREWERY_RUNTIME_EVAL_PYTHON": str(python), "BREWERY_RUNTIME_EVAL_PYTHON_SHA256": sha(python),
             "BREWERY_GGUF_LLAMA_SERVER": str(server), "BREWERY_GGUF_LLAMA_SERVER_SHA256": sha(server),
@@ -369,6 +466,10 @@ class QualityRuntime(unittest.TestCase):
                 server, python, *sorted((stdlib / "lib-dynload").glob("*.so"))),
             "BREWERY_OFFLINE_PYTHON_STDLIB": str(stdlib),
         }
+
+    def test_real_offline_gguf_multiline_and_server_pin(self):
+        setup = self.gguf_setup()
+        server = Path(setup["BREWERY_GGUF_LLAMA_SERVER"])
         model = Path(shutil.copy(self.fixtures / "tiny-evaluation.gguf", self.inputs))
         for overrides, reason in [
             ({"BREWERY_GGUF_LLAMA_SERVER_SHA256": ""}, "LLAMA_SERVER_SHA256"),
@@ -410,7 +511,7 @@ class QualityRuntime(unittest.TestCase):
             self.assertFalse(host["capabilities"]["gguf_generate"])
             self.assertIn("OFFLINE_SYSTEM_LIBRARIES", host["reasons"]["gguf_generate"])
 
-    def test_real_indexed_hf_checks_records_and_uses_greedy(self):
+    def hf_setup(self):
         runtime = os.getenv("BREWERY_QUALITY_TEST_HF_RUNTIME")
         tokenizer = os.getenv("BREWERY_QUALITY_TEST_TOKENIZER")
         if not runtime or not tokenizer:
@@ -434,6 +535,10 @@ class QualityRuntime(unittest.TestCase):
             "BREWERY_OFFLINE_SYSTEM_LIBRARIES": libraries, "BREWERY_OFFLINE_PYTHON_STDLIB": str(stdlib),
             "BREWERY_QWEN4_REVIEWED_TOKENIZER": tokenizer,
         }
+        return runtime, setup, pin
+
+    def test_real_indexed_hf_checks_records_and_uses_greedy(self):
+        runtime, setup, pin = self.hf_setup()
         model = self.inputs / "tiny-indexed"
         shutil.copytree(runtime / "fixture", model)
         (model / "generation_config.json").write_text('{"num_beams":4}')

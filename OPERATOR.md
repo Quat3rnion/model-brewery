@@ -1783,7 +1783,9 @@ and optional `max_tokens`. This returns the generated text.
 To enable these jobs on Frame, set these worker `engine_env` values and
 set `gguf_generate` and `hf_generate` to `true` in the applicable dispatch
 host entries. Configure the indexed editor too if it will run private
-scratch evaluations. These settings do not change HGN evaluation.
+scratch evaluations. The host's `hf_generate` opt-in applies to both the
+ordinary worker and the indexed editor. These settings do not change HGN
+evaluation.
 
 | Variable | Value |
 | --- | --- |
@@ -1799,9 +1801,14 @@ scratch evaluations. These settings do not change HGN evaluation.
 
 The controller checks the pins on the worker that runs the job. A missing
 or invalid pin disables the applicable capability and gives a reason.
+Update the worker and the engine on each indexed editor before enabling
+offline inference. The controller refuses legacy probe replies that do
+not report the engine version, sandbox status, and verified runtime pin.
 The HF probe runs in the background. The capability is not ready while
-the probe is pending. Set `BREWERY_HF_PROBE_TIMEOUT_SECS` in the controller
-environment to change its deadline (default `120`, maximum `600`).
+the probe is pending. Previously queued HF jobs wait for the result after
+a controller restart; a failed probe stops those jobs with the probe reason.
+Set `BREWERY_HF_PROBE_TIMEOUT_SECS` in the controller environment to change
+its deadline (default `120`, accepted range `1` to `600` seconds).
 A timeout leaves the capability disabled. The worker checks the pins
 again before use. Restart the controller after you correct a startup
 check. Neither runner uses a fallback runtime. The HF runner uses the

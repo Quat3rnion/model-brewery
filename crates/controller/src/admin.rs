@@ -385,8 +385,11 @@ impl Admin {
                 if let Some(generation) = verified_editor(dispatcher, &host.id, &policy) {
                     let dispatcher = dispatcher.clone();
                     let id = host.id.clone();
+                    let hf_generate_enabled = host.hf_generate_enabled;
                     probes.spawn(async move {
-                        let readiness = dispatcher.probe_offline_editor(&id, generation).await;
+                        let readiness = dispatcher
+                            .probe_offline_editor(&id, generation, hf_generate_enabled)
+                            .await;
                         (id, generation, readiness)
                     });
                 }
@@ -577,7 +580,8 @@ impl Admin {
             }
             host_rows.push(json!({"id":host.id,"name":host.name,"revision":host_policy.revision,
                 "paused":host_policy.paused,"draining":host_policy.paused && busy.contains(&host.id),
-                "disabled_jobs":host_policy.disabled_jobs,"installed_jobs":infra_policy::job_kinds(&installed),
+                "disabled_jobs":host_policy.disabled_jobs,
+                "installed_jobs":infra_policy::installed_jobs(&installed, app.configured_offline_hosts.contains(&host.id)),
                 "weight_editor":editor,
                 "model_directories":model_directories::view(&app.local_edit, &host.id, &host_policy),
                 "resources":host_policy.resources,"resource_bounds":host.resource_bounds,
@@ -865,7 +869,7 @@ async fn apply(app: Arc<App>, action: Action) -> ApiResult<Json<Value>> {
         } else {
             None
         };
-        let (transport, saved) = {
+        let (transport, saved, hf_generate_enabled) = {
             let _store = app.store.lock().map_err(ApiError::storage)?;
             let hosts = app.defined_hosts().map_err(ApiError::storage)?;
             let host = hosts
@@ -908,7 +912,7 @@ async fn apply(app: Arc<App>, action: Action) -> ApiResult<Json<Value>> {
                 return Err(ApiError::conflict(crate::remote_edit::NO_LOGIN));
             };
             record_audit(&db, &action, "started")?;
-            (transport, saved)
+            (transport, saved, host.hf_generate_enabled)
         };
         let receipt = app
             .remote_edit
@@ -924,7 +928,7 @@ async fn apply(app: Arc<App>, action: Action) -> ApiResult<Json<Value>> {
         let readiness = match &receipt {
             Ok(receipt) => Some(
                 app.dispatcher
-                    .probe_offline_editor(id, receipt.generation)
+                    .probe_offline_editor(id, receipt.generation, hf_generate_enabled)
                     .await,
             ),
             Err(_) => None,
@@ -978,7 +982,15 @@ async fn apply(app: Arc<App>, action: Action) -> ApiResult<Json<Value>> {
                     .flatten()
             };
             if let Some(generation) = generation {
-                let readiness = app.dispatcher.probe_offline_editor(id, generation).await;
+                let hf_generate_enabled = app
+                    .defined_hosts()
+                    .map_err(ApiError::storage)?
+                    .iter()
+                    .any(|host| host.id == id && host.hf_generate_enabled);
+                let readiness = app
+                    .dispatcher
+                    .probe_offline_editor(id, generation, hf_generate_enabled)
+                    .await;
                 admin.record_offline_editor(id, generation, readiness);
             }
         }
@@ -1007,8 +1019,12 @@ async fn apply(app: Arc<App>, action: Action) -> ApiResult<Json<Value>> {
                         lane.advertise(&mut installed);
                     }
                     advertise_remote(&app, &mut installed, &current);
-                    current.disabled_jobs = infra_policy::validate_jobs(&installed, disabled_jobs)
-                        .ok_or(ApiError(StatusCode::BAD_REQUEST, "Disabled jobs must be distinct and within the installed worker capabilities"))?;
+                    let installed = infra_policy::installed_jobs(
+                        &installed,
+                        app.configured_offline_hosts.contains(id),
+                    );
+                    current.disabled_jobs = infra_policy::validate_jobs(&installed, &current.disabled_jobs, disabled_jobs)
+                        .ok_or(ApiError(StatusCode::BAD_REQUEST, "Disabled jobs must be distinct; new restrictions require an installed job type"))?;
                     current.paused = *paused;
                 }
                 Action::SetHostResources { resources, .. } => {

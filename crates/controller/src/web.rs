@@ -889,10 +889,18 @@ fn prepare_job(app: &App, store: &Store, request: NewJob) -> Result<(Job, Envelo
             .find(|effective| effective.id == host)
             .ok_or_else(|| ApiError(StatusCode::CONFLICT, "worker unavailable".into()))?;
         let capability = if offline {
+            if inputs.first().is_some_and(|input| input.kind == "hf") && !entry.hf_generate_enabled
+            {
+                return Err(ApiError(
+                    StatusCode::CONFLICT,
+                    crate::dispatch::HF_OPT_IN_REQUIRED.into(),
+                ));
+            }
             if offline_editor.is_some() && entry.remote_editor != offline_editor {
                 return Err(ApiError(
                     StatusCode::CONFLICT,
-                    "Enable the remote editor generation that owns this indexed HF revision.".into(),
+                    "Enable the remote editor generation that owns this indexed HF revision."
+                        .into(),
                 ));
             }
             inputs

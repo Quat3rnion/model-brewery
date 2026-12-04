@@ -491,7 +491,7 @@ pub(crate) fn check_revision(tool: &Tool, work: &Path, threads: usize) -> Result
     Ok(())
 }
 
-pub(crate) fn probe(work: &Path) -> Result<()> {
+pub(crate) fn probe(work: &Path) -> Result<String> {
     stage_corpus(work, None)?;
     let tool = Tool::pinned(work, TOOL, TOOL_PIN, "llama-perplexity", "llama-perplexity")
         .with_context(|| format!("{TOOL_PIN} does not match the configured executable"))?;
@@ -515,7 +515,7 @@ pub(crate) fn probe(work: &Path) -> Result<()> {
         out == b"brewery.llama.measurement.v1\n",
         "invalid llama-perplexity measurement protocol"
     );
-    Ok(())
+    Ok(tool.sha)
 }
 
 fn logits_size(ctx: u64, chunks: u64, vocab: u64) -> u64 {

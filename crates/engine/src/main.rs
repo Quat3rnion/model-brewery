@@ -479,7 +479,7 @@ fn main() {
         (|| -> Result<i32> {
             let kind = env::args().nth(2).context("missing offline runtime kind")?;
             let receipt = match runtime_eval::probe(&kind) {
-                Ok(()) => json!({"ready":true}),
+                Ok(receipt) => json!({"ready":true,"receipt":receipt}),
                 Err(error) => json!({"ready":false,"reason":error.to_string()}),
             };
             println!("{receipt}");

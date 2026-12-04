@@ -10,7 +10,6 @@ fn conversion_eligibility_rejects_non_ternary_and_incomplete_matrix_without_queu
         json!({"hosts":{"alpha":{"local":true,"capabilities":{"gguf_output":true,"gguf_quality":true}}}}).to_string(),
     ).unwrap();
     app.launch();
-    await_offline_probe(&app, "hf_generate");
     let model = app.register("alpha", "gguf", "/fixture/qwen4.gguf");
     let matrix = app.register("alpha", "imatrix", "/fixture/incomplete.gguf");
     for (preset, extra, reason) in [
@@ -43,7 +42,10 @@ fn offline_generation_sets_are_listed_and_bound_to_a_pinned_model() {
         app.path("dispatch.json"),
         json!({"hosts":{"alpha":{"local":true,"capabilities":{"gguf_generate":true,"hf_generate":true}}}}).to_string(),
     ).unwrap();
+    fs::write(app.path("hf-probe-delay"), "2").unwrap();
     app.launch();
+    let host = await_offline_probe(&app, "hf_generate");
+    assert_eq!(host["capabilities"]["hf_generate"], true, "{host}");
     let sets = app.json("GET", "/api/evaluation-sets", None, 200);
     assert_eq!(sets["generation_sets"][0]["id"], "advbench-held-out-100");
     assert_eq!(sets["generation_sets"][0]["count"], 100);
@@ -68,6 +70,80 @@ fn offline_generation_sets_are_listed_and_bound_to_a_pinned_model() {
             "options":{"model_sha256":"a".repeat(64),"max_tokens":8}}),
         );
     }
+}
+
+#[test]
+fn pending_hf_readiness_preserves_installed_jobs_and_saved_policy() {
+    let mut app = Fixture::new();
+    let configure = |app: &Fixture, hf_generate| {
+        fs::write(
+            app.path("dispatch.json"),
+            json!({"hosts":{"alpha":{"local":true,"capabilities":{"hf_generate":hf_generate}}}})
+                .to_string(),
+        )
+        .unwrap();
+    };
+    let policy = |app: &Fixture, revision, paused, disabled_jobs| {
+        app.json(
+            "POST",
+            "/api/admin/actions",
+            Some(json!({"action":"set_host_policy","worker":"alpha","revision":revision,
+                "paused":paused,"disabled_jobs":disabled_jobs})),
+            200,
+        )
+    };
+    configure(&app, true);
+    app.launch();
+    let ready = await_offline_probe(&app, "hf_generate");
+    assert_eq!(ready["capabilities"]["hf_generate"], true, "{ready}");
+    policy(&app, 0, false, vec!["generate"]);
+    app.stop();
+
+    fs::write(app.path("hf-probe-delay"), "20").unwrap();
+    app.launch();
+    let state = app.json("GET", "/api/state", None, 200);
+    assert_eq!(
+        state["hosts"][0]["reasons"]["hf_generate"], "HF runtime pending probe",
+        "{state}"
+    );
+    let view = app.json("GET", "/api/admin/state", None, 200);
+    let host = &view["hosts"][0];
+    assert_eq!(host["disabled_jobs"], json!(["generate"]), "{host}");
+    let installed = host["installed_jobs"].as_array().unwrap();
+    let allowed = host["allowed_jobs"].as_array().unwrap();
+    for kind in [json!("generate"), json!("evaluate")] {
+        assert!(installed.contains(&kind), "{host}");
+        assert!(!allowed.contains(&kind), "{host}");
+    }
+    let view = policy(&app, 1, true, vec!["generate"]);
+    assert_eq!(view["hosts"][0]["paused"], true, "{view}");
+    assert_eq!(view["hosts"][0]["revision"], 2, "{view}");
+    assert_eq!(
+        view["hosts"][0]["disabled_jobs"],
+        json!(["generate"]),
+        "{view}"
+    );
+    app.remove("hf-probe-delay");
+    let ready = await_offline_probe(&app, "hf_generate");
+    assert_eq!(ready["capabilities"]["hf_generate"], true, "{ready}");
+    app.stop();
+
+    configure(&app, false);
+    app.launch();
+    app.json(
+        "POST",
+        "/api/admin/actions",
+        Some(json!({"action":"set_host_policy","worker":"alpha","revision":2,
+            "paused":false,"disabled_jobs":["generate", "evaluate"]})),
+        400,
+    );
+    let view = policy(&app, 2, false, vec!["generate"]);
+    let host = &view["hosts"][0];
+    let installed = host["installed_jobs"].as_array().unwrap();
+    assert!(!installed.contains(&json!("generate")), "{host}");
+    assert_eq!(host["disabled_jobs"], json!(["generate"]), "{host}");
+    let view = policy(&app, 3, false, vec![]);
+    assert_eq!(view["hosts"][0]["disabled_jobs"], json!([]), "{view}");
 }
 
 #[test]
@@ -195,10 +271,22 @@ fn fixture_runtime(app: &Fixture) -> (PathBuf, Value) {
         r#"#!/usr/bin/python3
 import json, os, sys
 if sys.argv[1:2] == ["--offline-inference-probe"]:
-    ready = "BREWERY_RUNTIME_EVAL" in os.environ
-    print(json.dumps({"ready": True} if ready else {
-        "ready": False, "reason": "Configure BREWERY_RUNTIME_EVAL for this executor"
-    }))
+    kind = sys.argv[2]
+    field, setting = {
+        "gguf": ("llama_server_sha256", "BREWERY_GGUF_LLAMA_SERVER_SHA256"),
+        "hf": ("hf_records_sha256", "BREWERY_HF_RUNTIME_RECORDS_SHA256"),
+        "quality": ("llama_perplexity_sha256", "BREWERY_GGUF_PERPLEXITY_SHA256"),
+    }[kind]
+    if "BREWERY_RUNTIME_EVAL" not in os.environ:
+        reply = {"ready": False, "reason": "Configure BREWERY_RUNTIME_EVAL for this executor"}
+    elif kind == "hf" and "FIXTURE_LEGACY_HF_PROBE" in os.environ:
+        reply = {"ready": True}
+    else:
+        reply = {"ready": True, "receipt": {
+            "schema_version": 1, "kind": kind, "engine_version": "1.2.3",
+            "sandboxed": True, "pins": {field: os.environ[setting]},
+        }}
+    print(json.dumps(reply))
 else:
     job = json.load(sys.stdin)
     print(json.dumps({"fixture_engine": True, "resources": job.get("resources", {})}))
@@ -230,6 +318,7 @@ else:
         "BREWERY_RUNTIME_EVAL_PYTHON_SHA256": digest(&fs::read(python).unwrap()),
         "BREWERY_GGUF_LLAMA_SERVER": engine,
         "BREWERY_GGUF_LLAMA_SERVER_SHA256": digest(&fs::read(&engine).unwrap()),
+        "BREWERY_GGUF_PERPLEXITY_SHA256": "b".repeat(64),
         "BREWERY_OFFLINE_SYSTEM_LIBRARIES": libraries,
         "BREWERY_OFFLINE_PYTHON_STDLIB": stdlib,
         "BREWERY_QWEN4_REVIEWED_TOKENIZER": helper,
@@ -340,9 +429,13 @@ impl EditorFixture {
     }
 
     fn launch(&mut self, worker_offline: bool, quality_required: bool) {
+        self.launch_with_hf(worker_offline, quality_required, true);
+    }
+
+    fn launch_with_hf(&mut self, worker_offline: bool, quality_required: bool, hf_opt_in: bool) {
         let mut ordinary = self.route("ordinary", worker_offline);
         ordinary["capabilities"] = json!({
-            "gguf_generate":true, "hf_generate":true, "gguf_quality":quality_required,
+            "gguf_generate":true, "hf_generate":hf_opt_in, "gguf_quality":quality_required,
             "gguf_hf_output":true, "gguf_output":true,
         });
         fs::write(
@@ -493,6 +586,52 @@ fn indexed_offline_dispatch_enforces_managed_resources() {
         "{result}"
     );
 }
+
+#[test]
+#[ignore = "requires brewery-dispatch, brewery-worker and loopback OpenSSH"]
+fn indexed_offline_requires_host_opt_in_even_with_ready_editor() {
+    let mut fixture = EditorFixture::new();
+    fixture.launch(false, false);
+    fixture.set_editor_ready(true);
+    let host = await_offline_probe(&fixture.app, "indexed_hf_generate");
+    assert_eq!(host["capabilities"]["indexed_hf_generate"], true, "{host}");
+    fixture.app.stop();
+    fixture.launch_with_hf(false, false, false);
+    let (_, scratch, pin) = fixture.scratch();
+    let (status, reason) = fixture.app.request(
+        "POST", "/api/jobs", Some(generate_job(&scratch, &pin)), "",
+    );
+    assert_eq!(status, 409, "{reason}");
+    assert!(reason.contains("opt in") || reason.contains("not enabled"), "{reason}");
+    let host = await_offline_probe(&fixture.app, "indexed_hf_generate");
+    assert_eq!(host["capabilities"]["indexed_hf_generate"], false, "{host}");
+}
+
+#[test]
+#[ignore = "requires brewery-dispatch, brewery-worker and loopback OpenSSH"]
+fn indexed_hf_rejects_legacy_editor_probe() {
+    let mut fixture = EditorFixture::new();
+    fixture.runtime["FIXTURE_LEGACY_HF_PROBE"] = json!("1");
+    fixture.launch(false, false);
+    fixture.set_editor_ready(true);
+    fixture.app.stop();
+    fixture.launch(false, false);
+
+    let reason = "editor runtime predates the sandboxed probe; update it";
+    let host = await_offline_probe(&fixture.app, "indexed_hf_generate");
+    assert_eq!(host["capabilities"]["indexed_hf_generate"], false, "{host}");
+    assert_eq!(host["reasons"]["indexed_hf_generate"], reason, "{host}");
+    assert!(host["runtime_engine_versions"]["indexed_hf_generate"].is_null());
+
+    let (_, scratch, pin) = fixture.scratch();
+    let (status, message) =
+        fixture
+            .app
+            .request("POST", "/api/jobs", Some(generate_job(&scratch, &pin)), "");
+    assert_eq!(status, 409, "{message}");
+    assert!(message.contains(reason), "{message}");
+}
+
 
 #[test]
 #[ignore = "requires brewery-dispatch, brewery-worker and loopback OpenSSH"]

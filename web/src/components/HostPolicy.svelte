@@ -48,6 +48,7 @@
   });
   const added = $derived(disabled.filter(k=>!host.disabled_jobs.includes(k)));
   const removed = $derived(host.disabled_jobs.filter(k=>!disabled.includes(k)));
+  const policyJobs = $derived([...new Set([...host.installed_jobs, ...host.disabled_jobs])]);
   const changed = $derived(added.length > 0 || removed.length > 0 || paused !== host.paused);
   const validation = $derived(validateResources(host,inputs));
   const errors = $derived(visibleBlockers(validation.blockers, touched));
@@ -55,7 +56,7 @@
   const resourceChanges = $derived(next ? Object.keys(host.resource_bounds).filter(k=>host.resources[k] !== next?.[k]) : []);
   const admissionStale = $derived(admissionDirty && !!baseAdmission && (baseAdmission.paused !== host.paused ||
     baseAdmission.disabled.length !== host.disabled_jobs.length || baseAdmission.disabled.some(k => !host.disabled_jobs.includes(k)) ||
-    disabled.some(k => !host.installed_jobs.includes(k))));
+    added.some(k => !host.installed_jobs.includes(k))));
   const resourcesStale = $derived(resourceDirty && !!baseResources && resourceDiffers(baseResources, savedResources));
   const reviewStale = $derived(review === 'policy' ? admissionStale : resourcesStale || !next);
   const name = (key:string) => limits[key as keyof typeof limits];
@@ -108,8 +109,13 @@
       <p class="xs muted">Check a type to block it. Clearing a restriction does not grant a missing capability.</p>
     </div>
     <div class="checks">
-      {#each host.installed_jobs as key (key)}
-        <label class="small"><input type="checkbox" checked={disabled.includes(key)} onchange={()=>restrict(key)} /> {kindTitle(key)}</label>
+      {#each policyJobs as key (key)}
+        {@const note = host.installed_jobs.includes(key) ? undefined : `${uid}-${key}-not-installed`}
+        <div>
+          <label class="small"><input type="checkbox" checked={disabled.includes(key)} aria-describedby={note}
+            onchange={()=>restrict(key)} /> {kindTitle(key)}</label>
+          {#if note}<span class="xs muted" id={note}>Not installed</span>{/if}
+        </div>
       {:else}<p class="small muted">No job types reported.</p>{/each}
     </div>
     {#if admissionStale}<p class="note warn">Saved admission settings changed. Discard your edits to load the new version.</p>{/if}

@@ -219,11 +219,14 @@ impl Runtime {
                 .context("missing private runtime root")?
                 .join("packages");
             fs::create_dir(&staged)?;
-            crate::runtime_packages::stage(venv, &staged, &pin).with_context(|| {
-                format!("{HF_RECORDS_PIN}: installed HF runtime RECORD SHA-256 mismatch")
-            })?;
+            records_pin = Some(
+                crate::runtime_packages::stage(venv, &staged, &pin)
+                    .with_context(|| {
+                        format!("{HF_RECORDS_PIN}: installed HF runtime RECORD SHA-256 mismatch")
+                    })?
+                    .context("insufficient disk for verified HF runtime")?,
+            );
             packages = Some(staged);
-            records_pin = Some(pin);
         }
         Ok(Self {
             helper,
@@ -270,32 +273,58 @@ impl Runtime {
     }
 }
 
-pub(crate) fn probe(kind: &str) -> Result<()> {
+pub(crate) fn probe(kind: &str) -> Result<Value> {
+    ensure!(
+        matches!(kind, "gguf" | "hf" | "quality"),
+        "invalid offline runtime kind"
+    );
     let folder = tempfile::tempdir_in(env::current_dir()?)?;
     let work = folder.path().join("work");
     fs::create_dir(&work)?;
-    if kind == "quality" {
-        return gguf_quality::probe(&work);
-    }
-    let runtime = Runtime::prepare(kind, &work)?;
+    let (field, digest) = match kind {
+        "quality" => ("llama_perplexity_sha256", gguf_quality::probe(&work)?),
+        "gguf" | "hf" => probe_inference(kind, &work)?,
+        _ => unreachable!(),
+    };
+    Ok(json!({
+        "schema_version": 1,
+        "kind": kind,
+        "engine_version": env!("CARGO_PKG_VERSION"),
+        "sandboxed": true,
+        "pins": { (field): digest },
+    }))
+}
+
+fn probe_inference(kind: &str, work: &Path) -> Result<(&'static str, String)> {
+    let runtime = Runtime::prepare(kind, work)?;
     let check = || -> Result<()> {
-        let mut command = runtime.command(&work, &[])?;
+        let mut command = runtime.command(work, &[])?;
         child_budget(&mut command, 1);
         let (out, _) = runtime.helper.capture_for(
             command.args(["--probe", kind]),
-            &work,
+            work,
             // The worker applies the configured whole-probe timeout,
             // including staging and interpreter launch.
             std::time::Duration::from_secs(if kind == "hf" { 600 } else { 20 }),
         )?;
-        ensure!(out == b"ready\n", "unexpected readiness receipt");
+        ensure!(out == b"ready\n", "unexpected runtime helper output");
         Ok(())
     };
     check().with_context(|| {
         format!(
             "{OFFLINE_SYSTEM_LIBRARIES} or {OFFLINE_PYTHON_STDLIB} cannot load the pinned runtime"
         )
-    })
+    })?;
+    if let Some(server) = runtime.server {
+        Ok(("llama_server_sha256", server.sha))
+    } else {
+        Ok((
+            "hf_records_sha256",
+            runtime
+                .records_pin
+                .context("missing verified HF RECORD pin")?,
+        ))
+    }
 }
 
 fn hf_generation_settings(max_new_tokens: u64) -> Value {

@@ -272,6 +272,8 @@ impl Config {
             Rpc::SuggestPaths(_) | Rpc::Stat(_) => SUGGEST_JSON_LIMIT,
             Rpc::TraceRead { .. } => trace::RESPONSE_CAP as u64 + 128,
             Rpc::DirectionModel(_) => 2048,
+            // The 4 KiB engine reply gains a worker envelope and expected pin.
+            Rpc::OfflineInferenceProbe { .. } => 8192,
             _ => LIMIT,
         };
         let value = decode_limited::<Value>(child.stdout.take().unwrap(), limit);

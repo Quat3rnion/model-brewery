@@ -449,9 +449,15 @@ pub struct Host {
     pub name: String,
     #[serde(default)]
     pub gguf_quality_required: bool,
+    #[serde(skip)]
+    pub(crate) hf_generate_enabled: bool,
     pub capabilities: BTreeMap<String, bool>,
+    #[serde(skip)]
+    pub(crate) pending_capabilities: BTreeSet<String>,
     pub component_cpu_only: bool,
     pub reasons: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub runtime_engine_versions: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub capability_reasons: BTreeMap<String, Reason>,
     pub baseline_sources: Vec<BaselineSource>,
@@ -518,6 +524,21 @@ pub(crate) fn offline_capability(kind: &str, indexed: bool) -> Option<&'static s
     } else {
         brewery_worker::runtime_eval::capability(kind)
     }
+}
+
+pub(crate) fn offline_route(job: &Job, envelope: &Envelope, host: &Host) -> Option<&'static str> {
+    let input = envelope.inputs.first()?;
+    let indexed = !envelope.scratch_pins.is_empty();
+    let capability = offline_capability(&input.kind, indexed)?;
+    (host.id == job.host
+        && input.host == host.id
+        && !host.scheduling_paused
+        && !host.denied_job_kinds.contains(&job.kind)
+        && (input.kind != "hf" || host.hf_generate_enabled)
+        && host.capabilities.get(brewery_worker::hy4::CAPABILITY) != Some(&true)
+        && host.capabilities.get(brewery_worker::hy4::ENCODE) != Some(&true)
+        && (!indexed || job.remote_editor.is_some() && host.remote_editor == job.remote_editor))
+        .then_some(capability)
 }
 
 impl Host {
@@ -801,6 +822,7 @@ impl Host {
             }
         }
         let gguf_quality_required = capabilities[brewery_worker::gguf_quality::JOB];
+        let hf_generate_enabled = capabilities[brewery_worker::runtime_eval::HF];
         for (capability, reason) in [
             (
                 GGUF_QUALITY_READY,
@@ -917,10 +939,13 @@ impl Host {
             id: id.into(),
             name,
             gguf_quality_required,
+            hf_generate_enabled,
             capabilities,
+            pending_capabilities: BTreeSet::new(),
             component_cpu_only,
             reasons,
             capability_reasons: BTreeMap::new(),
+            runtime_engine_versions: BTreeMap::new(),
             baseline_sources,
             benchmark_targets,
             benchmarks,
@@ -1201,22 +1226,8 @@ pub fn candidates<'a>(job: &Job, envelope: &Envelope, hosts: &'a [Host]) -> Vec<
         return hosts
             .iter()
             .filter(|host| {
-                let Some(input) = envelope.inputs.first() else {
-                    return false;
-                };
-                let indexed = !envelope.scratch_pins.is_empty();
-                let Some(cap) = offline_capability(&input.kind, indexed) else {
-                    return false;
-                };
-                host.id == job.host
-                    && input.host == host.id
-                    && !host.scheduling_paused
-                    && !host.denied_job_kinds.contains(&job.kind)
-                    && host.capabilities.get(cap) == Some(&true)
-                    && host.capabilities.get(brewery_worker::hy4::CAPABILITY) != Some(&true)
-                    && host.capabilities.get(brewery_worker::hy4::ENCODE) != Some(&true)
-                    && (!indexed
-                        || job.remote_editor.is_some() && host.remote_editor == job.remote_editor)
+                offline_route(job, envelope, host)
+                    .is_some_and(|capability| host.capabilities.get(capability) == Some(&true))
             })
             .collect();
     }

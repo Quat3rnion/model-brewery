@@ -28,7 +28,9 @@ fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(crate) fn stage(venv: &Path, destination: &Path, pin: &str) -> Result<()> {
+/// Stage the verified import closure and return its manifest digest, or
+/// `None` if the destination cannot meet the disk floor.
+pub(crate) fn stage(venv: &Path, destination: &Path, pin: &str) -> Result<Option<String>> {
     let site = venv.join("lib/python3.12/site-packages");
     ensure!(
         integrity::canonical(&site)?.is_dir(),
@@ -65,9 +67,9 @@ pub(crate) fn stage(venv: &Path, destination: &Path, pin: &str) -> Result<()> {
             records.insert(name, bytes);
         }
     }
+    let manifest_sha256 = format!("{:x}", Sha256::digest(serde_json::to_vec(&manifest)?));
     ensure!(
-        !records.is_empty()
-            && format!("{:x}", Sha256::digest(serde_json::to_vec(&manifest)?)) == pin,
+        !records.is_empty() && manifest_sha256 == pin,
         "runtime manifest does not match its pin"
     );
 
@@ -143,10 +145,9 @@ pub(crate) fn stage(venv: &Path, destination: &Path, pin: &str) -> Result<()> {
             }
         }
     }
-    ensure!(
-        converter::disk_preflight(destination, total)?["fits"] == true,
-        "insufficient disk for verified HF runtime"
-    );
+    if converter::disk_preflight(destination, total)?["fits"] != true {
+        return Ok(None);
+    }
     let mut buffer = [0; 128 << 10];
     for (path, (size, digest)) in members {
         let source = site.join(&path);
@@ -193,5 +194,5 @@ pub(crate) fn stage(venv: &Path, destination: &Path, pin: &str) -> Result<()> {
         fs::create_dir_all(&dir)?;
         fs::write(dir.join("RECORD"), data)?;
     }
-    Ok(())
+    Ok(Some(manifest_sha256))
 }

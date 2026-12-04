@@ -68,22 +68,35 @@ impl Policy {
 }
 
 pub(super) fn job_kinds(host: &Host) -> Vec<&'static str> {
+    jobs_with_offline(host, host.has_offline_inference())
+}
+
+pub(super) fn installed_jobs(host: &Host, offline_configured: bool) -> Vec<&'static str> {
+    jobs_with_offline(host, offline_configured)
+}
+
+fn jobs_with_offline(host: &Host, offline: bool) -> Vec<&'static str> {
     KINDS
         .iter()
         .copied()
         .filter(|kind| {
             !host.denied_job_kinds.contains(*kind)
                 && (host.capabilities.get(*kind) == Some(&true)
-                    || matches!(*kind, "generate" | "evaluate") && host.has_offline_inference())
+                    || matches!(*kind, "generate" | "evaluate") && offline)
         })
         .collect()
 }
 
-pub(super) fn validate_jobs(host: &Host, jobs: &[String]) -> Option<BTreeSet<String>> {
-    let installed = job_kinds(host);
+pub(super) fn validate_jobs(
+    installed: &[&str],
+    saved: &BTreeSet<String>,
+    jobs: &[String],
+) -> Option<BTreeSet<String>> {
     let mut disabled = BTreeSet::new();
     for kind in jobs {
-        if !installed.contains(&kind.as_str()) || !disabled.insert(kind.clone()) {
+        if !(installed.contains(&kind.as_str()) || saved.contains(kind))
+            || !disabled.insert(kind.clone())
+        {
             return None;
         }
     }

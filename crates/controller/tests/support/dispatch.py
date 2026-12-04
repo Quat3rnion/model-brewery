@@ -41,7 +41,20 @@ if sys.argv[1] == "qsa-probe":
         sys.exit(0)
     sys.exit(1)
 if sys.argv[1] == "offline-inference-probe":
-    print('{"ready":true}')
+    if sys.argv[3] == "hf":
+        delay = root / "hf-probe-delay"
+        if delay.exists():
+            deadline = time.monotonic() + float(delay.read_text())
+            while delay.exists() and time.monotonic() < deadline:
+                time.sleep(.01)
+    kind = sys.argv[3]
+    field = {"gguf": "llama_server_sha256", "hf": "hf_records_sha256",
+             "quality": "llama_perplexity_sha256"}[kind]
+    pin = "a" * 64
+    print(json.dumps({"ready": True, "expected_sha256": pin, "receipt": {
+        "schema_version": 1, "kind": kind, "engine_version": "1.2.3",
+        "sandboxed": True, "pins": {field: pin},
+    }}))
     sys.exit(0)
 if sys.argv[1] == "gguf-eligibility":
     request = json.load(sys.stdin)
