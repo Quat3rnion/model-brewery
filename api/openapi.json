@@ -504,15 +504,16 @@
       "post": {
         "operationId": "createScratch",
         "summary": "Copy a pinned revision into scratch",
-        "description": "Use a standalone SafeTensors Library ID or a scratch ID on an enabled local SafeTensors editor. This does not change the parent.",
+        "description": "Use a standalone SafeTensors Library ID or matching scratch ID on a local editor. An indexed HF Library or scratch ID queues a copy-on-write job on its enabled remote editor; supply the whole snapshot tree SHA-256 and poll for scratch_id. This does not change the parent.",
         "parameters": [{"$ref": "#/components/parameters/ScratchKey"}],
         "requestBody": {"required": true, "content": {"application/json": {"schema": {
           "type": "object", "additionalProperties": false, "required": ["parent_id", "parent_sha256"],
           "properties": {"parent_id": {"$ref": "#/components/schemas/Id"}, "parent_sha256": {"$ref": "#/components/schemas/ScratchHash"}}
         }}}},
         "responses": {
-          "200": {"$ref": "#/components/responses/ScratchRow"},
+          "200": {"description": "Idempotent replay: a standalone scratch revision or an indexed HF job ID.", "content": {"application/json": {"schema": {"anyOf": [{"$ref": "#/components/schemas/ScratchRevision"}, {"type":"object","required":["id"],"properties":{"id":{"$ref":"#/components/schemas/Id"}}}]}}}},
           "201": {"$ref": "#/components/responses/ScratchRow"},
+          "202": {"description": "Queued indexed HF scratch copy.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Job"}}}},
           "400": {"$ref": "#/components/responses/BadRequest"},
           "403": {"$ref": "#/components/responses/Forbidden"},
           "404": {"$ref": "#/components/responses/NotFound"},
@@ -698,7 +699,7 @@
       "post": {
         "operationId": "ablateScratchDirection",
         "summary": "Ablate a fitted or operator-imported direction in a new scratch child",
-        "description": "Use a version 2 direction. Imported directions require plain and a matching source digest. SafeTensors edits return a private scratch child with a reversible delta. A pinned standalone HGN Library parent or HGN scratch child queues a private CPU job on its source worker. For HGN, use plain, flat, alpha 1 and a direction for its pinned Library root. The job edits dense and routed residual writers together without changing stores. Poll the job to obtain scratch_id. HGN publication and embedding edits are not supported.",
+        "description": "Use a version 2 direction. Imports require plain and a matching source digest. Standalone SafeTensors returns a private child with a reversible delta. Indexed HF Qwen4 MoE queues an edit on the source editor, requires an operator import for the exact parent tree, and keeps a reversible delta. HGN queues an edit on its source worker and requires a direction for its Library root, plain, flat, and alpha 1. Poll queued jobs for scratch_id. Indexed HF and HGN scratch cannot be published. Embedding edits are not supported.",
         "parameters": [{"$ref": "#/components/parameters/ResourceId"}, {"$ref": "#/components/parameters/ScratchKey"}],
         "requestBody": {"required": true, "content": {"application/json": {"schema": {
           "type": "object", "additionalProperties": false,
@@ -715,12 +716,12 @@
           }
         }}}},
         "responses": {
-          "200": {"description": "Idempotent replay: the SafeTensors revision or the queued HGN job ID.", "content": {"application/json": {"schema": {"anyOf": [
+          "200": {"description": "Idempotent replay: a standalone SafeTensors revision or a queued job ID.", "content": {"application/json": {"schema": {"anyOf": [
             {"$ref": "#/components/schemas/ScratchRevision"},
             {"type": "object", "required": ["id"], "additionalProperties": false, "properties": {"id": {"$ref": "#/components/schemas/Id"}}}
           ]}}}},
           "201": {"$ref": "#/components/responses/ScratchRow"},
-          "202": {"description": "The queued private HGN edit job.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Job"}}}},
+          "202": {"description": "Queued private HGN or indexed HF edit.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Job"}}}},
           "400": {"$ref": "#/components/responses/BadRequest"},
           "403": {"$ref": "#/components/responses/Forbidden"},
           "404": {"$ref": "#/components/responses/NotFound"},
@@ -836,6 +837,25 @@
           "200": {"description": "Hashes and counts, not raw delta bytes.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ScratchDelta"}}}},
           "403": {"$ref": "#/components/responses/Forbidden"},
           "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      }
+    },
+    "/api/scratch/{id}/revert_indexed": {
+      "post": {
+        "operationId": "revertIndexedScratch",
+        "summary": "Restore the immediate parent tree into a new private indexed HF revision",
+        "parameters": [{"$ref": "#/components/parameters/ResourceId"}, {"$ref": "#/components/parameters/ScratchKey"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {
+          "type": "object", "additionalProperties": false, "required": ["sha256"],
+          "properties": {"sha256": {"$ref": "#/components/schemas/ScratchHash"}}
+        }}}},
+        "responses": {
+          "200": {"$ref": "#/components/responses/CreateReplay"},
+          "202": {"description": "Queued indexed HF restoration.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Job"}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "409": {"$ref": "#/components/responses/ScratchConflict"}
         }
       }
     },
@@ -1162,7 +1182,7 @@
       "post": {
         "operationId":"importDirection",
         "summary":"Import an external float32 unit vector for a pinned Library checkpoint",
-        "description":"Operator only. The source worker verifies the exact model hash, width, and layer count for standalone HGN v2, SafeTensors, or GGUF. The controller verifies the .npy digest and a finite unit norm within 1e-4. It records the configured operator, time, and manifest. No MCP tool imports directions.",
+        "description":"Operator only. The source worker verifies the exact file or indexed HF tree hash, width, and layer count. The controller verifies the .npy digest and a finite unit norm within 1e-4. It records the configured operator, time, and manifest. No MCP tool imports directions.",
         "security":[{"DirectionOperatorBearer":[]}],
         "requestBody":{"required":true,"content":{"multipart/form-data":{
           "schema":{"type":"object","additionalProperties":false,"required":["model_id","manifest","vector"],"properties":{
@@ -2524,7 +2544,7 @@
       "ScratchDelta": {
         "type": "object", "required": ["schema", "parent_sha256", "revision_sha256", "changed_tensors", "changed_bytes", "delta_bytes", "delta_sha256"],
         "properties": {
-          "schema": {"enum": ["brewery.weight-delta.v1", "brewery.hgn-edit-summary.v1"]}, "parent_sha256": {"$ref": "#/components/schemas/ScratchHash"},
+          "schema": {"enum": ["brewery.weight-delta.v1", "brewery.hgn-edit-summary.v1", "brewery.indexed-scratch-delta.v1"]}, "parent_sha256": {"$ref": "#/components/schemas/ScratchHash"},
           "revision_sha256": {"$ref": "#/components/schemas/ScratchHash"}, "changed_tensors": {"type": "integer", "minimum": 0},
           "changed_bytes": {"type": "integer", "minimum": 0, "description": "For HGN, total payload bytes of changed tensors."}, "delta_bytes": {"type": "integer", "minimum": 0, "description": "Zero for HGN; no reversible delta is stored."},
           "delta_sha256": {"$ref": "#/components/schemas/ScratchHash"}
@@ -2556,7 +2576,8 @@
           "schema": {"const": "brewery.scratch-provenance.v1"}, "parent_id": {"$ref": "#/components/schemas/Id"},
           "parent_sha256": {"$ref": "#/components/schemas/ScratchHash"}, "revision_id": {"$ref": "#/components/schemas/Id"},
           "revision_sha256": {"$ref": "#/components/schemas/ScratchHash"}, "worker": {"type": "string"},
-          "method": {"enum": ["copy", "direct", "compile_program", "linear", "task_arithmetic", "ties", "dare_linear", "dare_ties", "rome", "memit", "alphaedit", "prune", "ablate_direction", "heretic", "heretic_reproduce"]},
+          "method": {"enum": ["copy", "direct", "compile_program", "linear", "task_arithmetic", "ties", "dare_linear", "dare_ties", "rome", "memit", "alphaedit", "prune", "ablate_direction", "heretic", "heretic_reproduce", "revert"]},
+          "indexed_hf": {"type": "object", "description": "The pinned Library root, editor generation, and sorted parent and child file manifests."},
           "locate_edit": {"type": "object", "description": "Edit request, covariance digest, runtime library digests and optimization losses. CUDA receipts include backend and device in the nested provenance object."},
           "heretic": {"type": "object", "description": "Brewery Heretic journal: base and export digests, input and effective config, seed, selected trial index, optional scalar trial scores, offline prompt and asset digests, and runtime and lock digests.",
             "properties": {
@@ -2687,7 +2708,7 @@
       "ScratchRevision": {
         "type": "object", "required": ["id", "kind", "state", "sha256", "qualification", "library_model_id", "provenance", "delta"],
         "properties": {
-          "id": {"$ref": "#/components/schemas/Id"}, "kind": {"enum": ["scratch", "scratch_hgn", "compiled_program"]},
+          "id": {"$ref": "#/components/schemas/Id"}, "kind": {"enum": ["scratch", "scratch_hgn", "scratch_indexed_hf", "compiled_program"]},
           "state": {"enum": ["scratch", "publish_requested", "approved", "discarded"]},
           "sha256": {"$ref": "#/components/schemas/ScratchHash"}, "qualification": {"const": "not release-qualified"},
           "library_model_id": {"anyOf": [{"$ref": "#/components/schemas/Id"}, {"type": "null"}]},
@@ -3069,14 +3090,14 @@
         "x-brewery-max-utf8-bytes": 4096,
         "description": "Absolute worker path, at most 4096 UTF-8 bytes, without '..' segments or control characters. Registration also requires a filename component."
       },
-      "ModelKind": {"type": "string", "enum": ["gguf", "hf", "safetensors", "hgn", "hgn-archive", "brewery-bundle", "hgn-v2", "ht43", "gsm8k-baseline", "gsm8k-predictions", "gsm8k-evaluation", "assets", "imatrix", "ngram", "vision", "mtp", "weight-calibration"], "description": "hgn-archive is a structural native HGN archive, not an inference input."},
+      "ModelKind": {"type": "string", "enum": ["gguf", "hf", "safetensors", "hgn", "hgn-archive", "brewery-bundle", "hgn-v2", "ht43", "gsm8k-baseline", "gsm8k-predictions", "gsm8k-evaluation", "assets", "imatrix", "ngram", "vision", "mtp", "weight-calibration", "qsa-corpus", "qsa-indexer"], "description": "hgn-archive is a structural native HGN archive. qsa-corpus is a training or held-out corpus. qsa-indexer contains trained indexer weights only. These kinds are not inference models."},
       "NewModel": {
         "type": "object", "required": ["host", "path", "kind"], "additionalProperties": false,
         "properties": {
           "name": {"description": "If null or omitted, use the path's filename.", "anyOf": [{"$ref": "#/components/schemas/Name"}, {"type": "null"}]},
           "host": {"$ref": "#/components/schemas/HostId"},
           "path": {"$ref": "#/components/schemas/AbsoluteWorkerPath", "pattern": "/(?!\\.(?:/|$))[^/]+(?:/+\\.)*/*$"},
-          "kind": {"anyOf": [{"$ref": "#/components/schemas/ModelKind"}, {"const": "bf16-checkpoint"}], "not": {"const": "hgn-archive"}}
+          "kind": {"anyOf": [{"$ref": "#/components/schemas/ModelKind"}, {"const": "bf16-checkpoint"}], "not": {"enum": ["hgn-archive", "qsa-indexer"]}}
         }
       },
       "Model": {
@@ -3088,7 +3109,16 @@
           "bytes": {"type": "integer", "minimum": 0, "description": "Size in bytes from the same receipt, or from the worker's file check if no receipt is available."},
           "available": {"type": ["boolean", "null"], "description": "Cached path availability on the owning worker. False means the worker is disabled or not configured, or the path is missing or outside its allowed model roots. Null means the controller has no current answer, including when the ordinary worker cannot check access on a separate weight editor. Availability does not verify the current file hash."},
           "reason": {"type": "string", "description": "Why availability is unknown or false."},
-          "job_id": {"$ref": "#/components/schemas/Id", "description": "Job that produced the registered output."}
+          "job_id": {"$ref": "#/components/schemas/Id", "description": "Job that produced the registered output."},
+          "qsa_provenance": {
+            "description": "Present only on a managed QSA indexer. The teacher digest identifies the verified HF file manifest, not just its config.",
+            "type": "object", "additionalProperties": false, "required": ["training_job_id", "teacher_model_id", "teacher_sha256"],
+            "properties": {
+              "training_job_id": {"$ref": "#/components/schemas/Id"},
+              "teacher_model_id": {"$ref": "#/components/schemas/Id"},
+              "teacher_sha256": {"$ref": "#/components/schemas/Sha256"}
+            }
+          }
         }
       },
       "NewPrompt": {
@@ -3120,7 +3150,7 @@
           "truncated": {"type": "boolean"}
         }
       },
-      "JobKind": {"type": "string", "enum": ["compare", "trace", "inspect", "plan", "convert", "verify", "generate", "evaluate", "baseline", "benchmark", "transfer", "transfer_preview", "cache_cleanup", "hf_download", "weight_inspect", "weight_propose", "weight_tune", "weight_apply", "exl3_layer", "sensitivity", "circuit", "quantization_damage", "behavior_direction"]},
+      "JobKind": {"type": "string", "enum": ["compare", "trace", "inspect", "plan", "convert", "verify", "generate", "evaluate", "baseline", "benchmark", "transfer", "transfer_preview", "cache_cleanup", "hf_download", "weight_inspect", "weight_propose", "weight_tune", "weight_apply", "exl3_layer", "sensitivity", "circuit", "quantization_damage", "behavior_direction", "qsa_train"]},
       "JobState": {"type": "string", "enum": ["queued", "running", "succeeded", "failed", "cancelled"]},
       "CapabilityMap": {
         "type": "object", "description": "Map from each known job kind to its availability.",
@@ -3222,7 +3252,7 @@
         "type": "object",
         "required": ["id", "kind", "host", "pool_slot", "state", "progress", "input_ids", "options", "cancel_requested", "has_result", "created_at", "updated_at"],
         "properties": {
-          "id": {"$ref": "#/components/schemas/Id"}, "kind": {"anyOf":[{"$ref":"#/components/schemas/JobKind"},{"enum":["scratch_gguf", "scratch_checks", "scratch_locate_edit", "scratch_hgn_ablation", "scratch_hgn_checks", "weight_spectra", "search_ablation", "screen_ablation", "screen_hgn_ablation", "heretic", "heretic_reproduce", "imported_direction"]}]},
+          "id": {"$ref": "#/components/schemas/Id"}, "kind": {"anyOf":[{"$ref":"#/components/schemas/JobKind"},{"enum":["scratch_gguf", "scratch_checks", "scratch_locate_edit", "scratch_hgn_ablation", "scratch_hgn_checks", "scratch_indexed_hf", "weight_spectra", "search_ablation", "screen_ablation", "screen_hgn_ablation", "heretic", "heretic_reproduce", "imported_direction"]}]},
           "host": {"anyOf": [{"$ref": "#/components/schemas/HostId"}, {"const": "auto"}], "description": "Concrete worker ID, or auto before assignment of a pool conversion."},
           "requested_host": {"const": "auto", "description": "Present if auto conversion routing was requested."},
           "pool_slot": {"type": "boolean"}, "state": {"$ref": "#/components/schemas/JobState"}, "progress": {"type": "string"},
@@ -3297,7 +3327,8 @@
           {"$ref": "#/components/schemas/Exl3LayerJob"}, {"$ref": "#/components/schemas/TraceJob"},
           {"$ref": "#/components/schemas/SensitivityJob"}, {"$ref": "#/components/schemas/CircuitJob"},
           {"$ref": "#/components/schemas/QuantizationDamageJob"},
-          {"$ref": "#/components/schemas/BehaviorDirectionJob"}
+          {"$ref": "#/components/schemas/BehaviorDirectionJob"},
+          {"$ref": "#/components/schemas/QsaTrainJob"}
         ],
         "discriminator": {
           "propertyName": "kind",
@@ -3312,7 +3343,8 @@
             "exl3_layer": "#/components/schemas/Exl3LayerJob", "trace": "#/components/schemas/TraceJob",
             "sensitivity": "#/components/schemas/SensitivityJob", "circuit": "#/components/schemas/CircuitJob",
             "quantization_damage": "#/components/schemas/QuantizationDamageJob",
-            "behavior_direction": "#/components/schemas/BehaviorDirectionJob"
+            "behavior_direction": "#/components/schemas/BehaviorDirectionJob",
+            "qsa_train": "#/components/schemas/QsaTrainJob"
           }
         }
       },
@@ -4618,6 +4650,25 @@
         "required": ["options"],
         "properties": {"kind": {"const": "hf_download"}, "input_ids": {"maxItems": 0}, "options": {"$ref": "#/components/schemas/HfDownloadOptions"}}
       },
+      "QsaTrainJob": {
+        "description": "Train Qwen QSA indexers offline. In order, provide one registered hf teacher, one qsa-corpus for training and a separate qsa-corpus for held-out evaluation. All inputs must be on the same worker. Omit host to use that worker. Requires a ready QSA GPU runtime; no transfer, prompt, conversion or application.",
+        "allOf": [{"$ref": "#/components/schemas/JobRequestFields"}, {"$ref": "#/components/schemas/DefaultInputHost"}, {"$ref": "#/components/schemas/NoPrompt"}],
+        "required": ["input_ids", "options"],
+        "properties": {
+          "kind": {"const": "qsa_train"},
+          "input_ids": {"minItems": 3, "maxItems": 3, "uniqueItems": true},
+          "options": {"$ref": "#/components/schemas/QsaTrainOptions"}
+        }
+      },
+      "QsaTrainOptions": {
+        "type": "object", "additionalProperties": false, "required": ["steps", "seq_len", "seed", "lr"],
+        "properties": {
+          "steps": {"type":"integer","minimum":1,"maximum":10000},
+          "seq_len": {"type":"integer","minimum":8,"maximum":16384},
+          "seed": {"type":"integer","minimum":0,"maximum":4294967295},
+          "lr": {"type":"number","exclusiveMinimum":0,"maximum":1}
+        }
+      },
       "HfRepoId": {
         "type": "string", "maxLength": 193,
         "pattern": "^(?:(?![^/]*(?:\\.\\.|--))(?![^/]*(?:\\.git|[-.])(?:/|$))[A-Za-z0-9][A-Za-z0-9._-]{0,95}/)?(?![^/]*(?:\\.\\.|--))(?![^/]*(?:\\.git|[-.])$)[A-Za-z0-9][A-Za-z0-9._-]{0,95}(?![\\s\\S])",
@@ -4877,7 +4928,7 @@
         }
       },
       "JobResult": {
-        "description": "Worker result. Weight apply and Hugging Face download check output identity and register a Library model only on verified success. A job result is not a release verdict.",
+        "description": "Worker result. Weight apply, QSA training and Hugging Face download register a Library model only on verified success. A job result is not a release verdict.",
         "oneOf": [
           {"$ref": "#/components/schemas/CompareResult"},
           {"$ref": "#/components/schemas/ConversionResult"},
@@ -4896,13 +4947,14 @@
           {"$ref": "#/components/schemas/ImportedDirectionResult"},
           {"$ref": "#/components/schemas/AblationSearchResult"},
           {"$ref": "#/components/schemas/HgnScreenResult"},
+          {"$ref": "#/components/schemas/QsaTrainResult"},
           {"type": "object", "not": {"anyOf": [
             {"$ref": "#/components/schemas/CompareResult"}, {"$ref": "#/components/schemas/ConversionResult"},
             {"$ref": "#/components/schemas/GenerateResult"}, {"$ref": "#/components/schemas/Gsm8kResult"},
             {"$ref": "#/components/schemas/BenchmarkResult"}, {"$ref": "#/components/schemas/TransferResult"},
              {"$ref": "#/components/schemas/CacheCleanupResult"}, {"$ref": "#/components/schemas/WeightApplyResult"},
              {"$ref": "#/components/schemas/ImportedDirectionResult"},
-             {"required": ["kind"], "properties": {"kind": {"enum": ["hf_download", "exl3_layer", "trace", "weight_spectra", "quantization_damage", "screen_hgn_ablation"]}}}
+             {"required": ["kind"], "properties": {"kind": {"enum": ["hf_download", "exl3_layer", "trace", "weight_spectra", "quantization_damage", "screen_hgn_ablation", "qsa_train"]}}}
           ]}}
         ]
       },
@@ -5000,7 +5052,7 @@
         "properties":{
           "kind":{"const":"behavior_direction"},"schema_version":{"const":2},"release_qualified":{"const":false},
           "origin":{"const":"imported"},"model_id":{"$ref":"#/components/schemas/Id"},"model_sha256":{"$ref":"#/components/schemas/Sha256"},
-          "runtime":{"enum":["hgn_cpu","safetensors","gguf"]},"position":{"type":["integer","null"]},
+          "runtime":{"enum":["hgn_cpu","safetensors","gguf","hf"]},"position":{"type":["integer","null"]},
           "import":{"$ref":"#/components/schemas/DirectionImportProvenance"},
           "fit":{"type":"object","additionalProperties":false,"required":["role","train_pairs","held_out_pairs","selected_layer","layers"],"properties":{
             "role":{"const":"l_out"},"train_pairs":{"const":0},"held_out_pairs":{"const":0},
@@ -5060,6 +5112,48 @@
           "executable_sha256":{"$ref":"#/components/schemas/Sha256"},"bytes":{"$ref":"#/components/schemas/ByteCount"},
           "prompts":{"type":"array","minItems":1,"maxItems":4,"items":{"$ref":"#/components/schemas/TraceExport"}}
         }
+      },
+      "QsaTrainResult": {
+        "description": "Verified training output. Verification covers identity and output structure, not model quality, conversion or runtime inference.",
+        "type": "object", "additionalProperties": false,
+        "required": ["kind", "host", "teacher", "inputs", "verified", "release_qualified", "artifact", "metrics_file", "metrics", "library_model_id"],
+        "properties": {
+          "kind": {"const": "qsa_train"}, "host": {"$ref": "#/components/schemas/HostId"},
+          "verified": {"const": true}, "release_qualified": {"const": false},
+          "teacher": {
+            "type": "object", "additionalProperties": false, "required": ["id", "sha256"],
+            "properties": {"id": {"$ref": "#/components/schemas/Id"}, "sha256": {"$ref": "#/components/schemas/Sha256"}}
+          },
+          "inputs": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "object"}},
+          "artifact": {"allOf": [{"$ref": "#/components/schemas/Artifact"}], "properties": {"kind": {"const": "qsa-indexer"}}},
+          "metrics_file": {"allOf": [{"$ref": "#/components/schemas/Artifact"}], "properties": {"kind": {"const": "json"}}},
+          "metrics": {
+            "type": "object",
+            "required": ["status", "steps", "seq_len", "seed", "lr", "before", "after", "train_loss", "heldout_loss", "indexer_update_l2", "source_config_sha256", "train_data_sha256", "eval_data_sha256", "full_attention_layers", "budget"],
+            "properties": {
+              "status": {"const": "passed"},
+              "before": {"$ref": "#/components/schemas/QsaHeldoutMetrics"}, "after": {"$ref": "#/components/schemas/QsaHeldoutMetrics"},
+              "train_loss": {"type": "number"}, "heldout_loss": {"type": "number"},
+              "indexer_update_l2": {"type": "number", "exclusiveMinimum": 0},
+              "budget": {"const": 2048},
+              "full_attention_layers": {"const": [3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51, 55, 59, 63]},
+              "source_config_sha256": {"$ref": "#/components/schemas/Sha256"}, "train_data_sha256": {"$ref": "#/components/schemas/Sha256"}, "eval_data_sha256": {"$ref": "#/components/schemas/Sha256"}
+            }
+          },
+          "library_model_id": {"$ref": "#/components/schemas/Id"}
+        }
+      },
+      "QsaHeldoutMetrics": {
+        "type": "object", "required": ["capture", "kl", "queries", "capture_queries"],
+        "properties": {
+          "capture": {"type": ["number", "null"], "minimum": 0, "maximum": 1}, "kl": {"type": "number"},
+          "queries": {"type": "integer", "minimum": 80, "multipleOf": 16, "description": "Scoreable queries summed across the 16 full-attention layers."},
+          "capture_unavailable_reason": {"const": "No held-out query has more fully observed blocks than the capture budget."},
+          "capture_queries": {"type": "integer", "minimum": 0, "multipleOf": 16, "description": "Scoreable queries whose visible block count exceeds the indexer budget, summed across all 16 layers. The count is zero for sequence lengths at most 2051."}
+        },
+        "if": {"properties": {"capture_queries": {"const": 0}}},
+        "then": {"required": ["capture_unavailable_reason"], "properties": {"capture": {"type": "null"}}},
+        "else": {"not": {"required": ["capture_unavailable_reason"]}, "properties": {"capture": {"type": "number"}}}
       },
       "Exl3LayerResult": {
         "type": "object", "required": ["kind", "host", "source_sha256", "source_format", "verified", "release_qualified", "artifact", "report"],

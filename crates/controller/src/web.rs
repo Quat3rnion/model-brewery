@@ -567,7 +567,9 @@ async fn add_model(
     }
     let model = request.validate().map_err(ApiError::bad)?;
     let path = std::path::Path::new(&model.path);
-    if brewery_worker::hgn_edit::private_path(path) {
+    if brewery_worker::hgn_edit::private_path(path)
+        || brewery_worker::weight_source::scratch::indexed::private_path(path)
+    {
         return Err(ApiError::bad(
             "private scratch job output cannot enter the Library",
         ));

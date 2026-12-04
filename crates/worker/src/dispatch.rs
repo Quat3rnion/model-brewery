@@ -315,11 +315,13 @@ impl InitialRelaySlots {
 fn stage(cfg: &Config, action: &str, dest: &str, id: &str, job: Job) -> Wire<Reply> {
     if matches!(
         job.kind.as_str(),
-        brewery_worker::hgn_edit::JOB | brewery_worker::hgn_checks::JOB
+        brewery_worker::hgn_edit::JOB
+            | brewery_worker::hgn_checks::JOB
+            | brewery_worker::weight_source::scratch::indexed::JOB
     ) {
         ensure_wire(
             action == "start" && job.inputs.len() == 1 && job.inputs[0].host == dest,
-            "private HGN jobs require a same-host direct input",
+            "private scratch jobs require a same-host direct input",
         )?;
     }
     if action == "cleanup" {
@@ -565,6 +567,7 @@ fn config(dest: &str) -> Wire<Config> {
 fn run() -> Wire<Value> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
+        [action, dest] if action == "qsa-probe" => config(dest)?.rpc(dest, Rpc::QsaProbe),
         [action, dest] if action == "suggest-paths" => {
             let cfg = config(dest)?;
             let request: SuggestRequest =

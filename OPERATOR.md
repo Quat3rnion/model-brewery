@@ -12,8 +12,9 @@ The workbench does these tasks:
   the bf16-to-hgn converter.
 - Verify the output, generate text, and score the pinned GSM8K protocol.
 - Move verified model bundles between hosts.
+- Train QSA indexers from a local Qwen3.8-27B checkpoint on a configured GPU worker.
 
-HGN tracing, dataset preparation, and fine-tuning are not in v1.
+HGN tracing, dataset preparation, and base-model fine-tuning are not in v1.
 
 > **Release status: not qualified.** The workbench runs, but native trace parity,
 > full-size conversion, and model quality have not passed the release gates.
@@ -1174,6 +1175,110 @@ enter an absolute path. The worker checks it when a job uses it.
 6. Read the result. `GET /api/jobs/{id}` returns the full result and the
    controller event log.
 
+### QSA indexer training
+
+This optional offline job trains new QSA indexer weights from a frozen local
+Qwen3.8-27B teacher. It does not change the teacher weights.
+
+In **Library**, register the training and held-out text files as QSA corpora
+on the teacher's worker. Choose **Train QSA indexer** on the teacher, select
+the two corpora, and set the training options. Only **Queue training** starts
+the job. Open the job to compare held-out capture before and after training.
+After a successful run, follow **Select trained indexer in checkpoint
+components** to see the indexer in the existing picker. Selecting it does
+not apply it to a model or start a conversion.
+
+Use a regular GPU worker with direct source roots. Install its worker and
+engine from the same release as the controller. Keep the Python environment,
+trainer, and `resource-queue` outside the worker `root` and `source_roots`.
+Configure the worker:
+
+```json
+{
+  "qsa_training": {
+    "python": "/absolute/venv/bin/python",
+    "trainer": "/absolute/release/bin/qsa_train.py",
+    "gpu_queue": "/absolute/resource-queue"
+  }
+}
+```
+
+For a direct dispatch host, set `capabilities.qsa_train` to `true`. For an
+already enrolled SSH worker, add its existing ID to the controller dispatch
+JSON's top-level `qsa_ssh_hosts` array, beside `hosts`. For example, set
+`"qsa_ssh_hosts": ["worker-id"]`. Do not add a duplicate host definition or a
+Settings toggle. If `qsa_ssh_hosts` is omitted or empty, the controller does
+not probe enrolled workers for QSA.
+
+At startup, the controller probes only opted-in hosts. Each startup probe
+reserves the shared GPU through the configured `gpu_queue`. If startup
+reservation or the probe fails, the controller leaves QSA unavailable for that
+run. Correct the cause. Restart the controller to retry the startup probe.
+During training, the engine repeats the probe inside the job's existing GPU
+reservation. It does not request another reservation. The probe checks small
+GPU operations. It does not load the teacher or test its memory fit.
+
+Install Python 3.11 or later and a CUDA or ROCm PyTorch build, version 2.6 or
+later. Do not use a CPU-only PyTorch build. Install the other packages from
+`tools/qsa_train_requirements.txt`: `transformers==5.22.1`,
+`accelerate==1.16.0`, `safetensors==0.8.0`, and `pillow==13.0.0`. The engine
+sets `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`, and
+`HF_DATASETS_OFFLINE=1`. The job does not download the teacher, corpora, or
+packages. Follow
+[INSTALL.md](INSTALL.md#stage-the-optional-qsa-trainer-on-a-gpu-worker) to
+stage the runtime.
+
+Stage the full local SafeTensors snapshot `Qwen/Qwen3.8-27B` at commit
+`1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0`. Register its directory as `hf`.
+The worker binds the resolved files by their full manifest digest. The
+GPU job enforces the Qwen3.8-27B text architecture. The result binds
+`config.json` by SHA-256. The code does not check the Hugging Face revision
+string.
+
+Use separate regular UTF-8 text files for training and held-out evaluation.
+Put one sample on each nonblank line. The trainer tokenizes each line as-is
+and adds an EOS token. Register each file as `qsa-corpus` on the teacher's
+worker. Keep each file at or below 64 MiB. The files must have different
+bytes. The trainer also rejects identical packed token sequences shared
+between the two files. This check does not detect paraphrases or overlap
+at different token offsets. Keep the full teacher on the GPUs. The trainer needs at least 50 GiB
+of aggregate free GPU memory after a 3 GiB reserve on each GPU. CPU and disk
+offload are not supported.
+
+Submit `POST /api/jobs` with the teacher, training, and held-out IDs in this
+order. Set all four required options. Omit `host` to use the input host, or
+set it to that same worker. Do not send a prompt.
+
+```json
+{
+  "kind": "qsa_train",
+  "input_ids": ["<teacher-id>", "<train-id>", "<held-out-id>"],
+  "options": {"steps": 100, "seq_len": 4096, "seed": 42, "lr": 0.001}
+}
+```
+
+`steps` must be from 1 to 10000. `seq_len` must be from 8 to 16384 and must
+not exceed the teacher context length. `seed` must be from 0 to 4294967295.
+`lr` must be greater than 0 and at most 1. All inputs must use the same
+worker. The worker does not transfer them.
+
+The trainer writes `qsa-indexers.safetensors` and `metrics.json`. After the
+worker verifies both files, the controller registers a Library model of kind
+`qsa-indexer` and returns its ID as `library_model_id`. This kind contains
+indexer weights only. It is not an inference model and is not accepted by
+`convert` or `generate`.
+
+Metrics report held-out KL and competitive-query capture. The capture budget
+is fixed at 2048 tokens. A packed held-out sequence needs at least 2052
+tokens to produce one competitive query. If `capture_queries` is zero,
+`capture` is `null`; no capture measurement exists. This is not a capture
+score of zero.
+
+The regression test uses a tiny CPU Qwen fixture. No Qwen3.8-27B GPU run has
+been completed. A `passed` result validates the job receipt and files; it
+does not prove application support, model quality, speed, or release
+qualification.
+
 For jobs that the workbench can submit, open the job's view and enter the
 inputs again. To repeat a failed `hf_download` on a named remote worker,
 submit it through `POST /api/jobs` with the same `host`. The Library form
@@ -1644,13 +1749,14 @@ pairing remain pending.
 ### Job kinds
 
 `transfer`, `transfer_preview`, `cache_cleanup`, `compare`, `inspect`,
-`plan`, `convert`, `verify`, `generate`, `evaluate`, `baseline`, `benchmark`.
+`plan`, `convert`, `verify`, `generate`, `evaluate`, `baseline`, `benchmark`,
+`qsa_train`.
 
 ### Model kinds
 
 `gguf`, `hf` (alias `bf16-checkpoint`), `hgn`, `brewery-bundle`, `hgn-v2`,
 `ht43`, `gsm8k-baseline`, `gsm8k-evaluation`, `gsm8k-predictions`, `assets`, `imatrix`, `ngram`,
-`vision`, `mtp`.
+`vision`, `mtp`, `qsa-corpus`, `qsa-indexer`.
 
 ### Job rules
 
@@ -1956,7 +2062,7 @@ controller account (mode `0600`). Put `{"operator":"your-name","token":"..."}`
 in that file. Use a random 64-character lowercase hex token. Restart the
 controller. Keep the file and token out of agent tools, uploads, and logs.
 
-Register a standalone HGN v2, SafeTensors, or GGUF checkpoint in the Library
+Register an indexed HF or standalone HGN v2, SafeTensors, or GGUF checkpoint in the Library
 on the source worker. Use a worker and dispatcher that support direction
 inspection. Export one 1-D float32 array with NumPy, for example with
 `numpy.save("direction.npy", vector, allow_pickle=False)`. Use the target
@@ -1978,7 +2084,8 @@ Create `manifest.json` with these fields (the digests below are examples):
 
 `layer` is zero-based. `position` is an optional signed token position for
 provenance only. Omit it if there is no single position. Use the lowercase
-SHA-256 of the exact checkpoint file and of the full `.npy` file. The note
+SHA-256 of the exact checkpoint file (the full tree for indexed HF) and the
+full `.npy` file. The note
 must not be blank. Use at most 2048 UTF-8 bytes. Agents can read it, so do
 not include secrets.
 
@@ -1993,6 +2100,11 @@ curl --fail-with-body --header @operator-header.txt \
   "$BREWERY_URL/api/admin/directions/import"
 ```
 
+For the loopback controller, `tools/brewery-import-direction` reads the
+bearer from the private file and prints only the new direction ID and
+version. Set `BREWERY_DIRECTION_OPERATOR_FILE` to the file path, then run
+`tools/brewery-import-direction MODEL_ID manifest.json direction.npy`.
+
 The source worker verifies the model hash, hidden width, and layer count.
 The controller returns `201` with an immutable version 2 artifact ID.
 `list_directions` (or `GET /api/directions`) lists the latest 200 IDs without
@@ -2004,7 +2116,8 @@ vector. Only the REST operator client can import it.
 
 Use `ablate_direction` with the returned ID, version 2, the manifest layer,
 and the `plain` variant. HGN uses the pinned Library root. SafeTensors must
-match the exact parent bytes. For a SafeTensors edit that uses a GGUF
+match the exact parent bytes, or the exact parent tree for indexed HF.
+For a SafeTensors edit that uses a GGUF
 direction, the scratch parent's private GGUF must match the uploaded GGUF pin.
 This does not add direct editing of standalone GGUF files. The import has no
 negative-class mean. It cannot be used for `search_ablation` or as a trace
@@ -2835,6 +2948,39 @@ small part of the sycophancy signal. Neither A3 nor A5 found significant
 paired flips. Stock slop was too rare to measure a reliable reduction.
 Heretic `noslop` did not show a measurable reduction either. These
 experiments are not release-qualified.
+
+### Indexed HF Qwen4 MoE scratch
+
+Register the directory as `hf`. Set up the remote SafeTensors editor on its
+worker with the model directory approved. Use `create_scratch` with the
+Library ID and the tree SHA-256. Poll the job and read its `scratch_id`.
+The worker checks that `weight_map` names every tensor exactly once and maps
+each tensor to its actual shard.
+
+To calculate the pin, use the regular files in the upstream commit. Sort their
+UTF-8 relative paths by byte value. For each file, append this record:
+`path NUL decimal-byte-count NUL lowercase-sha256 LF`. Hash all records with
+SHA-256. Include nested assets. The worker skips only the root
+`__pycache__/` and `.cache/huggingface/` directories. Do not include other
+files or symbolic links.
+
+Import a v2 direction for the exact tree. Call `ablate_direction` with the
+same tree hash and `plain`. The worker applies the layer kernel and alpha to
+the BF16 attention output, shared expert down projection, and fused expert
+down projection. It edits each fused expert independently along the hidden
+output axis. To select the first MTP layer, use the decoder layer count as
+its target index. The editor does not change embeddings.
+
+The worker reflinks or hardlinks unchanged files. The source and worker
+storage must support this. Keep the Library source immutable. Scratch
+provenance gives the parent and child file manifests. To restore the
+immediate parent, send `POST /api/scratch/{id}/revert_indexed` with the child's
+`sha256`. Poll for the new revision and compare its tree SHA-256 with the
+parent pin. Restore does not change the child.
+
+Indexed HF stays private. Brewery does not convert, check, or publish this
+scratch format. Discard hides the revision in the controller and retains the
+worker files for audit.
 
 ### Review and approve
 

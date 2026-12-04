@@ -41,7 +41,7 @@ export type Workflow =
   | 'managed_conversion' | 'component_conversion' | 'custom_profile_conversion'
   | 'pool_conversion' | 'pool_component_conversion' | 'pool_custom_profile_conversion'
   | 'gguf_output' | 'compare' | 'generate' | 'baseline' | 'evaluate' | 'benchmark'
-  | 'register_manual' | 'transfer' | 'transfer_preview';
+  | 'register_manual' | 'transfer' | 'transfer_preview' | 'qsa_train';
 
 export type GgufSourceKind = 'gguf' | 'hf' | 'safetensors';
 
@@ -87,6 +87,7 @@ export interface Model {
   reason?: string;
   /** Job that produced this entry, when the controller registered an output. */
   job_id?: string;
+  qsa_provenance?: { training_job_id: string; teacher_model_id: string; teacher_sha256: string };
   [extra: string]: unknown;
 }
 

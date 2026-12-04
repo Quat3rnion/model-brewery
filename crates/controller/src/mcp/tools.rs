@@ -209,7 +209,10 @@ impl Server {
                     "Save trace rules from a Brewery-fitted direction version. Project out its activation component or subtract a scaled unit vector. Pass the saved ID and version to start_trace."
                 }
                 "ablate_direction" => {
-                    "Apply a fitted or operator-imported version 2 direction to the exact parent hash. For imports use plain (there is no negative-class mean). For SafeTensors, convert the private child to GGUF before checks. For HGN, use a pinned Library or scratch ID, a direction for its Library root, plain variant, flat kernel, and alpha 1. Poll get_job for scratch_id and get_scratch for native-store metrics. HGN scratch cannot be published."
+                    "Apply a version 2 direction to the exact parent hash. Use plain for operator imports. Indexed HF Qwen4 MoE requires an import for the exact HF tree; it queues an edit on the source editor. For HGN, use a direction for the pinned Library root, plain, flat, and alpha 1. Poll queued jobs for scratch_id. Indexed HF and HGN cannot be published."
+                }
+                "create_scratch" => {
+                    "Copy a pinned standalone SafeTensors checkpoint on a local editor. For indexed HF on an enabled remote editor, pass the exact tree SHA-256 and poll the returned job for scratch_id. Neither form changes the parent."
                 }
                 "apply_edit" => {
                     "Apply selected tensor operations to a private SafeTensors scratch child. For native HGN projection, use ablate_direction."

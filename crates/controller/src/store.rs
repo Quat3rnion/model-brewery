@@ -160,13 +160,14 @@ impl Store {
                   OR json_extract(j.body,'$.kind') = 'search_ablation')
              AND (?2 IS NULL OR json_extract(j.body,'$.kind') = ?2)
              AND (EXISTS(SELECT 1 FROM json_each(j.body,'$.input_ids') WHERE value = ?1)
-                  OR (json_extract(j.body,'$.kind') = ?4
+                  OR (json_extract(j.body,'$.kind') IN (?4, ?5)
                       AND json_extract(j.envelope,'$.options.parent') = ?1)))",
             params![
                 id,
                 kind,
                 brewery_worker::weight_spectra::JOB,
-                brewery_worker::hgn_edit::JOB
+                brewery_worker::hgn_edit::JOB,
+                brewery_worker::weight_source::scratch::indexed::JOB
             ],
             |row| row.get(0),
         )?)
@@ -1048,6 +1049,9 @@ impl Store {
                     result.as_ref().unwrap_or(&Value::Null),
                 )
                 .map(Some)
+            } else if job.kind == brewery_worker::weight_source::scratch::indexed::JOB {
+                crate::scratch::indexed::finish(self, job, result.as_ref().unwrap_or(&Value::Null))
+                    .map(Some)
             } else if job.kind == brewery_worker::locate_edit::JOB {
                 crate::scratch::locate::finish(self, job, result.as_ref().unwrap_or(&Value::Null))
                     .map(|(revision, safe_result, guard)| {
@@ -1222,6 +1226,30 @@ impl Store {
                 job.has_result = false;
             }
             checked
+        } else if job.kind == brewery_worker::qsa::JOB && job.state == State::Succeeded {
+            let envelope = self.envelope(&job.id)?;
+            match crate::qsa::verified_artifact(
+                job,
+                &envelope,
+                result.as_ref().unwrap_or(&Value::Null),
+            ) {
+                Ok(model) if !job.cancel_requested => {
+                    result.as_mut().expect("validated receipt")["library_model_id"] = json!(model.id);
+                    Some(model)
+                }
+                outcome => {
+                    job.state = if job.cancel_requested {
+                        State::Cancelled
+                    } else {
+                        State::Failed
+                    };
+                    job.progress = "QSA indexer was not registered".into();
+                    job.error = outcome.err();
+                    job.has_result = false;
+                    result = None;
+                    None
+                }
+            }
         } else if job.kind == "weight_apply" && job.state == State::Succeeded {
             let envelope = self.envelope(&job.id)?;
             match crate::weights::verified_artifact(
@@ -1255,7 +1283,13 @@ impl Store {
         }
         let tx = self.conn.transaction()?;
         if let Some(row) = scratch {
-            if scratch_guard.is_some() || job.kind == brewery_worker::hgn_edit::JOB {
+            if scratch_guard.is_some()
+                || matches!(
+                    job.kind.as_str(),
+                    brewery_worker::hgn_edit::JOB
+                        | brewery_worker::weight_source::scratch::indexed::JOB
+                )
+            {
                 tx.execute(
                     "INSERT INTO scratch_revisions(id,parent_id,state,body) VALUES(?,?,?,?)",
                     params![

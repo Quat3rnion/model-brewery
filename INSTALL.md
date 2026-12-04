@@ -73,6 +73,47 @@ install -m 755 target/release/brewery-dispatch "$release/bin/brewery-dispatch"
 cp -a web/dist "$release/web/dist"
 ```
 
+### Stage the optional QSA trainer on a GPU worker
+
+Stage the worker and engine binaries from the same release as the controller.
+Keep the trainer, the Python environment and the `resource-queue` executable
+outside the worker state and all source roots. Only the worker operator must
+be able to change these files.
+
+```sh
+install -d -m 755 "$release/bin"
+install -m 755 target/release/brewery-worker target/release/brewery-engine "$release/bin"
+install -m 644 tools/qsa_train.py tools/qsa_train_requirements.txt "$release/bin"
+```
+
+Use a Python 3.11 or later virtual environment on that worker. Install a
+GPU-enabled PyTorch build (2.6 or later) for the worker's ROCm or CUDA driver
+from the PyTorch installation selector. Then install the other Python
+dependencies with the virtual environment's
+`python -m pip install -r "$release/bin/qsa_train_requirements.txt"`.
+The controller does not install these packages or download a teacher or a
+corpus for training. Do not substitute a CPU-only PyTorch wheel.
+
+The worker config's `qsa_training` object takes three absolute paths: `python`
+to the virtual environment's Python executable, `trainer` to the installed
+`qsa_train.py`, and `gpu_queue` to the worker's `resource-queue` executable.
+For an explicitly configured dispatch host, set `capabilities.qsa_train: true`.
+For an enrolled SSH host, a worker operator can stage the matching binaries and
+set `qsa_training` in the existing installed `worker.json`. In the controller
+dispatch JSON, add that installed host ID to the top-level
+`"qsa_ssh_hosts": ["your-enrolled-host-id"]` array next to `hosts`. Do not add
+a second host definition to `hosts`. The default SSH package does not contain
+this runtime. An absent or empty list does not contact any enrolled host for
+QSA discovery.
+
+The controller checks opted-in hosts at startup. A successful GPU probe
+enables QSA until the next restart or a change to the enrollment. A failed
+probe, including when the shared GPU queue is busy, leaves QSA unavailable.
+Startup uses the shared GPU queue. The pre-training probe runs inside the
+same reservation as the training job. Both use the worker's `resource-queue`
+with the shared `gpu` resource and configured GPU flock. See [OPERATOR.md](OPERATOR.md)
+for the model and dataset requirements.
+
 ### Stage an optional SSH editor package
 
 Build on Linux with the same architecture, Python ABI, and compatible system
@@ -80,6 +121,12 @@ libraries as the intended worker. The worker also needs `/usr/bin/python3`,
 Bubblewrap with `--ro-bind-fd`, and working unprivileged user namespaces. Before
 setup, confirm that the worker account can read and traverse the selected model
 directory. A package that passes on the controller does not verify a remote worker.
+
+Indexed HF scratch must share unchanged files with the model filesystem. If
+the approved directory is on a different filesystem from the worker's home,
+the installer can create a private scratch directory next to it. The worker
+account must have write access to that parent directory. The installer does
+not put scratch files inside the approved model directory.
 
 Use the locked worker and engine build from this release. Install the pinned
 CPU runtime as described in [OPERATOR.md](OPERATOR.md#package-the-local-cpu-weight-runtime).

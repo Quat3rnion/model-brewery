@@ -262,6 +262,7 @@ pub(crate) fn finish(
             heretic: None,
             created_at_ms: now(),
             compiled_program: None,
+            indexed_hf: None,
         },
         delta: Summary {
             schema: "brewery.hgn-edit-summary.v1".into(),

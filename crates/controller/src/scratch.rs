@@ -45,6 +45,8 @@ pub(crate) mod heretic;
 pub(crate) mod hgn_checks;
 #[path = "scratch_hgn_edit.rs"]
 pub(crate) mod hgn_edit;
+#[path = "scratch_indexed.rs"]
+pub(crate) mod indexed;
 #[path = "scratch_jobs.rs"]
 pub(crate) mod jobs;
 #[path = "scratch_locate.rs"]
@@ -108,6 +110,10 @@ impl Revision {
     pub(crate) fn is_hgn(&self) -> bool {
         self.kind == hgn_edit::KIND
     }
+
+    pub(crate) fn is_indexed_hf(&self) -> bool {
+        self.provenance.indexed_hf.is_some()
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -139,6 +145,8 @@ pub struct Provenance {
     created_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     compiled_program: Option<program::Recipe>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    indexed_hf: Option<indexed::Evidence>,
 }
 
 impl Provenance {
@@ -209,6 +217,7 @@ pub fn router() -> Router<Arc<App>> {
         .route("/scratch/experts/{id}/plan", post(experts::plan))
         .route("/scratch/experts/{id}/prune", post(experts::prune))
         .route("/scratch/{id}/delta", get(delta))
+        .route("/scratch/{id}/revert_indexed", post(indexed::revert))
         .route("/scratch/{id}/gguf", post(jobs::convert))
         .route("/scratch/{id}/checks", get(checks::get).post(checks::run))
         .route("/scratch/{id}/discard", post(discard))
@@ -238,13 +247,18 @@ async fn create(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
     payload: Payload<Create>,
-) -> Mutation {
-    mutate(
+) -> Result<axum::response::Response> {
+    use axum::response::IntoResponse;
+    let request = read(payload)?;
+    if indexed::is_parent(&app, &request.parent_id)? {
+        return indexed::copy(&app, request, &headers);
+    }
+    Ok(mutate(
         app,
         headers,
         "scratch-create",
         None,
-        read(payload)?,
+        request,
         |app, _, request, key| {
             build(
                 app,
@@ -256,7 +270,8 @@ async fn create(
             )
         },
     )
-    .await
+    .await?
+    .into_response())
 }
 
 async fn edit(
@@ -501,6 +516,11 @@ fn build_special(
                     "use ablate_direction for native HGN scratch edits",
                 ));
             }
+            if row.is_indexed_hf() {
+                return Err(conflict(
+                    "indexed HF scratch supports only copy, directional edit and revert",
+                ));
+            }
             if row.is_compiled_program() {
                 return Err(conflict(
                     "compiled program revisions do not support scratch edits",
@@ -649,6 +669,7 @@ fn build_special(
         heretic: None,
         created_at_ms: now(),
         compiled_program: None,
+        indexed_hf: None,
     };
     brewery_worker::atomic(&output.path.join(PROVENANCE), &provenance)
         .map_err(ApiError::storage)?;
@@ -711,6 +732,9 @@ fn change(
     let old = row.state;
     if row.is_hgn() && new != Discarded {
         return Err(conflict("HGN scratch publication is not supported"));
+    }
+    if row.is_indexed_hf() && new != Discarded {
+        return Err(conflict("indexed HF scratch publication is not supported"));
     }
     match (old, new) {
         (Scratch, PublishRequested)

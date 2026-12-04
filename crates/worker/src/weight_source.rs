@@ -303,6 +303,17 @@ pub fn proof(
 }
 
 pub fn open_regular(path: &Path) -> Result<fs::File> {
+    let file = open_regular_linked(path)?;
+    ensure!(
+        file.metadata()?.nlink() == 1,
+        "expected a regular file without links"
+    );
+    Ok(file)
+}
+
+// Indexed scratch trees can share immutable shard inodes. Still disallow
+// symlinks in every path component and refuse non-regular files.
+pub(crate) fn open_regular_linked(path: &Path) -> Result<fs::File> {
     absolute(path)?;
     let root = fs::File::open("/")?;
     let name = CString::new(path.strip_prefix("/")?.as_os_str().as_bytes())?;
@@ -325,11 +336,7 @@ pub fn open_regular(path: &Path) -> Result<fs::File> {
         return Err(std::io::Error::last_os_error().into());
     }
     let file = unsafe { fs::File::from_raw_fd(fd as i32) };
-    let meta = file.metadata()?;
-    ensure!(
-        meta.is_file() && meta.nlink() == 1,
-        "expected a regular file without links"
-    );
+    ensure!(file.metadata()?.is_file(), "expected a regular file");
     Ok(file)
 }
 

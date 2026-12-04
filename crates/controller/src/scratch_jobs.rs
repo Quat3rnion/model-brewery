@@ -55,6 +55,9 @@ pub(super) fn submit_convert(
             "compiled program architectures do not support GGUF conversion",
         ));
     }
+    if row.is_indexed_hf() {
+        return Err(conflict("indexed HF scratch does not support GGUF conversion"));
+    }
     if row.state != RevisionState::Scratch || row.sha256 != request.sha256 {
         return Err(conflict(
             "convert the current hash of an unrequested scratch revision",
@@ -117,6 +120,7 @@ pub(crate) fn input(store: &Store, row: &Revision, name: &str, kind: &str) -> Mo
         available: None,
         reason: None,
         job_id: None,
+        qsa_provenance: None,
     }
 }
 
