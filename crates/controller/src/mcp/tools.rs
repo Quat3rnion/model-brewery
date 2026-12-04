@@ -370,7 +370,7 @@ impl Server {
                     "Save trace rules from a Brewery-fitted direction version. Project out its activation component or subtract a scaled unit vector. Pass the saved ID and version to start_trace."
                 }
                 "ablate_direction" => {
-                    "Apply a version 2 direction to the exact parent hash. Use plain for operator imports. Indexed HF Qwen4 MoE requires an import for the exact HF tree; it queues an edit on the source editor. For HGN, use a direction for the pinned Library root, plain, flat, and alpha 1. Poll queued jobs for scratch_id. Indexed HF and HGN cannot be published."
+                    "Apply a version 2 direction to the exact parent hash. Use plain for operator imports. Indexed HF Qwen4 MoE requires an import for the exact HF tree; it queues an edit on the source editor. For HGN, use a direction for the pinned Library root, plain, flat, and alpha 1. Poll get_job for scratch_id when a job is queued. HGN scratch cannot be published. Indexed HF scratch cannot be published."
                 }
                 "create_scratch" => {
                     "Copy a pinned standalone SafeTensors checkpoint on a local editor. For indexed HF on an enabled remote editor, pass the exact tree SHA-256 and poll the returned job for scratch_id. Neither form changes the parent."
