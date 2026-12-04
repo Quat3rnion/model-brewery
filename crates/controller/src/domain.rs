@@ -822,7 +822,6 @@ impl Host {
             }
         }
         let gguf_quality_required = capabilities[brewery_worker::gguf_quality::JOB];
-        let hf_generate_enabled = capabilities[brewery_worker::runtime_eval::HF];
         for (capability, reason) in [
             (
                 GGUF_QUALITY_READY,
@@ -853,6 +852,7 @@ impl Host {
                 }
             }
         }
+        let hf_generate_enabled = capabilities[brewery_worker::runtime_eval::HF];
         capabilities.insert(brewery_worker::hy4::CAPABILITY.into(), hy4);
         capabilities.insert(brewery_worker::hy4::ENCODE.into(), hy4_encode);
         if !hy4_encode {

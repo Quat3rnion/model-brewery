@@ -42,6 +42,7 @@ if sys.argv[1] == "qsa-probe":
     sys.exit(1)
 if sys.argv[1] == "offline-inference-probe":
     if sys.argv[3] == "hf":
+        (root / f"hf-probe-{sys.argv[2]}").touch()
         delay = root / "hf-probe-delay"
         if delay.exists():
             deadline = time.monotonic() + float(delay.read_text())

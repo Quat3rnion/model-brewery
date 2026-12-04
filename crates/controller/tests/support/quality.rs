@@ -73,6 +73,50 @@ fn offline_generation_sets_are_listed_and_bound_to_a_pinned_model() {
 }
 
 #[test]
+fn dedicated_hy4_workers_do_not_probe_or_permit_hf_generation() {
+    let mut app = Fixture::new();
+    fs::write(
+        app.path("dispatch.json"),
+        json!({"hosts":{
+            "alpha":{"local":true,"capabilities":{"hy4_plan":true,"hf_generate":true}},
+            "beta":{"local":true,"capabilities":{"hy4_encode":true,"hf_generate":true}}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    app.launch();
+
+    let state = app.json("GET", "/api/state", None, 200);
+    let admin = app.json("GET", "/api/admin/state", None, 200);
+    let dedicated_reason = "Dedicated Hy4 worker does not support this operation";
+    for (id, hy4) in [("alpha", "hy4_plan"), ("beta", "hy4_encode")] {
+        let host = state["hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|host| host["id"] == id)
+            .unwrap();
+        assert_eq!(host["capabilities"][hy4], true);
+        assert_eq!(host["reasons"]["hf_generate"], dedicated_reason);
+        assert_eq!(host["capabilities"]["hf_generate"], false);
+        assert!(
+            !app.path(&format!("hf-probe-{id}")).exists(),
+            "{id} ran an HF probe"
+        );
+        let policy = admin["hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|host| host["id"] == id)
+            .unwrap();
+        let allowed = policy["allowed_jobs"].as_array().unwrap();
+        for kind in ["generate", "evaluate"] {
+            assert!(!allowed.contains(&json!(kind)), "{id} permits {kind}");
+        }
+    }
+}
+
+#[test]
 fn pending_hf_readiness_preserves_installed_jobs_and_saved_policy() {
     let mut app = Fixture::new();
     let configure = |app: &Fixture, hf_generate| {
