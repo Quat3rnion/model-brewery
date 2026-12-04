@@ -147,9 +147,6 @@ pub fn router(app: Shared, listen: SocketAddr, dist: PathBuf) -> Router {
         .layer(DefaultBodyLimit::max(256 * 1024))
         .with_state(app.clone());
     let mcp = Arc::new(crate::mcp::Server::new(api.clone()));
-    // The configured release path can contain a symlink. Resolve it once;
-    // requests must not follow links in (or replacing) that release's dist.
-    let dist = dist.canonicalize().unwrap_or(dist);
     Router::new()
         .nest("/api", api.merge(crate::agent::router(app, mcp.clone())))
         .merge(crate::mcp::router(mcp))
@@ -172,9 +169,7 @@ async fn static_asset(dist: PathBuf, req: Request) -> Response {
     {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let Ok(mut path) = std::path::absolute(dist.join(relative.trim_start_matches('/'))) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
+    let mut path = dist.join(relative.trim_start_matches('/'));
     if relative.is_empty() || relative.ends_with('/') {
         path.push("index.html");
     }

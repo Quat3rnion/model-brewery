@@ -143,7 +143,10 @@ async fn main() -> Result<(), Error> {
         .transpose()?
         .unwrap_or_default();
     let qsa_ssh_hosts = qsa_ssh_opt_ins(config_value.as_ref())?;
-    let dist = env_path("BREWERY_WEB_DIST", "web/dist");
+    // The service can start without built assets. Resolve an existing release
+    // alias here so serving and credential checks use the same path.
+    let dist = std::path::absolute(env_path("BREWERY_WEB_DIST", "web/dist"))?;
+    let dist = dist.canonicalize().unwrap_or(dist);
     let store = Store::open(&data)?;
     let local_edit = Arc::new(
         local_edit::Lanes::prepare(&data, &dist, config_value.as_ref())

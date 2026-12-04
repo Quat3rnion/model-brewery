@@ -62,9 +62,10 @@ struct Worker {
 
 impl Worker {
     fn load(entry: &Entry) -> Result<Self, anyhow::Error> {
-        // Match the dispatch worker: canonicalize the config path before
-        // opening and decoding it. A symlink can be a valid config alias.
-        brewery_worker::load(&entry.config.canonicalize()?)
+        // Resolve config aliases like the worker. Open non-blocking and only
+        // decode regular files, with the worker's JSON size limit.
+        let path = entry.config.canonicalize()?;
+        brewery_worker::decode(brewery_worker::weight_source::open_regular_linked(&path)?)
     }
 
     fn token_paths(&self) -> impl Iterator<Item = &Path> {
@@ -102,28 +103,23 @@ fn overlaps(a: &Path, b: &Path) -> bool {
     intersects(b) || b.canonicalize().is_ok_and(|real| intersects(&real))
 }
 
-fn serves_private_paths(dist: &Path, parent: &Path) -> io::Result<bool> {
-    let root = match dist.canonicalize() {
-        Ok(root) => root,
-        Err(err)
-            if err.kind() == io::ErrorKind::NotFound
-                && dist
-                    .symlink_metadata()
-                    .is_err_and(|err| err.kind() == io::ErrorKind::NotFound) =>
-        {
-            return Ok(overlaps(parent, dist));
-        }
-        Err(err) => return Err(err),
-    };
-    if overlaps(parent, &root) {
+fn serves_private_paths(root: &Path, parent: &Path) -> io::Result<bool> {
+    // This is the same startup-resolved path used by the static server.
+    if parent.starts_with(root) || root.starts_with(parent) {
         return Ok(true);
     }
-    let mut pending = vec![root.clone()];
+    if root
+        .symlink_metadata()
+        .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+    {
+        return Ok(false);
+    }
+    let mut pending = vec![root.to_owned()];
     while let Some(dir) = pending.pop() {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let ty = entry.file_type()?;
-            if ty.is_symlink() && !entry.path().canonicalize()?.starts_with(&root) {
+            if ty.is_symlink() && !entry.path().canonicalize()?.starts_with(root) {
                 return Ok(true);
             }
             if ty.is_dir() {
@@ -171,7 +167,7 @@ impl Store {
             local_ids: Default::default(),
             worker_settings: Default::default(),
             enrolled: Default::default(),
-            dist: std::path::absolute(dist).unwrap_or_else(|_| dist.to_owned()),
+            dist: dist.to_owned(),
             mutations: Default::default(),
         };
         if let Some(hosts) = config.and_then(|v| v["hosts"].as_object()) {

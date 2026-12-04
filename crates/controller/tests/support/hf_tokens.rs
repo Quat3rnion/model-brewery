@@ -156,6 +156,77 @@ fn legacy_download_settings_follow_a_symlinked_peer_config() {
     peer_publish_slot(true);
 }
 
+fn add_local_peer(app: &Fixture, config: PathBuf) {
+    let dispatch = app.path("dispatch.json");
+    let mut settings: Value = serde_json::from_slice(&fs::read(&dispatch).unwrap()).unwrap();
+    settings["hosts"]["publisher"] = json!({"local":true,"worker":"/bin/false",
+        "config":config,"hf_token_settings":true,"capabilities":{"publish_hf":true}});
+    fs::write(dispatch, settings.to_string()).unwrap();
+}
+
+#[test]
+fn settings_allow_a_nonconflicting_symlinked_peer_config() {
+    let (mut app, token_file) = fixture();
+    let config = app.path("peer.json");
+    fs::write(&config, json!({"root":app.path("peer"),"engine":"/bin/false"}).to_string())
+        .unwrap();
+    let alias = app.path("peer-link.json");
+    std::os::unix::fs::symlink(config, &alias).unwrap();
+    add_local_peer(&app, alias);
+    app.launch();
+    app.json("PUT", ALPHA, Some(json!({"token":TOKEN})), 200);
+    assert_eq!(fs::read_to_string(token_file).unwrap(), TOKEN);
+}
+
+#[test]
+fn settings_refuse_a_missing_or_fifo_peer_config_without_blocking() {
+    let (mut app, token_file) = fixture();
+    let config = app.path("peer.json");
+    let alias = app.path("peer-link.json");
+    std::os::unix::fs::symlink(&config, &alias).unwrap();
+    add_local_peer(&app, alias);
+    app.launch();
+    app.json("PUT", ALPHA, Some(json!({"token":TOKEN})), 409);
+    assert!(Command::new("mkfifo").arg(&config).status().unwrap().success());
+    let mut request = app.open_request("PUT", ALPHA, Some(json!({"token":TOKEN})), "");
+    request.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut response = String::new();
+    request.read_to_string(&mut response).expect("Settings blocked opening a peer FIFO");
+    assert!(response.starts_with("HTTP/1.0 409"), "{response}");
+    app.json("GET", "/api/state", None, 200);
+    assert!(!token_file.exists());
+}
+
+#[test]
+fn settings_protect_the_served_root_after_a_release_symlink_switch() {
+    let (mut app, _) = fixture();
+    let served = app.path("served-dist");
+    let next = app.path("next-dist");
+    fs::rename(app.path("dist"), &served).unwrap();
+    fs::create_dir(&next).unwrap();
+    fs::write(next.join("index.html"), "next release").unwrap();
+    std::os::unix::fs::symlink(&served, app.path("dist")).unwrap();
+    let slot = served.join("private");
+    fs::create_dir(&slot).unwrap();
+    fs::set_permissions(&slot, fs::Permissions::from_mode(0o700)).unwrap();
+    let token = slot.join("token");
+    let config = app.path("downloader.json");
+    let mut worker: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    worker["hf_download"]["token_file"] = json!(token);
+    fs::write(config, worker.to_string()).unwrap();
+    let dispatch = app.path("dispatch.json");
+    let mut settings: Value = serde_json::from_slice(&fs::read(&dispatch).unwrap()).unwrap();
+    settings["hosts"]["alpha"]["hf_token_file"] = json!(token);
+    fs::write(dispatch, settings.to_string()).unwrap();
+    app.launch();
+    assert_eq!(app.request("GET", "/", None, ""), (200, "brewery static asset".into()));
+    fs::remove_file(app.path("dist")).unwrap();
+    std::os::unix::fs::symlink(&next, app.path("dist")).unwrap();
+    assert_eq!(app.request("GET", "/", None, ""), (200, "brewery static asset".into()));
+    app.json("PUT", ALPHA, Some(json!({"token":TOKEN})), 409);
+    assert!(!token.exists());
+}
+
 fn peer_publish_slot(symlink: bool) {
     let (mut app, token_file) = fixture();
     let config = app.path("publish.json");
@@ -172,11 +243,7 @@ fn peer_publish_slot(symlink: bool) {
         std::os::unix::fs::symlink(config, &alias).unwrap();
         alias
     } else { config };
-    let dispatch = app.path("dispatch.json");
-    let mut settings: Value = serde_json::from_slice(&fs::read(&dispatch).unwrap()).unwrap();
-    settings["hosts"]["publisher"] = json!({"local":true,"worker":"/bin/false",
-        "config":config,"hf_token_settings":true,"capabilities":{"publish_hf":true}});
-    fs::write(dispatch, settings.to_string()).unwrap();
+    add_local_peer(&app, config);
     fs::write(&token_file, TOKEN).unwrap();
     fs::set_permissions(&token_file, fs::Permissions::from_mode(0o600)).unwrap();
     app.launch();
