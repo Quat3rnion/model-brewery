@@ -392,6 +392,16 @@ impl Store {
             [],
         )
     }
+
+    pub(crate) fn activation_busy(&self) -> rusqlite::Result<bool> {
+        self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE state IN ('queued','running'))
+                 OR EXISTS(SELECT 1 FROM conversions WHERE state IN ('queued','running'))
+                 OR EXISTS(SELECT 1 FROM agent_sessions WHERE json_extract(body,'$.status')='running')",
+            [],
+            |row| row.get(0),
+        )
+    }
     pub fn profiles(&self) -> Result<Vec<crate::profiles::Profile>> {
         read_list(
             &self.conn,

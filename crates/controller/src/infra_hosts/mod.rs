@@ -556,6 +556,7 @@ mod tests {
             dispatcher: Arc::new(dispatcher),
             scratch_slots: Arc::new(Semaphore::new(1)),
             diffs: Default::default(),
+            activation: Default::default(),
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

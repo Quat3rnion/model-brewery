@@ -1,6 +1,6 @@
 ---
 name: brewery-agent-operator
-description: Operate a running Model Brewery controller without a browser. Use to discover hosts and capabilities, suggest worker paths, register models and prompts, run a one-submit model conversion, queue any job kind (including transfer preview and benchmark), follow progress with SSE, wait for a result, or cancel.
+description: Operate a running Model Brewery controller without a browser. Use to discover hosts and capabilities, suggest worker paths, register models and prompts, run a one-submit model conversion, queue any job kind (including transfer preview and benchmark), follow progress with SSE, wait for a result, cancel, or check release activation status.
 ---
 
 # Operate the controller
@@ -249,6 +249,17 @@ Change settings only when the operator asks.
 
 The CLI has no verbs for these routes; use `curl` with
 `Content-Type: application/json`.
+
+## Release activation
+
+Read `GET /api/releases/activation` or call MCP `get_release_activation` when
+a submission returns `503` for a release drain. Wait for `succeeded`,
+`rolled_back`, or `aborted`. Retry with the original idempotency key. Report
+`rollback_failed` to the operator and stop submissions.
+
+Only the local operator can register a release. Follow `OPERATOR.md`,
+"Activate a release when idle", for the staging, activation, and recovery
+steps. Activation checks are not release qualification.
 
 ## Report
 
