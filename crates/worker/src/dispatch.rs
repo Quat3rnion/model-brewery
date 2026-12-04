@@ -313,6 +313,12 @@ impl InitialRelaySlots {
 }
 
 fn stage(cfg: &Config, action: &str, dest: &str, id: &str, job: Job) -> Wire<Reply> {
+    if job.kind == brewery_worker::imatrix::JOB {
+        ensure_wire(
+            action == "start" && job.inputs.iter().all(|input| input.host == dest),
+            "imatrix requires direct inputs on the source worker",
+        )?;
+    }
     if matches!(
         job.kind.as_str(),
         brewery_worker::hgn_edit::JOB

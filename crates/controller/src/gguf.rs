@@ -332,3 +332,54 @@ pub fn verification(result: &Value, convert: &Value, host: &str) -> Result<(), S
     }
     Ok(())
 }
+
+pub fn imatrix_artifact(
+    job: &Job,
+    envelope: &crate::domain::Envelope,
+    result: &Value,
+) -> Result<Model, String> {
+    use brewery_worker::imatrix::{JOB, MATRIX_LIMIT, OUTPUT, Options, REVISION};
+    let options =
+        Options::parse(&Value::Object(envelope.options.clone())).map_err(|e| e.to_string())?;
+    let p = &result["provenance"];
+    let a = &result["artifact"];
+    let path = a["path"].as_str().unwrap_or_default();
+    if result["kind"] != JOB
+        || result["host"] != job.host
+        || result["release_qualified"] != false
+        || !envelope.inputs.iter().enumerate().all(|(index, input)| {
+            let got = &result["inputs"][index];
+            got["id"] == input.id
+                && got["host"] == job.host
+                && got["path"] == input.path
+                && got["kind"] == input.kind
+        })
+        || p["source_sha256"] != options.source_sha256
+        || p["calibration_sha256"] != options.calibration_sha256
+        || result["inputs"][0]["sha256"] != p["source_sha256"]
+        || result["inputs"][1]["sha256"] != p["calibration_sha256"]
+        || p["ctx"] != options.ctx
+        || p["chunks"] != options.chunks
+        || p["llama_cpp_revision"] != REVISION
+        || !p["executable_sha256"].as_str().is_some_and(valid_revision)
+        || !p["entries"].as_u64().is_some_and(|n| n > 0)
+        || a["kind"] != JOB
+        || !a["sha256"].as_str().is_some_and(valid_revision)
+        || !a["bytes"]
+            .as_u64()
+            .is_some_and(|n| (1..=MATRIX_LIMIT).contains(&n))
+        || !path.ends_with(&format!("/jobs/{}/work/{OUTPUT}", job.id))
+    {
+        return Err("worker did not attest the imatrix output and source pins".into());
+    }
+    let mut model = NewModel {
+        name: Some(format!("Importance matrix ({})", job.id)),
+        host: job.host.clone(),
+        path: path.into(),
+        kind: JOB.into(),
+    }
+    .validate()?;
+    model.attest_output(a);
+    model.job_id = Some(job.id.clone());
+    Ok(model)
+}

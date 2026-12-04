@@ -1145,6 +1145,29 @@ impl Worker {
             absolute(&input.path)?;
         }
         let indexed_gguf = job.inputs.first().is_some_and(indexed_gguf_source);
+        if job.kind == imatrix::JOB {
+            ensure!(
+                action == "start"
+                    && job.prompt.is_none()
+                    && job.inputs.len() == 2
+                    && job.inputs[0].kind == "gguf"
+                    && job.inputs[1].kind == imatrix::CALIBRATION
+                    && job.inputs[0].host == job.inputs[1].host
+                    && self.cfg.pinned_publication.is_none()
+                    && self
+                        .cfg
+                        .engine_env
+                        .get(imatrix::TOOL)
+                        .is_some_and(|p| Path::new(p).is_absolute())
+                    && self
+                        .cfg
+                        .engine_env
+                        .get(imatrix::PIN)
+                        .is_some_and(|p| is_digest(p)),
+                "imatrix needs the pinned collector and two direct inputs"
+            );
+            imatrix::Options::parse(&job.options)?;
+        }
         if indexed_gguf {
             ensure!(
                 self.cfg.weight_editor_host.is_some()
@@ -2342,7 +2365,13 @@ impl Worker {
                     );
                     bundle.clone()
                 } else {
-                    let max_bytes = if native_safe {
+                    let max_bytes = if job.kind == imatrix::JOB && index == 1 {
+                        ensure!(
+                            fs::symlink_metadata(&p)?.is_file(),
+                            "imatrix calibration must be one file"
+                        );
+                        imatrix::CALIBRATION_LIMIT
+                    } else if native_safe {
                         let limit = weight_source::verify_limit(
                             self.cfg
                                 .engine_env

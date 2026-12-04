@@ -127,6 +127,8 @@ pub(crate) struct Model {
     ftype: Option<u64>,
     pub(super) brewery_source_tree: Option<String>,
     pub(super) brewery_converter_revision: Option<String>,
+    matrix_chunks: Option<u64>,
+    matrix_ctx: Option<u64>,
     pub(crate) align: u64,
     pub(crate) data: u64,
     pub(crate) table: u64,
@@ -142,6 +144,36 @@ pub(crate) fn align(value: u64, align: u64) -> Result<u64> {
 
 impl Model {
     pub(crate) fn open(path: &Path, namespace: Namespace) -> Result<Self> {
+        Self::read(path, namespace, false)
+    }
+
+    pub(crate) fn open_imatrix(path: &Path, chunks: u64, ctx: u64) -> Result<usize> {
+        let matrix = Self::read(path, Namespace::Stock, true)?;
+        ensure!(
+            matrix.matrix_chunks == Some(chunks) && matrix.matrix_ctx == Some(ctx),
+            "imatrix did not collect the requested number and size of chunks"
+        );
+        let mut entries = 0;
+        for (name, t) in &matrix.tensors {
+            ensure!(t.ty == 0, "imatrix tensors must be F32");
+            if let Some(base) = name.strip_suffix(".in_sum2") {
+                let counts = matrix
+                    .tensors
+                    .get(&format!("{base}.counts"))
+                    .context("imatrix counts missing")?;
+                ensure!(
+                    matches!(t.shape.as_slice(), [_]) && counts.shape == [1]
+                        || matches!(t.shape.as_slice(), [_, n] if counts.shape == [1, *n]),
+                    "invalid imatrix weight and count shape"
+                );
+                entries += 1;
+            }
+        }
+        ensure!(entries > 0, "imatrix contains no activation entries");
+        Ok(entries)
+    }
+
+    fn read(path: &Path, namespace: Namespace, imatrix: bool) -> Result<Self> {
         let meta = crate::integrity::canonical(path)?;
         ensure!(meta.is_file(), "expected regular GGUF file");
         let mut r = BufReader::new(File::open(path)?);
@@ -161,11 +193,25 @@ impl Model {
         let mut fields = BTreeSet::new();
         let (mut architecture, mut ftype, mut alignment) = (None, None, 32);
         let (mut brewery_source_tree, mut brewery_converter_revision) = (None, None);
+        let (mut matrix_chunks, mut matrix_ctx, mut matrix_type) = (None, None, false);
         for _ in 0..nk {
             let key = read_string(&mut r, limit, 4096)?;
             ensure!(fields.insert(key.clone()), "duplicate GGUF metadata key");
             let ty = number(&mut r, 4)?;
             match key.as_str() {
+                "general.type" if imatrix => {
+                    ensure!(ty == 8, "invalid imatrix type metadata");
+                    matrix_type = read_string(&mut r, limit, 32)? == "imatrix";
+                }
+                "imatrix.chunk_count" | "imatrix.chunk_size" if imatrix => {
+                    ensure!(ty == 4, "invalid imatrix chunk metadata");
+                    let target = if key == "imatrix.chunk_count" {
+                        &mut matrix_chunks
+                    } else {
+                        &mut matrix_ctx
+                    };
+                    *target = Some(number(&mut r, 4)?);
+                }
                 "general.architecture" => {
                     ensure!(ty == 8, "invalid GGUF architecture");
                     architecture = Some(read_string(&mut r, limit, 128)?);
@@ -221,9 +267,14 @@ impl Model {
                 }
             }
         }
-        let architecture = architecture
-            .filter(|name| valid_name(name))
-            .context("missing/invalid GGUF architecture")?;
+        let architecture = if imatrix {
+            ensure!(matrix_type, "expected an imatrix GGUF");
+            "imatrix".into()
+        } else {
+            architecture
+                .filter(|name| valid_name(name))
+                .context("missing/invalid GGUF architecture")?
+        };
         let table = r.stream_position()?;
         let mut spans = Vec::new();
         let mut tensors = BTreeMap::new();
@@ -269,7 +320,7 @@ impl Model {
                 start >= end && next <= meta.len() - data,
                 "GGUF tensor payload overlaps or is truncated"
             );
-            if namespace == Namespace::RocmFpx {
+            if imatrix || namespace == Namespace::RocmFpx {
                 ensure!(
                     start == align(end, alignment)?,
                     "ROCmFPX GGUF tensor payload has a gap"
@@ -277,7 +328,7 @@ impl Model {
             }
             end = next;
         }
-        if namespace == Namespace::RocmFpx {
+        if imatrix || namespace == Namespace::RocmFpx {
             let payload = meta.len() - data;
             ensure!(
                 payload == end || payload == align(end, alignment)?,
@@ -290,6 +341,8 @@ impl Model {
             ftype,
             brewery_source_tree,
             brewery_converter_revision,
+            matrix_chunks,
+            matrix_ctx,
             align: alignment,
             data,
             table,
@@ -412,11 +465,14 @@ impl Model {
             // The pinned Qwen4 quantizer writes the GGML canonical rank for
             // the shared-expert gate, eliding its trailing singleton axis.
             let qwen4_gate = self.architecture == "qwen4exp"
-                && matches!(preset, 7 | 15 | 17 | 18)
                 && name.ends_with(".ffn_gate_inp_shexp.weight")
-                && t.shape.len() == 2 && t.shape[1] == 1
+                && t.shape.len() == 2
+                && t.shape[1] == 1
                 && out.shape == t.shape[..1];
-            ensure!(out.shape == t.shape || qwen4_gate, "GGUF tensor shape mismatch for {name}");
+            ensure!(
+                out.shape == t.shape || qwen4_gate,
+                "GGUF tensor shape mismatch for {name}"
+            );
             ensure!(
                 out.ty == types[name],
                 "GGUF tensor type mismatch for {name}"

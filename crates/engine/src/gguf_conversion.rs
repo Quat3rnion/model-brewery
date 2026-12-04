@@ -357,7 +357,14 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         let input = &job.inputs[index];
         let meta = integrity::canonical(&input.path)?;
         ensure!(
-            input.kind == "imatrix" && meta.is_file() && (1..=256 << 20).contains(&meta.len()),
+            input.kind == "imatrix"
+                && meta.is_file()
+                && (1..=if source.kind == "gguf" {
+                    brewery_worker::imatrix::MATRIX_LIMIT
+                } else {
+                    256 << 20
+                })
+                    .contains(&meta.len()),
             "expected a bounded registered imatrix file"
         );
         roles.push(("imatrix", index));
@@ -388,7 +395,16 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     );
     let scratch = tempfile::Builder::new().prefix(".gguf-").tempdir_in(cwd)?;
     let work = scratch.path();
-    let legacy_quantizer = if source.kind != "hf" {
+    let qwen4_gguf = source.kind == "gguf"
+        && integrity::canonical(&source.path)?.is_file()
+        && env::var_os("BREWERY_QWEN4_QUANTIZER").is_some()
+        && Model::open(&source.path, Namespace::Stock)
+            .is_ok_and(|model| model.architecture == "qwen4exp");
+    ensure!(
+        !qwen4_gguf || !fork,
+        "qwen4exp requires the pinned upstream encoder"
+    );
+    let legacy_quantizer = if source.kind != "hf" && !qwen4_gguf {
         Some(if fork {
             Tool::rocmfpx(work)?
         } else {
@@ -504,7 +520,7 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     }
     let quantizer = if mmproj {
         None
-    } else if qwen4 {
+    } else if qwen4 || qwen4_gguf {
         Some(Tool::pinned(
             work,
             "BREWERY_QWEN4_QUANTIZER",
@@ -589,6 +605,9 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
                 .with_context(|| format!("unknown exact GGUF tensor override {name}"))?;
             tensor.bytes(namespace.exact_dtype(ty).unwrap(), namespace)?;
         }
+        if fp.architecture == "qwen4exp" && !qwen4 {
+            ensure!(qwen4_gguf, "qwen4exp requires the pinned upstream encoder");
+        }
         let prepared = if let Some((index, path)) = imatrix {
             // Do not embed a registered source path into GGUF imatrix metadata.
             let dest = work.join("imatrix.data");
@@ -625,21 +644,29 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
             // require 256, while Q8_0 needs 32; explicitly plan Q8_0 instead
             // of allowing a silent upstream fallback for this known tensor.
             let mut planned_overrides = options.tensor_types.clone();
-            if qwen4 && matches!(preset, 7 | 15 | 17 | 18) {
-                for name in fp
-                    .tensors
-                    .keys()
-                    .filter(|name| name.ends_with(".ple_conv1d.weight"))
-                {
+            if qwen4 && matches!(preset, 7 | 15 | 17 | 18)
+                || qwen4_gguf && !matches!(preset, 1 | 32)
+            {
+                for name in fp.tensors.keys().filter(|name| {
+                    name.ends_with(".ple_conv1d.weight")
+                        && !options.tensor_types.contains_key(*name)
+                }) {
                     cmd.arg("--tensor-type")
                         .arg(format!("^{}$=BF16", escape_exact(name)));
                     planned_overrides.insert(name.clone(), "BF16".into());
                 }
             }
-            if qwen4
-                && matches!(preset, 15 | 17 | 18)
-                && fp.tensors["per_layer_token_embd.weight"].shape[0].is_multiple_of(32)
-                && !fp.tensors["per_layer_token_embd.weight"].shape[0].is_multiple_of(256)
+            if (qwen4 && matches!(preset, 15 | 17 | 18)
+                || qwen4_gguf && !matches!(preset, 1 | 32 | 2 | 3 | 7 | 8 | 9 | 25 | 38 | 40 | 41))
+                && !options
+                    .tensor_types
+                    .contains_key("per_layer_token_embd.weight")
+                && fp
+                    .tensors
+                    .get("per_layer_token_embd.weight")
+                    .is_some_and(|t| {
+                        t.shape[0].is_multiple_of(32) && !t.shape[0].is_multiple_of(256)
+                    })
             {
                 cmd.args(["--tensor-type", "^per_layer_token_embd\\.weight$=Q8_0"]);
                 planned_overrides.insert("per_layer_token_embd.weight".into(), "Q8_0".into());
@@ -651,18 +678,20 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
             let (stdout, stderr) = quantizer.capture(&mut cmd, work)?;
             let log = String::from_utf8([stdout, stderr].concat())
                 .context("invalid GGUF tool log encoding")?;
-            let warnings = log.to_ascii_lowercase();
-            ensure!(
-                ![
+            let rejected = log.lines().find(|line| {
+                let lower = line.to_ascii_lowercase();
+                [
                     "falling back to",
                     "required fallback quantization",
                     "will require an imatrix",
-                    "missing importance matrix"
+                    "missing importance matrix",
                 ]
                 .iter()
-                .any(|s| warnings.contains(s)),
-                "GGUF quantizer reported a fallback or missing importance matrix"
-            );
+                .any(|s| lower.contains(s))
+            });
+            if let Some(line) = rejected {
+                bail!("GGUF quantizer reported a fallback or missing importance matrix: {line}");
+            }
             if dry {
                 fp.parse_plan(&log, &planned_overrides, namespace)
             } else {
@@ -720,10 +749,14 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
             };
             let actual = Model::open(path, namespace)?;
             fp.verify(&actual, &expected, preset)?;
-            if qwen4 {
+            if qwen4 || qwen4_gguf {
                 ensure!(
-                    actual.brewery_source_tree.as_deref() == Some(&ids[0].sha256)
-                        && actual.brewery_converter_revision.as_deref() == Some(QWEN4_REVISION),
+                    actual.brewery_source_tree == fp.brewery_source_tree
+                        && actual.brewery_converter_revision == fp.brewery_converter_revision
+                        && (!qwen4
+                            || (actual.brewery_source_tree.as_deref() == Some(&ids[0].sha256)
+                                && actual.brewery_converter_revision.as_deref()
+                                    == Some(QWEN4_REVISION))),
                     "GGUF does not attest the pinned source tree and converter revision"
                 );
             }
@@ -752,7 +785,7 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     let mut backend_receipt = json!({"tool":if mmproj || qwen4 && preset == 32 { "gguf-export-hf" } else { "llama-quantize" },
         "executable_sha256":quantizer.as_ref().map(|tool| &tool.sha).or(exporter_sha.as_ref()),
         "hf_exporter_sha256":exporter_sha,"threads":threads,"requested_options":job.options});
-    if qwen4 {
+    if qwen4 || qwen4_gguf {
         backend_receipt["llama_cpp_revision"] = json!(QWEN4_REVISION);
     }
     if fork {

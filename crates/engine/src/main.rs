@@ -11,6 +11,7 @@ mod heretic;
 mod hf_download;
 mod hgn_checks;
 mod hgn_recipe;
+mod imatrix;
 mod integrity;
 mod native_progress;
 mod progress;
@@ -436,6 +437,7 @@ fn run() -> Result<i32> {
         }
         "hf_download" => hf_download::run(&job, &cwd, &progress)?,
         brewery_worker::qsa::JOB => qsa::run(&job, &cwd, &progress)?,
+        brewery_worker::imatrix::JOB => imatrix::run(&job, &cwd, &progress)?,
         brewery_worker::exl3_layer::JOB => exl3_layer::run(&job, &cwd, &progress)?,
         "weight_inspect" | "weight_propose" | "weight_tune" | "weight_apply" => {
             weight::run(&job, &cwd, &progress)?

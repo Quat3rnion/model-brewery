@@ -655,9 +655,16 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         }
         c
     } else if let Some(queue) = w.cfg.hf_gguf_build_queue.as_ref().filter(|_| {
-        matches!(job.kind.as_str(), "inspect" | "plan" | "convert" | "verify")
-            && job.options["output_format"] == "gguf"
-            && job.inputs.first().is_some_and(|input| input.kind == "hf")
+        job.kind == imatrix::JOB
+            || (matches!(job.kind.as_str(), "inspect" | "plan" | "convert" | "verify")
+                && job.options["output_format"] == "gguf"
+                && job.inputs.first().is_some_and(|input| {
+                    input.kind == "hf"
+                        || (input.kind == "gguf"
+                            && w.cfg
+                                .engine_env
+                                .contains_key("BREWERY_QWEN4_QUANTIZER_SHA256"))
+                }))
     }) {
         let mut c = Command::new(queue);
         c.args(["run", "--resource", "build", "--flock", "build", "--holder"])

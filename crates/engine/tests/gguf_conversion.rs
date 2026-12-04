@@ -55,6 +55,32 @@ fn gguf_route_requires_a_dedicated_quantizer_before_reading_the_model() {
 }
 
 #[test]
+fn imatrix_refuses_inputs_that_do_not_match_their_pins() {
+    let tmp = tempfile::tempdir().unwrap();
+    let model = tmp.path().join("model.gguf");
+    let text = tmp.path().join("calibration.txt");
+    fs::write(&model, b"GGUF").unwrap();
+    fs::write(&text, b"calibration text").unwrap();
+    let out = stage(
+        tmp.path(),
+        "imatrix",
+        json!({"source_sha256":"0".repeat(64),"calibration_sha256":"1".repeat(64),
+               "ctx":128,"chunks":2}),
+        vec![
+            json!({"kind":"gguf","host":"fixture","path":model}),
+            json!({"kind":"imatrix-calibration","host":"fixture","path":text}),
+        ],
+        &private_quantizer(tmp.path()),
+    );
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("imatrix source SHA-256 mismatch"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
 fn scratch_conversion_routes_to_the_standalone_gguf_converter() {
     let tmp = tempfile::tempdir().unwrap();
     let weights = tmp.path().join("scratch.safetensors");
