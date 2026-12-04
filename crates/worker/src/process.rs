@@ -174,7 +174,7 @@ pub fn supervise(w: &Worker, id: &str) -> Result<()> {
     };
     if (matches!(
         job.kind.as_str(),
-        trace::JOB | behavior_direction::JOB | sensitivity::JOB | circuit::JOB | damage::JOB
+        trace::JOB | behavior_direction::JOB | qwen4_direction::SCREEN | sensitivity::JOB | circuit::JOB | damage::JOB
     ) || scratch_eval::private_output(&job.kind)
         || job.kind == weight_source::scratch::indexed::JOB)
         && created_work
@@ -518,7 +518,8 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         None
     };
     let hgn_direction = job.kind == behavior_direction::JOB && trace::is_hgn(&job.inputs[0].kind);
-    if job.kind == behavior_direction::JOB {
+    let qwen4_direction = job.inputs.first().is_some_and(|i| qwen4_direction::job(&job.kind, &i.kind));
+    if job.kind == behavior_direction::JOB && !qwen4_direction {
         resources::disk_check(
             &w.cfg.root,
             w.disk_floor(job.resources.disk_reserve_bytes)
@@ -690,7 +691,7 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
             gpu_edit
                 || (!matches!(
                     job.kind.as_str(),
-                    trace::JOB | behavior_direction::JOB | ablation_search::hgn::JOB
+                    trace::JOB | behavior_direction::JOB | ablation_search::hgn::JOB | qwen4_direction::SCREEN
                 ) && !scratch_job),
             |b| b.is_gpu(),
         )
@@ -714,7 +715,7 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
             || gradient_backend.is_some()
             || matches!(
                 job.kind.as_str(),
-                trace::JOB | behavior_direction::JOB | ablation_search::hgn::JOB
+                trace::JOB | behavior_direction::JOB | ablation_search::hgn::JOB | qwen4_direction::SCREEN
             ))
     {
         let trace_keys = if job.kind == trace::JOB {
@@ -727,6 +728,7 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
             [trace::EXECUTABLE, trace::LIB_DIR]
         };
         let keys: &[&str] = match job.kind.as_str() {
+            _ if qwen4_direction => &[qwen4_direction::RUNTIME_ENV, scratch_eval::registered::CACHE],
             scratch_eval::GGUF => &[
                 "BREWERY_GGUF_SAFETENSORS",
                 "BREWERY_GGUF_QUANTIZER",
@@ -828,6 +830,30 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         .stdin(File::open(jobfile)?)
         .stdout(File::create(&output)?)
         .stderr(File::create(stderr)?);
+    // The worker's state and the source checkpoint can be on different
+    // filesystems. Hold the private staging directory until the engine and
+    // all of its descendants exit, even when the job is cancelled.
+    let _qwen4_stage = if qwen4_direction {
+        w.cfg.engine_env.get(qwen4_direction::STAGING_ROOT_ENV).map(Path::new)
+            .or(w.cfg.indexed_scratch_root.as_deref())
+            .map(|root| {
+                let md = fs::symlink_metadata(root)?;
+                ensure!(
+                    root.is_absolute() && root.canonicalize()? == root && md.is_dir()
+                        && md.mode() & 0o077 == 0 && md.uid() == unsafe { libc::geteuid() }
+                        && !root.starts_with(&job.inputs[0].path)
+                        && !w.cfg.source_roots.iter().any(|p| root.starts_with(p)),
+                    "Qwen4 staging must be a private worker-owned directory outside source roots"
+                );
+                use std::os::unix::fs::PermissionsExt;
+                let stage = tempfile::Builder::new().prefix(".qwen4-direction-")
+                    .permissions(fs::Permissions::from_mode(0o700)).tempdir_in(root)?;
+                command.env(qwen4_direction::STAGE_ENV, stage.path());
+                Ok::<_, anyhow::Error>(stage)
+            }).transpose()?
+    } else {
+        None
+    };
     if job.kind == qsa::JOB {
         w.cfg.qsa_training.as_ref().expect("configured QSA runtime").configure(&mut command);
         resources::disk_check(
@@ -990,7 +1016,12 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
     let mut stopping = None;
     let mut child_status = None;
     let mut monitor_error = None;
+    let started = Instant::now();
     loop {
+        if qwen4_direction && started.elapsed() >= Duration::from_secs(6 * 3600) {
+            monitor_error = Some("Qwen4 direction exceeded its six-hour runtime limit");
+            stopping.get_or_insert(Instant::now());
+        }
         if child_status.is_none() {
             match child.try_wait() {
                 Ok(status) => child_status = status,
@@ -1106,6 +1137,12 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
             job.inputs[0].extra["sha256"].as_str().unwrap_or_default(),
             &job.inputs[0].kind,
         )?;
+        return Ok(value);
+    }
+    if job.kind == qwen4_direction::SCREEN {
+        let req = qwen4_direction::Screen::parse(&job.options)?;
+        ensure!(job.inputs[0].extra["sha256"] == req.model_sha256, "Qwen4 screen input hash mismatch");
+        req.verify(&value, job.inputs[0].extra["id"].as_str().unwrap_or_default())?;
         return Ok(value);
     }
     if job.kind == ablation_search::SCREEN {

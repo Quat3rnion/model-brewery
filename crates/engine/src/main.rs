@@ -16,6 +16,7 @@ mod integrity;
 mod native_progress;
 mod progress;
 mod qsa;
+mod qwen4_direction;
 mod recipe;
 mod scratch_checks;
 mod scratch_locate;
@@ -415,6 +416,9 @@ fn run() -> Result<i32> {
         }
         brewery_worker::hgn_edit::JOB => hgn_edit::run(&job, &cwd)?,
         brewery_worker::hgn_checks::JOB => hgn_checks::run(&job, &cwd)?,
+        kind if job.inputs.first().is_some_and(|i| brewery_worker::qwen4_direction::job(kind, &i.kind)) => {
+            qwen4_direction::run(&job, &cwd, &progress)?
+        }
         brewery_worker::behavior_direction::JOB => behavior_direction::run(&job, &cwd, &progress)?,
         brewery_worker::scratch_eval::CHECKS => scratch_checks::run(&job, &cwd, &progress)?,
         brewery_worker::locate_edit::JOB => scratch_locate::run(&job, &cwd, &progress)?,

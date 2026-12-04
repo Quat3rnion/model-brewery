@@ -763,12 +763,23 @@ fn prepare_job(app: &App, store: &Store, request: NewJob) -> Result<(Job, Envelo
         return Err(ApiError::bad("unknown job kind or too many inputs"));
     }
     let mut scratch_pins = BTreeMap::new();
+    let mut direction_editor = None;
     let mut sensitivity_revision = None;
     let inputs = request
         .input_ids
         .iter()
         .map(|id| {
             let model = if let Some(model) = store.model(id).map_err(ApiError::storage)? {
+                model
+            } else if request.kind == brewery_worker::behavior_direction::JOB
+                && request.input_ids.len() == 1
+                && store.scratch(id).map_err(ApiError::storage)?.is_some_and(|s| s.is_indexed_hf())
+            {
+                let pin = request.options.get("model_sha256").and_then(Value::as_str)
+                    .ok_or_else(|| ApiError::bad("expected the indexed HF tree SHA-256"))?;
+                let (model, _, editor) = crate::scratch::indexed::direction_source(store, id, pin)?;
+                direction_editor = editor;
+                scratch_pins.insert(model.path.clone(), pin.to_owned());
                 model
             } else if matches!(
                 request.kind.as_str(),
@@ -886,11 +897,16 @@ fn prepare_job(app: &App, store: &Store, request: NewJob) -> Result<(Job, Envelo
             .iter()
             .find(|effective| effective.id == host)
             .ok_or_else(|| ApiError(StatusCode::CONFLICT, "worker unavailable".into()))?;
-        if !entry.capabilities[&request.kind] {
+        let capability = if matches!(inputs.as_slice(), [i] if brewery_worker::qwen4_direction::job(&request.kind, &i.kind)) {
+            brewery_worker::qwen4_direction::CAPABILITY
+        } else {
+            &request.kind
+        };
+        if !entry.capabilities[capability] {
             let message = if SIMPLE_WORKFLOWS.contains(&request.kind.as_str()) {
                 entry.capability_reason(&request.kind).text
             } else {
-                entry.reasons[&request.kind].clone()
+                entry.reasons.get(capability).cloned().unwrap_or_else(|| "configure a pinned Qwen4 CPU runtime on the source worker".into())
             };
             return Err(ApiError(StatusCode::CONFLICT, message));
         }
@@ -935,7 +951,8 @@ fn prepare_job(app: &App, store: &Store, request: NewJob) -> Result<(Job, Envelo
     } else {
         request
     };
-    let (job, mut envelope) = request.build(host, inputs, prompt).map_err(ApiError::bad)?;
+    let (mut job, mut envelope) = request.build(host, inputs, prompt).map_err(ApiError::bad)?;
+    job.remote_editor = direction_editor;
     envelope.scratch_pins = scratch_pins;
     if job.kind == sensitivity::JOB {
         crate::sensitivity::prepare(&mut envelope, sensitivity_revision.as_deref())?;

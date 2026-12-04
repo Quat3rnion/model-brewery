@@ -213,6 +213,12 @@ have the same format as the conversion.
    export returns a file in the convert job result, not a Library model.
    Other architectures keep their existing limits.
 
+For Qwen4 direction fitting, screening, or embedding edits, read
+[Fit and screen indexed Qwen4 directions](../../../OPERATOR.md#fit-and-screen-indexed-qwen4-directions).
+Check `qwen4_direction` and the registered contrast name before submission.
+Report the exact tree pin, fit and screen counts, and screen embedding mode.
+Read append-only notes with `get_direction`; only the operator can add a note.
+
 Report what the result shows: the output SHA-256 and size, the quantizer
 SHA-256, and the tensor types read from the file (`report.gguf_tensors`).
 `artifact_model_id` appears only after the independent `verify` passes.

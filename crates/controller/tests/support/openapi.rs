@@ -113,6 +113,11 @@ fn contract_covers_the_controller_operations_and_resolves_local_refs() {
         ("post", "/api/admin/directions/import", "importDirection"),
         (
             "post",
+            "/api/admin/directions/{id}/versions/{version}/annotations",
+            "appendDirectionAnnotation",
+        ),
+        (
+            "post",
             "/api/admin/evaluation-sets",
             "registerEvaluationSet",
         ),
@@ -353,6 +358,7 @@ fn contract_covers_the_controller_operations_and_resolves_local_refs() {
             "search_ablation",
             "screen_ablation",
             "screen_hgn_ablation",
+            "qwen4_ablation_screen",
             "heretic",
             "heretic_reproduce",
             "imported_direction"
@@ -360,7 +366,7 @@ fn contract_covers_the_controller_operations_and_resolves_local_refs() {
     );
     assert_eq!(
         schemas["BehaviorDirectionJob"]["properties"]["input_ids"]["x-brewery-input-kinds"],
-        json!([["gguf", "hgn", "hgn-v2"]])
+        json!([["gguf", "hgn", "hgn-v2", "hf"]])
     );
     assert!(schemas["BehaviorDirectionResult"]["properties"]["runtime_sha256"].is_object());
     let ids: BTreeSet<_> = operations.iter().map(|entry| entry.2).collect();

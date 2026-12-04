@@ -89,6 +89,17 @@ pub(crate) fn gguf_source(store: &Store, id: &str, pin: &str) -> Result<(Model, 
     Ok((model, editor))
 }
 
+pub(crate) fn direction_source(store: &Store, id: &str, pin: &str) -> Result<(Model, String, Option<Uuid>)> {
+    let (mut model, _, producer) = parent(store, id, pin)?;
+    let root = model.id.clone();
+    model.id = id.into();
+    if producer.is_some() {
+        model.sha256 = Some(pin.into());
+        model.name = format!("Indexed scratch revision ({id})");
+    }
+    Ok((model, root, producer.map(|(_, editor)| editor)))
+}
+
 pub(super) fn copy(app: &App, request: Create, headers: &HeaderMap) -> Result<Response> {
     let (request, submission) =
         read_submission(headers, "scratch-indexed-copy", Ok(Json(request)))?;
@@ -148,21 +159,21 @@ fn submit(
         revert,
     };
     let evidence = if let Some(input) = ablation_request {
-        if input.include_embeddings
-            || input.variant != scratch::ablation::Variant::Plain
+        if input.variant != scratch::ablation::Variant::Plain
             || input.direction.version != behavior_direction::VERSION
         {
             return Err(ApiError::bad(
-                "indexed HF ablation requires plain, no embeddings and a version 2 direction",
+                "indexed HF ablation requires plain and a version 2 direction",
             ));
         }
         let row = crate::directions::load(&store, &input.direction.id, input.direction.version)?;
-        let imported = crate::directions::import::Provenance::from_artifact(&row)?
-            .filter(|p| p.manifest.model_sha256 == request.parent_sha256)
-            .filter(|_| row["model_id"] == model.id && row["runtime"] == "hf")
-            .ok_or_else(|| {
-                ApiError::bad("use an operator-imported direction for the exact indexed HF parent")
-            })?;
+        let imported = crate::directions::import::Provenance::from_artifact(&row)?;
+        if row["model_sha256"] != request.parent_sha256
+            || !(row["runtime"] == "hf" && imported.is_some() && row["model_id"] == model.id
+                || row["runtime"] == "qwen4_moe" && imported.is_none() && (row["model_id"] == id || row["model_id"] == model.id))
+        {
+            return Err(ApiError::bad("use a direction for the exact indexed HF parent"));
+        }
         let fit: behavior_direction::Fit =
             serde_json::from_value(row["fit"].clone()).map_err(ApiError::storage)?;
         let direction = fit
@@ -174,6 +185,7 @@ fn submit(
         request.edit = Some(native::Edit {
             direction,
             settings: input.settings(),
+            include_embeddings: input.include_embeddings,
         });
         Some(input.indexed_evidence(imported))
     } else {

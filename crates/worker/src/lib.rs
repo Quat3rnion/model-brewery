@@ -12,6 +12,7 @@ pub mod hy4;
 pub mod locate_edit;
 pub mod operational;
 pub mod qsa;
+pub mod qwen4_direction;
 pub mod resources;
 pub mod scratch_eval;
 pub mod sensitivity;

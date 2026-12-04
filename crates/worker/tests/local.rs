@@ -120,6 +120,7 @@ fi
 }
 
 const QWEN_EMBEDDING: &str = "model.language_model.embed_tokens.weight";
+const QWEN_PLE_VALUE: &str = "model.language_model.layers.1.ple.value_proj.weight";
 const QWEN_LINEAR: &str = "model.language_model.layers.0.linear_attn.out_proj.weight";
 const QWEN_FULL: &str = "model.language_model.layers.1.self_attn.o_proj.weight";
 const QWEN_SHARED: [&str; 2] = [
@@ -148,6 +149,7 @@ fn synthetic_qwen_snapshot(snapshot: &Path) -> String {
             "model-00002-of-00002.safetensors",
             vec![
                 (QWEN_EMBEDDING, vec![2, 2]),
+                (QWEN_PLE_VALUE, vec![2, 2]),
                 (QWEN_FULL, vec![2, 2]),
                 (QWEN_SHARED[1], vec![2, 2]),
                 (QWEN_EXPERT[1], vec![2, 2, 2]),
@@ -185,7 +187,7 @@ fn synthetic_qwen_snapshot(snapshot: &Path) -> String {
     }
     fs::write(
         snapshot.join("config.json"),
-        br#"{"model_type":"qwen4_moe","text_config":{"model_type":"qwen4_moe_text","hidden_size":2,"num_hidden_layers":2,"num_experts":2,"layer_types":["linear_attention","full_attention"],"mtp_num_hidden_layers":1}}"#,
+        br#"{"model_type":"qwen4_moe","text_config":{"model_type":"qwen4_moe_text","hidden_size":2,"num_hidden_layers":2,"num_experts":2,"layer_types":["linear_attention","full_attention"],"mtp_num_hidden_layers":1,"ple_layer_ids":[2]}}"#,
     )
     .unwrap();
     fs::write(
@@ -376,6 +378,24 @@ fn indexed_scratch_edits_bf16_residual_writers_and_restores_parent() {
     let restored_path = backing.join("snapshot-revert/brewery-private-hf-scratch");
     assert_eq!(restored["revision_sha256"], pin);
     assert_eq!(fixture_tree_pin(&restored_path), pin);
+    let embedded = submit(
+        "snapshot-embedding-edit",
+        json!({"parent_sha256":pin,"producer":"snapshot-copy",
+            "edit":{"direction":[1.,0.],"include_embeddings":true,
+            "settings":{"first_layer":0,"last_layer":1,
+            "kernel":{"shape":"flat","peak":0,"width":1.,"min_weight":0.},"variant":"plain","alpha":1.}}}),
+    );
+    assert_eq!(embedded["delta"]["changed_tensors"], 8);
+    let edited_shard = backing.join("snapshot-embedding-edit/brewery-private-hf-scratch")
+        .join(unchanged.file_name().unwrap());
+    assert_eq!(tensor(&edited_shard, QWEN_EMBEDDING), [0, 0x4000, 0, 0x4080]);
+    assert_eq!(tensor(&edited_shard, QWEN_PLE_VALUE), [0, 0, 0x4040, 0x4080]);
+    let restored = submit(
+        "snapshot-embedding-revert",
+        json!({"parent_sha256":embedded["revision_sha256"],"producer":"snapshot-embedding-edit","revert":true}),
+    );
+    assert_eq!(restored["revision_sha256"], pin);
+    assert_eq!(fixture_tree_pin(&backing.join("snapshot-embedding-revert/brewery-private-hf-scratch")), pin);
 }
 
 fn testrpc_prepare(rig: &Rig, id: &str, job: Value) -> Value {
