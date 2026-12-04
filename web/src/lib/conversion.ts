@@ -11,7 +11,8 @@ import { buildConvertJob, type ConvertForm } from './convert';
 import { obj } from './reports';
 import type { Model } from './types';
 
-export const STAGES = ['inspect', 'plan', 'convert', 'verify', 'runtime'] as const;
+export const REQUIRED_STAGE_CAPABILITIES = ['inspect', 'plan', 'convert', 'verify'] as const;
+export const STAGES = [...REQUIRED_STAGE_CAPABILITIES, 'runtime'] as const;
 export type Stage = (typeof STAGES)[number];
 export const STAGE_LABEL: Record<Stage, string> = { inspect: 'Inspect', plan: 'Plan', convert: 'Convert', verify: 'Verify', runtime: 'Runtime check' };
 
@@ -136,7 +137,7 @@ export type StageStatus = 'pending' | 'queued' | 'running' | 'succeeded' | 'fail
  */
 export function stageRows(c: Conversion, jobStates: Record<string, string | undefined>): { stage: Stage; status: StageStatus; jobId: string | null }[] {
   const cur = c.stage ? STAGES.indexOf(c.stage) : -1;
-  const stages = c.jobIds.runtime || c.qualityStatus === 'pending' ? STAGES : STAGES.slice(0, -1);
+  const stages = c.jobIds.runtime || c.qualityStatus === 'pending' ? STAGES : REQUIRED_STAGE_CAPABILITIES;
   return stages.map((stage, i) => {
     const jobId = c.jobIds[stage] ?? null;
     let status: StageStatus;

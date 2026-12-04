@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildConversion, parseConversion, parseConversions, stageRows, isActiveConversion, newerConversion, STAGES } from './conversion';
+import { buildConversion, parseConversion, parseConversions, stageRows, isActiveConversion, newerConversion, STAGES, REQUIRED_STAGE_CAPABILITIES } from './conversion';
 import { ConversionSubmitter } from './conversions.svelte';
 
 import type { ConvertForm } from './convert';
@@ -79,6 +79,10 @@ describe('workflow parsing', () => {
     const structural = parseConversion(wf({ stage: 'verify', state: 'succeeded', quality_status: 'not_checked', quality_reason: 'Quality not checked: no runner.' }))!;
     expect(stageRows(structural, {}).at(-1)?.stage).toEqual('verify');
     expect(structural.qualityReason).toEqual('Quality not checked: no runner.');
+  });
+  it('requires only structural stage capabilities even though runtime is a display stage', () => {
+    expect(REQUIRED_STAGE_CAPABILITIES).toEqual(['inspect', 'plan', 'convert', 'verify']);
+    expect(STAGES).toContain('runtime');
   });
 });
 

@@ -15,7 +15,7 @@
   import { untrack } from 'svelte';
   import { SvelteMap } from 'svelte/reactivity';
   import { errorText } from '../lib/api';
-  import { conversionRunHref, STAGES, type ConversionBody } from '../lib/conversion';
+  import { conversionRunHref, REQUIRED_STAGE_CAPABILITIES, type ConversionBody } from '../lib/conversion';
   import type { Blocker } from '../lib/blockers';
   import { conversions, type ConversionStarter } from '../lib/conversions.svelte';
   import { capability, hostName, modelLabel } from '../lib/format';
@@ -177,8 +177,8 @@
   const standalone = $derived(source.kind === 'safetensors');
   const assets = $derived((brewery.state?.models ?? []).filter(m => m.kind === 'assets' && m.host === source.host && m.available !== false));
   const selectedAsset = $derived(assets.find(asset => asset.id === draft.assetId));
-  const requirements = $derived(format === 'hgn' ? ['hgn_layer_recipe', ...STAGES]
-    : ['gguf_layer_recipe', 'gguf_output', standalone ? 'gguf_safetensors_output' : 'gguf_hf_output', ...STAGES]);
+  const requirements = $derived(format === 'hgn' ? ['hgn_layer_recipe', ...REQUIRED_STAGE_CAPABILITIES]
+    : ['gguf_layer_recipe', 'gguf_output', standalone ? 'gguf_safetensors_output' : 'gguf_hf_output', ...REQUIRED_STAGE_CAPABILITIES]);
   const setup = $derived.by((): Blocker[] => {
     const worker = hostName(brewery.state?.hosts ?? [], source.host);
     const fallback = `#/settings/infrastructure?host=${encodeURIComponent(source.host)}&section=policy`;

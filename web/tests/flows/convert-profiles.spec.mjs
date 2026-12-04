@@ -96,6 +96,18 @@ test('GGUF uses only the source host; mode selections stay separate and the URL 
   expect(controller.requests('POST', '/api/jobs')).toHaveLength(0);
 });
 
+test('older controllers can start GGUF conversions without a runtime capability', async ({ page, controller }) => {
+  const state = convertState();
+  delete state.eligibility;
+  Object.assign(state.hosts[0].capabilities, { gguf_output: true, gguf_hf_output: true });
+  expect(state.hosts[0].capabilities).not.toHaveProperty('runtime');
+  controller.respond('GET', '/api/state', { json: state });
+  await controller.open(page, 'convert?format=gguf');
+  await pick(page, '#gg-source', /^Fixture checkpoint/);
+  await page.locator('#gg-choice').selectOption('preset:Q8_0');
+  await expect(page.getByRole('button', { name: 'Start GGUF conversion', exact: true })).toBeEnabled();
+});
+
 test('layer recipes put host setup first and show one geometry warning after an explicit read', async ({ page, controller }) => {
   controller.load('weight-reads');
   await controller.open(page, 'convert?format=recipe');

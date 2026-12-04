@@ -13,7 +13,7 @@
   import { brewery } from '../lib/store.svelte';
   import { capability, hostName, modelLabel } from '../lib/format';
   import { profileStore } from '../lib/profiles.svelte';
-  import { conversionRunHref, STAGES, type ConversionBody } from '../lib/conversion';
+  import { conversionRunHref, REQUIRED_STAGE_CAPABILITIES, type ConversionBody } from '../lib/conversion';
   import { hostWorkflowEligibility } from '../lib/eligibility';
   import type { Blocker } from '../lib/blockers';
   import { validSha } from '../lib/ggufSource';
@@ -79,7 +79,7 @@
     const decision = hostWorkflowEligibility(brewery.state?.eligibility, src.host, 'gguf_output', { kind, rocmfpx: fork });
     if (decision) return decision.reasons.map((r) => ({ host, text: r.text, fixAnchor: r.fix_anchor }));
     if (target.scheduling_paused) return [{ host, text: 'Resume job scheduling', fixAnchor: `#/settings/infrastructure?host=${encodeURIComponent(src.host)}&section=policy` }];
-    const required = ['gguf_output', ...STAGES, ...(fork ? ['gguf_rocmfpx_output'] : []), ...(kind === 'gguf' ? [] : [`gguf_${kind}_output`])];
+    const required = ['gguf_output', ...REQUIRED_STAGE_CAPABILITIES, ...(fork ? ['gguf_rocmfpx_output'] : []), ...(kind === 'gguf' ? [] : [`gguf_${kind}_output`])];
     return required.flatMap((key) => {
       const cap = capability(target, key);
       const reason = target.capability_reasons?.[key];
