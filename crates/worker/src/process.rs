@@ -860,6 +860,14 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         }
         if matches!(
             job.kind.as_str(),
+            gguf_quality::JOB | gguf_quality::STAGE
+        ) || runtime_eval::requested(&job.kind, &job.options) {
+            command.env(
+                "BREWERY_CONVERTER_DISK_RESERVE_BYTES",
+                w.disk_floor(job.resources.disk_reserve_bytes).to_string(),
+            );
+        } else if matches!(
+            job.kind.as_str(),
             "inspect" | "plan" | "convert" | "verify" | scratch_eval::GGUF
         ) {
             let reserve = if bounds.disk_reserve_bytes.is_some()
