@@ -3090,7 +3090,7 @@
         "x-brewery-max-utf8-bytes": 4096,
         "description": "Absolute worker path, at most 4096 UTF-8 bytes, without '..' segments or control characters. Registration also requires a filename component."
       },
-      "ModelKind": {"type": "string", "enum": ["gguf", "hf", "safetensors", "hgn", "hgn-archive", "brewery-bundle", "hgn-v2", "ht43", "gsm8k-baseline", "gsm8k-predictions", "gsm8k-evaluation", "assets", "imatrix", "ngram", "vision", "mtp", "weight-calibration", "qsa-corpus", "qsa-indexer"], "description": "hgn-archive is a structural native HGN archive. qsa-corpus is a training or held-out corpus. qsa-indexer contains trained indexer weights only. These kinds are not inference models."},
+      "ModelKind": {"type": "string", "enum": ["gguf", "hf", "safetensors", "hgn", "hgn-archive", "brewery-bundle", "hgn-v2", "ht43", "gsm8k-baseline", "gsm8k-predictions", "gsm8k-evaluation", "assets", "imatrix", "imatrix-calibration", "ngram", "vision", "mtp", "weight-calibration", "qsa-corpus", "qsa-indexer"], "description": "hgn-archive is a structural native HGN archive. qsa-corpus is a training or held-out corpus. qsa-indexer contains trained indexer weights only. These kinds are not inference models."},
       "NewModel": {
         "type": "object", "required": ["host", "path", "kind"], "additionalProperties": false,
         "properties": {
@@ -3150,7 +3150,7 @@
           "truncated": {"type": "boolean"}
         }
       },
-      "JobKind": {"type": "string", "enum": ["compare", "trace", "inspect", "plan", "convert", "verify", "generate", "evaluate", "baseline", "benchmark", "transfer", "transfer_preview", "cache_cleanup", "hf_download", "weight_inspect", "weight_propose", "weight_tune", "weight_apply", "exl3_layer", "sensitivity", "circuit", "quantization_damage", "behavior_direction", "qsa_train"]},
+      "JobKind": {"type": "string", "enum": ["compare", "trace", "inspect", "plan", "convert", "verify", "generate", "evaluate", "baseline", "benchmark", "transfer", "transfer_preview", "cache_cleanup", "hf_download", "weight_inspect", "weight_propose", "weight_tune", "weight_apply", "exl3_layer", "sensitivity", "circuit", "quantization_damage", "behavior_direction", "qsa_train", "imatrix"]},
       "JobState": {"type": "string", "enum": ["queued", "running", "succeeded", "failed", "cancelled"]},
       "CapabilityMap": {
         "type": "object", "description": "Map from each known job kind to its availability.",
@@ -3328,7 +3328,8 @@
           {"$ref": "#/components/schemas/SensitivityJob"}, {"$ref": "#/components/schemas/CircuitJob"},
           {"$ref": "#/components/schemas/QuantizationDamageJob"},
           {"$ref": "#/components/schemas/BehaviorDirectionJob"},
-          {"$ref": "#/components/schemas/QsaTrainJob"}
+          {"$ref": "#/components/schemas/QsaTrainJob"},
+          {"$ref": "#/components/schemas/ImatrixJob"}
         ],
         "discriminator": {
           "propertyName": "kind",
@@ -3344,8 +3345,28 @@
             "sensitivity": "#/components/schemas/SensitivityJob", "circuit": "#/components/schemas/CircuitJob",
             "quantization_damage": "#/components/schemas/QuantizationDamageJob",
             "behavior_direction": "#/components/schemas/BehaviorDirectionJob",
-            "qsa_train": "#/components/schemas/QsaTrainJob"
+            "qsa_train": "#/components/schemas/QsaTrainJob",
+            "imatrix": "#/components/schemas/ImatrixJob"
           }
+        }
+      },
+      "ImatrixJob": {
+        "description": "Collect a CPU importance matrix from one unsplit Qwen4 GGUF and one local UTF-8 calibration file on the same worker. Supply both SHA-256 pins. Success registers the matrix in the Library and records calibration, source and runtime provenance in the producing job.",
+        "allOf": [{"$ref": "#/components/schemas/JobRequestFields"}, {"$ref": "#/components/schemas/NoPrompt"}, {"$ref": "#/components/schemas/DefaultInputHost"}],
+        "required": ["input_ids", "options"],
+        "properties": {
+          "kind": {"const": "imatrix"},
+          "input_ids": {"minItems": 2, "maxItems": 2, "x-brewery-input-kinds": [["gguf"], ["imatrix-calibration"]]},
+          "options": {"$ref": "#/components/schemas/ImatrixOptions"}
+        }
+      },
+      "ImatrixOptions": {
+        "type": "object", "required": ["source_sha256", "calibration_sha256", "ctx", "chunks"], "additionalProperties": false,
+        "properties": {
+          "source_sha256": {"$ref": "#/components/schemas/ScratchHash"}, "calibration_sha256": {"$ref": "#/components/schemas/ScratchHash"},
+          "ctx": {"type": "integer", "minimum": 64, "maximum": 4096, "multipleOf": 32},
+          "chunks": {"type": "integer", "minimum": 1, "maximum": 512},
+          "threads": {"$ref": "#/components/schemas/Threads"}
         }
       },
       "JobRequestFields": {

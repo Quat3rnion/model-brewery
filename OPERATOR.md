@@ -1775,6 +1775,30 @@ each tensor in `report.gguf_tensors`. Both output forms carry
 The `qwen4_exp` Flash-Next checkpoint remains inspection-only. Qwen4 MoE
 support does not add export for `Qwen4ExpForConditionalGeneration`.
 
+**Requantize a Qwen4 GGUF.** Register the unsplit BF16 GGUF in the Library
+on a worker with `gguf_output`. Configure `BREWERY_QWEN4_QUANTIZER` and
+`BREWERY_QWEN4_QUANTIZER_SHA256` for the revision above. Use the ordinary
+GGUF conversion with `[bf16_model_id, optional_imatrix_id]` and an upstream
+catalog preset. F16 uses no matrix. The output keeps the original Brewery
+provenance. The plan keeps the Qwen4 output hyperconnection and three NextN
+projections in source precision for matrix-dependent presets that cannot
+quantize those tensors with the pinned collector. Q2_0 uses Q8_0 for the
+128-wide PLE table. Other unexpected fallbacks or missing required matrix
+entries fail conversion. Q1_0, TQ1_0, and TQ2_0 report a quality warning:
+check perplexity and generation before distribution.
+
+**Collect an importance matrix.** Enable the `imatrix` job on the worker,
+and configure `BREWERY_QWEN4_IMATRIX` and `BREWERY_QWEN4_IMATRIX_SHA256` for
+`llama-imatrix` from the same revision. Register one unsplit Qwen4 GGUF and
+one local UTF-8 file (at most 8 MiB) of kind `imatrix-calibration` on that
+worker. Use `POST /api/jobs` with `kind: "imatrix"`, the two IDs in that
+order, and `options` with `source_sha256`, `calibration_sha256`, `chunks`
+and `ctx`. The worker checks the two hashes before launch and runs the
+collector on CPU without network access. It verifies the requested chunk
+count and context size before it registers a Library `imatrix`. Its
+`job_id` links to the full calibration receipt. Check that the collected
+matrix comes from the same model family and revision as the BF16 source.
+
 ### Job kinds
 
 `transfer`, `transfer_preview`, `cache_cleanup`, `compare`, `inspect`,

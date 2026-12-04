@@ -31,6 +31,7 @@ pub const KINDS: &[&str] = &[
     "weight_apply",
     brewery_worker::exl3_layer::JOB,
     brewery_worker::qsa::JOB,
+    brewery_worker::imatrix::JOB,
 ];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -125,6 +126,7 @@ impl NewModel {
                 | "assets"
                 | "imatrix"
                 | "weight-calibration"
+                | brewery_worker::imatrix::CALIBRATION
                 | "ngram"
                 | "vision"
                 | "mtp"
@@ -708,6 +710,7 @@ impl Host {
                     | brewery_worker::behavior_direction::JOB
                     | brewery_worker::exl3_layer::JOB
                     | brewery_worker::qsa::JOB
+                    | brewery_worker::imatrix::JOB
             ) || crate::weights::is_kind(kind);
             let enabled = options.remove(kind).unwrap_or(!opt_in)
                 && (kind != "benchmark" || benchmark_configured);
@@ -730,6 +733,8 @@ impl Host {
                         "Configure a native EXL3 helper and opt in on this worker"
                     } else if kind == brewery_worker::qsa::JOB {
                         "Configure and verify the QSA GPU runtime and opt in on this worker"
+                    } else if kind == brewery_worker::imatrix::JOB {
+                        "Configure the pinned CPU importance-matrix collector and opt in on this worker"
                     } else if crate::weights::is_kind(kind) {
                         "Weight editing is not configured on this worker"
                     } else if opt_in {
@@ -1413,6 +1418,12 @@ impl NewJob {
                 }
                 "transfer" | "transfer_preview" => (1..=32).contains(&n),
                 "cache_cleanup" | "benchmark" | "hf_download" => n == 0,
+                brewery_worker::imatrix::JOB => {
+                    n == 2
+                        && main == "gguf"
+                        && second == brewery_worker::imatrix::CALIBRATION
+                        && inputs.iter().all(|m| m.host == host)
+                }
                 "weight_inspect" | "weight_propose" | "weight_apply" => weight_source && n == 1,
                 brewery_worker::exl3_layer::JOB => {
                     n == 1 && main == "safetensors" && host == inputs[0].host && host != "auto"
@@ -1467,6 +1478,9 @@ impl NewJob {
                     .map_err(|e| format!("{e:#}"))?;
             } else if self.kind == brewery_worker::qsa::JOB {
                 brewery_worker::qsa::Spec::parse(&Value::Object(self.options.clone()))
+                    .map_err(|e| format!("{e:#}"))?;
+            } else if self.kind == brewery_worker::imatrix::JOB {
+                brewery_worker::imatrix::Options::parse(&Value::Object(self.options.clone()))
                     .map_err(|e| format!("{e:#}"))?;
             } else if crate::weights::is_kind(&self.kind) {
                 if inputs.iter().any(|input| input.host != host) {

@@ -32,7 +32,8 @@ def shard(path, tensors):
         for name, entry in header.items():
             if entry["dtype"] == "I64" and (values := constants.get(name.rsplit(".", 1)[-1])):
                 file.seek(start + entry["data_offsets"][0])
-                file.write(struct.pack(f"<{len(values)}q", *values))
+                n = entry["shape"][0]
+                file.write(struct.pack(f"<{n}q", *values[:n]))
 
 
 def fixture(root, arch, tensors, *, sharded=False, **config):
@@ -67,12 +68,14 @@ def flash_next(*, quantizable=False):
     if quantizable:
         text.update(hidden_size=256, hc_lowrank=256, head_dim=128, moe_intermediate_size=256,
                     shared_expert_intermediate_size=256, linear_key_head_dim=64,
-                    linear_value_head_dim=64, ple_embed_dim=512)
+                    linear_value_head_dim=64, ple_embed_dim=256, heads_per_ngram=1,
+                    indexer_head_dim=64)
         vision["out_hidden_size"] = 256
     h = text["hidden_size"]
     rank, head, ffn, shared = (text[k] for k in (
         "hc_lowrank", "head_dim", "moe_intermediate_size", "shared_expert_intermediate_size"))
     kd, vd, ple_width = (text[k] for k in ("linear_key_head_dim", "linear_value_head_dim", "ple_embed_dim"))
+    indexer_dim = text["indexer_head_dim"]
     qkv = 4 * kd + 4 * vd
     lm = "model.language_model."
     mixer = "hyper_connection_mixer."
@@ -103,15 +106,16 @@ def flash_next(*, quantizable=False):
             prefix = layer + "self_attn."
             attn = {"q_proj.weight": [4 * head, h], "k_proj.weight": [head, h], "v_proj.weight": [head, h],
                     "o_proj.weight": [h, 2 * head], "q_norm.weight": [head], "k_norm.weight": [head],
-                    "indexer.index_qk_proj.weight": [6, h], "indexer.q_layernorm.weight": [2],
-                    "indexer.k_layernorm.weight": [2]}
+                    "indexer.index_qk_proj.weight": [3 * indexer_dim, h],
+                    "indexer.q_layernorm.weight": [indexer_dim],
+                    "indexer.k_layernorm.weight": [indexer_dim]}
         shapes.update({prefix + k: v for k, v in attn.items()})
     ple = lm + "layers.0.ple."
     for key, dims in {
         "key_proj.weight": [2 * h, ple_width], "value_proj.weight": [h, ple_width], "norm_key.weight": [2 * h],
         "norm_query.weight": [2 * h], "norm_conv.weight": [2 * h], "conv1d.weight": [2 * h, 1, 3],
-        "ple_embedding.ngram_embedding.shard_1.weight": [3, ple_width // 4],
-        "ple_embedding.ngram_embedding.shard_0.weight": [5, ple_width // 4],
+        "ple_embedding.ngram_embedding.shard_1.weight": [3, ple_width // (2 * text["heads_per_ngram"])],
+        "ple_embedding.ngram_embedding.shard_0.weight": [5, ple_width // (2 * text["heads_per_ngram"])],
     }.items():
         shapes[ple + key] = dims
     vis = "model.visual."
@@ -128,7 +132,8 @@ def flash_next(*, quantizable=False):
         shapes[vis + key + ".bias"] = dims[:1]
     tensors = [(k, v, 2 * math.prod(v)) for k, v in shapes.items()]
     tensors += [(ple + "ple_embedding." + k, [n], 8 * n, "I64") for k, n in
-                (("layer_multipliers", 3), ("ngram_heads_offsets", 4), ("ngram_heads_vocab_sizes", 4))]
+                (("layer_multipliers", 3), ("ngram_heads_offsets", 2 * text["heads_per_ngram"]),
+                 ("ngram_heads_vocab_sizes", 2 * text["heads_per_ngram"]))]
     return tensors, dict(model_type="qwen4_exp", text_config=text, vision_config=vision, image_token_id=2)
 
 
@@ -147,7 +152,8 @@ class HfGguf(unittest.TestCase):
             config["text_config"].update(model_type="qwen4_moe_text", vocab_size=248320,
                                          max_position_embeddings=64, rms_norm_eps=1e-6,
                                          rope_parameters={"rope_theta": 10000, "mrope_interleaved": True,
-                                                          "mrope_section": [1, 1, 0], "rope_type": "default"})
+                                                          "mrope_section": [6, 5, 5], "rope_type": "default",
+                                                          "partial_rotary_factor": 0.25})
             tensors = [(name, [248320, 256], 248320 * 512) if name.endswith("embed_tokens.weight")
                        or name == "lm_head.weight" else entry for entry in tensors for name in entry[:1]]
             fixture(source, "Qwen4MoeForConditionalGeneration", tensors, sharded=True, **config)
@@ -181,12 +187,16 @@ class HfGguf(unittest.TestCase):
                 "BREWERY_QWEN4_QUANTIZER", "BREWERY_QWEN4_QUANTIZER_SHA256")}
             env.update(BREWERY_GGUF_HF_EXPORTER=str(CLI), BREWERY_CPU_THREADS="2",
                        BREWERY_GGUF_QUANTIZER=env["BREWERY_QWEN4_QUANTIZER"])
-            save(root / "worker.json", {"root": str(root / "worker"), "source_roots": [str(source)],
+            matrix_tool = os.getenv("BREWERY_QWEN4_IMATRIX")
+            if matrix_tool:
+                env.update(BREWERY_QWEN4_IMATRIX=matrix_tool,
+                           BREWERY_QWEN4_IMATRIX_SHA256=os.environ["BREWERY_QWEN4_IMATRIX_SHA256"])
+            save(root / "worker.json", {"root": str(root / "worker"), "source_roots": [str(source), str(root / "text")],
                                         "engine": str(bins / "brewery-engine"), "engine_env": env})
             save(root / "dispatch.json", {"hosts": {"fixture": {
                 "local": True, "worker": str(bins / "brewery-worker"), "config": str(root / "worker.json"),
                 "capabilities": {"inspect": True, "plan": True, "convert": True, "verify": True,
-                                 "gguf_output": True, "gguf_hf_output": True}}}})
+                                 "gguf_output": True, "gguf_hf_output": True, "imatrix": bool(matrix_tool)}}}})
             with controller(root, 0) as url:
                 model, _ = request(url, "models", {"kind": "hf", "host": "fixture", "path": str(source)})
                 for component, preset in [("text", p) for p in ("BF16", "Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M")] + [("mmproj", "BF16")]:
@@ -210,6 +220,51 @@ class HfGguf(unittest.TestCase):
                         self.assertIn(preset.removesuffix("_M"), types.values())
                     else:
                         self.assertEqual(types["v.patch_embd.weight"], "F32")
+                if matrix_tool:
+                    import hashlib
+                    with (root / "text/model.gguf").open("rb") as file:
+                        fp_sha = hashlib.file_digest(file, "sha256").hexdigest()
+                    (root / "text/calibration.txt").write_text("A small calibration fixture repeats these words. " * 80)
+                    txt_sha = hashlib.sha256((root / "text/calibration.txt").read_bytes()).hexdigest()
+                    model, _ = request(url, "models", {"kind":"gguf", "host":"fixture", "path":str(root/"text/model.gguf")})
+                    corpus, _ = request(url, "models", {"kind":"imatrix-calibration", "host":"fixture",
+                                                       "path":str(root/"text/calibration.txt")})
+                    created, _ = request(url, "jobs", {"kind":"imatrix", "input_ids":[model["id"], corpus["id"]],
+                                                       "options":{"source_sha256":fp_sha,"calibration_sha256":txt_sha,
+                                                                  "ctx":64,"chunks":2,"threads":2}})
+                    until = time.monotonic() + 150
+                    while created["state"] in ("queued", "running") and time.monotonic() < until:
+                        time.sleep(.25)
+                        created, _ = request(url, "jobs/" + created["id"])
+                    log = root / "worker/jobs" / created["id"] / "engine-stderr.log"
+                    self.assertEqual(created["state"], "succeeded", (created, log.read_text() if log.is_file() else None))
+                    prov = created["result"]["provenance"]
+                    self.assertEqual((prov["source_sha256"], prov["calibration_sha256"], prov["ctx"], prov["chunks"]),
+                                     (fp_sha, txt_sha, 64, 2))
+                    for preset in ("IQ3_XXS", "Q2_0", "Q5_1"):
+                        with self.subTest(preset=preset):
+                            flow, _ = request(url, "conversions", {"format":"gguf", "input_ids":[model["id"], created["result"]["library_model_id"]],
+                                                                   "options":{"preset":preset}})
+                            until = time.monotonic() + 150
+                            while flow["state"] == "running" and time.monotonic() < until:
+                                time.sleep(.25)
+                                flow, _ = request(url, "conversions/" + flow["id"])
+                            job_id = flow["job_ids"][flow["stage"]]
+                            log = root / "worker/jobs" / job_id / "engine-stderr.log"
+                            self.assertEqual(flow["state"], "succeeded", (flow, log.read_text() if log.is_file() else None))
+                            verified, _ = request(url, "jobs/" + job_id)
+                            types = {row["name"]: row["current_type"]
+                                     for row in verified["result"]["report"]["gguf_tensors"]}
+                            if preset == "IQ3_XXS":
+                                self.assertEqual(types["output_hc_down.weight"], "BF16")
+                                self.assertEqual(types["output_hc_up.weight"], "BF16")
+                                self.assertEqual(types["blk.2.nextn.eh_proj.weight"], "BF16")
+                                self.assertEqual(types["blk.2.nextn.hc_head_down.weight"], "BF16")
+                                self.assertEqual(types["blk.2.nextn.hc_head_up.weight"], "BF16")
+                                self.assertIn("IQ3_XXS", types.values())
+                            if preset == "Q2_0":
+                                self.assertEqual(types["per_layer_token_embd.weight"], "Q8_0")
+                                self.assertIn("Q2_0", types.values())
 
             # Exercise the editor worker's public CLI. It may open the private
             # revision only from its producer and matching tree SHA-256.

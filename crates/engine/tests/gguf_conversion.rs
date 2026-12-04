@@ -55,6 +55,32 @@ fn gguf_route_requires_a_dedicated_quantizer_before_reading_the_model() {
 }
 
 #[test]
+fn imatrix_refuses_inputs_that_do_not_match_their_pins() {
+    let tmp = tempfile::tempdir().unwrap();
+    let model = tmp.path().join("model.gguf");
+    let text = tmp.path().join("calibration.txt");
+    fs::write(&model, b"GGUF").unwrap();
+    fs::write(&text, b"calibration text").unwrap();
+    let out = stage(
+        tmp.path(),
+        "imatrix",
+        json!({"source_sha256":"0".repeat(64),"calibration_sha256":"1".repeat(64),
+               "ctx":128,"chunks":2}),
+        vec![
+            json!({"kind":"gguf","host":"fixture","path":model}),
+            json!({"kind":"imatrix-calibration","host":"fixture","path":text}),
+        ],
+        &private_quantizer(tmp.path()),
+    );
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("imatrix source SHA-256 mismatch"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
 fn scratch_conversion_routes_to_the_standalone_gguf_converter() {
     let tmp = tempfile::tempdir().unwrap();
     let weights = tmp.path().join("scratch.safetensors");
@@ -143,11 +169,11 @@ printf '%s\n' '{"source_format":"safetensors","export_supported":true,"expected_
         json!({"kind":"safetensors","host":"fixture","path":source}),
         json!({"kind":"assets","host":"fixture","path":assets}),
     ];
-    let inspect = |inputs: Vec<Value>| {
+    let inspect = |inputs: Vec<Value>, preset: &str| {
         let output = stage(
             root,
             "inspect",
-            json!({"output_format":"gguf","gguf_type":"Q8_0"}),
+            json!({"output_format":"gguf","gguf_type":preset}),
             inputs,
             &quantizer,
         );
@@ -155,7 +181,7 @@ printf '%s\n' '{"source_format":"safetensors","export_supported":true,"expected_
         output
     };
     let digest = || {
-        let output = inspect(inputs.clone());
+        let output = inspect(inputs.clone(), "Q8_0");
         assert!(
             output.status.success(),
             "{}",
@@ -164,6 +190,7 @@ printf '%s\n' '{"source_format":"safetensors","export_supported":true,"expected_
         let result: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(result["report"]["source_format"], "safetensors");
         assert_eq!(result["inputs"][1]["kind"], "assets");
+        assert!(result["report"].get("quality_warning").is_none());
         result["source_sha256"].clone()
     };
     let initial = digest();
@@ -171,9 +198,20 @@ printf '%s\n' '{"source_format":"safetensors","export_supported":true,"expected_
     assert_eq!(digest(), initial);
     fs::write(assets.join("config.json"), b"changed explicit metadata").unwrap();
     assert_ne!(digest(), initial);
+    for preset in ["Q1_0", "TQ1_0", "TQ2_0"] {
+        let output = inspect(inputs.clone(), preset);
+        assert!(output.status.success());
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(
+            result["report"]["quality_warning"]
+                .as_str()
+                .is_some_and(|warning| warning.contains("checkpoint was not trained")),
+            "missing quality warning for {preset}"
+        );
+    }
     let mut bad_pin = inputs;
     bad_pin[1]["bundle_sha256"] = json!("a".repeat(64));
-    let output = inspect(bad_pin);
+    let output = inspect(bad_pin, "Q8_0");
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("bundle SHA-256 mismatch"));
 }

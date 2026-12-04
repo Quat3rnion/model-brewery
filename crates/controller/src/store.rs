@@ -1258,6 +1258,31 @@ impl Store {
                 job.has_result = false;
             }
             checked
+        } else if job.kind == brewery_worker::imatrix::JOB && job.state == State::Succeeded {
+            let envelope = self.envelope(&job.id)?;
+            let verified = crate::gguf::imatrix_artifact(
+                job,
+                &envelope,
+                result.as_ref().unwrap_or(&Value::Null),
+            );
+            match verified {
+                Ok(model) if !job.cancel_requested => {
+                    result.as_mut().unwrap()["library_model_id"] = json!(model.id);
+                    Some(model)
+                }
+                failure => {
+                    job.state = if job.cancel_requested {
+                        State::Cancelled
+                    } else {
+                        State::Failed
+                    };
+                    job.progress = "Importance matrix was not registered".into();
+                    job.error = failure.err();
+                    job.has_result = false;
+                    result = None;
+                    None
+                }
+            }
         } else if job.kind == brewery_worker::qsa::JOB && job.state == State::Succeeded {
             let envelope = self.envelope(&job.id)?;
             match crate::qsa::verified_artifact(
