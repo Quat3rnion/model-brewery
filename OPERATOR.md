@@ -4605,6 +4605,104 @@ against the pinned Hub manifest before it adds the model to the Library.
 For gated public models, the long-lived Hub token is not sent to the Xet
 content service; the downloader uses a short-lived read ticket.
 
+### Use an SSH worker or verify an existing snapshot
+
+Set `capabilities.hf_download: true` and, for an existing snapshot,
+`capabilities.hf_register: true` in the dispatch entry for the worker.
+For a worker enrolled through SSH settings, set the same booleans
+in `hf_ssh_hosts.WORKER_ID` in the dispatch config, without the
+`capabilities` key.
+Set `hf_download` in the worker config. Give it the absolute `hfr` path
+and `max_bytes`. Set `allow_other_jobs: true` on a shared worker. The
+download stage must have room for partial files and the worker's disk
+reserve. A failed Xet file can restart twice. No retry changes the commit
+or switches to HTTP ranges.
+
+In MCP, use `create_job`. In REST, use `POST /api/jobs`. To start a download
+on a named worker, send `kind: "hf_download"`, `host`, and
+`options: {"repo_id":"OWNER/MODEL","revision":"FULL_COMMIT"}`. Omit
+`host` only for the backend downloader. A named revision is resolved
+once to a full commit before download.
+
+To verify an existing library snapshot, use `kind: "hf_register"` and
+put its one Library ID in `input_ids`. Use the same options and give the
+full 40-character commit. The worker reads the tree from an approved
+source root. It checks every Hub file and rejects all other entries
+except root `.cache` and `__pycache__` directories, which it ignores.
+Keep the files unchanged during this job. The controller attaches the
+receipt and digest to the same Library entry only on success. You can
+verify that entry again, but registration cannot replace its pinned digest.
+
+Use `get_job` to save `result` as JSON. It contains the pinned commit and
+`files`: local SHA-256, Git blob ID, and LFS SHA-256 when applicable. To
+check the bytes offline, run the command below. For a single-file
+download, pass the root of the download tree (not the file itself).
+Get the receipt from a trusted Brewery controller; this check does not
+authenticate a receipt from another source.
+
+```sh
+brewery-engine --verify-hf-receipt /absolute/snapshot < receipt.json
+```
+
+### Set up a worker for Hugging Face publication
+
+The operator sets an absolute `BREWERY_HF_OPERATOR_FILE` on the controller.
+Make it a private file with an `operator` name and a random 64-character
+lowercase hexadecimal `token`. This is the HTTP operator bearer. It is
+not a Hugging Face token.
+
+1. Set `hf_token_settings: true` and `capabilities.publish_hf: true` in the
+   worker's dispatch entry. For an enrolled SSH worker, set
+   `hf_ssh_hosts.WORKER_ID.publish_hf: true` instead. In worker config set
+   `hf_publish` with `python`, `token_file`, `max_bytes`, and `gguf_split`
+   if you publish GGUF files larger than 48 GB. Give absolute paths to a
+   trusted Python with `huggingface_hub` and `hf_xet`, and to
+   `llama-gguf-split`. On an indexed scratch editor, set `hf_publish` in
+   the editor generation's worker config. The editor and its normal worker
+   must use the same credential file. For local scratch on the same
+   machine, set `hf_publish.scratch_root` to the private controller scratch
+   directory. Do not add that directory to `source_roots`. The built-in
+   download lane does not publish. Use a Library path on a worker that
+   has publication enabled.
+2. Create the worker's `token_file` parent with mode `0700`, outside
+   source roots, controller state served by the web server, and worker
+   state. Do not put symlinks to locations outside the web asset directory
+   in that directory. If `hf_download` uses credentials on the same worker, give
+   both sections the same `token_file`. Use the operator bearer and
+   `PUT /api/settings/{host}/hf-token` with `{"token":...}` to set the
+   scoped Hugging Face access token. Give publication tokens write access
+   only to the intended Hub repos. Send credentials from private inputs,
+   not command arguments, job JSON, or agent chat. A publication locks
+   the credential slot from staging through verification. A delayed
+   removal cannot delete a token set after that removal started.
+3. Create or select the destination model repo. Review its current
+   contents, visibility, and the source license before publishing. The
+   job adds or replaces its file paths on `main`. It does not delete other
+   files, change visibility, or create the repo. Use a dedicated repo if
+   old files must not be visible. The generated card replaces `README.md`.
+   It does not declare a license. Keep all required license notices.
+4. Send the HTTP operator bearer and a new `Idempotency-Key` to
+   `POST /api/admin/hf-publish`. The body has `model_id` (Library or
+   scratch), `repo_id` (`OWNER/MODEL`), and `source_sha256`. Use the GGUF
+   hash for a single file. For a complete split set, give the tree hash
+   and use the first part as the Library path. For indexed SafeTensors,
+   give the tree hash. For a scratch conversion, give its exported GGUF
+   hash, not the SafeTensors tree hash. If more than one indexed scratch
+   export has that hash, send the selected conversion's `producer_job_id`.
+5. Wait for the result. A passing runtime verdict must meet its quality
+   threshold and match the selected GGUF output, its producer, and its
+   hash. An offline scratch measurement alone does not count as a pass.
+   If there is no pass, the operator can send `override_reason` after
+   review. The card and receipt record the override. During publication,
+   the worker makes private copies of the files and splits a single GGUF
+   above 48 GB. The generated card counts toward the limit of 4,096 files
+   in one publication. A SafeTensors shard
+   above 50 GB must be split before submission. The worker creates the
+   model card and independently checks all uploaded files at the returned
+   Hub commit. An upload error, verification error, or cancel request does
+   not roll back Hub changes. Check the remote repo before you retry. A
+   successful upload is not a release qualification.
+
 To edit a downloaded GGUF, SafeTensors, or indexed Hugging Face checkpoint,
 select **Edit weights** on its Library entry. The backend uses its local CPU
 editor. No transfer or second Library registration is necessary. Packed GGUF

@@ -9,6 +9,7 @@ mod gguf;
 mod gguf_conversion;
 mod heretic;
 mod hf_download;
+mod hf_publish;
 mod hgn_checks;
 mod hgn_recipe;
 mod imatrix;
@@ -439,7 +440,8 @@ fn run() -> Result<i32> {
             );
             gguf_conversion::run(&job, &cwd, &progress)?
         }
-        "hf_download" => hf_download::run(&job, &cwd, &progress)?,
+        "hf_download" | brewery_worker::hf_download::REGISTER => hf_download::run(&job, &cwd, &progress)?,
+        brewery_worker::hf_download::PUBLISH => hf_publish::run(&job, &cwd, &progress)?,
         brewery_worker::qsa::JOB => qsa::run(&job, &cwd, &progress)?,
         brewery_worker::imatrix::JOB => imatrix::run(&job, &cwd, &progress)?,
         brewery_worker::exl3_layer::JOB => exl3_layer::run(&job, &cwd, &progress)?,
@@ -464,13 +466,20 @@ fn run() -> Result<i32> {
 }
 
 fn main() {
-    let result = if env::args().skip(1).eq(["--qsa-probe"]) {
-        qsa::probe().map(|value| {
+    let args = env::args_os().skip(1).collect::<Vec<_>>();
+    let result = match args.as_slice() {
+        [probe] if probe == "--qsa-probe" => qsa::probe().map(|value| {
             println!("{value}");
             0
-        })
-    } else {
-        run()
+        }),
+        [verify, root] if verify == "--verify-hf-receipt" => {
+            let receipt = brewery_worker::decode(io::stdin().lock());
+            receipt.and_then(|r| hf_download::verify_offline(r, Path::new(root))).map(|()| {
+                println!("{}", json!({"verified":true}));
+                0
+            })
+        }
+        _ => run(),
     };
     let code = match result {
         Ok(code) => code,

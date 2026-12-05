@@ -111,6 +111,7 @@ fn contract_covers_the_controller_operations_and_resolves_local_refs() {
         ("get", "/api/directions", "listDirections"),
         ("get", "/api/directions/export", "exportDirection"),
         ("post", "/api/admin/directions/import", "importDirection"),
+        ("post", "/api/admin/hf-publish", "publishHf"),
         (
             "post",
             "/api/admin/directions/{id}/versions/{version}/annotations",
@@ -426,13 +427,18 @@ fn every_live_job_kind_has_one_typed_create_variant() {
     );
     let variants = request["oneOf"].as_array().unwrap();
     let mapping = request["discriminator"]["mapping"].as_object().unwrap();
-    let documented: BTreeSet<_> = variants
+    let mut documented: BTreeSet<_> = variants
         .iter()
         .map(|variant| {
             let schema = resolve(&contract, &variant["$ref"]);
-            let kind = schema["properties"]["kind"]["const"].as_str().unwrap();
+            let properties = schema.get("properties").or_else(|| {
+                schema["allOf"].as_array()?.iter()
+                    .find_map(|rules| rules.get("properties").filter(|props| props.get("kind").is_some()))
+            }).expect("job variant must declare its kind and options");
+            let kind = properties["kind"]["const"].as_str().unwrap();
             assert_eq!(mapping[kind], variant["$ref"]);
-            let options = resolve(&contract, &schema["properties"]["options"]["$ref"]);
+            let options = &properties["options"];
+            let options = options.get("$ref").map_or(options, |reference| resolve(&contract, reference));
             assert_eq!(options["type"], "object");
             assert!(
                 options["additionalProperties"] == false
@@ -460,6 +466,13 @@ fn every_live_job_kind_has_one_typed_create_variant() {
         .collect();
     assert_eq!(documented.len(), variants.len());
     assert_eq!(documented.len(), mapping.len());
+    // Publishing is a live worker capability, but its operator-only
+    // submission is intentionally absent from createJob and MCP.
+    let hf_publish = &contract["paths"]["/api/admin/hf-publish"]["post"];
+    assert_eq!(hf_publish["security"], json!([{"HfOperatorBearer":[]}]));
+    let publish_schema = resolve(&contract, &hf_publish["requestBody"]["content"]["application/json"]["schema"]["$ref"]);
+    assert_eq!(publish_schema["additionalProperties"], false);
+    assert!(documented.insert("publish_hf"));
     assert_eq!(capabilities, documented);
     assert_eq!(capabilities, kinds);
 }

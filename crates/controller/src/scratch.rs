@@ -116,6 +116,120 @@ impl Revision {
     }
 }
 
+pub(crate) struct HfPublishSource {
+    pub model: crate::domain::Model,
+    pub producer: Option<String>,
+    pub editor: Option<uuid::Uuid>,
+    pub provenance: Option<serde_json::Value>,
+    pub runtime_check: Option<serde_json::Value>,
+}
+
+pub(crate) fn hf_publish_source(
+    store: &Store,
+    id: &str,
+    pin: &str,
+    selected_producer: Option<&str>,
+) -> Result<HfPublishSource> {
+    use serde_json::json;
+    let row = visible(store, id)?;
+    let mut runtime_check = None;
+    let (model, producer, editor) = if row.is_indexed_hf() {
+        let (mut model, editor) = indexed::gguf_source(store, id, &row.sha256)?;
+        if pin == row.sha256 {
+            if selected_producer.is_some() {
+                return Err(ApiError::bad(
+                    "producer_job_id selects a private GGUF export only",
+                ));
+            }
+            (model, Some(row.id.clone()), Some(editor))
+        } else {
+            let mut export = None;
+            for conversion in store.conversions().map_err(ApiError::storage)? {
+                if conversion.indexed_editor != Some(editor)
+                    || conversion.state != crate::domain::State::Succeeded
+                    || conversion.input_ids.first().map(String::as_str) != Some(id)
+                {
+                    continue;
+                }
+                let Some(producer) = conversion.job_ids.get("convert") else {
+                    continue;
+                };
+                if selected_producer.is_some_and(|id| id != producer) {
+                    continue;
+                }
+                let result = store
+                    .job_result(producer)
+                    .map_err(ApiError::storage)?
+                    .unwrap_or_default();
+                if result["artifact"]["sha256"] == pin && result["artifact"]["kind"] == "gguf" {
+                    let Some(verify) = conversion.job_ids.get("verify") else {
+                        continue;
+                    };
+                    let Some(output) = store
+                        .checked_gguf_output_id(verify)
+                        .map_err(ApiError::storage)?
+                    else {
+                        continue;
+                    };
+                    if export.is_some() {
+                        return Err(conflict(
+                            "multiple private GGUF exports have that SHA-256; select producer_job_id",
+                        ));
+                    }
+                    export = Some((producer.clone(), output));
+                }
+            }
+            let (producer, output) = export
+                .ok_or_else(|| conflict("no verified private GGUF for that scratch SHA-256"))?;
+            runtime_check = store
+                .hf_runtime_evidence(&producer, &output, pin)
+                .map_err(ApiError::storage)?;
+            model.kind = "gguf".into();
+            (model, Some(producer), Some(editor))
+        }
+    } else if selected_producer.is_some() {
+        return Err(ApiError::bad(
+            "producer_job_id selects a private indexed GGUF export only",
+        ));
+    } else if row.is_hgn() || row.is_compiled_program() {
+        return Err(conflict(
+            "publish requires SafeTensors or GGUF scratch weights",
+        ));
+    } else if pin == row.sha256 {
+        (
+            jobs::input(store, &row, scratch::MODEL, "safetensors"),
+            None,
+            None,
+        )
+    } else {
+        let (model, actual) = jobs::trace_input(store, id)?;
+        if pin != actual {
+            return Err(conflict("publish requires the current scratch SHA-256"));
+        }
+        // Offline scratch measurements are not thresholded verdicts.
+        // This private GGUF requires an override until it has trusted evidence.
+        (model, None, None)
+    };
+    let upstream = store
+        .model(&row.provenance.parent_id)
+        .map_err(ApiError::storage)?
+        .map(|model| crate::hf_publish::library_origin(store, &model))
+        .transpose()?
+        .flatten();
+    let provenance = Some(json!({
+        "scratch_id":row.id,"scratch_sha256":row.sha256,
+        "parent_id":row.provenance.parent_id,"parent_sha256":row.provenance.parent_sha256,
+        "method":row.provenance.method,"library_ancestor":upstream
+    }));
+    Ok(HfPublishSource {
+        model,
+        producer,
+        editor,
+        provenance,
+        runtime_check,
+    })
+}
+
 #[derive(Deserialize, Serialize)]
 pub struct Provenance {
     schema: String,

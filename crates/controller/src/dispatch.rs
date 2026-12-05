@@ -52,6 +52,75 @@ struct WorkerReply {
 }
 
 impl Dispatcher {
+    pub async fn hf_token(
+        &self,
+        host: &str,
+        request: brewery_worker::hf_download::TokenRequest,
+    ) -> Result<bool, Error> {
+        self.call_hf_token(host, None, request).await
+    }
+
+    pub async fn remove_hf_token(&self, host: &str) -> Result<bool, Error> {
+        use brewery_worker::hf_download::TokenRequest::{Generation, Remove};
+        let generation: Option<String> = self.call_hf_token(host, None, Generation).await?;
+        match generation {
+            Some(generation) if brewery_worker::is_digest(&generation) => {
+                self.hf_token(host, Remove { generation }).await
+            }
+            Some(_) => Err("worker credential generation unavailable".into()),
+            None => Ok(false),
+        }
+    }
+
+    pub async fn shared_hf_token_slot(
+        &self,
+        host: &str,
+        editor: uuid::Uuid,
+    ) -> Result<bool, Error> {
+        use brewery_worker::hf_download::TokenRequest::Slot;
+        let (normal, generation): (String, String) = tokio::try_join!(
+            self.call_hf_token(host, None, Slot),
+            self.call_hf_token(host, Some(editor), Slot),
+        )?;
+        Ok(brewery_worker::is_digest(&normal) && normal == generation)
+    }
+
+    async fn call_hf_token<T: serde::de::DeserializeOwned>(
+        &self,
+        host: &str,
+        editor: Option<uuid::Uuid>,
+        request: brewery_worker::hf_download::TokenRequest,
+    ) -> Result<T, Error> {
+        let mut command = Command::new(&self.command);
+        if let Some(editor) = editor {
+            command.env(
+                "BREWERY_DISPATCH_CONFIG",
+                self.remote_edit.config_for(editor),
+            );
+        } else if let Some(config) = self.ssh_hosts.config_for(&[host])? {
+            command.env("BREWERY_DISPATCH_CONFIG", config);
+        }
+        let payload = serde_json::to_vec(&request)?;
+        let mut child = command
+            .args(["hf-token", host])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut stdin = child.stdin.take().expect("piped credential input");
+        let stdout = child.stdout.take().expect("piped credential status");
+        let io = async {
+            let send = async move { stdin.write_all(&payload).await };
+            tokio::try_join!(send, read_limited(stdout, 128), child.wait())
+        };
+        let (_, response, status) = timeout(SHORT_RPC, io).await??;
+        if !status.success() {
+            return Err("worker credential status unavailable".into());
+        }
+        Ok(serde_json::from_slice(&response)?)
+    }
+
     pub(crate) async fn direction_model(
         &self,
         job: &Job,
@@ -148,6 +217,22 @@ impl Dispatcher {
         job: &Job,
         envelope: Option<&Envelope>,
     ) -> Result<WorkerReply, Error> {
+        if action == "start"
+            && job.kind == brewery_worker::hf_download::PUBLISH
+            && let Some(editor) = job.remote_editor
+            && !self
+                .shared_hf_token_slot(&job.host, editor)
+                .await
+                .unwrap_or(false)
+        {
+            return Ok(WorkerReply {
+                state: WorkerState::Failed,
+                progress: "Hugging Face token slot unavailable".into(),
+                progress_detail: None,
+                result: None,
+                error: Some("The worker and its editor generation must share the same Hugging Face token slot".into()),
+            });
+        }
         let duration = if envelope.is_some() {
             self.launch_timeout
         } else {
@@ -194,12 +279,14 @@ impl Dispatcher {
                 if job.dispatch_resources.is_empty()
                     && !job.scratch_job
                     && envelope.qsa_teacher_sha256.is_none()
+                    && envelope.hf_register_input_sha256.is_none()
                 {
                     Ok(serde_json::to_vec(envelope)?)
                 } else {
                     let mut wire = serde_json::to_value(envelope)?;
                     wire.as_object_mut().unwrap().remove("scratch_pins");
                     wire.as_object_mut().unwrap().remove("heretic_runs");
+                    wire.as_object_mut().unwrap().remove("hf_register_input_sha256");
                     if let Some(pin) = wire.as_object_mut().unwrap().remove("qsa_teacher_sha256") {
                         if job.kind != brewery_worker::qsa::JOB || envelope.inputs.is_empty() {
                             return Err(
@@ -476,6 +563,9 @@ fn allocate(app: &App) -> Result<Vec<Job>, Error> {
             break;
         }
         let Some((host, slot)) = eligible.into_iter().find_map(|host| {
+            if app.hf_tokens.mutating(&host.id) {
+                return None;
+            }
             let cap = if pool_slot {
                 host.effective_resources().concurrency.unwrap_or(1)
             } else {
@@ -667,14 +757,14 @@ async fn drive(
                     Succeeded => {
                         if interrupt
                             && !current.cancel_requested
-                            && matches!(job.kind.as_str(), "hf_download" | brewery_worker::qsa::JOB)
+                            && matches!(job.kind.as_str(), "hf_download" | brewery_worker::hf_download::REGISTER | brewery_worker::qsa::JOB)
                         {
                             update(
                                 app,
                                 &job,
                                 State::Failed,
-                                if job.kind == "hf_download" {
-                                    "Interrupted Hugging Face download was not registered"
+                                if job.kind != brewery_worker::qsa::JOB {
+                                    "Interrupted Hugging Face job was not registered"
                                 } else {
                                     "Interrupted QSA indexer was not registered"
                                 },

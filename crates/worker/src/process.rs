@@ -107,17 +107,17 @@ pub fn supervise(w: &Worker, id: &str) -> Result<()> {
     let mut r = w.require(id)?;
     // The state lock orders cancellation against the durable terminal reply.
     // A failed create_dir never gives this run ownership of existing output.
-    if matches!(job.kind.as_str(), exl3_layer::JOB | qsa::JOB)
+    if matches!(job.kind.as_str(), exl3_layer::JOB | qsa::JOB | hf_download::PUBLISH)
         && created_work
         && (r.cancel || result.is_err())
         && let Err(error) =
             fs::remove_dir_all(base.join("work")).and_then(|()| File::open(&base)?.sync_all())
     {
         eprintln!("{} work directory cleanup failed: {error}", job.kind);
-        r.reply = Reply::error(if job.kind == qsa::JOB {
-            "QSA work directory cleanup failed"
-        } else {
-            "EXL3 work directory cleanup failed"
+        r.reply = Reply::error(match job.kind.as_str() {
+            qsa::JOB => "QSA work directory cleanup failed",
+            hf_download::PUBLISH => "Hugging Face publication staging cleanup failed",
+            _ => "EXL3 work directory cleanup failed",
         });
         return w.put(id, &r);
     }
@@ -332,9 +332,13 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         File::open(work.parent().unwrap())?.sync_all()?;
         return Ok(json!({"kind":indexed::JOB,"report":report}));
     }
-    let download = w.cfg.hf_download.as_ref();
+    let hf_source = matches!(job.kind.as_str(), hf_download::DOWNLOAD | hf_download::REGISTER);
+    let download = w.cfg.hf_download.as_ref().filter(|_| hf_source);
+    let publish = w.cfg.hf_publish.as_ref().filter(|_| job.kind == hf_download::PUBLISH);
     ensure!(
-        (job.kind == "hf_download") == download.is_some(),
+        hf_source == download.is_some()
+            && (job.kind == hf_download::PUBLISH) == publish.is_some()
+            && (download.is_some() || w.cfg.hf_download.as_ref().is_none_or(|cfg| cfg.allow_other_jobs)),
         "Worker is not configured for this operation"
     );
     let scratch_job =
@@ -687,7 +691,7 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
             .arg(&w.cfg.engine);
         c
     } else if let Some(wrapper) = w.cfg.admission.as_ref().filter(|_| {
-        gradient_backend.map_or(
+        !hf_source && publish.is_none() && gradient_backend.map_or(
             gpu_edit
                 || (!matches!(
                     job.kind.as_str(),
@@ -910,6 +914,11 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         command
             .env_clear()
             .env("BREWERY_HF_DOWNLOAD_CONFIG", policy);
+    }
+    if let Some(publish) = publish {
+        let policy = base.join("hf-publish-policy.json");
+        atomic(&policy, &(publish, w.cfg.disk_reserve_bytes))?;
+        command.env_clear().env("BREWERY_HF_PUBLISH_CONFIG", policy);
     }
     if weight_source::job(&job.kind)
         && job
@@ -1394,13 +1403,16 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         return Ok(value);
     }
     if let Some(download) = download {
-        let spec = hf_download::Spec::parse(&job.options)?;
-        let mut path = work.join("download");
+        let existing = job.kind == hf_download::REGISTER;
+        let spec = if existing { hf_download::Spec::registration(&job.options)? } else {
+            hf_download::Spec::parse(&job.options)?
+        };
+        let mut path = if existing { job.inputs[0].path.clone() } else { work.join("download") };
         if let Some(filename) = &spec.filename {
             path.push(filename);
         }
         ensure!(
-            value["kind"] == "hf_download"
+            value["kind"] == job.kind
                 && value["verified"] == true
                 && value["repo_id"] == spec.repo_id
                 && value["revision"] == spec.revision
@@ -1416,6 +1428,11 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
                     .is_some_and(|n| n > 0 && n <= download.max_bytes),
             "Download engine did not return a verified managed artifact"
         );
+        hf_download::validate_files(&spec, &value)?;
+        if existing {
+            ensure!(value["library_model_id"] == job.inputs[0].extra["id"], "snapshot receipt has the wrong Library ID");
+            return Ok(value);
+        }
         let data = download_stage(w).join("data");
         let mut staging = value.clone();
         let mut path = data.clone();
@@ -1434,6 +1451,13 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
             eprintln!("Download staging verification failed: {e:#}");
             bail!("Download artifact failed worker validation");
         }
+        return Ok(value);
+    }
+    if publish.is_some() {
+        hf_download::verify_publication(
+            &hf_download::PublishSpec::parse(&job.options)?,
+            &job.inputs[0].extra["id"], &value,
+        )?;
         return Ok(value);
     }
     if job.kind == brewery_worker::exl3_layer::JOB {

@@ -24,7 +24,7 @@ use std::{
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use url::Url;
 
-pub(super) fn read_token(path: &Path) -> Result<Option<String>> {
+pub(crate) fn read_token(path: &Path) -> Result<Option<String>> {
     // Open the validated parent and then its basename relative to that FD;
     // neither a symlinked ancestor nor an atomic Settings replacement can
     // redirect the file read. No error contains the path or contents.

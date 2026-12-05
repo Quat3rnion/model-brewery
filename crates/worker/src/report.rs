@@ -84,6 +84,8 @@ fn stage(kind: &str) -> &'static str {
         "evaluate" => "Evaluating model",
         "baseline" => "Running baseline",
         "hf_download" => "Preparing Hugging Face download",
+        "hf_register" => "Verifying Hugging Face snapshot",
+        "publish_hf" => "Preparing Hugging Face publication",
         brewery_worker::qsa::JOB => "Training QSA indexers",
         _ => "Running engine",
     }

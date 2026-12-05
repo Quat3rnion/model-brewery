@@ -25,8 +25,9 @@ use brewery_worker::{
     trace::{self, ReadReply, Slice, View},
 };
 use serde_json::{Value, json, value::RawValue};
-use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf, sync::Arc};
-use tower_http::services::ServeDir;
+use std::{collections::BTreeMap, net::SocketAddr, os::fd::AsRawFd, path::PathBuf, sync::Arc};
+use tower::ServiceExt;
+use tower_http::services::ServeFile;
 
 type Shared = Arc<App>;
 type Result<T> = std::result::Result<T, ApiError>;
@@ -129,6 +130,7 @@ pub fn router(app: Shared, listen: SocketAddr, dist: PathBuf) -> Router {
         )
         .merge(crate::admin::router())
         .merge(crate::registered_evaluation::router())
+        .merge(crate::hf_publish::router())
         .merge(crate::interventions::router())
         .merge(crate::sae::router())
         .merge(crate::crosscoder::router())
@@ -159,8 +161,41 @@ pub fn router(app: Shared, listen: SocketAddr, dist: PathBuf) -> Router {
     Router::new()
         .nest("/api", api.merge(agent))
         .merge(crate::mcp::router(mcp))
-        .fallback_service(ServeDir::new(dist))
+        .fallback(move |req| static_asset(dist.clone(), req))
         .layer(middleware::from_fn_with_state(listen, guard))
+}
+
+async fn static_asset(dist: PathBuf, req: Request) -> Response {
+    if !matches!(*req.method(), Method::GET | Method::HEAD) {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    let path = percent_encoding::percent_decode_str(req.uri().path()).decode_utf8();
+    let Ok(path) = path else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let relative = path.strip_prefix('/').unwrap_or(&path);
+    if relative
+        .split('/')
+        .any(|part| matches!(part, "." | "..") || part.contains('\\'))
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let mut path = dist.join(relative.trim_start_matches('/'));
+    if relative.is_empty() || relative.ends_with('/') {
+        path.push("index.html");
+    }
+    let Ok(file) = brewery_worker::weight_source::open_regular_linked(&path) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    // ServeFile reopens this pinned inode, not the request path. This keeps
+    // HEAD, validators, ranges, and streaming without a path check/open race.
+    let pinned = format!("/proc/self/fd/{}", file.as_raw_fd());
+    let mime = mime_guess::from_path(&path).first_or_octet_stream();
+    let response = ServeFile::new_with_mime(pinned, &mime).oneshot(req).await;
+    match response {
+        Ok(response) => response.into_response(),
+        Err(never) => match never {},
+    }
 }
 
 async fn guard(State(listen): State<SocketAddr>, req: Request, next: Next) -> Response {
@@ -427,13 +462,27 @@ async fn put_settings(
     Ok(Json(json!(view)))
 }
 
-async fn get_hf_tokens(State(app): State<Shared>) -> Result<Json<Value>> {
-    let _store = app.store.lock().map_err(ApiError::storage)?;
+async fn get_hf_tokens(State(app): State<Shared>, headers: HeaderMap) -> Result<Json<Value>> {
     let hosts = app.effective_hosts().map_err(ApiError::storage)?;
     let mut statuses = Vec::new();
     for host in &hosts {
-        if host.capabilities["hf_download"]
-            && let Some(path) = app.hf_tokens.file(&host.id)
+        if app.hf_tokens.uses_worker_settings(&host.id) {
+            if crate::hf_publish::authenticate(&app, &headers).is_ok()
+                && hf_token_enabled(host)
+                && app.hf_tokens.worker_slot_allowed(&host.id, false)
+                && hf_shared_slot(&app, host).await.is_ok()
+                && let Ok(configured) = app
+                    .dispatcher
+                    .hf_token(&host.id, brewery_worker::hf_download::TokenRequest::Status)
+                    .await
+            {
+                statuses.push(hf_tokens::Status {
+                    id: &host.id,
+                    configured,
+                });
+            }
+        } else if host.capabilities["hf_download"]
+            && let Some(path) = app.hf_tokens.file(&host.id, false)
             && let Ok(configured) =
                 hf_tokens::PrivateFile::open(path).and_then(|file| file.configured())
         {
@@ -449,11 +498,15 @@ async fn get_hf_tokens(State(app): State<Shared>) -> Result<Json<Value>> {
 async fn set_hf_token(
     State(app): State<Shared>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     payload: std::result::Result<Json<Box<RawValue>>, JsonRejection>,
 ) -> Result<Json<Value>> {
     let set: hf_tokens::Set = read_hf_token_request(payload)?;
     if !brewery_worker::hf_download::valid_token(&set.token) {
         return Err(ApiError::bad("invalid Hugging Face token format"));
+    }
+    if app.hf_tokens.uses_worker_settings(&id) {
+        return worker_hf_token(app, &id, &headers, Some(set.token)).await;
     }
     change_hf_token(&app, &id, Some(&set.token))
 }
@@ -461,10 +514,99 @@ async fn set_hf_token(
 async fn remove_hf_token(
     State(app): State<Shared>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     payload: std::result::Result<Json<Box<RawValue>>, JsonRejection>,
 ) -> Result<Json<Value>> {
     let _: hf_tokens::Remove = read_hf_token_request(payload)?;
+    if app.hf_tokens.uses_worker_settings(&id) {
+        return worker_hf_token(app, &id, &headers, None).await;
+    }
     change_hf_token(&app, &id, None)
+}
+
+fn hf_token_enabled(host: &crate::domain::Host) -> bool {
+    [
+        "hf_download",
+        brewery_worker::hf_download::REGISTER,
+        brewery_worker::hf_download::PUBLISH,
+    ]
+    .into_iter()
+    .any(|kind| host.capabilities[kind])
+}
+
+async fn hf_shared_slot(app: &App, host: &crate::domain::Host) -> Result<()> {
+    // Download and registration stay on the normal worker. Only publication
+    // needs the editor to share that worker's slot.
+    if host.capabilities[brewery_worker::hf_download::PUBLISH]
+        && let Some(editor) = host.remote_editor
+        && !app
+            .dispatcher
+            .shared_hf_token_slot(&host.id, editor)
+            .await
+            .unwrap_or(false)
+    {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "the worker and its editor generation must share the same Hugging Face token slot"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn worker_hf_token(
+    app: Shared,
+    id: &str,
+    headers: &HeaderMap,
+    token: Option<String>,
+) -> Result<Json<Value>> {
+    crate::hf_publish::authenticate(&app, headers)?;
+    let host = app
+        .effective_hosts()
+        .map_err(ApiError::storage)?
+        .into_iter()
+        .find(|host| host.id == id && hf_token_enabled(host));
+    let Some(host) = host.filter(|_| app.hf_tokens.worker_slot_allowed(id, token.is_none())) else {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "worker is not enabled for Hugging Face token settings".into(),
+        ));
+    };
+    let worker = id.to_owned();
+    // A disconnected HTTP client must not release the reservation while the
+    // dispatcher is still performing the token change.
+    let configured = tokio::spawn(async move {
+        let _reservation = {
+            let store = app.store.lock().map_err(ApiError::storage)?;
+            if store.host_has_jobs(&worker).map_err(ApiError::storage)? {
+                return Err(ApiError(
+                    StatusCode::CONFLICT,
+                    "worker has queued or running jobs".into(),
+                ));
+            }
+            app.hf_tokens.reserve(&worker, &store).ok_or_else(|| {
+                ApiError(StatusCode::CONFLICT, "worker token mutation in progress".into())
+            })?
+        };
+        hf_shared_slot(&app, &host).await?;
+        let result = if let Some(token) = token {
+            app.dispatcher
+                .hf_token(
+                    &worker,
+                    brewery_worker::hf_download::TokenRequest::Set { token },
+                )
+                .await
+        } else {
+            app.dispatcher.remove_hf_token(&worker).await
+        };
+        result.map_err(|_| {
+            ApiError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Hugging Face token storage unavailable or worker busy".into(),
+            )
+        })
+    }).await.map_err(ApiError::storage)??;
+    Ok(Json(json!(hf_tokens::Status { id, configured })))
 }
 
 pub(crate) fn read_hf_token_request<T: serde::de::DeserializeOwned>(
@@ -486,7 +628,7 @@ fn change_hf_token(app: &App, id: &str, token: Option<&str>) -> Result<Json<Valu
     let effective = app.effective_hosts().map_err(ApiError::storage)?;
     let path = app
         .hf_tokens
-        .file(id)
+        .file(id, token.is_none())
         .filter(|_| {
             effective
                 .iter()
@@ -759,6 +901,9 @@ pub(crate) async fn add_job(
 }
 
 fn prepare_job(app: &App, store: &Store, request: NewJob) -> Result<(Job, Envelope)> {
+    if request.kind == brewery_worker::hf_download::PUBLISH {
+        return Err(ApiError(StatusCode::FORBIDDEN, "use the operator-only Hugging Face publish route".into()));
+    }
     if request.input_ids.len() > 32 || !KINDS.contains(&request.kind.as_str()) {
         return Err(ApiError::bad("unknown job kind or too many inputs"));
     }

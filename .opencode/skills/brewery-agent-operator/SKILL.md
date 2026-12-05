@@ -85,6 +85,26 @@ file check is not generation or benchmark quality.
 | Generate / GSM8K | `generate`, `baseline`, `evaluate` | Need the operator opt-in on the host. Development subsets never count as release evidence. |
 | Endpoint benchmark | `benchmark` | `options`: `benchmark_target` and 1 to 8 `benchmarks` IDs from the host's `benchmark_targets` and `benchmarks`. Results: skill `brewery-calibration-benchmarks`. |
 | Clean cache | `cache_cleanup` | Explicit; target `host`, no inputs. |
+| Fetch or verify a Hugging Face snapshot | `hf_download` or `hf_register` | See "Hugging Face receipts" below. |
+
+### Hugging Face receipts
+
+1. Check `hf_download` or `hf_register` in `get_state`. For download, use
+   `create_job` with the selected `host` and `options.repo_id` and
+   `options.revision`. Give a full commit when available. Omit `host`
+   only to use the backend downloader.
+2. For registration, use `hf_register` with one Library `hf` ID in
+   `input_ids` and the full commit in `options.revision`. It verifies
+   the existing files and keeps the same Library ID.
+3. Poll with `get_job`. Keep the pinned commit, tree or file SHA-256,
+   and per-file LFS SHA-256 from the receipt. Follow
+   [Hugging Face transport](../../../OPERATOR.md#hugging-face-download-transport)
+   for the offline check. On mismatch, report the failure and leave the
+   files unchanged.
+
+Ask the operator to configure tokens or publish to the Hub. Keep secrets
+out of agent calls. The [publication procedure](../../../OPERATOR.md#set-up-a-worker-for-hugging-face-publication)
+is operator-only.
 
 ## Convert a model
 
