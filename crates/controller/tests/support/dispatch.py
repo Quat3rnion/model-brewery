@@ -564,7 +564,8 @@ else:
                 report={"schema": "brewery.weight-edit-result.v1", "source_sha256": source_sha,
                         "output_sha256": output["sha256"], "edit_count": 1, "verified": verified},
                 artifact=dict(output, kind=artifact_kind, path=f"/worker/jobs/{job_id}/work/edited.{suffix}"))
-    if action == "start" and (root / "conversion-fixture").exists():
+    if (action == "start" and envelope["kind"] in {"inspect", "plan", "convert", "verify", "runtime"}
+            and (root / "conversion-fixture").exists()):
         kind = envelope["kind"]
         result.update(kind=kind, source_sha256="a" * 64)
         if kind == "runtime":
