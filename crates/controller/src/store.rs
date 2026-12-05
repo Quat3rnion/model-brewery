@@ -327,65 +327,6 @@ impl Store {
         )?)
     }
 
-    /// Integration seam for the GGUF runtime gate (t_96b63e72). Only the
-    /// required child of a completed conversion counts, not an arbitrary
-    /// measurement, and no paths or prompt data enter the model card.
-    pub fn hf_runtime_evidence(
-        &self,
-        producer_job_id: &str,
-        output_model_id: &str,
-        sha256: &str,
-    ) -> Result<Option<Value>> {
-        if !brewery_worker::is_digest(sha256) {
-            return Ok(None);
-        }
-        let result: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT j.result FROM conversions c JOIN jobs j ON c.current_job=j.id
-             WHERE c.state='succeeded' AND j.state='succeeded'
-               AND json_extract(c.body,'$.quality_status')='passed'
-               AND json_extract(c.body,'$.stage')='runtime'
-               AND json_extract(c.body,'$.job_ids.runtime')=j.id
-               AND json_extract(j.body,'$.cancel_requested')=0
-               AND json_extract(c.body,'$.job_ids.convert')=?1
-               AND ((json_extract(c.body,'$.indexed_editor') IS NULL
-                   AND json_extract(c.body,'$.artifact_model_id')=?2)
-                 OR (json_extract(c.body,'$.indexed_editor') IS NOT NULL
-                   AND json_extract(j.envelope,'$.inputs[1].id')=?2))
-               AND json_extract(j.result,'$.candidate_sha256')=?3
-               AND json_extract(j.result,'$.passed')=1
-             ORDER BY j.seq DESC LIMIT 1",
-                params![producer_job_id, output_model_id, sha256],
-                |row| row.get(0),
-            )
-            .optional()?;
-        result
-            .map(|raw| {
-                let value: Value = serde_json::from_str(&raw)?;
-                Ok(Value::Object(
-                    [
-                        "candidate_sha256",
-                        "reference_sha256",
-                        "corpus_sha256",
-                        "ctx",
-                        "chunks",
-                        "candidate_ppl",
-                        "reference_ppl",
-                        "ppl_ratio",
-                        "max_ratio",
-                        "llama_cpp_revision",
-                        "executable_sha256",
-                        "release_qualified",
-                    ]
-                    .into_iter()
-                    .map(|key| (key.into(), value[key].clone()))
-                    .collect(),
-                ))
-            })
-            .transpose()
-    }
-
     pub(crate) fn checked_gguf_output_id(&self, job_id: &str) -> Result<Option<String>> {
         Ok(self
             .conn
@@ -398,6 +339,33 @@ impl Store {
             )
             .optional()?
             .flatten())
+    }
+
+    /// Diagnose a threshold failure only for the independently verified output.
+    pub(crate) fn measured_gguf_runtime_failed(
+        &self,
+        runtime: &str,
+        output: &str,
+        sha256: &str,
+    ) -> Result<bool> {
+        let Some(job) = self.job(runtime)? else {
+            return Ok(false);
+        };
+        if job.state != State::Succeeded
+            || job.kind != brewery_worker::gguf_quality::STAGE
+            || job.cancel_requested
+        {
+            return Ok(false);
+        }
+        let envelope = self.envelope(runtime)?;
+        let result = self.job_result(runtime)?.unwrap_or_default();
+        Ok(envelope
+            .inputs
+            .get(1)
+            .is_some_and(|model| model.id == output)
+            && result["candidate_sha256"] == sha256
+            && crate::gguf::measured_runtime_ratio(&job, &envelope.options, &result)
+                .is_ok_and(|(ratio, limit)| ratio > limit))
     }
     pub fn models(&self) -> Result<Vec<Model>> {
         read_list(&self.conn, "SELECT body FROM models ORDER BY rowid", [])
@@ -1030,7 +998,6 @@ impl Store {
 
     /// A measurement job alone is not a publication check. Only a completed
     /// conversion's mandatory runtime stage may authorize its exact output.
-    #[allow(dead_code)] // Consumed by the HF publication workstream.
     pub(crate) fn gguf_runtime_evidence(
         &self,
         producer_job_id: &str,

@@ -365,6 +365,20 @@ pub fn runtime_verification(
     options: &Map<String, Value>,
     result: &Value,
 ) -> Result<(), String> {
+    let (ratio, limit) = measured_runtime_ratio(job, options, result)?;
+    if ratio > limit {
+        return Err(format!(
+            "GGUF runtime perplexity ratio {ratio:.4} exceeds the {limit:.4} limit"
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn measured_runtime_ratio(
+    job: &Job,
+    options: &Map<String, Value>,
+    result: &Value,
+) -> Result<(f64, f64), String> {
     use brewery_worker::gguf_quality::*;
     let gate = Gate::parse(&Value::Object(options.clone())).map_err(|e| e.to_string())?;
     let attested = || "worker did not attest the pinned GGUF runtime check".to_owned();
@@ -424,13 +438,7 @@ pub fn runtime_verification(
     {
         return Err(attested());
     }
-    if ratio > gate.max_ratio {
-        return Err(format!(
-            "GGUF runtime perplexity ratio {ratio:.4} exceeds the {0:.4} limit",
-            gate.max_ratio
-        ));
-    }
-    Ok(())
+    Ok((ratio, gate.max_ratio))
 }
 
 pub fn imatrix_artifact(

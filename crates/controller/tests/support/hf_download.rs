@@ -297,6 +297,91 @@ fn publish_is_operator_only_and_needs_runtime_evidence_or_a_reason() {
 }
 
 #[test]
+fn gguf_conversion_runtime_verdict_controls_hub_publication() {
+    let mut app = Fixture::new();
+    fs::write(
+        app.path("dispatch.json"),
+        json!({"hosts":{
+            "alpha":{"local":true,"capabilities":{"gguf_output":true,"gguf_quality":true,"publish_hf":true}},
+            "beta":{"local":true,"capabilities":{"gguf_output":true,"publish_hf":true}}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let operator = app.path("operator");
+    let key = "e".repeat(64);
+    fs::write(
+        &operator,
+        json!({"operator":"fixture","token":key}).to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(&operator, fs::Permissions::from_mode(0o600)).unwrap();
+    app.launch_with(&[("BREWERY_HF_OPERATOR_FILE", operator)]);
+    app.touch("conversion-fixture");
+    let source = app.register("alpha", "gguf", "/models/measured.gguf");
+    let fallback = app.register("beta", "gguf", "/models/unchecked.gguf");
+    let convert = |model: &str| {
+        let queued = app.json(
+            "POST",
+            "/api/conversions",
+            Some(json!({"format":"gguf","input_ids":[model],"options":{"preset":"Q8_0"}})),
+            201,
+        );
+        let path = format!("/api/conversions/{}", id(&queued));
+        wait_for(|| {
+            let row = app.json("GET", &path, None, 200);
+            matches!(row["state"].as_str(), Some("succeeded" | "failed")).then_some(row)
+        })
+    };
+    let publish = |conversion: &Value, reason: Option<&str>, key_suffix: &str| {
+        let header = format!("Authorization: Bearer {key}\r\nIdempotency-Key: {key_suffix}\r\n");
+        let mut body = json!({
+            "model_id":conversion["artifact_model_id"],"repo_id":"org/fixture","source_sha256":"b".repeat(64)
+        });
+        if let Some(reason) = reason {
+            body["override_reason"] = json!(reason);
+        }
+        app.request("POST", "/api/admin/hf-publish", Some(body), &header)
+    };
+
+    let passed = convert(&source);
+    assert_eq!(passed["quality_status"], "passed", "{passed}");
+    let (status, body) = publish(&passed, None, "published-pass");
+    assert_eq!(status, 201, "{body}");
+    let job: Value = serde_json::from_str(&body).unwrap();
+    let result = terminal(&app, id(&job));
+    assert_eq!(result["state"], "succeeded", "{result}");
+    assert_eq!(
+        result["result"]["runtime_check"]["reference_receipt"]["status"],
+        "approved"
+    );
+    assert!(result["result"]["override_reason"].is_null());
+
+    let unchecked = convert(&fallback);
+    assert_eq!(unchecked["quality_status"], "not_checked", "{unchecked}");
+    let (status, body) = publish(&unchecked, None, "unchecked-denied");
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("no passing runtime check"), "{body}");
+    let (status, body) = publish(
+        &unchecked,
+        Some("Reviewed structural-only fixture"),
+        "unchecked-override",
+    );
+    assert_eq!(status, 201, "{body}");
+    let job: Value = serde_json::from_str(&body).unwrap();
+    let result = terminal(&app, id(&job));
+    assert_eq!(result["state"], "succeeded", "{result}");
+    assert!(result["result"]["runtime_check"].is_null());
+    assert_eq!(result["result"]["override_reason"], "Reviewed structural-only fixture");
+
+    app.touch("quality-collapse");
+    let failed = convert(&source);
+    assert_eq!(failed["state"], "failed", "{failed}");
+    assert_eq!(failed["quality_status"], "failed", "{failed}");
+    assert!(failed.get("artifact_model_id").is_none());
+}
+
+#[test]
 fn accepts_only_a_passing_runtime_record_for_the_selected_artifact() {
     let mut app = fixture();
     let operator = app.path("operator");
@@ -310,8 +395,8 @@ fn accepts_only_a_passing_runtime_record_for_the_selected_artifact() {
     app.launch_with(&[("BREWERY_HF_OPERATOR_FILE", operator)]);
     let model = app.register("beta", "gguf", "/models/ready.gguf");
     app.stop();
-    // Stub the durable record written by the independent runtime-gate
-    // workstream. Admission and verification run through the public API.
+    // Seed the conversion and its mandatory runtime child. Admission and
+    // publication settlement run through the public API.
     let db = rusqlite::Connection::open(app.path("state/controller.db")).unwrap();
     let hash = "a".repeat(64);
     let job_id = "83f07e34-1bcd-489e-9652-49a3d61babd0";
@@ -324,10 +409,12 @@ fn accepts_only_a_passing_runtime_record_for_the_selected_artifact() {
     db.execute(
         "INSERT INTO jobs(id,state,body,envelope,result) VALUES (?1,'succeeded',?2,'{}',?3)",
         (job_id, json!({
-            "id":job_id,"kind":"gguf_quality","host":"beta","state":"succeeded","progress":"ok",
+            "id":job_id,"kind":"runtime","host":"beta","state":"succeeded","progress":"ok",
             "input_ids":[],"options":{},"cancel_requested":false,"has_result":true,"created_at":1,"updated_at":1
         }).to_string(), json!({"candidate_sha256":hash,"passed":true,
             "reference_sha256":"c".repeat(64),"candidate_ppl":3.25,"release_qualified":false,
+            "scored_tokens":100,"reference_receipt":{"status":"approved","sha256":"c".repeat(64),
+                "path":"/private/reference"},
             "private_path":"/private/test"}).to_string()),
     ).unwrap();
     db.execute(
@@ -349,18 +436,36 @@ fn accepts_only_a_passing_runtime_record_for_the_selected_artifact() {
         409
     );
     body["source_sha256"] = json!(hash);
-    let (status, response) = app.request("POST", endpoint, Some(body), &header);
+    let (status, response) = app.request("POST", endpoint, Some(body.clone()), &header);
     assert_eq!(status, 201, "{response}");
     let job = id(&serde_json::from_str(&response).unwrap()).to_owned();
     let detail = terminal(&app, &job);
     assert_eq!(detail["state"], "succeeded", "{detail}");
     assert_eq!(detail["result"]["runtime_check"]["candidate_ppl"], 3.25);
+    assert_eq!(detail["result"]["runtime_check"]["scored_tokens"], 100);
+    assert_eq!(
+        detail["result"]["runtime_check"]["reference_receipt"],
+        json!({"status":"approved","sha256":"c".repeat(64)})
+    );
     assert!(
         detail["result"]["runtime_check"]
             .get("private_path")
             .is_none()
     );
     assert!(detail["result"]["override_reason"].is_null());
+    let db = rusqlite::Connection::open(app.path("state/controller.db")).unwrap();
+    for (submission, approved, scored) in
+        [("unapproved", "rejected", 100), ("too-short", "approved", 99)]
+    {
+        db.execute(
+            "UPDATE jobs SET result=json_set(result,'$.reference_receipt.status',?1,'$.scored_tokens',?2) WHERE id=?3",
+            (approved, scored, job_id),
+        ).unwrap();
+        let header = format!("Authorization: Bearer {key}\r\nIdempotency-Key: {submission}\r\n");
+        let (status, response) = app.request("POST", endpoint, Some(body.clone()), &header);
+        assert_eq!(status, 409, "{response}");
+        assert!(response.contains("no passing runtime check"), "{response}");
+    }
 }
 
 pub(super) fn seed_hf_scratch(
@@ -423,6 +528,7 @@ fn same_hash_private_ggufs_cannot_share_runtime_evidence() {
     let generation = "d1a19b51-ea33-4ae9-91fa-ce91f0677e8f";
     let producer_a = "22222222-2222-4222-8222-222222222222";
     let producer_b = "33333333-3333-4333-8333-333333333333";
+    let producer_c = "44444444-4444-4444-8444-444444444444";
     let digest = "b".repeat(64);
     seed_hf_scratch(
         &app,
@@ -445,45 +551,80 @@ fn same_hash_private_ggufs_cannot_share_runtime_evidence() {
         }}).to_string()],
     ).unwrap();
     let db = rusqlite::Connection::open(app.path("state/controller.db")).unwrap();
-    for (label, producer, output, stage) in [
-        ("structural", producer_a, "output-a", "verify"),
-        ("passing", producer_b, "output-b", "runtime"),
+    // Seed the completed structural stage and, where present, a worker
+    // measurement. The controller settles each runtime verdict itself.
+    for (label, producer, output, ratio) in [
+        ("structural", producer_a, "output-a", None),
+        ("passing", producer_b, "output-b", Some(1.2)),
+        ("threshold-fail", producer_c, "output-c", Some(24.0)),
     ] {
+        let path = format!("/worker/jobs/{producer}/work/converted.gguf");
         db.execute(
             "INSERT INTO jobs(id,state,body,envelope,result) VALUES (?1,'succeeded',?2,'{}',?3)",
-            (producer, json!({"kind":"convert","cancel_requested":false}).to_string(), json!({
-                "artifact":{"kind":"gguf","sha256":digest,"path":format!("/worker/jobs/{producer}/work/converted.gguf")}
-            }).to_string()),
-        ).unwrap();
-        let child = format!("{label}-check");
+            (
+                producer,
+                json!({"kind":"convert","cancel_requested":false}).to_string(),
+                json!({
+                    "artifact":{"kind":"gguf","sha256":digest,"path":path}
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
         let verified = format!("{label}-verify");
+        let inputs = json!([
+            {"id":scratch,"host":"beta","name":"Source","kind":"hf","path":"/models/root"},
+            {"id":output,"host":"beta","name":"Output","kind":"gguf","path":path}
+        ]);
         db.execute(
             "INSERT INTO jobs(id,state,body,envelope) VALUES (?1,'succeeded',?2,?3)",
             (
                 &verified,
                 json!({"kind":"verify","input_ids":[scratch,output],"cancel_requested":false})
                     .to_string(),
-                json!({"inputs":[{"id":scratch},{"id":output}]}).to_string(),
+                json!({"inputs":inputs}).to_string(),
             ),
         )
         .unwrap();
+        let mut jobs = json!({"convert":producer,"verify":verified});
+        let (state, stage, quality, current) = if let Some(ratio) = ratio {
+            let runtime = format!("{label}-runtime");
+            let options = json!({
+                "candidate_sha256":digest,"source_sha256":"a".repeat(64),
+                "max_ratio":3.0,"qwen4_export":true
+            });
+            let reference = json!({
+                "status":"approved","basis":"fresh_bf16_export","sha256":"c".repeat(64),
+                "ppl":6.0,"max_ppl":1000.0,"ctx":2048,"chunks":16,"scored_tokens":16368,
+                "corpus_sha256":"d".repeat(64),"executable_sha256":"e".repeat(64),
+                "llama_cpp_revision":brewery_worker::gguf_quality::REVISION
+            });
+            db.execute(
+                "INSERT INTO jobs(id,state,body,envelope,result) VALUES (?1,'succeeded',?2,?3,?4)",
+                (&runtime, json!({"id":runtime,"kind":"runtime","host":"beta","state":"succeeded",
+                    "progress":"ok","input_ids":[scratch,output],"options":options,
+                    "cancel_requested":false,"has_result":true,"created_at":1,"updated_at":1}).to_string(),
+                    json!({"kind":"runtime","inputs":inputs,"options":options}).to_string(),
+                    json!({"kind":"runtime","host":"beta","backend":"cpu","candidate_sha256":digest,
+                        "source_sha256":"a".repeat(64),"reference_sha256":reference["sha256"],
+                        "candidate_ppl":6.0 * ratio,"reference_ppl":6.0,"ppl_ratio":ratio,
+                        "max_ratio":3.0,"passed":ratio <= 3.0,"release_qualified":false,
+                        "candidate_context":4096,"reference_context":4096,
+                        "ctx":2048,"chunks":16,"scored_tokens":16368,
+                        "corpus_sha256":reference["corpus_sha256"],"executable_sha256":reference["executable_sha256"],
+                        "llama_cpp_revision":reference["llama_cpp_revision"],"reference_receipt":reference
+                    }).to_string()),
+            ).unwrap();
+            jobs["runtime"] = json!(runtime);
+            ("running", "runtime", "pending", runtime)
+        } else {
+            ("succeeded", "verify", "not_checked", verified)
+        };
         db.execute(
-            "INSERT INTO jobs(id,state,body,envelope,result) VALUES (?1,'succeeded',?2,?3,?4)",
-            (
-                &child,
-                json!({"kind":stage,"input_ids":[scratch,output],"cancel_requested":false})
-                    .to_string(),
-                json!({"inputs":[{"id":scratch},{"id":output}]}).to_string(),
-                json!({"candidate_sha256":digest,"candidate_ppl":3.25,"passed":stage=="runtime"})
-                    .to_string(),
-            ),
-        )
-        .unwrap();
-        db.execute(
-            "INSERT INTO conversions(id,state,current_job,body) VALUES (?1,'succeeded',?2,?3)",
-            (label, &child, json!({
-                "id":label,"host":"beta","state":"succeeded","stage":stage,"quality_status":"passed",
-                "job_ids":{"convert":producer,"runtime":child,"verify":verified},"input_ids":[scratch],"options":{},
+            "INSERT INTO conversions(id,state,current_job,body) VALUES (?1,?2,?3,?4)",
+            (label, state, current, json!({
+                "id":label,"format":"gguf","host":"beta","state":state,"stage":stage,"quality_status":quality,
+                "job_ids":jobs,"input_ids":[scratch],"options":{},
                 "cancel_requested":false,"created_at":1,"updated_at":1,"indexed_editor":generation
             }).to_string()),
         ).unwrap();
@@ -492,7 +633,52 @@ fn same_hash_private_ggufs_cannot_share_runtime_evidence() {
     app.launch_with(&env);
     let headers = |id| format!("Authorization: Bearer {key}\r\nIdempotency-Key: {id}\r\n");
     let endpoint = "/api/admin/hf-publish";
+    for (label, quality, state) in [
+        ("passing", "passed", "succeeded"),
+        ("threshold-fail", "failed", "failed"),
+    ] {
+        let path = format!("/api/conversions/{label}");
+        let conversion = wait_for(|| {
+            let row = app.json("GET", &path, None, 200);
+            (row["state"] != "running").then_some(row)
+        });
+        assert_eq!(conversion["state"], state, "{conversion}");
+        assert_eq!(conversion["quality_status"], quality, "{conversion}");
+        assert!(conversion["artifact_model_id"].is_null(), "{conversion}");
+        if quality == "failed" {
+            assert!(
+                conversion["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("24.0000 exceeds")
+            );
+        }
+    }
+    assert_eq!(
+        app.json("GET", "/api/models", None, 200)
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     let mut body = json!({"model_id":scratch,"source_sha256":digest,"repo_id":"org/fixture"});
+    body["producer_job_id"] = json!(producer_c);
+    for (key, reason) in [
+        ("failed-without-override", None),
+        ("failed-with-override", Some("Fixture override")),
+    ] {
+        let mut request = body.clone();
+        if let Some(reason) = reason {
+            request["override_reason"] = json!(reason);
+        }
+        let (status, reply) = app.request("POST", endpoint, Some(request), &headers(key));
+        assert_eq!(status, 409, "{reply}");
+        assert!(
+            reply.contains("measured GGUF runtime gate failed"),
+            "{reply}"
+        );
+    }
+    body.as_object_mut().unwrap().remove("producer_job_id");
     let (status, reply) = app.request("POST", endpoint, Some(body.clone()), &headers("ambiguous"));
     assert_eq!(status, 409, "ambiguous same-hash selection: {reply}");
     body["producer_job_id"] = json!(producer_a);
@@ -502,19 +688,28 @@ fn same_hash_private_ggufs_cannot_share_runtime_evidence() {
         "structural output cannot use the other output's pass: {reply}"
     );
     assert!(reply.contains("no passing runtime check"), "{reply}");
+    body["override_reason"] = json!("");
+    let (status, reply) = app.request("POST", endpoint, Some(body.clone()), &headers("empty"));
+    assert_eq!(status, 400, "{reply}");
     body["override_reason"] = json!("Fixture override");
     let (status, reply) = app.request("POST", endpoint, Some(body.clone()), &headers("override"));
     assert_eq!(status, 201, "{reply}");
     let job: Value = serde_json::from_str(&reply).unwrap();
     assert_eq!(job["options"]["producer"], producer_a);
-    assert!(job["options"]["runtime_check"].is_null());
+    let detail = terminal(&app, id(&job));
+    assert_eq!(detail["state"], "succeeded", "{detail}");
+    assert!(detail["result"]["runtime_check"].is_null());
+    assert_eq!(detail["result"]["override_reason"], "Fixture override");
     body.as_object_mut().unwrap().remove("override_reason");
     body["producer_job_id"] = json!(producer_b);
     let (status, reply) = app.request("POST", endpoint, Some(body), &headers("passing"));
     assert_eq!(status, 201, "{reply}");
     let job: Value = serde_json::from_str(&reply).unwrap();
     assert_eq!(job["options"]["producer"], producer_b);
-    assert_eq!(job["options"]["runtime_check"]["candidate_ppl"], 3.25);
+    let detail = terminal(&app, id(&job));
+    assert_eq!(detail["state"], "succeeded", "{detail}");
+    assert_eq!(detail["result"]["runtime_check"]["ppl_ratio"], 1.2);
+    assert!(detail["result"]["override_reason"].is_null());
 }
 
 #[test]

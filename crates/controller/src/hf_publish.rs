@@ -105,7 +105,7 @@ async fn submit(
             let provenance = library_origin(&store, &model)?;
             let check = match (&model.job_id, model.kind.as_str()) {
                 (Some(producer), "gguf") => store
-                    .hf_runtime_evidence(producer, &model.id, &options.source_sha256)
+                    .gguf_runtime_evidence(producer, &model.id, &options.source_sha256)
                     .map_err(ApiError::storage)?,
                 _ => None,
             };

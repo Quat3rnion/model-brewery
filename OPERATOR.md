@@ -4852,10 +4852,13 @@ not a Hugging Face token.
    hash, not the SafeTensors tree hash. If more than one indexed scratch
    export has that hash, send the selected conversion's `producer_job_id`.
 5. Wait for the result. A passing runtime verdict must meet its quality
-   threshold and match the selected GGUF output, its producer, and its
-   hash. An offline scratch measurement alone does not count as a pass.
-   If there is no pass, the operator can send `override_reason` after
-   review. The card and receipt record the override. During publication,
+   threshold, use an approved reference and at least 100 scored tokens,
+   and match the selected GGUF output, its producer, and its hash.
+   An offline scratch measurement alone does not count as a pass.
+   A failed conversion cannot be selected for publication, even with an
+   override. For an eligible artifact with no passing runtime check, the
+   operator can send `override_reason` after review. The card and receipt
+   record the override. During publication,
    the worker makes private copies of the files and splits a single GGUF
    above 48 GB. The generated card counts toward the limit of 4,096 files
    in one publication. A SafeTensors shard

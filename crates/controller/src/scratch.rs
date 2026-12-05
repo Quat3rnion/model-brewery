@@ -146,8 +146,8 @@ pub(crate) fn hf_publish_source(
             let mut export = None;
             for conversion in store.conversions().map_err(ApiError::storage)? {
                 if conversion.indexed_editor != Some(editor)
-                    || conversion.state != crate::domain::State::Succeeded
                     || conversion.input_ids.first().map(String::as_str) != Some(id)
+                    || conversion.cancel_requested
                 {
                     continue;
                 }
@@ -155,6 +155,16 @@ pub(crate) fn hf_publish_source(
                     continue;
                 };
                 if selected_producer.is_some_and(|id| id != producer) {
+                    continue;
+                }
+                let succeeded = conversion.state == crate::domain::State::Succeeded;
+                // Look at a failed conversion only to explain an exact
+                // selection; it cannot supply a publication candidate.
+                let diagnose_failure = selected_producer.is_some()
+                    && conversion.state == crate::domain::State::Failed
+                    && conversion.quality_status == Some(crate::conversion::QualityStatus::Failed)
+                    && conversion.stage == brewery_worker::gguf_quality::STAGE;
+                if !succeeded && !diagnose_failure {
                     continue;
                 }
                 let result = store
@@ -171,6 +181,18 @@ pub(crate) fn hf_publish_source(
                     else {
                         continue;
                     };
+                    if !succeeded {
+                        if let Some(runtime) = conversion.job_ids.get(&conversion.stage)
+                            && store
+                                .measured_gguf_runtime_failed(runtime, &output, pin)
+                                .map_err(ApiError::storage)?
+                        {
+                            return Err(conflict(
+                                "the measured GGUF runtime gate failed; an override cannot bypass it",
+                            ));
+                        }
+                        continue;
+                    }
                     if export.is_some() {
                         return Err(conflict(
                             "multiple private GGUF exports have that SHA-256; select producer_job_id",
@@ -182,7 +204,7 @@ pub(crate) fn hf_publish_source(
             let (producer, output) = export
                 .ok_or_else(|| conflict("no verified private GGUF for that scratch SHA-256"))?;
             runtime_check = store
-                .hf_runtime_evidence(&producer, &output, pin)
+                .gguf_runtime_evidence(&producer, &output, pin)
                 .map_err(ApiError::storage)?;
             model.kind = "gguf".into();
             (model, Some(producer), Some(editor))

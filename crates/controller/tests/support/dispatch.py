@@ -9,6 +9,10 @@ import time
 from pathlib import Path
 
 root = Path(__file__).parent
+if sys.argv[1] == "hf-token":
+    assert json.load(sys.stdin) == {"action": "slot"}
+    print(json.dumps("a" * 64))
+    sys.exit(0)
 if sys.argv[1] == "stat":
     if not (root / "model-stat-fixture").exists():
         sys.exit(1)
@@ -472,10 +476,11 @@ else:
             result.update(overrides)
     if action == "start" and envelope["kind"] == "publish_hf":
         options = envelope["options"]
+        filename = "model.gguf" if envelope["inputs"][0]["kind"] == "gguf" else "model.safetensors"
         result = dict(
             kind="publish_hf", repo_id=options["repo_id"], commit="c" * 40, verified=True,
             model_id=envelope["inputs"][0]["id"], source_sha256=options["source_sha256"],
-            files=[dict(path="model.safetensors",bytes=10,sha256="a"*64,git_oid="b"*40,lfs_sha256="a"*64),
+            files=[dict(path=filename,bytes=10,sha256="a"*64,git_oid="b"*40,lfs_sha256="a"*64),
                    dict(path="README.md",bytes=12,sha256="a"*64,git_oid="c"*40,lfs_sha256=None)],
             runtime_check=options.get("runtime_check"), provenance=options.get("provenance"),
             override_reason=options.get("override_reason"), operator=options["operator"],
