@@ -115,6 +115,18 @@ pub fn engine_exit(base: &Path, status: ExitStatus) -> String {
         "Worker disk space exhausted; check free space and cache"
     } else if log.contains("error while loading shared libraries:") {
         "Native tool could not load a shared library; check worker runtime dependencies"
+    } else if log
+        .lines()
+        .any(|s| s == "brewery-engine: llama-server sha-256 mismatch")
+    {
+        "GGUF inference is unavailable: BREWERY_GGUF_LLAMA_SERVER_SHA256 does not match the configured executable"
+    } else if log.lines().any(|s| {
+        s == "installed hf runtime record sha-256 mismatch"
+            || s.starts_with("brewery-engine: brewery_hf_runtime_records_sha256: installed hf runtime record sha-256 mismatch:")
+            || (s.starts_with("brewery-engine: offline tool failed (")
+                && s.ends_with("): installed hf runtime record sha-256 mismatch"))
+    }) {
+        "HF inference is unavailable: the installed runtime does not match BREWERY_HF_RUNTIME_RECORDS_SHA256"
     } else if log.lines().any(|s| s.starts_with("bf16-to-hgn: config ")) {
         "Converter rejected model configuration; check the input model and converter support"
     } else {

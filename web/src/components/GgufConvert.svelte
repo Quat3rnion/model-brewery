@@ -13,7 +13,7 @@
   import { brewery } from '../lib/store.svelte';
   import { capability, hostName, modelLabel } from '../lib/format';
   import { profileStore } from '../lib/profiles.svelte';
-  import { conversionRunHref, STAGES, type ConversionBody } from '../lib/conversion';
+  import { conversionRunHref, REQUIRED_STAGE_CAPABILITIES, type ConversionBody } from '../lib/conversion';
   import { hostWorkflowEligibility } from '../lib/eligibility';
   import type { Blocker } from '../lib/blockers';
   import { validSha } from '../lib/ggufSource';
@@ -79,7 +79,7 @@
     const decision = hostWorkflowEligibility(brewery.state?.eligibility, src.host, 'gguf_output', { kind, rocmfpx: fork });
     if (decision) return decision.reasons.map((r) => ({ host, text: r.text, fixAnchor: r.fix_anchor }));
     if (target.scheduling_paused) return [{ host, text: 'Resume job scheduling', fixAnchor: `#/settings/infrastructure?host=${encodeURIComponent(src.host)}&section=policy` }];
-    const required = ['gguf_output', ...STAGES, ...(fork ? ['gguf_rocmfpx_output'] : []), ...(kind === 'gguf' ? [] : [`gguf_${kind}_output`])];
+    const required = ['gguf_output', ...REQUIRED_STAGE_CAPABILITIES, ...(fork ? ['gguf_rocmfpx_output'] : []), ...(kind === 'gguf' ? [] : [`gguf_${kind}_output`])];
     return required.flatMap((key) => {
       const cap = capability(target, key);
       const reason = target.capability_reasons?.[key];
@@ -160,7 +160,7 @@
   <SelectionReview missing={missingMatrix} acknowledge={(shown) => {
     if (shown.some(item => item.id === draft.imatrix)) selectMatrix('');
   }} focusRemaining={() => typeSelect} focusRestored={() => typeSelect?.labels?.[0]} />
-  <p class="xs muted">The output is a single .gguf file on the worker, registered in the Library when the workflow finishes. The workflow runs inspect, plan, convert and verify like an HGN conversion.</p>
+  <p class="xs muted">The workflow runs inspect, plan, convert and verify. If the worker supports the GGUF quality check, it also tests text output in the CPU runtime before it adds the file to the Library.</p>
   <Submit {blockers} busy={starter.busy} onclick={start}>Start GGUF conversion</Submit>
   <div aria-live="polite" class="xs">
     {#if starter.error}<p class="note bad" role="alert">{starter.error}</p>

@@ -360,6 +360,8 @@ pub fn apply_inputs(
         reason: None,
         job_id: None,
         qsa_provenance: None,
+        quality_status: None,
+        quality_reason: None,
     };
     let mut checks = json!({
         "source_sha256":source_sha,"proposal_sha256":artifact["sha256"],

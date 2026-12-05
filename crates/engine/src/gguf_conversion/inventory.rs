@@ -1,10 +1,11 @@
 use crate::gguf::{number, read_string, scalar_width, skip};
-use anyhow::{Context, Result, bail, ensure};
-use serde_json::{Value, json};
+use anyhow::{bail, ensure, Context, Result};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::{BufReader, Read, Seek},
+    io::{self, BufReader, Read, Seek, SeekFrom},
     path::Path,
 };
 
@@ -129,6 +130,9 @@ pub(crate) struct Model {
     pub(super) brewery_converter_revision: Option<String>,
     matrix_chunks: Option<u64>,
     matrix_ctx: Option<u64>,
+    pub(crate) tokenizer: BTreeMap<String, [u8; 32]>,
+    pub(crate) vocab_size: Option<u64>,
+    pub(crate) context_length: Option<u64>,
     pub(crate) align: u64,
     pub(crate) data: u64,
     pub(crate) table: u64,
@@ -153,11 +157,19 @@ impl Model {
             matrix.matrix_chunks == Some(chunks) && matrix.matrix_ctx == Some(ctx),
             "imatrix did not collect the requested number and size of chunks"
         );
-        let mut entries = 0;
-        for (name, t) in &matrix.tensors {
+        Ok(matrix.imatrix_entries()?.len())
+    }
+
+    pub(super) fn read_imatrix(path: &Path) -> Result<BTreeMap<String, Vec<u64>>> {
+        Self::read(path, Namespace::Stock, true)?.imatrix_entries()
+    }
+
+    fn imatrix_entries(&self) -> Result<BTreeMap<String, Vec<u64>>> {
+        let mut entries = BTreeMap::new();
+        for (name, t) in &self.tensors {
             ensure!(t.ty == 0, "imatrix tensors must be F32");
             if let Some(base) = name.strip_suffix(".in_sum2") {
-                let counts = matrix
+                let counts = self
                     .tensors
                     .get(&format!("{base}.counts"))
                     .context("imatrix counts missing")?;
@@ -166,10 +178,13 @@ impl Model {
                         || matches!(t.shape.as_slice(), [_, n] if counts.shape == [1, *n]),
                     "invalid imatrix weight and count shape"
                 );
-                entries += 1;
+                entries.insert(base.to_owned(), t.shape.clone());
             }
         }
-        ensure!(entries > 0, "imatrix contains no activation entries");
+        ensure!(
+            !entries.is_empty(),
+            "imatrix contains no activation entries"
+        );
         Ok(entries)
     }
 
@@ -191,12 +206,16 @@ impl Model {
             "GGUF inventory exceeds bounds"
         );
         let mut fields = BTreeSet::new();
+        let mut tokenizer = BTreeMap::new();
+        let mut vocab_size = None;
+        let mut contexts = BTreeMap::new();
         let (mut architecture, mut ftype, mut alignment) = (None, None, 32);
         let (mut brewery_source_tree, mut brewery_converter_revision) = (None, None);
         let (mut matrix_chunks, mut matrix_ctx, mut matrix_type) = (None, None, false);
         for _ in 0..nk {
             let key = read_string(&mut r, limit, 4096)?;
             ensure!(fields.insert(key.clone()), "duplicate GGUF metadata key");
+            let value_at = r.stream_position()?;
             let ty = number(&mut r, 4)?;
             match key.as_str() {
                 "general.type" if imatrix => {
@@ -215,6 +234,10 @@ impl Model {
                 "general.architecture" => {
                     ensure!(ty == 8, "invalid GGUF architecture");
                     architecture = Some(read_string(&mut r, limit, 128)?);
+                }
+                _ if !imatrix && ty == 4 && key.ends_with(".context_length") => {
+                    contexts.insert(key, number(&mut r, 4)?);
+                    continue;
                 }
                 "brewery.source_tree_sha256" | "brewery.llama_cpp_revision" => {
                     ensure!(ty == 8, "invalid Brewery source provenance");
@@ -244,6 +267,13 @@ impl Model {
                 _ if ty == 9 => {
                     let ty = number(&mut r, 4)?;
                     let n = number(&mut r, 8)?;
+                    if key == "tokenizer.ggml.tokens" {
+                        ensure!(
+                            ty == 8 && (1..=2_000_000).contains(&n),
+                            "invalid GGUF tokenizer vocabulary"
+                        );
+                        vocab_size = Some(n);
+                    }
                     if ty == 8 {
                         ensure!(n <= 2_000_000, "GGUF string array exceeds bounds");
                         for _ in 0..n {
@@ -266,6 +296,16 @@ impl Model {
                     skip(&mut r, limit, n)?;
                 }
             }
+            if key.starts_with("tokenizer.ggml.") {
+                let end = r.stream_position()?;
+                r.seek(SeekFrom::Start(value_at))?;
+                let mut hash = Sha256::new();
+                ensure!(
+                    io::copy(&mut (&mut r).take(end - value_at), &mut hash)? == end - value_at,
+                    "truncated GGUF tokenizer metadata"
+                );
+                tokenizer.insert(key, hash.finalize().into());
+            }
         }
         let architecture = if imatrix {
             ensure!(matrix_type, "expected an imatrix GGUF");
@@ -276,6 +316,9 @@ impl Model {
                 .context("missing/invalid GGUF architecture")?
         };
         let table = r.stream_position()?;
+        let context_length = contexts
+            .get(&format!("{architecture}.context_length"))
+            .copied();
         let mut spans = Vec::new();
         let mut tensors = BTreeMap::new();
         for _ in 0..nt {
@@ -343,6 +386,9 @@ impl Model {
             brewery_converter_revision,
             matrix_chunks,
             matrix_ctx,
+            tokenizer,
+            vocab_size,
+            context_length,
             align: alignment,
             data,
             table,

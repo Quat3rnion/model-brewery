@@ -40,6 +40,31 @@ if sys.argv[1] == "qsa-probe":
         print('{"schema":"brewery.qsa-probe.v1","ready":true}')
         sys.exit(0)
     sys.exit(1)
+if sys.argv[1] == "offline-inference-probe":
+    if sys.argv[3] == "hf":
+        (root / f"hf-probe-{sys.argv[2]}").touch()
+        delay = root / "hf-probe-delay"
+        if delay.exists():
+            deadline = time.monotonic() + float(delay.read_text())
+            while delay.exists() and time.monotonic() < deadline:
+                time.sleep(.01)
+    kind = sys.argv[3]
+    field = {"gguf": "llama_server_sha256", "hf": "hf_records_sha256",
+             "quality": "llama_perplexity_sha256"}[kind]
+    pin = "a" * 64
+    print(json.dumps({"ready": True, "expected_sha256": pin, "receipt": {
+        "schema_version": 1, "kind": kind, "engine_version": "1.2.3",
+        "sandboxed": True, "pins": {field: pin},
+    }}))
+    sys.exit(0)
+if sys.argv[1] == "gguf-eligibility":
+    request = json.load(sys.stdin)
+    assert request["kind"] == "inspect"
+    reason = ("ternary presets require a ternary-trained architecture"
+              if request["options"]["gguf_type"] == "TQ2_0"
+              else "missing imatrix coverage for tensor blk.0.ffn_up.weight")
+    print(json.dumps({"eligible": False, "reason": reason}))
+    sys.exit(0)
 if sys.argv[1] == "suggest-paths":
     action, host = sys.argv[1:]
     payload = json.load(sys.stdin)
@@ -537,6 +562,24 @@ else:
     if action == "start" and (root / "conversion-fixture").exists():
         kind = envelope["kind"]
         result.update(kind=kind, source_sha256="a" * 64)
+        if kind == "runtime":
+            gate = envelope["options"]
+            ratio = 24.0 if (root / "quality-collapse").exists() else 1.2
+            result.update(
+                backend="cpu", candidate_sha256=gate["candidate_sha256"],
+                source_sha256=gate["source_sha256"], reference_sha256="c" * 64,
+                corpus_sha256="d" * 64, executable_sha256="e" * 64,
+                llama_cpp_revision="72a780e6a6b5e64aee96379f67765760003d7948",
+                ctx=2048, chunks=16, max_ratio=gate["max_ratio"], reference_ppl=6.0,
+                scored_tokens=16368, candidate_context=4096, reference_context=4096,
+                candidate_ppl=6.0 * ratio, ppl_ratio=ratio,
+                passed=ratio <= gate["max_ratio"], release_qualified=False)
+            result["reference_receipt"] = {
+                **{key: result[key] for key in ("ctx", "chunks", "scored_tokens", "corpus_sha256",
+                                               "llama_cpp_revision", "executable_sha256")},
+                "status": "approved", "basis": "floating_point_source",
+                "ppl": 6.0, "max_ppl": 1000.0, "sha256": result["reference_sha256"],
+            }
         gguf = envelope["options"].get("output_format") == "gguf"
         if gguf:
             result.update(output_format="gguf", gguf_type=envelope["options"]["gguf_type"], release_qualified=False)

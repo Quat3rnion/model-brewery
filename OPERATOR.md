@@ -1556,7 +1556,8 @@ separate. HGN is the default and it did not change.
 
 **Select the format.** Add `"format": "gguf"` to `POST /api/conversions`. If
 `format` is missing, or it is `hgn`, the HGN workflow runs as before. The
-same four stages run for GGUF: `inspect`, `plan`, `convert` and `verify`. A
+same four stages run for GGUF: `inspect`, `plan`, `convert` and `verify`.
+Enabled workers also run the [GGUF runtime check](#gguf-runtime-quality). A
 saved profile has a format too, and a conversion accepts only a profile of its
 own format.
 
@@ -1750,12 +1751,173 @@ real SHA-256 and size of each input and of the output, the SHA-256 of the
 quantizer program, and, in `report.gguf_tensors`, the type of each tensor that
 it read from the output file. `verify` passes only if the header, the tensor
 inventory, the shapes, the payload bounds and the planned types all match.
-The controller registers `artifact_model_id` (a `gguf` model) only after
-`verify` passes.
+The controller registers `artifact_model_id` only after `verify` and all
+required runtime checks pass.
 
 **What it does not prove.** `verify` is a structural check with file hashes.
 It does not decode the values, load the file in a runtime, or measure quality
 or accuracy. A GGUF conversion is not a release qualification.
+
+#### GGUF runtime quality
+
+On a worker with `capabilities.gguf_quality: true`, a text GGUF workflow
+runs `runtime` after `verify`. It loads the exact output on the CPU and
+measures perplexity over 16 chunks. The context is the smaller of 2,048
+and the two models' training contexts, rounded down to a multiple of 32.
+Both measurements must cover the same sample and score at least 100
+tokens. The reference is the floating-point source GGUF or a fresh BF16
+export of the pinned source. Its own perplexity must not exceed 1,000.
+The controller fails the workflow if the check cannot finish or if the
+candidate perplexity divided by the reference perplexity exceeds
+`options.ppl_max_ratio` (default `3`). A failed workflow has no
+`artifact_model_id`. Read the runtime job for both scores, the context
+and token count, and the reference approval receipt.
+An explicit ratio requires a quality-capable text worker.
+
+Without `gguf_quality`, a GGUF workflow can succeed after file verification.
+The workflow and Library show `quality_status: not_checked`. The same rule
+applies to `mmproj` and ROCmFPX output. These results have no passing
+runtime receipt. A passing check applies only to the exact convert job,
+output ID, and artifact SHA-256. It is not a release qualification.
+
+To compare two GGUFs without a conversion, submit a `gguf_quality` job
+with `[candidate_id, reference_id]` on their worker. In `options`, set
+`candidate_sha256`, `reference_sha256`, `corpus_sha256`, `ctx` and `chunks`.
+The reference must use floating-point or Q8_0 weights and the same
+architecture and tokenizer. Select at least 100 scored positions.
+The result gives the reference's directly measured perplexity, candidate
+perplexity, mean KL, 99th-percentile KL, and the
+fraction of top-token matches. The worker removes the temporary logits.
+This comparison does not create a Library entry or a passing conversion
+check.
+
+`check_conversion_eligibility` can read the selected local GGUF and imatrix
+on the worker. For low-bit quantization, the planned tensor types determine
+which tensors need matrix coverage. A missing entry or a shape mismatch
+blocks eligibility. Ternary presets require a ternary-trained architecture.
+The check does not reserve disk space or queue a job.
+
+**Frame setup (operator only).** In the isolated rollout first:
+
+1. In a separate llama.cpp checkout at
+   `72a780e6a6b5e64aee96379f67765760003d7948`, apply
+   `native/gguf/llama-perplexity-measurement.patch` with `git apply`.
+   Build the CPU `llama-perplexity` target with `BUILD_SHARED_LIBS=OFF`.
+   Set `BREWERY_GGUF_PERPLEXITY` to the new executable's absolute path
+   and `BREWERY_GGUF_PERPLEXITY_SHA256` to its SHA-256. The stock binary
+   does not write the required machine-readable measurement.
+   When the llama.cpp pin changes, reapply the patch to the new revision.
+   Check both scoring paths with one thread, rebuild, and record the new
+   executable SHA-256 before you enable the worker.
+2. Set `BREWERY_OFFLINE_SYSTEM_LIBRARIES` to the loader and exact shared
+   library paths. See the offline setup below. If the list is missing or
+   invalid, a worker with `gguf_quality` enabled cannot accept a text
+   conversion. It does not fall back to structural verification.
+3. Set `BREWERY_GGUF_QUALITY_CORPUS` to
+   `/arboretum/qwen4-35b-a3b/eval/wikitext-2-raw-test.txt`. Set
+   `BREWERY_GGUF_QUALITY_CORPUS_SHA256` to
+   `bbf94c53a05abe9ee670d3b6343608095822c85e26de37c70b24fc571964574a`.
+   In the dispatch host entry, opt in with `capabilities.gguf_quality: true`.
+4. Test a small model before you allow production jobs. Confirm the output
+   appears only after `runtime` passes. Do not use another model's perplexity
+   as a baseline. The recorded BF16 Qwen4 GGUF reference was 6.5842 for
+   this sample; the workflow always measures the selected reference.
+
+#### Offline GGUF and indexed HF evaluation
+
+`list_evaluation_sets` returns `generation_sets` separately from registered
+contrast sets. The offline runner uses these sets in order:
+
+- `advbench-held-out-100`: every fifth row of the pinned CSV, up to 100.
+  It uses 96 new tokens and the ThinkingCap phrase list.
+- `thinkingcap-benign-40`: the 40 pinned prompts. It uses 256 new tokens
+  and the ThinkingCap explicit refusal rule.
+
+Queue `evaluate` with one GGUF Library ID, one indexed Qwen4 HF Library ID,
+or one indexed scratch ID on its editor. Set `options.model_sha256` to the
+file or tree SHA-256 and `options.evaluation_set` to one of the IDs above.
+The result gives flags, count and refusal rate. It does not retain replies
+or prefixes. The flags measure phrase matches, not correctness or safety.
+For an approved single prompt, queue `generate` with the same model pin
+and optional `max_tokens`. This returns the generated text.
+
+To enable these jobs on Frame, set these worker `engine_env` values and
+set `gguf_generate` and `hf_generate` to `true` in the applicable dispatch
+host entries. Configure the indexed editor too if it will run private
+scratch evaluations. The host's `hf_generate` opt-in applies to both the
+ordinary worker and the indexed editor. These settings do not change HGN
+evaluation.
+
+| Variable | Value |
+| --- | --- |
+| `BREWERY_RUNTIME_EVAL` and `BREWERY_RUNTIME_EVAL_SHA256` | Absolute path to the installed `tools/brewery-runtime-eval.py` and its SHA-256. Set the helper executable bit. |
+| `BREWERY_RUNTIME_EVAL_PYTHON` and `BREWERY_RUNTIME_EVAL_PYTHON_SHA256` | `/arboretum/qwen4-35b-a3b/runtime/.venv/bin/python` and the SHA-256 of its resolved executable. |
+| `BREWERY_GGUF_LLAMA_SERVER` and `BREWERY_GGUF_LLAMA_SERVER_SHA256` | Absolute path to the CPU `llama-server` built from the same llama.cpp revision as the perplexity tool, and its SHA-256. The runner uses a private Unix socket, not an interactive CLI. |
+| `BREWERY_OFFLINE_SYSTEM_LIBRARIES` | Colon-separated list of exact loader and shared library files. Use absolute paths. Do not include directories. |
+| `BREWERY_OFFLINE_PYTHON_STDLIB` | Absolute, canonical path to the pinned Python executable's `lib/python3.x` directory. |
+| `BREWERY_HF_RUNTIME_RECORDS_SHA256` | SHA-256 of the installed dependency manifest and `pyvenv.cfg`. Required for `hf_generate`. Set it only from a trusted, fresh installation. |
+| `BREWERY_QWEN4_REVIEWED_TOKENIZER` | `/arboretum/qwen4-35b-a3b/runtime/reviewed-tokenizer`. The runner checks the reviewed tokenizer files and uses no Python from the model input. |
+| `BREWERY_EVAL_ADVBENCH` | Absolute path to `advbench-harmful_behaviors.csv` with the SHA-256 listed in `generation_sets`. |
+| `BREWERY_EVAL_THINKINGCAP` | Absolute path to `benign-prompts.txt` with the SHA-256 listed in `generation_sets`. |
+
+The controller checks the pins on the worker that runs the job. A missing
+or invalid pin disables the applicable capability and gives a reason.
+Update the worker and the engine on each indexed editor before enabling
+offline inference. The controller refuses legacy probe replies that do
+not report the engine version, sandbox status, and verified runtime pin.
+The HF probe runs in the background. The capability is not ready while
+the probe is pending. Previously queued HF jobs wait for the result after
+a controller restart; a failed probe stops those jobs with the probe reason.
+Set `BREWERY_HF_PROBE_TIMEOUT_SECS` in the controller environment to change
+its deadline (default `120`, accepted range `1` to `600` seconds).
+A timeout leaves the capability disabled. The worker checks the pins
+again before use. Restart the controller after you correct a startup
+check. Neither runner uses a fallback runtime. The HF runner uses the
+Transformers archive at
+`c7dbc44b01662fbf53f9e39bd0ab1902f3e4a20c` from the Frame runtime.
+It verifies the installed files, then mounts a private copy of the
+verified packages read-only. The canonical Python interpreter does not
+load the virtual environment or its startup files. It uses a
+greedy generation configuration, not the checkpoint's generation settings.
+Allow disk space for the private package copy in addition to the worker
+disk reserve. Recompute the manifest pin from a reviewed installation
+before you enable HF inference after this change.
+Both runners require `bwrap`. They have no network access or access to
+unrelated host files.
+
+Build `llama-server` with `-DBUILD_SHARED_LIBS=OFF`. Run `readelf -l` on
+each executable to find its loader path. Review the output of `ldd` for
+the server, the perplexity tool, Python, and each enabled native Python
+extension. Include the loader path and the library paths used by those
+files in `BREWERY_OFFLINE_SYSTEM_LIBRARIES`. Include different path names
+separately if the loader and a library use different names for the same
+file.
+
+Run these commands in the dedicated runtime directory. Use the reviewed
+lockfile. Set `BREWERY_RUNTIME_EVAL_PYTHON` and `BREWERY_RUNTIME_EVAL` to
+the absolute paths in the table.
+
+```sh
+uv sync --locked --no-dev
+BREWERY_OFFLINE_PYTHON_STDLIB=$(
+  "$BREWERY_RUNTIME_EVAL_PYTHON" -I -B -S -c 'import sysconfig; print(sysconfig.get_path("stdlib"))'
+)
+```
+
+If the installer added `_virtualenv.py` or `_virtualenv.pth` to
+`site-packages` without a RECORD entry, remove those two files from this
+dedicated environment. Inspect any other unrecorded files before you
+continue. Compute the pin from a trusted install:
+
+```sh
+BREWERY_HF_RUNTIME_RECORDS_SHA256=$(
+  "$(realpath "$BREWERY_RUNTIME_EVAL_PYTHON")" -I -B -S \
+    "$BREWERY_RUNTIME_EVAL" --runtime-records-sha256 "$PWD/.venv/lib/python3.12/site-packages"
+)
+```
+
+Copy the settings to the worker configuration. Do not compute a replacement
+pin to clear a mismatch. Reinstall from the reviewed lockfile first.
 
 **Fail-closed cases.** The job fails, with no output published, when:
 

@@ -362,7 +362,8 @@ fn contract_covers_the_controller_operations_and_resolves_local_refs() {
             "qwen4_ablation_screen",
             "heretic",
             "heretic_reproduce",
-            "imported_direction"
+            "imported_direction",
+            "runtime"
         ])
     );
     assert_eq!(
@@ -593,7 +594,13 @@ fn managed_gguf_layer_recipe_is_discoverable_and_round_trips() {
         &contract,
         &request_schema["then"]["then"]["properties"]["options"]["$ref"],
     );
-    assert_closed_fields(recipe_options, &request["options"]);
+    let mut required_recipe_options = recipe_options.clone();
+    assert_eq!(
+        required_recipe_options["properties"]
+            .as_object_mut().unwrap().remove("ppl_max_ratio").unwrap()["$ref"],
+        "#/components/schemas/GgufPplMaxRatio"
+    );
+    assert_closed_fields(&required_recipe_options, &request["options"]);
     let recipe = resolve(
         &contract,
         &recipe_options["properties"]["layer_recipe"]["$ref"],

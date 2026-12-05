@@ -56,8 +56,6 @@ export function parseHostPolicies(value: unknown): HostPolicy[] | null {
     const h = obj(raw);
     if (!h || typeof h.id !== 'string' || !integer(h.revision) || typeof h.paused !== 'boolean' || typeof h.draining !== 'boolean'
       || !strings(h.installed_jobs) || !strings(h.disabled_jobs) || !strings(h.allowed_jobs)) return null;
-    const installed = h.installed_jobs;
-    if (!h.disabled_jobs.every(k => installed.includes(k))) return null;
     const bounds: HostPolicy['resource_bounds'] = {};
     for (const [k,v] of Object.entries(obj(h.resource_bounds) ?? {})) {
       const range = obj(v);
@@ -67,7 +65,7 @@ export function parseHostPolicies(value: unknown): HostPolicy[] | null {
     // Complete replacement must not drop a newer server's unknown overrides.
     const resourceEditable = !!obj(h.resources) && Object.keys(obj(h.resources)!).every(k => Object.hasOwn(bounds,k) && Object.hasOwn(resources,k));
     out.push({directories:readDirectories(h.model_directories),weightEditor:readWeightEditor(h.weight_editor), id:h.id, name:typeof h.name === 'string' ? h.name : h.id, revision:h.revision, paused:h.paused, draining:h.draining,
-      installed_jobs:installed, allowed_jobs:h.allowed_jobs, disabled_jobs:h.disabled_jobs, resource_bounds:bounds,
+      installed_jobs:h.installed_jobs, allowed_jobs:h.allowed_jobs, disabled_jobs:h.disabled_jobs, resource_bounds:bounds,
       resources, effective_resources:numbers(h.effective_resources), resourceEditable});
   }
   return out;

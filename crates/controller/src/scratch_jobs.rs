@@ -121,6 +121,8 @@ pub(crate) fn input(store: &Store, row: &Revision, name: &str, kind: &str) -> Mo
         reason: None,
         job_id: None,
         qsa_provenance: None,
+        quality_status: None,
+        quality_reason: None,
     }
 }
 

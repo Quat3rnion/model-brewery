@@ -122,6 +122,8 @@
     <p class="small">
       {#if c.artifactModelId}Output: <a href="#/library?entry={encodeURIComponent(c.artifactModelId)}">{output ? modelLabel(output) : c.artifactModelId} in the Library</a>.{:else}Finished; the controller did not name an output entry.{/if}
       {#if nativeRecipe}The native reader verified the archive structure. Runtime loading and quality were not tested.
+      {:else if c.qualityStatus === 'passed'}The CPU runtime loaded the file and the perplexity check passed.
+      {:else if c.qualityReason}{c.qualityReason}
       {:else}File verification passed. This does not prove GPU execution or quality.{/if}
       This result is not release-qualified.
     </p>

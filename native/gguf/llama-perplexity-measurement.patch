@@ -1,0 +1,138 @@
+diff --git a/tools/perplexity/main.cpp b/tools/perplexity/main.cpp
+index 13a9940e9..3e3c196b9 100644
+--- a/tools/perplexity/main.cpp
++++ b/tools/perplexity/main.cpp
+@@ -1,5 +1,12 @@
++#include <cstdio>
++#include <cstring>
++
+ int llama_perplexity(int argc, char ** argv);
+
+ int main(int argc, char ** argv) {
++    if (argc == 2 && std::strcmp(argv[1], "--brewery-measurement-version") == 0) {
++        std::puts("brewery.llama.measurement.v1");
++        return 0;
++    }
+     return llama_perplexity(argc, argv);
+ }
+diff --git a/tools/perplexity/perplexity.cpp b/tools/perplexity/perplexity.cpp
+index 079c1625f..e4aa2bfa5 100644
+--- a/tools/perplexity/perplexity.cpp
++++ b/tools/perplexity/perplexity.cpp
+@@ -11,9 +11,12 @@
+ #include <clocale>
+ #include <cmath>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <ctime>
+ #include <fstream>
++#include <iomanip>
++#include <locale>
+ #include <mutex>
+ #include <random>
+ #include <sstream>
+@@ -31,6 +34,36 @@ struct results_perplexity {
+     std::vector<float>       probs;
+ };
+
++// Optional Brewery result channel. Model metadata and progress are diagnostics
++// only and never reach this file. Early returns leave the file untouched.
++static bool brewery_measurement(
++        const char * mode, int ctx, int chunks, size_t count, size_t scoring_threads, double ppl,
++        double mean_kl = 0., double p99_kl = 0., double agreement = 0.) {
++    const char * path = std::getenv("BREWERY_LLAMA_METRICS_FILE");
++    if (!path) {
++        return true;
++    }
++    if (ctx < 2 || chunks < 1 || count < 100 ||
++            count != size_t(chunks) * (ctx / 2 - 1) ||
++            !std::isfinite(ppl) || ppl < 1. ||
++            !std::isfinite(mean_kl) || !std::isfinite(p99_kl) || !std::isfinite(agreement)) {
++        return false;
++    }
++    std::ofstream file(path, std::ios::trunc);
++    file.imbue(std::locale::classic());
++    file << std::setprecision(17)
++         << "{\"schema\":\"brewery.llama.measurement.v1\",\"status\":\"complete\",\"mode\":\"" << mode
++         << "\",\"ctx\":" << ctx << ",\"chunks\":" << chunks << ",\"scored_tokens\":" << count
++         << ",\"scoring_threads\":" << scoring_threads << ",\"ppl\":" << ppl;
++    if (std::strcmp(mode, "kl") == 0) {
++        file << ",\"mean_kl\":" << mean_kl << ",\"p99_kl\":" << p99_kl
++             << ",\"top_token_agreement\":" << agreement;
++    }
++    file << "}\n";
++    file.close();
++    return bool(file);
++}
++
+ struct results_log_softmax {
+     double log_softmax;
+     float  logit;
+@@ -514,7 +547,7 @@ static results_perplexity perplexity(llama_context * ctx, const common_params &
+
+     LOG_INF("%s: calculating perplexity over %d chunks, n_ctx=%d, batch_size=%d, n_seq=%d\n", __func__, n_chunk, n_ctx, n_batch, n_seq);
+
+-    std::vector<std::thread> workers(std::thread::hardware_concurrency() - 1);
++    std::vector<std::thread> workers(std::max(1, params.cpuparams.n_threads) - 1);
+
+     std::vector<uint16_t> log_probs;
+     if (!params.logits_file.empty()) {
+@@ -641,6 +674,15 @@ static results_perplexity perplexity(llama_context * ctx, const common_params &
+     nll2 /= count;
+     nll /= count;
+     const double ppl = exp(nll);
++    if (!params.logits_file.empty()) {
++        logits_stream.close();
++        if (!logits_stream) {
++            return {};
++        }
++    }
++    if (n_chunk == params.n_chunks && !brewery_measurement("ppl", n_ctx, n_chunk, count, workers.size() + 1, ppl)) {
++        return {};
++    }
+     nll2 -= nll * nll;
+     if (nll2 > 0) {
+         nll2 = sqrt(nll2/(count-1));
+@@ -1749,7 +1791,7 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
+
+     LOG_INF("%s: computing over %d chunks, n_ctx=%u, batch_size=%d, n_seq=%d\n", __func__, n_chunk, n_ctx, n_batch, n_seq);
+
+-    std::vector<std::thread> workers(std::thread::hardware_concurrency() - 1);
++    std::vector<std::thread> workers(std::max(1, params.cpuparams.n_threads) - 1);
+
+     auto mean_and_uncertainty = [] (double sum, double sum2, size_t count) {
+         if (count < 1) {
+@@ -1890,6 +1932,10 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
+
+     if (kld.count < 100) return; // we do not wish to do statistics on so few values
+
++    if (std::getenv("BREWERY_LLAMA_METRICS_FILE") &&
++            !std::all_of(kld_values.begin(), kld_values.end(), [](float x) { return std::isfinite(x); })) {
++        return;
++    }
+     std::sort(kld_values.begin(), kld_values.end());
+     std::sort(p_diff_values.begin(), p_diff_values.end());
+
+@@ -1984,6 +2030,10 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
+
+     const double same_top_p = 1.0*kld.n_same_top/kld.count;
+     LOG("Same top p: %6.3lf ± %5.3lf %%\n", 100.0*same_top_p, 100.0*sqrt(same_top_p*(1.0 - same_top_p)/(kld.count - 1)));
++    if (n_chunk == params.n_chunks && !brewery_measurement(
++            "kl", n_ctx, n_chunk, kld.count, workers.size() + 1, ppl_val, kl_div.first, percentile(kld_values, 0.990f), same_top_p)) {
++        LOG_ERR("Could not record Brewery KL measurement\n");
++    }
+ }
+
+ // satisfies -Wmissing-declarations
+@@ -2045,6 +2095,10 @@ int llama_perplexity(int argc, char ** argv) {
+
+     const int n_ctx_train = llama_model_n_ctx_train(model);
+
++    if (std::getenv("BREWERY_LLAMA_METRICS_FILE") && n_ctx > n_ctx_train) {
++        LOG_ERR("Brewery measurement context exceeds model training context\n");
++        return 1;
++    }
+     if (params.n_ctx > n_ctx_train) {
+         LOG_WRN("%s: model was trained on only %d context tokens (%d specified)\n",
+                 __func__, n_ctx_train, params.n_ctx);

@@ -239,11 +239,29 @@ Check `qwen4_direction` and the registered contrast name before submission.
 Report the exact tree pin, fit and screen counts, and screen embedding mode.
 Read append-only notes with `get_direction`; only the operator can add a note.
 
-Report what the result shows: the output SHA-256 and size, the quantizer
-SHA-256, and the tensor types read from the file (`report.gguf_tensors`).
-`artifact_model_id` appears only after the independent `verify` passes.
-`verify` is a structural check. It does not decode values, load the file in
-a runtime, or measure quality. It is not a release qualification.
+Report the SHA-256, size, quantizer SHA-256 and stored tensor types
+(`report.gguf_tensors`). `artifact_model_id` appears only after the
+independent `verify` checks the structure. On a worker with
+`gguf_quality`, text GGUF also needs a passing `runtime` stage before it
+can enter the Library. Read `quality_status` and the runtime child job.
+`not_checked` means structural-only. Report the reason. A passing runtime
+check is not a release qualification.
+For a passing runtime check, report the scored token count and the
+reference approval receipt. The receipt applies to the exact producer,
+output ID and artifact SHA-256.
+
+### Offline quality jobs
+
+- Use `create_job` with kind `gguf_quality` for paired perplexity and KL.
+  In `input_ids`, put the candidate before the reference. Pin both files
+  and the worker corpus. See [GGUF runtime quality](../../../OPERATOR.md#gguf-runtime-quality).
+- Use `list_evaluation_sets` and read `generation_sets`. For `evaluate` or
+  `generate`, use one GGUF or indexed HF model or scratch ID. Send
+  `options.model_sha256` and check the worker's `gguf_generate` or
+  `hf_generate` capability. If the pinned runtime is unavailable, report
+  the reason. Do not use a different runner. For `evaluate`, add `options.evaluation_set`
+  and report phrase flags and rates, not replies. Follow
+  [offline evaluation](../../../OPERATOR.md#offline-gguf-and-indexed-hf-evaluation).
 
 For an HGN conversion, `artifact_model_id` can exist before `verify` passes. Trust `state`. A
 `succeeded` workflow means that four stages passed. It is not generation

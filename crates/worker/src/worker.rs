@@ -520,6 +520,49 @@ impl Config {
     }
 }
 
+fn gguf_eligibility(job: Job) -> Result<Value> {
+    let worker = Worker::open()?;
+    ensure!(
+        worker.cfg.hy4_plan.is_none()
+            && worker.cfg.scratch_access.is_none()
+            && worker.cfg.weight_editor_host.is_none()
+            && worker.cfg.pinned_publication.is_none()
+            && job.kind == "inspect"
+            && job.prompt.is_none()
+            && job.options["output_format"] == "gguf"
+            && job.options.get("layer_recipe").is_none()
+            && (1..=3).contains(&job.inputs.len()),
+        "not a direct Library GGUF eligibility check"
+    );
+    for input in &job.inputs {
+        ensure!(
+            input
+                .extra
+                .keys()
+                .all(|key| matches!(key.as_str(), "id" | "name")),
+            "unexpected eligibility input metadata"
+        );
+        ensure!(
+            worker.source(&input.path)?.0 == input.path,
+            "eligibility input is not a direct source"
+        );
+    }
+    let temp = tempfile::tempdir_in(&worker.cfg.root)?;
+    let request = temp.path().join("request.json");
+    fs::write(&request, serde_json::to_vec(&job)?)?;
+    let output = Command::new(&worker.cfg.engine)
+        .arg("--gguf-eligibility")
+        .current_dir(temp.path())
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .envs(&worker.cfg.engine_env)
+        .stdin(File::open(request)?)
+        .stderr(Stdio::null())
+        .output()?;
+    ensure!(output.status.success(), "GGUF eligibility check failed");
+    decode_limited(output.stdout.as_slice(), 2048)
+}
+
 struct Worker {
     cfg: Config,
     cfg_path: PathBuf,
@@ -1245,6 +1288,77 @@ impl Worker {
             absolute(&input.path)?;
         }
         let indexed_gguf = job.inputs.first().is_some_and(indexed_gguf_source);
+        let offline_eval = runtime_eval::requested(&job.kind, &job.options);
+        if offline_eval {
+            let valid = action == "start"
+                && runtime_eval::Options::parse(&job.kind, &job.options, job.prompt.as_deref())
+                    .is_ok()
+                && job.inputs.len() == 1
+                && runtime_eval::capability(&job.inputs[0].kind).is_some()
+                && self.cfg.pinned_publication.is_none();
+            if !valid {
+                return self.record_prepare(
+                    id,
+                    action,
+                    job,
+                    Reply::error(
+                        "Offline inference requires one direct model and the pinned CPU runner",
+                    ),
+                );
+            }
+            if let Err(reason) = runtime_eval::configured(&job.inputs[0].kind, &self.cfg.engine_env)
+            {
+                return self.record_prepare(id, action, job, Reply::error(reason.to_string()));
+            }
+        }
+        if matches!(job.kind.as_str(), gguf_quality::JOB | gguf_quality::STAGE) {
+            let configured = action == "start"
+                && job.prompt.is_none()
+                && self.cfg.pinned_publication.is_none()
+                && [gguf_quality::TOOL, gguf_quality::CORPUS]
+                    .iter()
+                    .all(|key| {
+                        self.cfg
+                            .engine_env
+                            .get(*key)
+                            .is_some_and(|path| Path::new(path).is_absolute())
+                    })
+                && [gguf_quality::TOOL_PIN, gguf_quality::CORPUS_PIN]
+                    .iter()
+                    .all(|key| {
+                        self.cfg
+                            .engine_env
+                            .get(*key)
+                            .is_some_and(|pin| is_digest(pin))
+                    });
+            let valid = if job.kind == gguf_quality::JOB {
+                gguf_quality::Options::parse(&job.options).is_ok()
+                    && job.inputs.len() == 2
+                    && job.inputs.iter().all(|i| i.kind == "gguf")
+                    && job.inputs[0].host == job.inputs[1].host
+            } else {
+                gguf_quality::Gate::parse(&job.options).is_ok()
+                    && job.inputs.get(1).is_some_and(|i| i.kind == "gguf")
+            };
+            if !configured || !valid {
+                return self.record_prepare(
+                    id,
+                    action,
+                    job,
+                    Reply::error(
+                        "GGUF quality requires pinned inputs, an offline tool and a pinned corpus",
+                    ),
+                );
+            }
+            if let Err(reason) = runtime_eval::system_libraries(&self.cfg.engine_env) {
+                return self.record_prepare(
+                    id,
+                    action,
+                    job,
+                    Reply::error(format!("GGUF quality is unavailable: {reason}")),
+                );
+            }
+        }
         if job.kind == imatrix::JOB {
             ensure!(
                 action == "start"
@@ -1268,7 +1382,13 @@ impl Worker {
             );
             imatrix::Options::parse(&job.options)?;
         }
-        if indexed_gguf {
+        if indexed_gguf && offline_eval {
+            ensure!(
+                self.cfg.weight_editor_host.is_some() && job.inputs[0].kind == "hf",
+                "indexed HF inference requires the configured editor"
+            );
+            self.indexed_gguf_input(&job.inputs[0])?;
+        } else if indexed_gguf {
             ensure!(
                 self.cfg.weight_editor_host.is_some()
                     && self
@@ -1276,12 +1396,19 @@ impl Worker {
                         .engine_env
                         .contains_key("BREWERY_QWEN4_QUANTIZER_SHA256")
                     && self.cfg.pinned_publication.is_none()
-                    && job.options["output_format"] == "gguf"
+                    && (job.options["output_format"] == "gguf" || job.kind == gguf_quality::STAGE)
                     && job.options.get("layer_recipe").is_none()
                     && job.options.get("imatrix").is_none()
-                    && matches!(job.kind.as_str(), "inspect" | "plan" | "convert" | "verify")
-                    && job.inputs.len() == 1 + usize::from(job.kind == "verify")
-                    && (job.kind != "verify" || job.inputs[1].kind == "gguf"),
+                    && matches!(
+                        job.kind.as_str(),
+                        "inspect" | "plan" | "convert" | "verify" | gguf_quality::STAGE
+                    )
+                    && job.inputs.len()
+                        == 1 + usize::from(matches!(
+                            job.kind.as_str(),
+                            "verify" | gguf_quality::STAGE
+                        ))
+                    && (job.inputs.len() == 1 || job.inputs[1].kind == "gguf"),
                 "indexed scratch GGUF requires the configured direct editor"
             );
             self.indexed_gguf_input(&job.inputs[0])?;
@@ -1294,7 +1421,7 @@ impl Worker {
                     .is_ok_and(|spec| spec.producer.is_some());
             ensure!(
                 action == "start"
-                    && job.prompt.is_none()
+                    && (job.prompt.is_none() || indexed_gguf && offline_eval)
                     && (indexed_gguf
                         || indexed_publish
                         || job.inputs.first().is_some_and(|i| qwen4_direction::job(&job.kind, &i.kind))
@@ -3204,7 +3331,9 @@ impl Worker {
             | Rpc::SuggestPaths(_)
             | Rpc::TraceRead { .. }
             | Rpc::Stat(_)
+            | Rpc::GgufEligibility(_)
             | Rpc::DirectionModel(_)
+            | Rpc::OfflineInferenceProbe { .. }
             | Rpc::QsaProbe
             | Rpc::DescribeProgress { .. }
             | Rpc::StageProgress { .. } => unreachable!(),
@@ -3214,6 +3343,89 @@ impl Worker {
 
 mod process;
 mod report;
+
+fn offline_inference_probe(kind: &str, timeout_secs: Option<u64>) -> Result<Value> {
+    let pin = match kind {
+        "gguf" => runtime_eval::LLAMA_PIN,
+        "hf" => runtime_eval::HF_RECORDS_PIN,
+        "quality" => gguf_quality::TOOL_PIN,
+        _ => bail!("invalid offline runtime kind"),
+    };
+    let worker = Worker::open()?;
+    let cfg = &worker.cfg;
+    let work = tempfile::Builder::new()
+        .prefix(".offline-probe-")
+        .tempdir_in(&cfg.root)?;
+    let mut command = Command::new(&cfg.engine);
+    command
+        .current_dir(work.path())
+        .env_clear()
+        .envs(&cfg.engine_env)
+        .env(
+            "BREWERY_CONVERTER_DISK_RESERVE_BYTES",
+            worker.disk_floor(None).to_string(),
+        )
+        .args(["--offline-inference-probe", kind])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    // The transport can time out before the worker's engine responds.
+    // Do not leave the engine running if this RPC is killed.
+    let parent = std::process::id() as libc::pid_t;
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() != parent {
+                return Err(std::io::Error::other("offline runtime probe parent exited"));
+            }
+            Ok(())
+        });
+    }
+    let timeout = timeout_secs.unwrap_or(if kind == "hf" { 120 } else { 30 });
+    ensure!(
+        (1..=if kind == "hf" { 600 } else { 30 }).contains(&timeout),
+        "invalid offline runtime probe timeout"
+    );
+    let mut out = tempfile::tempfile_in(work.path())?;
+    let mut child = command.stdout(out.try_clone()?).spawn()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            ensure!(status.success(), "offline runtime probe failed");
+            use std::io::Seek;
+            out.rewind()?;
+            let mut reply: Value = decode_limited(out, 4096)?;
+            let object = reply
+                .as_object_mut()
+                .context("invalid offline runtime probe reply")?;
+            // The configured pin is independent of the engine's receipt.
+            // Never accept an expected pin supplied by the engine.
+            object.remove("expected_sha256");
+            if object.get("ready") == Some(&Value::Bool(true))
+                && let Some(expected) = cfg.engine_env.get(pin).filter(|s| is_digest(s))
+            {
+                object.insert("expected_sha256".into(), json!(expected));
+            }
+            return Ok(reply);
+        }
+        if out.metadata()?.len() > 4096 {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("offline runtime probe output exceeded its limit");
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(json!({"ready":false,"reason":if kind == "hf" {
+                format!("HF runtime probe timed out after {timeout} s")
+            } else {
+                "Pinned offline runtime probe timed out".into()
+            }}));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
 
 fn main() {
     unsafe {
@@ -3225,6 +3437,7 @@ fn main() {
             [op] if op == "rpc" => {
                 let request = decode(std::io::stdin().lock())?;
                 let value = match request {
+                    Rpc::OfflineInferenceProbe { kind, timeout_secs } => offline_inference_probe(&kind, timeout_secs)?,
                     // Do not initialize or lock worker state for this read-only RPC.
                     Rpc::QsaProbe => {
                         let (cfg, _) = Config::load()?;
@@ -3261,6 +3474,7 @@ fn main() {
                             .context("worker path check timed out")?;
                         to_value(reply)?
                     }
+                    Rpc::GgufEligibility(job) => gguf_eligibility(job)?,
                     Rpc::DirectionModel(request) => {
                         let worker = Worker::open()?;
                         let inspected = (|| -> Result<_> {

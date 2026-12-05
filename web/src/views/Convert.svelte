@@ -121,7 +121,7 @@
     // Resolve IDs against inventory before putting them in visible pickers.
     if ((source || host || profile || requestedStep) && stateReady) {
       untrack(() => {
-        if (requestedStep) {
+        if (requestedStep && requestedStep !== 'runtime') {
           step = requestedStep;
           diagnosticsOpen = true;
         }
@@ -189,7 +189,7 @@
   function legacyHostCheck(host: Host): EligibilityEntry {
     const fix_anchor = `#/settings/infrastructure?host=${encodeURIComponent(host.id)}&section=policy`;
     const reasons = host.scheduling_paused ? [{ text: 'Resume job scheduling.', fix_anchor }] : [];
-    for (const stage of [...STAGES, ...(hasRevision ? ['custom_profiles'] : []), ...(hasComponents ? ['convert_components'] : [])]) {
+    for (const stage of [...STAGES.filter((stage) => stage !== 'runtime'), ...(hasRevision ? ['custom_profiles'] : []), ...(hasComponents ? ['convert_components'] : [])]) {
       const cap = capability(host, stage);
       if (!cap.allowed) reasons.push(host.capability_reasons?.[stage] ?? { text: cap.reason ?? `Enable the ${stage} step.`, fix_anchor });
     }
