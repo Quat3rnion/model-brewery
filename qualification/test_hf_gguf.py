@@ -192,12 +192,14 @@ class HfGguf(unittest.TestCase):
             runtime_gate = all(os.getenv(key) for key in quality_keys)
             if runtime_gate:
                 import hashlib
+                from test_gguf_quality_runtime import system_libraries
 
                 env.update({key: os.environ[key] for key in quality_keys})
                 corpus = root / "short-corpus.txt"
                 corpus.write_bytes(b"This corpus is too short for the runtime sample.\n")
                 env.update(BREWERY_GGUF_QUALITY_CORPUS=str(corpus),
-                           BREWERY_GGUF_QUALITY_CORPUS_SHA256=hashlib.sha256(corpus.read_bytes()).hexdigest())
+                           BREWERY_GGUF_QUALITY_CORPUS_SHA256=hashlib.sha256(corpus.read_bytes()).hexdigest(),
+                           BREWERY_OFFLINE_SYSTEM_LIBRARIES=system_libraries(env["BREWERY_GGUF_PERPLEXITY"]))
             if matrix_tool:
                 env.update(BREWERY_QWEN4_IMATRIX=matrix_tool,
                            BREWERY_QWEN4_IMATRIX_SHA256=os.environ["BREWERY_QWEN4_IMATRIX_SHA256"])
