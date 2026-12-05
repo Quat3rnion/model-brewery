@@ -320,13 +320,12 @@ fn gguf_conversion_runtime_verdict_controls_hub_publication() {
     app.touch("conversion-fixture");
     let source = app.register("alpha", "gguf", "/models/measured.gguf");
     let fallback = app.register("beta", "gguf", "/models/unchecked.gguf");
-    let convert = |model: &str| {
-        let queued = app.json(
-            "POST",
-            "/api/conversions",
-            Some(json!({"format":"gguf","input_ids":[model],"options":{"preset":"Q8_0"}})),
-            201,
-        );
+    let convert = |model: &str, max_ratio: Option<f64>| {
+        let mut body = json!({"format":"gguf","input_ids":[model],"options":{"preset":"Q8_0"}});
+        if let Some(ratio) = max_ratio {
+            body["options"]["ppl_max_ratio"] = json!(ratio);
+        }
+        let queued = app.json("POST", "/api/conversions", Some(body), 201);
         let path = format!("/api/conversions/{}", id(&queued));
         wait_for(|| {
             let row = app.json("GET", &path, None, 200);
@@ -344,7 +343,7 @@ fn gguf_conversion_runtime_verdict_controls_hub_publication() {
         app.request("POST", "/api/admin/hf-publish", Some(body), &header)
     };
 
-    let passed = convert(&source);
+    let passed = convert(&source, None);
     assert_eq!(passed["quality_status"], "passed", "{passed}");
     let (status, body) = publish(&passed, None, "published-pass");
     assert_eq!(status, 201, "{body}");
@@ -357,7 +356,7 @@ fn gguf_conversion_runtime_verdict_controls_hub_publication() {
     );
     assert!(result["result"]["override_reason"].is_null());
 
-    let unchecked = convert(&fallback);
+    let unchecked = convert(&fallback, None);
     assert_eq!(unchecked["quality_status"], "not_checked", "{unchecked}");
     let (status, body) = publish(&unchecked, None, "unchecked-denied");
     assert_eq!(status, 409, "{body}");
@@ -375,7 +374,7 @@ fn gguf_conversion_runtime_verdict_controls_hub_publication() {
     assert_eq!(result["result"]["override_reason"], "Reviewed structural-only fixture");
 
     app.touch("quality-collapse");
-    let failed = convert(&source);
+    let failed = convert(&source, Some(2.0));
     assert_eq!(failed["state"], "failed", "{failed}");
     assert_eq!(failed["quality_status"], "failed", "{failed}");
     assert!(failed.get("artifact_model_id").is_none());
