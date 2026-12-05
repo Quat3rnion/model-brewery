@@ -319,11 +319,11 @@ pub(super) fn check(
                 if !registered::name_valid(&marker.name) {
                     return Err(ApiError::bad("invalid evaluation set name"));
                 }
-                Ok(store
-                    .evaluation_set(&marker.name)
+                store.evaluation_set(&marker.name)
                     .map_err(ApiError::storage)?
                     .ok_or_else(|| ApiError::not_found("evaluation set"))?
-                    .resolve(marker))
+                    .resolve(marker)
+                    .ok_or_else(|| ApiError::bad("contrast-only sets cannot run marker checks"))
             })
             .transpose()?;
         (row, root.join(&id), parent, marker)

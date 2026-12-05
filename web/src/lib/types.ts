@@ -88,6 +88,8 @@ export interface Model {
   /** Job that produced this entry, when the controller registered an output. */
   job_id?: string;
   qsa_provenance?: { training_job_id: string; teacher_model_id: string; teacher_sha256: string };
+  quality_status?: 'not_checked' | 'pending' | 'passed' | 'failed';
+  quality_reason?: string;
   [extra: string]: unknown;
 }
 

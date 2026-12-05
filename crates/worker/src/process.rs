@@ -107,17 +107,17 @@ pub fn supervise(w: &Worker, id: &str) -> Result<()> {
     let mut r = w.require(id)?;
     // The state lock orders cancellation against the durable terminal reply.
     // A failed create_dir never gives this run ownership of existing output.
-    if matches!(job.kind.as_str(), exl3_layer::JOB | qsa::JOB)
+    if matches!(job.kind.as_str(), exl3_layer::JOB | qsa::JOB | hf_download::PUBLISH)
         && created_work
         && (r.cancel || result.is_err())
         && let Err(error) =
             fs::remove_dir_all(base.join("work")).and_then(|()| File::open(&base)?.sync_all())
     {
         eprintln!("{} work directory cleanup failed: {error}", job.kind);
-        r.reply = Reply::error(if job.kind == qsa::JOB {
-            "QSA work directory cleanup failed"
-        } else {
-            "EXL3 work directory cleanup failed"
+        r.reply = Reply::error(match job.kind.as_str() {
+            qsa::JOB => "QSA work directory cleanup failed",
+            hf_download::PUBLISH => "Hugging Face publication staging cleanup failed",
+            _ => "EXL3 work directory cleanup failed",
         });
         return w.put(id, &r);
     }
@@ -174,8 +174,10 @@ pub fn supervise(w: &Worker, id: &str) -> Result<()> {
     };
     if (matches!(
         job.kind.as_str(),
-        trace::JOB | behavior_direction::JOB | sensitivity::JOB | circuit::JOB | damage::JOB
-    ) || scratch_eval::private_output(&job.kind)
+        trace::JOB | behavior_direction::JOB | qwen4_direction::SCREEN | sensitivity::JOB | circuit::JOB | damage::JOB
+    ) || matches!(job.kind.as_str(), gguf_quality::STAGE | gguf_quality::JOB)
+        || runtime_eval::requested(&job.kind, &job.options)
+        || scratch_eval::private_output(&job.kind)
         || job.kind == weight_source::scratch::indexed::JOB)
         && created_work
         && (r.cancel || result.is_err())
@@ -332,9 +334,13 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         File::open(work.parent().unwrap())?.sync_all()?;
         return Ok(json!({"kind":indexed::JOB,"report":report}));
     }
-    let download = w.cfg.hf_download.as_ref();
+    let hf_source = matches!(job.kind.as_str(), hf_download::DOWNLOAD | hf_download::REGISTER);
+    let download = w.cfg.hf_download.as_ref().filter(|_| hf_source);
+    let publish = w.cfg.hf_publish.as_ref().filter(|_| job.kind == hf_download::PUBLISH);
     ensure!(
-        (job.kind == "hf_download") == download.is_some(),
+        hf_source == download.is_some()
+            && (job.kind == hf_download::PUBLISH) == publish.is_some()
+            && (download.is_some() || w.cfg.hf_download.as_ref().is_none_or(|cfg| cfg.allow_other_jobs)),
         "Worker is not configured for this operation"
     );
     let scratch_job =
@@ -421,6 +427,11 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
                         && input.extra.get("sha256").and_then(Value::as_str) == Some(pin),
                     "Scratch input was not resolved with its current pin"
                 );
+                if index == 0 && heretic::indexed(&job.kind, &input.kind) {
+                    // The pinned runner checks the entire indexed tree and
+                    // rechecks every staged shard before accepting an export.
+                    continue;
+                }
                 let mut emit = w.progress_callback(id)?;
                 let bundle = w.scratch_bundle(
                     &input.path,
@@ -513,7 +524,8 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         None
     };
     let hgn_direction = job.kind == behavior_direction::JOB && trace::is_hgn(&job.inputs[0].kind);
-    if job.kind == behavior_direction::JOB {
+    let qwen4_direction = job.inputs.first().is_some_and(|i| qwen4_direction::job(&job.kind, &i.kind));
+    if job.kind == behavior_direction::JOB && !qwen4_direction {
         resources::disk_check(
             &w.cfg.root,
             w.disk_floor(job.resources.disk_reserve_bytes)
@@ -656,6 +668,8 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         c
     } else if let Some(queue) = w.cfg.hf_gguf_build_queue.as_ref().filter(|_| {
         job.kind == imatrix::JOB
+            || matches!(job.kind.as_str(), gguf_quality::JOB | gguf_quality::STAGE)
+            || runtime_eval::requested(&job.kind, &job.options)
             || (matches!(job.kind.as_str(), "inspect" | "plan" | "convert" | "verify")
                 && job.options["output_format"] == "gguf"
                 && job.inputs.first().is_some_and(|input| {
@@ -681,11 +695,11 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
             .arg(&w.cfg.engine);
         c
     } else if let Some(wrapper) = w.cfg.admission.as_ref().filter(|_| {
-        gradient_backend.map_or(
+        !hf_source && publish.is_none() && gradient_backend.map_or(
             gpu_edit
                 || (!matches!(
                     job.kind.as_str(),
-                    trace::JOB | behavior_direction::JOB | ablation_search::hgn::JOB
+                    trace::JOB | behavior_direction::JOB | ablation_search::hgn::JOB | qwen4_direction::SCREEN
                 ) && !scratch_job),
             |b| b.is_gpu(),
         )
@@ -709,7 +723,7 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
             || gradient_backend.is_some()
             || matches!(
                 job.kind.as_str(),
-                trace::JOB | behavior_direction::JOB | ablation_search::hgn::JOB
+                trace::JOB | behavior_direction::JOB | ablation_search::hgn::JOB | qwen4_direction::SCREEN
             ))
     {
         let trace_keys = if job.kind == trace::JOB {
@@ -722,6 +736,7 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
             [trace::EXECUTABLE, trace::LIB_DIR]
         };
         let keys: &[&str] = match job.kind.as_str() {
+            _ if qwen4_direction => &[qwen4_direction::RUNTIME_ENV, scratch_eval::registered::CACHE],
             scratch_eval::GGUF => &[
                 "BREWERY_GGUF_SAFETENSORS",
                 "BREWERY_GGUF_QUANTIZER",
@@ -823,6 +838,30 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         .stdin(File::open(jobfile)?)
         .stdout(File::create(&output)?)
         .stderr(File::create(stderr)?);
+    // The worker's state and the source checkpoint can be on different
+    // filesystems. Hold the private staging directory until the engine and
+    // all of its descendants exit, even when the job is cancelled.
+    let _qwen4_stage = if qwen4_direction {
+        w.cfg.engine_env.get(qwen4_direction::STAGING_ROOT_ENV).map(Path::new)
+            .or(w.cfg.indexed_scratch_root.as_deref())
+            .map(|root| {
+                let md = fs::symlink_metadata(root)?;
+                ensure!(
+                    root.is_absolute() && root.canonicalize()? == root && md.is_dir()
+                        && md.mode() & 0o077 == 0 && md.uid() == unsafe { libc::geteuid() }
+                        && !root.starts_with(&job.inputs[0].path)
+                        && !w.cfg.source_roots.iter().any(|p| root.starts_with(p)),
+                    "Qwen4 staging must be a private worker-owned directory outside source roots"
+                );
+                use std::os::unix::fs::PermissionsExt;
+                let stage = tempfile::Builder::new().prefix(".qwen4-direction-")
+                    .permissions(fs::Permissions::from_mode(0o700)).tempdir_in(root)?;
+                command.env(qwen4_direction::STAGE_ENV, stage.path());
+                Ok::<_, anyhow::Error>(stage)
+            }).transpose()?
+    } else {
+        None
+    };
     if job.kind == qsa::JOB {
         w.cfg.qsa_training.as_ref().expect("configured QSA runtime").configure(&mut command);
         resources::disk_check(
@@ -856,6 +895,14 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         }
         if matches!(
             job.kind.as_str(),
+            gguf_quality::JOB | gguf_quality::STAGE
+        ) || runtime_eval::requested(&job.kind, &job.options) {
+            command.env(
+                "BREWERY_CONVERTER_DISK_RESERVE_BYTES",
+                w.disk_floor(job.resources.disk_reserve_bytes).to_string(),
+            );
+        } else if matches!(
+            job.kind.as_str(),
             "inspect" | "plan" | "convert" | "verify" | scratch_eval::GGUF
         ) {
             let reserve = if bounds.disk_reserve_bytes.is_some()
@@ -879,6 +926,11 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         command
             .env_clear()
             .env("BREWERY_HF_DOWNLOAD_CONFIG", policy);
+    }
+    if let Some(publish) = publish {
+        let policy = base.join("hf-publish-policy.json");
+        atomic(&policy, &(publish, w.cfg.disk_reserve_bytes))?;
+        command.env_clear().env("BREWERY_HF_PUBLISH_CONFIG", policy);
     }
     if weight_source::job(&job.kind)
         && job
@@ -926,6 +978,7 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         }
     }
     if let Some(policy) = &w.cfg.managed_settings
+        && !runtime_eval::requested(&job.kind, &job.options)
         && matches!(
             job.kind.as_str(),
             "benchmark" | "baseline" | "evaluate" | "generate"
@@ -985,7 +1038,12 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
     let mut stopping = None;
     let mut child_status = None;
     let mut monitor_error = None;
+    let started = Instant::now();
     loop {
+        if qwen4_direction && started.elapsed() >= Duration::from_secs(6 * 3600) {
+            monitor_error = Some("Qwen4 direction exceeded its six-hour runtime limit");
+            stopping.get_or_insert(Instant::now());
+        }
         if child_status.is_none() {
             match child.try_wait() {
                 Ok(status) => child_status = status,
@@ -1103,6 +1161,12 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         )?;
         return Ok(value);
     }
+    if job.kind == qwen4_direction::SCREEN {
+        let req = qwen4_direction::Screen::parse(&job.options)?;
+        ensure!(job.inputs[0].extra["sha256"] == req.model_sha256, "Qwen4 screen input hash mismatch");
+        req.verify(&value, job.inputs[0].extra["id"].as_str().unwrap_or_default())?;
+        return Ok(value);
+    }
     if job.kind == ablation_search::SCREEN {
         let req = ablation_search::ScreenRequest::parse(&job.options)?;
         ensure!(
@@ -1172,7 +1236,9 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         .canonicalize()?;
         spec.verify(&value, Some(&runtime.join("runs")))?;
         ensure!(
-            job.inputs[0].extra["sha256"] == spec.base_sha256,
+            job.inputs[0].extra["sha256"] == spec.base_sha256
+                && heretic::indexed(&job.kind, &job.inputs[0].kind)
+                    == (value["journal"]["source_format"] == "indexed_hf"),
             "Heretic base input changed"
         );
         return Ok(value);
@@ -1350,13 +1416,16 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         return Ok(value);
     }
     if let Some(download) = download {
-        let spec = hf_download::Spec::parse(&job.options)?;
-        let mut path = work.join("download");
+        let existing = job.kind == hf_download::REGISTER;
+        let spec = if existing { hf_download::Spec::registration(&job.options)? } else {
+            hf_download::Spec::parse(&job.options)?
+        };
+        let mut path = if existing { job.inputs[0].path.clone() } else { work.join("download") };
         if let Some(filename) = &spec.filename {
             path.push(filename);
         }
         ensure!(
-            value["kind"] == "hf_download"
+            value["kind"] == job.kind
                 && value["verified"] == true
                 && value["repo_id"] == spec.repo_id
                 && value["revision"] == spec.revision
@@ -1372,6 +1441,11 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
                     .is_some_and(|n| n > 0 && n <= download.max_bytes),
             "Download engine did not return a verified managed artifact"
         );
+        hf_download::validate_files(&spec, &value)?;
+        if existing {
+            ensure!(value["library_model_id"] == job.inputs[0].extra["id"], "snapshot receipt has the wrong Library ID");
+            return Ok(value);
+        }
         let data = download_stage(w).join("data");
         let mut staging = value.clone();
         let mut path = data.clone();
@@ -1390,6 +1464,13 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
             eprintln!("Download staging verification failed: {e:#}");
             bail!("Download artifact failed worker validation");
         }
+        return Ok(value);
+    }
+    if publish.is_some() {
+        hf_download::verify_publication(
+            &hf_download::PublishSpec::parse(&job.options)?,
+            &job.inputs[0].extra["id"], &value,
+        )?;
         return Ok(value);
     }
     if job.kind == brewery_worker::exl3_layer::JOB {

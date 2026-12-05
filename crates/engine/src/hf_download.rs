@@ -1,26 +1,23 @@
 //! Fetch public model snapshots with a provisioned, pinned hfr executable.
-mod auth;
+pub(crate) mod auth;
 
-use crate::{progress::Progress, Job};
-use anyhow::{ensure, Context, Result};
+use crate::{Job, progress::Progress};
+use anyhow::{Context, Result, ensure};
 use brewery_worker::{
-    absolute, available, decode_limited,
-    hf_download::{is_commit, Config, Spec},
-    is_digest, tree_digest, Entry,
+    Entry, absolute, available, decode_limited,
+    hf_download::{Config, FileIdentity, REGISTER, Spec, is_commit, safe_tree_path},
+    is_digest, tree_digest,
 };
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::Read,
-    os::unix::{
-        fs::{MetadataExt, OpenOptionsExt},
-        process::CommandExt,
-    },
+    os::unix::{fs::MetadataExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
@@ -47,9 +44,9 @@ struct TransferPolicy {
 }
 
 #[derive(Deserialize)]
-struct ModelInfo {
-    id: String,
-    sha: String,
+pub(super) struct ModelInfo {
+    pub(super) id: String,
+    pub(super) sha: String,
     private: bool,
     gated: Value,
 }
@@ -73,24 +70,24 @@ struct Lfs {
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
-struct Expected {
-    bytes: u64,
-    blob: String,
-    lfs: Option<String>,
+pub(super) struct Expected {
+    pub(super) bytes: u64,
+    pub(super) blob: String,
+    pub(super) lfs: Option<String>,
     xet: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
-struct Inventory {
+pub(super) struct Inventory {
     origin: String,
     repo: String,
     commit: String,
-    files: BTreeMap<String, Expected>,
+    pub(super) files: BTreeMap<String, Expected>,
     policy: TransferPolicy,
     fixture_xet_cas_port: Option<u16>,
 }
 
-fn page<T: DeserializeOwned>(
+pub(super) fn page<T: DeserializeOwned>(
     client: &ureq::Agent,
     url: &str,
     token: Option<&str>,
@@ -117,45 +114,133 @@ fn page<T: DeserializeOwned>(
             Ok(url.into())
         })
         .transpose()?;
-    let body = decode_limited(response.body_mut().as_reader(), METADATA_LIMIT)
-        .map_err(|_| anyhow::anyhow!("invalid or oversized Hub metadata"))?;
+    let body = metadata_body(&mut response)?;
     Ok((body, next))
 }
 
-fn safe_tree_path(path: &str) -> bool {
-    path.len() <= 512
-        && path.split('/').count() <= 16
-        && path.split('/').all(|p| {
-            let lower = p.to_ascii_lowercase();
-            !p.is_empty()
-                && p.len() <= 255
-                && !matches!(p, "." | "..")
-                && !p.starts_with('-')
-                && !matches!(lower.as_str(), ".git" | ".cache")
-                && !p.ends_with(".incomplete")
-                && !p.ends_with(".incomplete.chunks")
-                && p.bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"._- @+".contains(&c))
-        })
+fn metadata_body<T: DeserializeOwned>(
+    response: &mut ureq::http::Response<ureq::Body>,
+) -> Result<T> {
+    decode_limited(response.body_mut().as_reader(), METADATA_LIMIT)
+        .map_err(|_| anyhow::anyhow!("invalid or oversized Hub metadata"))
 }
 
-fn inventory(cfg: &Config, spec: &Spec, token: Option<&str>) -> Result<Inventory> {
-    let client: ureq::Agent = ureq::Agent::config_builder()
+impl Row {
+    fn file(self) -> Result<(String, Expected)> {
+        ensure!(
+            self.kind == "file" && is_commit(&self.oid),
+            "Hub tree lacks a Git blob identity"
+        );
+        let lfs = self
+            .lfs
+            .map(|lfs| -> Result<String> {
+                ensure!(
+                    is_digest(&lfs.oid) && lfs.size == self.size,
+                    "invalid Hub LFS identity or size"
+                );
+                Ok(lfs.oid)
+            })
+            .transpose()?;
+        ensure!(
+            self.xet
+                .as_deref()
+                .is_none_or(|hash| is_digest(hash) && lfs.is_some()),
+            "invalid Hub Xet hash or missing independent LFS checksum"
+        );
+        Ok((
+            self.path,
+            Expected {
+                bytes: self.size,
+                blob: self.oid,
+                lfs,
+                xet: self.xet,
+            },
+        ))
+    }
+}
+
+/// The Hub accepts up to 1,000 paths; smaller batches also bound the response
+/// size. Each batch must return exactly its requested files at the commit.
+pub(super) fn committed_paths(
+    client: &ureq::Agent,
+    endpoint: &str,
+    repo: &str,
+    commit: &str,
+    token: &str,
+    paths: &[&str],
+) -> Result<BTreeMap<String, Expected>> {
+    ensure!(is_commit(commit), "invalid publication commit");
+    let mut bearer = ureq::http::HeaderValue::from_str(&format!("Bearer {token}"))
+        .map_err(|_| anyhow::anyhow!("invalid Hub credential"))?;
+    bearer.set_sensitive(true);
+    let url = format!("{endpoint}/api/models/{repo}/paths-info/{commit}");
+    let mut files = BTreeMap::new();
+    for batch in paths.chunks(256) {
+        let mut pending: BTreeSet<_> = batch.iter().copied().collect();
+        ensure!(
+            pending.len() == batch.len() && pending.iter().all(|name| safe_tree_path(name)),
+            "invalid publication verification paths"
+        );
+        let mut response = client
+            .post(&url)
+            .header("Authorization", bearer.clone())
+            .send_form(
+                batch
+                    .iter()
+                    .map(|name| ("paths", *name))
+                    .chain([("expand", "false")]),
+            )
+            .map_err(|_| anyhow::anyhow!("Hub path metadata request failed"))?;
+        ensure!(
+            response.status() == 200,
+            "unexpected Hub path metadata status"
+        );
+        let rows: Vec<Row> = metadata_body(&mut response)?;
+        for row in rows {
+            ensure!(
+                pending.remove(row.path.as_str()),
+                "unexpected or duplicate Hub verification path"
+            );
+            let (path, file) = row.file()?;
+            ensure!(
+                files.insert(path, file).is_none(),
+                "duplicate Hub verification path"
+            );
+        }
+        ensure!(
+            pending.is_empty(),
+            "published commit is missing a staged file"
+        );
+    }
+    Ok(files)
+}
+
+pub(super) fn metadata_client() -> ureq::Agent {
+    ureq::Agent::config_builder()
         .proxy(None)
         .max_redirects(0)
         .timeout_global(Some(Duration::from_secs(30)))
         .build()
-        .into();
-    let origin = cfg.endpoint();
+        .into()
+}
+
+pub(super) fn inventory(
+    origin: String,
+    spec: &Spec,
+    token: Option<&str>,
+    fixture_xet_cas_port: Option<u16>,
+) -> Result<Inventory> {
+    let client = metadata_client();
     let api = format!("{origin}/api/models/{}", spec.repo_id);
     let revision = spec.revision.replace('/', "%2F");
     let (info, _): (ModelInfo, _) = page(&client, &format!("{api}/revision/{revision}"), token)?;
     ensure!(
         info.id.eq_ignore_ascii_case(&spec.repo_id)
             && is_commit(&info.sha)
-            && !info.private
-            && (info.gated == false
-                || (token.is_some() && matches!(info.gated.as_str(), Some("auto" | "manual"))))
+            && (!info.private
+                && (info.gated == false
+                    || (token.is_some()
+                        && matches!(info.gated.as_str(), Some("auto" | "manual")))))
             && (!is_commit(&spec.revision) || spec.revision == info.sha),
         "Hub did not identify an accessible immutable public model"
     );
@@ -167,7 +252,7 @@ fn inventory(cfg: &Config, spec: &Spec, token: Option<&str>) -> Result<Inventory
         commit: info.sha,
         files: BTreeMap::new(),
         policy: POLICY,
-        fixture_xet_cas_port: cfg.fixture_xet_cas_port,
+        fixture_xet_cas_port,
     };
     let mut listed = BTreeSet::new();
     for _ in 0..32 {
@@ -187,35 +272,8 @@ fn inventory(cfg: &Config, spec: &Spec, token: Option<&str>) -> Result<Inventory
             if row.kind == "directory" {
                 continue;
             }
-            ensure!(
-                row.kind == "file" && is_commit(&row.oid),
-                "Hub tree lacks a Git blob identity"
-            );
-            let lfs = row
-                .lfs
-                .map(|lfs| -> Result<String> {
-                    ensure!(
-                        is_digest(&lfs.oid) && lfs.size == row.size,
-                        "invalid Hub LFS identity or size"
-                    );
-                    Ok(lfs.oid)
-                })
-                .transpose()?;
-            ensure!(
-                row.xet
-                    .as_deref()
-                    .is_none_or(|hash| is_digest(hash) && lfs.is_some()),
-                "invalid Hub Xet hash or missing independent LFS checksum"
-            );
-            inventory.files.insert(
-                row.path,
-                Expected {
-                    bytes: row.size,
-                    blob: row.oid,
-                    lfs,
-                    xet: row.xet,
-                },
-            );
+            let (path, file) = row.file()?;
+            inventory.files.insert(path, file);
         }
         match next {
             None => {
@@ -263,11 +321,22 @@ impl Inventory {
     }
 }
 
-fn scan(root: &Path, inv: &Inventory, partial: bool) -> Result<(u64, u64)> {
-    ensure!(
-        fs::symlink_metadata(root)?.is_dir(),
-        "unsafe download stage"
-    );
+fn scan(root: &Path, inv: &Inventory, partial: bool, existing: bool) -> Result<(u64, u64)> {
+    scan_with_identity(root, inv, partial, existing, None)
+}
+
+fn scan_with_identity(
+    root: &Path,
+    inv: &Inventory,
+    partial: bool,
+    existing: bool,
+    mut identity: Option<&mut BTreeMap<PathBuf, Stamp>>,
+) -> Result<(u64, u64)> {
+    let root_meta = fs::symlink_metadata(root)?;
+    ensure!(root_meta.is_dir(), "unsafe download stage");
+    if let Some(identity) = &mut identity {
+        identity.insert(PathBuf::new(), Stamp::new(&root_meta));
+    }
     let dirs = inv.dirs();
     let mut stack = vec![root.to_path_buf()];
     let (mut bytes, mut files) = (0u64, 0u64);
@@ -285,11 +354,19 @@ fn scan(root: &Path, inv: &Inventory, partial: bool) -> Result<(u64, u64)> {
                 Err(e) => return Err(e.into()),
             };
             if md.is_dir() {
+                // Clients and local Python imports create these root
+                // directories. They are not Hub files and are never read.
+                if existing && matches!(name, ".cache" | "__pycache__") {
+                    continue;
+                }
                 ensure!(dirs.contains(name), "unexpected directory in download");
+                if let Some(identity) = &mut identity {
+                    identity.insert(name.into(), Stamp::new(&md));
+                }
                 stack.push(path);
             } else {
                 ensure!(
-                    md.is_file() && md.nlink() == 1,
+                    md.is_file() && (existing || md.nlink() == 1),
                     "untrusted file type in download"
                 );
                 if let Some(expected) = inv.files.get(name) {
@@ -299,6 +376,9 @@ fn scan(root: &Path, inv: &Inventory, partial: bool) -> Result<(u64, u64)> {
                     );
                     bytes += expected.bytes;
                     files += 1;
+                    if let Some(identity) = &mut identity {
+                        identity.insert(name.into(), Stamp::new(&md));
+                    }
                 } else if partial {
                     let (name, journal) =
                         if let Some(name) = name.strip_suffix(".incomplete.chunks") {
@@ -337,21 +417,17 @@ fn prepare_stage(root: &Path, inv: &Inventory) -> Result<PathBuf> {
     let data = root.join("data");
     if root.exists() {
         let reuse = brewery_worker::load::<Inventory>(&manifest).is_ok_and(|old| old == *inv)
-            && scan(&data, inv, true).is_ok();
+            && scan(&data, inv, true, false).is_ok();
         if reuse {
             // Only completed Xet payloads are reusable. The pinned client
             // does not guarantee a durable mid-file Xet resume.
-            for (name, file) in &inv.files {
-                if file.xet.is_some() {
-                    for suffix in [".incomplete", ".incomplete.chunks"] {
-                        match fs::remove_file(data.join(format!("{name}{suffix}"))) {
-                            Ok(()) => (),
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                            Err(e) => return Err(e.into()),
-                        }
-                    }
-                }
-            }
+            reset_xet_partials(
+                &data,
+                inv.files
+                    .iter()
+                    .filter(|(_, f)| f.xet.is_some())
+                    .map(|(name, _)| name.as_str()),
+            )?;
             return Ok(data);
         }
         fs::remove_dir_all(root)?;
@@ -360,6 +436,19 @@ fn prepare_stage(root: &Path, inv: &Inventory) -> Result<PathBuf> {
     fs::create_dir(&data)?;
     brewery_worker::atomic(&manifest, inv)?;
     Ok(data)
+}
+
+fn reset_xet_partials<'a>(data: &Path, names: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    for name in names {
+        for suffix in [".incomplete", ".incomplete.chunks"] {
+            match fs::remove_file(data.join(format!("{name}{suffix}"))) {
+                Ok(()) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_xet_scratch(home: &Path) -> Result<()> {
@@ -429,116 +518,184 @@ fn transfer(
     let deadline = Instant::now() + Duration::from_secs(24 * 3600);
     for ((xet, cap), names) in groups.into_iter().rev() {
         for batch in names.chunks(64) {
-            let mut command = Command::new(&cfg.hfr);
-            command
-                .env_clear()
-                .env("HOME", home)
-                .env("HF_HOME", home)
-                .env("XDG_CACHE_HOME", home)
-                .env("HF_ENDPOINT", endpoint)
-                .env("HF_HUB_DISABLE_TELEMETRY", "1")
-                .env("HF_XET_CACHE", home.join("xet"))
-                .env(
-                    "HF_XET_CHUNK_CACHE_SIZE_BYTES",
-                    POLICY.xet_chunk_cache_bytes.to_string(),
-                )
-                .env(
-                    "HF_XET_SHARD_CACHE_SIZE_LIMIT",
-                    POLICY.xet_shard_cache_bytes.to_string(),
-                )
-                .env("HF_XET_LOG_DEST", "")
-                .env("RUST_LOG", "off")
-                .env("TMPDIR", home)
-                .current_dir(home)
-                .args([
-                    "-j",
-                    "4",
-                    "download",
-                    "--repo-type",
-                    "model",
-                    "--revision",
-                    &inv.commit,
-                    "--transfer",
-                    if xet { "xet" } else { "range" },
-                    "--chunk-mib",
-                    &POLICY.range_chunk_mib.to_string(),
-                    "--xet-buffer-mib",
-                    &POLICY.xet_buffer_mib.to_string(),
-                    "--verify",
-                    "--local-dir",
-                ])
-                .arg(data)
-                .arg("--")
-                .arg(&inv.repo)
-                .args(batch)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            unsafe {
-                command.pre_exec(move || {
-                    let limit = libc::rlimit {
-                        rlim_cur: cap,
-                        rlim_max: cap,
-                    };
-                    if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    let no_core = libc::rlimit {
-                        rlim_cur: 0,
-                        rlim_max: 0,
-                    };
-                    if libc::setrlimit(libc::RLIMIT_CORE, &no_core) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-            let mut child = command.spawn().context("cannot run pinned hfr")?;
-            let result = loop {
-                let poll = (|| -> Result<bool> {
-                    if xet {
-                        check_xet_scratch(home)?;
-                    }
-                    let (bytes, files) = scan(data, inv, true)?;
-                    phase.set_completed(bytes);
-                    for _ in files_done..files {
-                        phase.file_done();
-                    }
-                    files_done = files;
-                    ensure!(
-                        Instant::now() < deadline,
-                        "Hugging Face download deadline exceeded"
-                    );
-                    if let Some(status) = child.try_wait()? {
-                        ensure!(
-                            status.success(),
-                            "hfr {} transfer or verification failed",
-                            if xet { "native Xet" } else { "range" }
-                        );
-                        Ok(true)
-                    } else {
-                        Ok(false)
-                    }
-                })();
-                match poll {
-                    Ok(true) => break Ok(()),
-                    Ok(false) => thread::sleep(Duration::from_millis(300)),
-                    Err(error) => break Err(error),
+            let mut retries = if xet { 2 } else { 0 };
+            loop {
+                let mut command = Command::new(&cfg.hfr);
+                command
+                    .env_clear()
+                    .env("HOME", home)
+                    .env("HF_HOME", home)
+                    .env("XDG_CACHE_HOME", home)
+                    .env("HF_ENDPOINT", endpoint)
+                    .env("HF_HUB_DISABLE_TELEMETRY", "1")
+                    .env("HF_XET_CACHE", home.join("xet"))
+                    .env(
+                        "HF_XET_CHUNK_CACHE_SIZE_BYTES",
+                        POLICY.xet_chunk_cache_bytes.to_string(),
+                    )
+                    .env(
+                        "HF_XET_SHARD_CACHE_SIZE_LIMIT",
+                        POLICY.xet_shard_cache_bytes.to_string(),
+                    )
+                    .env("HF_XET_LOG_DEST", "")
+                    .env("RUST_LOG", "off")
+                    .env("TMPDIR", home)
+                    .current_dir(home)
+                    .args([
+                        "-j",
+                        "4",
+                        "download",
+                        "--repo-type",
+                        "model",
+                        "--revision",
+                        &inv.commit,
+                        "--transfer",
+                        if xet { "xet" } else { "range" },
+                        "--chunk-mib",
+                        &POLICY.range_chunk_mib.to_string(),
+                        "--xet-buffer-mib",
+                        &POLICY.xet_buffer_mib.to_string(),
+                        "--verify",
+                        "--local-dir",
+                    ])
+                    .arg(data)
+                    .arg("--")
+                    .arg(&inv.repo)
+                    .args(batch)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                unsafe {
+                    command.pre_exec(move || {
+                        let limit = libc::rlimit {
+                            rlim_cur: cap,
+                            rlim_max: cap,
+                        };
+                        if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        let no_core = libc::rlimit {
+                            rlim_cur: 0,
+                            rlim_max: 0,
+                        };
+                        if libc::setrlimit(libc::RLIMIT_CORE, &no_core) != 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
                 }
-            };
-            if result.is_err() {
-                let _ = child.kill();
-                let _ = child.wait();
+                let mut child = command.spawn().context("cannot run pinned hfr")?;
+                let result = loop {
+                    let poll = (|| -> Result<Option<bool>> {
+                        if xet {
+                            check_xet_scratch(home)?;
+                        }
+                        let (bytes, files) = scan(data, inv, true, false)?;
+                        phase.set_completed(bytes);
+                        for _ in files_done..files {
+                            phase.file_done();
+                        }
+                        files_done = files;
+                        ensure!(
+                            Instant::now() < deadline,
+                            "Hugging Face download deadline exceeded"
+                        );
+                        Ok(child.try_wait()?.map(|status| status.success()))
+                    })();
+                    match poll {
+                        Ok(Some(success)) => break Ok(success),
+                        Ok(None) => thread::sleep(Duration::from_millis(300)),
+                        Err(error) => break Err(error),
+                    }
+                };
+                if result.is_err() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                if result? {
+                    break;
+                }
+                ensure!(
+                    retries > 0,
+                    "hfr {} transfer or verification failed",
+                    if xet { "native Xet" } else { "range" }
+                );
+                reset_xet_partials(data, batch.iter().copied())?;
+                thread::sleep(Duration::from_secs(3 - retries));
+                retries -= 1;
             }
-            result?;
         }
     }
     phase.finish();
     Ok(())
 }
 
-fn verify(inv: &Inventory, data: &Path, pg: &Progress) -> Result<Vec<Entry>> {
-    scan(data, inv, false)?;
+pub(crate) fn verify_offline(receipt: Value, path: &Path) -> Result<()> {
+    absolute(path)?;
+    ensure!(
+        matches!(
+            receipt["kind"].as_str(),
+            Some("hf_register" | "hf_download")
+        ) && receipt["verified"] == true,
+        "expected a verified Hugging Face snapshot receipt"
+    );
+    let commit = receipt["commit"]
+        .as_str()
+        .filter(|value| is_commit(value))
+        .context("snapshot receipt has no immutable commit")?;
+    let mut options = json!({"repo_id":receipt["repo_id"], "revision": commit});
+    if let Some(filename) = receipt.get("filename") {
+        options["filename"] = filename.clone();
+    }
+    let spec = Spec::parse(&options)?;
+    brewery_worker::hf_download::validate_files(&spec, &receipt)?;
+    let files: Vec<FileIdentity> = serde_json::from_value(receipt["files"].clone())?;
+    let inv = Inventory {
+        origin: String::new(),
+        repo: spec.repo_id,
+        commit: commit.into(),
+        policy: POLICY,
+        fixture_xet_cas_port: None,
+        files: files
+            .iter()
+            .map(|f| {
+                (
+                    f.path.clone(),
+                    Expected {
+                        bytes: f.bytes,
+                        blob: f.git_oid.clone(),
+                        lfs: f.lfs_sha256.clone(),
+                        xet: None,
+                    },
+                )
+            })
+            .collect(),
+    };
+    let pg = Progress::disabled();
+    let observed = verify(&inv, path, &pg, true)?;
+    let expected: BTreeMap<_, _> = files
+        .iter()
+        .map(|f| (f.path.as_str(), f.sha256.as_str()))
+        .collect();
+    ensure!(
+        observed
+            .iter()
+            .all(|f| expected.get(f.path.as_str()) == Some(&f.sha256.as_str())),
+        "local snapshot SHA-256 does not match its receipt"
+    );
+    Ok(())
+}
+
+fn verify(
+    inv: &Inventory,
+    data: &Path,
+    pg: &Progress,
+    existing: bool,
+) -> Result<Vec<FileIdentity>> {
+    let snapshot = existing.then(|| snapshot_identity(data, inv)).transpose()?;
+    if !existing {
+        scan(data, inv, false, false)?;
+    }
     let mut phase = pg.start_for(
         "hf_download_verify",
         "bytes",
@@ -551,15 +708,18 @@ fn verify(inv: &Inventory, data: &Path, pg: &Progress) -> Result<Vec<Entry>> {
     for (name, expected) in &inv.files {
         let path = data.join(name);
         phase.file(&path);
-        let mut f = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&path)?;
+        let mut f = brewery_worker::weight_source::open_regular_linked(&path)?;
         let meta = f.metadata()?;
         ensure!(
-            meta.is_file() && meta.nlink() == 1 && meta.len() == expected.bytes,
+            meta.is_file() && (existing || meta.nlink() == 1) && meta.len() == expected.bytes,
             "unexpected download file metadata"
         );
+        if let Some(expected) = &snapshot {
+            ensure!(
+                expected.get(Path::new(name)) == Some(&Stamp::new(&meta)),
+                "snapshot file changed before hashing"
+            );
+        }
         let mut git = expected.lfs.is_none().then(|| {
             let mut git = Sha1::new();
             git.update(format!("blob {}\0", expected.bytes));
@@ -592,37 +752,101 @@ fn verify(inv: &Inventory, data: &Path, pg: &Progress) -> Result<Vec<Entry>> {
         if !valid || read != expected.bytes {
             // hfr skips an existing same-size file. Allow a clean retry of
             // this item rather than retaining a permanently poisoned stage.
-            fs::remove_file(&path)?;
+            if !existing {
+                fs::remove_file(&path)?;
+            }
             anyhow::bail!("download checksum or size did not match the pinned Hub inventory");
         }
-        f.sync_all()?;
-        files.push(Entry {
-            path: name.clone(),
-            sha256,
-            bytes: read,
-        });
+        if !existing {
+            f.sync_all()?;
+        } else {
+            ensure!(
+                Stamp::new(&meta) == Stamp::new(&f.metadata()?),
+                "snapshot file changed during hashing"
+            );
+        }
+        files.push(FileIdentity::new(
+            Entry {
+                path: name.clone(),
+                sha256,
+                bytes: read,
+            },
+            expected.blob.clone(),
+            expected.lfs.clone(),
+        ));
         phase.file_done();
     }
-    for dir in inv.dirs().iter().rev() {
-        File::open(data.join(dir))?.sync_all()?;
+    if let Some(initial) = snapshot {
+        ensure!(
+            snapshot_identity(data, inv)? == initial,
+            "snapshot inventory or file identity changed during verification"
+        );
+    } else {
+        for dir in inv.dirs().iter().rev() {
+            File::open(data.join(dir))?.sync_all()?;
+        }
+        File::open(data)?.sync_all()?;
     }
-    File::open(data)?.sync_all()?;
     phase.finish();
     Ok(files)
 }
 
+#[derive(PartialEq, Eq)]
+struct Stamp {
+    inode: (u64, u64),
+    bytes: u64,
+    mode: u32,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl Stamp {
+    fn new(m: &fs::Metadata) -> Self {
+        Self {
+            inode: (m.dev(), m.ino()),
+            bytes: m.len(),
+            mode: m.mode(),
+            modified: (m.mtime(), m.mtime_nsec()),
+            changed: (m.ctime(), m.ctime_nsec()),
+        }
+    }
+}
+
+fn snapshot_identity(root: &Path, inv: &Inventory) -> Result<BTreeMap<PathBuf, Stamp>> {
+    let mut stamps = BTreeMap::new();
+    scan_with_identity(root, inv, false, true, Some(&mut stamps))?;
+    Ok(stamps)
+}
+
 pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
+    let existing = job.kind == REGISTER;
     ensure!(
-        job.inputs.is_empty() && job.prompt.is_none(),
-        "download accepts no models or prompts as inputs"
+        job.prompt.is_none()
+            && (if existing {
+                matches!(job.inputs.as_slice(), [input] if input.kind == "hf" && input.id.is_some())
+            } else {
+                job.inputs.is_empty()
+            }),
+        "invalid Hugging Face source or prompt"
     );
-    let spec = Spec::parse(&job.options)?;
+    let spec = if existing {
+        Spec::registration(&job.options)?
+    } else {
+        Spec::parse(&job.options)?
+    };
     let config = env::var_os("BREWERY_HF_DOWNLOAD_CONFIG").context("download is not configured")?;
     let (cfg, root, reserve): (Config, PathBuf, u64) = brewery_worker::load(Path::new(&config))?;
     cfg.validate()?;
     absolute(&root)?;
-    let published = cwd.join("download");
-    ensure!(!published.exists(), "download already published");
+    let published = if existing {
+        let path = &job.inputs[0].path;
+        absolute(path)?;
+        path.clone()
+    } else {
+        let path = cwd.join("download");
+        ensure!(!path.exists(), "download already published");
+        path
+    };
     let step = pg.start("hf_download_resolve", "items", None);
     let token = cfg
         .token_file
@@ -630,13 +854,28 @@ pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
         .map(auth::read_token)
         .transpose()?
         .flatten();
-    let inv = inventory(&cfg, &spec, token.as_deref())?;
+    let inv = inventory(
+        cfg.endpoint(),
+        &spec,
+        token.as_deref(),
+        cfg.fixture_xet_cas_port,
+    )?;
     step.finish();
     let bytes = inv.bytes()?;
     ensure!(
         bytes > 0 && bytes <= cfg.max_bytes,
         "model exceeds configured download size"
     );
+    if existing {
+        let files = verify(&inv, &published, pg, true)?;
+        let sha256 = tree_digest(&files.iter().map(FileIdentity::entry).collect::<Vec<_>>());
+        return Ok(json!({
+            "kind": REGISTER, "repo_id": spec.repo_id, "revision": spec.revision,
+            "commit": inv.commit, "verified": true, "files": files,
+            "library_model_id": job.inputs[0].id,
+            "artifact": {"kind":"hf","path":published,"bytes":bytes,"sha256":sha256}
+        }));
+    }
     let data = prepare_stage(&root, &inv)?;
     // Clean a prior cancelled attempt before making new client scratch.
     let client_root = root.join("client");
@@ -658,18 +897,18 @@ pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
         reserve,
     )?;
     drop(broker);
-    let files = verify(&inv, &data, pg)?;
+    let files = verify(&inv, &data, pg, false)?;
     let mut artifact = published.clone();
     let sha256 = if let Some(filename) = &spec.filename {
         artifact.push(filename);
         files[0].sha256.clone()
     } else {
-        tree_digest(&files)
+        tree_digest(&files.iter().map(FileIdentity::entry).collect::<Vec<_>>())
     };
     let kind = spec.artifact_kind();
     let mut receipt = json!({
         "kind": "hf_download", "repo_id":spec.repo_id, "revision": spec.revision,
-        "commit": inv.commit, "verified": true,
+        "commit": inv.commit, "verified": true, "files": files,
         "artifact": {"kind":kind,"path":artifact,"bytes":bytes,"sha256":sha256}
     });
     if let Some(filename) = spec.filename {

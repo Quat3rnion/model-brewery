@@ -16,6 +16,7 @@ mod feed;
 mod findings;
 mod gguf;
 mod hf_download;
+mod hf_publish;
 mod hf_tokens;
 mod idempotency;
 mod infra_hosts;
@@ -28,6 +29,7 @@ mod profiles;
 mod qsa;
 mod remote_edit;
 mod registered_evaluation;
+mod release_activation;
 mod routing_atlas;
 mod sae;
 mod scratch;
@@ -59,11 +61,13 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 struct App {
     store: Mutex<Store>,
     hosts: Vec<Host>,
+    configured_offline_hosts: BTreeSet<String>,
     qsa_managed_hosts: BTreeMap<String, String>,
     settings: settings::Managed,
     trace_policy: brewery_worker::trace::Policy,
     dispatcher: Arc<Dispatcher>,
     hf_tokens: hf_tokens::Store,
+    hf_operator: Option<registered_evaluation::Operator>,
     agent: agent::Service,
     backend_download: bool,
     backend_calibration: Option<PathBuf>,
@@ -72,6 +76,7 @@ struct App {
     evaluation_operator: Option<registered_evaluation::Operator>,
     direction_operator: Option<registered_evaluation::Operator>,
     direction_import_slot: tokio::sync::Semaphore,
+    gguf_eligibility_slot: tokio::sync::Semaphore,
     local_edit: Arc<local_edit::Lanes>,
     ssh_hosts: Arc<infra_hosts::Registry>,
     remote_edit: Arc<remote_edit::Installer>,
@@ -80,12 +85,14 @@ struct App {
     feed_subscribers: Arc<tokio::sync::Semaphore>,
     scratch_slots: Arc<tokio::sync::Semaphore>,
     diffs: diff::Service,
+    activation: release_activation::Activation,
 }
 
 impl App {
     fn defined_hosts(&self) -> Result<Vec<Host>, Error> {
         let mut hosts = self.hosts.clone();
         hosts.extend(self.ssh_hosts.defined_hosts()?.into_iter().map(|mut host| {
+            self.hf_tokens.advertise_enrolled(&mut host);
             if host
                 .provision_binding
                 .as_ref()
@@ -97,6 +104,9 @@ impl App {
             }
             host
         }));
+        for host in &mut hosts {
+            self.dispatcher.describe_hf_probe(host, None);
+        }
         Ok(hosts)
     }
 
@@ -111,6 +121,10 @@ impl App {
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
+    if env::args_os().nth(1).as_deref() == Some("--release-activation-protocol".as_ref()) {
+        println!("brewery-release-activation-v1");
+        return Ok(());
+    }
     let listen: SocketAddr = env::var("BREWERY_LISTEN")
         .unwrap_or_else(|_| "127.0.0.1:4141".into())
         .parse()?;
@@ -140,8 +154,12 @@ async fn main() -> Result<(), Error> {
         .transpose()?
         .unwrap_or_default();
     let qsa_ssh_hosts = qsa_ssh_opt_ins(config_value.as_ref())?;
-    let dist = env_path("BREWERY_WEB_DIST", "web/dist");
+    // The service can start without built assets. Resolve an existing release
+    // alias here so serving and credential checks use the same path.
+    let dist = std::path::absolute(env_path("BREWERY_WEB_DIST", "web/dist"))?;
+    let dist = dist.canonicalize().unwrap_or(dist);
     let store = Store::open(&data)?;
+    let activation = release_activation::Activation::new(&data)?;
     let local_edit = Arc::new(
         local_edit::Lanes::prepare(&data, &dist, config_value.as_ref())
             .await
@@ -152,6 +170,10 @@ async fn main() -> Result<(), Error> {
     );
     let ssh_hosts = Arc::new(infra_hosts::Registry::open(&data, config_value.as_ref())?);
     let remote_edit = Arc::new(remote_edit::Installer::open(&data)?);
+    let hf_probe_timeout = env_num(dispatch::HF_PROBE_TIMEOUT_SETTING, 120)?;
+    if !(1..=600).contains(&hf_probe_timeout) {
+        return Err(format!("{} must be between 1 and 600 seconds", dispatch::HF_PROBE_TIMEOUT_SETTING).into());
+    }
     let mut dispatcher = Dispatcher {
         command: env_path("BREWERY_DISPATCH", "brewery-dispatch"),
         backend: None,
@@ -160,12 +182,22 @@ async fn main() -> Result<(), Error> {
         remote_edit: remote_edit.clone(),
         launch_timeout: Duration::from_secs(env_num("BREWERY_DISPATCH_TIMEOUT_SECS", 21600)?),
         poll: Duration::from_millis(env_num("BREWERY_POLL_MS", 1000)?.max(25)),
+        hf_probe_timeout: Duration::from_secs(hf_probe_timeout),
+        hf_probes: Default::default(),
     };
     let qsa_managed_hosts = dispatcher
         .probe_qsa_hosts(&mut hosts, ssh_hosts.defined_hosts()?, &qsa_ssh_hosts)
         .await;
+    // Startup probes can turn off admission but do not change what was installed.
+    let configured_offline_hosts = hosts
+        .iter()
+        .filter(|host| host.has_offline_inference())
+        .map(|host| host.id.clone())
+        .collect();
+    dispatcher.probe_offline_inference(&mut hosts).await;
     let admin = admin::Admin::from_env(&data, &hosts, config.as_deref(), &dispatcher.command)?;
     let mut hf_tokens = hf_tokens::Store::from_config(config_value.as_ref(), &dist);
+    hf_tokens.set_enrolled(config_value.as_ref())?;
     match backend_hf::Lane::prepare(&data, &dist).await {
         Ok(Some(lane)) => {
             hosts.push(lane.host()?);
@@ -176,14 +208,23 @@ async fn main() -> Result<(), Error> {
         Err(_) => eprintln!("Backend download storage is unavailable"),
     }
     let dispatcher = Arc::new(dispatcher);
+    if let Some(admin) = &admin {
+        let mut editor_hosts = hosts.clone();
+        editor_hosts.extend(ssh_hosts.defined_hosts()?);
+        admin
+            .probe_saved_offline_editors(&dispatcher, &editor_hosts)
+            .await?;
+    }
     let app = Arc::new(App {
         store: Mutex::new(store),
         hosts,
+        configured_offline_hosts,
         qsa_managed_hosts,
         settings: settings::Managed::from_config(config_value.as_ref()),
         trace_policy: settings::trace_policy(config_value.as_ref())?,
         dispatcher: dispatcher.clone(),
         hf_tokens,
+        hf_operator: registered_evaluation::Operator::from_env("BREWERY_HF_OPERATOR_FILE")?,
         agent: agent::Service::new(&data, &dist)?,
         backend_download: dispatcher.backend.is_some(),
         backend_calibration: dispatcher
@@ -203,6 +244,7 @@ async fn main() -> Result<(), Error> {
             "BREWERY_DIRECTION_OPERATOR_FILE",
         )?,
         direction_import_slot: tokio::sync::Semaphore::new(1),
+        gguf_eligibility_slot: tokio::sync::Semaphore::new(1),
         local_edit,
         ssh_hosts,
         remote_edit,
@@ -211,6 +253,7 @@ async fn main() -> Result<(), Error> {
         feed_subscribers: Arc::new(tokio::sync::Semaphore::new(feed::SUBSCRIBERS)),
         scratch_slots: Arc::new(tokio::sync::Semaphore::new(1)),
         diffs: diff::Service::default(),
+        activation,
     });
     let listener = TcpListener::bind(listen).await?;
     let addr = listener.local_addr()?;

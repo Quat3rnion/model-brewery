@@ -313,7 +313,7 @@ pub fn open_regular(path: &Path) -> Result<fs::File> {
 
 // Indexed scratch trees can share immutable shard inodes. Still disallow
 // symlinks in every path component and refuse non-regular files.
-pub(crate) fn open_regular_linked(path: &Path) -> Result<fs::File> {
+pub fn open_regular_linked(path: &Path) -> Result<fs::File> {
     absolute(path)?;
     let root = fs::File::open("/")?;
     let name = CString::new(path.strip_prefix("/")?.as_os_str().as_bytes())?;

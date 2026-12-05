@@ -122,6 +122,10 @@ pub(crate) struct Service {
 }
 
 impl Service {
+    pub(crate) fn tool_active(&self) -> bool {
+        self.active.lock().map_or(true, |active| active.is_some())
+    }
+
     pub(crate) fn new(data: &FsPath, dist: &FsPath) -> std::io::Result<Self> {
         let root = data.canonicalize()?.join(AUTH_DIRECTORY);
         let dist = dist.canonicalize().or_else(|_| std::path::absolute(dist))?;

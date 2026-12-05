@@ -576,6 +576,9 @@ test('a layer recipe resends with its unconfirmed key', async ({ page, controlle
   controller.respond('GET', `/api/jobs/${inventory.id}`, { json: inventory });
   await controller.open(page, 'convert?format=recipe&output=gguf');
   await choose(page, '#recipe-source', /^Fixture checkpoint/);
+  // An older worker only reports capabilities for the four structural stages.
+  expect(state.hosts[0].capabilities).not.toHaveProperty('runtime');
+  await expect(button(page, 'Run layer recipe')).toBeEnabled();
   await page.route('**/api/conversions', async route => {
     if (route.request().method() !== 'POST') return route.continue();
     await route.fetch();

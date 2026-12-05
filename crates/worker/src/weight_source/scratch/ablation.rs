@@ -231,6 +231,21 @@ impl Layer {
         self.direction.len()
     }
 
+    pub(super) fn apply_embedding_rows(&self, alpha: f64, bytes: &mut [u8]) -> Result<()> {
+        for row in bytes.chunks_exact_mut(self.direction.len() * 2) {
+            let mut projection = 0.0;
+            for (value, d) in row.chunks_exact(2).zip(&self.direction) {
+                let value = decode("BF16", value);
+                ensure!(value.is_finite(), "non-finite input weight");
+                projection += value * d;
+            }
+            for (value, d) in row.chunks_exact_mut(2).zip(&self.direction) {
+                encode("BF16", decode("BF16", value) - alpha * projection * d, value)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn apply_matrix(&self, dtype: &str, cols: usize, bytes: &mut [u8]) -> Result<()> {
         let width = editable_width(dtype)?;
         let stride = width * cols;

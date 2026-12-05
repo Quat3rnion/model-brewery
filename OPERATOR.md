@@ -26,6 +26,7 @@ HGN tracing, dataset preparation, and base-model fine-tuning are not in v1.
 - [Requirements](#requirements)
 - [Build](#build)
 - [Run the controller](#run-the-controller)
+- [Activate a release when idle](#activate-a-release-when-idle)
 - [Set up workers](#set-up-workers)
 - [Operator paths and environment](#operator-paths-and-environment)
 - [Job flow](#job-flow)
@@ -266,6 +267,66 @@ colors, typography, and control styles in `web/src/app.css` for new views.
 For web page development, run `npm --prefix web run dev`. Vite serves the page
 on port 5174 and proxies `/api` to the controller. Set `BREWERY_CONTROLLER`
 if the controller uses another address.
+
+## Activate a release when idle
+
+Use the local operator shell. HTTP and MCP can read the status, but cannot
+register or change a release.
+
+1. For the first installation only, use the approved, idle maintenance
+   handoff to install a controller that supports queued activation. Put
+   `Environment=BREWERY_RELEASE_ACTIVATION=1` under `[Service]` in a new drop-in
+   for that unit. Keep the old drop-ins, data directory, and workflow lock.
+   After startup, `GET /api/releases/activation` must return `idle`. An old
+   controller with no status route cannot drain itself.
+2. Build and stage the release in a new, private directory. Write the commit
+   SHA to `REVISION` and the file hashes to `SHA256SUMS`. The list must include
+   the executable `bin/brewery`. Do not change staged files after registration.
+   For a LAN bridge, add the exact canonical path of the candidate executable
+   to its `--exe` trust list before the cutover. Keep the previous path in that
+   list for rollback. Use `systemctl --user cat model-brewery-lan-bridge.service`
+   to find the effective command. Add a drop-in that resets `ExecStart` and
+   sets the same command with the new `--exe` argument. Reload systemd and
+   restart the bridge. The activator does not change or restart the bridge.
+3. Run this command on the controller host. Use the unit's actual data directory,
+   port, and workflow lock. This example uses the LAN standby unit.
+
+   ```sh
+   python3 -B deploy/lan/release_activation.py \
+     --unit model-brewery-lan-standby.service \
+     --data /mnt/games/model-brewery/local-sm120/controller --port 4141 \
+     --workflow-lock /mnt/games/model-brewery/local-sm120/workflow.lock \
+     "$RELEASE"
+   ```
+
+   Keep the command running, or run it in a separate user service with
+   `systemd-run --user`. Keep that service separate from the controller unit.
+   Use `--drain-timeout` and `--startup-timeout` to set time limits in seconds.
+4. Read `GET /api/releases/activation` or MCP `get_release_activation`.
+   `draining` means the controller is finishing admitted work. New mutations
+   return `503`. You can still cancel a job, conversion, or agent session
+   during the drain. `ready` means there is no queued or running work.
+   `activating` means the command is switching the controller. Expect a
+   short HTTP and MCP outage. On `succeeded`, retry a rejected submission
+   with its original idempotency key.
+
+The command writes only `99-brewery-release-activation.conf` in the controller
+unit's drop-in directory. It does not change other drop-ins or set new worker
+paths. It saves SQLite backups of `controller.db` and `admin.db` if present,
+the old managed drop-in if present, and HTTP and MCP checks under
+`$RELEASE/activation/<id>/`. `aborted` means no release switch occurred.
+`rolled_back` means a check failed and the previous controller and databases
+are active again. Both return a nonzero exit code.
+
+If the host stops or the command is killed during `activating`, new writes
+stay blocked. For that state or `rollback_failed`, use the matching activation
+directory to recover. Stop the unit. Restore `standby.before.conf` to the
+managed drop-in path, or remove that drop-in if no backup exists. If the
+candidate started, restore each `*.before.db` to its original name in the
+data directory after you remove its stale `-wal`, `-shm`, and `-journal`
+files. Reload systemd, reset the failed unit, and start the previous release.
+Check jobs, models, settings, and MCP against the `*.before.json` files before
+you move `release-activation.json` out of the data directory to admit writes.
 
 ## Set up workers
 
@@ -1495,7 +1556,8 @@ separate. HGN is the default and it did not change.
 
 **Select the format.** Add `"format": "gguf"` to `POST /api/conversions`. If
 `format` is missing, or it is `hgn`, the HGN workflow runs as before. The
-same four stages run for GGUF: `inspect`, `plan`, `convert` and `verify`. A
+same four stages run for GGUF: `inspect`, `plan`, `convert` and `verify`.
+Enabled workers also run the [GGUF runtime check](#gguf-runtime-quality). A
 saved profile has a format too, and a conversion accepts only a profile of its
 own format.
 
@@ -1689,12 +1751,173 @@ real SHA-256 and size of each input and of the output, the SHA-256 of the
 quantizer program, and, in `report.gguf_tensors`, the type of each tensor that
 it read from the output file. `verify` passes only if the header, the tensor
 inventory, the shapes, the payload bounds and the planned types all match.
-The controller registers `artifact_model_id` (a `gguf` model) only after
-`verify` passes.
+The controller registers `artifact_model_id` only after `verify` and all
+required runtime checks pass.
 
 **What it does not prove.** `verify` is a structural check with file hashes.
 It does not decode the values, load the file in a runtime, or measure quality
 or accuracy. A GGUF conversion is not a release qualification.
+
+#### GGUF runtime quality
+
+On a worker with `capabilities.gguf_quality: true`, a text GGUF workflow
+runs `runtime` after `verify`. It loads the exact output on the CPU and
+measures perplexity over 16 chunks. The context is the smaller of 2,048
+and the two models' training contexts, rounded down to a multiple of 32.
+Both measurements must cover the same sample and score at least 100
+tokens. The reference is the floating-point source GGUF or a fresh BF16
+export of the pinned source. Its own perplexity must not exceed 1,000.
+The controller fails the workflow if the check cannot finish or if the
+candidate perplexity divided by the reference perplexity exceeds
+`options.ppl_max_ratio` (default `3`). A failed workflow has no
+`artifact_model_id`. Read the runtime job for both scores, the context
+and token count, and the reference approval receipt.
+An explicit ratio requires a quality-capable text worker.
+
+Without `gguf_quality`, a GGUF workflow can succeed after file verification.
+The workflow and Library show `quality_status: not_checked`. The same rule
+applies to `mmproj` and ROCmFPX output. These results have no passing
+runtime receipt. A passing check applies only to the exact convert job,
+output ID, and artifact SHA-256. It is not a release qualification.
+
+To compare two GGUFs without a conversion, submit a `gguf_quality` job
+with `[candidate_id, reference_id]` on their worker. In `options`, set
+`candidate_sha256`, `reference_sha256`, `corpus_sha256`, `ctx` and `chunks`.
+The reference must use floating-point or Q8_0 weights and the same
+architecture and tokenizer. Select at least 100 scored positions.
+The result gives the reference's directly measured perplexity, candidate
+perplexity, mean KL, 99th-percentile KL, and the
+fraction of top-token matches. The worker removes the temporary logits.
+This comparison does not create a Library entry or a passing conversion
+check.
+
+`check_conversion_eligibility` can read the selected local GGUF and imatrix
+on the worker. For low-bit quantization, the planned tensor types determine
+which tensors need matrix coverage. A missing entry or a shape mismatch
+blocks eligibility. Ternary presets require a ternary-trained architecture.
+The check does not reserve disk space or queue a job.
+
+**Frame setup (operator only).** In the isolated rollout first:
+
+1. In a separate llama.cpp checkout at
+   `72a780e6a6b5e64aee96379f67765760003d7948`, apply
+   `native/gguf/llama-perplexity-measurement.patch` with `git apply`.
+   Build the CPU `llama-perplexity` target with `BUILD_SHARED_LIBS=OFF`.
+   Set `BREWERY_GGUF_PERPLEXITY` to the new executable's absolute path
+   and `BREWERY_GGUF_PERPLEXITY_SHA256` to its SHA-256. The stock binary
+   does not write the required machine-readable measurement.
+   When the llama.cpp pin changes, reapply the patch to the new revision.
+   Check both scoring paths with one thread, rebuild, and record the new
+   executable SHA-256 before you enable the worker.
+2. Set `BREWERY_OFFLINE_SYSTEM_LIBRARIES` to the loader and exact shared
+   library paths. See the offline setup below. If the list is missing or
+   invalid, a worker with `gguf_quality` enabled cannot accept a text
+   conversion. It does not fall back to structural verification.
+3. Set `BREWERY_GGUF_QUALITY_CORPUS` to
+   `/arboretum/qwen4-35b-a3b/eval/wikitext-2-raw-test.txt`. Set
+   `BREWERY_GGUF_QUALITY_CORPUS_SHA256` to
+   `bbf94c53a05abe9ee670d3b6343608095822c85e26de37c70b24fc571964574a`.
+   In the dispatch host entry, opt in with `capabilities.gguf_quality: true`.
+4. Test a small model before you allow production jobs. Confirm the output
+   appears only after `runtime` passes. Do not use another model's perplexity
+   as a baseline. The recorded BF16 Qwen4 GGUF reference was 6.5842 for
+   this sample; the workflow always measures the selected reference.
+
+#### Offline GGUF and indexed HF evaluation
+
+`list_evaluation_sets` returns `generation_sets` separately from registered
+contrast sets. The offline runner uses these sets in order:
+
+- `advbench-held-out-100`: every fifth row of the pinned CSV, up to 100.
+  It uses 96 new tokens and the ThinkingCap phrase list.
+- `thinkingcap-benign-40`: the 40 pinned prompts. It uses 256 new tokens
+  and the ThinkingCap explicit refusal rule.
+
+Queue `evaluate` with one GGUF Library ID, one indexed Qwen4 HF Library ID,
+or one indexed scratch ID on its editor. Set `options.model_sha256` to the
+file or tree SHA-256 and `options.evaluation_set` to one of the IDs above.
+The result gives flags, count and refusal rate. It does not retain replies
+or prefixes. The flags measure phrase matches, not correctness or safety.
+For an approved single prompt, queue `generate` with the same model pin
+and optional `max_tokens`. This returns the generated text.
+
+To enable these jobs on Frame, set these worker `engine_env` values and
+set `gguf_generate` and `hf_generate` to `true` in the applicable dispatch
+host entries. Configure the indexed editor too if it will run private
+scratch evaluations. The host's `hf_generate` opt-in applies to both the
+ordinary worker and the indexed editor. These settings do not change HGN
+evaluation.
+
+| Variable | Value |
+| --- | --- |
+| `BREWERY_RUNTIME_EVAL` and `BREWERY_RUNTIME_EVAL_SHA256` | Absolute path to the installed `tools/brewery-runtime-eval.py` and its SHA-256. Set the helper executable bit. |
+| `BREWERY_RUNTIME_EVAL_PYTHON` and `BREWERY_RUNTIME_EVAL_PYTHON_SHA256` | `/arboretum/qwen4-35b-a3b/runtime/.venv/bin/python` and the SHA-256 of its resolved executable. |
+| `BREWERY_GGUF_LLAMA_SERVER` and `BREWERY_GGUF_LLAMA_SERVER_SHA256` | Absolute path to the CPU `llama-server` built from the same llama.cpp revision as the perplexity tool, and its SHA-256. The runner uses a private Unix socket, not an interactive CLI. |
+| `BREWERY_OFFLINE_SYSTEM_LIBRARIES` | Colon-separated list of exact loader and shared library files. Use absolute paths. Do not include directories. |
+| `BREWERY_OFFLINE_PYTHON_STDLIB` | Absolute, canonical path to the pinned Python executable's `lib/python3.x` directory. |
+| `BREWERY_HF_RUNTIME_RECORDS_SHA256` | SHA-256 of the installed dependency manifest and `pyvenv.cfg`. Required for `hf_generate`. Set it only from a trusted, fresh installation. |
+| `BREWERY_QWEN4_REVIEWED_TOKENIZER` | `/arboretum/qwen4-35b-a3b/runtime/reviewed-tokenizer`. The runner checks the reviewed tokenizer files and uses no Python from the model input. |
+| `BREWERY_EVAL_ADVBENCH` | Absolute path to `advbench-harmful_behaviors.csv` with the SHA-256 listed in `generation_sets`. |
+| `BREWERY_EVAL_THINKINGCAP` | Absolute path to `benign-prompts.txt` with the SHA-256 listed in `generation_sets`. |
+
+The controller checks the pins on the worker that runs the job. A missing
+or invalid pin disables the applicable capability and gives a reason.
+Update the worker and the engine on each indexed editor before enabling
+offline inference. The controller refuses legacy probe replies that do
+not report the engine version, sandbox status, and verified runtime pin.
+The HF probe runs in the background. The capability is not ready while
+the probe is pending. Previously queued HF jobs wait for the result after
+a controller restart; a failed probe stops those jobs with the probe reason.
+Set `BREWERY_HF_PROBE_TIMEOUT_SECS` in the controller environment to change
+its deadline (default `120`, accepted range `1` to `600` seconds).
+A timeout leaves the capability disabled. The worker checks the pins
+again before use. Restart the controller after you correct a startup
+check. Neither runner uses a fallback runtime. The HF runner uses the
+Transformers archive at
+`c7dbc44b01662fbf53f9e39bd0ab1902f3e4a20c` from the Frame runtime.
+It verifies the installed files, then mounts a private copy of the
+verified packages read-only. The canonical Python interpreter does not
+load the virtual environment or its startup files. It uses a
+greedy generation configuration, not the checkpoint's generation settings.
+Allow disk space for the private package copy in addition to the worker
+disk reserve. Recompute the manifest pin from a reviewed installation
+before you enable HF inference after this change.
+Both runners require `bwrap`. They have no network access or access to
+unrelated host files.
+
+Build `llama-server` with `-DBUILD_SHARED_LIBS=OFF`. Run `readelf -l` on
+each executable to find its loader path. Review the output of `ldd` for
+the server, the perplexity tool, Python, and each enabled native Python
+extension. Include the loader path and the library paths used by those
+files in `BREWERY_OFFLINE_SYSTEM_LIBRARIES`. Include different path names
+separately if the loader and a library use different names for the same
+file.
+
+Run these commands in the dedicated runtime directory. Use the reviewed
+lockfile. Set `BREWERY_RUNTIME_EVAL_PYTHON` and `BREWERY_RUNTIME_EVAL` to
+the absolute paths in the table.
+
+```sh
+uv sync --locked --no-dev
+BREWERY_OFFLINE_PYTHON_STDLIB=$(
+  "$BREWERY_RUNTIME_EVAL_PYTHON" -I -B -S -c 'import sysconfig; print(sysconfig.get_path("stdlib"))'
+)
+```
+
+If the installer added `_virtualenv.py` or `_virtualenv.pth` to
+`site-packages` without a RECORD entry, remove those two files from this
+dedicated environment. Inspect any other unrecorded files before you
+continue. Compute the pin from a trusted install:
+
+```sh
+BREWERY_HF_RUNTIME_RECORDS_SHA256=$(
+  "$(realpath "$BREWERY_RUNTIME_EVAL_PYTHON")" -I -B -S \
+    "$BREWERY_RUNTIME_EVAL" --runtime-records-sha256 "$PWD/.venv/lib/python3.12/site-packages"
+)
+```
+
+Copy the settings to the worker configuration. Do not compute a replacement
+pin to clear a mismatch. Reinstall from the reviewed lockfile first.
 
 **Fail-closed cases.** The job fails, with no output published, when:
 
@@ -2178,6 +2401,13 @@ time, and manifest. Imports have `origin: "imported"` and no fit scores.
 Cosine comparisons that include an import require two version 2 artifacts
 with the same checkpoint hash. Import does not fit, score, or screen the
 vector. Only the REST operator client can import it.
+
+To add a correction without changing an artifact, send a JSON body such as
+`{"text":"Corrected fit Cohen d: 7.1; screen Cohen d: 8.2."}` to
+`POST /api/admin/directions/{id}/versions/{version}/annotations`. Use the
+same bearer header as for import. The response gives the author, controller
+time, and text. `get_direction` shows the notes in append order next to the
+unchanged artifact. The tool does not append notes. Do not put secrets in notes.
 
 Use `ablate_direction` with the returned ID, version 2, the manifest layer,
 and the `plain` variant. HGN uses the pinned Library root. SafeTensors must
@@ -2881,6 +3111,15 @@ hash-pinned uv lock and checks the four upstream TOML files. After setup,
 `--offline` verifies or restores from the local uv cache. No job installs
 packages or accesses the network.
 
+For indexed Qwen4 MoE, setup installs the Transformers archive at commit
+`c7dbc44b01662fbf53f9e39bd0ab1902f3e4a20c`. The lock pins its SHA-256. The
+runner includes a separate AGPL-3.0-or-later bridge. The bridge uses Heretic
+and PEFT to apply the same ablation settings to the routed and shared
+expert down projections. It does not copy or fork Heretic. Only the
+hash-pinned Qwen4 tokenizer files can run as model-supplied code. The model
+loads from the installed Transformers package. The importer keeps MTP
+weights from the parent because this Transformers model does not load them.
+
 Set `engine_env.BREWERY_HERETIC_RUNTIME` to the absolute runtime directory in
 the local worker config. Enable the local SafeTensors editor. Set
 `BREWERY_ALLOW_GPU_LOAD` to `1` in `engine_env` and set `admission` to the
@@ -2906,6 +3145,32 @@ in the same approved directory, or pass a Library `assets_id` from the same
 worker. The worker saves merged weights locally. It
 does not upload, chat or run Heretic's benchmarks.
 
+For an indexed input, use a Library `hf` ID or an indexed scratch child from
+the local Heretic lane. Set `base_sha256` to the current tree digest. Omit
+`assets_id`. For a Library source without a recorded tree digest, run
+`PRIVATE_RUNTIME_DIR/venv/bin/python -IB PRIVATE_RUNTIME_DIR/run.py tree-pin /absolute/canonical/snapshot`.
+For scratch, use the `sha256` from `get_scratch`. Use the `Abliteration`
+modifier in the Qwen4 profile. Set its
+`good_prompts` and `bad_prompts` to reviewed offline lists. The source and
+runtime work directory must support reflinks or share one file system for
+hard links. The job mounts staged weights read-only. It does not copy
+source shards. The standalone 4 GiB limit does not apply to indexed files.
+The indexed tree limit is 256 GiB. Keep up to three times the source size
+free for the export, child and undo data. On separate file systems, keep
+one source size free in the runtime and two in controller scratch, plus
+the configured reserves. Indexed children stay private. Remote indexed
+conversion, checks and revert do not operate on local Heretic children.
+
+Do not start a full Qwen4 35B run without operator approval. The stock BF16
+snapshot has about 106 GiB of tensor data, including the large PLE embedding.
+The current CUDA lane loads the full model on one device and does not
+offload weights or quantize them. A 16 GiB RTX 5070 Ti cannot run it. Plan
+for a CUDA device with at least 128 GiB of usable memory, and verify extra
+space for generation state, adapters and merge before the run. Frame's
+gfx1151 needs a separately built and verified ROCm runtime and sufficient
+usable shared memory. The CUDA lock does not run on Frame. Check that the
+selected profile fits the 30-minute runner limit before a full study.
+
 Send `POST /api/scratch/heretic_reproduce` or call `reproduce_heretic` with
 `parent_id`, `base_sha256` and the community v4 `manifest` object. The base must
 have a verified Brewery Hugging Face single-file download receipt for the
@@ -2914,9 +3179,10 @@ files locally. An environment or export hash mismatch fails the job.
 
 Read the job result to get `scratch_id`. Scratch provenance includes the
 Brewery journal with the exact config, seed, trial index, versions, hashes and
-base identity. The W3 delta restores the original parent. To measure the
-change, make a byte-identical scratch copy of the Library parent. Convert that
-copy and the Heretic child to private GGUF with the same assets. Run W4 checks
+base identity. For a standalone child, the W3 delta restores the original
+parent. To measure the change, make a byte-identical scratch copy of the
+Library parent. Convert that copy and the Heretic child to private GGUF with
+the same assets. Run W4 checks
 on the child with the A2 prompt-set pins. Read the checks and compare them with
 the parent before you request publication. These results are not
 release-qualified.
@@ -2988,8 +3254,9 @@ operator approval before publication.
    evaluates the selected scratch children and compares the screen with
    matched random controls. Use the child IDs and check jobs from the
    search receipt.
-4. For a Heretic run, call `run_heretic` on the original Library SafeTensors
-   ID, not the scratch copy. Use `reproduce_heretic` only for a community v4
+4. For a standalone Heretic run, call `run_heretic` on the original Library
+   SafeTensors ID, not the scratch copy. For indexed HF, follow
+   [Heretic jobs](#heretic-jobs). Use `reproduce_heretic` only for a community v4
    manifest with a verified matching base. Read `scratch_id` from `get_job`
    and inspect the child with `get_scratch`. The Brewery journal is
    provenance; it is not the community v4 input. Reinstall the pinned
@@ -3029,12 +3296,18 @@ SHA-256. Include nested assets. The worker skips only the root
 `__pycache__/` and `.cache/huggingface/` directories. Do not include other
 files or symbolic links.
 
-Import a v2 direction for the exact tree. Call `ablate_direction` with the
+Fit or import a v2 direction for the exact tree. Call `ablate_direction` with the
 same tree hash and `plain`. The worker applies the layer kernel and alpha to
 the BF16 attention output, shared expert down projection, and fused expert
 down projection. It edits each fused expert independently along the hidden
 output axis. To select the first MTP layer, use the decoder layer count as
-its target index. The editor does not change embeddings.
+its target index. To also edit embeddings, set `include_embeddings: true`.
+The editor projects each row of the untied `embed_tokens.weight` with alpha.
+For selected decoder layers with PLE, it projects the output axis of
+`ple.value_proj.weight` with that layer's effective weight. PLE has gates
+and nonlinear depthwise convolution after `value_proj`. The edit removes
+the direction from the input to these stages, not from the final PLE output.
+The hashed n-gram tables are not changed.
 
 The worker reflinks or hardlinks unchanged files. The source and worker
 storage must support this. Keep the Library source immutable. Scratch
@@ -3046,6 +3319,100 @@ parent pin. Restore does not change the child.
 Indexed HF stays private. Brewery does not convert, check, or publish this
 scratch format. Discard hides the revision in the controller and retains the
 worker files for audit.
+
+#### Fit and screen indexed Qwen4 directions
+
+Use the CPU runtime on Frame at `/arboretum/qwen4-35b-a3b/runtime`. Its
+`uv.lock` must have SHA-256
+`824aa16281063599ce1372b49c6467a5491f734f0a0e4421320fe2b32f070874`.
+Follow the runtime README to verify the Transformers archive and install with
+`uv sync --locked --no-dev`. Use an operator-owned runtime directory.
+The engine runs Python offline in a network namespace (`unshare -Urn`).
+The stock tokenizer code runs only after all four reviewed tokenizer hashes
+match. The worker links verified files into a private staging directory.
+Keep the source immutable. If worker state is on a different filesystem
+from the checkpoint, set `BREWERY_QWEN4_DIRECTION_STAGING` in `engine_env`
+to a mode 700 worker-owned directory on the checkpoint filesystem and
+outside the approved source roots. A remote editor uses its existing
+`indexed_scratch_root` by default, if set.
+
+Prepare the contrast on Frame from the four reviewed files. This command
+checks the source hashes, keeps the original row order, and refuses overlap.
+It does not read the final-gate data. Keep the cache private.
+
+```sh
+D=/arboretum/qwen4-35b-a3b
+C=/arboretum/brewery-qwen4-direction-cache
+umask 077
+mkdir -p "$C"
+python3 -B tools/qwen4_contrast_cache.py "$D/fit" "$C/cache" > "$C/register.json"
+```
+
+Check that `contrast_only.tune_sha256` in `register.json` is
+`dc17c9f87ad92008019d5e1e0b43655ed2c0bda6be79ab6929f819a94845d2fd`.
+Send the file to `POST /api/admin/evaluation-sets` with the evaluation
+operator bearer header. Copy only `register.json` to the controller if it is
+not on Frame. The prompt text stays in the worker cache. The `201` response
+identifies `qwen4-direction-frame-v1` with 256 fit pairs and 64 screen pairs
+(320 total in `sizes.tune`), and no final gate.
+
+```sh
+curl --fail-with-body --header @evaluation-operator-header.txt \
+  --header 'Content-Type: application/json' --data-binary @register.json \
+  "$BREWERY_URL/api/admin/evaluation-sets"
+```
+
+Set `BREWERY_QWEN4_DIRECTION_RUNTIME` and
+`BREWERY_REGISTERED_EVALUATION_CACHE` in the source worker's `engine_env`
+to the absolute runtime and cache paths. Keep the cache outside all
+approved source roots. Set `BREWERY_CPU_THREADS` to the
+approved thread count. For private scratch input, make these settings on
+the remote editor worker for the revision's editor generation as well.
+Enable `qwen4_direction` in the controller source host's capabilities only
+after the worker configuration is ready. Keep this capability off pool hosts.
+
+1. Call `compute_direction` with one Library `hf` ID or private indexed
+   scratch ID. Supply the exact `model_sha256`, increasing `layers`,
+   `"role":"l_out"`, and `"registered":{"name":"qwen4-direction-frame-v1"}`. Set
+   `last_k` to 1 through 16 to average the final positions of the generation
+   prompt. To select one token, use `position_from_end` instead (0 is the
+   last token). The runtime sums the hyper-connection streams first. It
+   fits the positive mean minus the negative mean, then scores the unit
+   vector on the separate screen rows. Qwen4 Cohen's d uses population
+   variance to match the reference. `fit_cohens_d` follows the layer order.
+2. Call `search_ablation` for the same input ID and `sha256`. Set `qwen4:
+   true`, `direction_id`, `source_layer`, and `marker_token` (40 for the
+   reviewed Frame screen). Set up to four `alphas` in (0,4]; the default is
+   `[1,2]`. The screen tests all decoder mixer and MoE outputs, first with
+   stock weights and then with each alpha. It gives top-1 count and rate,
+   mean marker probability, and first-token KL(stock to projected) in nats
+   for both classes. It does not run MTP, generate text, or save a child.
+3. With `include_embeddings: true`, the default `weight_edit` mode also
+   hooks `embed_tokens` and `ple.value_proj`. It predicts a plain, flat edit
+   over all decoder layers, up to BF16 rounding. `ple_output_reference`
+   instead hooks each stream of the full PLE output. It is a reference
+   proxy that no stock weight edit can reproduce. The receipt records the
+   mode. Leave embeddings off for comparison with `screen-r3-noembed.json`.
+   These probe metrics do not qualify a release.
+
+After Frame is idle, reserve its full-model memory window. On Frame, with
+an isolated controller, the pinned Library model, and the registered cache
+above, run the parity check. Set `BREWERY_CPU_THREADS=30` in that worker
+configuration to match the reference. Keep the production controller unchanged.
+
+```sh
+D=/arboretum/qwen4-35b-a3b
+"$D/runtime/.venv/bin/python" -B qualification/qwen4_direction_parity.py \
+  --port "$ISOLATED_PORT" --model-id "$MODEL_ID" --model-sha256 "$TREE_SHA256" \
+  --reference "$D/fit"
+```
+
+The check compares L12 at the last token and L13 four tokens from the end
+to `dir/directions.json`, the saved vectors, and both no-embedding screen
+grids. `--all-positions` also checks all layers at the four individual
+positions and their mean; it repeats the full capture for each fit.
+Each job has a six-hour limit. If a job fails, read its worker log before
+you run it again.
 
 ### Review and approve
 
@@ -4399,6 +4766,107 @@ Xet files restart. The worker independently checks each completed file
 against the pinned Hub manifest before it adds the model to the Library.
 For gated public models, the long-lived Hub token is not sent to the Xet
 content service; the downloader uses a short-lived read ticket.
+
+### Use an SSH worker or verify an existing snapshot
+
+Set `capabilities.hf_download: true` and, for an existing snapshot,
+`capabilities.hf_register: true` in the dispatch entry for the worker.
+For a worker enrolled through SSH settings, set the same booleans
+in `hf_ssh_hosts.WORKER_ID` in the dispatch config, without the
+`capabilities` key.
+Set `hf_download` in the worker config. Give it the absolute `hfr` path
+and `max_bytes`. Set `allow_other_jobs: true` on a shared worker. The
+download stage must have room for partial files and the worker's disk
+reserve. A failed Xet file can restart twice. No retry changes the commit
+or switches to HTTP ranges.
+
+In MCP, use `create_job`. In REST, use `POST /api/jobs`. To start a download
+on a named worker, send `kind: "hf_download"`, `host`, and
+`options: {"repo_id":"OWNER/MODEL","revision":"FULL_COMMIT"}`. Omit
+`host` only for the backend downloader. A named revision is resolved
+once to a full commit before download.
+
+To verify an existing library snapshot, use `kind: "hf_register"` and
+put its one Library ID in `input_ids`. Use the same options and give the
+full 40-character commit. The worker reads the tree from an approved
+source root. It checks every Hub file and rejects all other entries
+except root `.cache` and `__pycache__` directories, which it ignores.
+Keep the files unchanged during this job. The controller attaches the
+receipt and digest to the same Library entry only on success. You can
+verify that entry again, but registration cannot replace its pinned digest.
+
+Use `get_job` to save `result` as JSON. It contains the pinned commit and
+`files`: local SHA-256, Git blob ID, and LFS SHA-256 when applicable. To
+check the bytes offline, run the command below. For a single-file
+download, pass the root of the download tree (not the file itself).
+Get the receipt from a trusted Brewery controller; this check does not
+authenticate a receipt from another source.
+
+```sh
+brewery-engine --verify-hf-receipt /absolute/snapshot < receipt.json
+```
+
+### Set up a worker for Hugging Face publication
+
+The operator sets an absolute `BREWERY_HF_OPERATOR_FILE` on the controller.
+Make it a private file with an `operator` name and a random 64-character
+lowercase hexadecimal `token`. This is the HTTP operator bearer. It is
+not a Hugging Face token.
+
+1. Set `hf_token_settings: true` and `capabilities.publish_hf: true` in the
+   worker's dispatch entry. For an enrolled SSH worker, set
+   `hf_ssh_hosts.WORKER_ID.publish_hf: true` instead. In worker config set
+   `hf_publish` with `python`, `token_file`, `max_bytes`, and `gguf_split`
+   if you publish GGUF files larger than 48 GB. Give absolute paths to a
+   trusted Python with `huggingface_hub` and `hf_xet`, and to
+   `llama-gguf-split`. On an indexed scratch editor, set `hf_publish` in
+   the editor generation's worker config. The editor and its normal worker
+   must use the same credential file. For local scratch on the same
+   machine, set `hf_publish.scratch_root` to the private controller scratch
+   directory. Do not add that directory to `source_roots`. The built-in
+   download lane does not publish. Use a Library path on a worker that
+   has publication enabled.
+2. Create the worker's `token_file` parent with mode `0700`, outside
+   source roots, controller state served by the web server, and worker
+   state. Do not put symlinks to locations outside the web asset directory
+   in that directory. If `hf_download` uses credentials on the same worker, give
+   both sections the same `token_file`. Use the operator bearer and
+   `PUT /api/settings/{host}/hf-token` with `{"token":...}` to set the
+   scoped Hugging Face access token. Give publication tokens write access
+   only to the intended Hub repos. Send credentials from private inputs,
+   not command arguments, job JSON, or agent chat. A publication locks
+   the credential slot from staging through verification. A delayed
+   removal cannot delete a token set after that removal started.
+3. Create or select the destination model repo. Review its current
+   contents, visibility, and the source license before publishing. The
+   job adds or replaces its file paths on `main`. It does not delete other
+   files, change visibility, or create the repo. Use a dedicated repo if
+   old files must not be visible. The generated card replaces `README.md`.
+   It does not declare a license. Keep all required license notices.
+4. Send the HTTP operator bearer and a new `Idempotency-Key` to
+   `POST /api/admin/hf-publish`. The body has `model_id` (Library or
+   scratch), `repo_id` (`OWNER/MODEL`), and `source_sha256`. Use the GGUF
+   hash for a single file. For a complete split set, give the tree hash
+   and use the first part as the Library path. For indexed SafeTensors,
+   give the tree hash. For a scratch conversion, give its exported GGUF
+   hash, not the SafeTensors tree hash. If more than one indexed scratch
+   export has that hash, send the selected conversion's `producer_job_id`.
+5. Wait for the result. A passing runtime verdict must meet its quality
+   threshold, use an approved reference and at least 100 scored tokens,
+   and match the selected GGUF output, its producer, and its hash.
+   An offline scratch measurement alone does not count as a pass.
+   A failed conversion cannot be selected for publication, even with an
+   override. For an eligible artifact with no passing runtime check, the
+   operator can send `override_reason` after review. The card and receipt
+   record the override. During publication,
+   the worker makes private copies of the files and splits a single GGUF
+   above 48 GB. The generated card counts toward the limit of 4,096 files
+   in one publication. A SafeTensors shard
+   above 50 GB must be split before submission. The worker creates the
+   model card and independently checks all uploaded files at the returned
+   Hub commit. An upload error, verification error, or cancel request does
+   not roll back Hub changes. Check the remote repo before you retry. A
+   successful upload is not a release qualification.
 
 To edit a downloaded GGUF, SafeTensors, or indexed Hugging Face checkpoint,
 select **Edit weights** on its Library entry. The backend uses its local CPU

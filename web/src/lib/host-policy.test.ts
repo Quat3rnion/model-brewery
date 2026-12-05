@@ -5,10 +5,16 @@ const row = { id: 'cpu', name: 'CPU', paused: false, draining: false, revision: 
   installed_jobs: ['convert'], allowed_jobs: ['convert'], disabled_jobs: [], resources: {},
   resource_bounds: { cpu_threads: { min: 1, max: 8 } }, effective_resources: { cpu_threads: 6 } };
 describe('all-host policy', () => {
-  it('accepts a non-evaluator, but never edits a missing revision or an unreported job kind', () => {
+  it('accepts a non-evaluator, but rejects a missing revision', () => {
     expect(parseHostPolicies([row])?.[0].id).toBe('cpu');
     expect(parseHostPolicies([{ ...row, revision: null }])).toBeNull();
-    expect(parseHostPolicies([{ ...row, disabled_jobs: ['evaluate'] }])).toBeNull();
+  });
+  it('retains a saved denial for a job type that is not installed', () => {
+    const policies = parseHostPolicies([{ ...row, disabled_jobs: ['evaluate'] }, { ...row, id: 'other' }]);
+    expect(policies).toHaveLength(2);
+    expect(policies?.[0]).toMatchObject({
+      installed_jobs: ['convert'], allowed_jobs: ['convert'], disabled_jobs: ['evaluate'],
+    });
   });
   it('does not lose an existing byte limit smaller than one GiB', () => {
     const host = parseHostPolicies([{ ...row, resource_bounds: {

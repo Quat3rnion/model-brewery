@@ -6,15 +6,21 @@ dependencies = [
     "heretic-llm==2.1.0",
     "torch==2.9.1+cu128",
     "torchvision==0.24.1+cu128",
+    "transformers==5.27.0.dev0",
+    "tiktoken==0.14.0",
 ]
 
 [tool.uv]
 environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
 build-constraint-dependencies = ["setuptools==84.2.1"]
+# Heretic's offline APIs used by the runner also work with the Hub
+# version required by this Transformers revision.
+override-dependencies = ["huggingface-hub>=2.4,<3"]
 
 [tool.uv.sources]
 torch = { index = "pytorch-cu128" }
 torchvision = { index = "pytorch-cu128" }
+transformers = { url = "https://github.com/huggingface/transformers/archive/c7dbc44b01662fbf53f9e39bd0ab1902f3e4a20c.tar.gz" }
 
 [[tool.uv.index]]
 name = "pytorch-cu128"

@@ -272,6 +272,8 @@ impl Config {
             Rpc::SuggestPaths(_) | Rpc::Stat(_) => SUGGEST_JSON_LIMIT,
             Rpc::TraceRead { .. } => trace::RESPONSE_CAP as u64 + 128,
             Rpc::DirectionModel(_) => 2048,
+            // The 4 KiB engine reply gains a worker envelope and expected pin.
+            Rpc::OfflineInferenceProbe { .. } => 8192,
             _ => LIMIT,
         };
         let value = decode_limited::<Value>(child.stdout.take().unwrap(), limit);
@@ -313,10 +315,32 @@ impl InitialRelaySlots {
 }
 
 fn stage(cfg: &Config, action: &str, dest: &str, id: &str, job: Job) -> Wire<Reply> {
+    if job.inputs.first().is_some_and(|i| brewery_worker::qwen4_direction::job(&job.kind, &i.kind)) {
+        ensure_wire(action == "start" && job.inputs.len() == 1 && job.inputs[0].host == dest,
+            "Qwen4 direction jobs require an indexed HF input on the source worker")?;
+    }
+    if matches!(job.kind.as_str(), hf_download::REGISTER | hf_download::PUBLISH) {
+        ensure_wire(
+            action == "start" && matches!(job.inputs.as_slice(), [i] if i.host == dest),
+            "Hugging Face job requires a direct artifact on the selected worker",
+        )?;
+    }
+    if brewery_worker::runtime_eval::requested(&job.kind, &job.options) {
+        ensure_wire(
+            action == "start" && job.inputs.len() == 1 && job.inputs[0].host == dest,
+            "offline inference requires one direct model on the source worker",
+        )?;
+    }
     if job.kind == brewery_worker::imatrix::JOB {
         ensure_wire(
             action == "start" && job.inputs.iter().all(|input| input.host == dest),
             "imatrix requires direct inputs on the source worker",
+        )?;
+    }
+    if job.kind == brewery_worker::gguf_quality::JOB {
+        ensure_wire(
+            action == "start" && job.inputs.iter().all(|input| input.host == dest),
+            "paired GGUF quality requires direct inputs on the source worker",
         )?;
     }
     if matches!(
@@ -573,7 +597,18 @@ fn config(dest: &str) -> Wire<Config> {
 fn run() -> Wire<Value> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
+        [action, dest] if action == "hf-token" => {
+            let request = decode_limited(std::io::stdin().lock(), 2048)?;
+            config(dest)?.rpc(dest, Rpc::HfToken(request))
+        }
         [action, dest] if action == "qsa-probe" => config(dest)?.rpc(dest, Rpc::QsaProbe),
+        [action, dest, kind] if action == "offline-inference-probe" => {
+            config(dest)?.rpc(dest, Rpc::OfflineInferenceProbe { kind: kind.clone(), timeout_secs: None })
+        }
+        [action, dest, kind, seconds] if action == "offline-inference-probe" && kind == "hf" => {
+            let timeout_secs = seconds.parse::<u64>().context("invalid offline probe timeout")?;
+            config(dest)?.rpc(dest, Rpc::OfflineInferenceProbe { kind: kind.clone(), timeout_secs: Some(timeout_secs) })
+        }
         [action, dest] if action == "suggest-paths" => {
             let cfg = config(dest)?;
             let request: SuggestRequest =
@@ -596,6 +631,14 @@ fn run() -> Wire<Value> {
                 decode_limited(std::io::stdin().lock(), SUGGEST_JSON_LIMIT)?;
             request.check()?;
             cfg.rpc(dest, Rpc::DirectionModel(request))
+        }
+        [action, dest, id] if action == "gguf-eligibility" => {
+            token(id)?;
+            let cfg = config(dest)?;
+            let job: Job = decode_limited(std::io::stdin().lock(), 32 << 10)?;
+            ensure_wire(job.inputs.iter().all(|input| &input.host == dest),
+                "eligibility needs direct inputs on the source worker")?;
+            cfg.rpc(dest, Rpc::GgufEligibility(job))
         }
         [action, dest] if action == "stat" => {
             let cfg = config(dest)?;

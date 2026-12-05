@@ -1,6 +1,6 @@
 ---
 name: brewery-agent-operator
-description: Operate a running Model Brewery controller without a browser. Use to discover hosts and capabilities, suggest worker paths, register models and prompts, run a one-submit model conversion, queue any job kind (including transfer preview and benchmark), follow progress with SSE, wait for a result, or cancel.
+description: Operate a running Model Brewery controller without a browser. Use to discover hosts and capabilities, suggest worker paths, register models and prompts, run a one-submit model conversion, queue any job kind (including transfer preview and benchmark), follow progress with SSE, wait for a result, cancel, or check release activation status.
 ---
 
 # Operate the controller
@@ -85,6 +85,26 @@ file check is not generation or benchmark quality.
 | Generate / GSM8K | `generate`, `baseline`, `evaluate` | Need the operator opt-in on the host. Development subsets never count as release evidence. |
 | Endpoint benchmark | `benchmark` | `options`: `benchmark_target` and 1 to 8 `benchmarks` IDs from the host's `benchmark_targets` and `benchmarks`. Results: skill `brewery-calibration-benchmarks`. |
 | Clean cache | `cache_cleanup` | Explicit; target `host`, no inputs. |
+| Fetch or verify a Hugging Face snapshot | `hf_download` or `hf_register` | See "Hugging Face receipts" below. |
+
+### Hugging Face receipts
+
+1. Check `hf_download` or `hf_register` in `get_state`. For download, use
+   `create_job` with the selected `host` and `options.repo_id` and
+   `options.revision`. Give a full commit when available. Omit `host`
+   only to use the backend downloader.
+2. For registration, use `hf_register` with one Library `hf` ID in
+   `input_ids` and the full commit in `options.revision`. It verifies
+   the existing files and keeps the same Library ID.
+3. Poll with `get_job`. Keep the pinned commit, tree or file SHA-256,
+   and per-file LFS SHA-256 from the receipt. Follow
+   [Hugging Face transport](../../../OPERATOR.md#hugging-face-download-transport)
+   for the offline check. On mismatch, report the failure and leave the
+   files unchanged.
+
+Ask the operator to configure tokens or publish to the Hub. Keep secrets
+out of agent calls. The [publication procedure](../../../OPERATOR.md#set-up-a-worker-for-hugging-face-publication)
+is operator-only.
 
 ## Convert a model
 
@@ -213,11 +233,35 @@ have the same format as the conversion.
    export returns a file in the convert job result, not a Library model.
    Other architectures keep their existing limits.
 
-Report what the result shows: the output SHA-256 and size, the quantizer
-SHA-256, and the tensor types read from the file (`report.gguf_tensors`).
-`artifact_model_id` appears only after the independent `verify` passes.
-`verify` is a structural check. It does not decode values, load the file in
-a runtime, or measure quality. It is not a release qualification.
+For Qwen4 direction fitting, screening, or embedding edits, read
+[Fit and screen indexed Qwen4 directions](../../../OPERATOR.md#fit-and-screen-indexed-qwen4-directions).
+Check `qwen4_direction` and the registered contrast name before submission.
+Report the exact tree pin, fit and screen counts, and screen embedding mode.
+Read append-only notes with `get_direction`; only the operator can add a note.
+
+Report the SHA-256, size, quantizer SHA-256 and stored tensor types
+(`report.gguf_tensors`). `artifact_model_id` appears only after the
+independent `verify` checks the structure. On a worker with
+`gguf_quality`, text GGUF also needs a passing `runtime` stage before it
+can enter the Library. Read `quality_status` and the runtime child job.
+`not_checked` means structural-only. Report the reason. A passing runtime
+check is not a release qualification.
+For a passing runtime check, report the scored token count and the
+reference approval receipt. The receipt applies to the exact producer,
+output ID and artifact SHA-256.
+
+### Offline quality jobs
+
+- Use `create_job` with kind `gguf_quality` for paired perplexity and KL.
+  In `input_ids`, put the candidate before the reference. Pin both files
+  and the worker corpus. See [GGUF runtime quality](../../../OPERATOR.md#gguf-runtime-quality).
+- Use `list_evaluation_sets` and read `generation_sets`. For `evaluate` or
+  `generate`, use one GGUF or indexed HF model or scratch ID. Send
+  `options.model_sha256` and check the worker's `gguf_generate` or
+  `hf_generate` capability. If the pinned runtime is unavailable, report
+  the reason. Do not use a different runner. For `evaluate`, add `options.evaluation_set`
+  and report phrase flags and rates, not replies. Follow
+  [offline evaluation](../../../OPERATOR.md#offline-gguf-and-indexed-hf-evaluation).
 
 For an HGN conversion, `artifact_model_id` can exist before `verify` passes. Trust `state`. A
 `succeeded` workflow means that four stages passed. It is not generation
@@ -249,6 +293,17 @@ Change settings only when the operator asks.
 
 The CLI has no verbs for these routes; use `curl` with
 `Content-Type: application/json`.
+
+## Release activation
+
+Read `GET /api/releases/activation` or call MCP `get_release_activation` when
+a submission returns `503` for a release drain. Wait for `succeeded`,
+`rolled_back`, or `aborted`. Retry with the original idempotency key. Report
+`rollback_failed` to the operator and stop submissions.
+
+Only the local operator can register a release. Follow `OPERATOR.md`,
+"Activate a release when idle", for the staging, activation, and recovery
+steps. Activation checks are not release qualification.
 
 ## Report
 

@@ -331,6 +331,8 @@
                   <Badge tone={m.available === true ? 'ok' : m.available === false ? 'warn' : 'muted'} label={m.available === true ? 'Available' : m.available === false ? 'Unavailable' : 'Unknown'} />
                   {#if m.reason || m.available !== true}<div class="muted break">{m.reason || (m.available === false ? 'The source file is not available.' : 'The controller has not checked this file.')}</div>{/if}
                   {#if m.sha256}<div class="break">SHA-256 <span class="mono">{m.sha256}</span></div>{:else}<div class="muted">Not yet hashed</div>{/if}
+                  {#if m.quality_status === 'not_checked'}<div class="muted">{m.quality_reason ?? 'Quality not checked.'}</div>
+                  {:else if m.quality_status === 'passed'}<div>Runtime check passed.</div>{/if}
                   {#if typeof m.bytes === 'number'}<div class="num muted" title={`${m.bytes} bytes`}>{formatBytes(m.bytes)}</div>{/if}
                   {#if m.job_id}<a class="break" href="#/jobs/{encodeURIComponent(m.job_id)}">Output of job <span class="mono">{m.job_id}</span></a>{/if}
                 </td>

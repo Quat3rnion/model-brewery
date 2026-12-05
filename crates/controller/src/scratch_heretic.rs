@@ -5,6 +5,7 @@ use crate::{
 };
 use axum::response::Response;
 use brewery_worker::heretic::{self, Invocation, Options};
+use brewery_worker::weight_source::scratch::indexed as hf;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -117,18 +118,20 @@ fn submit(
 ) -> Result<Response> {
     if !brewery_worker::is_digest(base_sha256) {
         return Err(ApiError::bad(
-            "expected a lowercase base SafeTensors SHA-256",
+            "expected a lowercase base file or HF tree SHA-256",
         ));
     }
     let mut store = app.store.lock().map_err(ApiError::storage)?;
     if let Some(response) = replay(&store, submission)? {
         return Ok(response);
     }
-    let parent = store
-        .model(parent_id)
-        .map_err(ApiError::storage)?
-        .filter(|m| m.kind == "safetensors")
-        .ok_or_else(|| ApiError::bad("select one standalone Library SafeTensors revision"))?;
+    let (parent, scratch_parent) = parent(&store, parent_id, base_sha256, manifest.is_some())?;
+    let indexed = parent.kind == "hf";
+    if indexed && assets_id.is_some() {
+        return Err(ApiError::bad(
+            "indexed Heretic inputs must supply their own assets",
+        ));
+    }
     let lane = admit(app, &parent.host)?;
     let runs = lane
         .heretic_runs()
@@ -139,32 +142,49 @@ fn submit(
             )
         })?;
     let path = FsPath::new(&parent.path);
-    require_source(app, &parent.host, path)?;
+    if scratch_parent.is_none() {
+        require_source(app, &parent.host, path)?;
+    }
     if path.canonicalize().ok().as_deref() != Some(path)
-        || path.extension().is_none_or(|ext| ext != "safetensors")
+        || (!indexed && path.extension().is_none_or(|ext| ext != "safetensors"))
         || parent
             .sha256
             .as_deref()
             .is_some_and(|sha| sha != base_sha256)
     {
         return Err(conflict(
-            "use the current SHA-256 of a canonical standalone Library SafeTensors file",
+            "use the current SHA-256 of a canonical base file or indexed HF tree",
         ));
     }
     if store.scratch_count().map_err(ApiError::storage)? >= LIMIT {
         return Err(conflict("scratch revision limit reached"));
     }
-    let bytes = open_regular(path)
-        .and_then(|f| Ok(f.metadata()?.len()))
-        .map_err(ApiError::storage)?;
+    let bytes = if indexed {
+        hf::bytes(path).map_err(|e| ApiError::bad(e.to_string()))?
+    } else {
+        open_regular(path)
+            .and_then(|f| Ok(f.metadata()?.len()))
+            .map_err(ApiError::storage)?
+    };
     let scratch_root = store.scratch_root();
     private_root(scratch_root)?;
     let reserve = lane
         .scratch_disk_reserve()
         .saturating_add(scratch::MERGE_DELTA_OVERHEAD);
-    if bytes > scratch::MAX_FILE
+    let output_bytes = if indexed
+        && fs::metadata(&runs).map_err(ApiError::storage)?.dev()
+            == fs::metadata(scratch_root).map_err(ApiError::storage)?.dev()
+    {
+        bytes
+    } else {
+        0
+    };
+    if (!indexed && bytes > scratch::MAX_FILE)
         || brewery_worker::available(scratch_root).map_err(ApiError::storage)?
-            < bytes.saturating_mul(2).saturating_add(reserve)
+            < bytes
+                .saturating_mul(2)
+                .saturating_add(output_bytes)
+                .saturating_add(reserve)
     {
         return Err(conflict(
             "not enough disk space for the Heretic scratch child and delta",
@@ -217,6 +237,38 @@ fn submit(
     )
 }
 
+fn parent(
+    store: &Store,
+    id: &str,
+    pin: &str,
+    reproduce: bool,
+) -> Result<(Model, Option<indexed::Evidence>)> {
+    if !reproduce && let Some(row) = store.scratch(id).map_err(ApiError::storage)? {
+        if row.state != RevisionState::Scratch || row.sha256 != pin {
+            return Err(conflict(
+                "use the current tree SHA-256 of an unrequested indexed HF scratch revision",
+            ));
+        }
+        let input = jobs::input(store, &row, hf::PRIVATE, "hf");
+        let evidence = row
+            .provenance
+            .indexed_hf
+            .filter(|e| e.editor.is_none())
+            .ok_or_else(|| {
+                conflict("select an indexed HF scratch revision on the local Heretic worker")
+            })?;
+        return Ok((input, Some(evidence)));
+    }
+    let model = store
+        .model(id)
+        .map_err(ApiError::storage)?
+        .filter(|m| m.kind == "safetensors" || (!reproduce && m.kind == "hf"))
+        .ok_or_else(|| {
+            ApiError::bad("select a Library SafeTensors file or an indexed HF revision")
+        })?;
+    Ok((model, None))
+}
+
 pub(crate) fn finish(
     store: &Store,
     job: &Job,
@@ -228,7 +280,14 @@ pub(crate) fn finish(
         .inputs
         .first()
         .ok_or("missing Heretic Library base")?;
-    let current = store.model(&base.id)?.filter(|m| {
+    let (current, scratch_parent) = parent(
+        store,
+        &base.id,
+        &options.base_sha256,
+        options.manifest.is_some(),
+    )
+    .map_err(|_| "Heretic base changed during the job")?;
+    let current = Some(current).filter(|m| {
         m.kind == base.kind
             && m.host == base.host
             && m.path == base.path
@@ -263,32 +322,64 @@ pub(crate) fn finish(
     let root = store.scratch_root();
     remove(root, &job.id).map_err(|e| e.1)?;
     let guard = Uncommitted::new(root.join(&job.id)).map_err(|e| e.1)?;
-    let built = scratch::import(
-        FsPath::new(&base.path),
-        &options.base_sha256,
-        &output.join(scratch::MODEL),
-        result["export_sha256"].as_str().unwrap(),
-        &guard.path,
-    )?;
-    if built.delta.changed_tensors == 0 {
-        return Err("Heretic export has no changed weights".into());
-    }
+    let (sha256, tensors, delta, indexed_hf) = if current.kind == "hf" {
+        if result["journal"]["source_format"] != "indexed_hf" {
+            return Err("missing indexed Heretic export".into());
+        }
+        let report = hf::import_export(
+            FsPath::new(&base.path),
+            &options.base_sha256,
+            &output.join("export"),
+            result["export_sha256"].as_str().unwrap(),
+            &guard.path,
+            512 << 20,
+            || Ok(()),
+        )?;
+        let (root_model, root_sha256) = scratch_parent
+            .map(|e| (e.root_model, e.root_sha256))
+            .unwrap_or_else(|| (base.id.clone(), options.base_sha256.clone()));
+        let evidence = indexed::Evidence {
+            root_model,
+            root_sha256,
+            editor: None,
+            parent_files: report.parent,
+            revision_files: report.child,
+        };
+        (
+            report.revision_sha256,
+            report.tensors,
+            report.delta,
+            Some(evidence),
+        )
+    } else {
+        let built = scratch::import(
+            FsPath::new(&base.path),
+            &options.base_sha256,
+            &output.join(scratch::MODEL),
+            result["export_sha256"].as_str().unwrap(),
+            &guard.path,
+        )?;
+        if built.delta.changed_tensors == 0 {
+            return Err("Heretic export has no changed weights".into());
+        }
+        (built.sha256, built.tensors, built.delta, None)
+    };
     let journal = &result["journal"];
     let provenance = Provenance {
-        indexed_hf: None,
+        indexed_hf,
         ablation: None,
         schema: "brewery.scratch-provenance.v1".into(),
         parent_id: base.id.clone(),
         parent_sha256: options.base_sha256,
         revision_id: job.id.clone(),
-        revision_sha256: built.sha256.clone(),
+        revision_sha256: sha256.clone(),
         worker: job.host.clone(),
         method: job.kind.clone(),
         operations: Vec::new(),
         merge: None,
         pruning: None,
         pruning_trace: None,
-        tensors: built.tensors,
+        tensors,
         tool: "Heretic (separate AGPL-3.0-or-later program)".into(),
         tool_version: format!("2.1.0+{}", heretic::COMMIT),
         runtime_version: journal["runtime"]["environment_sha256"]
@@ -302,17 +393,17 @@ pub(crate) fn finish(
     };
     brewery_worker::atomic(&guard.path.join(PROVENANCE), &provenance)?;
     File::open(root)?.sync_all()?;
-    let result = json!({"scratch_id":job.id,"sha256":built.sha256,"method":job.kind,
+    let result = json!({"scratch_id":job.id,"sha256":sha256,"method":job.kind,
                         "qualification":"not release-qualified"});
     let child = Revision {
         id: job.id.clone(),
         kind: "scratch".into(),
         state: RevisionState::Scratch,
-        sha256: built.sha256,
+        sha256,
         qualification: "not release-qualified".into(),
         library_model_id: None,
         provenance,
-        delta: built.delta,
+        delta,
         check_bundle: None,
         gguf: None,
     };

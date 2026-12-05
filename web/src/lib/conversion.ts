@@ -11,9 +11,10 @@ import { buildConvertJob, type ConvertForm } from './convert';
 import { obj } from './reports';
 import type { Model } from './types';
 
-export const STAGES = ['inspect', 'plan', 'convert', 'verify'] as const;
+export const REQUIRED_STAGE_CAPABILITIES = ['inspect', 'plan', 'convert', 'verify'] as const;
+export const STAGES = [...REQUIRED_STAGE_CAPABILITIES, 'runtime'] as const;
 export type Stage = (typeof STAGES)[number];
-export const STAGE_LABEL: Record<Stage, string> = { inspect: 'Inspect', plan: 'Plan', convert: 'Convert', verify: 'Verify' };
+export const STAGE_LABEL: Record<Stage, string> = { inspect: 'Inspect', plan: 'Plan', convert: 'Convert', verify: 'Verify', runtime: 'Runtime check' };
 
 export interface ConversionBody {
   host?: string;
@@ -53,6 +54,8 @@ export interface Conversion {
   profileRevision: string | null;
   profileName: string | null;
   format: string | null;
+  qualityStatus: string | null;
+  qualityReason: string | null;
 }
 
 /** The form requires a profile choice, which may delegate to the converter. */
@@ -103,6 +106,8 @@ export function parseConversion(v: unknown): Conversion | null {
     profileRevision: str(o.profile_revision),
     profileName: str(o.profile_name),
     format: str(o.format),
+    qualityStatus: str(o.quality_status),
+    qualityReason: str(o.quality_reason),
   };
 }
 
@@ -132,7 +137,8 @@ export type StageStatus = 'pending' | 'queued' | 'running' | 'succeeded' | 'fail
  */
 export function stageRows(c: Conversion, jobStates: Record<string, string | undefined>): { stage: Stage; status: StageStatus; jobId: string | null }[] {
   const cur = c.stage ? STAGES.indexOf(c.stage) : -1;
-  return STAGES.map((stage, i) => {
+  const stages = c.jobIds.runtime || c.qualityStatus === 'pending' ? STAGES : REQUIRED_STAGE_CAPABILITIES;
+  return stages.map((stage, i) => {
     const jobId = c.jobIds[stage] ?? null;
     let status: StageStatus;
     if (c.state === 'succeeded') status = 'succeeded';

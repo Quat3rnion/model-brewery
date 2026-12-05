@@ -239,7 +239,7 @@ def submit(url, run, label, resource, body):
 
 
 @contextmanager
-def controller(run, required):
+def controller(run, required, *, startup_timeout=10):
     bin_dir = run / "bin"
     cfg = run / "dispatch.json"
     log = run / "controller.log"
@@ -251,7 +251,7 @@ def controller(run, required):
         start = stream.tell()
         proc = subprocess.Popen([bin_dir / "brewery"], env=env, stdout=stream, stderr=stream)
         try:
-            until = time.monotonic() + 10
+            until = time.monotonic() + startup_timeout
             while time.monotonic() < until and proc.poll() is None:
                 with log.open() as reader:
                     reader.seek(start)

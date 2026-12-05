@@ -150,7 +150,7 @@ class HfGguf(unittest.TestCase):
             tensors, config = flash_next(quantizable=True)
             config.update(model_type="qwen4_moe", image_token_id=248056)
             config["text_config"].update(model_type="qwen4_moe_text", vocab_size=248320,
-                                         max_position_embeddings=64, rms_norm_eps=1e-6,
+                                         max_position_embeddings=2048, rms_norm_eps=1e-6,
                                          rope_parameters={"rope_theta": 10000, "mrope_interleaved": True,
                                                           "mrope_section": [6, 5, 5], "rope_type": "default",
                                                           "partial_rotary_factor": 0.25})
@@ -188,6 +188,18 @@ class HfGguf(unittest.TestCase):
             env.update(BREWERY_GGUF_HF_EXPORTER=str(CLI), BREWERY_CPU_THREADS="2",
                        BREWERY_GGUF_QUANTIZER=env["BREWERY_QWEN4_QUANTIZER"])
             matrix_tool = os.getenv("BREWERY_QWEN4_IMATRIX")
+            quality_keys = ("BREWERY_GGUF_PERPLEXITY", "BREWERY_GGUF_PERPLEXITY_SHA256")
+            runtime_gate = all(os.getenv(key) for key in quality_keys)
+            if runtime_gate:
+                import hashlib
+                from test_gguf_quality_runtime import system_libraries
+
+                env.update({key: os.environ[key] for key in quality_keys})
+                corpus = root / "short-corpus.txt"
+                corpus.write_bytes(b"This corpus is too short for the runtime sample.\n")
+                env.update(BREWERY_GGUF_QUALITY_CORPUS=str(corpus),
+                           BREWERY_GGUF_QUALITY_CORPUS_SHA256=hashlib.sha256(corpus.read_bytes()).hexdigest(),
+                           BREWERY_OFFLINE_SYSTEM_LIBRARIES=system_libraries(env["BREWERY_GGUF_PERPLEXITY"]))
             if matrix_tool:
                 env.update(BREWERY_QWEN4_IMATRIX=matrix_tool,
                            BREWERY_QWEN4_IMATRIX_SHA256=os.environ["BREWERY_QWEN4_IMATRIX_SHA256"])
@@ -196,10 +208,12 @@ class HfGguf(unittest.TestCase):
             save(root / "dispatch.json", {"hosts": {"fixture": {
                 "local": True, "worker": str(bins / "brewery-worker"), "config": str(root / "worker.json"),
                 "capabilities": {"inspect": True, "plan": True, "convert": True, "verify": True,
-                                 "gguf_output": True, "gguf_hf_output": True, "imatrix": bool(matrix_tool)}}}})
+                                 "gguf_output": True, "gguf_hf_output": True, "imatrix": bool(matrix_tool),
+                                 "gguf_quality": runtime_gate}}}})
             with controller(root, 0) as url:
                 model, _ = request(url, "models", {"kind": "hf", "host": "fixture", "path": str(source)})
-                for component, preset in [("text", p) for p in ("BF16", "Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M")] + [("mmproj", "BF16")]:
+                presets = ("BF16",) if runtime_gate else ("BF16", "Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M")
+                for component, preset in [("text", p) for p in presets] + [("mmproj", "BF16")]:
                     flow, _ = request(url, "conversions", {
                         "format": "gguf", "input_ids": [model["id"]],
                         "options": {"preset": preset, "component": component}})
@@ -208,8 +222,18 @@ class HfGguf(unittest.TestCase):
                         time.sleep(.25)
                         flow, _ = request(url, "conversions/" + flow["id"])
                     log = root / "worker/jobs" / flow["job_ids"][flow["stage"]] / "engine-stderr.log"
-                    self.assertEqual(flow["state"], "succeeded", (flow, log.read_text() if log.is_file() else None))
-                    self.assertEqual(set(flow["job_ids"]), {"inspect", "plan", "convert", "verify"})
+                    steps = {"inspect", "plan", "convert", "verify"}
+                    if runtime_gate and component == "text":
+                        # A structure pass cannot publish an output when the
+                        # runtime cannot measure the required sample.
+                        steps.add("runtime")
+                        self.assertEqual(flow["state"], "failed", flow)
+                        self.assertEqual(flow["quality_status"], "failed")
+                        self.assertNotIn("artifact_model_id", flow)
+                    else:
+                        self.assertEqual(flow["state"], "succeeded", (flow, log.read_text() if log.is_file() else None))
+                        self.assertEqual(flow["quality_status"], "not_checked")
+                    self.assertEqual(set(flow["job_ids"]), steps)
                     detail, _ = request(url, "jobs/" + flow["job_ids"]["verify"])
                     self.assertEqual(detail["result"]["report"]["architecture"],
                                      "qwen4exp" if component == "text" else "clip")
@@ -220,7 +244,7 @@ class HfGguf(unittest.TestCase):
                         self.assertIn(preset.removesuffix("_M"), types.values())
                     else:
                         self.assertEqual(types["v.patch_embd.weight"], "F32")
-                if matrix_tool:
+                if matrix_tool and not runtime_gate:
                     import hashlib
                     with (root / "text/model.gguf").open("rb") as file:
                         fp_sha = hashlib.file_digest(file, "sha256").hexdigest()

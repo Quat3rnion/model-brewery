@@ -106,10 +106,17 @@ fn contract_covers_the_controller_operations_and_resolves_local_refs() {
         ("post", "/api/findings/{id}/evidence", "addFindingEvidence"),
         ("post", "/api/findings/{id}/replay", "replayFinding"),
         ("get", "/api/state", "getState"),
+        ("get", "/api/releases/activation", "getReleaseActivation"),
         ("get", "/api/evaluation-sets", "listEvaluationSets"),
         ("get", "/api/directions", "listDirections"),
         ("get", "/api/directions/export", "exportDirection"),
         ("post", "/api/admin/directions/import", "importDirection"),
+        ("post", "/api/admin/hf-publish", "publishHf"),
+        (
+            "post",
+            "/api/admin/directions/{id}/versions/{version}/annotations",
+            "appendDirectionAnnotation",
+        ),
         (
             "post",
             "/api/admin/evaluation-sets",
@@ -352,14 +359,16 @@ fn contract_covers_the_controller_operations_and_resolves_local_refs() {
             "search_ablation",
             "screen_ablation",
             "screen_hgn_ablation",
+            "qwen4_ablation_screen",
             "heretic",
             "heretic_reproduce",
-            "imported_direction"
+            "imported_direction",
+            "runtime"
         ])
     );
     assert_eq!(
         schemas["BehaviorDirectionJob"]["properties"]["input_ids"]["x-brewery-input-kinds"],
-        json!([["gguf", "hgn", "hgn-v2"]])
+        json!([["gguf", "hgn", "hgn-v2", "hf"]])
     );
     assert!(schemas["BehaviorDirectionResult"]["properties"]["runtime_sha256"].is_object());
     let ids: BTreeSet<_> = operations.iter().map(|entry| entry.2).collect();
@@ -419,13 +428,18 @@ fn every_live_job_kind_has_one_typed_create_variant() {
     );
     let variants = request["oneOf"].as_array().unwrap();
     let mapping = request["discriminator"]["mapping"].as_object().unwrap();
-    let documented: BTreeSet<_> = variants
+    let mut documented: BTreeSet<_> = variants
         .iter()
         .map(|variant| {
             let schema = resolve(&contract, &variant["$ref"]);
-            let kind = schema["properties"]["kind"]["const"].as_str().unwrap();
+            let properties = schema.get("properties").or_else(|| {
+                schema["allOf"].as_array()?.iter()
+                    .find_map(|rules| rules.get("properties").filter(|props| props.get("kind").is_some()))
+            }).expect("job variant must declare its kind and options");
+            let kind = properties["kind"]["const"].as_str().unwrap();
             assert_eq!(mapping[kind], variant["$ref"]);
-            let options = resolve(&contract, &schema["properties"]["options"]["$ref"]);
+            let options = &properties["options"];
+            let options = options.get("$ref").map_or(options, |reference| resolve(&contract, reference));
             assert_eq!(options["type"], "object");
             assert!(
                 options["additionalProperties"] == false
@@ -453,6 +467,13 @@ fn every_live_job_kind_has_one_typed_create_variant() {
         .collect();
     assert_eq!(documented.len(), variants.len());
     assert_eq!(documented.len(), mapping.len());
+    // Publishing is a live worker capability, but its operator-only
+    // submission is intentionally absent from createJob and MCP.
+    let hf_publish = &contract["paths"]["/api/admin/hf-publish"]["post"];
+    assert_eq!(hf_publish["security"], json!([{"HfOperatorBearer":[]}]));
+    let publish_schema = resolve(&contract, &hf_publish["requestBody"]["content"]["application/json"]["schema"]["$ref"]);
+    assert_eq!(publish_schema["additionalProperties"], false);
+    assert!(documented.insert("publish_hf"));
     assert_eq!(capabilities, documented);
     assert_eq!(capabilities, kinds);
 }
@@ -573,7 +594,13 @@ fn managed_gguf_layer_recipe_is_discoverable_and_round_trips() {
         &contract,
         &request_schema["then"]["then"]["properties"]["options"]["$ref"],
     );
-    assert_closed_fields(recipe_options, &request["options"]);
+    let mut required_recipe_options = recipe_options.clone();
+    assert_eq!(
+        required_recipe_options["properties"]
+            .as_object_mut().unwrap().remove("ppl_max_ratio").unwrap()["$ref"],
+        "#/components/schemas/GgufPplMaxRatio"
+    );
+    assert_closed_fields(&required_recipe_options, &request["options"]);
     let recipe = resolve(
         &contract,
         &recipe_options["properties"]["layer_recipe"]["$ref"],

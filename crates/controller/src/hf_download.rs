@@ -1,5 +1,5 @@
 use crate::domain::{Job, Model, NewModel};
-use brewery_worker::hf_download::{Spec, is_commit};
+use brewery_worker::hf_download::{REGISTER, Spec, is_commit, validate_files};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -14,6 +14,9 @@ struct Receipt<'a> {
     verified: bool,
     #[serde(borrow)]
     artifact: Artifact<'a>,
+    #[serde(rename = "files")]
+    _files: Vec<brewery_worker::hf_download::FileIdentity>,
+    library_model_id: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -29,6 +32,7 @@ pub fn verified_artifact(job: &Job, result: &Value) -> Result<Model, &'static st
     let invalid = "worker did not return a verified Hugging Face artifact for this request";
     let spec = Spec::parse(&Value::Object(job.options.clone())).map_err(|_| invalid)?;
     let receipt = Receipt::deserialize(result).map_err(|_| invalid)?;
+    validate_files(&spec, result).map_err(|_| invalid)?;
     let artifact = receipt.artifact;
     let mut suffix = format!("/jobs/{}/work/download", job.id);
     if let Some(filename) = &spec.filename {
@@ -37,6 +41,7 @@ pub fn verified_artifact(job: &Job, result: &Value) -> Result<Model, &'static st
     }
     if !receipt.verified
         || receipt.kind != "hf_download"
+        || result.get("library_model_id").is_some()
         || receipt.repo_id != spec.repo_id
         || receipt.revision != spec.revision
         || receipt.filename != spec.filename.as_deref()
@@ -75,4 +80,34 @@ pub fn verified_artifact(job: &Job, result: &Value) -> Result<Model, &'static st
     }
     .validate()
     .map_err(|_| invalid)
+}
+
+pub fn verified_registration(
+    job: &Job,
+    result: &Value,
+    source: &Model,
+) -> Result<(), &'static str> {
+    let invalid = "worker did not verify the pinned Hub snapshot for this Library entry";
+    let spec = Spec::registration(&Value::Object(job.options.clone())).map_err(|_| invalid)?;
+    let receipt = Receipt::deserialize(result).map_err(|_| invalid)?;
+    validate_files(&spec, result).map_err(|_| invalid)?;
+    if !receipt.verified
+        || receipt.kind != REGISTER
+        || receipt.repo_id != spec.repo_id
+        || receipt.revision != spec.revision
+        || receipt.commit != spec.revision
+        || result.get("filename").is_some()
+        || receipt.library_model_id != Some(&source.id)
+        || receipt.artifact.path != source.path
+        || receipt.artifact.kind != "hf"
+        || source.kind != "hf"
+        || source.host != job.host
+        || source
+            .sha256
+            .as_deref()
+            .is_some_and(|pin| pin != receipt.artifact.sha256)
+    {
+        return Err(invalid);
+    }
+    Ok(())
 }

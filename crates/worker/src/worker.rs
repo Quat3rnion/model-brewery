@@ -44,6 +44,7 @@ struct Config {
     pinned_publication: Option<publication::Pin>,
     managed_settings: Option<operational::Policy>,
     hf_download: Option<hf_download::Config>,
+    hf_publish: Option<hf_download::PublishConfig>,
     backend_weight_download_root: Option<PathBuf>,
     backend_weight_calibration_root: Option<PathBuf>,
     resource_bounds: Option<resources::Bounds>,
@@ -140,7 +141,9 @@ impl ScratchAccess {
             }
             kind if heretic::job(kind)
                 && job.prompt.is_none()
-                && (kinds().eq(["safetensors"]) || kinds().eq(["safetensors", "assets"]))
+                && (kinds().eq(["safetensors"])
+                    || kinds().eq(["safetensors", "assets"])
+                    || (kind == heretic::RUN && kinds().eq(["hf"])))
                 && heretic::Options::parse(kind, &job.options).is_ok() =>
             {
                 &job.inputs[..1]
@@ -442,21 +445,45 @@ impl Config {
         }
         if let Some(download) = &cfg.hf_download {
             download.validate()?;
-            ensure!(
-                download
-                    .token_file
-                    .as_ref()
-                    .is_none_or(|p| !p.starts_with(&cfg.root)),
-                "Hugging Face credentials must stay outside worker state"
-            );
-            ensure!(
+            ensure!(download.allow_other_jobs || (
                 cfg.pinned_publication.is_none()
                     && cfg.admission.is_none()
                     && cfg.managed_settings.is_none()
                     && cfg.source_roots.is_empty()
-                    && cfg.engine_env.is_empty(),
+                    && cfg.engine_env.is_empty()
+                    && cfg.hf_publish.is_none()),
                 "Hugging Face downloads require a dedicated worker"
             );
+        }
+        if let Some(publish) = &cfg.hf_publish {
+            publish.validate()?;
+            ensure!(
+                cfg.hf_download.as_ref().is_none_or(|download| download.token_file.as_ref() == Some(&publish.token_file))
+                    && cfg.scratch_access.is_none()
+                    && cfg.hy4_plan.is_none()
+                    && cfg.backend_weight_download_root.is_none(),
+                "Hugging Face jobs must share one per-worker credential store"
+            );
+            if let Some(root) = &publish.scratch_root {
+                operational::private_root(root)?;
+                let cache = cfg.cache_dir();
+                ensure!([&cfg.root, &cache].into_iter()
+                    .chain(cfg.source_roots.iter())
+                    .chain(cfg.source_grants.iter().map(|grant| &grant.path))
+                    .all(|other| !root.starts_with(other) && !other.starts_with(root)),
+                    "Private publication scratch must be outside ordinary source and worker roots");
+            }
+        }
+        if let Some(path) = cfg.hf_token_path() {
+            let parent = path.parent().context("invalid Hugging Face credential path")?;
+            let cache = cfg.cache_dir();
+            let paths = [&cfg.root, &cache].into_iter()
+                .chain(cfg.source_roots.iter())
+                .chain(cfg.source_grants.iter().map(|grant| &grant.path))
+                .chain(cfg.indexed_scratch_root.iter())
+                .chain(cfg.hf_publish.iter().flat_map(|publish| publish.scratch_root.iter()));
+            ensure!(paths.into_iter().all(|root| !parent.starts_with(root) && !root.starts_with(parent)),
+                "Hugging Face credentials must stay outside worker state and source roots");
         }
         if let Some(root) = &cfg.backend_weight_download_root {
             operational::private_root(root)?;
@@ -486,6 +513,54 @@ impl Config {
         }
         Ok((cfg, path))
     }
+
+    fn hf_token_path(&self) -> Option<&Path> {
+        self.hf_publish.as_ref().map(|cfg| cfg.token_file.as_path())
+            .or_else(|| self.hf_download.as_ref()?.token_file.as_deref())
+    }
+}
+
+fn gguf_eligibility(job: Job) -> Result<Value> {
+    let worker = Worker::open()?;
+    ensure!(
+        worker.cfg.hy4_plan.is_none()
+            && worker.cfg.scratch_access.is_none()
+            && worker.cfg.weight_editor_host.is_none()
+            && worker.cfg.pinned_publication.is_none()
+            && job.kind == "inspect"
+            && job.prompt.is_none()
+            && job.options["output_format"] == "gguf"
+            && job.options.get("layer_recipe").is_none()
+            && (1..=3).contains(&job.inputs.len()),
+        "not a direct Library GGUF eligibility check"
+    );
+    for input in &job.inputs {
+        ensure!(
+            input
+                .extra
+                .keys()
+                .all(|key| matches!(key.as_str(), "id" | "name")),
+            "unexpected eligibility input metadata"
+        );
+        ensure!(
+            worker.source(&input.path)?.0 == input.path,
+            "eligibility input is not a direct source"
+        );
+    }
+    let temp = tempfile::tempdir_in(&worker.cfg.root)?;
+    let request = temp.path().join("request.json");
+    fs::write(&request, serde_json::to_vec(&job)?)?;
+    let output = Command::new(&worker.cfg.engine)
+        .arg("--gguf-eligibility")
+        .current_dir(temp.path())
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .envs(&worker.cfg.engine_env)
+        .stdin(File::open(request)?)
+        .stderr(Stdio::null())
+        .output()?;
+    ensure!(output.status.success(), "GGUF eligibility check failed");
+    decode_limited(output.stdout.as_slice(), 2048)
 }
 
 struct Worker {
@@ -715,9 +790,10 @@ impl Worker {
                     && r.action == "start"
                     && r.job.as_ref().is_none_or(|job| !matches!(
                         job.kind.as_str(),
-                        sensitivity::JOB | circuit::JOB | damage::JOB
+                        sensitivity::JOB | circuit::JOB | damage::JOB | qwen4_direction::SCREEN
                     ) && !scratch_eval::private_output(&job.kind)
-                        && !job.inputs.first().is_some_and(indexed_gguf_source))
+                        && !job.inputs.first().is_some_and(|input|
+                            indexed_gguf_source(input) || qwen4_direction::job(&job.kind, &input.kind)))
                     && !r.inputs.values().any(scratch_eval::granted),
                 "job output is not published"
             );
@@ -788,12 +864,12 @@ impl Worker {
         }
     }
 
-    fn indexed_gguf_input(&self, input: &Input) -> Result<Input> {
+    fn indexed_revision_input(&self, input: &Input, pin_field: &str) -> Result<Input> {
         use weight_source::scratch::indexed;
         let id = input.extra["id"]
             .as_str()
             .context("missing indexed scratch ID")?;
-        let pin = input.extra[indexed::GGUF_SOURCE]
+        let pin = input.extra[pin_field]
             .as_str()
             .filter(|sha| is_digest(sha))
             .context("missing indexed scratch SHA-256")?;
@@ -812,7 +888,7 @@ impl Worker {
                 && root.kind == "hf"
                 && root.host == input.host
                 && root.path == input.path,
-            "indexed GGUF source does not match its producer"
+            "indexed scratch source does not match its producer"
         );
         let receipt: indexed::Report = serde_json::from_value(
             row.reply
@@ -842,6 +918,33 @@ impl Worker {
         Ok(resolved)
     }
 
+    fn indexed_gguf_input(&self, input: &Input) -> Result<Input> {
+        self.indexed_revision_input(input, weight_source::scratch::indexed::GGUF_SOURCE)
+    }
+
+    fn qwen4_direction_input(&self, input: &Input, options: &Value) -> Result<Input> {
+        let pin = qwen4_direction::model_sha256(options)?;
+        if input.extra.contains_key(qwen4_direction::SCRATCH_PIN) {
+            ensure!(
+                self.cfg.weight_editor_host.as_ref() == Some(&input.host)
+                    && input.extra[qwen4_direction::SCRATCH_PIN] == pin,
+                "indexed Qwen4 scratch needs the original editor and tree hash"
+            );
+            return self.indexed_revision_input(input, qwen4_direction::SCRATCH_PIN);
+        }
+        ensure!(
+            self.cfg.configured_source_root(&input.path).is_some()
+                && !weight_source::scratch::indexed::private_path(&input.path),
+            "indexed Qwen4 source must be a Library checkpoint under an approved root"
+        );
+        let (path, _) = self.source(&input.path)?;
+        ensure!(!weight_source::scratch::indexed::private_path(&path), "private Qwen4 input needs its indexed producer");
+        let mut resolved = input.clone();
+        resolved.path = path;
+        resolved.extra.insert("sha256".into(), json!(pin));
+        Ok(resolved)
+    }
+
     fn indexed_gguf_output(&self, input: &Input, source: &Input) -> Result<Input> {
         let producer = input.path.strip_prefix(&self.jobs)?.components().next()
             .and_then(|p| p.as_os_str().to_str()).context("missing GGUF producer")?;
@@ -868,6 +971,46 @@ impl Worker {
         resolved.extra.insert("id".into(), input.extra["id"].clone());
         resolved.extra.insert("sha256".into(), a["sha256"].clone());
         Ok(resolved)
+    }
+
+    fn hf_publish_source(&self, input: &Input, spec: &hf_download::PublishSpec) -> Result<PathBuf> {
+        if let Some(producer) = &spec.producer {
+            if input.kind == "hf" {
+                ensure!(input.extra["id"] == *producer, "HF scratch producer changed");
+                let mut pinned = input.clone();
+                pinned.extra.insert(weight_source::scratch::indexed::GGUF_SOURCE.into(), json!(spec.source_sha256));
+                return Ok(self.indexed_gguf_input(&pinned)?.path);
+            }
+            ensure!(input.kind == "gguf", "invalid scratch publication kind");
+            let row = self.require(producer)?;
+            let a = row.reply.result.as_ref().context("missing private GGUF receipt")?;
+            let root = row.job.as_ref().filter(|job| job.kind == "convert")
+                .and_then(|job| job.inputs.first()).context("missing private GGUF source")?;
+            let path = self.directory(producer)?.join("work/converted.gguf");
+            ensure!(row.reply.state == "succeeded" && !row.cancel && row.action == "start"
+                && root.extra["id"] == input.extra["id"] && indexed_gguf_source(root)
+                && a["file_verification"]["status"] == "passed"
+                && a["artifact"]["kind"] == "gguf" && a["artifact"]["path"].as_str().map(Path::new) == Some(&path)
+                && a["artifact"]["sha256"] == spec.source_sha256,
+                "private GGUF receipt does not match the selected revision and hash");
+            cache::no_symlink_open(&path, libc::O_RDONLY)?;
+            return Ok(path);
+        }
+        let scratch_root = self.cfg.hf_publish.as_ref().and_then(|cfg| cfg.scratch_root.as_ref())
+            .filter(|root| input.path.starts_with(root));
+        let Some(scratch_root) = scratch_root else {
+            return Ok(self.source(&input.path)?.0);
+        };
+        let id = input.extra["id"].as_str().context("missing scratch ID")?;
+        token(id)?;
+        let name = match input.kind.as_str() {
+            "gguf" => "model.gguf",
+            "safetensors" => weight_source::scratch::MODEL,
+            _ => bail!("invalid local scratch publication kind"),
+        };
+        ensure!(input.path == scratch_root.join(id).join(name), "invalid local scratch publication path");
+        cache::no_symlink_open(&input.path, libc::O_RDONLY)?;
+        Ok(input.path.clone())
     }
 
     fn hgn_source(&self, input: &Input, producer: Option<&str>, hash: &str) -> Result<PathBuf> {
@@ -1145,6 +1288,77 @@ impl Worker {
             absolute(&input.path)?;
         }
         let indexed_gguf = job.inputs.first().is_some_and(indexed_gguf_source);
+        let offline_eval = runtime_eval::requested(&job.kind, &job.options);
+        if offline_eval {
+            let valid = action == "start"
+                && runtime_eval::Options::parse(&job.kind, &job.options, job.prompt.as_deref())
+                    .is_ok()
+                && job.inputs.len() == 1
+                && runtime_eval::capability(&job.inputs[0].kind).is_some()
+                && self.cfg.pinned_publication.is_none();
+            if !valid {
+                return self.record_prepare(
+                    id,
+                    action,
+                    job,
+                    Reply::error(
+                        "Offline inference requires one direct model and the pinned CPU runner",
+                    ),
+                );
+            }
+            if let Err(reason) = runtime_eval::configured(&job.inputs[0].kind, &self.cfg.engine_env)
+            {
+                return self.record_prepare(id, action, job, Reply::error(reason.to_string()));
+            }
+        }
+        if matches!(job.kind.as_str(), gguf_quality::JOB | gguf_quality::STAGE) {
+            let configured = action == "start"
+                && job.prompt.is_none()
+                && self.cfg.pinned_publication.is_none()
+                && [gguf_quality::TOOL, gguf_quality::CORPUS]
+                    .iter()
+                    .all(|key| {
+                        self.cfg
+                            .engine_env
+                            .get(*key)
+                            .is_some_and(|path| Path::new(path).is_absolute())
+                    })
+                && [gguf_quality::TOOL_PIN, gguf_quality::CORPUS_PIN]
+                    .iter()
+                    .all(|key| {
+                        self.cfg
+                            .engine_env
+                            .get(*key)
+                            .is_some_and(|pin| is_digest(pin))
+                    });
+            let valid = if job.kind == gguf_quality::JOB {
+                gguf_quality::Options::parse(&job.options).is_ok()
+                    && job.inputs.len() == 2
+                    && job.inputs.iter().all(|i| i.kind == "gguf")
+                    && job.inputs[0].host == job.inputs[1].host
+            } else {
+                gguf_quality::Gate::parse(&job.options).is_ok()
+                    && job.inputs.get(1).is_some_and(|i| i.kind == "gguf")
+            };
+            if !configured || !valid {
+                return self.record_prepare(
+                    id,
+                    action,
+                    job,
+                    Reply::error(
+                        "GGUF quality requires pinned inputs, an offline tool and a pinned corpus",
+                    ),
+                );
+            }
+            if let Err(reason) = runtime_eval::system_libraries(&self.cfg.engine_env) {
+                return self.record_prepare(
+                    id,
+                    action,
+                    job,
+                    Reply::error(format!("GGUF quality is unavailable: {reason}")),
+                );
+            }
+        }
         if job.kind == imatrix::JOB {
             ensure!(
                 action == "start"
@@ -1168,7 +1382,13 @@ impl Worker {
             );
             imatrix::Options::parse(&job.options)?;
         }
-        if indexed_gguf {
+        if indexed_gguf && offline_eval {
+            ensure!(
+                self.cfg.weight_editor_host.is_some() && job.inputs[0].kind == "hf",
+                "indexed HF inference requires the configured editor"
+            );
+            self.indexed_gguf_input(&job.inputs[0])?;
+        } else if indexed_gguf {
             ensure!(
                 self.cfg.weight_editor_host.is_some()
                     && self
@@ -1176,21 +1396,35 @@ impl Worker {
                         .engine_env
                         .contains_key("BREWERY_QWEN4_QUANTIZER_SHA256")
                     && self.cfg.pinned_publication.is_none()
-                    && job.options["output_format"] == "gguf"
+                    && (job.options["output_format"] == "gguf" || job.kind == gguf_quality::STAGE)
                     && job.options.get("layer_recipe").is_none()
                     && job.options.get("imatrix").is_none()
-                    && matches!(job.kind.as_str(), "inspect" | "plan" | "convert" | "verify")
-                    && job.inputs.len() == 1 + usize::from(job.kind == "verify")
-                    && (job.kind != "verify" || job.inputs[1].kind == "gguf"),
+                    && matches!(
+                        job.kind.as_str(),
+                        "inspect" | "plan" | "convert" | "verify" | gguf_quality::STAGE
+                    )
+                    && job.inputs.len()
+                        == 1 + usize::from(matches!(
+                            job.kind.as_str(),
+                            "verify" | gguf_quality::STAGE
+                        ))
+                    && (job.inputs.len() == 1 || job.inputs[1].kind == "gguf"),
                 "indexed scratch GGUF requires the configured direct editor"
             );
             self.indexed_gguf_input(&job.inputs[0])?;
         }
         if let Some(host) = &self.cfg.weight_editor_host {
+            let indexed_publish = job.kind == hf_download::PUBLISH
+                && self.cfg.hf_publish.is_some()
+                && matches!(job.inputs.as_slice(), [input] if matches!(input.kind.as_str(), "hf" | "gguf"))
+                && hf_download::PublishSpec::parse(&job.options)
+                    .is_ok_and(|spec| spec.producer.is_some());
             ensure!(
                 action == "start"
-                    && job.prompt.is_none()
+                    && (job.prompt.is_none() || indexed_gguf && offline_eval)
                     && (indexed_gguf
+                        || indexed_publish
+                        || job.inputs.first().is_some_and(|i| qwen4_direction::job(&job.kind, &i.kind))
                         || matches!(
                             job.kind.as_str(),
                             "weight_inspect"
@@ -1457,6 +1691,30 @@ impl Worker {
                 Reply::error("unsupported backend weight job"),
             );
         }
+        if job.kind == hf_download::REGISTER {
+            let reply = if self.cfg.hf_download.as_ref().is_some_and(|config| config.allow_other_jobs)
+                && action == "start" && job.prompt.is_none()
+                && matches!(job.inputs.as_slice(), [input] if input.kind == "hf")
+                && hf_download::Spec::registration(&job.options).is_ok()
+            {
+                Reply::new("queued", "waiting for snapshot verification")
+            } else {
+                Reply::error("Hugging Face registration requires a configured worker, one HF input and a full commit")
+            };
+            return self.record_prepare(id, action, job, reply);
+        }
+        if job.kind == hf_download::PUBLISH {
+            let reply = if self.cfg.hf_publish.is_some()
+                && action == "start" && job.prompt.is_none()
+                && matches!(job.inputs.as_slice(), [input] if matches!(input.kind.as_str(), "hf" | "safetensors" | "gguf"))
+                && hf_download::PublishSpec::parse(&job.options).is_ok()
+            {
+                Reply::new("queued", "waiting to publish to Hugging Face")
+            } else {
+                Reply::error("Hugging Face publication needs an enabled worker, one artifact, and verified admission")
+            };
+            return self.record_prepare(id, action, job, reply);
+        }
         if job.kind == "hf_download" {
             let reply = if self.cfg.hf_download.is_none() {
                 Reply::error("Hugging Face downloads are not configured on this worker")
@@ -1469,7 +1727,7 @@ impl Worker {
             };
             return self.record_prepare(id, action, job, reply);
         }
-        if self.cfg.hf_download.is_some() {
+        if self.cfg.hf_download.as_ref().is_some_and(|config| !config.allow_other_jobs) {
             return self.record_prepare(
                 id,
                 action,
@@ -1477,7 +1735,26 @@ impl Worker {
                 Reply::error("This worker only runs Hugging Face download jobs"),
             );
         }
-        if job.kind == behavior_direction::JOB {
+        if job.inputs.first().is_some_and(|i| qwen4_direction::job(&job.kind, &i.kind)) {
+            let cache = self.cfg.engine_env.get(scratch_eval::registered::CACHE)
+                .map(Path::new).context("registered contrast cache is not configured")?;
+            let cache_md = fs::symlink_metadata(cache)?;
+            ensure!(
+                action == "start" && job.inputs.len() == 1 && job.prompt.is_none()
+                    && self.cfg.engine_env.get(qwen4_direction::RUNTIME_ENV).is_some_and(|p| Path::new(p).is_absolute())
+                    && cache.is_absolute() && cache.canonicalize()? == cache
+                    && cache_md.is_dir() && cache_md.uid() == unsafe { libc::geteuid() }
+                    && cache_md.mode() & 0o077 == 0
+                    && !self.cfg.source_roots.iter().any(|p| cache.starts_with(p)),
+                "Qwen4 directions need a direct source, pinned CPU runtime and private registered cache"
+            );
+            if job.kind == behavior_direction::JOB {
+                behavior_direction::Request::parse(&job.options)?.check_input_kind("hf")?;
+            } else {
+                qwen4_direction::Screen::parse(&job.options)?;
+            }
+            self.qwen4_direction_input(&job.inputs[0], &job.options)?;
+        } else if job.kind == behavior_direction::JOB {
             let absolute = |key| {
                 self.cfg
                     .engine_env
@@ -2053,6 +2330,38 @@ impl Worker {
             .clone();
         ensure!(input.kind == original.kind, "resolved input kind changed");
         let job = r.job.as_ref().unwrap();
+        if qwen4_direction::job(&job.kind, &original.kind) {
+            ensure!(
+                index == 0 && r.action == "start" && provided.is_none()
+                    && to_value(&input)? == to_value(&original)?,
+                "Qwen4 directions require an unchanged direct input"
+            );
+            let resolved = self.qwen4_direction_input(&original, &job.options)?;
+            r.inputs.insert(index, resolved);
+            self.put(id, &r)?;
+            return Ok(to_value(original)?);
+        }
+        if job.kind == hf_download::REGISTER {
+            ensure!(
+                index == 0 && provided.is_none() && r.action == "start"
+                    && to_value(&input)? == to_value(&original)?
+                    && self.source(&input.path).is_ok(),
+                "registration requires an unchanged, authorized direct input"
+            );
+            r.inputs.insert(index, original.clone());
+            self.put(id, &r)?;
+            return Ok(to_value(original)?);
+        }
+        if job.kind == hf_download::PUBLISH {
+            ensure!(index == 0 && provided.is_none() && r.action == "start"
+                && to_value(&input)? == to_value(&original)?,
+                "publication requires an unchanged direct input");
+            let spec = hf_download::PublishSpec::parse(&job.options)?;
+            input.path = self.hf_publish_source(&input, &spec)?;
+            r.inputs.insert(index, input);
+            self.put(id, &r)?;
+            return Ok(to_value(original)?);
+        }
         if job.inputs.first().is_some_and(indexed_gguf_source) {
             ensure!(
                 provided.is_none()
@@ -2121,6 +2430,25 @@ impl Worker {
                     .is_some_and(|access| access.job_id == id && access.permits(&r.action, job)),
             "Scratch access does not match the job"
         );
+        if index == 0 && heretic::indexed(&job.kind, &input.kind) {
+            let options = heretic::Options::parse(&job.kind, &job.options)?;
+            ensure!(
+                provided.is_none()
+                    && r.action == "start"
+                    && to_value(&input)? == to_value(&original)?
+                    && scratch_pin == Some(options.base_sha256.as_str()),
+                "indexed Heretic requires a pinned direct input"
+            );
+            cache::no_symlink_open(&input.path, libc::O_PATH)?;
+            input.extra.clear();
+            input
+                .extra
+                .insert("sha256".into(), json!(options.base_sha256));
+            input.extra.insert(scratch_eval::GRANT.into(), json!(true));
+            r.inputs.insert(index, input.clone());
+            self.put(id, &r)?;
+            return Ok(to_value(input)?);
+        }
         if let Some(plan) = &self.cfg.hy4_plan {
             ensure!(
                 plan.validate(&r.action, job)
@@ -2830,6 +3158,53 @@ impl Worker {
         };
         let state = self.state_lock()?;
         match request {
+            Rpc::HfToken(request) => {
+                use hf_download::TokenRequest::*;
+                let path = self
+                    .cfg
+                    .hf_token_path()
+                    .context("Hugging Face settings are unavailable")?;
+                let private = private_file::PrivateFile::open(path)
+                    .map_err(|_| anyhow::anyhow!("Hugging Face token storage unavailable"))?;
+                if matches!(request, Slot) {
+                    return Ok(json!(private.slot_id().map_err(|_| anyhow::anyhow!(
+                        "Hugging Face token storage unavailable"
+                    ))?));
+                }
+                if !matches!(request, Status | Generation) {
+                    for entry in fs::read_dir(&self.jobs)? {
+                        let entry = entry?;
+                        if let Some(id) = entry.file_name().to_str().filter(|id| token(id).is_ok())
+                            && self.get(id)?.is_some_and(|r| {
+                                matches!(r.reply.state.as_str(), "queued" | "running")
+                            })
+                        {
+                            bail!("worker has queued or running jobs");
+                        }
+                    }
+                }
+                let result = match request {
+                    Status => private.configured(),
+                    Set { token } => {
+                        ensure!(
+                            hf_download::valid_token(&token),
+                            "invalid Hugging Face token format"
+                        );
+                        private.change(Some(&token))
+                    }
+                    Remove { generation } => {
+                        ensure!(is_digest(&generation), "invalid credential generation");
+                        private.remove_generation(&generation)
+                    }
+                    Generation => return Ok(json!(private.generation().map_err(|_| {
+                        anyhow::anyhow!("Hugging Face token storage unavailable")
+                    })?)),
+                    Slot => unreachable!(),
+                };
+                Ok(json!(result.map_err(|_| anyhow::anyhow!(
+                    "Hugging Face token storage unavailable"
+                ))?))
+            }
             Rpc::Prepare { id, action, job } => Ok(to_value(self.prepare(&id, action, job)?)?),
             Rpc::Status { .. } => unreachable!(),
             Rpc::Cancel { id } => Ok(to_value(self.cancel(&id)?)?),
@@ -2956,7 +3331,9 @@ impl Worker {
             | Rpc::SuggestPaths(_)
             | Rpc::TraceRead { .. }
             | Rpc::Stat(_)
+            | Rpc::GgufEligibility(_)
             | Rpc::DirectionModel(_)
+            | Rpc::OfflineInferenceProbe { .. }
             | Rpc::QsaProbe
             | Rpc::DescribeProgress { .. }
             | Rpc::StageProgress { .. } => unreachable!(),
@@ -2966,6 +3343,89 @@ impl Worker {
 
 mod process;
 mod report;
+
+fn offline_inference_probe(kind: &str, timeout_secs: Option<u64>) -> Result<Value> {
+    let pin = match kind {
+        "gguf" => runtime_eval::LLAMA_PIN,
+        "hf" => runtime_eval::HF_RECORDS_PIN,
+        "quality" => gguf_quality::TOOL_PIN,
+        _ => bail!("invalid offline runtime kind"),
+    };
+    let worker = Worker::open()?;
+    let cfg = &worker.cfg;
+    let work = tempfile::Builder::new()
+        .prefix(".offline-probe-")
+        .tempdir_in(&cfg.root)?;
+    let mut command = Command::new(&cfg.engine);
+    command
+        .current_dir(work.path())
+        .env_clear()
+        .envs(&cfg.engine_env)
+        .env(
+            "BREWERY_CONVERTER_DISK_RESERVE_BYTES",
+            worker.disk_floor(None).to_string(),
+        )
+        .args(["--offline-inference-probe", kind])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    // The transport can time out before the worker's engine responds.
+    // Do not leave the engine running if this RPC is killed.
+    let parent = std::process::id() as libc::pid_t;
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() != parent {
+                return Err(std::io::Error::other("offline runtime probe parent exited"));
+            }
+            Ok(())
+        });
+    }
+    let timeout = timeout_secs.unwrap_or(if kind == "hf" { 120 } else { 30 });
+    ensure!(
+        (1..=if kind == "hf" { 600 } else { 30 }).contains(&timeout),
+        "invalid offline runtime probe timeout"
+    );
+    let mut out = tempfile::tempfile_in(work.path())?;
+    let mut child = command.stdout(out.try_clone()?).spawn()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            ensure!(status.success(), "offline runtime probe failed");
+            use std::io::Seek;
+            out.rewind()?;
+            let mut reply: Value = decode_limited(out, 4096)?;
+            let object = reply
+                .as_object_mut()
+                .context("invalid offline runtime probe reply")?;
+            // The configured pin is independent of the engine's receipt.
+            // Never accept an expected pin supplied by the engine.
+            object.remove("expected_sha256");
+            if object.get("ready") == Some(&Value::Bool(true))
+                && let Some(expected) = cfg.engine_env.get(pin).filter(|s| is_digest(s))
+            {
+                object.insert("expected_sha256".into(), json!(expected));
+            }
+            return Ok(reply);
+        }
+        if out.metadata()?.len() > 4096 {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("offline runtime probe output exceeded its limit");
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(json!({"ready":false,"reason":if kind == "hf" {
+                format!("HF runtime probe timed out after {timeout} s")
+            } else {
+                "Pinned offline runtime probe timed out".into()
+            }}));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
 
 fn main() {
     unsafe {
@@ -2977,6 +3437,7 @@ fn main() {
             [op] if op == "rpc" => {
                 let request = decode(std::io::stdin().lock())?;
                 let value = match request {
+                    Rpc::OfflineInferenceProbe { kind, timeout_secs } => offline_inference_probe(&kind, timeout_secs)?,
                     // Do not initialize or lock worker state for this read-only RPC.
                     Rpc::QsaProbe => {
                         let (cfg, _) = Config::load()?;
@@ -3013,6 +3474,7 @@ fn main() {
                             .context("worker path check timed out")?;
                         to_value(reply)?
                     }
+                    Rpc::GgufEligibility(job) => gguf_eligibility(job)?,
                     Rpc::DirectionModel(request) => {
                         let worker = Worker::open()?;
                         let inspected = (|| -> Result<_> {

@@ -82,6 +82,9 @@ pub fn engine(base: &Path, since: u64) -> Option<ProgressDetail> {
             | "hf_download_resolve"
             | "hf_download_transfer"
             | "hf_download_verify"
+            | "hf_publish_stage"
+            | "hf_publish_upload"
+            | "hf_publish_verify"
             | "qsa_training"
     )
     .then_some(detail)
@@ -208,6 +211,9 @@ pub fn apply(reply: &mut Reply, detail: ProgressDetail) {
         "locate_edit" => "Computing locate-then-edit factors",
         "hf_download_transfer" => "Downloading complete files",
         "hf_download_verify" => "Checking download checksums",
+        "hf_publish_stage" => "Preparing and checking publication files",
+        "hf_publish_upload" => "Sending files to Hugging Face",
+        "hf_publish_verify" => "Checking published files at the pinned commit",
         "hy4_encode_gate" => "Encoding Hy4 gate",
         "hy4_copy_spans" => "Writing Hy4 artifact",
         "hy4_verify_readback" => "Verifying Hy4 readback and checksums",

@@ -149,7 +149,7 @@ impl Source {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Spec {
+struct Spec {
     pub name: String,
     positive: Source,
     negative: Source,
@@ -180,28 +180,98 @@ impl Spec {
     }
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct LocalContrast {
+    name: String,
+    contrast_only: ContrastOnly,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ContrastOnly {
+    tune_sha256: String,
+    sources: ContrastSources,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ContrastSources {
+    fit_positive: ContrastSource,
+    fit_negative: ContrastSource,
+    screen_positive: ContrastSource,
+    screen_negative: ContrastSource,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ContrastSource {
+    sha256: String,
+    rows: usize,
+}
+
+impl LocalContrast {
+    fn validate(&self) -> Result<(), ApiError> {
+        let sources = &self.contrast_only.sources;
+        let all = [&sources.fit_positive, &sources.fit_negative, &sources.screen_positive, &sources.screen_negative];
+        if !name_valid(&self.name) || !is_digest(&self.contrast_only.tune_sha256)
+            || all.iter().any(|s| !is_digest(&s.sha256) || !(2..=512).contains(&s.rows))
+            || all.iter().enumerate().any(|(i, s)| all[..i].iter().any(|t| s.sha256 == t.sha256))
+            || sources.fit_positive.rows != sources.fit_negative.rows
+            || sources.screen_positive.rows != sources.screen_negative.rows
+            || sources.fit_positive.rows + sources.screen_positive.rows > brewery_worker::behavior_direction::MAX_REGISTERED_ROWS
+        {
+            return Err(ApiError::bad("invalid local contrast pin, source hashes or split counts"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum Registration {
+    Marker(Spec),
+    Contrast(LocalContrast),
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Record {
-    pub spec: Spec,
+    spec: Registration,
     operator: String,
     registered_at_ms: u64,
 }
 
 impl Record {
-    pub fn resolve(&self, request: &Request) -> Config {
-        Config {
-            name: self.spec.name.clone(),
-            partition: request.partition,
-            sha256: self.spec.pins.get(request.partition).clone(),
-            size_per_side: *self.spec.sizes.get(request.partition),
-            classifier: self.spec.classifier.clone(),
+    pub(crate) fn name(&self) -> &str {
+        match &self.spec {
+            Registration::Marker(spec) => &spec.name,
+            Registration::Contrast(spec) => &spec.name,
         }
     }
 
+    pub fn resolve(&self, request: &Request) -> Option<Config> {
+        let Registration::Marker(spec) = &self.spec else { return None; };
+        Some(Config {
+            name: spec.name.clone(),
+            partition: request.partition,
+            sha256: spec.pins.get(request.partition).clone(),
+            size_per_side: *spec.sizes.get(request.partition),
+            classifier: spec.classifier.clone(),
+        })
+    }
+
     pub(crate) fn summary(self) -> Summary {
+        let (name, sizes, contrast_only) = match self.spec {
+            Registration::Marker(s) => (s.name, s.sizes, None),
+            Registration::Contrast(s) => {
+                let sources = s.contrast_only.sources;
+                (s.name, Pair { tune: sources.fit_positive.rows + sources.screen_positive.rows, final_gate: 0 }, Some(true))
+            }
+        };
         Summary {
-            name: self.spec.name,
-            sizes: self.spec.sizes,
+            name,
+            sizes,
+            contrast_only,
             operator: self.operator,
             registered_at_ms: self.registered_at_ms,
         }
@@ -212,6 +282,8 @@ impl Record {
 pub(crate) struct Summary {
     name: String,
     sizes: Pair<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    contrast_only: Option<bool>,
     operator: String,
     registered_at_ms: u64,
 }
@@ -219,6 +291,7 @@ pub(crate) struct Summary {
 #[derive(Serialize)]
 struct List {
     sets: Vec<Summary>,
+    generation_sets: &'static [brewery_worker::runtime_eval::Set],
 }
 
 pub fn router() -> Router<Arc<App>> {
@@ -238,6 +311,9 @@ pub(crate) fn resolve_registered_pin(
     let Some(registered) = options.get("registered").cloned() else {
         return Ok(options);
     };
+    if !registered.as_object().is_some_and(|r| r.keys().all(|k| matches!(k.as_str(), "name" | "sha256"))) {
+        return Err("registered contrast requires its name and optional matching digest".into());
+    }
     let name = registered
         .get("name")
         .and_then(serde_json::Value::as_str)
@@ -252,16 +328,23 @@ pub(crate) fn resolve_registered_pin(
         .evaluation_set(&name)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "unknown registered evaluation set".to_string())?;
-    let config = record.resolve(&Request {
-        name: name.clone(),
-        partition: Partition::Tune,
-    });
-    if !submitted.is_empty() && submitted != config.sha256 {
+    let (pin, splits) = match record.spec {
+        Registration::Marker(spec) => (spec.pins.tune, None),
+        Registration::Contrast(spec) => {
+            let c = spec.contrast_only;
+            (c.tune_sha256, Some(brewery_worker::behavior_direction::SplitCounts {
+                train: c.sources.fit_positive.rows,
+                held_out: c.sources.screen_positive.rows,
+            }))
+        }
+    };
+    if !submitted.is_empty() && submitted != pin {
         return Err("registered contrast digest does not match the stored set".into());
     }
     options.insert(
         "registered".into(),
-        serde_json::json!({"name": name, "sha256": config.sha256}),
+        serde_json::to_value(brewery_worker::behavior_direction::Registered { name, sha256: pin, splits })
+            .map_err(|e| e.to_string())?,
     );
     Ok(options)
 }
@@ -270,13 +353,14 @@ async fn list(State(app): State<Arc<App>>) -> Result<Json<List>, ApiError> {
     let store = app.store.lock().map_err(ApiError::storage)?;
     Ok(Json(List {
         sets: store.evaluation_sets().map_err(ApiError::storage)?,
+        generation_sets: brewery_worker::runtime_eval::SETS,
     }))
 }
 
 async fn register(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
-    body: Result<Json<Spec>, JsonRejection>,
+    body: Result<Json<Registration>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Summary>), ApiError> {
     let Some(operator) = app
         .evaluation_operator
@@ -289,7 +373,10 @@ async fn register(
         ));
     };
     let Json(spec) = body.map_err(|_| ApiError::bad("invalid evaluation set registration"))?;
-    spec.validate()?;
+    match &spec {
+        Registration::Marker(spec) => spec.validate()?,
+        Registration::Contrast(spec) => spec.validate()?,
+    }
     let row = Record {
         spec,
         operator: operator.into(),

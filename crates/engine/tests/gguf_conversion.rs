@@ -37,6 +37,166 @@ fn private_quantizer(root: &Path) -> std::path::PathBuf {
 }
 
 #[test]
+fn eligible_hf_exports_accept_registered_imatrices() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let work = root.join("work");
+    let hf = root.join("snapshot");
+    let qwen4 = root.join("qwen4");
+    let weights = root.join("model.safetensors");
+    let matrix = root.join("imatrix.data");
+    let exporter = root.join("exporter");
+    fs::create_dir(&work).unwrap();
+    fs::create_dir(&hf).unwrap();
+    fs::create_dir(&qwen4).unwrap();
+    fs::write(&weights, b"weights").unwrap();
+    let write_gguf = |path: &Path, is_matrix: bool, width: u64| {
+        fn string(out: &mut Vec<u8>, value: &str) {
+            out.extend((value.len() as u64).to_le_bytes());
+            out.extend(value.as_bytes());
+        }
+        let tensors = if is_matrix {
+            vec![
+                ("blk.0.attn_q.weight.in_sum2", vec![width]),
+                ("blk.0.attn_q.weight.counts", vec![1]),
+            ]
+        } else {
+            vec![("blk.0.attn_q.weight", vec![256, 256])]
+        };
+        let mut out = b"GGUF".to_vec();
+        out.extend(3u32.to_le_bytes());
+        out.extend((tensors.len() as u64).to_le_bytes());
+        out.extend(1u64.to_le_bytes());
+        string(
+            &mut out,
+            if is_matrix {
+                "general.type"
+            } else {
+                "general.architecture"
+            },
+        );
+        out.extend(8u32.to_le_bytes());
+        string(&mut out, if is_matrix { "imatrix" } else { "qwen2" });
+        let mut payload = 0u64;
+        for (name, shape) in tensors {
+            string(&mut out, name);
+            out.extend((shape.len() as u32).to_le_bytes());
+            for dim in &shape {
+                out.extend(dim.to_le_bytes());
+            }
+            out.extend(0u32.to_le_bytes());
+            out.extend(payload.to_le_bytes());
+            payload += (4 * shape.iter().product::<u64>()).next_multiple_of(32);
+        }
+        out.resize(out.len().next_multiple_of(32) + payload as usize, 0);
+        fs::write(path, out).unwrap();
+    };
+    write_gguf(&root.join("reference.gguf"), false, 256);
+    write_gguf(&matrix, true, 256);
+    fs::write(
+        &exporter,
+        r#"#!/bin/sh
+set -eu
+action=$1
+case "$3" in
+  *.safetensors) arch=GPT2LMHeadModel; format=safetensors ;;
+  */qwen4) arch=Qwen4MoeForConditionalGeneration; format=hf ;;
+  *) arch=Qwen2ForCausalLM; format=hf ;;
+esac
+if [ "$action" = export ]; then
+    while [ "$1" != --output ]; do shift; done
+    mkdir -p "$2"
+    cp "$(dirname "$0")/reference.gguf" "$2/model.gguf"
+fi
+printf '{"source_format":"%s","export_supported":true,"architecture":"%s","llama_cpp_commit":"72a780e6a6b5e64aee96379f67765760003d7948","expected_gguf_tensors":{"blk.0.attn_q.weight":[256,256]}}\n' "$format" "$arch"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&exporter, fs::Permissions::from_mode(0o700)).unwrap();
+    let quantizer = private_quantizer(root);
+    fs::write(&quantizer, "#!/bin/sh\nprintf '%s\\n' '[1/1] blk.0.attn_q.weight - [256, 256], type = f32, size = 1 -> 1 (iq2_xxs)'\n").unwrap();
+    let probe = |mut inputs: Vec<Value>, preset: &str, with_matrix: bool| {
+        let matrix_index = with_matrix.then(|| {
+            let index = inputs.len();
+            inputs.push(json!({"kind":"imatrix","host":"fixture","path":matrix}));
+            index
+        });
+        let mut child = Command::new(env!("CARGO_BIN_EXE_brewery-engine"))
+            .arg("--gguf-eligibility")
+            .env("BREWERY_GGUF_HF_EXPORTER", &exporter)
+            .env("BREWERY_GGUF_QUANTIZER", &quantizer)
+            .env_remove("BREWERY_EXPECTED_SOURCE_SHA256")
+            .current_dir(&work)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        write!(
+            child.stdin.take().unwrap(),
+            "{}",
+            json!({"kind":"inspect","inputs":inputs,"options":{
+                "output_format":"gguf","gguf_type":preset,"imatrix":matrix_index
+            }})
+        )
+        .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    for inputs in [
+        vec![json!({"kind":"hf","host":"fixture","path":hf})],
+        vec![
+            json!({"kind":"safetensors","host":"fixture","path":weights}),
+            json!({"kind":"assets","host":"fixture","path":hf}),
+        ],
+    ] {
+        assert_eq!(
+            probe(inputs.clone(), "IQ2_XXS", true),
+            json!({"eligible":true})
+        );
+        for (preset, with_matrix, reason) in [
+            ("IQ2_XXS", false, "requires a registered imatrix"),
+            ("TQ2_0", true, "ternary"),
+        ] {
+            let denied = probe(inputs.clone(), preset, with_matrix);
+            assert_eq!(denied["eligible"], false, "{denied}");
+            assert!(
+                denied["reason"].as_str().unwrap().contains(reason),
+                "{denied}"
+            );
+        }
+    }
+    let qwen4 = vec![json!({"kind":"hf","host":"fixture","path":qwen4})];
+    assert_eq!(
+        probe(qwen4.clone(), "Q4_K_M", false),
+        json!({"eligible":true})
+    );
+    let denied = probe(qwen4, "Q4_K_M", true);
+    assert_eq!(denied["eligible"], false, "{denied}");
+    assert!(
+        denied["reason"]
+            .as_str()
+            .unwrap()
+            .contains("without overrides or imatrix"),
+        "{denied}"
+    );
+    write_gguf(&matrix, true, 128);
+    let denied = probe(
+        vec![json!({"kind":"hf","host":"fixture","path":hf})],
+        "IQ2_XXS",
+        true,
+    );
+    assert_eq!(denied["eligible"], false, "{denied}");
+    assert!(
+        denied["reason"]
+            .as_str()
+            .unwrap()
+            .contains("missing imatrix coverage"),
+        "{denied}"
+    );
+}
+
+#[test]
 fn gguf_route_requires_a_dedicated_quantizer_before_reading_the_model() {
     let tmp = tempfile::tempdir().unwrap();
     let source = tmp.path().join("source.gguf");

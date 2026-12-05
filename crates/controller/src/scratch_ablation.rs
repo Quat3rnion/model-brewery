@@ -19,6 +19,8 @@ pub(super) struct Evidence {
     pub(super) direction_import: Option<crate::directions::import::Provenance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) hgn: Option<super::hgn_edit::Evidence>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    include_embeddings: bool,
     #[serde(flatten)]
     pub(super) settings: ablation::Settings,
 }
@@ -89,20 +91,22 @@ impl Request {
             source_gguf_sha256: None,
             direction_import,
             hgn: Some(hgn),
+            include_embeddings: false,
             settings,
         }
     }
 
     pub(super) fn indexed_evidence(
         self,
-        direction_import: crate::directions::import::Provenance,
+        direction_import: Option<crate::directions::import::Provenance>,
     ) -> Evidence {
         let settings = self.settings();
         Evidence {
             direction: self.direction,
             source_gguf_sha256: None,
-            direction_import: Some(direction_import),
+            direction_import,
             hgn: None,
+            include_embeddings: self.include_embeddings,
             settings,
         }
     }
@@ -183,6 +187,7 @@ pub(super) fn apply(app: &App, id: String, req: Request, key: Option<&Submission
         },
         direction_import,
         hgn: None,
+        include_embeddings: false,
         settings,
     };
     build_special(

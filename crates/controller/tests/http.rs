@@ -56,6 +56,8 @@ use std::{
 
 #[path = "support/conversions.rs"]
 mod conversions;
+#[path = "support/quality.rs"]
+mod quality;
 
 #[path = "support/eligibility.rs"]
 mod eligibility;
@@ -65,6 +67,19 @@ mod exl3_layer;
 
 #[path = "support/qsa.rs"]
 mod qsa;
+
+#[test]
+fn release_activation_status_is_read_only_over_http_and_mcp() {
+    let mut app = Fixture::new();
+    app.launch();
+    let status = app.json("GET", "/api/releases/activation", None, 200);
+    assert_eq!(status, json!({"state":"disabled"}));
+    assert_eq!(
+        mcp::call(&app, "get_release_activation", json!({}))["result"]["structuredContent"],
+        status
+    );
+    app.json("POST", "/api/releases/activation", Some(json!({})), 405);
+}
 
 struct Fixture {
     root: tempfile::TempDir,
@@ -102,6 +117,10 @@ impl Fixture {
     }
 
     fn launch_with(&mut self, env: &[(&str, PathBuf)]) {
+        self.launch_with_timeout(env, Duration::from_secs(7));
+    }
+
+    fn launch_with_timeout(&mut self, env: &[(&str, PathBuf)], startup: Duration) {
         let log_path = self.path("server.log");
         let log = fs::OpenOptions::new()
             .create(true)
@@ -109,7 +128,7 @@ impl Fixture {
             .truncate(true)
             .open(&log_path)
             .unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_brewery"))
+        let child = Command::new(env!("CARGO_BIN_EXE_brewery"))
             .env("BREWERY_LISTEN", "127.0.0.1:0")
             .env("BREWERY_DATA", self.path("state"))
             .env("BREWERY_DISPATCH", self.path("dispatch"))
@@ -120,9 +139,10 @@ impl Fixture {
             .stdout(Stdio::from(log))
             .spawn()
             .unwrap();
-        self.addr = Some(wait_for(|| {
+        self.child = Some(child);
+        self.addr = Some(wait_for_timeout(startup, || {
             assert!(
-                child.try_wait().unwrap().is_none(),
+                self.child.as_mut().unwrap().try_wait().unwrap().is_none(),
                 "controller exited before binding"
             );
             let text = fs::read_to_string(&log_path).unwrap();
@@ -132,7 +152,6 @@ impl Fixture {
                     .ok()
             })
         }));
-        self.child = Some(child);
     }
 
     fn stop(&mut self) {
@@ -290,8 +309,12 @@ impl Drop for Fixture {
     }
 }
 
-fn wait_for<T>(mut f: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(7);
+fn wait_for<T>(f: impl FnMut() -> Option<T>) -> T {
+    wait_for_timeout(Duration::from_secs(7), f)
+}
+
+fn wait_for_timeout<T>(timeout: Duration, mut f: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + timeout;
     loop {
         if let Some(result) = f() {
             return result;

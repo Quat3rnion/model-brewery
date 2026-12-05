@@ -120,6 +120,7 @@ fi
 }
 
 const QWEN_EMBEDDING: &str = "model.language_model.embed_tokens.weight";
+const QWEN_PLE_VALUE: &str = "model.language_model.layers.1.ple.value_proj.weight";
 const QWEN_LINEAR: &str = "model.language_model.layers.0.linear_attn.out_proj.weight";
 const QWEN_FULL: &str = "model.language_model.layers.1.self_attn.o_proj.weight";
 const QWEN_SHARED: [&str; 2] = [
@@ -148,6 +149,7 @@ fn synthetic_qwen_snapshot(snapshot: &Path) -> String {
             "model-00002-of-00002.safetensors",
             vec![
                 (QWEN_EMBEDDING, vec![2, 2]),
+                (QWEN_PLE_VALUE, vec![2, 2]),
                 (QWEN_FULL, vec![2, 2]),
                 (QWEN_SHARED[1], vec![2, 2]),
                 (QWEN_EXPERT[1], vec![2, 2, 2]),
@@ -185,7 +187,7 @@ fn synthetic_qwen_snapshot(snapshot: &Path) -> String {
     }
     fs::write(
         snapshot.join("config.json"),
-        br#"{"model_type":"qwen4_moe","text_config":{"model_type":"qwen4_moe_text","hidden_size":2,"num_hidden_layers":2,"num_experts":2,"layer_types":["linear_attention","full_attention"],"mtp_num_hidden_layers":1}}"#,
+        br#"{"model_type":"qwen4_moe","text_config":{"model_type":"qwen4_moe_text","hidden_size":2,"num_hidden_layers":2,"num_experts":2,"layer_types":["linear_attention","full_attention"],"mtp_num_hidden_layers":1,"ple_layer_ids":[2]}}"#,
     )
     .unwrap();
     fs::write(
@@ -218,6 +220,106 @@ fn fixture_tree_pin(snapshot: &Path) -> String {
         ));
     }
     format!("{:x}", tree.finalize())
+}
+
+#[test]
+fn editor_dispatch_publishes_indexed_scratch_and_its_private_gguf_only_on_own_host() {
+    let rig = Rig::new();
+    let snapshot = rig.src.join("snapshot");
+    let pin = synthetic_qwen_snapshot(&snapshot);
+    let creds = rig.root.join("credentials");
+    fs::create_dir(&creds).unwrap();
+    fs::set_permissions(&creds, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut cfg: Value = serde_json::from_slice(&fs::read(&rig.b).unwrap()).unwrap();
+    cfg["weight_editor_host"] = json!("b");
+    cfg["engine_env"]["BREWERY_QWEN4_QUANTIZER_SHA256"] = json!("1".repeat(64));
+    cfg["hf_publish"] =
+        json!({"python":"/bin/false","token_file":creds.join("token"),"max_bytes":1048576});
+    fs::write(&rig.b, cfg.to_string()).unwrap();
+    let engine = cfg["engine"].as_str().unwrap();
+    // Stub the independent GGUF converter and Hub transaction. The real
+    // dispatcher and worker still prepare, resolve, run, and settle jobs.
+    fs::write(engine, r#"#!/usr/bin/python3
+import hashlib, json, pathlib, sys
+j=json.load(sys.stdin)
+i=j['inputs'][0]
+if j['kind']=='convert':
+    p=pathlib.Path.cwd()/'converted.gguf'
+    p.write_bytes(b'fixture-gguf')
+    print(json.dumps(dict(artifact=dict(kind='gguf',path=str(p),bytes=p.stat().st_size,
+        sha256=hashlib.sha256(p.read_bytes()).hexdigest()), file_verification=dict(status='passed'))))
+elif j['kind']=='publish_hf':
+    p=pathlib.Path(i['path'])
+    if i['kind']=='hf':
+        assert p.name=='brewery-private-hf-scratch' and (p/'model.safetensors.index.json').is_file()
+    else:
+        assert p.read_bytes()==b'fixture-gguf'
+    o=j['options']
+    files=[dict(path='README.md',bytes=1,sha256='a'*64,git_oid='b'*40,lfs_sha256=None),
+           dict(path='weights.gguf' if i['kind']=='gguf' else 'weights.safetensors',
+                bytes=1,sha256='c'*64,git_oid='b'*40,lfs_sha256='c'*64)]
+    print(json.dumps(dict(kind='publish_hf',repo_id=o['repo_id'],model_id=i['id'],
+        source_sha256=o['source_sha256'],commit='1'*40,verified=True,files=files,
+        operator=o['operator'],runtime_check=None,override_reason=o['override_reason'],
+        provenance=None,release_qualified=False)))
+else:
+    sys.exit(2)
+"#).unwrap();
+    fs::set_permissions(engine, fs::Permissions::from_mode(0o700)).unwrap();
+    let source = json!({"id":"library","host":"b","path":snapshot,"kind":"hf"});
+    let mut indexed = source.clone();
+    indexed["id"] = json!("indexed-producer");
+    indexed["indexed_scratch_gguf_source"] = json!(pin);
+    let start = |id: &str, body: Value| {
+        let response = rig.dispatch("start", id, Some(&body));
+        assert_ne!(response["state"], "failed", "{response}");
+        rig.wait(id, "succeeded")
+    };
+    start(
+        "indexed-producer",
+        json!({"kind":"scratch_indexed_hf","inputs":[source],"options":{"parent_sha256":pin}}),
+    );
+    let converted = start(
+        "private-convert",
+        json!({
+            "kind":"convert","inputs":[indexed],"options":{"output_format":"gguf","gguf_type":"BF16"}
+        }),
+    );
+    let publish = |kind: &str, producer: &str, digest: &Value, host: &str| {
+        json!({
+            "kind":"publish_hf","inputs":[{"id":"indexed-producer","host":host,"path":snapshot,"kind":kind}],
+            "options":{"repo_id":"owner/model","source_sha256":digest,"operator":"fixture",
+                       "producer":producer,"override_reason":"Fixture check"}
+        })
+    };
+    let result = start(
+        "publish-indexed",
+        publish("hf", "indexed-producer", &json!(pin), "b"),
+    );
+    assert_eq!(result["result"]["verified"], true);
+    let gguf = &converted["result"]["artifact"]["sha256"];
+    let result = start(
+        "publish-private-gguf",
+        publish("gguf", "private-convert", gguf, "b"),
+    );
+    assert_eq!(result["result"]["verified"], true);
+    let reject = |action, id, host| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_brewery-dispatch"));
+        command
+            .env("BREWERY_DISPATCH_CONFIG", &rig.dispatch)
+            .args([action, "b", id]);
+        let (status, reply) = output_with_status(
+            command,
+            Some(&publish("hf", "indexed-producer", &json!(pin), host)),
+        );
+        assert!(!status.success(), "{reply}");
+        assert_eq!(reply["state"], "failed");
+    };
+    reject("start", "publish-wrong-host", "a");
+    reject("transfer", "publish-transfer", "b");
+    cfg.as_object_mut().unwrap().remove("hf_publish");
+    fs::write(&rig.b, cfg.to_string()).unwrap();
+    reject("start", "publish-disabled", "b");
 }
 
 #[test]
@@ -376,6 +478,24 @@ fn indexed_scratch_edits_bf16_residual_writers_and_restores_parent() {
     let restored_path = backing.join("snapshot-revert/brewery-private-hf-scratch");
     assert_eq!(restored["revision_sha256"], pin);
     assert_eq!(fixture_tree_pin(&restored_path), pin);
+    let embedded = submit(
+        "snapshot-embedding-edit",
+        json!({"parent_sha256":pin,"producer":"snapshot-copy",
+            "edit":{"direction":[1.,0.],"include_embeddings":true,
+            "settings":{"first_layer":0,"last_layer":1,
+            "kernel":{"shape":"flat","peak":0,"width":1.,"min_weight":0.},"variant":"plain","alpha":1.}}}),
+    );
+    assert_eq!(embedded["delta"]["changed_tensors"], 8);
+    let edited_shard = backing.join("snapshot-embedding-edit/brewery-private-hf-scratch")
+        .join(unchanged.file_name().unwrap());
+    assert_eq!(tensor(&edited_shard, QWEN_EMBEDDING), [0, 0x4000, 0, 0x4080]);
+    assert_eq!(tensor(&edited_shard, QWEN_PLE_VALUE), [0, 0, 0x4040, 0x4080]);
+    let restored = submit(
+        "snapshot-embedding-revert",
+        json!({"parent_sha256":embedded["revision_sha256"],"producer":"snapshot-embedding-edit","revert":true}),
+    );
+    assert_eq!(restored["revision_sha256"], pin);
+    assert_eq!(fixture_tree_pin(&backing.join("snapshot-embedding-revert/brewery-private-hf-scratch")), pin);
 }
 
 fn testrpc_prepare(rig: &Rig, id: &str, job: Value) -> Value {
@@ -1871,7 +1991,13 @@ fn benchmark_ids_pass_unchanged_through_dispatcher_to_engine() {
     assert_eq!(engine_input, benchmark);
 }
 
-fn output(mut c: Command, body: Option<&Value>) -> Value {
+fn output(c: Command, body: Option<&Value>) -> Value {
+    let (status, v) = output_with_status(c, body);
+    assert!(status.success(), "{v}");
+    v
+}
+
+fn output_with_status(mut c: Command, body: Option<&Value>) -> (std::process::ExitStatus, Value) {
     let mut child = c
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1885,8 +2011,7 @@ fn output(mut c: Command, body: Option<&Value>) -> Value {
     drop(stdin);
     let out = child.wait_with_output().unwrap();
     let v = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(out.status.success(), "{v}");
-    v
+    (out.status, v)
 }
 
 #[test]

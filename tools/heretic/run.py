@@ -1,5 +1,6 @@
-"""Prepare offline inputs, then call the unmodified Heretic CLI."""
+"""Prepare pinned offline inputs, then call Heretic."""
 
+import fcntl
 import hashlib
 from importlib.metadata import version
 import json
@@ -18,9 +19,20 @@ import tomli_w
 
 
 COMMIT = "4f89482c0d63f2552a582215939910f9f45a3e5f"
+TRANSFORMERS_COMMIT = "c7dbc44b01662fbf53f9e39bd0ab1902f3e4a20c"
 MAX_FILE = 4 << 30
 MAX_CONFIG = 128 << 10
 RUNTIME_BUDGET = 20 << 30
+MAX_TREE = 256 << 30
+INDEX = "model.safetensors.index.json"
+BRIDGE = "qwen4_bridge.py"
+# Reviewed tokenizer from checkpoint c06f0c19d9411aba77f8d5948f69ae825c7161cb.
+QWEN4_TOKENIZER = {
+    "encoding_qwen4.py": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+    "tokenization_qwen4.py": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+    "tokenizer_config.json": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15",
+    "tiktoken.model": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+}
 PRESETS = {
     "default": "7c251932a17020997ce247e2c32c76162d194edd08e005a97ca9fa15852ae841",
     "noslop": "f58b61c2d7a09c0edd50f4b801411c732e8e9d48726573d22b57bbd2f29fd1a1",
@@ -85,12 +97,15 @@ def identity(root):
                  "unexpected virtual environment symlink")
         env.update(f"{path.relative_to(venv)}\0{sha(path)}\n".encode())
     need(version("heretic-llm") == "2.1.0", "Heretic runtime is not 2.1.0")
+    need(version("transformers") == "5.27.0.dev0", "unexpected Transformers version")
     return {
         "heretic": version("heretic-llm"),
         "commit": COMMIT,
         "licence": "AGPL-3.0-or-later",
         "torch": version("torch"),
         "transformers": version("transformers"),
+        "transformers_commit": TRANSFORMERS_COMMIT,
+        "bridge_sha256": sha(root / BRIDGE),
         "lock_sha256": sha(root / "uv.lock"),
         "environment_sha256": env.hexdigest(),
         "launcher_sha256": sha(Path(__file__)),
@@ -130,6 +145,7 @@ def local_datasets(node, root, work=None, pins=None):
 
 
 def prepare(settings, source, work, seed, trial):
+    need(isinstance(settings, dict), "expected an offline Heretic profile")
     for key, allow in PLUGINS.items():
         if key in settings:
             need(isinstance(settings[key], list) and 1 <= len(settings[key]) <= 8
@@ -139,7 +155,8 @@ def prepare(settings, source, work, seed, trial):
     for key in ("evaluate_model", "collect_reproducibles", "reproduce", "model_commit",
                 "upload_repo_id", "upload_repo_private", "upload_reproducibility_information",
                 "upload_tags", "benchmark_tasks", "benchmark", "shell",
-                "max_memory", "batch_size_test_prompts", "response_prefix_test_prompts"):
+                "max_memory", "batch_size_test_prompts", "response_prefix_test_prompts",
+                "trust_remote_code", "model_factory", "model_kwargs", "tokenizer_kwargs"):
         effective.pop(key, None)
     # Heretic's probe defaults use upstream datasets; never invoke them.
     effective.update(model=str(source), model_action="save", export_strategy="merge",
@@ -173,21 +190,126 @@ def stage_source(src, source_assets, expected, destination):
                 digest.update(block)
         need(copied == size.st_size and digest.hexdigest() == expected,
              "Library base SafeTensors SHA-256 mismatch")
+    return stage_assets(source_assets or src.parent, destination)
+
+
+def stage_assets(source_assets, destination, tree=None):
+    config = read(source_assets / "config.json", 32 << 20)
+    need(tree is None or tree.get("config.json") == (len(config), hashlib.sha256(config).hexdigest()),
+         "HF config changed during staging")
+    model = json.loads(config)
+    need(isinstance(model, dict), "expected a model config object")
+    reviewed = (tree is not None and model.get("model_type") == "qwen4_moe"
+                and any(name in tree for name in ("encoding_qwen4.py", "tokenization_qwen4.py", "tiktoken.model")))
+    names = set(ASSETS) | (QWEN4_TOKENIZER.keys() if reviewed else set())
     assets = {}
-    for name in ASSETS:
+    for name in sorted(names):
         path = source_assets / name
         if not path.exists():
+            need(not reviewed or name not in QWEN4_TOKENIZER, "missing reviewed Qwen4 tokenizer file")
             continue
         data = read(path, 32 << 20)
+        digest = hashlib.sha256(data).hexdigest()
+        need(tree is None or tree.get(name) == (len(data), digest), "HF assets changed during staging")
+        if reviewed and name in QWEN4_TOKENIZER:
+            need(digest == QWEN4_TOKENIZER[name], f"unreviewed Qwen4 tokenizer file: {name}")
         if name.endswith(".json"):
             document = json.loads(data)
-            need(isinstance(document, dict) and not ({"auto_map", "custom_pipelines"} & document.keys()),
-                 "model assets must not reference remote code")
+            need(isinstance(document, dict), "expected a model asset object")
+            safe_local_assets(document, reviewed and name == "tokenizer_config.json")
         (destination / name).write_bytes(data)
-        assets[name] = hashlib.sha256(data).hexdigest()
-    need("config.json" in assets and ({"tokenizer.json", "tokenizer.model"} & assets.keys()),
+        assets[name] = digest
+    need("config.json" in assets and (reviewed or {"tokenizer.json", "tokenizer.model"} & assets.keys()),
          "install standalone model config.json and tokenizer next to the Library SafeTensors file")
     return assets
+
+
+def hash_regular(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as file:
+        before = os.fstat(fd)
+        need(stat.S_ISREG(before.st_mode), "expected regular HF member")
+        digest = hashlib.file_digest(file, "sha256").hexdigest()
+        after = os.fstat(fd)
+        need((before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+             == (after.st_size, after.st_mtime_ns, after.st_ctime_ns), "HF member changed while hashing")
+        return before.st_size, digest
+
+
+def indexed_manifest(root):
+    need(root.resolve(strict=True) == root and root.is_dir(), "expected a canonical HF directory")
+    stats = {}
+    total = count = 0
+
+    def scan(directory):
+        nonlocal total, count
+        need(len(directory.relative_to(root).parts) <= 8, "HF tree nested too deeply")
+        for member in directory.iterdir():
+            rel = member.relative_to(root).as_posix()
+            count += 1
+            need(count <= 4096 and len(rel.encode()) <= 4096 and "\\" not in rel
+                 and not re.search(r"[\x00-\x1f\x7f-\x9f]", rel), "invalid HF tree member")
+            meta = member.lstat()
+            if stat.S_ISDIR(meta.st_mode):
+                if rel not in {".cache/huggingface", "__pycache__"}:
+                    scan(member)
+                continue
+            need(stat.S_ISREG(meta.st_mode), "HF tree must contain only regular files and directories")
+            total += meta.st_size
+            need(total <= MAX_TREE, "HF tree exceeds 256 GiB")
+            stats[rel] = hash_regular(member)
+            need(stats[rel][0] == meta.st_size, "HF tree changed while opening")
+
+    scan(root)
+    return stats
+
+
+def tree_digest(manifest):
+    return hashlib.sha256("".join(
+        f"{name}\0{length}\0{digest}\n" for name, (length, digest) in sorted(manifest.items())
+    ).encode()).hexdigest()
+
+
+def stage_indexed(source, destination, tree):
+    index = read(source / INDEX, 4 << 20)
+    need(tree.get(INDEX) == (len(index), hashlib.sha256(index).hexdigest()), "HF index changed during staging")
+    document = json.loads(index)
+    weight_map = document["weight_map"]
+    need(isinstance(weight_map, dict) and bool(weight_map), "invalid SafeTensors index")
+    need(all(isinstance(name, str) and name.endswith(".safetensors") and "/" not in name
+             for name in weight_map.values()), "invalid indexed SafeTensors shard paths")
+    shards = set(weight_map.values())
+    need(1 <= len(shards) <= 128 and shards == {name for name in tree if name.endswith(".safetensors")},
+         "invalid indexed SafeTensors shard set")
+    destination.mkdir()
+    # Transformers expects this key, even on a valid index with no metadata.
+    document.setdefault("metadata", {})
+    (destination / INDEX).write_text(json.dumps(document))
+    for name in sorted(shards):
+        dest = destination / name
+        fd = os.open(source / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as file:
+            need(stat.S_ISREG(os.fstat(file.fileno()).st_mode), "expected a regular shard")
+            try:
+                with dest.open("xb") as out:
+                    fcntl.ioctl(out.fileno(), 0x40049409, fd)  # Linux FICLONE
+            except OSError:
+                dest.unlink(missing_ok=True)
+                os.link(f"/proc/self/fd/{fd}", dest, src_dir_fd=fd, follow_symlinks=True)
+        need(hash_regular(dest) == tree[name], "HF shard changed during staging")
+    return stage_assets(source, destination, tree)
+
+
+def safe_local_assets(value, reviewed_tokenizer=False):
+    if isinstance(value, dict):
+        for key, child in value.items():
+            need(key != "custom_pipelines" and (key != "auto_map" or reviewed_tokenizer),
+                 "model assets must not reference remote code")
+            if key != "auto_map":
+                safe_local_assets(child)
+    elif isinstance(value, list):
+        for child in value:
+            safe_local_assets(child)
 
 
 def study_trials(directory, budget, selected):
@@ -221,9 +343,18 @@ def study_trials(directory, budget, selected):
 
 def run(root, run_dir, source, options, *, cpu=False, assets=None):
     root = root.resolve(strict=True)
-    size = source.stat().st_size
-    need(10 <= size <= MAX_FILE and used_bytes(root) + 2 * size + (512 << 20) <= RUNTIME_BUDGET,
-         "Heretic runtime and scratch exceed the 20 GiB budget")
+    indexed = source.is_dir()
+    tree = None
+    if indexed:
+        need(options["kind"] == "heretic" and assets is None, "indexed HF must supply its own assets")
+        tree = indexed_manifest(source)
+        need(tree_digest(tree) == options["base_sha256"], "HF tree SHA-256 mismatch")
+        need(shutil.disk_usage(run_dir).free >= sum(size for size, _ in tree.values()) + (512 << 20),
+             "insufficient space for the indexed Heretic export")
+    else:
+        size = source.stat().st_size
+        need(10 <= size <= MAX_FILE and used_bytes(root) + 2 * size + (512 << 20) <= RUNTIME_BUDGET,
+             "Heretic runtime and scratch exceed the 20 GiB budget")
     actual_identity = identity(root)
     need(json.loads(read(root / "identity.json", MAX_CONFIG)) == actual_identity,
          "pinned Heretic environment changed; run setup again")
@@ -256,9 +387,15 @@ def run(root, run_dir, source, options, *, cpu=False, assets=None):
     with tempfile.TemporaryDirectory(dir=run_dir, prefix="private-") as temp:
         work = Path(temp)
         base = work / "base"
-        assets = stage_source(source, assets or source.parent, options["base_sha256"], base)
+        assets = (stage_indexed(source, base, tree) if indexed
+                  else stage_source(source, assets, options["base_sha256"], base))
         settings = local_datasets(settings, root, work, pins)
         effective = prepare(settings, base, work, seed, trial)
+        qwen = indexed and json.loads(read(base / "config.json", 32 << 20)).get("model_type") == "qwen4_moe"
+        if qwen:
+            need([row["plugin"] for row in effective.get("modifiers", [])]
+                 == ["heretic.modifiers.abliteration.Abliteration"],
+                 "indexed Qwen4 MoE requires the Abliteration modifier")
         # Plugin defaults can hide unpinned datasets. Require explicit prompt
         # tables for each built-in scorer/modifier actually used.
         names = [("scorer", row["plugin"].rsplit(".", 1)[-1])
@@ -275,7 +412,8 @@ def run(root, run_dir, source, options, *, cpu=False, assets=None):
         export = work / "export"
         config = work / "config.toml"
         effective["save_directory"] = str(export)
-        args = [str(root / "venv/bin/python"), "-IB", str(root / "venv/bin/heretic")]
+        args = [str(root / "venv/bin/python"), "-IB",
+                str(root / BRIDGE if qwen else root / "venv/bin/heretic")]
         if kind == "heretic_reproduce":
             path = work / "reproduce.json"
             path.write_text(json.dumps(dict(manifest, settings=effective)))
@@ -299,7 +437,10 @@ def run(root, run_dir, source, options, *, cpu=False, assets=None):
                    "--symlink", "usr/bin", "/bin", "--tmpfs", "/tmp",
                    "--ro-bind", str(native.resolve()), str(native),
                    "--ro-bind", str(root / "venv"), str(root / "venv"),
-                   "--bind", str(work), str(work), "--chdir", str(work), "--"]
+                   "--bind", str(work), str(work),
+                   "--ro-bind", str(base), str(base),
+                   "--ro-bind", str(root / BRIDGE), str(root / BRIDGE),
+                   "--chdir", str(work), "--"]
         env = {
             "PATH": f"{root}/venv/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": str(work),
             "TMPDIR": str(work), "HF_HOME": str(work / "hf"), "HF_HUB_OFFLINE": "1",
@@ -321,13 +462,29 @@ def run(root, run_dir, source, options, *, cpu=False, assets=None):
             need(match is not None, "Heretic did not report its selected trial")
             actual_trial = int(match[1])
         weights = export / "model.safetensors"
-        need(weights.is_file() and not weights.is_symlink()
-             and sorted(export.glob("*.safetensors")) == [weights]
-             and weights.stat().st_size <= MAX_FILE, "Heretic did not export one merged SafeTensors file")
-        exported = sha(weights)
-        if kind == "heretic_reproduce":
-            need(exported == hashes["model.safetensors"], "reproduced export SHA-256 mismatch")
-        weights.rename(run_dir / "model.safetensors")
+        if indexed:
+            for shard in base.glob("*.safetensors"):
+                need(hash_regular(shard) == tree[shard.name], "HF shard changed during Heretic")
+            if not (export / INDEX).exists() and weights.is_file():
+                from safetensors import safe_open
+
+                # A tiny indexed input can fit into one export shard.
+                with safe_open(weights, framework="numpy") as file:
+                    (export / INDEX).write_text(json.dumps({
+                        "metadata": {},
+                        "weight_map": dict.fromkeys(file.keys(), weights.name),
+                    }))
+            need((export / INDEX).is_file(), "Heretic did not export indexed SafeTensors")
+            exported = tree_digest(indexed_manifest(export))
+            export.rename(run_dir / "export")
+        else:
+            need(weights.is_file() and not weights.is_symlink()
+                 and sorted(export.glob("*.safetensors")) == [weights]
+                 and weights.stat().st_size <= MAX_FILE, "Heretic did not export one merged SafeTensors file")
+            exported = sha(weights)
+            if kind == "heretic_reproduce":
+                need(exported == hashes["model.safetensors"], "reproduced export SHA-256 mismatch")
+            weights.rename(run_dir / "model.safetensors")
         journal = {
             "schema": "brewery.heretic-journal.v1", "kind": kind, "base_sha256": options["base_sha256"],
             "base_hf_commit": options.get("base_hf_commit"), "export_sha256": exported,
@@ -335,6 +492,8 @@ def run(root, run_dir, source, options, *, cpu=False, assets=None):
             "runtime": actual_identity, "effective_config": config.read_text(),
             "source_config" if kind == "heretic" else "community_manifest": original,
         }
+        if indexed:
+            journal["source_format"] = "indexed_hf"
         if kind == "heretic_reproduce":
             journal["effective_manifest"] = json.loads(path.read_text())
         else:
@@ -348,6 +507,8 @@ if __name__ == "__main__":
     runtime = Path(target)
     if action == "identity" and not args:
         print(json.dumps(identity(runtime.resolve(strict=True)), sort_keys=True))
+    elif action == "tree-pin" and not args:
+        print(tree_digest(indexed_manifest(runtime)))
     elif action in ("run", "cpu-smoke") and len(args) in (3, 4):
         dest, model, request, *assets = map(Path, args)
         run(runtime, dest, model, json.loads(read(request, MAX_CONFIG)),

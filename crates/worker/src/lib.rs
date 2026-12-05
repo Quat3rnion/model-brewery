@@ -11,7 +11,9 @@ pub mod hgn_recipe;
 pub mod hy4;
 pub mod locate_edit;
 pub mod operational;
+pub mod private_file;
 pub mod qsa;
+pub mod qwen4_direction;
 pub mod resources;
 pub mod scratch_eval;
 pub mod sensitivity;
@@ -37,7 +39,9 @@ pub const SUGGEST_JSON_LIMIT: u64 = 48 * 1024;
 pub const PROGRESS_LIMIT: u64 = 4096;
 pub const PROGRESS_THREADS: usize = 16;
 pub const ROCMFPX_REVISION: &str = "fb08d7cdb67082ddda15a25e64dc7ec413afc41c";
+pub mod gguf_quality;
 pub mod imatrix;
+pub mod runtime_eval;
 
 pub fn object() -> Value {
     json!({})
@@ -311,6 +315,12 @@ pub struct Bundle {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Rpc {
     QsaProbe,
+    HfToken(hf_download::TokenRequest),
+    OfflineInferenceProbe {
+        kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_secs: Option<u64>,
+    },
     Prepare {
         id: String,
         action: String,
@@ -357,6 +367,7 @@ pub enum Rpc {
         slice: trace::Slice,
     },
     Stat(StatRequest),
+    GgufEligibility(Job),
     DirectionModel(direction_model::Request),
     Read {
         root: PathBuf,

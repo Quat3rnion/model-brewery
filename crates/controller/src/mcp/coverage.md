@@ -58,6 +58,7 @@
 | `getJob` | `get_job` |
 | `listDirections` | `list_directions` |
 | `importDirection` | Excluded: Operator verifies and imports external directions. |
+| `appendDirectionAnnotation` | Excluded: Operator records append-only direction notes. Use `get_direction` to read notes. |
 | `exportDirection` | `export_direction` |
 | `getDirection` | `get_direction` |
 | `getTraceManifest` | `read_trace` |
@@ -94,6 +95,7 @@
 | `getAgentSession` | Excluded: Workbench agent session management. |
 | `cancelAgentSession` | Excluded: Workbench agent session management. |
 | `getHfTokenStatus` | Excluded: Hugging Face credential management. |
+| `publishHf` | Excluded: Only the operator can upload artifacts to Hugging Face. |
 | `setHfToken` | Excluded: Hugging Face credential management. |
 | `removeHfToken` | Excluded: Hugging Face credential management. |
 | `planModelDirectory` | Excluded: Operator reviews directory grants. |
@@ -117,3 +119,4 @@
 | `listConversions` | `list_conversions` |
 | `getConversion` | `get_conversion` |
 | `cancelConversion` | `cancel_conversion` |
+| `getReleaseActivation` | `get_release_activation` |

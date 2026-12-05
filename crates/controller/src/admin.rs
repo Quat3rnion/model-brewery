@@ -43,6 +43,7 @@ const PROVISION_UNAVAILABLE: &str =
 pub struct Admin {
     catalog: Catalog,
     db: Mutex<Connection>,
+    offline_editors: Mutex<BTreeMap<String, (uuid::Uuid, crate::dispatch::EditorReadiness)>>,
     changes: Semaphore,
     command: PathBuf,
     runtime_helper: Option<PathBuf>,
@@ -364,10 +365,62 @@ impl Admin {
         Ok(Some(Self {
             catalog,
             db: Mutex::new(db),
+            offline_editors: Mutex::default(),
             changes: Semaphore::new(1),
             command: command.to_owned(),
             runtime_helper,
         }))
+    }
+
+    pub(crate) async fn probe_saved_offline_editors(
+        &self,
+        dispatcher: &Arc<crate::dispatch::Dispatcher>,
+        hosts: &[Host],
+    ) -> Result<(), Error> {
+        let mut probes = tokio::task::JoinSet::new();
+        {
+            let db = self.db.lock().map_err(|_| "admin storage unavailable")?;
+            for host in hosts {
+                let policy = infra_policy::Policy::load(&db, &host.id)?;
+                if let Some(generation) = verified_editor(dispatcher, &host.id, &policy) {
+                    let dispatcher = dispatcher.clone();
+                    let id = host.id.clone();
+                    let hf_generate_enabled = host.hf_generate_enabled;
+                    probes.spawn(async move {
+                        let readiness = dispatcher
+                            .probe_offline_editor(&id, generation, hf_generate_enabled)
+                            .await;
+                        (id, generation, readiness)
+                    });
+                }
+            }
+        }
+        while let Some(result) = probes.join_next().await {
+            let (id, generation, readiness) = result?;
+            self.record_offline_editor(&id, generation, readiness);
+        }
+        Ok(())
+    }
+
+    fn record_offline_editor(
+        &self,
+        host: &str,
+        generation: uuid::Uuid,
+        readiness: crate::dispatch::EditorReadiness,
+    ) {
+        self.offline_editors
+            .lock()
+            .expect("editor readiness lock")
+            .insert(host.into(), (generation, readiness));
+    }
+
+    pub(crate) fn describe_offline_editor(&self, host: &mut Host, generation: uuid::Uuid) {
+        let results = self.offline_editors.lock().expect("editor readiness lock");
+        let readiness = results
+            .get(&host.id)
+            .filter(|(verified, _)| *verified == generation)
+            .map(|(_, readiness)| readiness);
+        crate::dispatch::describe_editor_readiness(host, readiness);
     }
 
     fn legacy_host(&self, db: &Connection, mut host: Host) -> Result<Option<Host>, Error> {
@@ -527,7 +580,8 @@ impl Admin {
             }
             host_rows.push(json!({"id":host.id,"name":host.name,"revision":host_policy.revision,
                 "paused":host_policy.paused,"draining":host_policy.paused && busy.contains(&host.id),
-                "disabled_jobs":host_policy.disabled_jobs,"installed_jobs":infra_policy::job_kinds(&installed),
+                "disabled_jobs":host_policy.disabled_jobs,
+                "installed_jobs":infra_policy::installed_jobs(&installed, app.configured_offline_hosts.contains(&host.id)),
                 "weight_editor":editor,
                 "model_directories":model_directories::view(&app.local_edit, &host.id, &host_policy),
                 "resources":host_policy.resources,"resource_bounds":host.resource_bounds,
@@ -641,22 +695,28 @@ fn editor_available(
         || (host.id == crate::backend_hf::ID && host.capabilities["weight_inspect"])
 }
 
-fn advertise_remote(app: &App, host: &mut Host, policy: &infra_policy::Policy) -> bool {
-    let binding = app.ssh_hosts.editor_transport(&host.id);
-    if !app
+fn verified_editor(
+    dispatcher: &crate::dispatch::Dispatcher,
+    id: &str,
+    policy: &infra_policy::Policy,
+) -> Option<uuid::Uuid> {
+    let receipt = policy.remote_editor.as_ref()?;
+    let binding = dispatcher.ssh_hosts.editor_transport(id);
+    dispatcher
         .remote_edit
-        .available(policy.remote_editor.as_ref(), binding.as_ref())
-    {
+        .available(Some(receipt), binding.as_ref())
+        .then_some(receipt.generation)
+}
+
+fn advertise_remote(app: &App, host: &mut Host, policy: &infra_policy::Policy) -> bool {
+    let Some(generation) = verified_editor(&app.dispatcher, &host.id, policy) else {
         return false;
+    };
+    app.remote_edit.advertise(host, generation);
+    if let Some(admin) = &app.admin {
+        admin.describe_offline_editor(host, generation);
     }
-    app.remote_edit.advertise(
-        host,
-        policy
-            .remote_editor
-            .as_ref()
-            .expect("verified receipt")
-            .generation,
-    );
+    app.dispatcher.describe_hf_probe(host, Some(generation));
     true
 }
 
@@ -763,6 +823,7 @@ async fn state(State(app): State<Arc<App>>) -> ApiResult<Json<Value>> {
 
 async fn change(
     State(app): State<Arc<App>>,
+    lease: Option<axum::Extension<crate::release_activation::MutationLease>>,
     action: Result<Json<Action>, JsonRejection>,
 ) -> ApiResult<Json<Value>> {
     configured(&app)?;
@@ -770,9 +831,12 @@ async fn change(
         action.map_err(|_| ApiError(StatusCode::BAD_REQUEST, "Invalid administration action"))?;
     // Keep an accepted management action scoped to the controller, not to the
     // browser connection. A disconnect cannot cause two helpers to overlap.
-    tokio::spawn(apply(app, action))
-        .await
-        .map_err(ApiError::storage)?
+    tokio::spawn(async move {
+        let _lease = lease;
+        apply(app, action).await
+    })
+    .await
+    .map_err(ApiError::storage)?
 }
 
 async fn apply(app: Arc<App>, action: Action) -> ApiResult<Json<Value>> {
@@ -809,7 +873,7 @@ async fn apply(app: Arc<App>, action: Action) -> ApiResult<Json<Value>> {
         } else {
             None
         };
-        let (transport, saved) = {
+        let (transport, saved, hf_generate_enabled) = {
             let _store = app.store.lock().map_err(ApiError::storage)?;
             let hosts = app.defined_hosts().map_err(ApiError::storage)?;
             let host = hosts
@@ -852,7 +916,7 @@ async fn apply(app: Arc<App>, action: Action) -> ApiResult<Json<Value>> {
                 return Err(ApiError::conflict(crate::remote_edit::NO_LOGIN));
             };
             record_audit(&db, &action, "started")?;
-            (transport, saved)
+            (transport, saved, host.hf_generate_enabled)
         };
         let receipt = app
             .remote_edit
@@ -865,6 +929,14 @@ async fn apply(app: Arc<App>, action: Action) -> ApiResult<Json<Value>> {
                 saved.as_ref(),
             )
             .await;
+        let readiness = match &receipt {
+            Ok(receipt) => Some(
+                app.dispatcher
+                    .probe_offline_editor(id, receipt.generation, hf_generate_enabled)
+                    .await,
+            ),
+            Err(_) => None,
+        };
         {
             let _store = app.store.lock().map_err(ApiError::storage)?;
             let mut db = admin.db.lock().map_err(ApiError::storage)?;
@@ -891,11 +963,13 @@ async fn apply(app: Arc<App>, action: Action) -> ApiResult<Json<Value>> {
                 .revision
                 .checked_add(1)
                 .ok_or(ApiError::conflict("Host policy revision limit reached"))?;
+            let generation = receipt.generation;
             current.remote_editor = Some(receipt);
             current.weight_editor = Some(true);
             current.save(&tx, id).map_err(ApiError::storage)?;
             record_audit(&tx, &action, "applied")?;
             tx.commit().map_err(ApiError::storage)?;
+            admin.record_offline_editor(id, generation, readiness.expect("probed editor receipt"));
         }
         return admin.view(&app).await.map(Json).map_err(ApiError::storage);
     }
@@ -903,6 +977,27 @@ async fn apply(app: Arc<App>, action: Action) -> ApiResult<Json<Value>> {
     | Action::SetHostResources { revision, .. }
     | Action::SetWeightEditor { revision, .. } = &action
     {
+        if matches!(action, Action::SetWeightEditor { enabled: true, .. }) {
+            let generation = {
+                let db = admin.db.lock().map_err(ApiError::storage)?;
+                let policy = infra_policy::Policy::load(&db, id).map_err(ApiError::storage)?;
+                (policy.revision == *revision)
+                    .then(|| verified_editor(&app.dispatcher, id, &policy))
+                    .flatten()
+            };
+            if let Some(generation) = generation {
+                let hf_generate_enabled = app
+                    .defined_hosts()
+                    .map_err(ApiError::storage)?
+                    .iter()
+                    .any(|host| host.id == id && host.hf_generate_enabled);
+                let readiness = app
+                    .dispatcher
+                    .probe_offline_editor(id, generation, hf_generate_enabled)
+                    .await;
+                admin.record_offline_editor(id, generation, readiness);
+            }
+        }
         {
             // Serialize against queue allocation and admission.
             let _store = app.store.lock().map_err(ApiError::storage)?;
@@ -928,8 +1023,12 @@ async fn apply(app: Arc<App>, action: Action) -> ApiResult<Json<Value>> {
                         lane.advertise(&mut installed);
                     }
                     advertise_remote(&app, &mut installed, &current);
-                    current.disabled_jobs = infra_policy::validate_jobs(&installed, disabled_jobs)
-                        .ok_or(ApiError(StatusCode::BAD_REQUEST, "Disabled jobs must be distinct and within the installed worker capabilities"))?;
+                    let installed = infra_policy::installed_jobs(
+                        &installed,
+                        app.configured_offline_hosts.contains(id),
+                    );
+                    current.disabled_jobs = infra_policy::validate_jobs(&installed, &current.disabled_jobs, disabled_jobs)
+                        .ok_or(ApiError(StatusCode::BAD_REQUEST, "Disabled jobs must be distinct; new restrictions require an installed job type"))?;
                     current.paused = *paused;
                 }
                 Action::SetHostResources { resources, .. } => {

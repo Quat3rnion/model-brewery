@@ -9,6 +9,10 @@ import time
 from pathlib import Path
 
 root = Path(__file__).parent
+if sys.argv[1] == "hf-token":
+    assert json.load(sys.stdin) == {"action": "slot"}
+    print(json.dumps("a" * 64))
+    sys.exit(0)
 if sys.argv[1] == "stat":
     if not (root / "model-stat-fixture").exists():
         sys.exit(1)
@@ -40,6 +44,31 @@ if sys.argv[1] == "qsa-probe":
         print('{"schema":"brewery.qsa-probe.v1","ready":true}')
         sys.exit(0)
     sys.exit(1)
+if sys.argv[1] == "offline-inference-probe":
+    if sys.argv[3] == "hf":
+        (root / f"hf-probe-{sys.argv[2]}").touch()
+        delay = root / "hf-probe-delay"
+        if delay.exists():
+            deadline = time.monotonic() + float(delay.read_text())
+            while delay.exists() and time.monotonic() < deadline:
+                time.sleep(.01)
+    kind = sys.argv[3]
+    field = {"gguf": "llama_server_sha256", "hf": "hf_records_sha256",
+             "quality": "llama_perplexity_sha256"}[kind]
+    pin = "a" * 64
+    print(json.dumps({"ready": True, "expected_sha256": pin, "receipt": {
+        "schema_version": 1, "kind": kind, "engine_version": "1.2.3",
+        "sandboxed": True, "pins": {field: pin},
+    }}))
+    sys.exit(0)
+if sys.argv[1] == "gguf-eligibility":
+    request = json.load(sys.stdin)
+    assert request["kind"] == "inspect"
+    reason = ("ternary presets require a ternary-trained architecture"
+              if request["options"]["gguf_type"] == "TQ2_0"
+              else "missing imatrix coverage for tensor blk.0.ffn_up.weight")
+    print(json.dumps({"eligible": False, "reason": reason}))
+    sys.exit(0)
 if sys.argv[1] == "suggest-paths":
     action, host = sys.argv[1:]
     payload = json.load(sys.stdin)
@@ -420,24 +449,43 @@ else:
             if capture_queries:
                 score["capture"] = 0.5
                 del score["capture_unavailable_reason"]
-    if action == "start" and envelope["kind"] == "hf_download":
-        assert envelope["inputs"] == [] and "prompt" not in envelope
+    if action == "start" and envelope["kind"] in ("hf_download", "hf_register"):
+        existing = envelope["kind"] == "hf_register"
+        assert len(envelope["inputs"]) == int(existing) and "prompt" not in envelope
         options = envelope["options"]
         filename = options.get("filename")
         kind = "hf" if filename is None else "gguf" if filename.endswith(".gguf") else "safetensors"
-        result = dict(kind="hf_download", repo_id=options["repo_id"],
+        files = [dict(path=filename or "weights.safetensors", bytes=17, sha256="a" * 64,
+                      git_oid="b" * 40, lfs_sha256="a" * 64)]
+        sha = "a" * 64 if filename else hf_manifest(files)["sha256"]
+        result = dict(kind=envelope["kind"], repo_id=options["repo_id"],
                       revision=options.get("revision", "main"),
                       commit="0123456789abcdef0123456789abcdef01234567",
-                      verified=True, artifact=dict(kind=kind,
+                      verified=True, files=files, artifact=dict(kind=kind,
                           path=f"/worker/jobs/{job_id}/work/download" + (f"/{filename}" if filename else ""),
-                          sha256="a" * 64, bytes=17))
+                          sha256=sha, bytes=17))
         if filename is not None:
             result["filename"] = filename
+        if existing:
+            result["library_model_id"] = envelope["inputs"][0]["id"]
+            result["artifact"]["path"] = envelope["inputs"][0]["path"]
         fixture = root / "hf-receipt-override.json"
         if fixture.exists():
             overrides = json.loads(fixture.read_text())
             result["artifact"].update(overrides.pop("artifact", {}))
             result.update(overrides)
+    if action == "start" and envelope["kind"] == "publish_hf":
+        options = envelope["options"]
+        filename = "model.gguf" if envelope["inputs"][0]["kind"] == "gguf" else "model.safetensors"
+        result = dict(
+            kind="publish_hf", repo_id=options["repo_id"], commit="c" * 40, verified=True,
+            model_id=envelope["inputs"][0]["id"], source_sha256=options["source_sha256"],
+            files=[dict(path=filename,bytes=10,sha256="a"*64,git_oid="b"*40,lfs_sha256="a"*64),
+                   dict(path="README.md",bytes=12,sha256="a"*64,git_oid="c"*40,lfs_sha256=None)],
+            runtime_check=options.get("runtime_check"), provenance=options.get("provenance"),
+            override_reason=options.get("override_reason"), operator=options["operator"],
+            release_qualified=False,
+        )
     if action == "start" and envelope["kind"].startswith("weight_") and (root / "weight-fixture").exists():
         kind = envelope["kind"]
         result["kind"] = kind
@@ -516,9 +564,28 @@ else:
                 report={"schema": "brewery.weight-edit-result.v1", "source_sha256": source_sha,
                         "output_sha256": output["sha256"], "edit_count": 1, "verified": verified},
                 artifact=dict(output, kind=artifact_kind, path=f"/worker/jobs/{job_id}/work/edited.{suffix}"))
-    if action == "start" and (root / "conversion-fixture").exists():
+    if (action == "start" and envelope["kind"] in {"inspect", "plan", "convert", "verify", "runtime"}
+            and (root / "conversion-fixture").exists()):
         kind = envelope["kind"]
         result.update(kind=kind, source_sha256="a" * 64)
+        if kind == "runtime":
+            gate = envelope["options"]
+            ratio = 24.0 if (root / "quality-collapse").exists() else 1.2
+            result.update(
+                backend="cpu", candidate_sha256=gate["candidate_sha256"],
+                source_sha256=gate["source_sha256"], reference_sha256="c" * 64,
+                corpus_sha256="d" * 64, executable_sha256="e" * 64,
+                llama_cpp_revision="72a780e6a6b5e64aee96379f67765760003d7948",
+                ctx=2048, chunks=16, max_ratio=gate["max_ratio"], reference_ppl=6.0,
+                scored_tokens=16368, candidate_context=4096, reference_context=4096,
+                candidate_ppl=6.0 * ratio, ppl_ratio=ratio,
+                passed=ratio <= gate["max_ratio"], release_qualified=False)
+            result["reference_receipt"] = {
+                **{key: result[key] for key in ("ctx", "chunks", "scored_tokens", "corpus_sha256",
+                                               "llama_cpp_revision", "executable_sha256")},
+                "status": "approved", "basis": "floating_point_source",
+                "ppl": 6.0, "max_ppl": 1000.0, "sha256": result["reference_sha256"],
+            }
         gguf = envelope["options"].get("output_format") == "gguf"
         if gguf:
             result.update(output_format="gguf", gguf_type=envelope["options"]["gguf_type"], release_qualified=False)

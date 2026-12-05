@@ -75,6 +75,22 @@ pub(crate) struct HgnRequest {
 pub(crate) enum SubmissionRequest {
     Gguf(Request),
     Hgn(HgnRequest),
+    Qwen4(Qwen4Request),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Qwen4Request {
+    qwen4: bool,
+    sha256: String,
+    direction_id: String,
+    source_layer: usize,
+    marker_token: usize,
+    alphas: Option<Vec<f64>>,
+    #[serde(default)]
+    include_embeddings: bool,
+    #[serde(default)]
+    embedding_mode: brewery_worker::qwen4_direction::EmbeddingMode,
 }
 
 pub(super) async fn submit(
@@ -86,6 +102,7 @@ pub(super) async fn submit(
     let req = match read(payload)? {
         SubmissionRequest::Gguf(req) => req,
         SubmissionRequest::Hgn(req) => return submit_hgn(&app, id, headers, req),
+        SubmissionRequest::Qwen4(req) => return submit_qwen4(&app, id, headers, req),
     };
     let (_, key) = read_submission(&headers, SCOPE, Ok(Json((&id, &req))))?;
     req.behavior_direction
@@ -144,6 +161,50 @@ pub(super) async fn submit(
         0,
     )?;
     let (job, envelope) = jobs::private_job(search::JOB, vec![gguf, assets], json!(req));
+    let tx = store.submission_transaction().map_err(ApiError::storage)?;
+    Store::enqueue(&tx, &job, &envelope, key.as_ref()).map_err(ApiError::storage)?;
+    tx.commit().map_err(ApiError::storage)?;
+    Ok((StatusCode::ACCEPTED, Json(job)).into_response())
+}
+
+fn submit_qwen4(app: &App, id: String, headers: HeaderMap, req: Qwen4Request) -> Result<Response> {
+    use brewery_worker::qwen4_direction as qwen;
+    let (_, key) = read_submission(&headers, "qwen4-ablation-screen", Ok(Json((&id, &req))))?;
+    if !req.qwen4 {
+        return Err(ApiError::bad("set qwen4 to true for an indexed HF screen"));
+    }
+    let store = app.store.lock().map_err(ApiError::storage)?;
+    if let Some(response) = replay(&store, key.as_ref())? {
+        return Ok(response);
+    }
+    let (model, root, editor) = super::indexed::direction_source(&store, &id, &req.sha256)?;
+    let artifact = crate::directions::artifact(&store, &req.direction_id, directions::VERSION, Some(req.source_layer))?;
+    if artifact["runtime"] != qwen::RUNTIME
+        || artifact["model_sha256"] != req.sha256
+        || (artifact["model_id"] != id && artifact["model_id"] != root)
+    {
+        return Err(ApiError::bad("fit the direction on the exact indexed Qwen4 source"));
+    }
+    let registered = serde_json::from_value(artifact["registered"].clone()).map_err(ApiError::storage)?;
+    let fit: directions::Fit = serde_json::from_value(artifact["fit"].clone()).map_err(ApiError::storage)?;
+    let vector = fit.layers.into_iter().next().and_then(|l| l.unit_vector)
+        .ok_or_else(|| ApiError::bad("the source layer has no nonzero direction"))?;
+    let options = json!(qwen::Screen {
+        model_sha256: req.sha256.clone(), direction_id: req.direction_id.clone(),
+        source_layer: req.source_layer, marker_token: req.marker_token, held_out_pairs: fit.held_out_pairs,
+        registered, vector, alphas: req.alphas.clone().unwrap_or_else(|| vec![1.0, 2.0]),
+        include_embeddings: req.include_embeddings, embedding_mode: req.embedding_mode,
+    });
+    qwen::Screen::parse(&options).map_err(|e| ApiError::bad(e.to_string()))?;
+    let (mut job, mut envelope) = jobs::private_job(qwen::SCREEN, vec![model], options);
+    job.options = json!(req).as_object().unwrap().clone();
+    job.remote_editor = editor;
+    if editor.is_some() {
+        envelope.scratch_pins.insert(envelope.inputs[0].path.clone(), req.sha256);
+    }
+    if crate::domain::candidates(&job, &envelope, &app.effective_hosts().map_err(ApiError::storage)?).is_empty() {
+        return Err(conflict("enable Qwen4 directions on the pinned source worker"));
+    }
     let tx = store.submission_transaction().map_err(ApiError::storage)?;
     Store::enqueue(&tx, &job, &envelope, key.as_ref()).map_err(ApiError::storage)?;
     tx.commit().map_err(ApiError::storage)?;

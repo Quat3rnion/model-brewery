@@ -333,6 +333,114 @@ pub fn verification(result: &Value, convert: &Value, host: &str) -> Result<(), S
     Ok(())
 }
 
+pub(crate) fn needs_eligibility_probe(
+    row: &crate::conversion::Conversion,
+    envelope: &crate::domain::Envelope,
+) -> bool {
+    if row.format.is_hgn()
+        || row.indexed_editor.is_some()
+        || envelope.options.contains_key("layer_recipe")
+    {
+        return false;
+    }
+    let ty = envelope.options.get("gguf_type").and_then(Value::as_str);
+    let overrides = envelope
+        .options
+        .get("tensor_types")
+        .and_then(Value::as_object);
+    matches!(ty, Some("TQ1_0" | "TQ2_0"))
+        || envelope.options.contains_key("imatrix")
+        || overrides.is_some_and(|types| {
+            types
+                .values()
+                .any(|ty| matches!(ty.as_str(), Some("TQ1_0" | "TQ2_0")))
+        })
+        || envelope.inputs[0].kind == "hf"
+            && (!matches!(ty, Some("BF16" | "Q8_0" | "Q6_K" | "Q5_K_M" | "Q4_K_M"))
+                || overrides.is_some_and(|types| !types.is_empty()))
+}
+
+pub fn runtime_verification(
+    job: &Job,
+    options: &Map<String, Value>,
+    result: &Value,
+) -> Result<(), String> {
+    let (ratio, limit) = measured_runtime_ratio(job, options, result)?;
+    if ratio > limit {
+        return Err(format!(
+            "GGUF runtime perplexity ratio {ratio:.4} exceeds the {limit:.4} limit"
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn measured_runtime_ratio(
+    job: &Job,
+    options: &Map<String, Value>,
+    result: &Value,
+) -> Result<(f64, f64), String> {
+    use brewery_worker::gguf_quality::*;
+    let gate = Gate::parse(&Value::Object(options.clone())).map_err(|e| e.to_string())?;
+    let attested = || "worker did not attest the pinned GGUF runtime check".to_owned();
+    let ppl = |key: &str| {
+        result[key]
+            .as_f64()
+            .filter(|p| p.is_finite() && *p >= 1.0)
+            .ok_or_else(attested)
+    };
+    let reference_ppl = ppl("reference_ppl")?;
+    let ratio = ppl("candidate_ppl")? / reference_ppl;
+    let reference = &result["reference_receipt"];
+    let ctx = result["candidate_context"]
+        .as_u64()
+        .zip(result["reference_context"].as_u64())
+        .and_then(|(candidate, reference)| gate_context(candidate, reference))
+        .ok_or_else(attested)?;
+    let tokens = scored_tokens(ctx, GATE_CHUNKS);
+    if result["kind"] != STAGE
+        || result["host"] != job.host
+        || result["backend"] != "cpu"
+        || result["candidate_sha256"] != gate.candidate_sha256
+        || result["source_sha256"] != gate.source_sha256
+        || !["reference_sha256", "corpus_sha256", "executable_sha256"]
+            .iter()
+            .all(|key| result[*key].as_str().is_some_and(valid_revision))
+        || result["llama_cpp_revision"] != REVISION
+        || result["ctx"] != ctx
+        || result["chunks"] != GATE_CHUNKS
+        || result["scored_tokens"] != tokens
+        || tokens < MIN_SCORED_TOKENS
+        || reference_ppl > MAX_REFERENCE_PPL
+        || reference["status"] != "approved"
+        || !matches!(
+            reference["basis"].as_str(),
+            Some("floating_point_source" | "fresh_bf16_export")
+        )
+        || reference["ppl"].as_f64() != Some(reference_ppl)
+        || reference["max_ppl"].as_f64() != Some(MAX_REFERENCE_PPL)
+        || reference["sha256"] != result["reference_sha256"]
+        || ![
+            "ctx",
+            "chunks",
+            "scored_tokens",
+            "corpus_sha256",
+            "llama_cpp_revision",
+            "executable_sha256",
+        ]
+        .iter()
+        .all(|key| reference[*key] == result[*key])
+        || result["max_ratio"].as_f64() != Some(gate.max_ratio)
+        || result["ppl_ratio"]
+            .as_f64()
+            .is_none_or(|p| (p - ratio).abs() > 1e-12 * ratio)
+        || result["release_qualified"] != false
+        || result["passed"].as_bool() != Some(ratio <= gate.max_ratio)
+    {
+        return Err(attested());
+    }
+    Ok((ratio, gate.max_ratio))
+}
+
 pub fn imatrix_artifact(
     job: &Job,
     envelope: &crate::domain::Envelope,

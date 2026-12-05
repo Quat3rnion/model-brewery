@@ -1,6 +1,6 @@
 use crate::{Job, bounded};
 use anyhow::{Context, Result, ensure};
-use brewery_worker::heretic;
+use brewery_worker::{heretic, weight_source::scratch};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -14,11 +14,12 @@ use std::{
 pub fn run(job: &Job, cwd: &Path) -> Result<Value> {
     let options = heretic::Options::parse(&job.kind, &job.options)?;
     let [source, others @ ..] = job.inputs.as_slice() else {
-        anyhow::bail!("Heretic needs one pinned Library SafeTensors input");
+        anyhow::bail!("Heretic needs a pinned SafeTensors file or indexed HF tree");
     };
+    let indexed = heretic::indexed(&job.kind, &source.kind);
     if let [assets] = others {
         ensure!(
-            assets.kind == "assets" && assets.host == source.host,
+            !indexed && assets.kind == "assets" && assets.host == source.host,
             "Heretic assets must be on the base worker"
         );
         crate::integrity::check_inputs(
@@ -33,7 +34,7 @@ pub fn run(job: &Job, cwd: &Path) -> Result<Value> {
     }
     ensure!(
         job.prompt.is_none()
-            && source.kind == "safetensors"
+            && (source.kind == "safetensors" || indexed)
             && source.sha256.as_deref() == Some(&options.base_sha256),
         "Heretic Library base SHA-256 mismatch"
     );
@@ -58,6 +59,10 @@ pub fn run(job: &Job, cwd: &Path) -> Result<Value> {
             "uv.lock",
             include_bytes!("../../../tools/heretic/uv.lock").as_slice(),
         ),
+        (
+            "qwen4_bridge.py",
+            include_bytes!("../../../tools/heretic/qwen4_bridge.py").as_slice(),
+        ),
     ] {
         let local = brewery_worker::weight_source::open_regular(&runtime.join(name))?;
         ensure!(
@@ -65,11 +70,17 @@ pub fn run(job: &Job, cwd: &Path) -> Result<Value> {
             "Heretic {name} does not match the pinned release"
         );
     }
-    let bytes = source.path.metadata()?.len();
+    let bytes = if indexed {
+        scratch::indexed::bytes(&source.path)?
+    } else {
+        source.path.metadata()?.len()
+    };
     ensure!(
-        bytes <= brewery_worker::weight_source::scratch::MAX_FILE
+        (indexed || bytes <= scratch::MAX_FILE)
             && brewery_worker::available(&runs)?
-                >= bytes.saturating_mul(2).saturating_add(512 << 20),
+                >= bytes
+                    .saturating_mul(if indexed { 1 } else { 2 })
+                    .saturating_add(512 << 20),
         "insufficient Heretic scratch space"
     );
     let run = tempfile::Builder::new()

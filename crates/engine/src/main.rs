@@ -7,8 +7,10 @@ mod damage;
 mod exl3_layer;
 mod gguf;
 mod gguf_conversion;
+mod gguf_quality;
 mod heretic;
 mod hf_download;
+mod hf_publish;
 mod hgn_checks;
 mod hgn_recipe;
 mod imatrix;
@@ -16,7 +18,10 @@ mod integrity;
 mod native_progress;
 mod progress;
 mod qsa;
+mod qwen4_direction;
 mod recipe;
+mod runtime_eval;
+mod runtime_packages;
 mod scratch_checks;
 mod scratch_locate;
 mod sensitivity;
@@ -395,7 +400,10 @@ fn run() -> Result<i32> {
     if matches!(
         value["kind"].as_str(),
         Some("generate" | "evaluate" | "baseline")
-    ) {
+    ) && !value["kind"]
+        .as_str()
+        .is_some_and(|kind| brewery_worker::runtime_eval::requested(kind, &value["options"]))
+    {
         return delegate(&bytes);
     }
     let job: Job = serde_json::from_value(value).context("invalid resolved job")?;
@@ -403,6 +411,7 @@ fn run() -> Result<i32> {
     let cwd = env::current_dir()?.canonicalize()?;
     let progress = progress::Progress::new(&cwd, job.inputs.iter().map(|input| &input.path));
     let result = match job.kind.as_str() {
+        "generate" | "evaluate" => runtime_eval::run(&job, &cwd, &progress)?,
         "benchmark" => benchmark::run(&job, &cwd, &progress)?,
         "compare" => compare::run(&job, &cwd, &progress)?,
         brewery_worker::trace::JOB => trace::run(&job, &cwd, &progress)?,
@@ -415,6 +424,9 @@ fn run() -> Result<i32> {
         }
         brewery_worker::hgn_edit::JOB => hgn_edit::run(&job, &cwd)?,
         brewery_worker::hgn_checks::JOB => hgn_checks::run(&job, &cwd)?,
+        kind if job.inputs.first().is_some_and(|i| brewery_worker::qwen4_direction::job(kind, &i.kind)) => {
+            qwen4_direction::run(&job, &cwd, &progress)?
+        }
         brewery_worker::behavior_direction::JOB => behavior_direction::run(&job, &cwd, &progress)?,
         brewery_worker::scratch_eval::CHECKS => scratch_checks::run(&job, &cwd, &progress)?,
         brewery_worker::locate_edit::JOB => scratch_locate::run(&job, &cwd, &progress)?,
@@ -435,9 +447,13 @@ fn run() -> Result<i32> {
             );
             gguf_conversion::run(&job, &cwd, &progress)?
         }
-        "hf_download" => hf_download::run(&job, &cwd, &progress)?,
+        "hf_download" | brewery_worker::hf_download::REGISTER => hf_download::run(&job, &cwd, &progress)?,
+        brewery_worker::hf_download::PUBLISH => hf_publish::run(&job, &cwd, &progress)?,
         brewery_worker::qsa::JOB => qsa::run(&job, &cwd, &progress)?,
         brewery_worker::imatrix::JOB => imatrix::run(&job, &cwd, &progress)?,
+        brewery_worker::gguf_quality::JOB | brewery_worker::gguf_quality::STAGE => {
+            gguf_quality::run(&job, &cwd, &progress)?
+        }
         brewery_worker::exl3_layer::JOB => exl3_layer::run(&job, &cwd, &progress)?,
         "weight_inspect" | "weight_propose" | "weight_tune" | "weight_apply" => {
             weight::run(&job, &cwd, &progress)?
@@ -460,13 +476,48 @@ fn run() -> Result<i32> {
 }
 
 fn main() {
-    let result = if env::args().skip(1).eq(["--qsa-probe"]) {
-        qsa::probe().map(|value| {
+    let args = env::args_os().skip(1).collect::<Vec<_>>();
+    let result = match args.as_slice() {
+        [probe] if probe == "--qsa-probe" => qsa::probe().map(|value| {
             println!("{value}");
             0
-        })
-    } else {
-        run()
+        }),
+        [verify, root] if verify == "--verify-hf-receipt" => {
+            let receipt = brewery_worker::decode(io::stdin().lock());
+            receipt.and_then(|r| hf_download::verify_offline(r, Path::new(root))).map(|()| {
+                println!("{}", json!({"verified":true}));
+                0
+            })
+        }
+        [probe, kind] if probe == "--offline-inference-probe" => (|| -> Result<i32> {
+            let kind = kind.to_str().context("invalid offline runtime kind")?;
+            let receipt = match runtime_eval::probe(kind) {
+                Ok(receipt) => json!({"ready":true,"receipt":receipt}),
+                Err(error) => json!({"ready":false,"reason":error.to_string()}),
+            };
+            println!("{receipt}");
+            Ok(0)
+        })(),
+        [probe] if probe == "--offline-inference-probe" => Err(anyhow::anyhow!("missing offline runtime kind")),
+        [probe] if probe == "--gguf-eligibility" => (|| {
+            let job: Job = serde_json::from_slice(&bounded(io::stdin().lock(), 32 << 10)?)?;
+            ensure!(
+                job.kind == "inspect",
+                "eligibility only supports GGUF inspect"
+            );
+            let cwd = env::current_dir()?.canonicalize()?;
+            let progress =
+                progress::Progress::new(&cwd, job.inputs.iter().map(|input| &input.path));
+            let result = match gguf_conversion::eligibility(&job, &cwd, &progress) {
+                Ok(ok) => ok,
+                Err(e) => {
+                    json!({"eligible":false,"reason":e.to_string().chars().take(512).collect::<String>()})
+                }
+            };
+            println!("{result}");
+            Ok(0)
+        })(),
+        _ => run(),
     };
     let code = match result {
         Ok(code) => code,

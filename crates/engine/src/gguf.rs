@@ -1,9 +1,11 @@
 //! Check metadata that affects the set of files and the trace engine selected.
 //! The native reader still validates tensor metadata and loads the model.
-use anyhow::{bail, ensure, Context, Result};
-use serde_json::{json, Value};
+use crate::gguf_conversion::inventory::{Namespace, Tensor, align};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     fs::File,
     io::{BufReader, Read, Seek},
     path::Path,
@@ -11,6 +13,125 @@ use std::{
 
 pub fn trace_metadata(path: &Path, attested_shards: usize) -> Result<Value> {
     let file = File::open(path)?;
+    let (metadata, _, _) = read_metadata(file, true)?;
+    let (arch, variant, template) = (metadata.arch, metadata.variant, metadata.template);
+    ensure!(
+        arch.as_deref().is_some_and(|a| !a.is_empty()),
+        "GGUF architecture missing"
+    );
+    ensure!(
+        arch.as_deref() != Some("deepseek4") || variant.as_deref() != Some("v41_flash"),
+        "native routing captures are not supported by GGUF compare"
+    );
+    ensure!(
+        metadata.split.0.unwrap_or(1).max(1) == attested_shards as u64
+            && metadata.split.1.unwrap_or(0) == 0,
+        "GGUF split metadata disagrees with staged shards"
+    );
+    let template_sha = template
+        .as_ref()
+        .map(|s| format!("{:x}", Sha256::digest(s.as_bytes())));
+    Ok(
+        json!({"architecture":arch,"embedded_default_template_sha256":template_sha,
+              "staged_shards":attested_shards}),
+    )
+}
+
+struct Metadata {
+    arch: Option<String>,
+    variant: Option<String>,
+    template: Option<String>,
+    split: (Option<u64>, Option<u64>),
+    split_tensors: Option<u64>,
+    alignment: u64,
+}
+
+pub(crate) const MAX_TENSORS: usize = 1_000_000;
+
+pub(crate) struct Shard {
+    pub count: Option<u64>,
+    pub index: Option<u64>,
+    pub total_tensors: Option<u64>,
+    pub tensors: BTreeSet<String>,
+}
+
+pub(crate) fn shard(file: File) -> Result<Shard> {
+    let bytes = file.metadata()?.len();
+    let (metadata, mut r, (limit, tensor_count)) = read_metadata(file, false)?;
+    ensure!(
+        tensor_count <= MAX_TENSORS as u64,
+        "GGUF tensor count exceeds inspection bounds"
+    );
+    let mut tensors = BTreeSet::new();
+    let mut payload = 0;
+    for _ in 0..tensor_count {
+        let name = read_string(&mut r, limit, 63)?;
+        ensure!(
+            !name.is_empty() && !name.contains('\0') && tensors.insert(name),
+            "invalid or duplicate GGUF tensor name"
+        );
+        let dims = number(&mut r, 4)?;
+        ensure!(
+            (1..=4).contains(&dims),
+            "invalid GGUF tensor dimension count"
+        );
+        let mut shape = Vec::with_capacity(dims as usize);
+        for _ in 0..dims {
+            let n = number(&mut r, 8)?;
+            ensure!((1..=i64::MAX as u64).contains(&n), "invalid GGUF tensor size");
+            shape.push(n);
+        }
+        let ty = number(&mut r, 4)?;
+        let offset = number(&mut r, 8)?;
+        let namespace = if (100..=104).contains(&ty) {
+            Namespace::RocmFpx
+        } else {
+            Namespace::Stock
+        };
+        let tensor = Tensor { shape, ty, offset };
+        ensure!(
+            offset == align(payload, metadata.alignment)? && r.stream_position()? <= limit,
+            "invalid GGUF tensor offset or table size"
+        );
+        let bytes = if let Some((block, width)) = match ty {
+            // These storage types are not selectable conversion targets.
+            9 => Some((32, 36)),    // Q8_1
+            15 => Some((256, 292)), // Q8_K
+            28 => Some((1, 8)),     // F64
+            43 => Some((1, 1)),     // F8_E4M3
+            _ => None,
+        } {
+            ensure!(tensor.shape[0] % block == 0, "invalid GGUF tensor row size");
+            tensor.shape[1..].iter().try_fold(
+                (tensor.shape[0] / block)
+                    .checked_mul(width)
+                    .context("GGUF tensor size overflow")?,
+                |n, dim| n.checked_mul(*dim).context("GGUF tensor size overflow"),
+            )?
+        } else {
+            tensor.bytes(ty, namespace)?
+        };
+        payload = offset
+            .checked_add(bytes)
+            .context("GGUF tensor extent overflow")?;
+    }
+    if tensor_count > 0 {
+        let data = align(r.stream_position()?, metadata.alignment)?;
+        let payload = align(payload, metadata.alignment)?;
+        ensure!(
+            data.checked_add(payload).is_some_and(|end| end <= bytes),
+            "GGUF tensor payload is truncated"
+        );
+    }
+    Ok(Shard {
+        count: metadata.split.0,
+        index: metadata.split.1,
+        total_tensors: metadata.split_tensors,
+        tensors,
+    })
+}
+
+fn read_metadata(file: File, trace: bool) -> Result<(Metadata, BufReader<File>, (u64, u64))> {
     let limit = file.metadata()?.len().min(128 << 20);
     let mut r = BufReader::new(file);
     let mut magic = [0; 4];
@@ -19,16 +140,18 @@ pub fn trace_metadata(path: &Path, attested_shards: usize) -> Result<Value> {
         &magic == b"GGUF" && matches!(number(&mut r, 4)?, 2 | 3),
         "unsupported GGUF header"
     );
-    ensure!(number(&mut r, 8)? > 0, "GGUF contains no tensors");
+    let tensors = number(&mut r, 8)?;
     let count = number(&mut r, 8)?;
     ensure!(count < 65536, "too many GGUF metadata fields");
     let (mut arch, mut variant, mut template, mut split_count, mut split_index) =
         (None, None, None, None, None);
+    let mut split_tensors = None;
+    let mut alignment = None;
     for _ in 0..count {
         let key = read_string(&mut r, limit, 4096)?;
         let ty = number(&mut r, 4)?;
         match key.as_str() {
-            "general.architecture" | "deepseek4.variant" | "tokenizer.chat_template" => {
+            "general.architecture" | "deepseek4.variant" | "tokenizer.chat_template" if trace => {
                 let dst = match key.as_str() {
                     "general.architecture" => &mut arch,
                     "deepseek4.variant" => &mut variant,
@@ -46,15 +169,33 @@ pub fn trace_metadata(path: &Path, attested_shards: usize) -> Result<Value> {
                 } else {
                     &mut split_index
                 };
-                let width = match ty {
-                    0 => 1,
-                    2 => 2,
-                    4 => 4,
-                    10 => 8,
-                    _ => bail!("invalid {key} type"),
-                };
-                ensure!(dst.is_none(), "duplicate {key}");
-                *dst = Some(number(&mut r, width)?);
+                ensure!(
+                    ty == 2 && dst.is_none(),
+                    "invalid or duplicate {key} metadata"
+                );
+                *dst = Some(number(&mut r, 2)?);
+            }
+            "general.alignment" => {
+                ensure!(
+                    ty == 4 && alignment.is_none(),
+                    "invalid or duplicate {key} metadata"
+                );
+                let n = number(&mut r, 4)?;
+                ensure!(n.is_power_of_two(), "invalid GGUF alignment");
+                alignment = Some(n);
+            }
+            "split.tensors.count" => {
+                // llama-gguf-split writes this as int32.
+                ensure!(
+                    ty == 5 && split_tensors.is_none(),
+                    "invalid or duplicate {key} metadata"
+                );
+                let total = number(&mut r, 4)?;
+                ensure!(
+                    (1..=MAX_TENSORS as u64).contains(&total),
+                    "invalid GGUF split tensor count"
+                );
+                split_tensors = Some(total);
             }
             _ if ty == 9 => {
                 let member = number(&mut r, 4)?;
@@ -87,24 +228,24 @@ pub fn trace_metadata(path: &Path, attested_shards: usize) -> Result<Value> {
         );
     }
     ensure!(
-        arch.as_deref().is_some_and(|a| !a.is_empty()),
-        "GGUF architecture missing"
+        tensors > 0
+            || (split_count.is_some_and(|count| count > 1)
+                && split_index == Some(0)
+                && split_tensors.is_some()),
+        "GGUF contains no tensors"
     );
-    ensure!(
-        arch.as_deref() != Some("deepseek4") || variant.as_deref() != Some("v41_flash"),
-        "native routing captures are not supported by GGUF compare"
-    );
-    ensure!(
-        split_count.unwrap_or(1).max(1) == attested_shards as u64 && split_index.unwrap_or(0) == 0,
-        "GGUF split metadata disagrees with staged shards"
-    );
-    let template_sha = template
-        .as_ref()
-        .map(|s| format!("{:x}", Sha256::digest(s.as_bytes())));
-    Ok(
-        json!({"architecture":arch,"embedded_default_template_sha256":template_sha,
-              "staged_shards":attested_shards}),
-    )
+    Ok((
+        Metadata {
+            arch,
+            variant,
+            template,
+            split: (split_count, split_index),
+            split_tensors,
+            alignment: alignment.unwrap_or(32),
+        },
+        r,
+        (limit, tensors),
+    ))
 }
 
 pub(crate) fn scalar_width(ty: u64) -> Result<u64> {
