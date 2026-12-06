@@ -35,6 +35,8 @@ pub const KINDS: &[&str] = &[
     brewery_worker::qsa::JOB,
     brewery_worker::imatrix::JOB,
     brewery_worker::gguf_quality::JOB,
+    brewery_worker::strata::INSPECT,
+    brewery_worker::strata::VERIFY,
 ];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -139,8 +141,12 @@ impl NewModel {
                 | "mtp"
                 | brewery_worker::qsa::CORPUS
                 | brewery_worker::qsa::INDEXER
+                | brewery_worker::strata::KIND
         ) {
             return Err("unknown model or input kind".into());
+        }
+        if kind == brewery_worker::strata::KIND && !brewery_worker::strata::source(&kind, path) {
+            return Err("STRATA registration requires a .strata path".into());
         }
         let name = self
             .name
@@ -795,6 +801,8 @@ impl Host {
                     | brewery_worker::qsa::JOB
                     | brewery_worker::imatrix::JOB
                     | brewery_worker::gguf_quality::JOB
+                    | brewery_worker::strata::INSPECT
+                    | brewery_worker::strata::VERIFY
             ) || crate::weights::is_kind(kind);
             let enabled = options.remove(kind).unwrap_or(!opt_in)
                 && (kind != "benchmark" || benchmark_configured);
@@ -821,6 +829,8 @@ impl Host {
                         "Configure the pinned CPU importance-matrix collector and opt in on this worker"
                     } else if kind == brewery_worker::gguf_quality::JOB {
                         "Configure pinned CPU llama-perplexity and a held-out corpus on this worker"
+                    } else if brewery_worker::strata::job(kind) {
+                        "Install the STRATA reader and opt in on the source worker"
                     } else if crate::weights::is_kind(kind) {
                         "Weight editing is not configured on this worker"
                     } else if opt_in {
@@ -1188,6 +1198,8 @@ pub const SIMPLE_WORKFLOWS: &[&str] = &[
     "transfer",
     "transfer_preview",
     brewery_worker::qsa::JOB,
+    brewery_worker::strata::INSPECT,
+    brewery_worker::strata::VERIFY,
 ];
 
 pub fn standard_job_host_blocker(host: &Host, kind: &str) -> Option<Reason> {
@@ -1500,6 +1512,22 @@ impl NewJob {
             }
         }
         let main = inputs.first().map_or("", |m| &m.kind);
+        use brewery_worker::strata;
+        if strata::job(&self.kind) {
+            if prompt.is_some()
+                || host == "auto"
+                || !matches!(inputs.as_slice(), [input] if input.host == host
+                    && strata::source(&input.kind, Path::new(&input.path)))
+            {
+                return Err("STRATA jobs need one registered .strata input on its source worker and no prompt".into());
+            }
+            strata::expected_sha256(&self.kind, &Value::Object(self.options.clone()))
+                .map_err(|err| err.to_string())?;
+            return Ok(self.records(host, inputs, prompt, format));
+        }
+        if inputs.iter().any(|input| input.kind == strata::KIND) {
+            return Err("STRATA inputs only support structural inspect and verify jobs".into());
+        }
         if brewery_worker::runtime_eval::requested(&self.kind, &Value::Object(self.options.clone()))
         {
             use brewery_worker::runtime_eval;

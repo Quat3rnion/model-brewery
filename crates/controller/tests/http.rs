@@ -67,6 +67,8 @@ mod exl3_layer;
 
 #[path = "support/qsa.rs"]
 mod qsa;
+#[path = "support/strata.rs"]
+mod strata;
 
 #[test]
 fn release_activation_status_is_read_only_over_http_and_mcp() {

@@ -25,6 +25,7 @@ mod runtime_packages;
 mod scratch_checks;
 mod scratch_locate;
 mod sensitivity;
+mod strata;
 mod trace;
 mod w0_libraries;
 mod weight;
@@ -69,6 +70,7 @@ struct Input {
     // Set only by the worker on the resolved input. This labels the
     // verification phase; it is not a substitute for checking payloads.
     integrity_basis: Option<IntegrityBasis>,
+    strata_source_stamp: Option<brewery_worker::strata::Stamp>,
 }
 
 #[derive(Deserialize)]
@@ -411,6 +413,9 @@ fn run() -> Result<i32> {
     let cwd = env::current_dir()?.canonicalize()?;
     let progress = progress::Progress::new(&cwd, job.inputs.iter().map(|input| &input.path));
     let result = match job.kind.as_str() {
+        brewery_worker::strata::INSPECT | brewery_worker::strata::VERIFY => {
+            strata::run(&job, &progress)?
+        }
         "generate" | "evaluate" => runtime_eval::run(&job, &cwd, &progress)?,
         "benchmark" => benchmark::run(&job, &cwd, &progress)?,
         "compare" => compare::run(&job, &cwd, &progress)?,

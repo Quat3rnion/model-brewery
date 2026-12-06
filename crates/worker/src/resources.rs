@@ -164,6 +164,8 @@ pub fn engine_job(kind: &str) -> bool {
             | crate::imatrix::JOB
             | crate::gguf_quality::STAGE
             | crate::gguf_quality::JOB
+            | crate::strata::INSPECT
+            | crate::strata::VERIFY
     )
 }
 

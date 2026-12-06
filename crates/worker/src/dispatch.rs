@@ -315,6 +315,12 @@ impl InitialRelaySlots {
 }
 
 fn stage(cfg: &Config, action: &str, dest: &str, id: &str, job: Job) -> Wire<Reply> {
+    if strata::job(&job.kind) {
+        ensure_wire(
+            action == "start" && matches!(job.inputs.as_slice(), [i] if i.host == dest),
+            "STRATA jobs require a direct input on the selected source worker",
+        )?;
+    }
     if job.inputs.first().is_some_and(|i| brewery_worker::qwen4_direction::job(&job.kind, &i.kind)) {
         ensure_wire(action == "start" && job.inputs.len() == 1 && job.inputs[0].host == dest,
             "Qwen4 direction jobs require an indexed HF input on the source worker")?;

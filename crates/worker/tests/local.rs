@@ -583,6 +583,31 @@ fn hgn_edit_grant_is_bound_to_job_host_path_and_parent() {
 }
 
 #[test]
+fn strata_prepare_does_not_write_outside_worker_job_scope() {
+    let t = Rig::new();
+    let source = t.src.join("tiny.strata");
+    fs::write(&source, b"synthetic").unwrap();
+    let mut config: Value = serde_json::from_slice(&fs::read(&t.b).unwrap()).unwrap();
+    config["scratch_access"] = json!({
+        "job_id":"scoped-job","paths":{(source.to_str().unwrap()):"a".repeat(64)}
+    });
+    fs::write(&t.b, config.to_string()).unwrap();
+    fs::set_permissions(&t.b, fs::Permissions::from_mode(0o600)).unwrap();
+
+    for (kind, outside) in [("strata_inspect", "outside-inspect"), ("strata_verify", "outside-verify")] {
+        let job = json!({"kind":kind,"inputs":[{"host":"b","kind":"strata","path":source}]});
+        let reply = testrpc_prepare(&t, outside, job);
+        assert!(!t.root.join("b/jobs").join(outside).exists(), "{kind}: {reply}");
+        assert_eq!(reply["error"], "scratch worker config is scoped to one job");
+    }
+    let job = json!({"kind":"strata_inspect","inputs":[{"host":"b","kind":"strata","path":source}]});
+    let denied = testrpc_prepare(&t, "scoped-job", job.clone());
+    assert_eq!(denied["ok"]["state"], "failed", "{denied}");
+    assert_eq!(testrpc_prepare(&t, "scoped-job", job), denied);
+    assert!(t.root.join("b/jobs/scoped-job/state.json").is_file());
+}
+
+#[test]
 fn scratch_grant_is_job_scoped_exact_and_verified_before_use() {
     let t = Rig::new();
     let private = t.root.join("private");

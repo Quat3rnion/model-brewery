@@ -80,6 +80,8 @@ fn stage(kind: &str) -> &'static str {
         "plan" => "Planning conversion",
         "convert" => "Converting model",
         "verify" => "Verifying model",
+        brewery_worker::strata::INSPECT => "Inspecting STRATA metadata",
+        brewery_worker::strata::VERIFY => "Verifying STRATA structure",
         "generate" => "Generating response",
         "evaluate" => "Evaluating model",
         "baseline" => "Running baseline",
@@ -129,6 +131,20 @@ pub fn engine_exit(base: &Path, status: ExitStatus) -> String {
         "HF inference is unavailable: the installed runtime does not match BREWERY_HF_RUNTIME_RECORDS_SHA256"
     } else if log.lines().any(|s| s.starts_with("bf16-to-hgn: config ")) {
         "Converter rejected model configuration; check the input model and converter support"
+    } else if let Some(strata) = [
+        ("strata header invalid", "STRATA header invalid"),
+        ("strata manifest invalid", "STRATA manifest invalid"),
+        ("strata tensor tables invalid", "STRATA tensor tables invalid"),
+        ("strata expert directory invalid", "STRATA expert directory invalid"),
+        ("strata section digest mismatch", "STRATA section digest mismatch"),
+        ("strata whole-file sha-256 mismatch", "STRATA whole-file SHA-256 mismatch"),
+        ("strata source changed", "STRATA source changed"),
+    ].into_iter().find_map(|(prefix, message)| {
+        log.lines().any(|line| line.strip_prefix("brewery-engine: ").is_some_and(|detail| {
+            detail == prefix || detail.strip_prefix(prefix).is_some_and(|rest| rest.starts_with(": "))
+        })).then_some(message)
+    }) {
+        strata
     } else {
         "Native engine failed; inspect the private worker log"
     };

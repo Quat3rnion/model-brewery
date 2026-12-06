@@ -3197,7 +3197,7 @@
         "x-brewery-max-utf8-bytes": 4096,
         "description": "Absolute worker path, at most 4096 UTF-8 bytes, without '..' segments or control characters. Registration also requires a filename component."
       },
-      "ModelKind": {"type": "string", "enum": ["gguf", "hf", "safetensors", "hgn", "hgn-archive", "brewery-bundle", "hgn-v2", "ht43", "gsm8k-baseline", "gsm8k-predictions", "gsm8k-evaluation", "assets", "imatrix", "imatrix-calibration", "ngram", "vision", "mtp", "weight-calibration", "qsa-corpus", "qsa-indexer"], "description": "hgn-archive is a structural native HGN archive. qsa-corpus is a training or held-out corpus. qsa-indexer contains trained indexer weights only. These kinds are not inference models."},
+      "ModelKind": {"type": "string", "enum": ["gguf", "hf", "safetensors", "hgn", "hgn-archive", "brewery-bundle", "hgn-v2", "ht43", "gsm8k-baseline", "gsm8k-predictions", "gsm8k-evaluation", "assets", "imatrix", "imatrix-calibration", "ngram", "vision", "mtp", "weight-calibration", "qsa-corpus", "qsa-indexer", "strata"], "description": "hgn-archive is a structural native HGN archive. qsa-corpus is a training or held-out corpus. qsa-indexer contains trained indexer weights only. strata is a native Qwen4 text STRATA v1.2 pack for structural jobs only. These kinds are not inference models."},
       "NewModel": {
         "type": "object", "required": ["host", "path", "kind"], "additionalProperties": false,
         "properties": {
@@ -3259,7 +3259,7 @@
           "truncated": {"type": "boolean"}
         }
       },
-      "JobKind": {"type": "string", "enum": ["compare", "trace", "inspect", "plan", "convert", "verify", "generate", "evaluate", "baseline", "benchmark", "transfer", "transfer_preview", "cache_cleanup", "hf_download", "hf_register", "publish_hf", "weight_inspect", "weight_propose", "weight_tune", "weight_apply", "exl3_layer", "sensitivity", "circuit", "quantization_damage", "behavior_direction", "qsa_train", "imatrix", "gguf_quality"]},
+      "JobKind": {"type": "string", "enum": ["compare", "trace", "inspect", "plan", "convert", "verify", "generate", "evaluate", "baseline", "benchmark", "transfer", "transfer_preview", "cache_cleanup", "hf_download", "hf_register", "publish_hf", "weight_inspect", "weight_propose", "weight_tune", "weight_apply", "exl3_layer", "sensitivity", "circuit", "quantization_damage", "behavior_direction", "qsa_train", "imatrix", "gguf_quality", "strata_inspect", "strata_verify"]},
       "JobState": {"type": "string", "enum": ["queued", "running", "succeeded", "failed", "cancelled"]},
       "CapabilityMap": {
         "type": "object", "description": "Map from each known job kind to its availability.",
@@ -3383,6 +3383,7 @@
               {"$ref": "#/components/schemas/AblationSearchRequest"},
               {"$ref": "#/components/schemas/WeightSpectraFilter"},
               {"$ref": "#/components/schemas/GgufQualityOptions"},
+              {"$ref": "#/components/schemas/StrataVerifyOptions"},
               {"$ref": "#/components/schemas/GgufRuntimeOptions"},
               {"$ref": "#/components/schemas/OfflineEvaluationOptions"}
             ]
@@ -3445,7 +3446,8 @@
           {"$ref": "#/components/schemas/BehaviorDirectionJob"},
           {"$ref": "#/components/schemas/QsaTrainJob"},
           {"$ref": "#/components/schemas/ImatrixJob"},
-          {"$ref": "#/components/schemas/GgufQualityJob"}
+          {"$ref": "#/components/schemas/GgufQualityJob"},
+          {"$ref": "#/components/schemas/StrataInspectJob"}, {"$ref": "#/components/schemas/StrataVerifyJob"}
         ],
         "discriminator": {
           "propertyName": "kind",
@@ -3464,9 +3466,34 @@
             "behavior_direction": "#/components/schemas/BehaviorDirectionJob",
             "qsa_train": "#/components/schemas/QsaTrainJob",
             "imatrix": "#/components/schemas/ImatrixJob",
-            "gguf_quality": "#/components/schemas/GgufQualityJob"
+            "gguf_quality": "#/components/schemas/GgufQualityJob",
+            "strata_inspect": "#/components/schemas/StrataInspectJob", "strata_verify": "#/components/schemas/StrataVerifyJob"
           }
         }
+      },
+      "StrataInspectJob": {
+        "description": "Inspect one registered native Qwen4 text STRATA v1.2 pack on its source worker. Check the header, manifest, and expert directory, with SHA-256 checks of sections 0 and 3 only. Does not verify the full file, establish provenance, or measure runtime.",
+        "allOf": [{"$ref":"#/components/schemas/JobRequestFields"}, {"$ref":"#/components/schemas/NoPrompt"}, {"$ref":"#/components/schemas/RequiredHost"}],
+        "required":["input_ids"],
+        "properties":{
+          "kind":{"const":"strata_inspect"},
+          "input_ids":{"minItems":1,"maxItems":1,"x-brewery-input-kinds":[["strata"]]},
+          "options":{"type":"object","maxProperties":0}
+        }
+      },
+      "StrataVerifyJob": {
+        "description": "Structurally verify one registered native Qwen4 text STRATA v1.2 pack on its source worker. Check all section digests and compute the full file SHA-256, including padding. Reject a mismatch if expected_sha256 is supplied. Success does not establish trusted provenance or qualify runtime.",
+        "allOf": [{"$ref":"#/components/schemas/JobRequestFields"}, {"$ref":"#/components/schemas/NoPrompt"}, {"$ref":"#/components/schemas/RequiredHost"}],
+        "required":["input_ids"],
+        "properties":{
+          "kind":{"const":"strata_verify"},
+          "input_ids":{"minItems":1,"maxItems":1,"x-brewery-input-kinds":[["strata"]]},
+          "options":{"$ref":"#/components/schemas/StrataVerifyOptions"}
+        }
+      },
+      "StrataVerifyOptions": {
+        "type":"object","additionalProperties":false,
+        "properties":{"expected_sha256":{"$ref":"#/components/schemas/Sha256"}}
       },
       "GgufQualityJob": {
         "description": "Measure paired perplexity, mean and 99th-percentile KL divergence, and top-token agreement on two unsplit GGUFs on one quality worker. The order is candidate, reference. Use the same architecture and tokenizer. The worker corpus and both inputs must match the supplied SHA-256 pins. Choose at least 100 scored tokens: chunks times (ctx / 2 minus 1).",

@@ -115,6 +115,38 @@ by this capability. Preflight includes the archive that stays on disk and the
 temporary verification copy. Verify checks the space for its copy, not for a
 second conversion. The check does not reserve space.
 
+## Inspect or verify a STRATA pack
+
+Enable `capabilities.strata_inspect` and `capabilities.strata_verify` for a
+standard worker that runs the updated engine. Put the regular `.strata` file in
+one of the worker's approved `source_roots`. A symlink or hard link is not
+accepted. Register the pack in the Library with kind `strata` through
+`POST /api/models` or the `register_model` MCP tool.
+
+Submit `strata_inspect` or `strata_verify` through `POST /api/jobs` or
+the `create_job` MCP tool. Set `host` to the source worker and supply the
+one Library ID in `input_ids`. These jobs accept the native Qwen4-35B-A3B
+text STRATA v1.2 Compact, Balanced, and Ultra layouts, not sidecars or other
+STRATA layouts.
+
+Inspect checks the header and the structure and SHA-256 of sections 0 and 3
+(the manifest and expert directory). It does not read weight payloads or
+compute a full file hash. Verify checks all section digests and returns the
+SHA-256 of the entire file, including padding. Supply `options.expected_sha256`
+to compare that hash against a known digest. The worker rejects a changed file
+after input resolution. A Library entry itself does not make a file immutable.
+
+Both results are structural only. They do not establish trusted provenance,
+measure runtime, qualify a release, or create a new Library artifact.
+
+To run the HTTP and MCP integration tests with a synthetic sparse pack, install
+OpenSSH (`ssh`, `sshd`, and `ssh-keygen`) for the loopback worker test:
+
+```sh
+cargo build --release --locked -p brewery-engine -p brewery-worker
+cargo test --release --locked -p brewery-controller --test http strata:: -- --ignored
+```
+
 ## Crates
 
 | Crate | Binary | Purpose |

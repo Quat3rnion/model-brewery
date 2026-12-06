@@ -1085,6 +1085,26 @@ async fn drive(
                 use WorkerState::*;
                 match reply.state {
                     Succeeded => {
+                        if brewery_worker::strata::job(&job.kind)
+                            && !reply.result.as_ref().is_some_and(|result| {
+                                brewery_worker::strata::valid_receipt(
+                                    &job.kind,
+                                    &job.host,
+                                    envelope.options.get("expected_sha256").and_then(Value::as_str),
+                                    result,
+                                )
+                            })
+                        {
+                            update(
+                                app,
+                                &job,
+                                State::Failed,
+                                "Invalid STRATA receipt",
+                                Some("The worker did not return the expected STRATA structural receipt".into()),
+                                None,
+                            )?;
+                            return Ok(());
+                        }
                         if interrupt
                             && !current.cancel_requested
                             && matches!(job.kind.as_str(), "hf_download" | brewery_worker::hf_download::REGISTER | brewery_worker::qsa::JOB)
