@@ -368,7 +368,7 @@ impl Conversion {
         let host = request.host.unwrap_or_else(|| source.host.clone());
         let requested_host = (host == "auto").then(|| host.clone());
         let created_at = now();
-        let mut row = Self {
+        let row = Self {
             format: request.format,
             id: id(),
             host,
@@ -391,13 +391,6 @@ impl Conversion {
             quality_status: None,
             quality_reason: None,
         };
-        if request.format == Format::Strata {
-            // The Strata workflow has no runtime quality stage.
-            row.quality_status = Some(QualityStatus::NotChecked);
-            row.quality_reason = Some(
-                "Quality not checked: the STRATA workflow has no runtime quality gate.".into(),
-            );
-        }
         // Validate the complete conversion options and role layout before
         // choosing a worker or enqueuing the first stage.
         let recipe = if let Some(selection) = gguf {
@@ -618,6 +611,16 @@ impl Conversion {
         if self.format.is_hgn() {
             return;
         }
+        if self.format == Format::Strata {
+            // The STRATA workflow has no runtime quality stage. This is set
+            // here, where quality is decided, not in prepare: every caller
+            // runs configure_quality after prepare and would overwrite it.
+            self.quality_reason = Some(
+                "Quality not checked: the STRATA workflow has no runtime quality gate.".into(),
+            );
+            self.quality_status = Some(QualityStatus::NotChecked);
+            return;
+        }
         self.quality_reason = Self::quality_skip_reason(host, conversion).map(str::to_owned);
         self.quality_status = Some(if self.quality_reason.is_none() {
             QualityStatus::Pending
@@ -643,7 +646,8 @@ impl Conversion {
     }
 
     fn quality_blocker(&self, host: &Host, conversion: &Envelope) -> Option<Reason> {
-        if self.format.is_hgn() {
+        if self.format.is_hgn() || self.format == Format::Strata {
+            // Neither workflow has a runtime quality gate to be ready for.
             return None;
         }
         if let Some(reason) = Self::quality_skip_reason(host, conversion) {

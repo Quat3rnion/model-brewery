@@ -137,3 +137,21 @@ fn strata_conversion_runs_the_balanced_workflow_and_registers_its_artifact() {
         app.remove(marker);
     }
 }
+
+#[test]
+fn strata_conversion_has_no_runtime_quality_gate() {
+    let app = strata_app(true);
+    let source = app.register("alpha", "hf", "/models/qwen4-bf16");
+    let request = json!({"format":"strata","input_ids":[source],"host":"alpha",
+        "options":{"tier":"balanced"}});
+    let queued = app.json("POST", "/api/conversions", Some(request), 201);
+    // The quality fields are decided by configure_quality, not by prepare:
+    // a STRATA conversion never queues or waits on a quality stage, so the
+    // submission records "not checked" with the STRATA reason on every worker.
+    assert_eq!(queued["quality_status"], "not_checked", "{queued}");
+    let reason = queued["quality_reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("STRATA"),
+        "a STRATA submission must carry the no-quality-gate reason, not a GGUF one: {queued}"
+    );
+}
