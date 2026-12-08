@@ -49,6 +49,14 @@ pub fn supervise(w: &Worker, id: &str) -> Result<()> {
             r.inputs.len() == job.inputs.len(),
             "unresolved worker inputs"
         );
+        if strata::job(&job.kind)
+            && (!w.cfg.strata_allowed(&r.action, &job)
+                || !w.supports_resources(&r.action, &job)
+                || !r.inputs.values().all(|input| w.cfg.strata_source_allowed(input)))
+        {
+            r.reply = Reply::error("Source input unavailable: the STRATA source root or worker policy changed");
+            return w.put(id, &r);
+        }
         if !w.conversion_slot(&job)? {
             return Ok(());
         }
@@ -695,7 +703,7 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
             .arg(&w.cfg.engine);
         c
     } else if let Some(wrapper) = w.cfg.admission.as_ref().filter(|_| {
-        !hf_source && publish.is_none() && gradient_backend.map_or(
+        !strata::job(&job.kind) && !hf_source && publish.is_none() && gradient_backend.map_or(
             gpu_edit
                 || (!matches!(
                     job.kind.as_str(),

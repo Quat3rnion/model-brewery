@@ -220,6 +220,26 @@ impl Config {
             .map(PathBuf::as_path)
     }
 
+    fn strata_allowed(&self, action: &str, job: &Job) -> bool {
+        action == "start" && job.prompt.is_none()
+            && self.pinned_publication.is_none()
+            && !self.engine_env.contains_key("BREWERY_EXPECTED_SOURCE_SHA256")
+            && env::var_os("BREWERY_EXPECTED_SOURCE_SHA256").is_none()
+            && self.scratch_access.is_none()
+            && self.hy4_plan.is_none()
+            && self.weight_editor_host.is_none()
+            && self.backend_weight_download_root.is_none()
+            && self.hf_download.as_ref().is_none_or(|config| config.allow_other_jobs)
+            && matches!(job.inputs.as_slice(), [input] if strata::source(&input.kind, &input.path))
+            && strata::expected_sha256(&job.kind, &job.options).is_ok()
+    }
+
+    fn strata_source_allowed(&self, input: &Input) -> bool {
+        self.configured_source_root(&input.path).is_some()
+            && !hgn_edit::private_path(&input.path)
+            && !weight_source::scratch::indexed::private_path(&input.path)
+    }
+
     fn cache_dir(&self) -> PathBuf {
         self.root.join("cache")
     }
@@ -606,6 +626,22 @@ impl Worker {
         self.cfg
             .resource_bounds
             .unwrap_or(resources::Bounds::standard(true))
+    }
+
+    fn supports_resources(&self, action: &str, job: &Job) -> bool {
+        let req = job.resources;
+        if req.is_empty() {
+            return true;
+        }
+        let supported = self.resource_bounds();
+        self.resource_enabled()
+            && req.for_job(&job.kind) == req
+            && matches!(action, "start" | "transfer" | "preview_transfer")
+            && resources::Bounds::MAX.validate(&req).is_ok()
+            && req.concurrency.is_none_or(|n| supported.concurrency.is_some_and(|bound| n <= bound.max))
+            && (req.cpu_threads.is_none() || supported.cpu_threads.is_some())
+            && (req.min_free_ram_bytes.is_none() || supported.min_free_ram_bytes.is_some())
+            && (req.disk_reserve_bytes.is_none() || supported.disk_reserve_bytes.is_some())
     }
 
     fn resource_floor(&self, r: &Record) -> u64 {
@@ -1282,11 +1318,36 @@ impl Worker {
                 .is_none_or(|access| access.job_id == id),
             "scratch worker config is scoped to one job"
         );
+        if strata::job(&job.kind) {
+            if let Some(r) = self.get(id)? {
+                if let Some(old) = r.job {
+                    ensure!(
+                        r.action == action && to_value(old)? == to_value(job)?,
+                        "job ID already has a different request"
+                    );
+                }
+                return Ok(r.reply);
+            }
+            let reply = if !self.cfg.strata_allowed(&action, &job)
+                || !job.inputs.iter().all(|input| token(&input.host).is_ok() && absolute(&input.path).is_ok())
+            {
+                Reply::error("STRATA jobs require one direct .strata input and valid options on a standard worker")
+            } else if !self.supports_resources(&action, &job) {
+                Reply::error("Worker does not support requested resource controls")
+            } else {
+                Reply::new("queued", "resolving inputs")
+            };
+            return self.record_prepare(id, action, job, reply);
+        }
         for input in &job.inputs {
             token(&input.host)?;
             token(&input.kind)?;
             absolute(&input.path)?;
         }
+        ensure!(
+            job.inputs.iter().all(|input| input.kind != strata::KIND),
+            "STRATA inputs only support structural inspect and verify jobs"
+        );
         let indexed_gguf = job.inputs.first().is_some_and(indexed_gguf_source);
         let offline_eval = runtime_eval::requested(&job.kind, &job.options);
         if offline_eval {
@@ -1636,30 +1697,13 @@ impl Worker {
                 );
             }
         }
-        if !job.resources.is_empty() {
-            let accepted = self.resource_enabled()
-                && job.resources.for_job(&job.kind) == job.resources
-                && matches!(action.as_str(), "start" | "transfer" | "preview_transfer")
-                && resources::Bounds::MAX.validate(&job.resources).is_ok()
-                && {
-                    let supported = self.resource_bounds();
-                    let req = job.resources;
-                    req.concurrency
-                        .is_none_or(|n| supported.concurrency.is_some_and(|bound| n <= bound.max))
-                        && (req.cpu_threads.is_none() || supported.cpu_threads.is_some())
-                        && (req.min_free_ram_bytes.is_none()
-                            || supported.min_free_ram_bytes.is_some())
-                        && (req.disk_reserve_bytes.is_none()
-                            || supported.disk_reserve_bytes.is_some())
-                };
-            if !accepted {
-                return self.record_prepare(
-                    id,
-                    action,
-                    job,
-                    Reply::error("Worker does not support requested resource controls"),
-                );
-            }
+        if !self.supports_resources(&action, &job) {
+            return self.record_prepare(
+                id,
+                action,
+                job,
+                Reply::error("Worker does not support requested resource controls"),
+            );
         }
         if self.cfg.backend_weight_download_root.is_some()
             && !(action == "start"
@@ -2330,6 +2374,28 @@ impl Worker {
             .clone();
         ensure!(input.kind == original.kind, "resolved input kind changed");
         let job = r.job.as_ref().unwrap();
+        if strata::job(&job.kind) {
+            ensure!(
+                index == 0 && r.action == "start" && provided.is_none()
+                    && to_value(&input)? == to_value(&original)?,
+                "STRATA jobs require an unchanged direct input"
+            );
+            ensure!(
+                self.cfg.strata_allowed(&r.action, job) && self.cfg.strata_source_allowed(&input),
+                "Source input unavailable: STRATA needs an approved source root"
+            );
+            let file = weight_source::open_regular(&input.path)
+                .context("Source input unavailable: STRATA needs a regular file without links")?;
+            input.extra.clear();
+            input.extra.insert(strata::STAMP.into(), to_value(strata::Stamp::new(&file.metadata()?))?);
+            ensure!(
+                r.inputs.get(&index).is_none_or(|prior| prior.extra == input.extra),
+                "STRATA source changed while resolving"
+            );
+            r.inputs.insert(index, input.clone());
+            self.put(id, &r)?;
+            return Ok(to_value(input)?);
+        }
         if qwen4_direction::job(&job.kind, &original.kind) {
             ensure!(
                 index == 0 && r.action == "start" && provided.is_none()
@@ -2989,6 +3055,7 @@ impl Worker {
                 return Ok(to_value(trace::read(&dir, &slice, &result)?)?);
             }
             Rpc::Describe { input } => {
+                ensure!(input.kind != strata::KIND, "STRATA jobs do not accept staged inputs");
                 let (p, root) = self
                     .source(&input.path)
                     .context("Source input unavailable")?;
@@ -3065,7 +3132,9 @@ impl Worker {
                 && !r.cancel
                 && let (Some(started), Some(job)) = (r.started, r.job.as_ref())
             {
-                let admission = if job.kind == exl3_layer::JOB {
+                let admission = if strata::job(&job.kind) {
+                    false
+                } else if job.kind == exl3_layer::JOB {
                     exl3_layer::Spec::parse(&job.options)
                         .is_ok_and(|spec| spec.backend != exl3_layer::Backend::Cpu)
                 } else if job.kind == locate_edit::JOB {
@@ -3218,8 +3287,9 @@ impl Worker {
                     r.job.as_ref().is_none_or(|job| !matches!(
                         job.kind.as_str(),
                         hgn_edit::JOB | hgn_checks::JOB | weight_source::scratch::indexed::JOB
+                            | strata::INSPECT | strata::VERIFY
                     )),
-                    "private HGN jobs do not accept staged inputs"
+                    "direct-input jobs do not accept staged inputs"
                 );
                 ensure!(
                     preview == (r.action == "preview_transfer") && r.action != "cleanup",
@@ -3519,6 +3589,7 @@ fn main() {
                             out.flush()?;
                             Ok(())
                         };
+                        ensure!(input.kind != strata::KIND, "STRATA jobs do not accept staged inputs");
                         to_value(cache::describe(
                             &p,
                             &input.kind,

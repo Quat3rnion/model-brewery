@@ -907,6 +907,11 @@ fn prepare_job(app: &App, store: &Store, request: NewJob) -> Result<(Job, Envelo
     if request.input_ids.len() > 32 || !KINDS.contains(&request.kind.as_str()) {
         return Err(ApiError::bad("unknown job kind or too many inputs"));
     }
+    if brewery_worker::strata::job(&request.kind)
+        && request.host.as_deref().is_none_or(|host| host == "auto")
+    {
+        return Err(ApiError::bad("STRATA jobs require an explicit source worker"));
+    }
     let mut scratch_pins = BTreeMap::new();
     let mut direction_editor = None;
     let offline = brewery_worker::runtime_eval::requested(
