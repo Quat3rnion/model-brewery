@@ -327,6 +327,43 @@ fn strata_rejects_a_lookalike_trunk_with_a_missing_native_tensor() {
 
 #[test]
 #[ignore = "requires matching brewery-dispatch, brewery-worker and brewery-engine"]
+fn strata_rejects_a_lookalike_preknowing_region() {
+    let app = app();
+    for (name, index, key, value) in [
+        // A look-alike rename satisfies the generic name rules but is not one
+        // of the nine native preknowing regions.
+        ("rename", 0usize, "name", json!("alpha_stream_bf17")),
+        // One byte shorter, one byte later: the extent and non-overlap rules
+        // still hold (section 2 carries 8 KiB of padding); only the fixed
+        // native table rejects these.
+        ("bytes", 8, "bytes", json!(35651583u64)),
+        ("offset", 8, "offset", json!(133390337u64)),
+    ] {
+        let path = app.path(&format!("approved/lookalike-preknowing-{name}.strata"));
+        fixture_with(&path, false, |manifest| {
+            let region = manifest["section2_preknowing"]
+                .as_array_mut()
+                .unwrap()
+                .get_mut(index)
+                .unwrap();
+            region[key] = value;
+        });
+        let model = app.register("alpha", "strata", path.to_str().unwrap());
+        let job = app.enqueue(json!({"kind":"strata_inspect","host":"alpha","input_ids":[model]}));
+        let failed = terminal(&app, &json!({"id":job}));
+        assert_eq!(failed["state"], "failed", "{name}: {failed}");
+        assert!(
+            failed["error"]
+                .as_str()
+                .unwrap()
+                .contains("STRATA tensor tables invalid"),
+            "{name}: {failed}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires matching brewery-dispatch, brewery-worker and brewery-engine"]
 fn strata_rejects_codec_zero_in_either_expert_matrix() {
     let app = app();
     for (name, first) in [("gate-up", [0, 1]), ("down", [1, 0])] {

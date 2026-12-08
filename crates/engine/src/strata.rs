@@ -393,6 +393,23 @@ fn trunk_geometry(name: &str, tier: &Tier) -> Option<(&'static [u64], &'static s
     })
 }
 
+// q4_model.cu loads these nine section 2 preknowing regions in this order.
+// The fixed native table is identical in the official Compact pack
+// (strata-engine/Qwen4-35B-A3B-Strata@e41f3637) and in the pinned Balanced
+// layout; Balanced carries zero-filled S2 data but keeps the native
+// geometry. Offsets are relative to the start of section 2.
+const PREKNOWING_REGIONS: [(&str, u64, u64); 9] = [
+    ("alpha_stream_bf16", 0, 655360),
+    ("embed_lookahead_L0_L5_s8k", 655360, 3219456),
+    ("hc_lookahead_k2_s8k", 3874816, 20389888),
+    ("hc_lookahead_k4_s8k", 24264704, 19316736),
+    ("hc_lookahead_k6_s8k", 43581440, 18243584),
+    ("top64k_screen_ids_i32", 61825024, 262144),
+    ("dfly_screen_head_s4k", 62087168, 70254592),
+    ("ple_hot_seed_ids_u32", 132341760, 1048576),
+    ("ple_hot_seed_q8_0", 133390336, 35651584),
+];
+
 fn tables(manifest: &Manifest, sections: &[Section]) -> Result<BTreeMap<&'static str, usize>> {
     ensure!(
         manifest.trunk_tensors.len() == 894 && manifest.section2_preknowing.len() == 9,
@@ -403,6 +420,16 @@ fn tables(manifest: &Manifest, sections: &[Section]) -> Result<BTreeMap<&'static
         &sections[1],
     )?;
     regions(manifest.section2_preknowing.iter(), &sections[2])?;
+    // Positional check: the regions must be exactly the native table, in
+    // order. A lookalike rename, a reorder or any extent change is rejected
+    // even when the generic name, extent and non-overlap rules still hold.
+    for (index, region) in manifest.section2_preknowing.iter().enumerate() {
+        let (name, offset, bytes) = PREKNOWING_REGIONS[index];
+        ensure!(
+            region.name == name && region.offset == offset && region.bytes == bytes,
+            "section 2 preknowing region does not match the native Qwen4 table"
+        );
+    }
     let mut formats = BTreeMap::new();
     // There are 894 allowed names. The count and the uniqueness check above
     // mean validating each name also proves none of the required names is absent.
