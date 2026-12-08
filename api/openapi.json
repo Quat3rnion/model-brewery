@@ -3389,7 +3389,7 @@
             ]
           },
           "prompt_id": {"$ref": "#/components/schemas/Id"},
-          "format": {"const": "gguf", "description": "Present only on a child job of a GGUF conversion. Absent means HGN."},
+          "format": {"enum": ["gguf", "strata"], "description": "Present on a child job of a GGUF or STRATA conversion. Absent means HGN."},
           "profile_revision": {"$ref": "#/components/schemas/ProfileRevision", "description": "Present on a child job of a conversion workflow that uses a custom profile. The recipe is not in options or in the job detail."},
           "cancel_requested": {"type": "boolean"}, "has_result": {"type": "boolean"}, "error": {"type": "string"},
           "created_at": {"$ref": "#/components/schemas/UnixMillis"}, "updated_at": {"$ref": "#/components/schemas/UnixMillis"}

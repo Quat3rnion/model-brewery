@@ -626,3 +626,32 @@ fn managed_gguf_layer_recipe_is_discoverable_and_round_trips() {
     request["host"] = json!("auto");
     app.json("POST", "/api/conversions", Some(request), 400);
 }
+
+#[test]
+fn job_format_schema_covers_every_conversion_format() {
+    let contract: Value = serde_json::from_str(CONTRACT).unwrap();
+    let schemas = &contract["components"]["schemas"];
+    let formats_of = |schema: &Value| -> BTreeSet<String> {
+        schema["properties"]["format"]["enum"]
+            .as_array()
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let conversions = formats_of(&schemas["Conversion"]);
+    let jobs = formats_of(&schemas["Job"]);
+    // A child job of a STRATA conversion serializes format "strata" (the field
+    // is skipped only for HGN), so the Job schema must allow every format a
+    // Conversion can carry.
+    for format in &conversions {
+        assert!(
+            jobs.contains(format),
+            "Job.format must allow \"{format}\": a child job of such a conversion serializes it"
+        );
+    }
+}
