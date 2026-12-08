@@ -311,7 +311,7 @@ impl Server {
                     "Read the workbench snapshot: hosts, capabilities, reasons, eligibility, models, prompts, job summaries, and event_cursor. Before submitting work, use capabilities_only to check the target worker without reading unrelated job or model records."
                 }
                 "create_conversion" => {
-                    "Queue inspect, plan, convert and verify. For stock text GGUF on a quality worker, the runtime stage must pass before registration. Check get_state, check_conversion_eligibility and the applicable catalog first. Save the idempotency_key and request. Retry only with the same key and arguments. Poll get_conversion. Report the failed stage and job ID. Success is not release qualification."
+                    "Queue inspect, plan, convert and verify. For stock text GGUF on a quality worker, the runtime stage must pass before registration. For a derived Qwen4 Balanced STRATA pack use format strata with one edited BF16 HF source and options.tier balanced on a worker advertising strata_writer; its verify stage matches the pack against the writer receipt and the workflow has no runtime quality gate. Check get_state, check_conversion_eligibility and the applicable catalog first. Save the idempotency_key and request. Retry only with the same key and arguments. Poll get_conversion. Report the failed stage and job ID. Success is not release qualification."
                 }
                 "get_conversion" => {
                     "Read state, stage, job_ids, stage_progress and GGUF quality_status. not_checked means structural-only. Use get_job for the runtime metrics or private export receipt. Running includes a queued child. Stop on failure. Success is not release qualification."

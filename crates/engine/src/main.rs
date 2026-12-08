@@ -26,6 +26,7 @@ mod scratch_checks;
 mod scratch_locate;
 mod sensitivity;
 mod strata;
+mod strata_conversion;
 mod trace;
 mod w0_libraries;
 mod weight;
@@ -415,6 +416,11 @@ fn run() -> Result<i32> {
     let result = match job.kind.as_str() {
         brewery_worker::strata::INSPECT | brewery_worker::strata::VERIFY => {
             strata::run(&job, &progress)?
+        }
+        "inspect" | "plan" | "convert" | "verify"
+            if job.options["output_format"] == brewery_worker::strata::FORMAT =>
+        {
+            strata_conversion::run(&job, &cwd, &progress)?
         }
         "generate" | "evaluate" => runtime_eval::run(&job, &cwd, &progress)?,
         "benchmark" => benchmark::run(&job, &cwd, &progress)?,

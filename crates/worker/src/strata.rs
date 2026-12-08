@@ -8,6 +8,23 @@ pub const KIND: &str = "strata";
 pub const INSPECT: &str = "strata_inspect";
 pub const VERIFY: &str = "strata_verify";
 pub const STAMP: &str = "strata_source_stamp";
+// Conversion format and the only tier it supports so far.
+pub const FORMAT: &str = "strata";
+pub const TIER: &str = "balanced";
+// Pinned writer runtime paths. The operator supplies them through the worker's
+// engine environment; the engine refuses a STRATA conversion stage without them.
+pub const PYTHON: &str = "BREWERY_STRATA_PYTHON";
+pub const WRITER: &str = "BREWERY_STRATA_WRITER";
+pub const LAYOUT: &str = "BREWERY_STRATA_LAYOUT";
+pub const PLE: &str = "BREWERY_STRATA_PLE";
+pub const PLE_RECEIPT: &str = "BREWERY_STRATA_PLE_RECEIPT";
+pub const PLE_DONOR: &str = "BREWERY_STRATA_PLE_DONOR";
+pub const WRITER_ENV: [&str; 6] = [PYTHON, WRITER, LAYOUT, PLE, PLE_RECEIPT, PLE_DONOR];
+
+/// True for the inspect/plan/convert/verify stages of a STRATA conversion.
+pub fn conversion(options: &Value) -> bool {
+    options.get("output_format").and_then(Value::as_str) == Some(FORMAT)
+}
 
 pub fn job(kind: &str) -> bool {
     matches!(kind, INSPECT | VERIFY)

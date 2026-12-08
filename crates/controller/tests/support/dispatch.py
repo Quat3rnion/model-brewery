@@ -587,6 +587,7 @@ else:
                 "ppl": 6.0, "max_ppl": 1000.0, "sha256": result["reference_sha256"],
             }
         gguf = envelope["options"].get("output_format") == "gguf"
+        strata = envelope["options"].get("output_format") == "strata"
         if gguf:
             result.update(output_format="gguf", gguf_type=envelope["options"]["gguf_type"], release_qualified=False)
             if envelope["options"].get("encoder_family") == "rocmfpx":
@@ -617,6 +618,62 @@ else:
                                 "manifest_schema": 2, "provenance_attested": True,
                                 "source_tensors": 1, "output_tensors": 1, "payload_bytes": 9,
                                 "errors": {}}
+        if strata:
+            result.pop("report", None)
+            result.pop("file_verification", None)
+            result.pop("custom_profile", None)
+            result.update(output_format="strata", tier="balanced", release_qualified=False)
+            if kind in ("inspect", "plan"):
+                result["disk_preflight"] = {"fits": not (root / f"no-fit-{kind}").exists()}
+                if kind == "inspect":
+                    result["coverage"] = "inputs_verified"
+                    result["writer_receipt"] = {
+                        "command": "check", "format": "strata_v1.2", "tier": "balanced",
+                        "source": {"repo": "Quat3rnion/Qwen4-35B-A3B-BF16-abliterated",
+                                   "revision": "ef7fef290f00f6ee7677fd324508a32acf41d4d1",
+                                   "tree_sha256": "d" * 64, "shards": 33},
+                    }
+                else:
+                    result["coverage"] = "layout_plan"
+                    result["plan"] = {
+                        "command": "plan", "format": "strata_v1.2", "tier": "balanced",
+                        "predicted_bytes": 22636199936,
+                        "sections": [{"id": sid, "bytes": 16384} for sid in range(6)],
+                    }
+            elif kind == "convert":
+                sections = [{"id": sid, "offset": 16384 * (sid + 1), "bytes": 16384,
+                             "sha256": "b" * 64} for sid in range(6)]
+                result["sections"] = sections
+                result["writer"] = {
+                    "script_sha256": "c" * 64,
+                    "receipt": {"bytes": 22636199936, "sha256": "b" * 64,
+                                "sections": {str(sid): [16384 * (sid + 1), 16384, "b" * 64]
+                                             for sid in range(6)}},
+                }
+                result["artifact"] = {"kind": "strata", "bytes": 22636199936,
+                                      "sha256": "b" * 64,
+                                      "path": f"/worker/jobs/{job_id}/work/converted.strata"}
+                if (root / "bad-strata-artifact").exists():
+                    result["artifact"]["kind"] = "gguf"
+                if (root / "bad-strata-receipt").exists():
+                    result["sections"][2]["sha256"] = "d" * 64
+                    result["writer"]["receipt"]["sections"]["2"][2] = "d" * 64
+                if (root / "bad-strata-path").exists():
+                    result["artifact"]["path"] = result["artifact"]["path"].replace(
+                        "converted.strata", "converted")
+            elif kind == "verify":
+                result["inputs"] = list(envelope["inputs"])
+                result["inputs"][1].update(bytes=22636199936, sha256="b" * 64)
+                sections = [{"id": sid, "offset": 16384 * (sid + 1), "bytes": 16384,
+                             "sha256": "b" * 64} for sid in range(6)]
+                if (root / "bad-strata-section").exists():
+                    sections[2]["sha256"] = "d" * 64
+                result.update(coverage="structural_only", whole_file_hashed=True,
+                              verified_sections=[0, 1, 2, 3, 4, 5], sha256="b" * 64,
+                              sections=sections, runtime_status="unmeasured",
+                              provenance_status="not_established")
+                if (root / "bad-strata-whole").exists():
+                    result["sha256"] = "d" * 64
     if action == "start":
         if (root / "blocking_start").exists():
             write(state("queued", "resolving inputs"))

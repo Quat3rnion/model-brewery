@@ -12,6 +12,7 @@ use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
     ops::Range,
+    path::Path,
 };
 
 const PAGE: u64 = 16384;
@@ -609,4 +610,59 @@ pub fn run(job: &Job, progress: &Progress) -> Result<Value> {
         result["sha256"] = json!(digest);
     }
     Ok(result)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Structural verification of a written pack for the conversion workflow. It
+/// independently recomputes every section digest and the whole-file SHA-256
+/// and reports the per-section values.
+pub fn verify_pack(path: &Path, progress: &Progress) -> Result<Value> {
+    let mut file = open_regular(path).context("STRATA source changed")?;
+    let stamp = wire::Stamp::new(&file.metadata()?);
+    ensure!(
+        (PAGE..=MAX_FILE).contains(&stamp.bytes),
+        "STRATA header invalid: unsupported file size"
+    );
+    let mut header = [0; PAGE as usize];
+    file.read_exact(&mut header).context("STRATA header invalid")?;
+    let sections = sections(&header, stamp.bytes).context("STRATA header invalid")?;
+    let s0 = metadata_section(&mut file, &sections[0], MANIFEST_LIMIT)
+        .context("STRATA manifest invalid")?;
+    let manifest = manifest(&s0).context("STRATA manifest invalid")?;
+    let formats = tables(&manifest, &sections).context("STRATA tensor tables invalid")?;
+    let s3 = metadata_section(&mut file, &sections[3], DIRECTORY_BYTES)
+        .context("STRATA expert directory invalid")?;
+    let codecs = directory(&s3, &sections[4]).context("STRATA expert directory invalid")?;
+    let sha256 = verify(&mut file, &header, &sections, stamp.bytes, progress)?;
+    let current = open_regular(path).context("STRATA source changed")?;
+    ensure!(
+        &wire::Stamp::new(&file.metadata()?) == &stamp
+            && &wire::Stamp::new(&current.metadata()?) == &stamp,
+        "STRATA source changed"
+    );
+    let section_values: Vec<Value> = sections
+        .iter()
+        .map(|section| {
+            json!({
+                "id": section.id,
+                "offset": section.range.start,
+                "bytes": section.range.end - section.range.start,
+                "sha256": hex(&section.sha256),
+            })
+        })
+        .collect();
+    Ok(json!({
+        "format":"strata_v1.2", "architecture":"qwen4_moe_text",
+        "tier":manifest.tier.name(), "bytes":stamp.bytes, "sha256":sha256,
+        "coverage":"structural_only", "whole_file_hashed":true,
+        "verified_sections": vec![0, 1, 2, 3, 4, 5], "sections": section_values,
+        "trunk_tensors":manifest.trunk_tensors.len(), "trunk_formats":formats,
+        "preknowing_regions":manifest.section2_preknowing.len(),
+        "routed_experts":LAYERS * EXPERTS, "expert_matrix_codecs":codecs,
+        "runtime_status":"unmeasured", "provenance_status":"not_established",
+        "release_qualified":false,
+    }))
 }

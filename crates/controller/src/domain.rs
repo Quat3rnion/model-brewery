@@ -782,6 +782,13 @@ impl Host {
                     "HF component overrides require a separately configured component worker".into()
                 });
         }
+        let strata_writer = options.remove("strata_writer").unwrap_or(false);
+        capabilities.insert("strata_writer".into(), strata_writer);
+        if !strata_writer {
+            reasons.entry("strata_writer".into()).or_insert_with(|| {
+                "STRATA conversion requires the pinned Balanced writer on this worker".into()
+            });
+        }
         for &kind in KINDS {
             let opt_in = matches!(
                 kind,
@@ -1122,6 +1129,14 @@ fn conversion_input_blocker(host: &Host, job: &Job, envelope: &Envelope) -> Opti
         == Some(brewery_worker::hgn_recipe::FORMAT)
     {
         return capability(brewery_worker::hgn_recipe::CAPABILITY).or_else(local_inputs);
+    }
+    if envelope
+        .options
+        .get("output_format")
+        .and_then(Value::as_str)
+        == Some(brewery_worker::strata::FORMAT)
+    {
+        return capability("strata_writer").or_else(local_inputs);
     }
     if !job.format.is_hgn() {
         return capability("gguf_output")
@@ -1525,7 +1540,9 @@ impl NewJob {
                 .map_err(|err| err.to_string())?;
             return Ok(self.records(host, inputs, prompt, format));
         }
-        if inputs.iter().any(|input| input.kind == strata::KIND) {
+        if inputs.iter().any(|input| input.kind == strata::KIND)
+            && format != crate::gguf::Format::Strata
+        {
             return Err("STRATA inputs only support structural inspect and verify jobs".into());
         }
         if brewery_worker::runtime_eval::requested(&self.kind, &Value::Object(self.options.clone()))
@@ -1582,6 +1599,21 @@ impl NewJob {
                         .iter()
                         .map(|input| (input.kind.as_str(), input.host.as_str())),
                 )
+        } else if format == crate::gguf::Format::Strata {
+            // A STRATA conversion writes one pack from one edited BF16 source;
+            // verify adds the converted pack as its second input.
+            match self.kind.as_str() {
+                "inspect" | "plan" | "convert" => {
+                    n == 1 && main == "hf" && inputs[0].host == host
+                }
+                "verify" => {
+                    n == 2
+                        && main == "hf"
+                        && second == strata::KIND
+                        && inputs.iter().all(|input| input.host == host)
+                }
+                _ => false,
+            }
         } else if !format.is_hgn() {
             if main == "safetensors" && host != "auto" && inputs[0].host != host {
                 return Err("standalone SafeTensors GGUF must run on the source worker".into());

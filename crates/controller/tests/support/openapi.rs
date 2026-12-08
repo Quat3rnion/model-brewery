@@ -590,9 +590,11 @@ fn managed_gguf_layer_recipe_is_discoverable_and_round_trips() {
         "managed recipe sample is not published"
     );
     let request_schema = resolve(&contract, &create["schema"]["$ref"]);
+    // The STRATA discriminator wraps the GGUF branch, so the managed layer
+    // recipe now sits one level deeper: else -> gguf -> layer recipe.
     let recipe_options = resolve(
         &contract,
-        &request_schema["then"]["then"]["properties"]["options"]["$ref"],
+        &request_schema["else"]["then"]["then"]["properties"]["options"]["$ref"],
     );
     let mut required_recipe_options = recipe_options.clone();
     assert_eq!(
