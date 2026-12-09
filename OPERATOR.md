@@ -2054,6 +2054,47 @@ count and context size before it registers a Library `imatrix`. Its
 `job_id` links to the full calibration receipt. Check that the collected
 matrix comes from the same model family and revision as the BF16 source.
 
+### STRATA output
+
+A conversion can write a derived Qwen4-35B-A3B text pack in the native STRATA
+v1.2 format. Add `"format": "strata"` and `"options": {"tier": "balanced"}` to
+`POST /api/conversions`. The only supported tier is `balanced`. The source must
+be one edited BF16 HF tree registered on its own worker. `auto`, saved
+profiles, decode backends and any other option are refused with `400`. The
+worker must report `capabilities.strata_writer: true`; otherwise the controller
+returns `409`.
+
+The four stages run on the source worker:
+
+- `inspect` runs the pinned writer input check. It verifies the native PLE
+  trio (companion, receipt, donor) with the pinned independent verifier and
+  hashes all 33 BF16 shards, the index, the config and the edit record against
+  their exact pins.
+- `plan` verifies the pinned Balanced layout files and reports the tier
+  geometry and the predicted pack size. It reads no model bytes.
+- `convert` runs the writer. The writer re-verifies every input, writes the
+  pack, reads every section back, and publishes the file only after the
+  readback matches. The stage result records the writer receipt: the
+  whole-file SHA-256, the per-section SHA-256 values, and the writer script
+  hash.
+- `verify` re-hashes the pack independently. The whole-file SHA-256 must match
+  the convert artifact, and the recomputed per-section values must match the
+  writer receipt. The workflow registers the pack as a Library `strata` entry
+  only after this stage passes.
+
+The writer is CPU-only; these stages never wait for GPU admission. The
+operator provisions the writer runtime on the worker and sets
+`BREWERY_STRATA_PYTHON`, `BREWERY_STRATA_WRITER`, `BREWERY_STRATA_LAYOUT`,
+`BREWERY_STRATA_PLE`, `BREWERY_STRATA_PLE_RECEIPT` and
+`BREWERY_STRATA_PLE_DONOR` in the worker engine environment. The engine
+refuses a STRATA stage when any path is missing. The vendored writer, its pins
+and its fixture tests live in `native/strata/`.
+
+The result is structural evidence only. It does not establish inference
+quality, runtime behavior or release qualification, and this workflow has no
+runtime quality gate. The writer's own boundary applies: derived text weights,
+zero Section 2 placeholders, and the pinned non-draft text scope.
+
 ### Job kinds
 
 `transfer`, `transfer_preview`, `cache_cleanup`, `compare`, `inspect`,

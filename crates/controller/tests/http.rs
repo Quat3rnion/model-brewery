@@ -69,6 +69,8 @@ mod exl3_layer;
 mod qsa;
 #[path = "support/strata.rs"]
 mod strata;
+#[path = "support/strata_conversion.rs"]
+mod strata_conversion;
 
 #[test]
 fn release_activation_status_is_read_only_over_http_and_mcp() {

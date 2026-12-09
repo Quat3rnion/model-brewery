@@ -703,14 +703,20 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
             .arg(&w.cfg.engine);
         c
     } else if let Some(wrapper) = w.cfg.admission.as_ref().filter(|_| {
-        !strata::job(&job.kind) && !hf_source && publish.is_none() && gradient_backend.map_or(
-            gpu_edit
-                || (!matches!(
-                    job.kind.as_str(),
-                    trace::JOB | behavior_direction::JOB | ablation_search::hgn::JOB | qwen4_direction::SCREEN
-                ) && !scratch_job),
-            |b| b.is_gpu(),
-        )
+        // The STRATA writer is CPU-only: neither the structural jobs nor the
+        // conversion stages that run it may wait for GPU admission.
+        !strata::job(&job.kind)
+            && !strata::conversion(&job.options)
+            && !hf_source
+            && publish.is_none()
+            && gradient_backend.map_or(
+                gpu_edit
+                    || (!matches!(
+                        job.kind.as_str(),
+                        trace::JOB | behavior_direction::JOB | ablation_search::hgn::JOB | qwen4_direction::SCREEN
+                    ) && !scratch_job),
+                |b| b.is_gpu(),
+            )
     }) {
         let mut c = Command::new(wrapper);
         c.args(["--wait", "--"]).arg(&w.cfg.engine);

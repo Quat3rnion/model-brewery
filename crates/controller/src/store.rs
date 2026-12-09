@@ -550,8 +550,9 @@ impl Store {
                 }
             };
             let verified_output = if row.state == State::Succeeded && row.indexed_editor.is_none() {
-                let new_model =
-                    row.format == crate::gguf::Format::Gguf || row.native_layer_recipe();
+                let new_model = row.format == crate::gguf::Format::Gguf
+                    || row.format == crate::gguf::Format::Strata
+                    || row.native_layer_recipe();
                 let model = if new_model {
                     self.envelope(&job.id)?.inputs.into_iter().nth(1)
                 } else if let Some(id) = &row.artifact_model_id {
@@ -630,6 +631,9 @@ impl Store {
         if row.format == crate::gguf::Format::Gguf {
             return self.next_gguf(row, job, &result);
         }
+        if row.format == crate::gguf::Format::Strata {
+            return self.next_strata(row, job, &result);
+        }
         if let Some(revision) = &job.profile_revision
             && (result["custom_profile"]["revision"].as_str() != Some(revision)
                 || result["custom_profile"]["release_qualified"].as_bool() != Some(false))
@@ -674,6 +678,46 @@ impl Store {
                 inspect.options.get("profile_recipe"),
             )?;
             Ok(Some((next, envelope, artifact)))
+        })())
+    }
+
+    fn next_strata(
+        &self,
+        row: &Conversion,
+        job: &Job,
+        result: &Value,
+    ) -> Result<std::result::Result<Option<NextConversion>, String>> {
+        if job.kind == "verify" {
+            let convert = row
+                .job_ids
+                .get("convert")
+                .map(|id| self.job_result(id))
+                .transpose()?
+                .flatten()
+                .unwrap_or(Value::Null);
+            return Ok(
+                conversion::strata_verification(&result, &convert, &row.host).map(|_| None),
+            );
+        }
+        let inspect = self.envelope(&row.job_ids["inspect"])?;
+        let inputs = inspect.inputs;
+        Ok((|| {
+            let (stage, artifact) = match job.kind.as_str() {
+                "inspect" => {
+                    conversion::preflight(&result, "inspect")?;
+                    ("plan", None)
+                }
+                "plan" => {
+                    conversion::preflight(&result, "plan")?;
+                    ("convert", None)
+                }
+                "convert" => ("verify", Some(conversion::strata_artifact(&result, job)?)),
+                _ => return Err("unexpected STRATA workflow stage".into()),
+            };
+            // Like the GGUF artifact, the pack is registered only after
+            // verification passes; the verify stage receives it as input.
+            let (next, envelope) = row.build(stage, inputs, artifact, None)?;
+            Ok(Some((next, envelope, None)))
         })())
     }
 

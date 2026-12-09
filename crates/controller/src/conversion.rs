@@ -7,7 +7,7 @@ use crate::profiles::Profile;
 use brewery_worker::gguf_quality;
 use brewery_worker::hgn_recipe;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 
 const STAGES: &[&str] = &["inspect", "plan", "convert", "verify"];
@@ -246,6 +246,30 @@ impl Conversion {
         if profile.is_some_and(|p| p.format() != request.format) {
             return Err("saved profile format does not match conversion format".into());
         }
+        if request.format == Format::Strata {
+            // The balanced writer is the only Strata target so far: one edited
+            // BF16 source on its own worker, tier balanced, and nothing else.
+            if inputs.len() != 1 || source.kind != "hf" {
+                return Err("STRATA conversion needs one edited BF16 HF source".into());
+            }
+            if request.profile_revision.is_some() {
+                return Err("STRATA conversion does not accept a saved profile".into());
+            }
+            if request.decode_backend.is_some() {
+                return Err("STRATA conversion does not accept a decode backend".into());
+            }
+            let tier = request.options.get("tier").and_then(Value::as_str);
+            if request.options.len() != 1 || tier != Some(brewery_worker::strata::TIER) {
+                return Err("STRATA conversion accepts only options.tier \"balanced\"".into());
+            }
+            if request
+                .host
+                .as_deref()
+                .is_some_and(|host| host == "auto" || host != source.host)
+            {
+                return Err("STRATA conversion must run on the source worker".into());
+            }
+        }
         let layer_recipe = request.options.get("layer_recipe");
         if let Some(policy) = layer_recipe {
             if request.options.keys().any(|key| {
@@ -470,6 +494,31 @@ impl Conversion {
             envelope.options = options;
             return Ok((job, envelope));
         }
+        if self.format == Format::Strata {
+            // Every STRATA stage carries the tier; the envelope additionally
+            // carries the output format marker. The verify stage adds the
+            // converted pack as its second input.
+            let mut inputs = inputs;
+            if stage == "verify" {
+                inputs.insert(1, output.ok_or("STRATA artifact is missing")?);
+            }
+            let (job, mut envelope) = NewJob {
+                kind: stage.into(),
+                host: Some(self.host.clone()),
+                input_ids: inputs.iter().map(|input| input.id.clone()).collect(),
+                options: Map::from_iter([(
+                    "tier".into(),
+                    Value::from(brewery_worker::strata::TIER),
+                )]),
+                prompt_id: None,
+                prompt: None,
+            }
+            .build_for(self.host.clone(), inputs, None, self.format)?;
+            envelope
+                .options
+                .insert("output_format".into(), brewery_worker::strata::FORMAT.into());
+            return Ok((job, envelope));
+        }
         let mut options = self.options.clone();
         match stage {
             "inspect" => {
@@ -562,6 +611,16 @@ impl Conversion {
         if self.format.is_hgn() {
             return;
         }
+        if self.format == Format::Strata {
+            // The STRATA workflow has no runtime quality stage. This is set
+            // here, where quality is decided, not in prepare: every caller
+            // runs configure_quality after prepare and would overwrite it.
+            self.quality_reason = Some(
+                "Quality not checked: the STRATA workflow has no runtime quality gate.".into(),
+            );
+            self.quality_status = Some(QualityStatus::NotChecked);
+            return;
+        }
         self.quality_reason = Self::quality_skip_reason(host, conversion).map(str::to_owned);
         self.quality_status = Some(if self.quality_reason.is_none() {
             QualityStatus::Pending
@@ -587,7 +646,8 @@ impl Conversion {
     }
 
     fn quality_blocker(&self, host: &Host, conversion: &Envelope) -> Option<Reason> {
-        if self.format.is_hgn() {
+        if self.format.is_hgn() || self.format == Format::Strata {
+            // Neither workflow has a runtime quality gate to be ready for.
             return None;
         }
         if let Some(reason) = Self::quality_skip_reason(host, conversion) {
@@ -730,6 +790,94 @@ pub fn verification(result: &Value, convert: &Value, host: &str) -> Result<(), S
     {
         return Err(
             "verification did not return a passing native result for this artifact and source"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// True for six well-formed section records sorted by id.
+fn strata_sections(value: &Value) -> bool {
+    value
+        .as_array()
+        .is_some_and(|sections| {
+            sections.len() == 6
+                && sections
+                    .iter()
+                    .enumerate()
+                    .all(|(index, section)| {
+                        section["id"].as_u64() == Some(index as u64)
+                            && section["offset"].as_u64().is_some()
+                            && positive(&section["bytes"])
+                            && digest(&section["sha256"])
+                    })
+        })
+}
+
+/// The STRATA convert stage must report the pack it wrote, the writer receipt
+/// it captured, and the per-section SHA-256 values from that receipt.
+pub fn strata_artifact(result: &Value, job: &Job) -> Result<Model, String> {
+    let invalid =
+        || "convert did not return a valid STRATA artifact on its producer".to_string();
+    let artifact = &result["artifact"];
+    let path = artifact["path"].as_str().ok_or_else(invalid)?;
+    let suffix = format!("/jobs/{}/work/converted.strata", job.id);
+    if result["kind"] != "convert"
+        || result["host"].as_str() != Some(job.host.as_str())
+        || result["output_format"] != brewery_worker::strata::FORMAT
+        || result["tier"] != brewery_worker::strata::TIER
+        || artifact["kind"] != brewery_worker::strata::KIND
+        || !digest(&artifact["sha256"])
+        || !positive(&artifact["bytes"])
+        || !path.starts_with('/')
+        || !path.ends_with(&suffix)
+        || path.contains('\\')
+        || path[1..]
+            .split('/')
+            .any(|part| matches!(part, "" | "." | ".."))
+        || !strata_sections(&result["sections"])
+        || result["writer"]["receipt"]["sha256"] != artifact["sha256"]
+        || result["writer"]["receipt"]["bytes"] != artifact["bytes"]
+    {
+        return Err(invalid());
+    }
+    NewModel {
+        name: Some(format!("Converted STRATA ({})", job.id)),
+        host: job.host.clone(),
+        path: path.into(),
+        kind: brewery_worker::strata::KIND.into(),
+    }
+    .validate()
+    .map_err(|_| invalid())
+}
+
+/// The STRATA verify stage independently re-hashes the pack. Its whole-file
+/// SHA-256 must match the convert artifact, and its per-section SHA-256 values
+/// must match the writer receipt recorded at convert.
+pub fn strata_verification(result: &Value, convert: &Value, host: &str) -> Result<(), String> {
+    let artifact = &convert["artifact"];
+    let output = &result["inputs"][1];
+    if result["kind"] != "verify"
+        || result["host"].as_str() != Some(host)
+        || result["output_format"] != brewery_worker::strata::FORMAT
+        || result["tier"] != brewery_worker::strata::TIER
+        || result["coverage"] != "structural_only"
+        || result["whole_file_hashed"] != true
+        || result["verified_sections"] != json!([0, 1, 2, 3, 4, 5])
+        || result["runtime_status"] != "unmeasured"
+        || result["provenance_status"] != "not_established"
+        || result["release_qualified"] != false
+        || result["sha256"] != artifact["sha256"]
+        || output["kind"] != brewery_worker::strata::KIND
+        || output["host"].as_str() != Some(host)
+        || output["path"] != artifact["path"]
+        || output["sha256"] != artifact["sha256"]
+        || output["bytes"] != artifact["bytes"]
+        || !strata_sections(&result["sections"])
+        || result["sections"] != convert["sections"]
+    {
+        return Err(
+            "STRATA verification did not independently match the written pack and writer receipt"
                 .into(),
         );
     }

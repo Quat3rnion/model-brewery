@@ -118,6 +118,7 @@ pub enum Format {
     #[default]
     Hgn,
     Gguf,
+    Strata,
 }
 
 impl Format {
@@ -338,6 +339,7 @@ pub(crate) fn needs_eligibility_probe(
     envelope: &crate::domain::Envelope,
 ) -> bool {
     if row.format.is_hgn()
+        || row.format == crate::gguf::Format::Strata
         || row.indexed_editor.is_some()
         || envelope.options.contains_key("layer_recipe")
     {

@@ -3389,7 +3389,7 @@
             ]
           },
           "prompt_id": {"$ref": "#/components/schemas/Id"},
-          "format": {"const": "gguf", "description": "Present only on a child job of a GGUF conversion. Absent means HGN."},
+          "format": {"enum": ["gguf", "strata"], "description": "Present on a child job of a GGUF or STRATA conversion. Absent means HGN."},
           "profile_revision": {"$ref": "#/components/schemas/ProfileRevision", "description": "Present on a child job of a conversion workflow that uses a custom profile. The recipe is not in options or in the job detail."},
           "cancel_requested": {"type": "boolean"}, "has_result": {"type": "boolean"}, "error": {"type": "string"},
           "created_at": {"$ref": "#/components/schemas/UnixMillis"}, "updated_at": {"$ref": "#/components/schemas/UnixMillis"}
@@ -4622,11 +4622,18 @@
         "type": "object", "additionalProperties": false, "required": ["layer_recipe"],
         "properties": {"layer_recipe": {"$ref": "#/components/schemas/HgnLayerRecipe"}}
       },
+      "StrataConversionOptions": {
+        "description": "Options of a STRATA conversion and of its stage jobs. Only the tier key is present.",
+        "type": "object", "additionalProperties": false, "required": ["tier"],
+        "properties": {
+          "tier": {"enum": ["balanced"], "description": "The Strata tier. Only balanced exists; it is the pinned derived-text writer. Other tiers arrive with their own writers."}
+        }
+      },
       "NewConversion": {
-        "description": "One-submit workflow: inspect, plan, convert and verify. For HGN output, use the convert job options and set decode_backend for verify. A saved HGN profile needs a Hugging Face source, CPU backends and capabilities.custom_profiles.\n\nOrdinary GGUF uses [source, optional imatrix] for a Library HF or floating-point GGUF source, and [weights, assets, optional imatrix] for standalone SafeTensors. Standalone assets are a registered config and tokenizer directory on the source worker. Library conversions need gguf_output plus gguf_hf_output or gguf_safetensors_output where applicable. Use options.preset from the GGUF catalog and optional threads. A GGUF saved profile replaces preset. A preset or tensor type marked requires_imatrix needs that input. An HGN source, split GGUF input and decode_backend are not accepted.\n\nIndexed Qwen4 MoE HF also accepts options.component: text (default) or mmproj (BF16 only). Text supports BF16, Q8_0, Q6_K, Q5_K_M and Q4_K_M. Do not supply an imatrix, tensor overrides or a saved profile. For a private indexed scratch source use input_ids=[scratch_id] and options.scratch_sha256 from that revision. Use its own editor generation with gguf_indexed_scratch_output. Private exports stay off the Library; read the convert and verify jobs for artifact paths and receipts.\n\nA managed GGUF layer recipe is the only option when used. Submit one indexed HF Library source or [standalone weights, assets]. Use the source worker with gguf_layer_recipe. Do not use an imatrix, saved profile or decode backend.\n\nLibrary GGUF outputs are registered only after independent verification. Structural verification does not qualify a release.",
+        "description": "One-submit workflow: inspect, plan, convert and verify. For HGN output, use the convert job options and set decode_backend for verify. A saved HGN profile needs a Hugging Face source, CPU backends and capabilities.custom_profiles.\n\nOrdinary GGUF uses [source, optional imatrix] for a Library HF or floating-point GGUF source, and [weights, assets, optional imatrix] for standalone SafeTensors. Standalone assets are a registered config and tokenizer directory on the source worker. Library conversions need gguf_output plus gguf_hf_output or gguf_safetensors_output where applicable. Use options.preset from the GGUF catalog and optional threads. A GGUF saved profile replaces preset. A preset or tensor type marked requires_imatrix needs that input. An HGN source, split GGUF input and decode_backend are not accepted.\n\nIndexed Qwen4 MoE HF also accepts options.component: text (default) or mmproj (BF16 only). Text supports BF16, Q8_0, Q6_K, Q5_K_M and Q4_K_M. Do not supply an imatrix, tensor overrides or a saved profile. For a private indexed scratch source use input_ids=[scratch_id] and options.scratch_sha256 from that revision. Use its own editor generation with gguf_indexed_scratch_output. Private exports stay off the Library; read the convert and verify jobs for artifact paths and receipts.\n\nA managed GGUF layer recipe is the only option when used. Submit one indexed HF Library source or [standalone weights, assets]. Use the source worker with gguf_layer_recipe. Do not use an imatrix, saved profile or decode backend.\n\nLibrary GGUF outputs are registered only after independent verification. Structural verification does not qualify a release.\n\nA STRATA conversion writes one derived Qwen4-35B-A3B text pack with the pinned Balanced writer. Submit one edited BF16 HF source on its own worker with format strata and options.tier balanced. host auto, saved profiles, decode backends and any other option are refused. The worker must advertise the strata_writer capability and run the four stages. inspect verifies every writer input by its exact pins; plan reports the pinned Balanced layout and the predicted size; convert runs the writer and records its receipt with per-section SHA-256 values; verify independently re-hashes the pack and must match the convert artifact and the writer receipt. The artifact is a Library strata entry registered only after verification. Structural verification is not release qualification, and this workflow has no runtime quality gate.",
         "type": "object", "required": ["input_ids"], "additionalProperties": false,
         "properties": {
-          "format": {"enum": ["hgn", "gguf"], "default": "hgn", "description": "Output format. HGN with options.layer_recipe uses the managed native HT3/HT4 workflow. HGN without it keeps the ordinary HGN workflow."},
+          "format": {"enum": ["hgn", "gguf", "strata"], "default": "hgn", "description": "Output format. HGN with options.layer_recipe uses the managed native HT3/HT4 workflow. HGN without it keeps the ordinary HGN workflow. GGUF writes a GGUF file. STRATA writes a derived Qwen4-35B-A3B text pack with the pinned Balanced writer."},
           "host": {
             "anyOf": [{"$ref": "#/components/schemas/HostId"}, {"const": "auto"}, {"type": "null"}],
             "description": "Omitted or null: the source model's host. auto: an eligible worker of the configured quantization pool. Otherwise: that worker."
@@ -4636,53 +4643,66 @@
           "decode_backend": {"anyOf": [{"$ref": "#/components/schemas/EncoderBackend"}, {"type": "null"}]},
           "profile_revision": {"anyOf": [{"$ref": "#/components/schemas/ProfileRevision"}, {"type": "null"}], "description": "Revision of a saved custom profile. Its format must equal the conversion format. An unknown revision returns 404. The stages use the saved content; the request cannot change it."}
         },
-        "if": {"required": ["format"], "properties": {"format": {"const": "gguf"}}},
+        "if": {"required": ["format"], "properties": {"format": {"const": "strata"}}},
         "then": {
-          "if": {"required": ["options"], "properties": {"options": {"required": ["layer_recipe"]}}},
-          "then": {
-            "description": "Managed GGUF layer recipe. Supply one indexed HF input, or two inputs in order: standalone SafeTensors weights and a registered assets directory. Both must be on the source worker. There is no imatrix, preset, thread override, saved profile or decode backend. Omit host, use null, or pin the source worker. The worker must advertise gguf_layer_recipe, gguf_output and gguf_hf_output or gguf_safetensors_output as appropriate, and accept all four stages. No eligible worker returns 409. The workflow checks the source digest and uses the same verified layer plan in each stage. It registers the GGUF output only after verification; success is not release qualification.",
-            "properties": {
-              "host": {"not": {"const": "auto"}},
-              "input_ids": {
-                "minItems": 1, "maxItems": 2,
-                "x-brewery-input-kinds": [["hf", "safetensors"]],
-                "x-brewery-additional-input-kinds": ["assets"]
-              },
-              "options": {"$ref": "#/components/schemas/GgufLayerRecipeOptions"},
-              "decode_backend": {"type": "null"},
-              "profile_revision": {"type": "null"}
-            }
-          },
-          "else": {"properties": {
-            "input_ids": {"minItems": 1, "maxItems": 3},
-            "profile_revision": {"$ref": "#/components/schemas/ProfileRevision"},
-            "options": {"additionalProperties": false, "properties": {
-              "preset": {"$ref": "#/components/schemas/GgufPreset"},
-              "threads": {"$ref": "#/components/schemas/Threads"},
-              "ppl_max_ratio": {"$ref": "#/components/schemas/GgufPplMaxRatio"},
-              "component": {"enum": ["text", "mmproj"], "default": "text", "description": "Select the Qwen4 component. mmproj requires an indexed Qwen4 MoE snapshot and BF16."},
-              "scratch_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$", "description": "Tree SHA-256 of the private indexed scratch revision named by the sole input ID."}
-            }}
-          }, "not": {"required": ["decode_backend"]}}
+          "description": "STRATA balanced conversion: one derived Qwen4-35B-A3B text pack from one edited BF16 HF source. Submit the source on its own worker with options.tier balanced. host auto, saved profiles, decode backends and any other option are refused. The worker must advertise the strata_writer capability and run the four stages. inspect verifies every writer input by its exact pins. plan reports the pinned Balanced layout and predicted size. convert runs the pinned writer and records its receipt with per-section SHA-256 values. verify independently re-hashes the pack and must match the convert artifact and the writer receipt. The artifact is a Library strata entry registered only after verification. Structural verification is not release qualification, and this workflow has no runtime quality gate.",
+          "properties": {
+            "host": {"not": {"const": "auto"}},
+            "input_ids": {"minItems": 1, "maxItems": 1},
+            "options": {"$ref": "#/components/schemas/StrataConversionOptions"},
+            "decode_backend": {"type": "null"},
+            "profile_revision": {"type": "null"}
+          }
         },
         "else": {
-          "if": {"required": ["options"], "properties": {"options": {"required": ["layer_recipe"]}}},
-          "then": {
-            "description": "Managed native HGN HT3/HT4 recipe. Submit an indexed dense Llama or Qwen2 HF source, or standalone SafeTensors followed by registered configuration and tokenizer assets. The same local source worker must advertise hgn_layer_recipe and support all four stages. No imatrix or calibration input is used. The controller registers an hgn-archive only after structural verification. This is not an EXL3 or reference QTIP checkpoint and is not runnable.",
-            "properties": {
-              "host": {"not": {"const": "auto"}},
-              "input_ids": {"minItems": 1, "maxItems": 2, "x-brewery-input-kinds": [["hf", "safetensors"]], "x-brewery-additional-input-kinds": ["assets"]},
-              "options": {"$ref": "#/components/schemas/HgnLayerRecipeOptions"},
-              "decode_backend": {"type": "null"},
-              "profile_revision": {"type": "null"}
+            "if": {"required": ["format"], "properties": {"format": {"const": "gguf"}}},
+            "then": {
+              "if": {"required": ["options"], "properties": {"options": {"required": ["layer_recipe"]}}},
+              "then": {
+                "description": "Managed GGUF layer recipe. Supply one indexed HF input, or two inputs in order: standalone SafeTensors weights and a registered assets directory. Both must be on the source worker. There is no imatrix, preset, thread override, saved profile or decode backend. Omit host, use null, or pin the source worker. The worker must advertise gguf_layer_recipe, gguf_output and gguf_hf_output or gguf_safetensors_output as appropriate, and accept all four stages. No eligible worker returns 409. The workflow checks the source digest and uses the same verified layer plan in each stage. It registers the GGUF output only after verification; success is not release qualification.",
+                "properties": {
+                  "host": {"not": {"const": "auto"}},
+                  "input_ids": {
+                    "minItems": 1, "maxItems": 2,
+                    "x-brewery-input-kinds": [["hf", "safetensors"]],
+                    "x-brewery-additional-input-kinds": ["assets"]
+                  },
+                  "options": {"$ref": "#/components/schemas/GgufLayerRecipeOptions"},
+                  "decode_backend": {"type": "null"},
+                  "profile_revision": {"type": "null"}
+                }
+              },
+              "else": {"properties": {
+                "input_ids": {"minItems": 1, "maxItems": 3},
+                "profile_revision": {"$ref": "#/components/schemas/ProfileRevision"},
+                "options": {"additionalProperties": false, "properties": {
+                  "preset": {"$ref": "#/components/schemas/GgufPreset"},
+                  "threads": {"$ref": "#/components/schemas/Threads"},
+                  "ppl_max_ratio": {"$ref": "#/components/schemas/GgufPplMaxRatio"},
+                  "component": {"enum": ["text", "mmproj"], "default": "text", "description": "Select the Qwen4 component. mmproj requires an indexed Qwen4 MoE snapshot and BF16."},
+                  "scratch_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$", "description": "Tree SHA-256 of the private indexed scratch revision named by the sole input ID."}
+                }}
+              }, "not": {"required": ["decode_backend"]}}
+            },
+            "else": {
+              "if": {"required": ["options"], "properties": {"options": {"required": ["layer_recipe"]}}},
+              "then": {
+                "description": "Managed native HGN HT3/HT4 recipe. Submit an indexed dense Llama or Qwen2 HF source, or standalone SafeTensors followed by registered configuration and tokenizer assets. The same local source worker must advertise hgn_layer_recipe and support all four stages. No imatrix or calibration input is used. The controller registers an hgn-archive only after structural verification. This is not an EXL3 or reference QTIP checkpoint and is not runnable.",
+                "properties": {
+                  "host": {"not": {"const": "auto"}},
+                  "input_ids": {"minItems": 1, "maxItems": 2, "x-brewery-input-kinds": [["hf", "safetensors"]], "x-brewery-additional-input-kinds": ["assets"]},
+                  "options": {"$ref": "#/components/schemas/HgnLayerRecipeOptions"},
+                  "decode_backend": {"type": "null"},
+                  "profile_revision": {"type": "null"}
+                }
+              },
+              "else": {"properties": {
+              "input_ids": {"$ref": "#/components/schemas/ConversionInputIds"},
+              "options": {"$ref": "#/components/schemas/ConversionOptions"},
+              "decode_backend": {"$ref": "#/components/schemas/EncoderBackend"},
+              "profile_revision": {"$ref": "#/components/schemas/ProfileRevision"}
+              }}
             }
-          },
-          "else": {"properties": {
-          "input_ids": {"$ref": "#/components/schemas/ConversionInputIds"},
-          "options": {"$ref": "#/components/schemas/ConversionOptions"},
-          "decode_backend": {"$ref": "#/components/schemas/EncoderBackend"},
-          "profile_revision": {"$ref": "#/components/schemas/ProfileRevision"}
-          }}
         }
       },
       "ConversionState": {
@@ -4699,7 +4719,7 @@
           "duplicate_of": {"const": true, "description": "Present only when a submission matches an existing conversion by body."},
           "host": {"anyOf": [{"$ref": "#/components/schemas/HostId"}, {"const": "auto"}], "description": "Concrete worker ID, or auto before assignment of a pool worker."},
           "requested_host": {"const": "auto", "description": "Present if auto routing was requested."},
-          "format": {"const": "gguf", "description": "Present only for a GGUF conversion. Absent means HGN."},
+          "format": {"enum": ["gguf", "strata"], "description": "Present for a GGUF or STRATA conversion. Absent means HGN."},
           "input_ids": {"type": "array", "items": {"$ref": "#/components/schemas/Id"}},
           "options": {"type": "object", "description": "Options submitted for the workflow.", "properties": {"layer_recipe": {"anyOf": [{"$ref": "#/components/schemas/GgufLayerRecipe"}, {"$ref": "#/components/schemas/HgnLayerRecipe"}]}}},
           "state": {"$ref": "#/components/schemas/ConversionState"},
@@ -4735,7 +4755,7 @@
       },
       "PlanOptions": {
         "type": "object",
-        "oneOf": [{"$ref": "#/components/schemas/ConversionOptions"}, {"$ref": "#/components/schemas/Hy4PlanOptions"}]
+        "oneOf": [{"$ref": "#/components/schemas/ConversionOptions"}, {"$ref": "#/components/schemas/Hy4PlanOptions"}, {"$ref": "#/components/schemas/StrataConversionOptions"}]
       },
       "Hy4PlanOptions": {
         "type": "object", "additionalProperties": false, "required": ["hy4_overrides"],
@@ -4751,7 +4771,7 @@
       },
       "ConvertJobOptions": {
         "type": "object",
-        "oneOf": [{"$ref": "#/components/schemas/ConversionOptions"}, {"$ref": "#/components/schemas/Hy4EncodeOptions"}]
+        "oneOf": [{"$ref": "#/components/schemas/ConversionOptions"}, {"$ref": "#/components/schemas/Hy4EncodeOptions"}, {"$ref": "#/components/schemas/StrataConversionOptions"}]
       },
       "Hy4EncodeOptions": {
         "description": "One pinned, same-worker HF input on a dedicated hy4_encode worker. This form does not allow host auto or a conversion workflow.",
@@ -4775,14 +4795,18 @@
         "description": "Zero-based index into input_ids; must point to an input of the same kind as this option."
       },
       "VerifyOptions": {
-        "type": "object", "additionalProperties": false,
-        "properties": {
-          "decode_backend": {"$ref": "#/components/schemas/EncoderBackend"},
-          "assets": {"$ref": "#/components/schemas/VerifyAuxIndex"},
-          "ngram": {"$ref": "#/components/schemas/VerifyAuxIndex"},
-          "vision": {"$ref": "#/components/schemas/VerifyAuxIndex"},
-          "mtp": {"$ref": "#/components/schemas/VerifyAuxIndex"}
-        }
+        "type": "object",
+        "oneOf": [
+          {"type": "object", "additionalProperties": false,
+           "properties": {
+             "decode_backend": {"$ref": "#/components/schemas/EncoderBackend"},
+             "assets": {"$ref": "#/components/schemas/VerifyAuxIndex"},
+             "ngram": {"$ref": "#/components/schemas/VerifyAuxIndex"},
+             "vision": {"$ref": "#/components/schemas/VerifyAuxIndex"},
+             "mtp": {"$ref": "#/components/schemas/VerifyAuxIndex"}
+           }},
+          {"$ref": "#/components/schemas/StrataConversionOptions"}
+        ]
       },
       "GenerateJob": {
         "description": "Generate text with one HGN input, or use offline CPU generation with one GGUF or indexed Qwen4 HF model or scratch revision and options.model_sha256. Supply an inline prompt or saved prompt ID. The CPU runner accepts at most 16,384 UTF-8 bytes.",
