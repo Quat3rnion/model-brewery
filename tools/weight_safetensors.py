@@ -134,9 +134,10 @@ class Tensor:
     start: int
 
 
-def parse_header(read, member, size, budget):
+def parse_header(read, member, size, budget, *, inspection=False):
     length, = struct.unpack("<Q", read(0, 8))
-    need(2 <= length <= min(HEADER, budget, size - 8), "SafeTensors header exceeds bounds")
+    need(2 <= length <= min(budget if inspection else HEADER, budget, size - 8),
+         "SafeTensors header exceeds bounds")
     raw = read(8, length)
     need(raw.startswith(b"{") and raw.endswith((b"}", b" ")), "invalid SafeTensors header")
     header = parse_json(raw)
@@ -147,12 +148,13 @@ def parse_header(read, member, size, budget):
     need(0 < len(header) <= MAX_TENSORS, "invalid SafeTensors tensor count")
     result, ranges = {}, []
     for name, entry in header.items():
-        need(tensor_name(name), "invalid SafeTensors tensor name")
+        need((0 < len(name.encode()) <= 4096 and name.isprintable()) if inspection
+             else tensor_name(name), "invalid SafeTensors tensor name")
         need(isinstance(entry, dict) and set(entry) == {"dtype", "shape", "data_offsets"},
              "invalid SafeTensors tensor fields")
         dtype, shape, offsets = entry["dtype"], entry["shape"], entry["data_offsets"]
         need(isinstance(dtype, str) and dtype in WIDTHS, "unsupported SafeTensors dtype layout")
-        need(isinstance(shape, list) and len(shape) <= 8 and
+        need(isinstance(shape, list) and len(shape) <= (32 if inspection else 8) and
              all(type(n) is int and 0 <= n <= MAX_BYTES for n in shape), "invalid SafeTensors shape")
         need(isinstance(offsets, list) and len(offsets) == 2 and
              all(type(n) is int and 0 <= n <= size - 8 - length for n in offsets),

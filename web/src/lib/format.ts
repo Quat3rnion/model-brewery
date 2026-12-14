@@ -167,6 +167,7 @@ export const MODEL_KINDS: { value: string; label: string; hint: string }[] = [
   { value: 'gguf', label: 'GGUF model', hint: 'A single .gguf file. Compare and trace.' },
   { value: 'hf', label: 'Hugging Face checkpoint', hint: 'Checkpoint directory. For weight editing, register the directory that contains the SafeTensors index and shards.' },
   { value: 'safetensors', label: 'SafeTensors file', hint: 'A standalone .safetensors file. For an indexed checkpoint, register its directory as a Hugging Face checkpoint instead.' },
+  { value: 'weights', label: 'Weights (read only)', hint: 'Inspect an HF directory with or without a SafeTensors index, a SafeTensors file, GGUF, HGN, NumPy, PyTorch ZIP, ONNX, HDF5/Keras or a TensorFlow bundle without conversion.' },
   { value: 'hgn', label: 'HGN model', hint: 'For weight edits, choose a native HGN file. For bundle operations, choose a directory with manifest.json.' },
   { value: 'brewery-bundle', label: 'Brewery bundle', hint: 'Converted bundle directory with manifest.json.' },
   { value: 'hgn-v2', label: 'HGN v2 bundle', hint: 'Bundle directory, HGN v2 profile.' },
@@ -188,6 +189,7 @@ export const EXTRA_INPUT_KINDS = ['assets', 'ngram', 'vision', 'mtp'] as const;
 export function kindLabel(kind: string): string {
   if (kind === 'qsa-indexer') return 'Trained QSA indexer';
   if (kind === 'hgn-archive') return 'Structural HGN archive';
+  if (kind === 'strata') return 'STRATA pack';
   return MODEL_KINDS.find((k) => k.value === kind)?.label ?? kind;
 }
 
@@ -198,6 +200,7 @@ const KIND_TITLES: Record<string, string> = {
   cache_cleanup: 'Cache cleanup',
   compare: 'Prompt comparison',
   inspect: 'Converter inspect',
+  portable_inspect: 'Inspect weights (read only)',
   plan: 'Converter plan',
   convert: 'Convert step',
   verify: 'Bundle verify',

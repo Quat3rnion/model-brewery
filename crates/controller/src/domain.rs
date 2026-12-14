@@ -31,6 +31,7 @@ pub const KINDS: &[&str] = &[
     "weight_propose",
     "weight_tune",
     "weight_apply",
+    brewery_worker::portable_inspect::JOB,
     brewery_worker::exl3_layer::JOB,
     brewery_worker::qsa::JOB,
     brewery_worker::imatrix::JOB,
@@ -142,6 +143,7 @@ impl NewModel {
                 | brewery_worker::qsa::CORPUS
                 | brewery_worker::qsa::INDEXER
                 | brewery_worker::strata::KIND
+                | brewery_worker::portable_inspect::KIND
         ) {
             return Err("unknown model or input kind".into());
         }
@@ -810,6 +812,7 @@ impl Host {
                     | brewery_worker::gguf_quality::JOB
                     | brewery_worker::strata::INSPECT
                     | brewery_worker::strata::VERIFY
+                    | brewery_worker::portable_inspect::JOB
             ) || crate::weights::is_kind(kind);
             let enabled = options.remove(kind).unwrap_or(!opt_in)
                 && (kind != "benchmark" || benchmark_configured);
@@ -838,6 +841,8 @@ impl Host {
                         "Configure pinned CPU llama-perplexity and a held-out corpus on this worker"
                     } else if brewery_worker::strata::job(kind) {
                         "Install the STRATA reader and opt in on the source worker"
+                    } else if kind == brewery_worker::portable_inspect::JOB {
+                        "Configure the portable weight inspector and opt in on the source worker"
                     } else if crate::weights::is_kind(kind) {
                         "Weight editing is not configured on this worker"
                     } else if opt_in {
@@ -1276,6 +1281,18 @@ pub fn candidates<'a>(job: &Job, envelope: &Envelope, hosts: &'a [Host]) -> Vec<
                 && matches!(envelope.inputs.as_slice(), [input] if input.host == host.id)
         }).collect();
     }
+    if job.kind == brewery_worker::portable_inspect::JOB {
+        // Read-only inspection never moves bytes: only the input's own host.
+        return hosts
+            .iter()
+            .filter(|host| {
+                host.id == job.host
+                    && !host.scheduling_paused
+                    && host.capabilities[&job.kind]
+                    && matches!(envelope.inputs.as_slice(), [input] if input.host == host.id)
+            })
+            .collect();
+    }
     if brewery_worker::runtime_eval::requested(&job.kind, &Value::Object(envelope.options.clone()))
     {
         return hosts
@@ -1537,6 +1554,18 @@ impl NewJob {
                 return Err("STRATA jobs need one registered .strata input on its source worker and no prompt".into());
             }
             strata::expected_sha256(&self.kind, &Value::Object(self.options.clone()))
+                .map_err(|err| err.to_string())?;
+            return Ok(self.records(host, inputs, prompt, format));
+        }
+        if self.kind == brewery_worker::portable_inspect::JOB {
+            if prompt.is_some()
+                || host == "auto"
+                || !matches!(inputs.as_slice(), [input] if input.host == host
+                    && brewery_worker::portable_inspect::eligible(&input.kind))
+            {
+                return Err("portable inspection needs one eligible registered input on its source worker and no prompt".into());
+            }
+            brewery_worker::portable_inspect::options(&Value::Object(self.options.clone()))
                 .map_err(|err| err.to_string())?;
             return Ok(self.records(host, inputs, prompt, format));
         }

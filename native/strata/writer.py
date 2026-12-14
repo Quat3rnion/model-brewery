@@ -43,7 +43,7 @@ RUNTIME = "Niko1221/Strata@209be8e612f987e3f1ccb76f74e2dd16368106eb"
 ROOT = "model.language_model.layers."
 PLE_VERIFIER = EVIDENCE / "native-ple"
 PLE_PROFILE_SCRIPT_SHA256 = "29453c15bf571a93d83bd35c83d40b5441921a96ececebc8f0407bd8ab69c634"
-PLE_SCRIPT_SHA256 = "866228bfdedd53cab0d8cdd34d230a9609535f176ced68b7e9a75fa5fda31357"
+PLE_SCRIPT_SHA256 = "e3b8eab58e9f5bf1e12644761718dfa1387cb230f7113691dbc3d8e6f37c7536"
 PLE_DIRECT_IO_SHA256 = "a34a4055adf6ba7677c7e4ca68148e67e073ba71f24a03dc914fc74d09d0dcaa"
 PLE_SPEC_SHA256 = "11f2bb7726654b29bbf84b561358a41688fd2598f0d9ab5a2900f7229ba8fd15"
 PLE_BOOTSTRAP = """
@@ -77,6 +77,10 @@ PIN = {
     "s3": "a2d6b1f9a4315e7256c05f1c58c2b37581a0f08169897cc4b437a2a50f8cde72",
     "s5": "1ee7c7f320be9da689ab6d57ff09b44542e02cabd944c5b4b240976f99407092",
 }
+HEX40 = re.compile(r"[0-9a-f]{40}")
+HEX64 = re.compile(r"[0-9a-f]{64}")
+SHARD = re.compile(r"model-[0-9]{5}-of-00033\.safetensors")
+MANIFEST_METADATA = ("model.safetensors.index.json", "config.json")
 
 
 def require(ok, message):
@@ -93,6 +97,62 @@ def pinned(path, size, digest):
         b = f.read(size + 1)
     require(len(b) <= size and hashlib.sha256(b).hexdigest() == digest,
             f"metadata pin mismatch: {path}")
+    return b
+
+
+def read_source_manifest(path):
+    """Load an opt-in per-source manifest; return it with the manifest's own SHA-256."""
+    with path.open("rb") as f:
+        raw = f.read(CHUNK + 1)
+    require(len(raw) <= CHUNK, "source manifest exceeds the bounded read")
+    man = strict_json(raw)
+    require(isinstance(man, dict) and type(man.get("schema_version")) is int
+            and man["schema_version"] == 1 and set(man) == {"schema_version", "source", "files", "ple"},
+            "source manifest must be schema version 1 with source, files and ple")
+    source = man["source"]
+    require(isinstance(source, dict) and set(source) == {"repo", "revision", "tree_sha256"}
+            and isinstance(source["repo"], str) and source["repo"]
+            and isinstance(source["revision"], str) and HEX40.fullmatch(source["revision"])
+            and isinstance(source["tree_sha256"], str) and HEX64.fullmatch(source["tree_sha256"]),
+            "invalid source manifest source identity")
+    files = man["files"]
+    require(isinstance(files, dict) and set(MANIFEST_METADATA) <= set(files),
+            "source manifest must pin the index and config")
+    shards = {name for name in files if name.endswith(".safetensors")}
+    require(len(shards) == 33 and all(SHARD.fullmatch(name) for name in shards),
+            "source manifest must pin exactly 33 Qwen4 shards")
+    require(set(files) == set(MANIFEST_METADATA) | shards, "unexpected source manifest file entry")
+    for name, entry in files.items():
+        require(isinstance(entry, dict) and set(entry) == {"size", "sha256"}
+                and type(entry["size"]) is int and entry["size"] > 0
+                and isinstance(entry["sha256"], str) and HEX64.fullmatch(entry["sha256"]),
+                f"invalid source manifest pin: {name}")
+    ple = man["ple"]
+    require(isinstance(ple, dict) and {"source", "donor", "coverage", "hash_arrays", "witnesses"} <= set(ple)
+            and set(ple) <= {"source", "donor", "coverage", "hash_arrays", "witnesses", "evidence"},
+            "source manifest must carry inline per-source PLE evidence")
+    require(ple["source"] == man["source"], "source manifest PLE evidence does not bind the manifest source")
+    donor = ple["donor"]
+    require(isinstance(donor, dict) and isinstance(donor.get("sha256"), str)
+            and HEX64.fullmatch(donor["sha256"])
+            and type(donor.get("size_bytes")) is int and donor["size_bytes"] > 0,
+            "invalid source manifest PLE donor pin")
+    coverage = ple["coverage"]
+    require(isinstance(coverage, dict) and type(coverage.get("emitted_rows")) is int
+            and coverage["emitted_rows"] > 0, "invalid source manifest PLE coverage")
+    require(isinstance(ple["hash_arrays"], dict) and isinstance(ple["witnesses"], dict)
+            and ple["witnesses"], "invalid source manifest PLE hash arrays or witnesses")
+    if "evidence" in ple:
+        require(isinstance(ple["evidence"], dict), "invalid source manifest PLE evidence record")
+    return man, hashlib.sha256(raw).hexdigest()
+
+
+def manifest_file(path, entry):
+    require(entry["size"] <= CHUNK, "oversized source metadata")
+    with path.open("rb") as f:
+        b = f.read(entry["size"] + 1)
+    require(len(b) == entry["size"] and hashlib.sha256(b).hexdigest() == entry["sha256"],
+            f"source manifest pin mismatch: {path}")
     return b
 
 
@@ -211,7 +271,7 @@ def production_ple_spec(directory):
     return spec
 
 
-def verify_ple(stack, paths):
+def verify_ple(stack, paths, manifest=None):
     ple_path, donor_path, receipt_path = paths
     require(ple_path.name == "Qwen4-35B-A3B-owned-PLE-Q4.gguf" and receipt_path.name == "ple-receipt.json",
             "use canonical Frame-local PLE publication names")
@@ -230,9 +290,16 @@ def verify_ple(stack, paths):
     require(isinstance(rec, dict) and type(rec.get("schema_version")) is int
             and rec["schema_version"] == 1 and rec.get("mode") == "native",
             "a version 1 native PLE receipt is required; fixture and engineering modes are forbidden")
-    spec = production_ple_spec(PLE_VERIFIER)
-    source = spec["source"]
-    require(rec.get("source") == source, "native PLE receipt source does not match the edited BF16 pin")
+    if manifest is None:
+        spec = production_ple_spec(PLE_VERIFIER)
+        require(rec.get("source") == spec["source"],
+                "native PLE receipt source does not match the edited BF16 pin")
+    else:
+        # Per-source mode verifies against the manifest's inline PLE evidence,
+        # never the fixed pinned donor.
+        spec = manifest["ple"]
+        require(rec.get("source") == spec["source"],
+                "native PLE receipt source does not match the manifest PLE evidence")
 
     bundle = ple_bundle(PLE_VERIFIER)
     rows = spec["coverage"]["emitted_rows"]
@@ -247,7 +314,7 @@ def verify_ple(stack, paths):
     ple, plestamp = held(ple_path, os.O_DIRECT)
     donor, donorstamp = held(donor_path, os.O_DIRECT)
     publication = dict(zip(("dev", "ino", "bytes", "mtime_ns"), plestamp[:4]))
-    want = {"schema_version": 1, "mode": "native", "source": source, "donor": spec["donor"],
+    want = {"schema_version": 1, "mode": "native", "source": spec["source"], "donor": spec["donor"],
             "coverage": spec["coverage"], "format": native, "evidence": spec.get("evidence", {}),
             "publication": publication,
             "output": {"sha256": digest, "size_bytes": length}}
@@ -267,12 +334,22 @@ def verify_ple(stack, paths):
     # Only exact module bytes go to isolated Python; no source is subsequently
     # reopened, and no /proc/self/fd path alias the child might resolve.
     unchanged()
+    argv = [sys.executable, "-I", "-S", "-B", "-c", PLE_BOOTSTRAP, str(PLE_VERIFIER), "verify-fd",
+            "--output-fd", str(ple.fileno()), "--donor-fd", str(donor.fileno()),
+            "--receipt-fd", str(recf.fileno())]
+    fds = [f.fileno() for f, _, _ in inputs]
+    if manifest is not None:
+        spec_dir = stack.enter_context(tempfile.TemporaryDirectory())
+        spec_path = Path(spec_dir) / "ple-spec.json"
+        spec_path.write_bytes(json.dumps(spec, sort_keys=True, separators=(",", ":")).encode())
+        spec_fd = os.open(spec_path, os.O_RDONLY | os.O_CLOEXEC)
+        stack.callback(os.close, spec_fd)
+        argv += ["--spec-fd", str(spec_fd)]
+        fds.append(spec_fd)
     result = subprocess.run(
-        [sys.executable, "-I", "-S", "-B", "-c", PLE_BOOTSTRAP, str(PLE_VERIFIER), "verify-fd",
-         "--output-fd", str(ple.fileno()), "--donor-fd", str(donor.fileno()),
-         "--receipt-fd", str(recf.fileno())],
+        argv,
         input=json.dumps({name: code.decode("utf-8") for name, code in bundle.items()}).encode(),
-        capture_output=True, pass_fds=tuple(f.fileno() for f, _, _ in inputs))
+        capture_output=True, pass_fds=tuple(fds))
     require(result.returncode == 0,
             f"independent native PLE verification failed: {result.stderr.decode(errors='replace').strip()}")
     require(result.stdout == (digest + "\n").encode("ascii"), "independent PLE verifier SHA-256 mismatch")
@@ -293,28 +370,40 @@ def verify_ple(stack, paths):
 
 
 class Safetensors:
-    """Only exact pinned shard files and explicit C-order BF16 shapes are accepted."""
+    """Only exact pinned shard files and explicit C-order BF16 shapes are accepted.
 
-    def __init__(self, directory, stack):
-        index = pinned(directory / "model.safetensors.index.json", CHUNK, PIN["index"])
-        config = pinned(directory / "config.json", CHUNK, PIN["config"])
-        pinned(directory / "edit-record.json", CHUNK, PIN["edit_record"])
-        hub = strict_json(pinned(EVIDENCE / "edited.hub.json", CHUNK, PIN["shards"]))
-        require(hub["id"] == SOURCE and hub["sha"] == REV, "wrong HF repository or revision")
+    With ``manifest`` the pinned hub and edit-record are replaced by the opt-in
+    per-source manifest pins; layout and shape checks are unchanged.
+    """
+
+    def __init__(self, directory, stack, manifest=None):
+        if manifest is None:
+            index = pinned(directory / "model.safetensors.index.json", CHUNK, PIN["index"])
+            config = pinned(directory / "config.json", CHUNK, PIN["config"])
+            pinned(directory / "edit-record.json", CHUNK, PIN["edit_record"])
+            hub = strict_json(pinned(EVIDENCE / "edited.hub.json", CHUNK, PIN["shards"]))
+            require(hub["id"] == SOURCE and hub["sha"] == REV, "wrong HF repository or revision")
+            shards = [(item["rfilename"], item["size"], item["lfs"]["sha256"])
+                      for item in hub["siblings"] if item["rfilename"].endswith(".safetensors")]
+        else:
+            files = manifest["files"]
+            index = manifest_file(directory / "model.safetensors.index.json",
+                                  files["model.safetensors.index.json"])
+            config = manifest_file(directory / "config.json", files["config.json"])
+            shards = [(name, entry["size"], entry["sha256"])
+                      for name, entry in sorted(files.items()) if name.endswith(".safetensors")]
         self.index = strict_json(index)["weight_map"]
         self.config = strict_json(config)
         self.files = {}
         buffer = direct_buffer(stack)
-        for item in hub["siblings"]:
-            name = item["rfilename"]
-            if name.endswith(".safetensors"):
-                f, before = open_shard(stack, directory / name, item["size"], item["lfs"]["sha256"], buffer)
-                size, = struct.unpack("<Q", f.read_at(0, 8))
-                require(0 < size <= CHUNK, f"unexpected safetensors header size: {name}")
-                header = strict_json(f.read_at(8, size))
-                expected = {key for key, shard in self.index.items() if shard == name}
-                require(header.keys() - {"__metadata__"} == expected, f"inconsistent index: {name}")
-                self.files[name] = (f, before, 8 + size, header)
+        for name, size, digest in shards:
+            f, before = open_shard(stack, directory / name, size, digest, buffer)
+            size, = struct.unpack("<Q", f.read_at(0, 8))
+            require(0 < size <= CHUNK, f"unexpected safetensors header size: {name}")
+            header = strict_json(f.read_at(8, size))
+            expected = {key for key, shard in self.index.items() if shard == name}
+            require(header.keys() - {"__metadata__"} == expected, f"inconsistent index: {name}")
+            self.files[name] = (f, before, 8 + size, header)
         require(len(self.files) == 33 and set(self.files) == set(self.index.values()),
                 "wrong number of source shards")
 
@@ -330,6 +419,24 @@ class Safetensors:
     def unchanged(self):
         require(all(f.unchanged() for f, _, _, _ in self.files.values()),
                 "source shard changed during conversion")
+
+
+def check_ple_constants(source, spec):
+    require(spec["coverage"] == production_ple_spec(PLE_VERIFIER)["coverage"],
+            "unsupported Balanced PLE geometry")
+    for key, suffix, count in (("layer_multipliers", "layer_multipliers", 3),
+                               ("head_offsets", "ngram_heads_offsets", 16),
+                               ("head_vocab_sizes", "ngram_heads_vocab_sizes", 16)):
+        name = ROOT + "1.ple.ple_embedding." + suffix
+        f, before, base, header = source.files[source.index[name]]
+        info = header[name]
+        lo, hi = info["data_offsets"]
+        require(info["dtype"] == "I64" and info["shape"] == [count]
+                and 0 <= lo <= hi <= before[2] - base and hi - lo == 8 * count,
+                f"invalid source PLE constants: {name}")
+        values = struct.unpack(f"<{count}q", f.read_at(base + lo, hi - lo))
+        require(list(values) == spec["hash_arrays"][key],
+                f"source PLE constants differ from the donor: {name}")
 
 
 def bf16(bits):
@@ -458,13 +565,13 @@ def auxiliary(items, layers, experts):
     return dict(zip(("sq.e8p_tables", "sq.expert_profile_strp", "sq.rank_map"), (e8p(), profile, rank)))
 
 
-def provenance(mock):
+def provenance(mock, manifest=None):
     common = {"approach": "derived text weights; deterministic max-abs S_K v1",
               "numpy": np.__version__, "zstandard": zstd.__version__, "runtime_reference": RUNTIME,
               "mock": mock, "release_qualified": False, "official_equivalence": False}
     if not mock:
         common.update({
-            "base": BASE, "source": f"{SOURCE}@{REV}", "published_source_tree_sha256": TREE,
+            "base": BASE, "published_source_tree_sha256": TREE,
             "source_binding": "all 33 LFS files plus index/config/edit-record verified by SHA-256",
             "layout_assignment": TEMPLATE, "official_calibration_reused": False,
             "runtime_qualified": False, "generation_and_release_gated": True,
@@ -477,6 +584,17 @@ def provenance(mock):
             "section2": "zero placeholders for Brewery-mandated extents; no S2 data carried",
             "section5": {"role": "reused standalone codec/FWHT golden vectors only", "sha256": PIN["s5"]},
         })
+        if manifest is None:
+            common["source"] = f"{SOURCE}@{REV}"
+        else:
+            source = manifest["source"]
+            common.update({
+                "source": f'{source["repo"]}@{source["revision"]}',
+                "published_source_tree_sha256": source["tree_sha256"],
+                "source_manifest_sha256": manifest["sha256"],
+                "source_binding": "all 33 shards plus index/config verified by SHA-256 against the "
+                                  "operator source manifest; no edit-record",
+            })
     return common
 
 
@@ -626,7 +744,9 @@ def layout(path, source):
     return d, s3, s5, size
 
 
-def prepare(source, layout_dir, companion=None):
+def prepare(source, layout_dir, companion=None, manifest_record=None):
+    if manifest_record is not None:
+        check_ple_constants(source, companion)
     man, directory, selfcheck, sizes = layout(layout_dir, source)
     items, physical = expert_layout(directory, 2048, 512, 40, 256, sizes[4])
     aux = auxiliary(items, 40, 256)
@@ -645,11 +765,12 @@ def prepare(source, layout_dir, companion=None):
             and all(lookup[name][2] == (2048, 512) for name in touched[1::2]),
             "unexpected orientation for edited projections")
     scales = np.ones(512, dtype="<f2")
-    pro = provenance(False)
+    pro = provenance(False, manifest=manifest_record)
     if companion is not None:
         pro["native_ple"] = companion
     man.update({"model_name": "Qwen4-35B-A3B-Balanced-derived-prototype",
-                "source_model": SOURCE, "expert_ordering": "inherited slab layout; logical expert IDs",
+                "source_model": SOURCE if manifest_record is None else manifest_record["source"]["repo"],
+                "expert_ordering": "inherited slab layout; logical expert IDs",
                 "qwen4_balanced_writer": pro})
 
     def write_trunk(out):
@@ -740,24 +861,37 @@ def plan(layout_dir):
             "layout_pins_verified": ["Balanced.header", "Balanced.s0", "Balanced.s3"]}
 
 
-def check_inputs(source_dir, layout_dir, ple, ple_receipt, ple_donor):
+def bind_manifest_receipt(receipt, manifest_record):
+    """Record the manifest identity at the top level of a writer receipt."""
+    receipt["source_manifest"] = {"sha256": manifest_record["sha256"],
+                                  "source": manifest_record["source"]}
+    return receipt
+
+
+def check_inputs(source_dir, layout_dir, ple, ple_receipt, ple_donor, manifest=None, manifest_sha=None):
     """Verify every writer input without writing a pack."""
+    manifest_record = None if manifest is None else {"sha256": manifest_sha, "source": manifest["source"]}
     with ExitStack() as stack:
-        companion, unchanged = verify_ple(stack, (ple, ple_donor, ple_receipt))
-        source = Safetensors(source_dir, stack)
-        prepare(source, layout_dir, companion)
+        companion, unchanged = verify_ple(stack, (ple, ple_donor, ple_receipt), manifest)
+        source = Safetensors(source_dir, stack, manifest)
+        prepare(source, layout_dir, companion, manifest_record)
         unchanged()
-    return {"command": "check", "format": "strata_v1.2", "tier": "balanced",
-            "source": {"repo": SOURCE, "revision": REV, "tree_sha256": TREE, "shards": 33},
-            "metadata_pins_verified": ["model.safetensors.index.json", "config.json",
-                                       "edit-record.json"],
-            "layout_pins_verified": ["Balanced.header", "Balanced.s0", "Balanced.s3"],
-            "selfcheck_verified": PIN["s5"],
-            "ple": {"companion_sha256": companion["output"]["sha256"],
-                    "receipt_sha256": companion["receipt_sha256"],
-                    "header_sha256": companion["header_sha256"],
-                    "donor": companion["donor"],
-                    "verifier": companion["verifier"]}}
+    receipt = {"command": "check", "format": "strata_v1.2", "tier": "balanced",
+               "source": {"repo": SOURCE, "revision": REV, "tree_sha256": TREE, "shards": 33},
+               "metadata_pins_verified": ["model.safetensors.index.json", "config.json",
+                                          "edit-record.json"],
+               "layout_pins_verified": ["Balanced.header", "Balanced.s0", "Balanced.s3"],
+               "selfcheck_verified": PIN["s5"],
+               "ple": {"companion_sha256": companion["output"]["sha256"],
+                       "receipt_sha256": companion["receipt_sha256"],
+                       "header_sha256": companion["header_sha256"],
+                       "donor": companion["donor"],
+                       "verifier": companion["verifier"]}}
+    if manifest is not None:
+        receipt["source"] = dict(manifest["source"], shards=33)
+        receipt["metadata_pins_verified"] = ["model.safetensors.index.json", "config.json"]
+        bind_manifest_receipt(receipt, manifest_record)
+    return receipt
 
 
 def main():
@@ -775,6 +909,8 @@ def main():
     write.add_argument("--ple-donor", type=Path, required=True)
     write.add_argument("--accept-native-nondraft-only", action="store_true", required=True,
                        help="acknowledge zero S2 placeholders and scope to pinned Q4 native text")
+    write.add_argument("--source-manifest", type=Path, default=None,
+                       help="opt-in per-source manifest pinning one compatible edited source and its PLE evidence")
     plan_cmd = sub.add_parser("plan", help="verify the pinned Balanced layout and report its plan",
                               allow_abbrev=False)
     plan_cmd.add_argument("--layout-dir", type=Path, required=True)
@@ -785,14 +921,20 @@ def main():
     check.add_argument("--ple", type=Path, required=True)
     check.add_argument("--ple-receipt", type=Path, required=True)
     check.add_argument("--ple-donor", type=Path, required=True)
+    check.add_argument("--source-manifest", type=Path, default=None,
+                       help="opt-in per-source manifest pinning one compatible edited source and its PLE evidence")
     a = p.parse_args()
     try:
         require(sys.byteorder == "little", "writer needs a little-endian host")
+        manifest = manifest_sha = None
+        if getattr(a, "source_manifest", None) is not None:
+            manifest, manifest_sha = read_source_manifest(a.source_manifest)
+        manifest_record = None if manifest is None else {"sha256": manifest_sha, "source": manifest["source"]}
         if a.command == "plan":
             receipt = plan(a.layout_dir)
         elif a.command == "check":
             receipt = check_inputs(a.source_dir, a.layout_dir, a.ple, a.ple_receipt,
-                                   a.ple_donor)
+                                   a.ple_donor, manifest, manifest_sha)
         else:
             require(a.out.suffix == ".strata", "output must have a .strata suffix")
             require(not os.path.lexists(a.out), "output already exists")
@@ -800,9 +942,9 @@ def main():
                 receipt = emit(a.out, *example())
             else:
                 with ExitStack() as stack:
-                    companion, check_ple = verify_ple(stack, (a.ple, a.ple_donor, a.ple_receipt))
-                    src = Safetensors(a.source_dir, stack)
-                    parts, pro = prepare(src, a.layout_dir, companion)
+                    companion, check_ple = verify_ple(stack, (a.ple, a.ple_donor, a.ple_receipt), manifest)
+                    src = Safetensors(a.source_dir, stack, manifest)
+                    parts, pro = prepare(src, a.layout_dir, companion, manifest_record)
 
                     def check():
                         src.unchanged()
@@ -810,6 +952,8 @@ def main():
 
                     check()
                     receipt = emit(a.out, parts, pro, check)
+                    if manifest_record is not None:
+                        bind_manifest_receipt(receipt, manifest_record)
         print(json.dumps(receipt, sort_keys=True))
     except (OSError, ValueError, KeyError, struct.error, zstd.ZstdError, d.DirectHashError) as err:
         p.exit(1, f"writer: {err}\n")

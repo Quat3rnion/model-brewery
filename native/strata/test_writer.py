@@ -1,3 +1,4 @@
+from contextlib import ExitStack
 import hashlib
 import importlib.util
 import json
@@ -13,6 +14,8 @@ import unittest
 
 import numpy as np
 
+import writer as W
+
 
 HERE = Path(__file__).resolve().parent
 LAYOUT = HERE / "layout"
@@ -24,7 +27,7 @@ PLE = HERE / "evidence" / "native-ple"
 PLE_NAME = "Qwen4-35B-A3B-owned-PLE-Q4.gguf"
 RECEIPT_NAME = "ple-receipt.json"
 PLE_PIN = "29453c15bf571a93d83bd35c83d40b5441921a96ececebc8f0407bd8ab69c634"
-PLE_DIRECT_SCRIPT_PIN = "866228bfdedd53cab0d8cdd34d230a9609535f176ced68b7e9a75fa5fda31357"
+PLE_DIRECT_SCRIPT_PIN = "e3b8eab58e9f5bf1e12644761718dfa1387cb230f7113691dbc3d8e6f37c7536"
 PLE_DIRECT_IO_PIN = "a34a4055adf6ba7677c7e4ca68148e67e073ba71f24a03dc914fc74d09d0dcaa"
 PLE_SPEC_PIN = "11f2bb7726654b29bbf84b561358a41688fd2598f0d9ab5a2900f7229ba8fd15"
 
@@ -32,6 +35,17 @@ PLE_SPEC_PIN = "11f2bb7726654b29bbf84b561358a41688fd2598f0d9ab5a2900f7229ba8fd15
 def cli(*args):
     return subprocess.run([sys.executable, str(HERE / "writer.py"), *map(str, args)],
                           capture_output=True, text=True, timeout=20)
+
+
+def write_direct(path, raw):
+    """Write a file the guarded direct reader accepts: no delalloc extents survive."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_DIRECT | os.O_CLOEXEC, 0o644)
+    try:
+        os.pwrite(fd, raw + bytes((-len(raw)) % 512), 0)
+        os.fsync(fd)
+        os.ftruncate(fd, len(raw))
+    finally:
+        os.close(fd)
 
 
 def native_receipt(ple_path):
@@ -228,6 +242,222 @@ class Writer(unittest.TestCase):
             self.assertAlmostEqual(np.dot(got.astype("f8"), x), r["dot_f32"], places=5)
             self.assertAlmostEqual(np.dot(got.astype("f8"), PUBLIC.fwht128_cols(x)),
                                    r["dot_fwht128"], places=5)
+
+
+def mini_ple_spec(source):
+    """A tiny native-spec-shaped per-source PLE evidence record."""
+    return {"source": source,
+            "donor": {"repo": "example/donor-gguf", "revision": "c" * 40, "path": "d.gguf",
+                      "llama_cpp_revision": "e" * 40, "sha256": "d" * 64, "shape": [128, 512],
+                      "size_bytes": 8192, "data_start": 4096, "tensor_offset": 0},
+            "coverage": {"alignment_rows": 512, "emitted_rows": 512, "padding_rows": 0,
+                         "shard_count": 1, "shard_rows": 512, "source_rows": 512},
+            "hash_arrays": {"layer_multipliers": [1, 2, 3], "head_offsets": [0],
+                            "head_vocab_sizes": [512]},
+            "witnesses": {"0": "d" * 64, "511": "d" * 64},
+            "evidence": {}}
+
+
+def mini_receipt(ple_path, spec):
+    """The production receipt shape for the mini spec, bound to the held file."""
+    st = os.stat(ple_path)
+    rows = spec["coverage"]["emitted_rows"]
+    return {"schema_version": 1, "mode": "native", "source": spec["source"], "donor": spec["donor"],
+            "coverage": spec["coverage"], "evidence": spec.get("evidence", {}),
+            "publication": {"dev": st.st_dev, "ino": st.st_ino, "bytes": st.st_size,
+                            "mtime_ns": st.st_mtime_ns},
+            "output": {"sha256": hashlib.sha256(ple_path.read_bytes()).hexdigest(),
+                       "size_bytes": 4096 + rows * 72},
+            "format": {"gguf_version": 3, "tensor_name": "per_layer_token_embd.weight",
+                       "shape": [128, rows], "ggml_type": 20, "tensor_offset": 0,
+                       "data_start": 4096, "row_bytes": 72}}
+
+
+class SourceManifest(unittest.TestCase):
+    """Opt-in per-source manifests bind an exact edited source and PLE evidence."""
+
+    def test_hash_arrays_must_match_source_integer_bytes(self):
+        spec = W.production_ple_spec(PLE)
+        class File:
+            def read_at(self, offset, length):
+                return self.raw[offset:offset + length]
+        class Source:
+            index = {}
+            files = {}
+        source = Source()
+        for key, suffix in (("layer_multipliers", "layer_multipliers"),
+                            ("head_offsets", "ngram_heads_offsets"),
+                            ("head_vocab_sizes", "ngram_heads_vocab_sizes")):
+            name = W.ROOT + "1.ple.ple_embedding." + suffix
+            source.index[name] = key
+            values = spec["hash_arrays"][key]
+            f = File()
+            f.raw = struct.pack(f"<{len(values)}q", *values)
+            source.files[key] = (f, (0, 0, len(f.raw)), 0, {
+                name: {"dtype": "I64", "shape": [len(values)], "data_offsets": [0, len(f.raw)]}})
+        W.check_ple_constants(source, spec)
+        f = source.files["layer_multipliers"][0]
+        f.raw = bytes([f.raw[0] ^ 1]) + f.raw[1:]
+        with self.assertRaisesRegex(ValueError, "source PLE constants"):
+            W.check_ple_constants(source, spec)
+
+    @staticmethod
+    def fake_source(directory, config):
+        """A minimal valid 33-shard source plus per-file pins for the manifest."""
+        shards = [f"model-{i:05d}-of-00033.safetensors" for i in range(1, 34)]
+        weight_map = {f"t.{i}": name for i, name in enumerate(shards)}
+        index = json.dumps({"metadata": {"total_size": 66}, "weight_map": weight_map}).encode()
+        (directory / "model.safetensors.index.json").write_bytes(index)
+        (directory / "config.json").write_bytes(config)
+        files = {
+            "model.safetensors.index.json": {"size": len(index), "sha256": hashlib.sha256(index).hexdigest()},
+            "config.json": {"size": len(config), "sha256": hashlib.sha256(config).hexdigest()},
+        }
+        for i, name in enumerate(shards):
+            header = json.dumps({f"t.{i}": {"dtype": "BF16", "shape": [1, 1], "data_offsets": [0, 2]}}).encode()
+            raw = struct.pack("<Q", len(header)) + header + b"\0\0"
+            write_direct(directory / name, raw)
+            files[name] = {"size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+        return files
+
+    def manifest(self, files, **overrides):
+        source = overrides.pop("source", {"repo": "example/Qwen4-35B-A3B-edit", "revision": "a" * 40,
+                                          "tree_sha256": "b" * 64})
+        man = {"schema_version": 1, "source": source, "files": files,
+               "ple": overrides.pop("ple", mini_ple_spec(source))}
+        man.update(overrides)
+        return man
+
+    def write_manifest(self, directory, man):
+        path = directory / "source-manifest.json"
+        path.write_text(json.dumps(man, sort_keys=True))
+        return path
+
+    def test_loads_valid_manifest_and_verifies_source_without_edit_record(self):
+        with tempfile.TemporaryDirectory(dir=HERE) as directory:
+            directory = Path(directory)
+            config = (HERE / "evidence" / "edited.config.json").read_bytes()
+            files = self.fake_source(directory, config)
+            path = self.write_manifest(directory, self.manifest(files))
+            man, sha = W.read_source_manifest(path)
+            self.assertEqual(len(sha), 64)
+            with ExitStack() as stack:
+                source = W.Safetensors(directory, stack, manifest=man)
+                self.assertEqual(len(source.files), 33)
+                source.unchanged()
+            self.assertFalse((directory / "edit-record.json").exists())
+
+    def test_rejects_source_bytes_that_miss_the_manifest_pin(self):
+        with tempfile.TemporaryDirectory(dir=HERE) as directory:
+            directory = Path(directory)
+            config = (HERE / "evidence" / "edited.config.json").read_bytes()
+            files = self.fake_source(directory, config)
+            path = self.write_manifest(directory, self.manifest(files))
+            man, _ = W.read_source_manifest(path)
+            shard = directory / "model-00007-of-00033.safetensors"
+            raw = bytearray(shard.read_bytes())
+            raw[-1] ^= 0xFF  # Same size, wrong bytes: the digest pin must catch it.
+            write_direct(shard, bytes(raw))
+            with ExitStack() as stack:
+                with self.assertRaises(ValueError) as caught:
+                    W.Safetensors(directory, stack, manifest=man)
+            self.assertIn("pinned digest", str(caught.exception))
+            files = self.fake_source(directory, config)  # rebuild clean shards
+            index = directory / "model.safetensors.index.json"
+            index.write_bytes(index.read_bytes() + b" ")
+            with ExitStack() as stack:
+                with self.assertRaises(ValueError) as caught:
+                    W.Safetensors(directory, stack, manifest=man)
+            self.assertIn("source manifest pin mismatch", str(caught.exception))
+
+    def test_rejects_malformed_manifests(self):
+        with tempfile.TemporaryDirectory(dir=HERE) as directory:
+            directory = Path(directory)
+            config = (HERE / "evidence" / "edited.config.json").read_bytes()
+            files = self.fake_source(directory, config)
+            good = self.manifest(files)
+            variants = {
+                "schema_version": self.manifest(files, schema_version=2),
+                "missing ple": self.manifest(files) | {"ple": None},
+                "uppercase donor": self.manifest(files, ple=mini_ple_spec(good["source"])
+                                                 | {"donor": mini_ple_spec(good["source"])["donor"]
+                                                    | {"sha256": "D" * 64}}),
+                "no witnesses": self.manifest(files, ple=mini_ple_spec(good["source"]) | {"witnesses": {}}),
+                "thirty-two shards": {**good, "files": {k: v for k, v in files.items()
+                                                        if k != "model-00033-of-00033.safetensors"}},
+                "extra entry": {**good, "files": files | {"edit-record.json": {"size": 1, "sha256": "d" * 64}}},
+                "non-hex size": {**good, "files": files | {"config.json": {"size": "x", "sha256": "c" * 64}}},
+            }
+            for label, man in variants.items():
+                path = self.write_manifest(directory, man)
+                with self.subTest(label), self.assertRaises(ValueError):
+                    W.read_source_manifest(path)
+            duplicates = self.write_manifest(directory, good)
+            text = duplicates.read_text()
+            duplicates.write_text(text.replace('"schema_version": 1', '"schema_version": 1, "schema_version": 1', 1))
+            with self.assertRaises(ValueError):
+                W.read_source_manifest(duplicates)
+
+    def test_rejects_unrelated_pinned_ple_reuse(self):
+        # The production pinned PLE evidence belongs to the pinned source; a
+        # manifest for a different source may not reuse it as its PLE binding.
+        pinned = json.loads((PLE / "native-spec.json").read_bytes())
+        dummy = {f"model-{i:05d}-of-00033.safetensors": {"size": 1, "sha256": "e" * 64}
+                 for i in range(1, 34)}
+        dummy["model.safetensors.index.json"] = dummy["config.json"] = {"size": 1, "sha256": "e" * 64}
+        with tempfile.TemporaryDirectory(dir=HERE) as directory:
+            directory = Path(directory)
+            path = self.write_manifest(directory, self.manifest(dummy, ple=pinned))
+            with self.assertRaises(ValueError) as caught:
+                W.read_source_manifest(path)
+            self.assertIn("does not bind the manifest source", str(caught.exception))
+            # With the pinned source declared, the same evidence is accepted.
+            man, _ = W.read_source_manifest(
+                self.write_manifest(directory, self.manifest(
+                    dummy, source=pinned["source"], ple=pinned)))
+            self.assertEqual(man["ple"]["source"], pinned["source"])
+
+    def test_receipt_carries_top_level_manifest_sha(self):
+        receipt = {"command": "check"}
+        W.bind_manifest_receipt(receipt, {"sha256": "d" * 64, "source": {"repo": "r"}})
+        self.assertEqual(receipt["source_manifest"]["sha256"], "d" * 64)
+
+    def test_manifest_provenance_binds_source_and_claims_no_mtp(self):
+        source = {"repo": "example/Qwen4-35B-A3B-edit", "revision": "a" * 40, "tree_sha256": "b" * 64}
+        pro = W.provenance(False, manifest={"sha256": "d" * 64, "source": source})
+        self.assertEqual(pro["source"], "example/Qwen4-35B-A3B-edit@" + "a" * 40)
+        self.assertEqual(pro["published_source_tree_sha256"], "b" * 64)
+        self.assertEqual(pro["source_manifest_sha256"], "d" * 64)
+        self.assertIn("source manifest", pro["source_binding"])
+        self.assertNotIn("mtp", json.dumps(pro).lower())
+
+    def test_cli_verifies_the_per_source_ple_evidence_not_the_pinned_donor(self):
+        with tempfile.TemporaryDirectory(dir=HERE) as directory:
+            directory = Path(directory)
+            config = (HERE / "evidence" / "edited.config.json").read_bytes()
+            files = self.fake_source(directory, config)
+            spec = mini_ple_spec({"repo": "example/Qwen4-35B-A3B-edit", "revision": "a" * 40,
+                                  "tree_sha256": "b" * 64})
+            ple, donor, rec = directory / PLE_NAME, directory / "donor.gguf", directory / RECEIPT_NAME
+            mod = runpy.run_path(str(PLE / "ple.py"))
+            # A companion exactly matching the per-source spec: wrong row width
+            # for the pinned 11.5 GB spec, right for this one.
+            write_direct(ple, mod["make_header"](spec) + bytes(512 * 72))
+            with donor.open("wb") as f:
+                f.truncate(spec["donor"]["size_bytes"])
+            rec.write_text(json.dumps(mini_receipt(ple, spec)))
+            mpath = self.write_manifest(directory, self.manifest(files, ple=spec))
+            argv = ["check", "--source-dir", directory, "--layout-dir", LAYOUT, "--ple", ple,
+                    "--ple-receipt", rec, "--ple-donor", donor, "--source-manifest", mpath]
+            result = cli(*argv)
+            # The pinned spec would demand an 11.5 GB companion here; the
+            # per-source spec must instead fail inside the pinned verifier.
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("row witness mismatch", result.stderr)
+            self.assertFalse(ple.with_suffix(".strata").exists())
+            unknown = cli(*argv, "--source-manifestx", mpath)
+            self.assertNotEqual(unknown.returncode, 0)
+            self.assertIn("unrecognized arguments", unknown.stderr)
 
 
 if __name__ == "__main__":

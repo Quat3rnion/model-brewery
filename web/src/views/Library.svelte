@@ -2,11 +2,12 @@
   import { tick, untrack } from 'svelte';
   import { api, errorText } from '../lib/api';
   import { brewery } from '../lib/store.svelte';
-  import { WEIGHT_SOURCES, MODEL_KINDS, basename, formatBytes, hostName, isActive, kindLabel, modelLabel } from '../lib/format';
+  import { BUNDLE_KINDS, WEIGHT_SOURCES, MODEL_KINDS, basename, formatBytes, hostName, isActive, kindLabel, modelLabel } from '../lib/format';
   import { weightAccess } from '../lib/weight-access';
   import HostSelect from '../components/HostSelect.svelte';
   import HfDownload from '../components/HfDownload.svelte';
   import QsaTrainer from '../components/QsaTrainer.svelte';
+  import PortableInspector from '../components/PortableInspector.svelte';
   import Lineage from '../components/Lineage.svelte';
   import { hashParam, route } from '../lib/route.svelte';
   import Combobox from '../components/Combobox.svelte';
@@ -24,6 +25,20 @@
   const prompts = $derived(brewery.state?.prompts ?? []);
   const hosts = $derived(brewery.state?.hosts ?? []);
   const jobs = $derived(brewery.state?.jobs ?? []);
+  let inspecting = $state('');
+  const inspected = $derived(models.find(m => m.id === inspecting));
+  let inspector = $state<PortableInspector>();
+  let launcher: HTMLElement | null = null;
+  async function inspect(event: MouseEvent, id: string) {
+    launcher = event.currentTarget as HTMLElement;
+    inspecting = id;
+    await tick();
+    inspector?.open(event);
+  }
+  function closeInspector() {
+    void focusAfterRemoval(() => { inspecting = ''; }, () =>
+      launcher?.isConnected ? launcher : document.getElementById('lib-filter'));
+  }
   let teacherId = $state('');
   const teacher = $derived(models.find(m => m.id === teacherId && m.kind === 'hf'));
   async function openTrainer(id: string) {
@@ -288,6 +303,9 @@
     </WorkflowGate>
   </section>
 
+  {#if inspected}
+    {#key inspected.id}<PortableInspector source={inspected} close={closeInspector} bind:this={inspector} />{/key}
+  {/if}
   <section class="panel" aria-labelledby="models-h">
     <header>
       <h2 id="models-h">Library entries <span class="muted num small">({models.length})</span></h2>
@@ -360,6 +378,9 @@
                       </div>
                     </div>
                   {:else}
+                    {#if m.kind === 'weights' || WEIGHT_SOURCES.includes(m.kind) || BUNDLE_KINDS.has(m.kind)}
+                      <button class="btn ghost small" type="button" aria-label="Inspect weights of {modelLabel(m)}" onclick={e => inspect(e, m.id)}>Inspect weights</button>
+                    {/if}
                     {#if m.kind === 'hf'}
                       <button class="btn ghost small" type="button" aria-label="Train QSA indexer for {modelLabel(m)}" onclick={() => openTrainer(m.id)}>Train QSA indexer</button>
                     {/if}

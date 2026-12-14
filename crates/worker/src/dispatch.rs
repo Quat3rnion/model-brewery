@@ -331,6 +331,14 @@ fn stage(cfg: &Config, action: &str, dest: &str, id: &str, job: Job) -> Wire<Rep
             "Hugging Face job requires a direct artifact on the selected worker",
         )?;
     }
+    if job.kind == brewery_worker::portable_inspect::JOB {
+        ensure_wire(
+            action == "start"
+                && matches!(job.inputs.as_slice(), [i] if i.host == dest
+                    && brewery_worker::portable_inspect::eligible(&i.kind)),
+            "portable inspection requires one eligible direct input on the selected source worker",
+        )?;
+    }
     if brewery_worker::runtime_eval::requested(&job.kind, &job.options) {
         ensure_wire(
             action == "start" && job.inputs.len() == 1 && job.inputs[0].host == dest,

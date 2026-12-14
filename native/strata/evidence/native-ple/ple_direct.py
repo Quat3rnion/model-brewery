@@ -158,7 +158,7 @@ def distinct_inodes(*fds):
 
 
 def only_inherited(fds):
-    p.check(len(set(fds)) == 3 and all(fd >= 3 for fd in fds), "expected three distinct inherited descriptors")
+    p.check(len(set(fds)) == len(fds) and all(fd >= 3 for fd in fds), "expected distinct inherited descriptors")
     actual = set()
     for name in os.listdir("/proc/self/fd"):
         fd = int(name)
@@ -325,12 +325,16 @@ def verify(args, spec):
 
 
 def verify_fds(args, spec):
-    fds = (args.donor_fd, args.output_fd, args.receipt_fd)
+    fds = [args.donor_fd, args.output_fd, args.receipt_fd]
+    if args.spec_fd >= 0:
+        fds.append(args.spec_fd)
     only_inherited(fds)
     for fd in fds[:2]:
         checked_fd(fd, direct=True)
     checked_fd(fds[2])
-    distinct_inodes(*fds)
+    if args.spec_fd >= 0:
+        checked_fd(args.spec_fd)
+    distinct_inodes(*fds[:3])
     receipt, before = bound_receipt(fds[2])
     p.check(isinstance(receipt, dict) and receipt.get("mode") == "native", "expected a native PLE receipt")
     p.check(os.fstat(fds[0]).st_size == spec["donor"]["size_bytes"], "donor length mismatch")
@@ -341,6 +345,22 @@ def verify_fds(args, spec):
         digest = verify_inputs(out, donor, receipt, spec, False, require_local_publication=True)
         p.check(d.stamp(os.fstat(fds[2])) == before, "PLE receipt identity changed")
     print(digest)
+
+
+def spec_from_fd(fd):
+    """Bounded strict read of an operator-supplied per-source PLE spec."""
+    st = checked_fd(fd)
+    p.check(0 < st.st_size <= 4 << 20, "invalid per-source PLE spec size")
+    raw = os.pread(fd, st.st_size + 1, 0)
+    p.check(len(raw) == st.st_size, "PLE spec changed while reading")
+    with tempfile.NamedTemporaryFile("wb", suffix=".json", delete=False) as tmp:
+        tmp.write(raw)
+    try:
+        spec = p.get_spec(Path(tmp.name))
+    finally:
+        os.unlink(tmp.name)
+    p.check(d.stamp(os.fstat(fd)) == d.stamp(st), "PLE spec identity changed")
+    return spec
 
 
 def main():
@@ -354,11 +374,16 @@ def main():
     pa = sub.add_parser("verify-fd", allow_abbrev=False)
     for flag in ("donor-fd", "output-fd", "receipt-fd"):
         pa.add_argument("--" + flag, type=int, required=True)
+    pa.add_argument("--spec-fd", type=int, default=-1,
+                    help="descriptor of an operator per-source PLE spec; default is the pinned native spec")
     a = cli.parse_args()
     try:
         fixture = getattr(a, "fixture", None)
-        {"extract": extract, "verify": verify, "verify-fd": verify_fds}[a.command](
-            a, p.get_spec(fixture) if fixture else native_spec())
+        if a.command == "verify-fd" and a.spec_fd >= 0:
+            spec = spec_from_fd(a.spec_fd)
+        else:
+            spec = p.get_spec(fixture) if fixture else native_spec()
+        {"extract": extract, "verify": verify, "verify-fd": verify_fds}[a.command](a, spec)
     except (OSError, RuntimeError, KeyError, TypeError, ValueError, struct.error) as e:
         sys.exit(f"PLE {a.command}: {e}")
 

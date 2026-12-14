@@ -175,8 +175,15 @@ On each worker:
 - The `brewery-worker` and `brewery-engine` binaries.
 - A private state directory.
 - The pinned Lanternfish (llama.cpp) build, for GGUF tracing.
-- The pinned bf16-to-hgn converter build, for conversion. The binary must
-  match the worker GPU (for example, sm_89 or sm_120).
+- The pinned bf16-to-hgn converter build, for conversion. The default build
+  is CPU-only. For GPU encoder backends, build the targeted CUDA or HIP
+  variant for that worker's GPU. A CPU-only build cannot run `cuda` or
+  `hip` backends.
+- For managed QSA training and EXL3 GPU layer jobs: the `resource-queue` CLI
+  from [agent-resource-queue](https://github.com/Quat3rnion/agent-resource-queue),
+  Bun 1.1 or later resolvable on the worker's `PATH`, and `flock` from
+  util-linux when the host uses a GPU lock file. See
+  [Worker configuration](#worker-configuration).
 - For `generate` and `evaluate`: Docker and a trusted Halogen image that is
   already installed on that host. The worker never pulls an image.
 
@@ -343,8 +350,12 @@ register or change a release.
    with its original idempotency key.
 
 The command writes only `99-brewery-release-activation.conf` in the controller
-unit's drop-in directory. It does not change other drop-ins or set new worker
-paths. It saves SQLite backups of `controller.db` and `admin.db` if present,
+unit's drop-in directory. It does not change other drop-ins. For a combined
+release, pass `--workbench` to select `web/dist`, `bin/brewery-dispatch`
+and `dispatch.json` from the release. Include the dispatcher, web files
+and dispatch configuration in `SHA256SUMS`. Keep the existing worker
+entries in that file. The activator checks the running paths before it
+reopens writes. It saves SQLite backups of `controller.db` and `admin.db` if present,
 the old managed drop-in if present, and HTTP and MCP checks under
 `$RELEASE/activation/<id>/`. `aborted` means no release switch occurred.
 `rolled_back` means a check failed and the previous controller and databases
@@ -362,7 +373,11 @@ you move `release-activation.json` out of the data directory to admit writes.
 
 ## Set up workers
 
-A worker is a host alias in the dispatch file. There are two kinds.
+A worker is a host alias in the dispatch file. The dispatch file is the
+static host list that the operator edits. Workers are optional; a controller
+runs with no workers until you add one. Enrolled SSH hosts from Settings >
+Infrastructure use a separate controller-managed registry and do not appear
+in this file. See [Infrastructure](#infrastructure).
 
 ### Local worker
 
@@ -372,6 +387,13 @@ worker binary and the worker configuration file:
 ```json
 { "local": true, "worker": "/abs/brewery-worker", "config": "/abs/worker.json" }
 ```
+
+The `config` file is the worker configuration described in
+[Worker configuration](#worker-configuration). [Sample JSON](#sample-json)
+shows a matching `dispatch.json` and `worker.json` pair. After you restart the
+controller, `GET /api/state` must list the host. The controller does not run
+a health probe for a plain local worker; a job failure is the first sign of a
+bad worker path.
 
 ### SSH worker
 
@@ -392,6 +414,32 @@ The controller always runs the fixed command `brewery-worker rpc` and sends
 JSON on stdin. It uses strict host key checking. A host with an unknown or
 changed key fails; do not turn checking off.
 
+### Read-only weight inspection
+
+Use **Library > Inspect weights** to list tensors without starting a
+conversion or enabling edits. The host must have `capabilities.portable_inspect`
+set to `true`. Set `BREWERY_INSPECT_PYTHON` to an absolute Python executable
+and `BREWERY_INSPECT_TOOL` to the absolute path of `tools/portable_inspect.py`
+in the worker's `engine_env`. Keep the release's `tools` directory together,
+outside the source roots. Install NumPy and, for HDF5 and Keras, h5py in the
+worker environment. Use a trusted interpreter and operator-owned tools.
+
+Register a SafeTensors file, an HF directory, a GGUF file or an HGN file or
+bundle under its usual kind. Use **Weights (read only)** for other containers.
+Register a dedicated directory for an ONNX model with external data or a
+TensorFlow V2 checkpoint with data shards. Registering a file alone does not
+grant access to its neighbors. PyTorch ZIP input uses a limited data-only
+parser. Unsupported pickle instructions and legacy pickle files are refused.
+
+For the API, send `POST /api/jobs` with `kind: "portable_inspect"`, the
+source host, one registered input ID and `options: {"offset":0,"limit":64}`.
+Use `result.report.next_offset` for the next page. To read a flat slice,
+use `options: {"tensor":"layer.weight","start":0,"count":16}`. The limits
+are 128 tensors per page and 1,024 values per slice. A listed encoding
+might not have a value decoder. Large integers and nonfinite values use
+strings to preserve the displayed value. Inspection does not prove that
+the model can run or that its payload checksums are valid.
+
 ### Worker configuration
 
 | Field | Meaning |
@@ -401,6 +449,16 @@ changed key fails; do not turn checking off.
 | `engine` | Absolute path of `brewery-engine`. |
 | `admission` | Optional. Absolute path of a GPU admission wrapper (for example `gpu-thermal-run`). |
 | `exl3_gpu_queue` | Optional. Absolute path of the host's `resource-queue` executable. Required for managed CUDA and ROCm EXL3 layer jobs. |
+| `hf_gguf_build_queue` | Optional. Absolute path of the host's `resource-queue` executable. Runs the HF GGUF engine under the shared `build` gate. See [GGUF output](#gguf-output). |
+| `qsa_training` | Optional. Object with absolute `python`, `trainer` and `gpu_queue` paths. See [QSA indexer training](#qsa-indexer-training). |
+
+The `resource-queue` executable is provided by
+[agent-resource-queue](https://github.com/Quat3rnion/agent-resource-queue).
+It is a Bun script. The environment that starts the worker must resolve `bun`
+on `PATH`. For a local worker under a user service, set the service's full
+`PATH`, including the Bun bin directory. For an SSH worker, the remote
+account's non-interactive environment must also resolve `bun`. Verify the CLI
+as the worker user with `resource-queue config` and `resource-queue status`.
 
 For EXL3, the worker runs CUDA and ROCm jobs under an exclusive `gpu`
 reservation. The queue can wait up to 30 seconds for a reservation and lets
@@ -1284,6 +1342,10 @@ not apply it to a model or start a conversion.
 Use a regular GPU worker with direct source roots. Install its worker and
 engine from the same release as the controller. Keep the Python environment,
 trainer, and `resource-queue` outside the worker `root` and `source_roots`.
+The `resource-queue` executable is provided by
+[agent-resource-queue](https://github.com/Quat3rnion/agent-resource-queue).
+It is a Bun script, so the environment that starts the worker must resolve
+`bun` on `PATH`. See [Worker configuration](#worker-configuration).
 Configure the worker:
 
 ```json
@@ -1580,6 +1642,33 @@ The engine gives the recipe to the converter as a private temporary file
 (`--recipe`) in the job directory, outside the output. A worker that pins a
 source for release qualification refuses custom profiles. The standard
 converter and the pinned qualification jobs do not change.
+
+### Native Qwen4 MoE HGN checks
+
+The managed Flash-Next converter does not accept `qwen4_moe`. Do not change
+the architecture in `config.json`. For a Qwen4-35B-A3B BF16 source, run
+`python3 -B tools/qwen4_hgn.py inspect --source /absolute/source` to check
+the index, tensor shapes and types. This does not require a GPU or tokenizer.
+
+The separate experimental `plan` command takes `--source`, `--halogen`,
+`--models`, `--text` and `--name`. Use absolute paths and a new output name.
+It prints a command without launching it. Use the
+[Halogen quantizer](https://github.com/peonist-ai/halogen-flash-server/blob/272176c28b11f9f789183b49056553223415be5f/docs/quantize.md)
+with a private models directory, its HT4 calibration baseline, lookup table
+and tokenizer, and an approved calibration text file.
+
+`convert` takes the same options and `--vision-header`. It starts GPU work
+without a further prompt. Run it only with worker GPU admission and enough
+scratch space. Supply bytes 0 through 53439 of the pinned vision HGN file
+identified in `tools/qwen4_hgn_vision.py`. The command checks the header
+digest before it starts the quantizer. It checks the FP8 lookup against the
+BF16 partitions and compares the embedded MTP weights with the source. It
+does not substitute a separately trained draft head. It writes a vision
+tower only if its payload checksums match the reference.
+
+Keep all outputs in scratch. A failed check can leave partial results.
+The tool does not register outputs or prove runtime parity. Test image
+input, lookup behavior and MTP against the same source before deployment.
 
 ### GGUF output
 
@@ -2018,8 +2107,28 @@ GGUF engine under the shared build gate. Set
 `BREWERY_INDEXED_SCRATCH_GGUF_EDITORS` on the controller to a comma-separated
 list of editor generations with this runtime installed.
 
-The indexed snapshot must provide `tokenizer-compat` and at most 160 GiB
-of converter inputs. Source Python is not loaded. GGUF output is unsplit;
+The indexed snapshot can contain at most 160 GiB of converter inputs. The
+exporter reads `tokenizer.json` and `tokenizer_config.json` from
+`tokenizer-compat/` if present. Otherwise it reads them from the snapshot
+root. An incomplete compatibility directory is an error. Both routes require
+a local BPE vocabulary and a built-in tokenizer class without `auto_map`.
+Source Python is not loaded.
+
+For native `Qwen4Tokenizer` snapshots with `tiktoken.model` instead of
+`tokenizer.json`, prepare a separate staging copy of the indexed snapshot.
+Keep the original read-only. Use a Python environment with `tiktoken` and
+`tokenizers` (tested with 0.14.0 and 0.23.3 respectively):
+
+```sh
+python3 -IB tools/prepare_qwen4_tokenizer.py "$SOURCE" "$STAGED/tokenizer-compat"
+```
+
+The output directory must not exist. Check that the receipt reports
+`parity.status` as `passed` before you register the staged directory.
+`skipped` does not confirm token IDs. Do not copy model Python into the
+converter runtime.
+
+GGUF output is unsplit;
 allow at least four times the source size plus the configured disk reserve
 and space for existing outputs. For K-quants, the 128-wide PLE table uses
 `Q8_0` because K-quant blocks need 256 weights per row. Precision-sensitive
@@ -2068,8 +2177,8 @@ The four stages run on the source worker:
 
 - `inspect` runs the pinned writer input check. It verifies the native PLE
   trio (companion, receipt, donor) with the pinned independent verifier and
-  hashes all 33 BF16 shards, the index, the config and the edit record against
-  their exact pins.
+  hashes all 33 BF16 shards, the index and the config. The default recipe
+  also requires the pinned edit record.
 - `plan` verifies the pinned Balanced layout files and reports the tier
   geometry and the predicted pack size. It reads no model bytes.
 - `convert` runs the writer. The writer re-verifies every input, writes the
@@ -2089,6 +2198,15 @@ operator provisions the writer runtime on the worker and sets
 `BREWERY_STRATA_PLE_DONOR` in the worker engine environment. The engine
 refuses a STRATA stage when any path is missing. The vendored writer, its pins
 and its fixture tests live in `native/strata/`.
+
+For a different compatible edit, set `BREWERY_STRATA_SOURCE_MANIFEST` to
+an absolute path in the worker engine environment. Use an operator-owned
+[source manifest](native/strata/README.md#opt-in-per-source-manifests)
+outside the model directory. Its tree SHA-256 must match the registered
+source and the GGUF donor. The writer checks the three PLE hash arrays
+against the original I64 tensors. Both `check` and `write` return the
+manifest digest. Do not reuse the original companion for a changed tree.
+This setting does not select STRATA. Select it explicitly under Convert.
 
 The result is structural evidence only. It does not establish inference
 quality, runtime behavior or release qualification, and this workflow has no
@@ -2180,19 +2298,33 @@ admission gate if either workflow can use the same physical GPU.
 
 ### Worker file
 
+This example matches the local host `config` path in the dispatch example:
+`/home/me/.config/model-brewery/worker.json`.
+
 ```json
 {
-  "root": "/var/lib/model-brewery/worker",
-  "source_roots": ["/home/me/models", "/data/checkpoints"],
+  "root": "/home/me/.local/state/model-brewery-worker",
+  "source_roots": ["/home/me/models"],
   "engine": "/home/me/model-brewery/target/release/brewery-engine",
   "admission": "/usr/local/bin/gpu-thermal-run"
 }
 ```
 
+Optional fields: `exl3_gpu_queue`, `hf_gguf_build_queue` and `qsa_training`
+take absolute paths; see [Worker configuration](#worker-configuration). After
+the controller restart, `GET /api/state` must list the host. A job failure is
+the first sign of a bad worker path; the controller runs no health probe for a
+plain local worker.
+
 ### Dispatch protocol
 
 `brewery-dispatch ACTION HOST JOB_ID` where `ACTION` is `start`, `status`,
 `cancel`, `preview_transfer`, `transfer`, or `cleanup`.
+
+The dispatch binary reads the dispatch file from `BREWERY_DISPATCH_CONFIG`,
+or from `~/.config/model-brewery/dispatch.json` when that variable is unset.
+The target host must be listed in the file. The controller passes the dispatch
+file path to the dispatch processes it starts.
 
 `start`, `preview_transfer`, and `transfer` read this JSON on stdin:
 

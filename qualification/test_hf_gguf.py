@@ -138,6 +138,16 @@ def flash_next(*, quantizable=False):
 
 
 class HfGguf(unittest.TestCase):
+    def test_standalone_config_must_be_regular_before_parse(self):
+        with tempfile.TemporaryDirectory(dir="/arboretum") as tmp:
+            root = Path(tmp)
+            outside = root / "other"
+            outside.write_bytes(b"not JSON")
+            config = root / "config.json"
+            config.symlink_to(outside)
+            with self.assertRaisesRegex(ValueError, "regular file"):
+                runpy.run_path(str(CLI))["inventory"](root, {"config.json": config})
+
     @unittest.skipUnless(os.getenv("BREWERY_QWEN4_FIXTURE_TOKENIZER") and os.getenv("BREWERY_QWEN4_TEST_BINS"),
                          "requires the Qwen4 compatibility tokenizer and pinned CPU tools")
     def test_qwen4_two_shard_exports_real_text_and_projector(self):
@@ -363,6 +373,78 @@ class HfGguf(unittest.TestCase):
             self.assertEqual(text["blk.2.nextn.eh_proj.weight"], [16, 8])
             self.assertEqual(text["blk.0.attn_qkv_gate.weight"], [8, 24])
             self.assertEqual(report["expected_mmproj_tensors"]["mm.2.weight"], [16, 8])
+
+    def test_indexed_qwen4_root_tokenizer_fallback_without_compat(self):
+        with tempfile.TemporaryDirectory(dir="/arboretum") as tmp:
+            source = Path(tmp)
+            tensors, config = flash_next()
+            config["model_type"] = "qwen4_moe"
+            config["text_config"]["model_type"] = "qwen4_moe_text"
+            fixture(source, "Qwen4MoeForConditionalGeneration", tensors, sharded=True, **config)
+            (source / "tokenizer.json").write_text('{"model":{"type":"BPE","vocab":{"x":0}}}')
+            (source / "tokenizer_config.json").write_text('{"tokenizer_class":"Qwen2TokenizerFast"}')
+            run = subprocess.run([CLI, "inspect", "--source", source], capture_output=True)
+            self.assertEqual(run.returncode, 0, run.stderr.decode())
+            report = json.loads(run.stdout)
+            self.assertTrue(report["export_supported"])
+            self.assertFalse(report["tensor_payloads_read"])
+
+    def test_tokenizer_compat_takes_priority_over_root_tokenizer(self):
+        with tempfile.TemporaryDirectory(dir="/arboretum") as tmp:
+            source = Path(tmp)
+            tensors, config = flash_next()
+            config["model_type"] = "qwen4_moe"
+            config["text_config"]["model_type"] = "qwen4_moe_text"
+            fixture(source, "Qwen4MoeForConditionalGeneration", tensors, sharded=True, **config)
+            compat = source / "tokenizer-compat"
+            compat.mkdir()
+            (compat / "tokenizer.json").write_text('{"model":{"type":"BPE","vocab":{"x":0}}}')
+            (compat / "tokenizer_config.json").write_text('{"tokenizer_class":"Qwen2Tokenizer"}')
+            # Root files that would fail validation if they were ever staged.
+            (source / "tokenizer.json").write_text('{"model":{"type":"WordPiece","vocab":{}}}')
+            (source / "tokenizer_config.json").write_text('{"auto_map":{"AutoTokenizer":"x.Y"}}')
+            run = subprocess.run([CLI, "inspect", "--source", source], capture_output=True)
+            self.assertEqual(run.returncode, 0, run.stderr.decode())
+            self.assertTrue(json.loads(run.stdout)["export_supported"])
+
+    def test_root_tokenizer_fallback_rejects_unsupported_tokenizers(self):
+        tensors, config = flash_next()
+        config["model_type"] = "qwen4_moe"
+        config["text_config"]["model_type"] = "qwen4_moe_text"
+        good = '{"model":{"type":"BPE","vocab":{"x":0}}}'
+        with tempfile.TemporaryDirectory(dir="/arboretum") as tmp:
+            source = Path(tmp)
+            fixture(source, "Qwen4MoeForConditionalGeneration", tensors, sharded=True, **config)
+            argv = [CLI, "inspect", "--source", source]
+            cases = [
+                # tiktoken/auto_map native tokenizers (no tokenizer.json) need the
+                # separate native preparation path; the built-in fallback must say so.
+                ({"tokenizer_config.json": '{"tokenizer_class":"Qwen4Tokenizer","auto_map":{"AutoTokenizer":"tokenization_qwen4.Qwen4Tokenizer"}}'},
+                 "tiktoken"),
+                ({"tokenizer.json": good, "tokenizer_config.json": '{"tokenizer_class":"LlamaTokenizer"}'},
+                 "built-in tokenizer"),
+                ({"tokenizer.json": '{"model":{"type":"WordPiece","vocab":{"x":0}}}',
+                  "tokenizer_config.json": '{"tokenizer_class":"Qwen2TokenizerFast"}'},
+                 "BPE vocabulary"),
+                ({"tokenizer.json": '{"model":{"type":"BPE","vocab":{}}}',
+                  "tokenizer_config.json": '{"tokenizer_class":"Qwen2TokenizerFast"}'},
+                 "BPE vocabulary"),
+                ({"tokenizer.json": good,
+                  "tokenizer_config.json": '{"tokenizer_class":"Qwen2TokenizerFast","auto_map":{"AutoTokenizer":"x.Y"}}'},
+                 "remote code metadata"),
+            ]
+            for files, diagnostic in cases:
+                with self.subTest(diagnostic=diagnostic):
+                    for stale in ("tokenizer.json", "tokenizer_config.json"):
+                        path = source / stale
+                        if path.exists():
+                            path.unlink()
+                    for name, content in files.items():
+                        (source / name).write_text(content)
+                    result = subprocess.run(argv, capture_output=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(diagnostic.encode(), result.stderr)
+                    self.assertFalse(result.stdout)
 
     def test_qwen4exp_inventory_never_silently_drops_roles(self):
         with tempfile.TemporaryDirectory(dir="/arboretum") as tmp:

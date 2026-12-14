@@ -44,7 +44,8 @@
       if (id && j && j.state === 'succeeded' && !brewery.details[id]) void brewery.loadJob(id).catch(() => {});
     }
   });
-  const overall = $derived(c.state === 'succeeded' && nativeRecipe ? ['ok', 'Structural HGN archive ready'] as [Tone, string]
+  const overall = $derived(c.state === 'succeeded' && c.format === 'strata' ? ['ok', 'Verified STRATA pack ready'] as [Tone, string]
+    : c.state === 'succeeded' && nativeRecipe ? ['ok', 'Structural HGN archive ready'] as [Tone, string]
     : c.state === 'succeeded' && c.format === 'gguf' ? ['ok', 'Verified GGUF ready'] as [Tone, string]
     : OVERALL[c.state] ?? (['muted', c.state] as [Tone, string]));
 
@@ -75,7 +76,7 @@
 <article class="run" aria-labelledby="{uid}-h">
   <header class="top">
     <div class="who">
-      <h3 id="{uid}-h" class="title" tabindex="-1" bind:this={title}>{source ? modelLabel(source) : 'Source not in Library'} → {profile}</h3>
+      <h3 id="{uid}-h" class="title" tabindex="-1" bind:this={title}>{source ? modelLabel(source) : 'Source not in Library'} → {c.format === 'strata' ? 'STRATA Balanced' : profile}</h3>
       <p class="xs muted break">
         on {c.requestedHost === 'auto' && c.host ? `${hostName(hosts, c.host)} (pool)` : hostName(hosts, c.host)}{#if c.createdAt}{' · started '}{formatTime(c.createdAt)}{/if}{' · '}<span class="mono">{c.id}</span>
       </p>

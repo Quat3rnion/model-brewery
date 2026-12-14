@@ -23,6 +23,64 @@ const OUTPUT_NAME: &str = "converted.strata";
 const MAX_RECEIPT: u64 = 1 << 20;
 const PAGE: u64 = 16384;
 const SOURCE_SHARDS: u64 = 33;
+const SOURCE_MANIFEST: &str = "BREWERY_STRATA_SOURCE_MANIFEST";
+
+fn bind_source(args: &mut Vec<String>, path: Option<&Path>, source_sha: &str) -> Result<Option<String>> {
+    let Some(path) = path else { return Ok(None) };
+    let mut bytes = Vec::new();
+    fs::File::open(path)?.take(MAX_RECEIPT + 1).read_to_end(&mut bytes)?;
+    ensure!(!bytes.is_empty() && bytes.len() as u64 <= MAX_RECEIPT, "invalid STRATA manifest size");
+    let manifest: Value = serde_json::from_slice(&bytes)?;
+    ensure!(
+        manifest["source"]["tree_sha256"].as_str() == Some(source_sha),
+        "STRATA manifest and PLE donor must match the registered source tree"
+    );
+    args.push("--source-manifest".into());
+    args.push(path.to_str().context("non-UTF8 manifest path")?.into());
+    Ok(Some(format!("{:x}", Sha256::digest(&bytes))))
+}
+
+fn check_binding(receipt: &Value, expected: Option<&str>) -> Result<()> {
+    let matched = match expected {
+        Some(sha) => receipt["source_manifest"]["sha256"].as_str() == Some(sha),
+        None => receipt.get("source_manifest").is_none(),
+    };
+    ensure!(matched, "STRATA source manifest does not match writer receipt");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writer_must_acknowledge_operator_manifest() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("source.json");
+        let bytes = json!({"source":{"tree_sha256":"a".repeat(64)}}).to_string();
+        fs::write(&path, &bytes).unwrap();
+        let mut args = vec!["check".to_owned()];
+        let binding = bind_source(&mut args, Some(&path), &"a".repeat(64)).unwrap();
+        assert_eq!(args[1], "--source-manifest");
+        assert_eq!(Path::new(&args[2]), path);
+        assert!(check_binding(&json!({}), binding.as_deref()).is_err());
+        assert!(check_binding(&json!({"source_manifest":{"sha256":"bad"}}), binding.as_deref()).is_err());
+        let receipt = json!({"source_manifest":{"sha256":format!("{:x}", Sha256::digest(&bytes))}});
+        check_binding(&receipt, binding.as_deref()).unwrap();
+        assert!(check_binding(&receipt, None).is_err());
+        check_binding(&json!({}), None).unwrap();
+    }
+
+    #[test]
+    fn manifest_must_match_the_registered_source_before_launch() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("source.json");
+        let sha = "a".repeat(64);
+        fs::write(&path, json!({"source":{"tree_sha256":sha}}).to_string()).unwrap();
+        assert!(bind_source(&mut Vec::new(), Some(&path), &"b".repeat(64)).is_err());
+        assert!(bind_source(&mut Vec::new(), Some(&path), &sha).is_ok());
+    }
+}
 
 pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     ensure!(
@@ -135,10 +193,18 @@ fn writer_run(
     python: &Path,
     writer: &Path,
     args: &[String],
+    source_sha: &str,
     name: &'static str,
     progress: &Progress,
 ) -> Result<Value> {
     let mut command = Command::new(python);
+    let mut args = args.to_vec();
+    let manifest = if name != "strata_plan" && env::var_os(SOURCE_MANIFEST).is_some() {
+        Some(runtime_path(SOURCE_MANIFEST, false)?)
+    } else {
+        None
+    };
+    let binding = bind_source(&mut args, manifest.as_deref(), source_sha)?;
     command.arg("-B").arg(writer).args(args);
     let phase = progress.start(name, "bytes", None);
     let output = command
@@ -158,8 +224,10 @@ fn writer_run(
         (output.stdout.len() as u64) <= MAX_RECEIPT,
         "the STRATA writer receipt is too large"
     );
-    serde_json::from_slice(&output.stdout)
-        .context("the STRATA writer did not return one JSON receipt")
+    let receipt = serde_json::from_slice(&output.stdout)
+        .context("the STRATA writer did not return one JSON receipt")?;
+    check_binding(&receipt, binding.as_deref())?;
+    Ok(receipt)
 }
 
 fn validate_check(receipt: &Value) -> Result<()> {
@@ -267,7 +335,7 @@ fn inspect(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         args.push(runtime_path(var, false)?.to_string_lossy().into_owned());
     }
     ids.iter().try_for_each(integrity::Identity::check)?;
-    let receipt = writer_run(&python, &writer, &args, "strata_check", progress)?;
+    let receipt = writer_run(&python, &writer, &args, &ids[0].sha256, "strata_check", progress)?;
     validate_check(&receipt)?;
     ids.iter().try_for_each(integrity::Identity::check)?;
     let mut result = header("inspect", &source.host);
@@ -291,7 +359,7 @@ fn plan(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         layout.to_string_lossy().into_owned(),
     ];
     ids.iter().try_for_each(integrity::Identity::check)?;
-    let receipt = writer_run(&python, &writer, &args, "strata_plan", progress)?;
+    let receipt = writer_run(&python, &writer, &args, &ids[0].sha256, "strata_plan", progress)?;
     validate_plan(&receipt)?;
     ids.iter().try_for_each(integrity::Identity::check)?;
     let mut result = header("plan", &source.host);
@@ -336,7 +404,7 @@ fn convert(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         args.push(runtime_path(var, false)?.to_string_lossy().into_owned());
     }
     ids.iter().try_for_each(integrity::Identity::check)?;
-    let receipt = writer_run(&python, &writer, &args, "strata_write", progress)?;
+    let receipt = writer_run(&python, &writer, &args, &ids[0].sha256, "strata_write", progress)?;
     validate_write(&receipt)?;
     // The engine independently identifies the written pack; the receipt must
     // describe exactly those bytes.

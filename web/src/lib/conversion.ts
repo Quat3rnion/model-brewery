@@ -24,7 +24,7 @@ export interface ConversionBody {
   /** Saved custom profile revision (64 hex). Replaces options.profile. */
   profile_revision?: string;
   /** The controller defaults to HGN if omitted. */
-  format?: 'gguf' | 'hgn';
+  format?: 'gguf' | 'hgn' | 'strata';
 }
 
 /** Form value prefix for a saved profile revision in the profile select. */

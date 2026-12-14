@@ -156,6 +156,7 @@ pub fn engine_job(kind: &str) -> bool {
             | "baseline"
             | "benchmark"
             | "weight_inspect"
+            | crate::portable_inspect::JOB
             | "weight_propose"
             | "weight_tune"
             | "weight_apply"
@@ -175,14 +176,14 @@ mod tests {
     use crate::gguf_quality::{JOB, STAGE};
 
     #[test]
-    fn gguf_runtime_and_quality_keep_managed_launch_limits() {
+    fn inspection_and_gguf_keep_managed_launch_limits() {
         let managed = Limits {
             concurrency: Some(2),
             cpu_threads: Some(2),
             min_free_ram_bytes: Some(4096),
             disk_reserve_bytes: Some(8192),
         };
-        for kind in [STAGE, JOB] {
+        for kind in [STAGE, JOB, crate::portable_inspect::JOB] {
             assert_eq!(
                 managed.for_job(kind),
                 Limits {

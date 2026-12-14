@@ -343,6 +343,9 @@ mod idempotency;
 #[path = "support/dedupe.rs"]
 mod dedupe;
 
+#[path = "support/portable.rs"]
+mod portable;
+
 #[test]
 fn suggestions_bound_dispatch_and_leave_compute_idle() {
     let mut app = Fixture::new();

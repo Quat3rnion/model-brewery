@@ -135,23 +135,34 @@ def selected_paths(source, assets):
             tokenizer_assets = {"tokenizer.json", "tokenizer_config.json", "chat_template.jinja",
                                 "merges.txt", "vocab.json", "special_tokens_map.json", "added_tokens.json"}
             root_assets = ASSETS - tokenizer_assets - {"processor_config.json"}
+            compat = source / "tokenizer-compat"
+            compat_present = os.path.lexists(compat)
+            if compat_present:
+                need(compat.resolve(strict=True) == compat and compat.is_dir(),
+                     "Qwen4 GGUF requires a local tokenizer-compat directory")
             for path in source.iterdir():
                 if path.suffix == ".safetensors":
                     need(re.fullmatch(r"model-\d{5}-of-\d{5}\.safetensors", path.name),
                          f"unexpected Qwen4 shard filename: {path.name}")
-                if path.name in root_assets or path.name == INDEX or path.suffix == ".safetensors":
+                if (path.name in root_assets or path.name == INDEX or path.suffix == ".safetensors"
+                        or (not compat_present and path.name in tokenizer_assets)):
                     need(len(paths) < 496, "too many Qwen4 source files")
                     paths[path.name] = path
             need(INDEX in paths, "Qwen4 GGUF requires a shard index")
-            compat = source / "tokenizer-compat"
-            need(compat.resolve(strict=True) == compat and compat.is_dir(),
-                 "Qwen4 GGUF requires a local tokenizer-compat directory")
-            for name in sorted(tokenizer_assets):
-                path = compat / name
-                if os.path.lexists(path):
-                    paths[f"tokenizer-compat/{name}"] = path
-            need({"tokenizer-compat/tokenizer.json", "tokenizer-compat/tokenizer_config.json"} <= paths.keys(),
-                 "missing Qwen4 tokenizer-compat files")
+            if compat_present:
+                for name in sorted(tokenizer_assets):
+                    path = compat / name
+                    if os.path.lexists(path):
+                        paths[f"tokenizer-compat/{name}"] = path
+                need({"tokenizer-compat/tokenizer.json", "tokenizer-compat/tokenizer_config.json"} <= paths.keys(),
+                     "missing Qwen4 tokenizer-compat files")
+            else:
+                # Root fallback: the pinned converter prefers a root tokenizer.json.
+                # tiktoken or auto_map tokenizers are not built-in BPE and must
+                # fail here with an actionable diagnostic.
+                need({"tokenizer.json", "tokenizer_config.json"} <= paths.keys(),
+                     "Qwen4 root tokenizer fallback requires tokenizer.json and tokenizer_config.json "
+                     "(built-in BPE only; tiktoken or auto_map tokenizers are unsupported)")
             return paths
     for path in (assets or source).iterdir():
         need(len(paths) < 512, "too many source files")
@@ -166,34 +177,41 @@ def selected_paths(source, assets):
 def inventory(source, paths=None):
     if paths is None:
         paths = selected_paths(source, None)
-    qwen4 = "tokenizer-compat/tokenizer.json" in paths
+    need("config.json" in paths, "missing config.json")
+    config_stamp = stamp(paths["config.json"], allow_links=INDEX in paths)
+    config = read_json(paths["config.json"])
+    # The indexed Qwen4 branch of selected_paths always stages exactly one
+    # tokenizer source: tokenizer-compat when present, else root files.
+    qwen4 = ("tokenizer-compat/tokenizer.json" in paths
+             or (INDEX in paths and config.get("architectures") == [QWEN4]))
     files = {name: stamp(path, qwen4) for name, path in paths.items()}
-    need("config.json" in files, "missing config.json")
+    need(files["config.json"] == config_stamp, "config changed during inspection")
     shards = {name for name in files if name.endswith(".safetensors")}
     need(bool(shards), "missing safetensors")
     declared = read_json(paths[INDEX]).get("weight_map") if INDEX in files else None
     need((isinstance(declared, dict) and declared and all(isinstance(v, str) for v in declared.values())
           and set(declared.values()) == shards)
          or (INDEX not in files and shards == {"model.safetensors"}), "invalid or missing shard index")
-    config = read_json(paths["config.json"])
     # Never accept source-provided Python dispatch, even if local-only.
     for name in files.keys() & ASSETS:
         need(files[name][2] <= MAX_HEADER, f"oversized asset: {name}")
         if name in ("config.json", "tokenizer_config.json", "processor_config.json"):
             metadata = config if name == "config.json" else read_json(paths[name])
             need("auto_map" not in metadata and "custom_pipelines" not in metadata, f"remote code metadata: {name}")
-    if "tokenizer-compat/tokenizer.json" in files:
+    if qwen4:
         for name in files:
             if name.startswith("tokenizer-compat/"):
                 need(files[name][2] <= MAX_HEADER, f"oversized asset: {name}")
-        tok = read_json(paths["tokenizer-compat/tokenizer_config.json"])
+        compat = "tokenizer-compat/" if "tokenizer-compat/tokenizer.json" in files else ""
+        where = "tokenizer-compat" if compat else "root"
+        tok = read_json(paths[compat + "tokenizer_config.json"])
         need(tok.get("tokenizer_class") in ("Qwen2Tokenizer", "Qwen2TokenizerFast", "PreTrainedTokenizerFast",
                                            "TokenizersBackend")
-             and "auto_map" not in tok, "Qwen4 tokenizer-compat requires a built-in tokenizer")
-        tokenizer = read_json(paths["tokenizer-compat/tokenizer.json"]).get("model")
+             and "auto_map" not in tok, f"Qwen4 {where} tokenizer requires a built-in tokenizer")
+        tokenizer = read_json(paths[compat + "tokenizer.json"]).get("model")
         need(isinstance(tokenizer, dict) and tokenizer.get("type") == "BPE"
              and isinstance(tokenizer.get("vocab"), dict) and bool(tokenizer["vocab"]),
-             "Qwen4 tokenizer-compat requires a local BPE vocabulary")
+             f"Qwen4 {where} tokenizer requires a local BPE vocabulary")
     names = {}
     tensors = {}
     for file in sorted(shards):
@@ -640,8 +658,8 @@ def inspect(source, outtype, paths=None, scratch_private=False):
         report.update(source_coverage_plan=plan, required_roles=sorted(counts), role_tensor_counts=counts,
                       reason="Qwen4Exp sidecar coverage is planned from headers only; export is not proven")
         if arch == QWEN4:
-            need(INDEX in files and "tokenizer-compat/tokenizer.json" in files,
-                 "Qwen4 GGUF requires an indexed HF source with tokenizer-compat")
+            need(INDEX in files and ("tokenizer-compat/tokenizer.json" in files or "tokenizer.json" in files),
+                 "Qwen4 GGUF requires an indexed HF source with tokenizer-compat or root tokenizer files")
             need(total <= MAX_QWEN4_EXPORT, "Qwen4 HF input exceeds 160 GiB")
             report.pop("reason")
             report.update(export_supported=True, llama_cpp_commit=QWEN4_COMMIT,
@@ -913,7 +931,7 @@ def export(source, output, report, files, paths, assets, scratch_private=False, 
                    "--symlink", "usr/lib", "/lib64", "--proc", "/proc", "--dev", "/dev",
                    "--ro-bind", str(code), "/exporter", "--dir", "/input",
                    "--bind", str(work), "/work", "--chdir", "/work"]
-        if qwen4:
+        if "tokenizer-compat/tokenizer.json" in files:
             command += ["--dir", "/input/tokenizer-compat"]
         input_paths = paths
         if expected_types is not None:
@@ -962,13 +980,17 @@ def export(source, output, report, files, paths, assets, scratch_private=False, 
         )
         if qwen4:
             # Transformers 4.57 calls the same local HF fast tokenizer by a
-            # different class name than Transformers 5.x.
+            # different class name than Transformers 5.x. Alias any staged
+            # tokenizer directory (tokenizer-compat or the root fallback) whose
+            # config declares the 5.x-only class name.
             bootstrap += (
-                "import json; auto=transformers.AutoTokenizer.from_pretrained; "
-                "compat=json.load(open('/input/tokenizer-compat/tokenizer_config.json')); "
-                "transformers.AutoTokenizer.from_pretrained=classmethod(lambda cls,p,*a,**k:"
-                "transformers.Qwen2TokenizerFast.from_pretrained(p,*a,**dict(k,trust_remote_code=False,local_files_only=True)) "
-                "if str(p)=='/input/tokenizer-compat' and compat.get('tokenizer_class')=='TokenizersBackend' else auto(p,*a,**k)); "
+                "import json,os; auto=transformers.AutoTokenizer.from_pretrained\n"
+                "def brew_alias(cls,p,*a,**k):\n"
+                "    cfg=os.path.join(os.fspath(p),'tokenizer_config.json')\n"
+                "    if os.path.isfile(cfg) and json.load(open(cfg)).get('tokenizer_class')=='TokenizersBackend':\n"
+                "        return transformers.Qwen2TokenizerFast.from_pretrained(p,*a,**dict(k,trust_remote_code=False,local_files_only=True))\n"
+                "    return auto(p,*a,**k)\n"
+                "transformers.AutoTokenizer.from_pretrained=classmethod(brew_alias)\n"
             )
             if source_tree_sha256:
                 bootstrap += (

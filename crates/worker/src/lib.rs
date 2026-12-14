@@ -11,6 +11,7 @@ pub mod hgn_recipe;
 pub mod hy4;
 pub mod locate_edit;
 pub mod operational;
+pub mod portable_inspect;
 pub mod private_file;
 pub mod qsa;
 pub mod qwen4_direction;
