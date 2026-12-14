@@ -1,5 +1,6 @@
 """Native Qwen4 MoE HGN component checks. No Flash-Next architecture aliases."""
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -7,6 +8,7 @@ from pathlib import Path
 import re
 import stat
 import struct
+import subprocess
 import sys
 
 import numpy as np
@@ -161,23 +163,55 @@ def check_lookup(source, mapping, path, shape=LOOKUP_SHAPE):
     return count
 
 
+def convert(source, models, name, reference, command):
+    """Run on an admitted worker in a private models directory, never in production."""
+    import qwen4_hgn_mtp as mtp
+    import qwen4_hgn_vision as vision
+    with safe.open_path(reference, safe.OPEN_FILE) as fd:
+        need(os.fstat(fd).st_size == 53440, "invalid Qwen4 vision header size")
+        raw = safe.read_at(fd, 0, 53440)
+    need(hashlib.sha256(raw).hexdigest() == vision.REFERENCE_SHA256, "invalid Qwen4 vision header")
+    inventory = vision.read_source(source)
+    vision.cross_check(inventory, vision.parse_reference(raw))
+    mapping = metadata(source / safe.INDEX)["weight_map"]
+    inputs = [source / item for item in sorted(set(mapping.values()) | {safe.INDEX, "config.json"})]
+    stamps = [safe.stamp(p.lstat()) for p in inputs]
+    subprocess.run(command, check=True, stdin=subprocess.DEVNULL, stdout=sys.stderr)
+    main = models / f"{name}.hgn"
+    lookup = models / f"{name}-ngram.hgn"
+    checked = check_lookup(source, mapping, lookup)
+    embedded = mtp.verify(source, main)
+    need(embedded["tensors_checked"] == 31, "incomplete MTP parity")
+    tower = vision.build(inventory, vision.LocalSource(source), raw, models / f"{name}-vision.hgn",
+                         reference_label=str(reference))
+    need(tower["checksums_verified"] == 333, "incomplete vision tower")
+    need(stamps == [safe.stamp(p.lstat()) for p in inputs], "source changed during conversion")
+    return dict(checkpoint=str(main), lookup=str(lookup), lookup_values_checked=checked,
+                embedded_mtp=embedded, vision=tower, runtime_verified=False, release_qualified=False)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["inspect", "check-lookup", "plan"])
+    parser.add_argument("action", choices=["inspect", "check-lookup", "plan", "convert"])
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--lookup", type=Path)
     parser.add_argument("--halogen", type=Path)
     parser.add_argument("--models", type=Path)
     parser.add_argument("--text", type=Path)
     parser.add_argument("--name")
+    parser.add_argument("--vision-header", type=Path)
     args = parser.parse_args()
     report = inspect_source(args.source)
-    if args.action == "plan":
+    if args.action in ("plan", "convert"):
         need(all((args.halogen, args.models, args.text, args.name)),
              "plan requires --halogen, --models, --text and --name")
         report["quant_command"] = quant_command(args.halogen, args.source, args.models,
                                                  args.text, args.name)
         report["required_checks"] = ["lookup", "embedded_mtp", "vision", "runtime_parity"]
+        if args.action == "convert":
+            need(args.vision_header is not None, "provide --vision-header")
+            report.update(convert(args.source, args.models, args.name, args.vision_header,
+                                  report["quant_command"]))
     if args.action == "check-lookup":
         need(args.lookup is not None, "provide --lookup")
         mapping = metadata(args.source / safe.INDEX)["weight_map"]
@@ -188,5 +222,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, KeyError, OSError, TypeError) as error:
+    except (ValueError, KeyError, OSError, TypeError, subprocess.CalledProcessError) as error:
         sys.exit(f"Qwen4 HGN: {error}")

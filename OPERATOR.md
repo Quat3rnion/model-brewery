@@ -1613,6 +1613,33 @@ The engine gives the recipe to the converter as a private temporary file
 source for release qualification refuses custom profiles. The standard
 converter and the pinned qualification jobs do not change.
 
+### Native Qwen4 MoE HGN checks
+
+The managed Flash-Next converter does not accept `qwen4_moe`. Do not change
+the architecture in `config.json`. For a Qwen4-35B-A3B BF16 source, run
+`python3 -B tools/qwen4_hgn.py inspect --source /absolute/source` to check
+the index, tensor shapes and types. This does not require a GPU or tokenizer.
+
+The separate experimental `plan` command takes `--source`, `--halogen`,
+`--models`, `--text` and `--name`. Use absolute paths and a new output name.
+It prints a command without launching it. Use the
+[Halogen quantizer](https://github.com/peonist-ai/halogen-flash-server/blob/272176c28b11f9f789183b49056553223415be5f/docs/quantize.md)
+with a private models directory, its HT4 calibration baseline, lookup table
+and tokenizer, and an approved calibration text file.
+
+`convert` takes the same options and `--vision-header`. It starts GPU work
+without a further prompt. Run it only with worker GPU admission and enough
+scratch space. Supply bytes 0 through 53439 of the pinned vision HGN file
+identified in `tools/qwen4_hgn_vision.py`. The command checks the header
+digest before it starts the quantizer. It checks the FP8 lookup against the
+BF16 partitions and compares the embedded MTP weights with the source. It
+does not substitute a separately trained draft head. It writes a vision
+tower only if its payload checksums match the reference.
+
+Keep all outputs in scratch. A failed check can leave partial results.
+The tool does not register outputs or prove runtime parity. Test image
+input, lookup behavior and MTP against the same source before deployment.
+
 ### GGUF output
 
 A conversion can write an HGN bundle or a GGUF file. The two paths are
@@ -2055,7 +2082,23 @@ exporter reads `tokenizer.json` and `tokenizer_config.json` from
 `tokenizer-compat/` if present. Otherwise it reads them from the snapshot
 root. An incomplete compatibility directory is an error. Both routes require
 a local BPE vocabulary and a built-in tokenizer class without `auto_map`.
-Source Python is not loaded. GGUF output is unsplit;
+Source Python is not loaded.
+
+For native `Qwen4Tokenizer` snapshots with `tiktoken.model` instead of
+`tokenizer.json`, prepare a separate staging copy of the indexed snapshot.
+Keep the original read-only. Use a Python environment with `tiktoken` and
+`tokenizers` (tested with 0.14.0 and 0.23.3 respectively):
+
+```sh
+python3 -IB tools/prepare_qwen4_tokenizer.py "$SOURCE" "$STAGED/tokenizer-compat"
+```
+
+The output directory must not exist. Check that the receipt reports
+`parity.status` as `passed` before you register the staged directory.
+`skipped` does not confirm token IDs. Do not copy model Python into the
+converter runtime.
+
+GGUF output is unsplit;
 allow at least four times the source size plus the configured disk reserve
 and space for existing outputs. For K-quants, the 128-wide PLE table uses
 `Q8_0` because K-quant blocks need 256 weights per row. Precision-sensitive

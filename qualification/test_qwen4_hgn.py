@@ -10,6 +10,14 @@ import qwen4_hgn
 
 
 class Qwen4Hgn(unittest.TestCase):
+    def test_conversion_rejects_wrong_vision_template_before_launch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reference = root / "vision.header"
+            reference.write_bytes(b"untrusted")
+            with self.assertRaisesRegex(ValueError, "vision header"):
+                qwen4_hgn.convert(root, root, "edited", reference, ["/not/an/executable"])
+
     def test_native_quant_requires_explicit_calibration_and_fresh_outputs(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
