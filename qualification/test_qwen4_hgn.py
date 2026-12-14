@@ -10,6 +10,28 @@ import qwen4_hgn
 
 
 class Qwen4Hgn(unittest.TestCase):
+    def test_native_quant_requires_explicit_calibration_and_fresh_outputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            models, source = root / "models", root / "source"
+            models.mkdir()
+            source.mkdir()
+            text = root / "calibration.txt"
+            text.write_text("fixture")
+            for name in ("qwen4-35b-a3b-ht4.hgn", "qwen4-35b-a3b-ht4-ngram.hgn"):
+                (models / name).write_bytes(b"fixture")
+            (models / "tokenizer").mkdir()
+            command = qwen4_hgn.quant_command(Path("/usr/bin/true"), source, models, text, "edited")
+            self.assertEqual(command[1:3], ["quant", str(source)])
+            self.assertIn(str(text), command)
+            self.assertIn(str(models), command)
+            for name in ("../bad", "qwen4-35b-a3b-ht4", "--bad"):
+                with self.assertRaises(ValueError):
+                    qwen4_hgn.quant_command(Path("/usr/bin/true"), source, models, text, name)
+            (models / "edited-ngram.hgn").touch()
+            with self.assertRaisesRegex(ValueError, "exists"):
+                qwen4_hgn.quant_command(Path("/usr/bin/true"), source, models, text, "edited")
+
     def test_inspect_validates_all_source_shapes_without_tokenizer_or_gpu(self):
         evidence = Path(__file__).resolve().parents[1] / "native/strata/evidence"
         with tempfile.TemporaryDirectory() as tmp:

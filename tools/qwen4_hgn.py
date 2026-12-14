@@ -4,6 +4,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import stat
 import struct
 import sys
@@ -18,6 +19,24 @@ from weight_safetensors import need
 PREFIX = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_"
 LOOKUP_SHAPE = (128, 1250028, 128)
 EVIDENCE = Path(__file__).resolve().parents[1] / "native/strata/evidence"
+
+
+def quant_command(halogen, source, models, text, name):
+    """Plan the native HT4 stage only. Do not infer GPU admission or run it here."""
+    need(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}", name), "invalid output name")
+    for path in (source, models, text, halogen):
+        need(path.is_absolute() and path.resolve(strict=True) == path, "expected canonical path")
+    need(source.is_dir() and models.is_dir() and not models.is_relative_to(source)
+         and not source.is_relative_to(models), "separate the source and models directories")
+    need(halogen.is_file() and os.access(halogen, os.X_OK), "expected Halogen executable")
+    need(text.is_file() and text.stat().st_size > 0, "empty calibration text")
+    for suffix in (".hgn", "-ngram.hgn"):
+        need((models / ("qwen4-35b-a3b-ht4" + suffix)).is_file(), "missing calibration baseline")
+    need((models / "tokenizer").is_dir(), "missing calibration tokenizer")
+    for suffix in (".hgn", "-ngram.hgn", "-vision.hgn"):
+        need(not os.path.lexists(models / (name + suffix)), "output already exists")
+    return [str(halogen), "quant", str(source), "--models", str(models),
+            "--text", str(text), "--name", name, "--yes"]
 
 
 def component_plan(config, mapping):
@@ -144,11 +163,21 @@ def check_lookup(source, mapping, path, shape=LOOKUP_SHAPE):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["inspect", "check-lookup"])
+    parser.add_argument("action", choices=["inspect", "check-lookup", "plan"])
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--lookup", type=Path)
+    parser.add_argument("--halogen", type=Path)
+    parser.add_argument("--models", type=Path)
+    parser.add_argument("--text", type=Path)
+    parser.add_argument("--name")
     args = parser.parse_args()
     report = inspect_source(args.source)
+    if args.action == "plan":
+        need(all((args.halogen, args.models, args.text, args.name)),
+             "plan requires --halogen, --models, --text and --name")
+        report["quant_command"] = quant_command(args.halogen, args.source, args.models,
+                                                 args.text, args.name)
+        report["required_checks"] = ["lookup", "embedded_mtp", "vision", "runtime_parity"]
     if args.action == "check-lookup":
         need(args.lookup is not None, "provide --lookup")
         mapping = metadata(args.source / safe.INDEX)["weight_map"]
