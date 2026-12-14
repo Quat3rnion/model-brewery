@@ -23,6 +23,8 @@ def valid_name(name):
 
 def json_scalar(value):
     # Browser JSON numbers cannot represent all I64/U64 values or special floats.
+    if isinstance(value, complex):
+        return str(value)
     if isinstance(value, int) and abs(value) >= 2**53:
         return str(value)
     if isinstance(value, float) and not math.isfinite(value):
@@ -81,6 +83,24 @@ def safetensors(path, *, members=None, tensor=None, start=0, count=0):
     return result
 
 
+def native_bundle(path, *, members, tensor=None, start=0, count=0):
+    from inspect_native import inspect_weights
+    rows = []
+    for member in members:
+        file = path.parent / member
+        before = file.lstat()
+        need(stat.S_ISREG(before.st_mode), "expected regular HGN member")
+        prefix = member + "/"
+        args = {}
+        if tensor and tensor.startswith(prefix):
+            args = dict(tensor=tensor[len(prefix):], start=start, count=count)
+        for row in inspect_weights(file, **args):
+            rows.append(dict(row, name=prefix + row["name"]))
+        need(len(rows) <= 100000, "too many bundle tensors")
+        need(safe.stamp(before) == safe.stamp(file.lstat()), "bundle member changed")
+    return rows
+
+
 def inspect(path, options):
     need(path.is_absolute() and path.resolve(strict=True) == path, "expected canonical path")
     directory = path.is_dir()
@@ -90,12 +110,16 @@ def inspect(path, options):
         if index.exists():
             path = index
         else:
+            if (path / "native").is_dir():
+                path = path / "native"
+                need(path.resolve(strict=True) == path, "noncanonical native directory")
             files = []
             for i, item in enumerate(path.iterdir()):
                 need(i < safe.MAX_MEMBERS, "too many directory entries")
-                if item.suffix.lower() in {".onnx", ".index", ".safetensors"}:
+                if item.suffix.lower() in {".onnx", ".index", ".safetensors", ".hgn", ".gguf"}:
                     files.append(item)
-            if len(files) > 1 and all(p.suffix == ".safetensors" for p in files):
+            if files and (all(p.suffix == ".hgn" for p in files)
+                          or all(p.suffix == ".safetensors" for p in files)):
                 members = sorted(p.name for p in files)
             else:
                 need(len(files) == 1, "expected one model or a SafeTensors index")
@@ -114,6 +138,9 @@ def inspect(path, options):
     ext = path.suffix.lower()
     if ext == ".safetensors" or (directory and path.name == safe.INDEX):
         fmt, reader = "safetensors", safetensors
+        args = dict(args, members=members)
+    elif ext == ".hgn" and members:
+        fmt, reader = "hgn", native_bundle
         args = dict(args, members=members)
     elif ext in (".gguf", ".hgn"):
         from inspect_native import inspect_weights as reader

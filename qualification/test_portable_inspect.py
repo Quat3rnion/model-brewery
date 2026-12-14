@@ -58,6 +58,14 @@ class PortableInspection(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["tensors"][0]["values"], ["NaN", "-Infinity"])
 
+    def test_complex_slice_is_not_lossy(self):
+        import numpy as np
+        path = self.root / "phasor.npy"
+        np.save(path, np.array([1+2j], dtype=np.complex64))
+        result = self.run_tool(path, tensor="phasor", start=0, count=1)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["tensors"][0]["values"], ["(1+2j)"])
+
     def test_unindexed_shards_are_available_without_an_hf_config(self):
         extra = self.root / "second.safetensors"
         extra.write_bytes(self.path.read_bytes().replace(b"scalar", b"second").replace(b"unknown", b"another"))
@@ -83,3 +91,18 @@ class PortableInspection(unittest.TestCase):
         result = self.run_tool(self.root, offset=0, limit=16)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["total"], len(mapping))
+
+    def test_native_bundle_disambiguates_components(self):
+        native = self.root / "bundle/native"
+        native.mkdir(parents=True)
+        for i, name in enumerate(("model.hgn", "vision.hgn")):
+            payload = struct.pack("<f", 1.0 + i)
+            header = struct.pack("<4sI4Q64s", b"HGN1", 2, 1, 104, 320, 324, b"test")
+            entry = struct.pack("<96sII4QQQII", b"layer.weight", 1, 1, 1, 0, 0, 0,
+                                320, 4, int.from_bytes(payload, "little"), 0)
+            (native / name).write_bytes((header + entry).ljust(320, b"\0") + payload)
+        result = self.run_tool(native.parent, tensor="vision.hgn/layer.weight", start=0, count=1)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        page = json.loads(result.stdout)
+        self.assertEqual(page["total"], 2)
+        self.assertEqual(page["tensors"][0]["values"], [2.0])

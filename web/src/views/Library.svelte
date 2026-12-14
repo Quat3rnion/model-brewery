@@ -2,7 +2,7 @@
   import { tick, untrack } from 'svelte';
   import { api, errorText } from '../lib/api';
   import { brewery } from '../lib/store.svelte';
-  import { WEIGHT_SOURCES, MODEL_KINDS, basename, formatBytes, hostName, isActive, kindLabel, modelLabel } from '../lib/format';
+  import { BUNDLE_KINDS, WEIGHT_SOURCES, MODEL_KINDS, basename, formatBytes, hostName, isActive, kindLabel, modelLabel } from '../lib/format';
   import { weightAccess } from '../lib/weight-access';
   import HostSelect from '../components/HostSelect.svelte';
   import HfDownload from '../components/HfDownload.svelte';
@@ -378,7 +378,7 @@
                       </div>
                     </div>
                   {:else}
-                    {#if m.kind === 'weights' || WEIGHT_SOURCES.includes(m.kind)}
+                    {#if m.kind === 'weights' || WEIGHT_SOURCES.includes(m.kind) || BUNDLE_KINDS.has(m.kind)}
                       <button class="btn ghost small" type="button" aria-label="Inspect weights of {modelLabel(m)}" onclick={e => inspect(e, m.id)}>Inspect weights</button>
                     {/if}
                     {#if m.kind === 'hf'}
