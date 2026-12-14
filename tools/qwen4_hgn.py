@@ -1,13 +1,16 @@
 """Native Qwen4 MoE HGN component checks. No Flash-Next architecture aliases."""
+import argparse
 import json
 import math
 import os
 from pathlib import Path
 import stat
 import struct
+import sys
 
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import weight_safetensors as safe
 from weight_safetensors import need
 
@@ -34,6 +37,42 @@ def component_plan(config, mapping):
                 else "vision" if key.startswith("model.visual.") else "trunk")
         counts[role] += 1
     return counts
+
+
+def metadata(path):
+    with safe.open_path(path, safe.OPEN_FILE) as fd:
+        st = os.fstat(fd)
+        need(stat.S_ISREG(st.st_mode) and 0 < st.st_size <= 8 << 20, "invalid source metadata")
+        return safe.parse_json(safe.read_at(fd, 0, st.st_size))
+
+
+def inspect_source(source):
+    config = metadata(source / "config.json")
+    mapping = metadata(source / safe.INDEX)["weight_map"]
+    counts = component_plan(config, mapping)
+    reference = {}
+    for header in EVIDENCE.glob("*.safetensors.header.json"):
+        reference.update({k: (v["dtype"], tuple(v["shape"]))
+                          for k, v in metadata(header).items() if k != "__metadata__"})
+    need(all(isinstance(name, str) and safe.pathsafe(name) and name.endswith(".safetensors")
+             for name in mapping.values()), "unsafe shard name")
+    total = 0
+    seen = set()
+    for member in sorted(set(mapping.values())):
+        with safe.open_path(source / member, safe.OPEN_FILE) as fd:
+            st = os.fstat(fd)
+            need(stat.S_ISREG(st.st_mode), "invalid source file")
+            entries, _, size = safe.parse_header(
+                lambda pos, n: safe.read_at(fd, pos, n), member, st.st_size,
+                16 << 20, inspection=True)
+            for key, item in entries.items():
+                need(mapping.get(key) == member and reference.get(key) == (item.dtype, item.shape),
+                     f"unexpected tensor or geometry: {key}")
+                seen.add(key)
+            total += size
+    need(seen == mapping.keys(), "missing indexed tensors")
+    return dict(architecture="qwen4_moe", components=counts, payload_bytes=total,
+                runtime_verified=False, release_qualified=False)
 
 
 def fp8_levels(scale):
@@ -101,3 +140,24 @@ def check_lookup(source, mapping, path, shape=LOOKUP_SHAPE):
         need(xor == checksum and safe.stamp(meta) == safe.stamp(os.fstat(fd)),
              "invalid lookup checksum or changed file")
     return count
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["inspect", "check-lookup"])
+    parser.add_argument("--source", type=Path, required=True)
+    parser.add_argument("--lookup", type=Path)
+    args = parser.parse_args()
+    report = inspect_source(args.source)
+    if args.action == "check-lookup":
+        need(args.lookup is not None, "provide --lookup")
+        mapping = metadata(args.source / safe.INDEX)["weight_map"]
+        report["lookup_values_checked"] = check_lookup(args.source, mapping, args.lookup)
+    print(json.dumps(report))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, KeyError, OSError, TypeError) as error:
+        sys.exit(f"Qwen4 HGN: {error}")

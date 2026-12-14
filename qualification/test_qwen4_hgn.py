@@ -10,6 +10,27 @@ import qwen4_hgn
 
 
 class Qwen4Hgn(unittest.TestCase):
+    def test_inspect_validates_all_source_shapes_without_tokenizer_or_gpu(self):
+        evidence = Path(__file__).resolve().parents[1] / "native/strata/evidence"
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp)
+            for name in ("config.json", "model.safetensors.index.json"):
+                (source / name).write_bytes((evidence / ("edited." + name)).read_bytes())
+            for path in evidence.glob("*.safetensors.header.json"):
+                raw = path.read_bytes()
+                size = max(t["data_offsets"][1] for k, t in json.loads(raw).items() if k != "__metadata__")
+                with (source / path.name.removesuffix(".header.json")).open("wb") as f:
+                    f.write(struct.pack("<Q", len(raw)) + raw)
+                    f.truncate(f.tell() + size)
+            report = qwen4_hgn.inspect_source(source)
+            self.assertEqual(report["components"]["vision"], 333)
+            self.assertEqual(report["components"]["mtp"], 31)
+            self.assertFalse(report["runtime_verified"])
+            with next(source.glob("*.safetensors")).open("r+b") as f:
+                f.truncate(256)
+            with self.assertRaises(ValueError):
+                qwen4_hgn.inspect_source(source)
+
     def test_native_plan_requires_all_four_components(self):
         evidence = Path(__file__).resolve().parents[1] / "native/strata/evidence"
         config = json.loads((evidence / "edited.config.json").read_bytes())
