@@ -1,0 +1,103 @@
+"""Native Qwen4 MoE HGN component checks. No Flash-Next architecture aliases."""
+import json
+import math
+import os
+from pathlib import Path
+import stat
+import struct
+
+import numpy as np
+
+import weight_safetensors as safe
+from weight_safetensors import need
+
+
+PREFIX = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_"
+LOOKUP_SHAPE = (128, 1250028, 128)
+EVIDENCE = Path(__file__).resolve().parents[1] / "native/strata/evidence"
+
+
+def component_plan(config, mapping):
+    text = config["text_config"]
+    need(config["architectures"] == ["Qwen4MoeForConditionalGeneration"]
+         and config["model_type"] == "qwen4_moe" and text["model_type"] == "qwen4_moe_text"
+         and text["num_hidden_layers"] == 40 and text["hidden_size"] == 2048
+         and text["mtp_num_hidden_layers"] == 1 and text["split_ngram_parts"] == 128
+         and config["vision_config"]["model_type"] == "qwen4_moe_vision",
+         "expected Qwen4-35B-A3B with MTP, PLE and vision")
+    # Use the published key set, not checkpoint hashes or shard boundaries.
+    expected = json.loads((EVIDENCE / "edited.model.safetensors.index.json").read_bytes())
+    need(mapping.keys() == expected["weight_map"].keys(), "unexpected Qwen4 component inventory")
+    counts = dict(trunk=0, vision=0, mtp=0, lookup=0)
+    for key in mapping:
+        role = ("lookup" if key.startswith(PREFIX) else "mtp" if key.startswith("mtp.")
+                else "vision" if key.startswith("model.visual.") else "trunk")
+        counts[role] += 1
+    return counts
+
+
+def fp8_levels(scale):
+    """E4M3 finite values, with subnormals at multiples of 2^-9."""
+    codes = np.arange(128)
+    exp, mant = codes >> 3, codes & 7
+    levels = np.where(exp == 0, mant / 512, np.ldexp(1 + mant / 8, exp - 7))
+    return np.concatenate([levels, -levels]).astype("<f4") * scale
+
+
+def check_lookup(source, mapping, path, shape=LOOKUP_SHAPE):
+    """Check all PLE values, including edits. A matching stock table is not assumed."""
+    parts, rows, width = shape
+    count = math.prod(shape)
+    names = [f"{PREFIX}{i}.weight" for i in range(parts)]
+    need(set(names) == {k for k in mapping if k.startswith(PREFIX)}, "invalid PLE partitions")
+    with safe.open_path(path, safe.OPEN_FILE) as fd:
+        meta = os.fstat(fd)
+        need(stat.S_ISREG(meta.st_mode), "expected regular lookup")
+        header = safe.read_at(fd, 0, 320)
+        magic, version, tensors, table, base, size, _ = struct.unpack_from("<4sI4Q64s", header)
+        need((magic, version, tensors, table, base) == (b"HGN1", 2, 1, 104, 320)
+             and size == meta.st_size == (base + count + 4 + 63) // 64 * 64,
+             "invalid HGN lookup header")
+        name, store, rank, p, r, w, pad, start, length, checksum, variant = struct.unpack_from(
+            "<96sII4QQQII", header, table)
+        need(name.rstrip(b"\0") == b"layers.1.ple.ngram_embedding.weight"
+             and (store, rank, p, r, w, pad, start, length, variant)
+             == (10, 3, parts, rows, width, 0, base, count + 4, 0), "invalid lookup entry")
+        scale_raw = safe.read_at(fd, base + count, 4)
+        scale, = struct.unpack("<f", scale_raw)
+        need(math.isfinite(scale) and scale > 0, "invalid FP8G scale")
+        levels = fp8_levels(scale)
+        xor = int.from_bytes(scale_raw, "little")
+        for part, name in enumerate(names):
+            member = mapping[name]
+            need(safe.pathsafe(member), "unsafe shard name")
+            with safe.open_path(source / member, safe.OPEN_FILE) as shard:
+                st = os.fstat(shard)
+                need(stat.S_ISREG(st.st_mode), "invalid source shard")
+                entries, _, _ = safe.parse_header(
+                    lambda pos, n: safe.read_at(shard, pos, n), member, st.st_size,
+                    16 << 20, inspection=True)
+                item = entries[name]
+                need(item.dtype == "BF16" and item.shape == (rows, width), "unexpected PLE geometry")
+                for offset in range(0, rows * width, 1 << 20):
+                    n = min(1 << 20, rows * width - offset)
+                    raw = safe.read_at(shard, item.start + offset * 2, n * 2)
+                    values = (np.frombuffer(raw, "<u2").astype("<u4") << 16).view("<f4")
+                    encoded = safe.read_at(fd, base + part * rows * width + offset, n)
+                    codes = np.frombuffer(encoded, "u1")
+                    need(np.isfinite(values).all() and ((codes & 127) <= 126).all(),
+                         "invalid FP8G or BF16 value")
+                    # A decoded value must be a nearest E4M3 level, not just close in aggregate.
+                    k = (codes & 127).astype("i2")
+                    diff = np.abs(values - levels[codes])
+                    neighbor = np.where(np.abs(values) > levels[k], k + 1, np.maximum(k - 1, 0))
+                    gap = np.abs(levels[neighbor] - levels[k])
+                    need((diff <= gap * 0.50001).all(), f"lookup mismatch: partition {part}, offset {offset}")
+                    if n % 4 == 0:
+                        xor ^= int(np.bitwise_xor.reduce(np.frombuffer(encoded, "<u4")))
+                    else:
+                        xor ^= int.from_bytes(encoded, "little") << (8 * (part * rows * width % 4))
+                need(safe.stamp(st) == safe.stamp(os.fstat(shard)), "source changed")
+        need(xor == checksum and safe.stamp(meta) == safe.stamp(os.fstat(fd)),
+             "invalid lookup checksum or changed file")
+    return count
