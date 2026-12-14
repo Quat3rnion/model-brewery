@@ -21,6 +21,15 @@ def valid_name(name):
     return isinstance(name, str) and 0 < len(name.encode()) <= 4096 and name.isprintable()
 
 
+def json_scalar(value):
+    # Browser JSON numbers cannot represent all I64/U64 values or special floats.
+    if isinstance(value, int) and abs(value) >= 2**53:
+        return str(value)
+    if isinstance(value, float) and not math.isfinite(value):
+        return "NaN" if math.isnan(value) else ("Infinity" if value > 0 else "-Infinity")
+    return value
+
+
 def safe_values(fd, item, start, count):
     need(start + count <= math.prod(item.shape), "slice exceeds tensor")
     width = safe.WIDTHS[item.dtype]
@@ -135,6 +144,7 @@ def inspect(path, options):
     if "tensor" in options:
         page = [row for row in rows if row["name"] == options["tensor"]]
         need(page and len(page[0].get("values", [])) == options["count"], "missing tensor values")
+        page[0]["values"] = [json_scalar(v) for v in page[0]["values"]]
         next_offset = None
     else:
         need(offset <= len(rows), "page beyond inventory")

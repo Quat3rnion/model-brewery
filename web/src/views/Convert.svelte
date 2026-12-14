@@ -25,6 +25,7 @@
   import { api, errorText } from '../lib/api';
   import { fieldError, visibleBlockers, type Blocker } from '../lib/blockers';
   import { hostWorkflowEligibility } from '../lib/eligibility';
+  import { weightCapability } from '../lib/weight-access';
   import { validSha } from '../lib/ggufSource';
   import { hashParam, route } from '../lib/route.svelte';
   import type { EligibilityEntry, Host, JobSummary, Workflow } from '../lib/types';
@@ -94,10 +95,11 @@
     { id: 'hgn', title: 'Managed HGN', help: 'Run four steps to make and verify an HGN bundle.' },
     { id: 'gguf', title: 'GGUF', help: 'Make and verify a GGUF file on the source host.' },
     { id: 'recipe', title: 'Layer recipe', help: 'Set the encoding for each layer of a SafeTensors checkpoint.' },
+    { id: 'strata', title: 'STRATA', help: 'Create a Balanced STRATA pack from an edited Qwen4 BF16 checkpoint. Verification does not check runtime quality.' },
   ] as const;
   type Mode = (typeof MODES)[number]['id'];
   const formatParam = $derived(hashParam(route.hash, 'format'));
-  const mode = $derived(formatParam === 'gguf' || formatParam === 'recipe' ? formatParam : 'hgn');
+  const mode = $derived(formatParam === 'gguf' || formatParam === 'recipe' || formatParam === 'strata' ? formatParam : 'hgn');
   function setMode(value: Mode) {
     if (value === mode) return;
     location.hash = value === 'hgn' ? '#/convert' : `#/convert?format=${value}`;
@@ -220,10 +222,19 @@
     if (hostChecks.length && hostChecks.every((reasons) => reasons.length)) out.push(...hostChecks.flat());
     return out;
   });
-  const checkBody = $derived(mode === 'hgn' && conversions.status !== 'unavailable' && !localBlockers.length && wfBuilt.body ? JSON.stringify(wfBuilt.body) : null);
+  let strataId = $state('');
+  const strataSource = $derived(models.find(m => m.id === strataId && m.kind === 'hf'));
+  const strataBlock = $derived(!strataSource ? 'Choose an edited BF16 checkpoint.'
+    : strataSource.available === false ? strataSource.reason || 'The checkpoint is unavailable.'
+    : weightCapability(hosts.find(h => h.id === strataSource.host), 'strata_writer', strataSource.host).reason);
+  const strataBody = $derived(strataSource && !strataBlock ? {
+    format: 'strata' as const, host: strataSource.host, input_ids: [strataSource.id], options: { tier: 'balanced' },
+  } : null);
+  const candidate = $derived(mode === 'strata' ? strataBody : mode === 'hgn' && !localBlockers.length ? wfBuilt.body : null);
+  const checkBody = $derived(conversions.status !== 'unavailable' && candidate ? JSON.stringify(candidate) : null);
   // Compare by value: polling an unchanged snapshot must not repeat the check.
   const checkState = $derived(checkBody ? JSON.stringify([hosts, snapshot,
-    models.filter((model) => wfBuilt.body?.input_ids.includes(model.id))]) : '');
+    models.filter((model) => candidate?.input_ids.includes(model.id))]) : '');
   let checked = $state<{ key: string; decision?: EligibilityEntry; error?: string }>();
   const checkKey = $derived(checkBody && JSON.stringify([checkBody, checkState]));
   let retryCheck = $state(0);
@@ -255,6 +266,12 @@
   let attempted = $state(false);
   const visible = $derived(visibleBlockers(wfBlockers, touched, attempted || !!checkBody || (!!wfSource && !!form.profile)));
   const starter = new ConversionStarter('convert.managed');
+  const strata = new ConversionStarter('convert.strata');
+  let strataLink: HTMLAnchorElement | undefined = $state();
+  function startStrata(event: MouseEvent) {
+    if (mode !== 'strata' || !strataBody || !checkKey || checked?.key !== checkKey || !checked.decision?.eligible) return;
+    void strata.start(strataBody, event, () => strataLink);
+  }
   let runLink: HTMLAnchorElement | undefined = $state();
   function startConversion(event: MouseEvent) {
     // Submit only on a click, never from an effect.
@@ -309,7 +326,7 @@
 <div class="stack">
   <div class="head">
     <h1 tabindex="-1">Convert</h1>
-    <p class="muted small">Convert a source checkpoint to an HGN bundle or a GGUF file.</p>
+    <p class="muted small">Choose an output format for a source checkpoint.</p>
   </div>
 
   <section class="panel" aria-labelledby="wf-h">
@@ -325,7 +342,21 @@
       </div>
     </header>
     <p id="convert-mode-help" class="body small muted">{MODES.find((item) => item.id === mode)?.help}</p>
-    {#if mode === 'recipe'}
+    {#if mode === 'strata'}
+      <div class="body stack">
+        <ModelSelect bind:value={strataId} kinds={['hf']} label="BF16 HF source" hint="The writer runs on the source host." />
+        <Submit busy={strata.busy} disabled={checking || !checked?.decision?.eligible}
+          blockers={strataBlock ? [strataBlock] : checking ? [] : wfBlockers.map(b => b.text)} onclick={startStrata}>Start STRATA conversion</Submit>
+        {#if checking}<p class="hint" role="status">Checking this conversion.</p>{/if}
+        {#if checked?.error}<button class="btn small" onclick={() => { checked = undefined; retryCheck++; }}>Check again</button>{/if}
+        <div aria-live="polite" class="small">
+          {#if strata.error}<p class="note bad" role="alert">{strata.error}</p>
+          {:else if strata.last}
+            <p>{strata.replayed ? 'Existing conversion' : 'Started conversion'} <a bind:this={strataLink} href={conversionRunHref(strata.last.id, 'strata')}>{strata.last.id}</a></p>
+          {/if}
+        </div>
+      </div>
+    {:else if mode === 'recipe'}
       <div class="body stack">
         <div class="grid-2">
           <ModelSelect bind:value={() => layerSource, selectRecipeSource} kinds={['hf', 'safetensors']} label="Source checkpoint" hint="Choose a SafeTensors file or an indexed HF directory." id="recipe-source" />
@@ -359,6 +390,7 @@
     </div>
     </WorkflowGate>
     {:else}
+    <p class="body small">HGN requires a supported architecture. To read tensors without converting, use <a href="#/library">Inspect weights in Library</a>. If HGN is unavailable for Qwen4 MoE, <a href="#/convert?format=gguf{wfSource?.kind === 'hf' ? `&model=${encodeURIComponent(wfSource.id)}` : ''}">Try GGUF</a>.</p>
     {#if wfSource && hashParam(route.hash, 'indexer') && snapshot?.global.managed_conversion?.eligible === false}
       <div class="body">
         <ComponentPicker source={wfSource} idPrefix="wf-comp" linkedIndexer={hashParam(route.hash, 'indexer')} />

@@ -42,13 +42,21 @@ class PortableInspection(unittest.TestCase):
         mapping = {self.name: self.path.name, "scalar": self.path.name}
         index.write_text(json.dumps({"weight_map": mapping}))
         result = self.run_tool(self.root, tensor="scalar", start=0, count=1)
-        self.assertEqual(json.loads(result.stdout)["tensors"][0]["values"], [2**60 + 1])
+        self.assertEqual(json.loads(result.stdout)["tensors"][0]["values"], [str(2**60 + 1)])
         self.assertNotEqual(self.run_tool(index, offset=0, limit=1).returncode, 0)
         for bad in ("../model.safetensors", "link.safetensors"):
             if bad.startswith("link"):
                 (self.root / bad).symlink_to(self.path)
             index.write_text(json.dumps({"weight_map": {self.name: bad}}))
             self.assertNotEqual(self.run_tool(self.root, offset=0, limit=1).returncode, 0)
+
+    def test_nonfinite_values_do_not_break_json(self):
+        with self.path.open("r+b") as stream:
+            stream.seek(-12, 2)
+            stream.write(struct.pack("<HH", 0x7fc0, 0xff80))
+        result = self.run_tool(self.path, tensor=self.name, start=0, count=2)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["tensors"][0]["values"], ["NaN", "-Infinity"])
 
     def test_unindexed_shards_are_available_without_an_hf_config(self):
         extra = self.root / "second.safetensors"
