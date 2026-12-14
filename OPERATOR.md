@@ -350,8 +350,12 @@ register or change a release.
    with its original idempotency key.
 
 The command writes only `99-brewery-release-activation.conf` in the controller
-unit's drop-in directory. It does not change other drop-ins or set new worker
-paths. It saves SQLite backups of `controller.db` and `admin.db` if present,
+unit's drop-in directory. It does not change other drop-ins. For a combined
+release, pass `--workbench` to select `web/dist`, `bin/brewery-dispatch`
+and `dispatch.json` from the release. Include the dispatcher, web files
+and dispatch configuration in `SHA256SUMS`. Keep the existing worker
+entries in that file. The activator checks the running paths before it
+reopens writes. It saves SQLite backups of `controller.db` and `admin.db` if present,
 the old managed drop-in if present, and HTTP and MCP checks under
 `$RELEASE/activation/<id>/`. `aborted` means no release switch occurred.
 `rolled_back` means a check failed and the previous controller and databases
@@ -409,6 +413,32 @@ An SSH worker runs on another host. Give the SSH config alias:
 The controller always runs the fixed command `brewery-worker rpc` and sends
 JSON on stdin. It uses strict host key checking. A host with an unknown or
 changed key fails; do not turn checking off.
+
+### Read-only weight inspection
+
+Use **Library > Inspect weights** to list tensors without starting a
+conversion or enabling edits. The host must have `capabilities.portable_inspect`
+set to `true`. Set `BREWERY_INSPECT_PYTHON` to an absolute Python executable
+and `BREWERY_INSPECT_TOOL` to the absolute path of `tools/portable_inspect.py`
+in the worker's `engine_env`. Keep the release's `tools` directory together,
+outside the source roots. Install NumPy and, for HDF5 and Keras, h5py in the
+worker environment. Use a trusted interpreter and operator-owned tools.
+
+Register a SafeTensors file, an HF directory, a GGUF file or an HGN file or
+bundle under its usual kind. Use **Weights (read only)** for other containers.
+Register a dedicated directory for an ONNX model with external data or a
+TensorFlow V2 checkpoint with data shards. Registering a file alone does not
+grant access to its neighbors. PyTorch ZIP input uses a limited data-only
+parser. Unsupported pickle instructions and legacy pickle files are refused.
+
+For the API, send `POST /api/jobs` with `kind: "portable_inspect"`, the
+source host, one registered input ID and `options: {"offset":0,"limit":64}`.
+Use `result.report.next_offset` for the next page. To read a flat slice,
+use `options: {"tensor":"layer.weight","start":0,"count":16}`. The limits
+are 128 tensors per page and 1,024 values per slice. A listed encoding
+might not have a value decoder. Large integers and nonfinite values use
+strings to preserve the displayed value. Inspection does not prove that
+the model can run or that its payload checksums are valid.
 
 ### Worker configuration
 
