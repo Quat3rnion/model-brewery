@@ -2104,8 +2104,8 @@ The four stages run on the source worker:
 
 - `inspect` runs the pinned writer input check. It verifies the native PLE
   trio (companion, receipt, donor) with the pinned independent verifier and
-  hashes all 33 BF16 shards, the index, the config and the edit record against
-  their exact pins.
+  hashes all 33 BF16 shards, the index and the config. The default recipe
+  also requires the pinned edit record.
 - `plan` verifies the pinned Balanced layout files and reports the tier
   geometry and the predicted pack size. It reads no model bytes.
 - `convert` runs the writer. The writer re-verifies every input, writes the
@@ -2125,6 +2125,15 @@ operator provisions the writer runtime on the worker and sets
 `BREWERY_STRATA_PLE_DONOR` in the worker engine environment. The engine
 refuses a STRATA stage when any path is missing. The vendored writer, its pins
 and its fixture tests live in `native/strata/`.
+
+For a different compatible edit, set `BREWERY_STRATA_SOURCE_MANIFEST` to
+an absolute path in the worker engine environment. Use an operator-owned
+[source manifest](native/strata/README.md#opt-in-per-source-manifests)
+outside the model directory. Its tree SHA-256 must match the registered
+source and the GGUF donor. The writer checks the three PLE hash arrays
+against the original I64 tensors. Both `check` and `write` return the
+manifest digest. Do not reuse the original companion for a changed tree.
+This setting does not select STRATA. Select it explicitly under Convert.
 
 The result is structural evidence only. It does not establish inference
 quality, runtime behavior or release qualification, and this workflow has no

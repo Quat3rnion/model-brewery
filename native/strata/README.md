@@ -24,7 +24,7 @@ adds two read-only subcommands for the conversion workflow, `plan` and
 `writer.py` and inside `evidence/native-ple/`) and
 `evidence/native-ple/ple_direct.py` are the production verification stack at
 their pinned hashes `a34a4055adf6ba7677c7e4ca68148e67e073ba71f24a03dc914fc74d09d0dcaa`
-and `866228bfdedd53cab0d8cdd34d230a9609535f176ced68b7e9a75fa5fda31357`;
+and `e3b8eab58e9f5bf1e12644761718dfa1387cb230f7113691dbc3d8e6f37c7536`;
 `evidence/native-ple/ple.py` and `native-spec.json` are the unchanged
 `t_69a880f1` snapshot. `layout/` holds the exact pinned Balanced metadata
 ranges from `strata-engine/Qwen4-35B-A3B-Strata` at
@@ -88,6 +88,70 @@ python3 writer.py write OUTPUT.strata --source-dir DIR --layout-dir layout \
 # Tiny non-model engineering example.
 python3 writer.py fixture OUT.strata > receipt.json
 ```
+
+## Opt-in per-source manifests
+
+By default the writer verifies the one pinned source (`SOURCE@REV` plus
+`edit-record.json`). `--source-manifest MANIFEST.json` (on `check` and
+`write`) replaces that binding for one compatible edited Qwen4-35B-A3B
+source that has no edit record. The manifest is strict JSON, schema
+version 1, with exactly these keys:
+
+```json
+{
+  "schema_version": 1,
+  "source": {"repo": "...", "revision": "<40 hex>", "tree_sha256": "<64 hex>"},
+  "files": {
+    "model.safetensors.index.json": {"size": 0, "sha256": "<64 hex>"},
+    "config.json": {"size": 0, "sha256": "<64 hex>"},
+    "model-00001-of-00033.safetensors": {"size": 0, "sha256": "<64 hex>"}
+  },
+  "ple": {
+    "source": {"repo": "...", "revision": "<40 hex>", "tree_sha256": "<64 hex>"},
+    "donor": {"repo": "...", "revision": "...", "path": "...", "sha256": "<64 hex>",
+              "size_bytes": 0, "shape": [128, 0], "data_start": 0, "tensor_offset": 0},
+    "coverage": {"alignment_rows": 0, "emitted_rows": 0, "padding_rows": 0,
+                 "shard_count": 0, "shard_rows": 0, "source_rows": 0},
+    "hash_arrays": {"layer_multipliers": [], "head_offsets": [], "head_vocab_sizes": []},
+    "witnesses": {"<row>": "<64 hex>"},
+    "evidence": {}
+  }
+}
+```
+
+Replace the placeholders and zero sizes with actual values. Include all 33
+shard entries. The writer verifies every listed file against its size and SHA-256 pin,
+needs no `edit-record.json`, and keeps all other checks (33 shards, index
+consistency, BF16 shapes, strict layout and config comparison) unchanged.
+`ple` is genuine per-source PLE evidence: a native-spec-shaped record whose
+`source` must equal the manifest `source`. The writer verifies the companion,
+donor and receipt against that record with the pinned verifier (the per-source
+spec is passed to the isolated verifier on a descriptor), so the PLE data is
+bound to this actual source, never to the fixed pinned donor. Reusing an
+unrelated pinned PLE record for a different source is rejected. Any mismatch
+exits 1 before the pack is written. The receipt records
+`source_manifest: {sha256, source}` and reports the manifest's `source`
+with `shards: 33`; `metadata_pins_verified` then lists only the index and
+config. The packed provenance carries `source_manifest_sha256` and claims
+no MTP support. Without the flag the legacy checkpoint pins still apply.
+
+### Integration contract for the engine
+
+- The worker sets `BREWERY_STRATA_SOURCE_MANIFEST` in `engine_env`. The
+  engine checks the tree digest against the registered source before launch. The
+  engine passes `--source-manifest` only when the operator opted in.
+- A manifest binds one source directory; it never relaxes layout pins and
+  never claims MTP or draft support.
+- `check`/`write` receipts keep their existing shape. In manifest mode
+  `source.repo/revision/tree_sha256` come from the manifest and a
+  `source_manifest.sha256` field identifies the exact manifest bytes;
+  the engine's existing receipt validation (hex forms, `shards == 33`)
+  still applies.
+- Compatibility is the operator's attestation: the edited source must keep
+  the pinned architecture, and the inline `ple` record must describe the
+  per-source donor/companion evidence for that source. The writer verifies
+  the pins, original I64 hash arrays, the record binding and the PLE data against that record, not
+  embedding equality against the BF16 weights.
 
 The writer computes and reads back all six section hashes, computes the
 whole-file SHA-256, checks input identity again, and links the completed file
