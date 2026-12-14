@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import runpy
 from pathlib import Path
 import shutil
 import socket
@@ -18,6 +19,29 @@ import uuid
 SCRIPT = Path(__file__).with_name("release_activation.py")
 CONTROLLER = os.environ.get("BREWERY_TEST_CONTROLLER")
 HTTP = build_opener(ProxyHandler({}))
+
+
+class ReleaseBindings(unittest.TestCase):
+    def test_release_bindings_require_checked_files_and_select_the_new_web_and_dispatcher(self):
+        module = runpy.run_path(str(SCRIPT))
+        with tempfile.TemporaryDirectory(dir="/arboretum") as temp:
+            root = Path(temp)
+            (root / "REVISION").write_text("a" * 40)
+            entries = []
+            for name in ("bin/brewery", "bin/brewery-dispatch", "web/dist/index.html", "dispatch.json"):
+                file = root / name
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(b"{}")
+                file.chmod(0o700)
+                entries.append(f"{hashlib.sha256(b'{}').hexdigest()}  {name}\n")
+            (root / "SHA256SUMS").write_text("".join(entries[:-1]))
+            with self.assertRaises(RuntimeError):
+                module["release_identity"](root, workbench=True)
+            (root / "SHA256SUMS").write_text("".join(entries))
+            _, _, bindings = module["release_identity"](root, workbench=True)
+            self.assertIn(f"BREWERY_WEB_DIST={root}/web/dist\n", bindings)
+            self.assertIn(f"BREWERY_DISPATCH={root}/bin/brewery-dispatch\n", bindings)
+            self.assertIn(f"BREWERY_DISPATCH_CONFIG={root}/dispatch.json\n", bindings)
 
 
 @unittest.skipUnless(CONTROLLER, "set BREWERY_TEST_CONTROLLER to a built controller")
@@ -111,11 +135,18 @@ class ReleaseActivationTest(unittest.TestCase):
                 with binary.open("rb") as file:
                     digest = hashlib.file_digest(file, "sha256").hexdigest()
                 (release / "SHA256SUMS").write_text(f"{digest}  bin/brewery\n")
+                (release / "web/dist").mkdir(parents=True)
+                (release / "web/dist/index.html").write_text(revision)
+                shutil.copy2(dispatch, release / "bin/brewery-dispatch")
+                shutil.copy2(root / "dispatch.json", release / "dispatch.json")
+                with (release / "SHA256SUMS").open("a") as sums:
+                    for name in ("web/dist/index.html", "bin/brewery-dispatch", "dispatch.json"):
+                        sums.write(f"{hashlib.sha256((release / name).read_bytes()).hexdigest()}  {name}\n")
                 return release, binary
 
             def activate(release):
                 return subprocess.Popen([
-                    sys.executable, str(SCRIPT), "--unit", unit, "--data", str(data),
+                    sys.executable, str(SCRIPT), "--workbench", "--unit", unit, "--data", str(data),
                     "--port", str(port), "--workflow-lock", str(lock), "--startup-timeout", "15",
                     str(release),
                 ], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)

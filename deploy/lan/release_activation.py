@@ -102,7 +102,7 @@ def ready(port, id_, timeout, *, exe=None, unit=None):
     raise RuntimeError(f"Timed out waiting for {wanted}.") from error
 
 
-def release_identity(release):
+def release_identity(release, *, workbench=False):
     revision = (release / "REVISION").read_text().strip()
     require(re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", revision),
             "REVISION must be a Git commit SHA.")
@@ -123,7 +123,16 @@ def release_identity(release):
     require("bin/brewery" in checks and os.access(binary, os.X_OK)
             and binary.stat().st_uid == os.getuid() and not binary.stat().st_mode & 0o022,
             "Use a known executable with a checksum and no group or other write permission.")
-    return revision, binary
+    bindings = ""
+    if workbench:
+        require({"bin/brewery-dispatch", "web/dist/index.html", "dispatch.json"} <= checks.keys(),
+                "Workbench activation requires checked web, dispatcher and host configuration.")
+        require(os.access(release / "bin/brewery-dispatch", os.X_OK),
+                "The dispatcher is not executable.")
+        bindings = (f"BREWERY_WEB_DIST={release}/web/dist\n"
+                    f"BREWERY_DISPATCH={release}/bin/brewery-dispatch\n"
+                    f"BREWERY_DISPATCH_CONFIG={release}/dispatch.json\n")
+    return revision, binary, bindings
 
 
 def snapshot(port, directory, label):
@@ -214,7 +223,7 @@ def activate(args, data, release, receipt):
     phase = request(port, STATUS)["state"]
     require(phase in ("idle", "succeeded", "rolled_back", "aborted", "ready", "draining"),
             f"Cannot register an activation in state {phase}.")
-    revision, binary = release_identity(release)
+    revision, binary, bindings = release_identity(release, workbench=args.workbench)
     require(binary != previous, "This release is already active.")
     config = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
     dropdir = config / "systemd/user" / f"{unit}.d"
@@ -233,9 +242,16 @@ def activate(args, data, release, receipt):
     directory.mkdir(mode=0o700, parents=True)
     if old_drop is not None:
         atomic_write(directory / "standby.before.conf", lambda f: f.write(old_drop))
+    # EnvironmentFile takes precedence over Environment lines in other drop-ins.
+    # Keep the old files untouched so restoring the old managed drop-in rolls back all paths.
+    extra = ""
+    if bindings:
+        env_file = directory / "workbench.env"
+        atomic_write(env_file, lambda f: f.write(bindings.encode()))
+        extra = f"EnvironmentFile={env_file}\n"
     next_drop = ("[Service]\nExecStart=\n"
                  f"ExecStart={command} {workflow} {binary}\n"
-                 "Environment=BREWERY_RELEASE_ACTIVATION=1\n").encode()
+                 f"Environment=BREWERY_RELEASE_ACTIVATION=1\n{extra}").encode()
     atomic_write(directory / "standby.next.conf", lambda f: f.write(next_drop))
 
     def record(state, message):
@@ -269,6 +285,10 @@ def activate(args, data, release, receipt):
         candidate_may_have_written = True
         systemctl("start", unit)
         ready(port, id_, args.startup_timeout, exe=binary, unit=unit)
+        if bindings:
+            active = (live_process(unit) / "environ").read_bytes().split(b"\0")
+            require(all(line.encode() in active for line in bindings.splitlines()),
+                    "The running web, dispatcher or host configuration differs from the release.")
         snapshot(port, directory, "after")
         verify(directory, "after")
         record("succeeded", "Release is active. State, settings and MCP checks passed.")
@@ -307,6 +327,8 @@ def activate(args, data, release, receipt):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--unit", required=True, help="User systemd controller unit")
+    parser.add_argument("--workbench", action="store_true",
+                        help="Also switch to the checked web/dist, bin/brewery-dispatch and dispatch.json")
     parser.add_argument("--data", required=True, type=Path, help="Running controller data directory")
     parser.add_argument("--port", required=True, type=int, help="Running controller loopback port")
     parser.add_argument("--workflow-lock", required=True, type=Path, help="Existing standby flock file")
