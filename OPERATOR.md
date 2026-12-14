@@ -175,8 +175,15 @@ On each worker:
 - The `brewery-worker` and `brewery-engine` binaries.
 - A private state directory.
 - The pinned Lanternfish (llama.cpp) build, for GGUF tracing.
-- The pinned bf16-to-hgn converter build, for conversion. The binary must
-  match the worker GPU (for example, sm_89 or sm_120).
+- The pinned bf16-to-hgn converter build, for conversion. The default build
+  is CPU-only. For GPU encoder backends, build the targeted CUDA or HIP
+  variant for that worker's GPU. A CPU-only build cannot run `cuda` or
+  `hip` backends.
+- For managed QSA training and EXL3 GPU layer jobs: the `resource-queue` CLI
+  from [agent-resource-queue](https://github.com/Quat3rnion/agent-resource-queue),
+  Bun 1.1 or later resolvable on the worker's `PATH`, and `flock` from
+  util-linux when the host uses a GPU lock file. See
+  [Worker configuration](#worker-configuration).
 - For `generate` and `evaluate`: Docker and a trusted Halogen image that is
   already installed on that host. The worker never pulls an image.
 
@@ -362,7 +369,11 @@ you move `release-activation.json` out of the data directory to admit writes.
 
 ## Set up workers
 
-A worker is a host alias in the dispatch file. There are two kinds.
+A worker is a host alias in the dispatch file. The dispatch file is the
+static host list that the operator edits. Workers are optional; a controller
+runs with no workers until you add one. Enrolled SSH hosts from Settings >
+Infrastructure use a separate controller-managed registry and do not appear
+in this file. See [Infrastructure](#infrastructure).
 
 ### Local worker
 
@@ -372,6 +383,13 @@ worker binary and the worker configuration file:
 ```json
 { "local": true, "worker": "/abs/brewery-worker", "config": "/abs/worker.json" }
 ```
+
+The `config` file is the worker configuration described in
+[Worker configuration](#worker-configuration). [Sample JSON](#sample-json)
+shows a matching `dispatch.json` and `worker.json` pair. After you restart the
+controller, `GET /api/state` must list the host. The controller does not run
+a health probe for a plain local worker; a job failure is the first sign of a
+bad worker path.
 
 ### SSH worker
 
@@ -401,6 +419,16 @@ changed key fails; do not turn checking off.
 | `engine` | Absolute path of `brewery-engine`. |
 | `admission` | Optional. Absolute path of a GPU admission wrapper (for example `gpu-thermal-run`). |
 | `exl3_gpu_queue` | Optional. Absolute path of the host's `resource-queue` executable. Required for managed CUDA and ROCm EXL3 layer jobs. |
+| `hf_gguf_build_queue` | Optional. Absolute path of the host's `resource-queue` executable. Runs the HF GGUF engine under the shared `build` gate. See [GGUF output](#gguf-output). |
+| `qsa_training` | Optional. Object with absolute `python`, `trainer` and `gpu_queue` paths. See [QSA indexer training](#qsa-indexer-training). |
+
+The `resource-queue` executable is provided by
+[agent-resource-queue](https://github.com/Quat3rnion/agent-resource-queue).
+It is a Bun script. The environment that starts the worker must resolve `bun`
+on `PATH`. For a local worker under a user service, set the service's full
+`PATH`, including the Bun bin directory. For an SSH worker, the remote
+account's non-interactive environment must also resolve `bun`. Verify the CLI
+as the worker user with `resource-queue config` and `resource-queue status`.
 
 For EXL3, the worker runs CUDA and ROCm jobs under an exclusive `gpu`
 reservation. The queue can wait up to 30 seconds for a reservation and lets
@@ -1284,6 +1312,10 @@ not apply it to a model or start a conversion.
 Use a regular GPU worker with direct source roots. Install its worker and
 engine from the same release as the controller. Keep the Python environment,
 trainer, and `resource-queue` outside the worker `root` and `source_roots`.
+The `resource-queue` executable is provided by
+[agent-resource-queue](https://github.com/Quat3rnion/agent-resource-queue).
+It is a Bun script, so the environment that starts the worker must resolve
+`bun` on `PATH`. See [Worker configuration](#worker-configuration).
 Configure the worker:
 
 ```json
@@ -2018,8 +2050,12 @@ GGUF engine under the shared build gate. Set
 `BREWERY_INDEXED_SCRATCH_GGUF_EDITORS` on the controller to a comma-separated
 list of editor generations with this runtime installed.
 
-The indexed snapshot must provide `tokenizer-compat` and at most 160 GiB
-of converter inputs. Source Python is not loaded. GGUF output is unsplit;
+The indexed snapshot can contain at most 160 GiB of converter inputs. The
+exporter reads `tokenizer.json` and `tokenizer_config.json` from
+`tokenizer-compat/` if present. Otherwise it reads them from the snapshot
+root. An incomplete compatibility directory is an error. Both routes require
+a local BPE vocabulary and a built-in tokenizer class without `auto_map`.
+Source Python is not loaded. GGUF output is unsplit;
 allow at least four times the source size plus the configured disk reserve
 and space for existing outputs. For K-quants, the 128-wide PLE table uses
 `Q8_0` because K-quant blocks need 256 weights per row. Precision-sensitive
@@ -2180,19 +2216,33 @@ admission gate if either workflow can use the same physical GPU.
 
 ### Worker file
 
+This example matches the local host `config` path in the dispatch example:
+`/home/me/.config/model-brewery/worker.json`.
+
 ```json
 {
-  "root": "/var/lib/model-brewery/worker",
-  "source_roots": ["/home/me/models", "/data/checkpoints"],
+  "root": "/home/me/.local/state/model-brewery-worker",
+  "source_roots": ["/home/me/models"],
   "engine": "/home/me/model-brewery/target/release/brewery-engine",
   "admission": "/usr/local/bin/gpu-thermal-run"
 }
 ```
 
+Optional fields: `exl3_gpu_queue`, `hf_gguf_build_queue` and `qsa_training`
+take absolute paths; see [Worker configuration](#worker-configuration). After
+the controller restart, `GET /api/state` must list the host. A job failure is
+the first sign of a bad worker path; the controller runs no health probe for a
+plain local worker.
+
 ### Dispatch protocol
 
 `brewery-dispatch ACTION HOST JOB_ID` where `ACTION` is `start`, `status`,
 `cancel`, `preview_transfer`, `transfer`, or `cleanup`.
+
+The dispatch binary reads the dispatch file from `BREWERY_DISPATCH_CONFIG`,
+or from `~/.config/model-brewery/dispatch.json` when that variable is unset.
+The target host must be listed in the file. The controller passes the dispatch
+file path to the dispatch processes it starts.
 
 `start`, `preview_transfer`, and `transfer` read this JSON on stdin:
 

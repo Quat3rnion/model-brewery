@@ -36,6 +36,13 @@ To use the optional SSH worker installer later, the controller host needs
 `/usr/bin/python3`. See [`OPERATOR.md`](OPERATOR.md) before you configure
 workers.
 
+To run QSA training or managed EXL3 GPU layer jobs on a worker, that worker
+host also needs Bun 1.1 or later and the `resource-queue` CLI from
+[agent-resource-queue](https://github.com/Quat3rnion/agent-resource-queue).
+The environment that starts the worker must resolve `bun` on `PATH`. See
+[Stage the optional QSA trainer on a GPU worker](#stage-the-optional-qsa-trainer-on-a-gpu-worker)
+and [`OPERATOR.md`](OPERATOR.md).
+
 ## Build
 
 Run these commands from the root of a fresh clone:
@@ -70,6 +77,8 @@ fi
 install -d -m 755 "$release/bin" "$release/web"
 install -m 755 target/release/brewery "$release/bin/brewery"
 install -m 755 target/release/brewery-dispatch "$release/bin/brewery-dispatch"
+install -m 755 target/release/brewery-worker "$release/bin/brewery-worker"
+install -m 755 target/release/brewery-engine "$release/bin/brewery-engine"
 cp -a web/dist "$release/web/dist"
 ```
 
@@ -105,6 +114,26 @@ dispatch JSON, add that installed host ID to the top-level
 a second host definition to `hosts`. The default SSH package does not contain
 this runtime. An absent or empty list does not contact any enrolled host for
 QSA discovery.
+
+The `resource-queue` executable comes from
+[agent-resource-queue](https://github.com/Quat3rnion/agent-resource-queue). It
+is a Bun script. Install Bun 1.1 or later, then install the CLI and check it:
+
+```sh
+git clone https://github.com/Quat3rnion/agent-resource-queue.git "$HOME/src/agent-resource-queue"
+cd "$HOME/src/agent-resource-queue" && bun test
+mkdir -p "$HOME/.local/bin" && ln -sfn "$PWD/src/cli.ts" "$HOME/.local/bin/resource-queue"
+resource-queue config
+resource-queue status
+```
+
+`resource-queue status` must list the `gpu` resource. The environment that
+starts the worker must resolve `bun` on `PATH`, because the CLI's shebang runs
+`bun`. For a local worker under the user service, set the service's full
+`PATH`, including the Bun bin directory. For an SSH worker, the remote
+account's non-interactive environment must also resolve `bun`. If the host
+shares its GPU lock file with other tools, set `flocks.gpu` in the queue
+config file and install `flock` from util-linux.
 
 The controller checks opted-in hosts at startup. A successful GPU probe
 enables QSA until the next restart or a change to the enrollment. A failed
@@ -228,6 +257,29 @@ systemctl --user daemon-reload
 systemctl --user enable --now model-brewery.service
 ```
 
+### Add a static local worker
+
+The service starts with no static workers. `BREWERY_DISPATCH` selects the
+executable, not the host list. Skip this step for SSH hosts that you enroll
+in Settings. For a static worker, create `~/.config/model-brewery/dispatch.json`
+and `~/.config/model-brewery/worker.json` as in the
+[matching examples](OPERATOR.md#sample-json). Use absolute paths. Replace
+`/home/me` with your home directory and `model-brewery/target/release` with
+`.local/share/model-brewery/current/bin`. Remove the example SSH host and
+omit `admission` unless you installed that wrapper. Create the worker root
+with mode `0700` and set `source_roots` to your model directories.
+
+Run `systemctl --user edit model-brewery.service` and add:
+
+```ini
+[Service]
+Environment=BREWERY_DISPATCH_CONFIG=%h/.config/model-brewery/dispatch.json
+```
+
+When the controller is idle, run `systemctl --user restart model-brewery.service`.
+Check `curl -fsS http://127.0.0.1:4141/api/state`. The `hosts` list must
+include `workstation`. This confirms registration, not a successful job.
+
 Use `systemctl --user` for this service. Do not install a system-wide unit.
 The user service starts when your user manager starts. To keep it running
 after logout and start it at boot, check linger:
@@ -243,6 +295,20 @@ loginctl enable-linger "$USER"
 ```
 
 This command can require administrator approval.
+
+If you later enable a local QSA or EXL3 worker on this host, the service
+starts that worker and its jobs. The service environment must then resolve
+`bun` on `PATH`. Add a drop-in that sets the full `PATH`, including the Bun
+bin directory, for example:
+
+```ini
+[Service]
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:%h/.bun/bin
+```
+
+Adjust the standard directories to your system. Restart the service after the
+change and run `resource-queue status` in that environment to verify the
+queue CLI works.
 
 ## Verify the service and Settings API
 
