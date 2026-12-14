@@ -16,6 +16,7 @@ mod hgn_recipe;
 mod imatrix;
 mod integrity;
 mod native_progress;
+mod portable_inspect;
 mod progress;
 mod qsa;
 mod qwen4_direction;
@@ -469,6 +470,7 @@ fn run() -> Result<i32> {
         "weight_inspect" | "weight_propose" | "weight_tune" | "weight_apply" => {
             weight::run(&job, &cwd, &progress)?
         }
+        brewery_worker::portable_inspect::JOB => portable_inspect::run(&job, &cwd, &progress)?,
         "inspect" | "plan" | "convert" | "verify" if job.options["output_format"] == "gguf" => {
             gguf_conversion::run(&job, &cwd, &progress)?
         }

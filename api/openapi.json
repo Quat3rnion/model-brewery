@@ -3197,7 +3197,7 @@
         "x-brewery-max-utf8-bytes": 4096,
         "description": "Absolute worker path, at most 4096 UTF-8 bytes, without '..' segments or control characters. Registration also requires a filename component."
       },
-      "ModelKind": {"type": "string", "enum": ["gguf", "hf", "safetensors", "hgn", "hgn-archive", "brewery-bundle", "hgn-v2", "ht43", "gsm8k-baseline", "gsm8k-predictions", "gsm8k-evaluation", "assets", "imatrix", "imatrix-calibration", "ngram", "vision", "mtp", "weight-calibration", "qsa-corpus", "qsa-indexer", "strata"], "description": "hgn-archive is a structural native HGN archive. qsa-corpus is a training or held-out corpus. qsa-indexer contains trained indexer weights only. strata is a native Qwen4 text STRATA v1.2 pack for structural jobs only. These kinds are not inference models."},
+      "ModelKind": {"type": "string", "enum": ["gguf", "hf", "safetensors", "weights", "hgn", "hgn-archive", "brewery-bundle", "hgn-v2", "ht43", "gsm8k-baseline", "gsm8k-predictions", "gsm8k-evaluation", "assets", "imatrix", "imatrix-calibration", "ngram", "vision", "mtp", "weight-calibration", "qsa-corpus", "qsa-indexer", "strata"], "description": "hgn-archive is a structural native HGN archive. qsa-corpus is a training or held-out corpus. qsa-indexer contains trained indexer weights only. strata is a native Qwen4 text STRATA v1.2 pack for structural jobs only. weights is a read-only weight file or dedicated model directory for portable inspection of formats without a published kind. These kinds are not inference models."},
       "NewModel": {
         "type": "object", "required": ["host", "path", "kind"], "additionalProperties": false,
         "properties": {
@@ -3259,7 +3259,7 @@
           "truncated": {"type": "boolean"}
         }
       },
-      "JobKind": {"type": "string", "enum": ["compare", "trace", "inspect", "plan", "convert", "verify", "generate", "evaluate", "baseline", "benchmark", "transfer", "transfer_preview", "cache_cleanup", "hf_download", "hf_register", "publish_hf", "weight_inspect", "weight_propose", "weight_tune", "weight_apply", "exl3_layer", "sensitivity", "circuit", "quantization_damage", "behavior_direction", "qsa_train", "imatrix", "gguf_quality", "strata_inspect", "strata_verify"]},
+      "JobKind": {"type": "string", "enum": ["compare", "trace", "inspect", "plan", "convert", "verify", "generate", "evaluate", "baseline", "benchmark", "transfer", "transfer_preview", "cache_cleanup", "hf_download", "hf_register", "publish_hf", "weight_inspect", "weight_propose", "weight_tune", "weight_apply", "portable_inspect", "exl3_layer", "sensitivity", "circuit", "quantization_damage", "behavior_direction", "qsa_train", "imatrix", "gguf_quality", "strata_inspect", "strata_verify"]},
       "JobState": {"type": "string", "enum": ["queued", "running", "succeeded", "failed", "cancelled"]},
       "CapabilityMap": {
         "type": "object", "description": "Map from each known job kind to its availability.",
@@ -3440,6 +3440,7 @@
           {"$ref": "#/components/schemas/HfRegisterJob"},
           {"$ref": "#/components/schemas/WeightInspectJob"}, {"$ref": "#/components/schemas/WeightProposeJob"},
           {"$ref": "#/components/schemas/WeightTuneJob"}, {"$ref": "#/components/schemas/WeightApplyJob"},
+          {"$ref": "#/components/schemas/PortableInspectJob"},
           {"$ref": "#/components/schemas/Exl3LayerJob"}, {"$ref": "#/components/schemas/TraceJob"},
           {"$ref": "#/components/schemas/SensitivityJob"}, {"$ref": "#/components/schemas/CircuitJob"},
           {"$ref": "#/components/schemas/QuantizationDamageJob"},
@@ -3460,6 +3461,7 @@
             "hf_register": "#/components/schemas/HfRegisterJob",
             "weight_inspect": "#/components/schemas/WeightInspectJob", "weight_propose": "#/components/schemas/WeightProposeJob",
             "weight_tune": "#/components/schemas/WeightTuneJob", "weight_apply": "#/components/schemas/WeightApplyJob",
+            "portable_inspect": "#/components/schemas/PortableInspectJob",
             "exl3_layer": "#/components/schemas/Exl3LayerJob", "trace": "#/components/schemas/TraceJob",
             "sensitivity": "#/components/schemas/SensitivityJob", "circuit": "#/components/schemas/CircuitJob",
             "quantization_damage": "#/components/schemas/QuantizationDamageJob",
@@ -5010,6 +5012,57 @@
         "if": {"properties": {"twice_bits": {"enum": [3, 5, 7]}}},
         "then": {"properties": {"codebook": {"const": "mul1"}}}
       },
+      "PortableInspectJob": {
+        "description": "Read a tensor inventory page or one flat value slice from a registered weight input on its own worker. Local and read only: no transfer, conversion, edit or publication. Requires the portable_inspect opt-in on the input host. Options are exactly {offset, limit} for an inventory page or {tensor, start, count} for a slice. The dedicated weights kind covers additional formats; registered hf, safetensors, gguf, hgn, hgn-v2, ht43 and brewery-bundle inputs use the same route. ONNX external data and TensorFlow need a directory registration; a file parent is never inferred.",
+        "allOf": [{"$ref": "#/components/schemas/JobRequestFields"}, {"$ref": "#/components/schemas/NoPrompt"}, {"$ref": "#/components/schemas/DefaultInputHost"}],
+        "required": ["input_ids", "options"],
+        "properties": {
+          "kind": {"const": "portable_inspect"},
+          "input_ids": {"minItems": 1, "maxItems": 1, "uniqueItems": true,
+            "x-brewery-input-kinds": [["weights", "hf", "safetensors", "gguf", "hgn", "hgn-v2", "ht43", "brewery-bundle"]]},
+          "options": {"$ref": "#/components/schemas/PortableInspectOptions"}
+        }
+      },
+      "PortableInspectOptions": {
+        "type": "object",
+        "oneOf": [
+          {"additionalProperties": false, "required": ["offset", "limit"], "properties": {
+            "offset": {"type": "integer", "minimum": 0, "maximum": 100000},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 128}
+          }},
+          {"additionalProperties": false, "required": ["tensor", "start", "count"], "properties": {
+            "tensor": {"type": "string", "minLength": 1, "description": "Exact tensor name from the inventory, at most 4096 UTF-8 bytes.", "x-brewery-max-utf8-bytes": 4096},
+            "start": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+            "count": {"type": "integer", "minimum": 1, "maximum": 1024}
+          }}
+        ]
+      },
+      "PortableInspectReport": {
+        "type": "object", "required": ["format", "total", "offset", "next_offset", "tensors"], "additionalProperties": false,
+        "properties": {
+          "format": {"type": "string", "minLength": 1, "maxLength": 64, "description": "Container family reported by the inspector, for example safetensors, gguf, hgn, onnx, tensorflow, numpy, pytorch, hdf5 or keras."},
+          "total": {"type": "integer", "minimum": 0, "maximum": 100000, "description": "Total tensor count in the source."},
+          "offset": {"type": "integer", "minimum": 0, "maximum": 100000, "description": "First inventory index on this page; always 0 for a tensor read."},
+          "next_offset": {"type": ["integer", "null"], "minimum": 0, "maximum": 100000, "description": "Next inventory page offset, or null on the last page. Always null for a tensor read."},
+          "tensors": {"type": "array", "maxItems": 128, "items": {"$ref": "#/components/schemas/PortableInspectTensor"}}
+        }
+      },
+      "PortableInspectTensor": {
+        "type": "object", "required": ["name", "dtype", "shape", "bytes"], "additionalProperties": false,
+        "properties": {
+          "name": {"type": "string", "minLength": 1, "description": "Printable tensor name, at most 4096 UTF-8 bytes.", "x-brewery-max-utf8-bytes": 4096},
+          "dtype": {"type": "string", "minLength": 1, "maxLength": 128},
+          "shape": {"type": "array", "maxItems": 32, "items": {"type": "integer", "minimum": 0}},
+          "bytes": {"type": "integer", "minimum": 0, "description": "Stored byte length of the tensor."},
+          "values": {"type": "array", "maxItems": 1024, "description": "Flat row-major slice values, present only on tensor reads. Integers outside 2^53, NaN and infinities are decimal strings; boolean tensors carry JSON booleans.", "items": {"type": ["number", "string", "boolean", "null"]}}
+        }
+      },
+      "PortableInspectResult": {
+        "description": "Read-only inspection report from the input host's portable inspector. No model bytes move and nothing is published.",
+        "type": "object", "required": ["kind", "host", "report"],
+        "properties": {"kind": {"const": "portable_inspect"}, "host": {"$ref": "#/components/schemas/HostId"},
+          "report": {"$ref": "#/components/schemas/PortableInspectReport"}}
+      },
       "WeightInspectJob": {
         "description": "Read one scalar, a tensor inventory page, or a tensor tile from a registered weight source. Inventory and tiles also require weight_visual on the selected worker. Tiles use the inventory's source digest; later inventory pages can use that digest too. For standalone SafeTensors, the digest is the file SHA-256. For indexed HF, it is the canonical bundle SHA-256. A source mismatch fails the job without publishing values.",
         "allOf": [{"$ref": "#/components/schemas/WeightSingleSource"}],
@@ -5239,6 +5292,7 @@
           {"$ref": "#/components/schemas/TransferResult"},
           {"$ref": "#/components/schemas/CacheCleanupResult"},
           {"$ref": "#/components/schemas/WeightApplyResult"},
+          {"$ref": "#/components/schemas/PortableInspectResult"},
           {"$ref": "#/components/schemas/HfDownloadResult"},
           {"$ref": "#/components/schemas/HfPublishResult"},
           {"$ref": "#/components/schemas/Exl3LayerResult"},
@@ -5260,7 +5314,7 @@
              {"$ref": "#/components/schemas/CacheCleanupResult"}, {"$ref": "#/components/schemas/WeightApplyResult"},
              {"$ref": "#/components/schemas/ImportedDirectionResult"},
              {"$ref": "#/components/schemas/GgufQualityResult"}, {"$ref": "#/components/schemas/OfflineInferenceResult"},
-             {"required": ["kind"], "properties": {"kind": {"enum": ["hf_download", "hf_register", "publish_hf", "exl3_layer", "trace", "weight_spectra", "quantization_damage", "screen_hgn_ablation", "qwen4_ablation_screen", "qsa_train"]}}}
+             {"required": ["kind"], "properties": {"kind": {"enum": ["hf_download", "hf_register", "publish_hf", "exl3_layer", "trace", "weight_spectra", "quantization_damage", "screen_hgn_ablation", "qwen4_ablation_screen", "qsa_train", "portable_inspect"]}}}
           ]}}
         ]
       },
