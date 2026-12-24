@@ -385,7 +385,9 @@ class ReleaseActivationTest(unittest.TestCase):
         job = {"kind": "inspect", "input_ids": [model[1]["id"]]}
         queued = self.request("/api/jobs", job)
         self.assertEqual(queued[0], 201, queued)
-        wait_state = lambda: self.request(f"/api/jobs/{queued[1]['id']}")[1]["state"] == "queued"
+        # The dispatcher can take the job before the first read.
+        wait_state = lambda: (self.request(f"/api/jobs/{queued[1]['id']}")[1]["state"]
+                              in ("queued", "running"))
         self.wait(wait_state)
         return model[1], job, queued[1]
 
