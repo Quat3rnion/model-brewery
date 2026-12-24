@@ -45,7 +45,7 @@ Show unsaved changes and their available actions. `web/src/views/Settings.svelte
 
 Keep optional settings in disclosures. `web/src/components/Advanced.svelte` and the Convert view use `details.disclosure` for advanced or diagnostic controls.
 
-Jobs lists running jobs, then waiting jobs in start order with their position, then ended jobs with the newest first. A waiting job shows text, not a progress bar. The group, kind, host and text filters are in the address. `App.svelte` restores the scroll position and the focused link on Back and Forward.
+Jobs lists running jobs, then waiting jobs in start order with their position, then ended jobs with the newest first. A waiting job shows text, not a progress bar. The group, kind, host and text filters are in the address. The controller applies the group, kind and host to older jobs, and finds a job by the start of its ID. Other text covers only the rows on the page. `App.svelte` restores the scroll position and the focused link on Back and Forward.
 
 Keep job status truthful. Jobs stay on the controller when an operator leaves the page. Show queued, running, failed, cancelled, and finished states with their text labels. Keep errors beside the action or field that needs attention.
 
@@ -121,6 +121,9 @@ In Jobs, the tensor sensitivity result uses a layer-by-tensor table as its heatm
 
 ## Polling and state
 
+- `web/src/lib/feed.ts` follows `GET /api/events`. The state, conversion and scratch loops ask it in each period, and send a request only after a change of their subject. The cursor does not cover all parts of a reply, such as file checks, so they also read each 10 seconds. Without the feed, they read in each period. A hidden tab closes its stream.
+- The snapshot has only the last ended jobs. `brewery.jobs` has each job that the page knows: use it to find a job by ID, after `brewery.want([id])` in an effect. Use `JobHistory` for a list or a picker, with the kinds and the input that it needs, and put `OlderJobs` at its end. Do not write "None" or "Not run" while the history has an error or a read in progress.
+- State the true totals. When a filter covers only the rows that the page has read, say so, and put a plus sign after its count.
 - `web/src/lib/poller.ts` is the only polling loop. It sends one request at a time, stops a request that hangs, backs off after errors, and reads again when the tab becomes visible. Do not write another timer loop.
 - `web/src/lib/store.svelte.ts` keeps the objects that did not change between polls. Do not change the objects in `brewery.state` or `brewery.details`.
 - Do not read a job, host or revision object in an effect: a poll can replace it. Use `keyed(() => id, …)` from `web/src/lib/keyed.svelte.ts` with IDs and states. A component prop such as `id={job.id}` also reads the object, so derive the value in the component first.
@@ -133,7 +136,7 @@ From `web/`, run `npm ci`, `npx playwright install chromium`, and `npm run test:
 
 Run `npm run test:browser` from `web/` to run the standalone browser checks. CI runs these checks after the flow tests with the same Playwright Chromium.
 
-Import `test` and `expect` from `web/tests/flows/fixtures.mjs`. Each test gets a new local mock controller. The browser cannot reach the live controller. Call `controller.load('active-jobs')` to select a scenario, then `await controller.open(page, 'queue')` to open the Jobs view. The default is `live-shaped`, which uses only synthetic data. See `web/tests/flows/mock/scenarios.mjs` for the other scenarios.
+Import `test` and `expect` from `web/tests/flows/fixtures.mjs`. Each test gets a new local mock controller. The browser cannot reach the live controller. Use `controller.seed({ jobs: oldJobs(5000) })` to add older jobs, and `controller.change((data) => …)` to change a record and report it on the change feed. Call `controller.load('active-jobs')` to select a scenario, then `await controller.open(page, 'queue')` to open the Jobs view. The default is `live-shaped`, which uses only synthetic data. See `web/tests/flows/mock/scenarios.mjs` for the other scenarios.
 
 Use `controller.requests('POST', '/api/jobs')` to check the number of requests and their JSON bodies. Use `controller.respond('GET', '/api/state', { status: 503, json: { error: 'Unavailable' } })` to change one response. `load()` clears response overrides but keeps the request log. The mock does not run native tools or jobs.
 
