@@ -11,8 +11,9 @@ use crate::{
 };
 use axum::{
     Extension, Json, Router,
-    extract::{Path, State, rejection::JsonRejection},
+    extract::{Path, Query, State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
@@ -236,14 +237,53 @@ pub fn router() -> Router<Arc<App>> {
         .route("/findings/{id}/replay", post(replay::start))
 }
 
-async fn list(State(app): State<Arc<App>>) -> Result<Json<Vec<Summary>>> {
-    Ok(Json(
-        app.store
-            .lock()
-            .map_err(ApiError::storage)?
-            .findings()
-            .map_err(ApiError::storage)?,
-    ))
+const PAGE_DEFAULT: usize = 100;
+const PAGE_MAX: usize = 200;
+
+/// A page of an append-only list, newest first. The body stays an array. The
+/// `Brewery-Next-Cursor` header names the cursor of the older page.
+#[derive(Deserialize)]
+pub(crate) struct Page {
+    pub(crate) cursor: Option<uuid::Uuid>,
+    limit: Option<usize>,
+}
+
+impl Page {
+    pub(crate) fn limit(&self) -> Result<usize> {
+        match self.limit.unwrap_or(PAGE_DEFAULT) {
+            limit @ 1..=PAGE_MAX => Ok(limit),
+            _ => Err(ApiError::bad("limit must be from 1 to 200")),
+        }
+    }
+
+    /// `rows` holds up to one more than `limit`.
+    pub(crate) fn respond<T: Serialize>(
+        &self,
+        mut rows: Vec<T>,
+        limit: usize,
+        id: impl Fn(&T) -> &str,
+    ) -> Response {
+        let more = rows.len() > limit;
+        rows.truncate(limit);
+        let next = rows
+            .last()
+            .filter(|_| more)
+            .map(|row| [("brewery-next-cursor", id(row).to_owned())]);
+        (next, Json(rows)).into_response()
+    }
+}
+
+async fn list(State(app): State<Arc<App>>, Query(page): Query<Page>) -> Result<Response> {
+    let limit = page.limit()?;
+    let store = app.store.lock().map_err(ApiError::storage)?;
+    let cursor = page.cursor.map(|id| id.to_string());
+    if let Some(cursor) = &cursor {
+        lookup(&store, cursor).map_err(|_| ApiError::bad("unknown cursor"))?;
+    }
+    let rows = store
+        .findings(cursor.as_deref(), limit + 1)
+        .map_err(ApiError::storage)?;
+    Ok(page.respond(rows, limit, |row: &Summary| &row.id))
 }
 
 async fn detail(State(app): State<Arc<App>>, Path(id): Path<String>) -> Result<Json<Finding>> {

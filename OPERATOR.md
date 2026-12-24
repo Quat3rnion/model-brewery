@@ -2851,8 +2851,15 @@ also stop the loop. Cancel stops new requests and tool calls. A tool
 already admitted can finish, and queued jobs continue. Cancel those jobs
 separately when necessary.
 
-The controller keeps the session transcript and tool results in its
-database. Agent shows the most recent 100 sessions. A restart does not
+Each session records its provider, model and limits, the jobs that it
+queued, and the revisions that it or those jobs made. Each tool call in
+the transcript says if it changes state, and each result says if it failed.
+
+The controller keeps all session transcripts and tool results in its
+database. `GET /api/agent/sessions` and `GET /api/findings` return 100
+entries, newest first. `limit` sets 1 to 200. When older entries exist, the
+`Brewery-Next-Cursor` response header has the `cursor` for the next page.
+Agent and Findings show the first page. A restart does not
 resume an interrupted session. The provider key is in a separate
 owner-only file, not the database. Do not serve the controller data
 directory or include private credential files in exports. Provider

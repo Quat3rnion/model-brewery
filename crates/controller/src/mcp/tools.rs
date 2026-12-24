@@ -1,4 +1,4 @@
-use super::page::{MAX_LIMIT, Select};
+use super::page::{MAX_LIMIT, Select, fitting};
 use crate::idempotency;
 use axum::{
     Router,
@@ -211,6 +211,25 @@ const PARTIAL: &[&str] = &[
     "read_quantization_damage",
     "read_tensor_sensitivity",
 ];
+
+const FINDINGS_PAGE: u64 = 20;
+
+/// The controller pages findings with a cursor. Keep what fits one turn and
+/// name the next cursor when the page can have more.
+fn findings_page(result: Value, limit: Option<u64>) -> Value {
+    let Value::Array(mut items) = result else {
+        return json!({"findings":result});
+    };
+    let count = items.len();
+    items.truncate(fitting(items.iter()));
+    let more = items.len() < count || Some(count as u64) == limit;
+    let next = items.last().map(|item| item["id"].clone()).filter(|_| more);
+    let mut page = json!({"findings":items});
+    if let Some(next) = next {
+        page["next_cursor"] = next;
+    }
+    page
+}
 
 const TRACE_VIEWS: &[(&str, &str)] = &[
     ("manifest", "/api/jobs/{id}/trace"),
@@ -514,6 +533,11 @@ impl Server {
         self.catalog.clone()
     }
 
+    /// Whether a call of this tool writes to the workbench.
+    pub(crate) fn changes_state(&self, name: &str) -> bool {
+        self.routes.get(name).is_some_and(|route| !route.read_only)
+    }
+
     /// The argument rules of each `create_job` kind.
     pub(crate) fn job_kinds(&self) -> &BTreeMap<String, Value> {
         &self.job_kinds
@@ -584,6 +608,12 @@ impl Server {
         };
         // External clients have the larger MCP limit and get the whole part.
         let fit = matches!(caller, crate::findings::Caller::Builtin(_));
+        let findings_limit = (name == "list_findings").then(|| {
+            args.entry("limit")
+                .or_insert(json!(FINDINGS_PAGE))
+                .as_u64()
+                .unwrap_or_default()
+        });
         let (path, key, allow_duplicate, body) = route.request(args)?;
         let deadline = Instant::now() + Duration::from_millis(wait_ms);
         let result = loop {
@@ -611,7 +641,7 @@ impl Server {
         };
         let data = match name {
             "get_state" if capabilities_only => compact_capabilities(result),
-            "list_findings" => json!({"findings":result}),
+            "list_findings" => findings_page(result, findings_limit),
             _ => match list {
                 Some(&(_, key)) => select.list(key, result, fit),
                 None => result,

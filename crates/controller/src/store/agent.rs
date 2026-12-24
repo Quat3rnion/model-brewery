@@ -38,11 +38,14 @@ impl Store {
         Ok(())
     }
 
-    pub fn agent_sessions(&self) -> Result<Vec<Summary>> {
+    /// Summaries older than the `cursor` session, newest first.
+    pub fn agent_sessions(&self, cursor: Option<&str>, limit: usize) -> Result<Vec<Summary>> {
         read_list(
             &self.conn,
-            "SELECT json_remove(body,'$.entries') FROM agent_sessions ORDER BY rowid DESC LIMIT 100",
-            [],
+            "SELECT json_remove(body,'$.entries') FROM agent_sessions
+             WHERE ?1 IS NULL OR rowid < (SELECT rowid FROM agent_sessions WHERE id=?1)
+             ORDER BY rowid DESC LIMIT ?2",
+            params![cursor, limit as i64],
         )
     }
 

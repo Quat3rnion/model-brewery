@@ -869,3 +869,105 @@ fn hosted_agent_reads_a_large_library_in_pages() {
     assert_eq!(tail["items"].as_array().unwrap().len(), 1, "{tail}");
     fifth.reply("200 OK", "", finish("openai", "Read."));
 }
+
+#[test]
+fn hosted_sessions_record_changes_failures_own_revisions_jobs_and_limits() {
+    let mut t = Test::new();
+    let source = fixture(&t, &[1., 2., 3., 4., 5., 6.]);
+    let hash = sha(&fs::read(&source).unwrap());
+    t.launch();
+    let parent = model(&t, &source);
+    assert_eq!(
+        t.admin(Some(
+            json!({"action":"set_weight_editor","worker":"existing","revision":0,"enabled":true})
+        ))
+        .0,
+        200
+    );
+    let scratch = |t: &Test| {
+        let (status, row) = t.request(
+            "/api/scratch",
+            "",
+            Some(json!({"parent_id":parent["id"],"parent_sha256":hash})),
+        );
+        assert_eq!(status, 201, "{row}");
+        row
+    };
+    let (status, gguf) = t.request(
+        "/api/models",
+        "",
+        Some(json!({"host":"existing","kind":"gguf","path":"/models/inspect.gguf"})),
+    );
+    assert_eq!(status, 201, "{gguf}");
+    // A revision that the session only reads.
+    let foreign = scratch(&t);
+    let (base, rx) = mock();
+    assert_eq!(put(&t, SETTINGS, provider("openai", &base)).0, 200);
+    assert_eq!(put(&t, KEY, json!({"key":TOKEN})).0, 200);
+    let (status, session) = start(&t, &parent, "record", "Record what you do.");
+    assert_eq!(status, 201, "{session}");
+    let path = format!("{SESSIONS}/{}", session["id"].as_str().unwrap());
+    let calls = [
+        ("get_scratch", json!({"id":foreign["id"]})),
+        (
+            "create_scratch",
+            json!({"parent_id":parent["id"],"parent_sha256":hash,"idempotency_key":"own"}),
+        ),
+        ("get_scratch", json!({"id":"00000000-0000-4000-8000-000000000000"})),
+        (
+            "create_job",
+            json!({"kind":"inspect","input_ids":[gguf["id"]],"idempotency_key":"inspect"}),
+        ),
+    ];
+    for (turn, (name, args)) in calls.iter().enumerate() {
+        next(&rx).reply("200 OK", "", use_tool("openai", turn, name, args.clone()));
+    }
+    next(&rx).reply("200 OK", "", finish("openai", "Done."));
+    let done = terminal(&t, &path);
+    assert_eq!(done["status"], "completed", "{done}");
+    let entries = done["entries"].as_array().unwrap();
+    let of = |kind: &str, field: &str| -> Vec<Value> {
+        entries
+            .iter()
+            .filter(|entry| entry["kind"] == kind)
+            .map(|entry| entry[field].clone())
+            .collect()
+    };
+    assert_eq!(of("tool_call", "changes_state"), [false, true, false, true]);
+    assert_eq!(of("tool_result", "failed"), [false, false, true, false]);
+    let own = &of("tool_result", "result")[1]["id"];
+    assert_eq!(done["scratch_ids"], json!([own]));
+    let job = &of("tool_result", "result")[3]["id"];
+    assert_eq!(done["job_ids"], json!([job]), "{done}");
+    assert_eq!(done["provider"]["kind"], "openai");
+    assert_eq!(done["provider"]["model"], "fixture-tools");
+    assert_eq!(done["provider"]["max_steps"], 12);
+    let (_, list) = t.request(SESSIONS, "", None);
+    assert_eq!(list[0]["job_ids"], done["job_ids"]);
+
+    // Sessions page with a cursor, and the newest comes first.
+    let (status, second) = loop_start(&t, &parent, "second");
+    assert_eq!(status, 201, "{second}");
+    drop(next(&rx));
+    let (_, page) = t.request(&format!("{SESSIONS}?limit=1"), "", None);
+    assert_eq!(page.as_array().unwrap().len(), 1);
+    assert_eq!(page[0]["id"], second["id"]);
+    let (_, older) = t.request(
+        &format!("{SESSIONS}?limit=1&cursor={}", second["id"].as_str().unwrap()),
+        "",
+        None,
+    );
+    assert_eq!(older[0]["id"], session["id"]);
+    assert_eq!(t.request(&format!("{SESSIONS}?limit=0"), "", None).0, 400);
+}
+
+fn loop_start(t: &Test, model: &Value, key: &str) -> (u16, Value) {
+    let until = Instant::now() + Duration::from_secs(4);
+    loop {
+        let reply = start(t, model, key, "Wait for the last tool.");
+        if reply.0 != 409 || Instant::now() >= until {
+            return reply;
+        }
+        sleep(Duration::from_millis(20));
+    }
+}
