@@ -134,6 +134,23 @@ test('a finished job whose result fails to load shows the error, not an empty re
   await expect(result.getByRole('alert')).toHaveCount(0);
 });
 
+test('Job detail shows the start, the end and the run time that the controller reports', async ({ page, controller }) => {
+  const times = [['2026-01-01T10:00:00Z', '2026-01-01T12:05:00Z'], [Date.UTC(2026, 0, 1, 10), Date.UTC(2026, 0, 1, 12, 5)], [null, null]];
+  const rows = times.map(([started_at, finished_at], i) => detail(job(`timed-${i}`, 'verify', { state: 'succeeded', started_at, finished_at }), { text: 'x' }));
+  liveState(controller, () => rows);
+  for (const row of rows) controller.respond('GET', `/api/jobs/${row.id}`, { json: row });
+  const request = page.getByRole('region', { name: 'Request' });
+  for (const id of ['timed-0', 'timed-1']) {
+    await controller.open(page, `jobs/${id}`);
+    await expect(request).toContainText('2 h 5 min');
+    await expect(request.getByText('Started', { exact: true })).toBeVisible();
+    await expect(request.getByText('Finished', { exact: true })).toBeVisible();
+  }
+  await controller.open(page, 'jobs/timed-2');
+  await expect(request.getByText('Created', { exact: true })).toBeVisible();
+  await expect(request.getByText('Started', { exact: true })).toHaveCount(0);
+});
+
 test('a slow job record lands and is not requested again by each poll', async ({ page, controller }) => {
   const row = detail(job('slow-1', 'inspect', { input_ids: ['source-a'], state: 'running', progress: 'Working' }));
   row.events = [{ state: 'running', progress: 'Reading the header', at: row.created_at }];

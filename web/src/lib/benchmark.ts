@@ -4,7 +4,7 @@
 // release qualification, and never treats two runs as comparable because
 // their names match.
 
-import { capability, isTerminal } from './format';
+import { capability, isTerminal, toMillis } from './format';
 import type { Blocker } from './blockers';
 import { referenceInfo, benchmarkLine, isFullSplit, obj, readScore } from './reports';
 import type { EligibilityEntry, Host, JobDetail, JobSummary, NewJob } from './types';
@@ -256,6 +256,7 @@ export interface Scorecard {
 }
 
 const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+const time = (v: unknown): number | null => num(toMillis(v));
 const verbatim = (v: unknown): unknown => (v === undefined ? null : v);
 
 export function buildScorecard(benchJobs: ScorecardPair[], gsmJobs: ScorecardPair[], hosts: Host[], generatedAt: string): Scorecard {
@@ -277,7 +278,7 @@ export function buildScorecard(benchJobs: ScorecardPair[], gsmJobs: ScorecardPai
         job_state: String(j.state),
         job_error: (d?.error ?? j.error) ?? null,
         created_at: num(j.created_at),
-        finished_at: num(d?.finished_at ?? j.finished_at),
+        finished_at: time(d?.finished_at ?? j.finished_at),
         requested: req,
         result_loaded: loaded,
         report: parsed ? (obj(d!.result) as Record<string, unknown>) : null,
@@ -299,7 +300,7 @@ export function buildScorecard(benchJobs: ScorecardPair[], gsmJobs: ScorecardPai
         job_state: String(j.state),
         job_error: (d?.error ?? j.error) ?? null,
         created_at: num(j.created_at),
-        finished_at: num(d?.finished_at ?? j.finished_at),
+        finished_at: time(d?.finished_at ?? j.finished_at),
         input_ids: j.input_ids,
         result_loaded: d !== undefined,
         protocol_id: typeof r?.protocol_id === 'string' ? r.protocol_id : null,

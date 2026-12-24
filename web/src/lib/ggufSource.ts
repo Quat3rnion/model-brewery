@@ -1,4 +1,4 @@
-import { capability, isSafeSource } from './format';
+import { capability, endedAt, isSafeSource } from './format';
 import { ggufTensorsFromResult, type GgufTensor } from './gguf';
 import { plannedMainTensors, publishedGgufPlan } from './publishedGgufPlan';
 import { obj } from './reports';
@@ -23,7 +23,7 @@ const eligible = (source: Model, j: JobSummary) => j.state === 'succeeded' && j.
 /** Fetch only selected-model evidence. Prefer inspect and the first inventory page to larger plans. */
 export function ggufEvidenceIds(source: Model, jobs: readonly JobSummary[]): string[] {
   const rank = (j: JobSummary) => j.kind === 'inspect' ? 0 : inventory(j) ? 1 : 2;
-  const time = (j: JobSummary) => j.finished_at ?? j.updated_at ?? j.created_at ?? 0;
+  const time = (j: JobSummary) => endedAt(j) ?? j.created_at ?? 0;
   return jobs.filter(j => eligible(source, j)).sort((a, b) => rank(a) - rank(b) || time(b) - time(a)).map(j => j.id);
 }
 

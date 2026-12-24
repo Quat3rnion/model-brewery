@@ -3,7 +3,7 @@
   import JobProgress from '../components/JobProgress.svelte';
   import { detailLines, readDetail, summarizeHistory } from '../lib/progress';
   import { brewery } from '../lib/store.svelte';
-  import { formatTime, hostName, isActive, isCancelling, isTerminal, kindLabel, kindTitle, modelLabel, progressText, stateLabel } from '../lib/format';
+  import { formatElapsed, formatTime, hostName, isActive, isCancelling, isTerminal, kindLabel, kindTitle, modelLabel, progressText, stateLabel } from '../lib/format';
   import JobState from '../components/JobState.svelte';
   import CancelButton from '../components/CancelButton.svelte';
   import KeyValues from '../components/KeyValues.svelte';
@@ -29,6 +29,7 @@
 
   const history = $derived(summarizeHistory(detail?.events ?? []));
   const job = $derived(detail && summary ? { ...detail, ...summary, result: detail.result, events: detail.events } : (detail ?? summary));
+  const elapsed = $derived(job ? formatElapsed(job.started_at, job.finished_at) : '');
   const hint = $derived(isTerminal(job?.state) && job?.state !== 'succeeded' ? jobFixHint(job?.error, job?.host) : null);
   const prompt = $derived(job?.prompt_id ? prompts.find((p) => p.id === job.prompt_id) : null);
   const downloadId = $derived(job?.kind === 'hf_download' && job.state === 'succeeded' ? obj(job.result)?.library_model_id : null);
@@ -118,6 +119,7 @@
               {#if job.created_at}<dt>Created</dt><dd>{formatTime(job.created_at)}</dd>{/if}
               {#if job.started_at}<dt>Started</dt><dd>{formatTime(job.started_at)}</dd>{/if}
               {#if job.finished_at}<dt>Finished</dt><dd>{formatTime(job.finished_at)}</dd>{/if}
+              {#if elapsed}<dt>Run time</dt><dd class="num">{elapsed}</dd>{/if}
               {#if job.updated_at}<dt>Updated</dt><dd>{formatTime(job.updated_at)}</dd>{/if}
               {#if job.requested_host === 'auto'}<dt>Requested</dt><dd>Any pool worker</dd>{/if}
             </dl>

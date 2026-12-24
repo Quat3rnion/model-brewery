@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { release } from './lib/release.svelte';
   import { live } from './lib/live.svelte';
   import { onMount } from 'svelte';
   import { brewery } from './lib/store.svelte';
@@ -111,6 +112,18 @@
   </div>
 </header>
 
+{#if release.current}
+  {@const r = release.current}
+  <section class="release" aria-labelledby="release-h" role="status">
+    <h2 id="release-h">The controller accepts no new work</h2>
+    <p class="small break">
+      {#if r.state === 'rollback_failed'}A release update failed, and the controller could not return to the earlier release. An operator must repair it on the controller host.
+      {:else}A release update is in progress. Running jobs continue, and you can cancel them. New requests are refused until the update ends.{/if}
+    </p>
+    <p class="xs muted break">State: {r.label}{#if r.release}{' · '}Release {r.release}{/if}{#if r.message}{' · '}{r.message}{/if}</p>
+  </section>
+{/if}
+
 {#if runningJobs.length || queued}
   <ActiveJob jobs={runningJobs} {queued} />
 {/if}
@@ -174,6 +187,19 @@
   }
   .skip:focus-visible {
     top: var(--s-2);
+  }
+  .release {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s-1);
+    padding: var(--s-3) var(--s-5);
+    background: linear-gradient(var(--warn-bg), var(--warn-bg)), var(--surface);
+    border-bottom: 1px solid var(--warn-line);
+  }
+  @media (max-width: 760px) {
+    .release {
+      padding-inline: var(--s-3);
+    }
   }
   /* Chrome follows the Halogen Dashboard header bar. */
   .top {

@@ -1,4 +1,5 @@
 // Saved job evidence only. This module does not inspect or schedule a model.
+import { endedAt } from './format';
 import { COMPONENT_ROLES, readComponents, type RoleKind } from './components';
 import { obj } from './reports';
 import type { JobDetail, JobSummary, Model } from './types';
@@ -12,7 +13,7 @@ export interface SourceComponentEvidence {
 const digest = (value: unknown) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value) ? value : undefined;
 const list = (value: unknown): unknown[] => Array.isArray(value) ? value : [];
 const order = (a: JobSummary, b: JobSummary) =>
-  (b.finished_at ?? b.updated_at ?? b.created_at ?? 0) - (a.finished_at ?? a.updated_at ?? a.created_at ?? 0);
+  (endedAt(b) ?? b.created_at ?? 0) - (endedAt(a) ?? a.created_at ?? 0);
 
 /** Candidate details to GET. Other HF rows are only candidates; IDs, names and paths do not prove equivalence. */
 export function sourceComponentJobs(source: Model, jobs: readonly JobSummary[], models: readonly Model[] = []): JobSummary[] {
