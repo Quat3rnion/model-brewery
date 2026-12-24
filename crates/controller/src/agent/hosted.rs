@@ -321,8 +321,8 @@ impl Conversation {
         if bytes.len() > MAX_CONTEXT {
             return Err(Failure::Context);
         }
-        let mut auth = HeaderValue::from_str(&auth)
-            .map_err(|_| refused("Set a valid provider API key."))?;
+        let mut auth =
+            HeaderValue::from_str(&auth).map_err(|_| refused("Set a valid provider API key."))?;
         auth.set_sensitive(true);
         let mut request = self
             .client

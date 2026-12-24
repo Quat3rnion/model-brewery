@@ -4,8 +4,8 @@ use crate::{
     idempotency::Replay,
     interventions::trace_plan::Rows,
     store::Store,
-    weight_files,
     web::{ApiError, read_submission},
+    weight_files,
 };
 use axum::{
     Json, Router,
@@ -487,7 +487,10 @@ impl Steering {
 }
 
 fn open_weights(store: &Store, a: &Artifact) -> Result<(Vec<u8>, Header)> {
-    parse_weights(weight_files::read(&weights_file(store, a)?, &a.weights_sha256)?)
+    parse_weights(weight_files::read(
+        &weights_file(store, a)?,
+        &a.weights_sha256,
+    )?)
 }
 
 fn parse_weights(weights: Vec<u8>) -> Result<(Vec<u8>, Header)> {

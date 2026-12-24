@@ -239,7 +239,9 @@ fn sae_weights_live_in_files_that_migrate_verify_and_can_be_removed() {
     let stored = |app: &Fixture| -> usize {
         rusqlite::Connection::open(app.path("state/controller.db"))
             .unwrap()
-            .query_row("SELECT sum(length(weights)) FROM sae_versions", [], |row| row.get(0))
+            .query_row("SELECT sum(length(weights)) FROM sae_versions", [], |row| {
+                row.get(0)
+            })
             .unwrap()
     };
     assert_eq!(stored(&app), 0);
@@ -260,7 +262,10 @@ fn sae_weights_live_in_files_that_migrate_verify_and_can_be_removed() {
     app.launch();
 
     let route = format!("/api/saes/{}/versions/1", id(&artifact));
-    assert_eq!(app.bytes("GET", &format!("{route}/safetensors")), (200, blob.clone()));
+    assert_eq!(
+        app.bytes("GET", &format!("{route}/safetensors")),
+        (200, blob.clone())
+    );
     let mut corrupt = blob.clone();
     *corrupt.last_mut().unwrap() ^= 1;
     fs::write(&file, corrupt).unwrap();
@@ -285,7 +290,10 @@ fn sae_weights_live_in_files_that_migrate_verify_and_can_be_removed() {
         None,
         410,
     );
-    assert!(failed["error"].as_str().unwrap().contains("removed"), "{failed}");
+    assert!(
+        failed["error"].as_str().unwrap().contains("removed"),
+        "{failed}"
+    );
 }
 
 #[test]

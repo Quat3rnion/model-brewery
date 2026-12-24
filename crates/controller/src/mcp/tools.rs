@@ -475,7 +475,9 @@ impl Server {
             };
             let listed = LISTS.iter().any(|&(list, _)| list == name);
             if listed || PARTIAL.contains(&name) {
-                let props = schema["properties"].as_object_mut().expect("tool properties");
+                let props = schema["properties"]
+                    .as_object_mut()
+                    .expect("tool properties");
                 let mut add = |key: &str, rules: Value| {
                     assert!(props.insert(key.into(), rules).is_none(), "{name}: {key}");
                 };
@@ -1010,7 +1012,13 @@ fn kinds(variant: &Value) -> Vec<String> {
     let mut found: Vec<String> = kind["const"]
         .as_str()
         .into_iter()
-        .chain(kind["enum"].as_array().into_iter().flatten().filter_map(Value::as_str))
+        .chain(
+            kind["enum"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str),
+        )
         .map(str::to_owned)
         .collect();
     for part in variant["allOf"].as_array().into_iter().flatten() {

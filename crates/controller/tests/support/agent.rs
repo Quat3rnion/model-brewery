@@ -338,8 +338,12 @@ fn hosted_agent_reuses_mcp_scratch_workflow_without_approval() {
             .collect();
         let names: Vec<_> = declared.iter().map(|tool| tool["name"].clone()).collect();
         assert_eq!(names, ["load_tools", "get_state", "list_models", "get_job"]);
-        let load = declared[0].get("input_schema").unwrap_or(&declared[0]["parameters"]);
-        let loadable = load["properties"]["names"]["items"]["enum"].as_array().unwrap();
+        let load = declared[0]
+            .get("input_schema")
+            .unwrap_or(&declared[0]["parameters"]);
+        let loadable = load["properties"]["names"]["items"]["enum"]
+            .as_array()
+            .unwrap();
         for tool in mcp["result"]["tools"].as_array().unwrap() {
             assert!(loadable.contains(&tool["name"]), "{}", tool["name"]);
         }
@@ -721,7 +725,10 @@ fn hosted_agent_completes_three_steps_inside_the_default_budget_and_strict_schem
         let path = format!("{SESSIONS}/{}", session["id"].as_str().unwrap());
 
         let steps = [
-            ("load_tools", json!({"names":["create_job"], "job_kind":"inspect"})),
+            (
+                "load_tools",
+                json!({"names":["create_job"], "job_kind":"inspect"}),
+            ),
             ("list_models", json!({})),
             ("get_state", json!({"capabilities_only":true})),
         ];
@@ -732,7 +739,10 @@ fn hosted_agent_completes_three_steps_inside_the_default_budget_and_strict_schem
             let tools = request.body["tools"].as_array().unwrap();
             let bytes = serde_json::to_vec(tools).unwrap().len();
             let input = serde_json::to_vec(&request.body).unwrap().len() as u64 / 4;
-            eprintln!("{kind} turn {turn}: {} tools, {bytes} tool bytes, {input} input tokens", tools.len());
+            eprintln!(
+                "{kind} turn {turn}: {} tools, {bytes} tool bytes, {input} input tokens",
+                tools.len()
+            );
             if let Some(reason) = tool_rule_violation(tools) {
                 request.reply("400 Bad Request", "", json!({"error":{"message":reason}}));
                 let failed = terminal(&t, &path);
@@ -741,15 +751,22 @@ fn hosted_agent_completes_three_steps_inside_the_default_budget_and_strict_schem
             assert!(bytes <= 16 * 1024, "tool catalog of {bytes} bytes");
             if turn > 0 {
                 // The loaded tool is declared, in a form the provider accepts.
-                assert!(tools.iter().any(|tool| {
-                    tool.get("function").unwrap_or(tool)["name"] == "create_job"
-                }));
+                assert!(
+                    tools.iter().any(|tool| {
+                        tool.get("function").unwrap_or(tool)["name"] == "create_job"
+                    })
+                );
             }
             // Providers report the repeated tools and system prompt as cached.
             let cached = prefix.min(input);
-            let system = serde_json::to_vec(&request.body.get("system").unwrap_or(&request.body["messages"][0]))
-                .unwrap()
-                .len() as u64;
+            let system = serde_json::to_vec(
+                &request
+                    .body
+                    .get("system")
+                    .unwrap_or(&request.body["messages"][0]),
+            )
+            .unwrap()
+            .len() as u64;
             prefix = (bytes as u64 + system) / 4;
             used += input - cached + cached / 10 + 10;
             let mut reply = match steps.get(turn) {
@@ -795,7 +812,10 @@ fn hosted_agent_shows_bounded_provider_errors_without_the_key() {
             sleep(Duration::from_millis(20));
         };
         next(&rx).reply(status, "", body);
-        let done = terminal(&t, &format!("{SESSIONS}/{}", session["id"].as_str().unwrap()));
+        let done = terminal(
+            &t,
+            &format!("{SESSIONS}/{}", session["id"].as_str().unwrap()),
+        );
         assert_eq!(done["status"], "failed", "{done}");
         done["message"].as_str().unwrap().to_owned()
     };
@@ -807,9 +827,21 @@ fn hosted_agent_shows_bounded_provider_errors_without_the_key() {
     assert!(message.contains("tools.3: unsupported schema"), "{message}");
     assert!(message.len() < 700, "{}", message.len());
     for (key, status, body) in [
-        ("echo", "400 Bad Request", json!({"error":{"message":format!("bad {TOKEN}")}})),
-        ("masked", "401 Unauthorized", json!({"error":{"message":"Incorrect key test-cre***copy"}})),
-        ("partial", "400 Bad Request", json!({"error":{"message":format!("bad {}", &TOKEN[..12])}})),
+        (
+            "echo",
+            "400 Bad Request",
+            json!({"error":{"message":format!("bad {TOKEN}")}}),
+        ),
+        (
+            "masked",
+            "401 Unauthorized",
+            json!({"error":{"message":"Incorrect key test-cre***copy"}}),
+        ),
+        (
+            "partial",
+            "400 Bad Request",
+            json!({"error":{"message":format!("bad {}", &TOKEN[..12])}}),
+        ),
     ] {
         let message = run(key, status, body);
         assert!(!message.contains("test-cre"), "{key}: {message}");
@@ -837,7 +869,11 @@ fn hosted_agent_reads_a_large_library_in_pages() {
     assert_eq!(put(&t, KEY, json!({"key":TOKEN})).0, 200);
     let (status, session) = start(&t, &parent, "pages", "Read the Library.");
     assert_eq!(status, 201, "{session}");
-    next(&rx).reply("200 OK", "", use_tool("openai", 0, "list_models", json!({})));
+    next(&rx).reply(
+        "200 OK",
+        "",
+        use_tool("openai", 0, "list_models", json!({})),
+    );
     let second = next(&rx);
     let page = last_result("openai", &second.body, 0);
     assert!(page.get("error").is_none(), "{page}");
@@ -847,7 +883,12 @@ fn hosted_agent_reads_a_large_library_in_pages() {
     second.reply(
         "200 OK",
         "",
-        use_tool("openai", 1, "list_models", json!({"offset":next_offset,"limit":2})),
+        use_tool(
+            "openai",
+            1,
+            "list_models",
+            json!({"offset":next_offset,"limit":2}),
+        ),
     );
     let third = next(&rx);
     let rest = last_result("openai", &third.body, 1);
@@ -862,7 +903,12 @@ fn hosted_agent_reads_a_large_library_in_pages() {
     fourth.reply(
         "200 OK",
         "",
-        use_tool("openai", 3, "get_state", json!({"pointer":"/models","offset":400})),
+        use_tool(
+            "openai",
+            3,
+            "get_state",
+            json!({"pointer":"/models","offset":400}),
+        ),
     );
     let fifth = next(&rx);
     let tail = last_result("openai", &fifth.body, 3);
@@ -913,7 +959,10 @@ fn hosted_sessions_record_changes_failures_own_revisions_jobs_and_limits() {
             "create_scratch",
             json!({"parent_id":parent["id"],"parent_sha256":hash,"idempotency_key":"own"}),
         ),
-        ("get_scratch", json!({"id":"00000000-0000-4000-8000-000000000000"})),
+        (
+            "get_scratch",
+            json!({"id":"00000000-0000-4000-8000-000000000000"}),
+        ),
         (
             "create_job",
             json!({"kind":"inspect","input_ids":[gguf["id"]],"idempotency_key":"inspect"}),
@@ -953,7 +1002,10 @@ fn hosted_sessions_record_changes_failures_own_revisions_jobs_and_limits() {
     assert_eq!(page.as_array().unwrap().len(), 1);
     assert_eq!(page[0]["id"], second["id"]);
     let (_, older) = t.request(
-        &format!("{SESSIONS}?limit=1&cursor={}", second["id"].as_str().unwrap()),
+        &format!(
+            "{SESSIONS}?limit=1&cursor={}",
+            second["id"].as_str().unwrap()
+        ),
         "",
         None,
     );

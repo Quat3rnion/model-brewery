@@ -26,7 +26,10 @@ fn findings_record_and_replay_mock_circuit_without_rewriting_history() {
         json!({"idempotency_key":"finding-unrecorded","hypothesis":"Unverified.",
             "model_id":model,"model_sha256":"f".repeat(64),"client_id":"finding-test"}),
     );
-    assert_eq!(unrecorded["result"]["structuredContent"]["status"], 409, "{unrecorded}");
+    assert_eq!(
+        unrecorded["result"]["structuredContent"]["status"], 409,
+        "{unrecorded}"
+    );
     let options = json!({
         "model_sha256":original_sha,"clean_prompt":"clean","corrupt_prompt":"corrupt",
         "target_id":4,"contrast_id":5,"layers":[0],"positions":[0],

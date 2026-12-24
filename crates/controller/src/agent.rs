@@ -406,8 +406,7 @@ fn add_job_output(store: &crate::store::Store, info: &mut Summary) -> Result<()>
     }
     // A job that makes a revision gives the revision its own ID.
     for id in &info.job_ids {
-        if !info.scratch_ids.contains(id)
-            && store.scratch(id).map_err(ApiError::storage)?.is_some()
+        if !info.scratch_ids.contains(id) && store.scratch(id).map_err(ApiError::storage)?.is_some()
         {
             info.scratch_ids.push(id.clone());
         }
@@ -620,14 +619,8 @@ async fn run(
 ) -> Result<()> {
     let start = read_session(app, id)?.info;
     let deadline = Instant::now() + Duration::from_secs(provider.timeout_seconds);
-    let mut hosted = hosted::Conversation::new(
-        client,
-        provider,
-        key,
-        &mcp.list(),
-        mcp.job_kinds(),
-        &start,
-    );
+    let mut hosted =
+        hosted::Conversation::new(client, provider, key, &mcp.list(), mcp.job_kinds(), &start);
     let mut calls = 0;
     loop {
         let usage = update(app, id, |row| {
