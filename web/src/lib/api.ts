@@ -12,6 +12,8 @@ export class ApiError extends Error {
     message: string,
     readonly status: number,
     readonly controllerError = false,
+    /** The controller refused the write before any handler saw it: a release is being installed. */
+    readonly draining = false,
   ) {
     super(message);
   }
@@ -19,6 +21,10 @@ export class ApiError extends Error {
 
 /** Length of the response text for a parsed body, so a cache can limit its size. */
 export const bodyChars = new WeakMap<object, number>();
+
+/** Called when the controller refuses a write because it installs a release. */
+export const writeRefused = new Set<() => void>();
+const DRAINING = 'The controller is installing a release and accepts no new work now. It did not accept this request. Send it again after the update ends.';
 
 export type JobReceipt = JobSummary | { id: string; duplicate_of?: true };
 
@@ -63,6 +69,10 @@ async function requestWithStatus<T>(method: string, path: string, body?: unknown
     // with exactly one field. Do not use a proxy's status code as provenance.
     const controllerError = typeof error === 'string' && Object.keys(data as object).length === 1 &&
       response.headers.get('content-type') === 'application/json' && response.headers.get('brewery-error') === '1';
+    if (response.status === 503 && controllerError && method !== 'GET' && /release activation/i.test(error as string)) {
+      for (const notify of writeRefused) notify();
+      throw new ApiError(DRAINING, response.status, true, true);
+    }
     const message = typeof error === 'string' ? error : `Request failed with HTTP ${response.status}.`;
     throw new ApiError(message, response.status, controllerError);
   }
@@ -78,6 +88,7 @@ export const api = {
   state: (signal?: AbortSignal) => request<BrewState>('GET', '/api/state', undefined, signal),
   // Only job detail includes the submission-time prompt_text.
   job: (id: string, signal?: AbortSignal) => request<JobDetail>('GET', `/api/jobs/${encodeURIComponent(id)}`, undefined, signal),
+  releaseActivation: (signal?: AbortSignal) => request<unknown>('GET', '/api/releases/activation', undefined, signal),
   addModel: (model: NewModel) => request<Model>('POST', '/api/models', model),
   lineage: (id: string, candidates: string[], signal?: AbortSignal) => {
     const query = new URLSearchParams(candidates.map((candidate, i) => [`candidate_${i + 1}`, candidate]));
@@ -119,9 +130,9 @@ export const api = {
   weightSpectra: (body: import('./spectra').SpectraRequest, key: string) =>
     request<{ id: string }>('POST', '/api/weight-spectra', body, undefined, { 'Idempotency-Key': key }),
   scratchRevision: (id: string, signal?: AbortSignal) =>
-    request<import('./weightspace').ScratchRevision>('GET', `/api/scratch/${encodeURIComponent(id)}`, undefined, signal),
+    request<unknown>('GET', `/api/scratch/${encodeURIComponent(id)}`, undefined, signal),
   direction: (id: string, version: number, signal?: AbortSignal) =>
-    request<import('./abliteration').DirectionArtifact>('GET', `/api/directions/${encodeURIComponent(id)}/versions/${version}`, undefined, signal),
+    request<unknown>('GET', `/api/directions/${encodeURIComponent(id)}/versions/${version}`, undefined, signal),
   // Built-in agent (W15). The provider API key has its own write-only calls in AgentProviderSettings.
   agentProvider: (signal?: AbortSignal) => request<unknown>('GET', '/api/settings/agent-provider', undefined, signal),
   saveAgentProvider: (body: unknown) => request<unknown>('PUT', '/api/settings/agent-provider', body),
@@ -131,8 +142,14 @@ export const api = {
     request<unknown>('POST', '/api/agent/sessions', body, undefined, { 'Idempotency-Key': key }),
   cancelAgentSession: (id: string) => request<unknown>('POST', `/api/agent/sessions/${encodeURIComponent(id)}/cancel`, {}),
   // Operator only. The agent MCP interface has no route to this action.
-  approveScratch: (id: string, sha256: string, key: string) =>
-    request<unknown>('POST', `/api/admin/scratch/${encodeURIComponent(id)}/approve`, { sha256 }, undefined, { 'Idempotency-Key': key }),
+  approveScratch: (id: string, body: { sha256: string; acknowledge_bundle?: string }, key: string) =>
+    request<unknown>('POST', `/api/admin/scratch/${encodeURIComponent(id)}/approve`, body, undefined, { 'Idempotency-Key': key }),
+  // Operator only: remove the files of published lineage. The record stays.
+  discardScratchFiles: (id: string, body: { sha256: string }, key: string) =>
+    request<unknown>('POST', `/api/admin/scratch/${encodeURIComponent(id)}/discard-files`, body, undefined, { 'Idempotency-Key': key }),
+  // 202 with a job, or 200 with the revision when the controller can finish the checks itself.
+  checkScratch: (id: string, body: { sha256: string; thresholds?: import('./scratch').Thresholds }, key: string) =>
+    request<unknown>('POST', `/api/scratch/${encodeURIComponent(id)}/checks`, body, undefined, { 'Idempotency-Key': key }),
 };
 
 export function errorText(error: unknown): string {
@@ -140,9 +157,9 @@ export function errorText(error: unknown): string {
   return String(error);
 }
 
-/** Only a controller rejection tells us it did not accept the POST. */
+/** Only a controller rejection, or a refusal during a release update, tells us it did not accept the POST. */
 export function rejectedSubmission(error: unknown): boolean {
-  return error instanceof ApiError && error.controllerError && error.status >= 400 && error.status < 500;
+  return error instanceof ApiError && (error.draining || error.controllerError && error.status >= 400 && error.status < 500);
 }
 
 export function submissionError(error: unknown): string {

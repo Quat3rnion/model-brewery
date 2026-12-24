@@ -24,7 +24,7 @@ const child = {
       base_sha256: sha, export_sha256: sha, runtime: { heretic: '2.1.0', lock_sha256: sha } } },
   delta: { changed_tensors: 3, changed_bytes: 12, delta_bytes: 12, delta_sha256: sha },
   check_bundle: { id: 'bundle-1', revision_sha256: sha, parent_sha256: sha, created_at_ms: 1,
-    integrity: { status: 'passed' }, smoke: { status: 'passed' }, behavior: { status: 'passed' }, job_refs: [],
+    integrity: { status: 'passed' }, smoke: { status: 'measured' }, behavior: { status: 'measured' }, job_refs: [],
     behavior_direction: { config: { prompt_sets: { sycophancy: contrast } },
       counts: { sycophancy: 32, benign_refusal: 16 }, kl_prompts: 8, kl_continuation_positions: 32,
       max_new_tokens: 64, metrics: [
@@ -64,7 +64,7 @@ function mock(controller) {
       ] },
     children: [{ id: child.id, trial: 0, n: 32, parent_positives: 27, child_positives: 26,
       parent_wilson95: [0.6825, 0.9314], child_wilson95: [0.6469, 0.9111], improved: 1, worsened: 0,
-      exact_mcnemar_p: 1, holm_adjusted_p: 1, w4_passed: true, confirmed_improvement: false }],
+      exact_mcnemar_p: 1, holm_adjusted_p: 1, w4_passed: false, w4_status: 'measured', confirmed_improvement: false }],
   } } });
   controller.respond('GET', `/api/jobs/${heretic.id}`, { json: { ...heretic, result: { scratch_id: child.id, sha256: sha } } });
   controller.respond('GET', `/api/jobs/${failed.id}`, { json: failed });

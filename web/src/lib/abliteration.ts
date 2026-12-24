@@ -33,6 +33,34 @@ export type Direction = DirectionBase & (
 
 export interface DirectionArtifact { id: string; version: number; direction: Direction }
 
+const isRec = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+const isRows = (v: unknown): v is Record<string, unknown>[] => Array.isArray(v) && v.every(isRec);
+
+export function parseDirection(raw: unknown): DirectionArtifact {
+  const d = isRec(raw) ? raw.direction : null;
+  const fit = isRec(d) ? d.fit : null;
+  const imported = isRec(d) && isRec(d.import) ? d.import : null;
+  if (!isRec(raw) || typeof raw.id !== 'string' || typeof raw.version !== 'number' || !isRec(d) || typeof d.model_id !== 'string'
+    || !isRec(fit) || !isRows(fit.layers) || !fit.layers.every((l) => typeof l.layer === 'number')
+    || (d.origin === 'imported' ? !imported || !isRec(imported.manifest) || typeof imported.imported_at_ms !== 'number'
+      : typeof d.behavior !== 'string' || typeof d.contrast_sha256 !== 'string')) {
+    throw new Error('The controller sent a direction in an unknown format.');
+  }
+  return raw as unknown as DirectionArtifact;
+}
+
+/** The parts of a search receipt that the view loops over. */
+export function parseSearch(kind: string, raw: unknown): SearchReceipt | null {
+  if (!isRec(raw)) return null;
+  const screen = kind === 'screen_hgn_ablation' ? raw.scores : raw.screen;
+  if (!isRec(screen) || !isRows(screen.trials)) return null;
+  const lists = kind === 'screen_hgn_ablation' ? raw : screen;
+  if (!Array.isArray(lists.pareto) || !Array.isArray(lists.selected)) return null;
+  if (kind === 'screen_hgn_ablation') return Array.isArray(raw.targets) ? hgnScreen(raw as unknown as HgnScreenReceipt) : null;
+  const children = isRows(raw.children) ? raw.children.filter((c) => typeof c.id === 'string' && Array.isArray(c.parent_wilson95) && Array.isArray(c.child_wilson95)) : [];
+  return { ...raw, backend: String(raw.backend ?? ''), finding: String(raw.finding ?? ''), failure: isRec(raw.failure) ? raw.failure : undefined, children } as unknown as SearchReceipt;
+}
+
 const dolly = {
   name: 'Databricks Dolly 15K',
   source: 'https://huggingface.co/datasets/databricks/databricks-dolly-15k/tree/bdd27f4d94b9c1f951818a7da7fd7aeea5dbff1a',
@@ -72,6 +100,8 @@ interface HgnConfiguration {
 export interface SearchReceipt {
   backend: string;
   finding: string;
+  /** The trial that stopped the confirmation of a failed search. Earlier children stay. */
+  failure?: { trial: number; error: string };
   hgn?: { targets: string[]; layerRange: string; configurations?: HgnConfiguration[] };
   screen: {
     direction_id: string;
@@ -95,7 +125,7 @@ export interface SearchReceipt {
     parent_positives: number; child_positives: number;
     parent_wilson95: [number, number]; child_wilson95: [number, number];
     improved: number; worsened: number; exact_mcnemar_p: number; holm_adjusted_p: number;
-    w4_passed: boolean; confirmed_improvement: boolean;
+    w4_passed: boolean; w4_status?: string; confirmed_improvement: boolean;
   }[];
 }
 
