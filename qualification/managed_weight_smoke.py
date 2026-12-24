@@ -118,7 +118,10 @@ def run(root, bins, gguf_python, fmt="gguf"):
             return detail
 
         def models():
-            return {m["id"]: m for m in http("state")["models"]}
+            # Availability is probed in the background and is not registration.
+            probe = ("available", "reason", "bytes")
+            return {m["id"]: {k: v for k, v in m.items() if k not in probe}
+                    for m in http("state")["models"]}
 
         def refuse(label, ids, options):
             before = {j["id"] for j in http("state")["jobs"]}
@@ -168,7 +171,8 @@ def run(root, bins, gguf_python, fmt="gguf"):
         # inputs to distinguish split overlap from unrelated helper errors.
         private_log = root / "worker/jobs" / declined["id"] / "engine-stderr.log"
         require("weight helper rejected the job" in private_log.read_text())
-        replay = subprocess.run([root / "python-weight-tune", source, "--source-sha256", digest,
+        tune = json.loads((root / "worker.json").read_text())["engine_env"]["BREWERY_WEIGHT_TUNE"]
+        replay = subprocess.run([tune, source, "--source-sha256", digest,
                                  "--tensor", TENSOR, "--indices", json.dumps(options["indices"]),
                                  "--max-update", "1", "--calibration", inputs/"calibration.json",
                                  "--held-out", inputs/"overlap.json"], capture_output=True,

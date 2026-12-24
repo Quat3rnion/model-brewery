@@ -85,3 +85,4 @@ jobs:
           echo "CADDY=$RUNNER_TEMP/caddy" >> "$GITHUB_ENV"
       - run: python qualification/run_python_tests.py
       - run: bash native/test-cpu.sh
+      - run: bash qualification/conversion-kernel-trace-test.sh

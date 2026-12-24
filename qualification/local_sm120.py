@@ -4,6 +4,7 @@ import argparse
 from contextlib import contextmanager
 import fcntl
 import hashlib
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,7 @@ import stat
 import subprocess
 import sys
 import time
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, ProxyHandler, HTTPRedirectHandler, build_opener
 from uuid import UUID
 
@@ -34,6 +35,7 @@ GIB = 1 << 30
 TERMINAL = ("succeeded", "failed", "cancelled")
 HOLD = 12 * 3600
 RESOURCE_QUEUE = "/home/quaternion/.local/bin/resource-queue"
+ADMISSION = ("local_sm120.py", "release_check.py", "release_source.py", "release_check_shards.sha256")
 PAYLOAD = {"v2": 118_785_840_932, "ht43": 109_716_416_292}
 
 
@@ -163,11 +165,23 @@ def install(run, bins, converter, collector):
             write(dest, path.read_bytes())
         dest.chmod(0o700)
     launcher = run / "bin/admit-converter"
-    script = Path(__file__).resolve()
+    # The worker runs a pinned copy of the admission gate, not the working tree.
+    digests = []
+    for name in ADMISSION:
+        dest = run / "bin" / name
+        data = Path(__file__).with_name(name).read_bytes()
+        if dest.exists():
+            need(dest.read_bytes() == data, f"previously installed admission file differs: {dest}")
+        else:
+            write(dest, data)
+        digests.append(f"{sha(dest)}  {name}\n")
+    write(run / "bin/admission.sha256", "".join(digests).encode())
+    script = run / "bin/local_sm120.py"
     import shlex
     word = shlex.quote
     write(launcher, (
         "#!/bin/sh\n"
+        f'(cd {word(str(run / "bin"))} && sha256sum --check --quiet admission.sha256) || exit 1\n'
         f'exec {word(RESOURCE_QUEUE)} run --resource gpu --flock gpu --holder brewery-local-sm120 '
         f'--wait 300 --max-hold {HOLD} -- '
         f'/usr/bin/python3 -B {word(str(script))} _admitted "$@"\n'
@@ -280,11 +294,24 @@ def record_job(url, run, label, kind, inputs, options, *, seconds=HOLD + 8 * 360
     until = time.monotonic() + seconds
     detail = f"jobs/{ident}"
     previous = None
+    garbled = 0
     try:
         while time.monotonic() < until:
             try:
                 job, raw = request(url, detail)
-            except (OSError, URLError):
+                garbled = 0
+            except HTTPError as error:
+                # The controller does not have this job: waiting cannot help.
+                need(error.code != 404, f"{label}: controller has no job {ident}")
+                time.sleep(2)
+                continue
+            except (OSError, URLError, HTTPException):
+                time.sleep(2)
+                continue
+            except ValueError as error:
+                # One bad body must not cancel a healthy conversion.
+                garbled += 1
+                need(garbled < 5, f"{label}: {garbled} undecodable replies in a row: {error}")
                 time.sleep(2)
                 continue
             msg = (job["state"], job["progress"])
@@ -312,7 +339,7 @@ def record_job(url, run, label, kind, inputs, options, *, seconds=HOLD + 8 * 360
                     time.sleep(1)
                 else:
                     print(f"Cancel pending for {ident}; reopen the same run with cancel", file=sys.stderr)
-        except (OSError, ValueError):
+        except (OSError, ValueError, HTTPException):
             print(f"Contact lost; restart same run and reconcile {ident} (do not reissue POST)", file=sys.stderr)
         raise
 
@@ -378,9 +405,13 @@ def evidence(run, job, source):
         paths.append(artifact)
     for path in paths:
         need(path.resolve() == path and path.is_relative_to(root), "evidence escaped worker directory")
-        if path.is_file():
-            need(path.stat().st_size <= 64 << 20, f"oversized evidence file: {path}")
-            write(dest / path.name, path.read_bytes())
+        need(path.is_file(), f"required evidence file is missing: {path}")
+        need(path.stat().st_size <= 64 << 20, f"oversized evidence file: {path}")
+        write(dest / path.name, path.read_bytes())
+    if job["kind"] == "convert":
+        pins = run / "bin/admission.sha256"
+        need(pins.is_file(), f"admission digests are missing: {pins}")
+        write(dest / pins.name, pins.read_bytes())
 
 
 def stage(url, run, source, action, *, seconds=HOLD + 8 * 3600):

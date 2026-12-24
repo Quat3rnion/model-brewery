@@ -217,7 +217,8 @@ class Smoke:
     def call(self, route, body=None, status=200, key=None):
         headers = {"Content-Type": "application/json"}
         if key:
-            headers["Idempotency-Key"] = key
+            # Each smoke case is a separate submission, also when its body repeats.
+            headers.update({"Idempotency-Key": key, "Brewery-Allow-Duplicate": "1"})
         req = Request(f"{self.url}/api/{route}", None if body is None else json.dumps(body).encode(),
                       headers)
         try:
