@@ -1,5 +1,5 @@
-use sha2::Digest as _;
 use serde_json::json;
+use sha2::Digest as _;
 use std::{
     fs,
     io::Write,
@@ -508,7 +508,10 @@ printf '{"tokens":132,"path":"%s/viz.json"}\n' "$d"
     // Nothing to compare the bytes with: identified, not verified.
     assert_eq!(result["file_verification"]["status"], "identified");
     let mut pinned = input.clone();
-    pinned["sha256"] = json!(format!("{:x}", sha2::Sha256::digest(fs::read(&model).unwrap())));
+    pinned["sha256"] = json!(format!(
+        "{:x}",
+        sha2::Sha256::digest(fs::read(&model).unwrap())
+    ));
     let request =
         json!({"kind":"compare","inputs":[pinned,pinned],"options":{"n":2},"prompt":"prompt"});
     fs::remove_dir_all(root.join("comparison")).unwrap();
@@ -737,7 +740,10 @@ fn convert_checks_disk_space_before_the_converter_starts() {
     let request = json!({"kind":"convert","inputs":[{"path":source,"kind":"hf","host":"test"}]});
     let out = run(root, &request.to_string(), "BREWERY_CONVERTER", &native);
     let error = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success() && error.contains("does not fit"), "{error}");
+    assert!(
+        !out.status.success() && error.contains("does not fit"),
+        "{error}"
+    );
     assert!(!marker.exists());
 }
 

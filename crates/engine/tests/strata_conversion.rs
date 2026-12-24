@@ -17,8 +17,7 @@ fn native() -> PathBuf {
 
 fn python() -> PathBuf {
     // The writer imports NumPy and zstandard. Name an interpreter that has them.
-    std::env::var_os("BREWERY_TEST_PYTHON")
-        .map_or_else(|| "/usr/bin/python3".into(), PathBuf::from)
+    std::env::var_os("BREWERY_TEST_PYTHON").map_or_else(|| "/usr/bin/python3".into(), PathBuf::from)
 }
 
 fn plan(writer: &Path, cwd: &Path) -> Output {
@@ -67,7 +66,8 @@ fn the_pinned_writer_plans_and_a_changed_writer_does_not_start() {
     );
     let result: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(result["plan"]["command"], "plan");
-    let pinned = <sha2::Sha256 as sha2::Digest>::digest(fs::read(native().join("writer.py")).unwrap());
+    let pinned =
+        <sha2::Sha256 as sha2::Digest>::digest(fs::read(native().join("writer.py")).unwrap());
     assert_eq!(result["writer"]["script_sha256"], format!("{pinned:x}"));
 
     let marker = root.path().join("ran");

@@ -129,12 +129,7 @@ pub fn probe() -> Result<Value> {
         log: 1 << 20,
         ..supervise::Limits::new(supervise::HOUR / 4)
     };
-    let output = supervise::capture(
-        trainer()?.arg("--probe"),
-        None,
-        &env::temp_dir(),
-        limits,
-    )?;
+    let output = supervise::capture(trainer()?.arg("--probe"), None, &env::temp_dir(), limits)?;
     let result: Value = brewery_worker::decode_limited(output.stdout.as_slice(), 4096)?;
     ensure!(
         output.status.success() && contract::probe_receipt(&result),
@@ -225,11 +220,7 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
             ..supervise::Limits::new(7 * 24 * supervise::HOUR)
         },
     )?;
-    ensure!(
-        done.status.success(),
-        "QSA trainer failed: {}",
-        done.status
-    );
+    ensure!(done.status.success(), "QSA trainer failed: {}", done.status);
     phase.finish();
     for identity in &identities {
         identity.check()?;

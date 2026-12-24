@@ -373,7 +373,13 @@ fn local_endpoint_fixture_checks_every_protocol_request_and_fails_on_identity_dr
 fn two_degenerate_runs_are_not_within_two_points() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("none.json");
-    std::fs::write(&path, fixture(1319, 1319).to_string().replace("-999999", "no answer")).unwrap();
+    std::fs::write(
+        &path,
+        fixture(1319, 1319)
+            .to_string()
+            .replace("-999999", "no answer"),
+    )
+    .unwrap();
     let out = job(
         dir.path(),
         json!({"kind":"evaluate","inputs":[{"kind":"gsm8k-predictions","path":path},
@@ -383,7 +389,10 @@ fn two_degenerate_runs_are_not_within_two_points() {
     let out: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(out["comparison"]["delta_correct"], 0);
     assert_eq!(out["comparison"]["within_two_percentage_points"], false);
-    assert!(out["comparison"]["degenerate"].as_str().unwrap().contains("unparsed"));
+    assert!(out["comparison"]["degenerate"]
+        .as_str()
+        .unwrap()
+        .contains("unparsed"));
 }
 
 /// Serve `rows` completions; the given connection numbers fail first.
@@ -424,12 +433,15 @@ fn flaky_endpoint(listener: TcpListener, rows: usize, dropped: usize, unavailabl
             continue;
         }
         if connection == unavailable {
-            write!(conn, "HTTP/1.1 503 Busy\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
-                .unwrap();
+            write!(
+                conn,
+                "HTTP/1.1 503 Busy\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+            )
+            .unwrap();
             continue;
         }
-        let reply = json!({"model":"m","choices":[{"text":"#### 1","finish_reason":"stop"}]})
-            .to_string();
+        let reply =
+            json!({"model":"m","choices":[{"text":"#### 1","finish_reason":"stop"}]}).to_string();
         write!(conn, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\nX-Brewery-Source-Sha256: {SOURCE}\r\nX-Brewery-Runtime-Id: r\r\n\r\n{reply}", reply.len()).unwrap();
         served += 1;
     }

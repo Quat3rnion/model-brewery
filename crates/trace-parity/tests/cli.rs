@@ -331,7 +331,11 @@ fn the_result_line_shows_placement_and_full_offload_can_be_required() {
     let gpu = fixture(true);
     let out = compare(Some(&cpu), Some(&gpu), &["--require-full-offload"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(
         stdout.contains("requested_gpu_layers=-1, gpu_matmul_nodes=4, cpu_matmul_nodes=0"),
         "{stdout}"
@@ -374,6 +378,9 @@ fn a_zero_signal_is_not_evidence() {
         }
         let out = compare(Some(&traces[0]), Some(&traces[1]), &[]);
         let stderr = rejected_stderr(out);
-        assert!(stderr.contains(expected) && stderr.contains("zero"), "{stderr}");
+        assert!(
+            stderr.contains(expected) && stderr.contains("zero"),
+            "{stderr}"
+        );
     }
 }

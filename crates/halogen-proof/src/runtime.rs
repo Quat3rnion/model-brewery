@@ -591,10 +591,14 @@ mod tests {
     fn a_long_line_or_a_long_log_does_not_stop_progress() {
         let mut file = tempfile::tempfile().unwrap();
         let (mut offset, mut previous) = (0, 0);
-        let mut count = |file: &std::fs::File| {
-            consume_counts(file, &mut offset, &mut previous, 3).unwrap()
-        };
-        writeln!(file, "brewery-completed:1\n{}\nbrewery-completed:2", "x".repeat(9000)).unwrap();
+        let mut count =
+            |file: &std::fs::File| consume_counts(file, &mut offset, &mut previous, 3).unwrap();
+        writeln!(
+            file,
+            "brewery-completed:1\n{}\nbrewery-completed:2",
+            "x".repeat(9000)
+        )
+        .unwrap();
         assert_eq!(count(&file), Some(2));
         for _ in 0..2000 {
             writeln!(file, "{}", "noise ".repeat(10)).unwrap();

@@ -371,7 +371,9 @@ fn validate_trace(run: &Trace, backend: Backend, options: &Options) -> Result<()
             p.logits.len() == m.vocab && p.layers.len() == m.n_layers,
             || format!("position {i}: logits or layer count does not match model dimensions"),
         )?;
-        require(!zero(&p.logits), || format!("position {i}: logits are all zero"))?;
+        require(!zero(&p.logits), || {
+            format!("position {i}: logits are all zero")
+        })?;
         let (mut attn, mut ffn, mut routed, mut shared) = (false, false, false, false);
         for (j, layer) in p.layers.iter().enumerate() {
             require(layer.layer == j && layer.residual.len() == m.hidden, || {
@@ -379,7 +381,10 @@ fn validate_trace(run: &Trace, backend: Backend, options: &Options) -> Result<()
             })?;
             for (name, row) in [
                 ("residual", Some(layer.residual.as_slice())),
-                ("attn_rms", layer.attn_rms.as_ref().map(std::slice::from_ref)),
+                (
+                    "attn_rms",
+                    layer.attn_rms.as_ref().map(std::slice::from_ref),
+                ),
                 ("ffn_rms", layer.ffn_rms.as_ref().map(std::slice::from_ref)),
                 ("expert_weights", layer.expert_weights.as_deref()),
             ] {

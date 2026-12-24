@@ -1,6 +1,6 @@
 use crate::{
-    check_inputs, finalise, integrity, native_json, native_json_admitted, progress::Progress, read_json, recipe::Recipe,
-    tool, write_json, Job,
+    check_inputs, finalise, integrity, native_json, native_json_admitted, progress::Progress,
+    read_json, recipe::Recipe, tool, write_json, Job,
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
@@ -213,7 +213,14 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         check_recipe_manifest(recipe, output)?;
     }
     if convert {
-        preflight(cwd, &evidence, &cmd, &source.kind, threads, recipe_file.as_ref())?;
+        preflight(
+            cwd,
+            &evidence,
+            &cmd,
+            &source.kind,
+            threads,
+            recipe_file.as_ref(),
+        )?;
     }
     let capture = encoder_activity::Capture::configure(cuda_convert, &mut cmd, &exe, &evidence);
     ids.iter().try_for_each(integrity::Identity::check)?;

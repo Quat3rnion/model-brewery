@@ -290,7 +290,9 @@ impl PublishConfig {
             crate::absolute(path)?;
         }
         ensure!(
-            self.gguf_split_sha256.as_deref().is_none_or(crate::is_digest),
+            self.gguf_split_sha256
+                .as_deref()
+                .is_none_or(crate::is_digest),
             "gguf_split_sha256 must be a lowercase SHA-256"
         );
         ensure!(

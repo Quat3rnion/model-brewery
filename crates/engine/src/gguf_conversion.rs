@@ -2,8 +2,8 @@ pub(crate) mod inventory;
 mod layer_recipe;
 
 use crate::{
-    child_budget, child_threads, converter, finalise, integrity, progress::Progress, supervise, write_json,
-    Job,
+    child_budget, child_threads, converter, finalise, integrity, progress::Progress, supervise,
+    write_json, Job,
 };
 use anyhow::{bail, ensure, Context, Result};
 use brewery_worker::ROCMFPX_REVISION;

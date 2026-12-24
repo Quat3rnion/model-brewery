@@ -1,6 +1,7 @@
 use crate::{
+    bounded,
     gsm8k::{Predictions, Question, MAX_TOKENS},
-    bounded, hash_ok, precision_ok, read, Result,
+    hash_ok, precision_ok, read, Result,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -74,7 +75,9 @@ impl Source {
             || self.model.chars().any(char::is_control)
             || self.precision.as_deref().is_some_and(|p| !precision_ok(p))
             || (self.bf16_attested && (synthetic || self.precision.as_deref() != Some("bf16")))
-            || self.timeout_seconds.is_some_and(|s| !(1..=3600).contains(&s))
+            || self
+                .timeout_seconds
+                .is_some_and(|s| !(1..=3600).contains(&s))
         {
             return Err("invalid baseline endpoint or identity configuration".into());
         }

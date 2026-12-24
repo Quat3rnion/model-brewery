@@ -205,7 +205,8 @@ pub fn compare(
         changed_answers: changed_answer_ids.len(),
         changed_answer_ids,
         delta_correct,
-        within_two_percentage_points: degenerate.is_none() && delta_correct * 100 >= -2 * total as i64,
+        within_two_percentage_points: degenerate.is_none()
+            && delta_correct * 100 >= -2 * total as i64,
     }
 }
 

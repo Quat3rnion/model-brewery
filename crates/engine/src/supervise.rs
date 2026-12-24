@@ -99,7 +99,11 @@ fn members(group: u32) -> Vec<(u32, u64)> {
     let mut others = Vec::new();
     let mut members = Vec::new();
     for entry in entries.flatten() {
-        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
             continue;
         };
         let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
@@ -257,7 +261,10 @@ pub(crate) fn capture(
         file.seek(SeekFrom::Start(0))?;
         let mut bytes = Vec::new();
         file.take(limits.log + 1).read_to_end(&mut bytes)?;
-        ensure!(bytes.len() as u64 <= limits.log, "offline tool exceeded its log limit");
+        ensure!(
+            bytes.len() as u64 <= limits.log,
+            "offline tool exceeded its log limit"
+        );
         Ok(bytes)
     };
     Ok(Captured {
