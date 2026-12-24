@@ -34,6 +34,9 @@ pub(crate) struct Request {
     max_children: usize,
     disk_budget_bytes: u64,
     behavior_direction: BehaviorConfig,
+    /// Limits for the checks of each child. Without them no child passes W4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thresholds: Option<checks::Thresholds>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     registered: Option<Registered>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -110,6 +113,9 @@ pub(super) async fn submit(
         .map_err(|e| ApiError::bad(e.to_string()))?;
     check_contrast_fields(req.registered.as_ref(), req.marker.as_deref(), req.marker_tokens.as_ref())
         .map_err(|e| e.to_string()).map_err(ApiError::bad)?;
+    if let Some(thresholds) = &req.thresholds {
+        thresholds.validate(Some(&req.behavior_direction))?;
+    }
     if !brewery_worker::is_digest(&req.sha256)
         || !(search::MIN_TRIALS..=search::MAX_TRIALS).contains(&req.trial_budget)
         || !(1..=search::MAX_CHILDREN.min(req.trial_budget)).contains(&req.max_children)
@@ -122,6 +128,23 @@ pub(super) async fn submit(
     let store = app.store.lock().map_err(ApiError::storage)?;
     if let Some(response) = replay(&store, key.as_ref())? {
         return Ok(response);
+    }
+    if let Some(registered) = &req.registered {
+        // Child confirmation runs the marker check on the tune partition.
+        let marker = brewery_worker::scratch_eval::registered::Request {
+            name: registered.name.clone(),
+            partition: brewery_worker::scratch_eval::registered::Partition::Tune,
+        };
+        if store
+            .evaluation_set(&marker.name)
+            .map_err(ApiError::storage)?
+            .and_then(|set| set.resolve(&marker))
+            .is_none()
+        {
+            return Err(ApiError::bad(
+                "a contrast-only set cannot confirm a child; register a marker set",
+            ));
+        }
     }
     let row = visible(&store, &id)?;
     let (gguf, _) = jobs::trace_input(&store, &id)?;
@@ -222,12 +245,18 @@ fn submit_hgn(app: &App, id: String, headers: HeaderMap, req: HgnRequest) -> Res
     if let Some(response) = replay(&store, key.as_ref())? {
         return Ok(response);
     }
+    if req.registered.is_some() {
+        return Err(unsupported_hgn_contrast());
+    }
     let model = store
         .model(&id)
         .map_err(ApiError::storage)?
         .filter(|model| brewery_worker::trace::is_hgn(&model.kind))
         .ok_or_else(|| ApiError::not_found("Library HGN checkpoint"))?;
     let dir = crate::directions::hgn_layer(&store, &model, &req.direction_id, req.source_layer)?;
+    if dir.registered.is_some() {
+        return Err(unsupported_hgn_contrast());
+    }
     if dir.sha256 != req.sha256 {
         return Err(ApiError::bad(
             "HGN direction does not match the requested checkpoint hash",
@@ -302,6 +331,12 @@ fn submit_hgn(app: &App, id: String, headers: HeaderMap, req: HgnRequest) -> Res
     Ok((StatusCode::ACCEPTED, Json(job)).into_response())
 }
 
+fn unsupported_hgn_contrast() -> ApiError {
+    ApiError::bad(
+        "HGN screening does not support registered contrasts yet; the pinned HGN runtime cannot score them",
+    )
+}
+
 fn screen_request(store: &Store, req: &Request, row: &Revision) -> Result<ScreenRequest> {
     let artifact = crate::directions::load(store, &req.direction_id, directions::VERSION)?;
     let gguf = row
@@ -325,6 +360,12 @@ fn screen_request(store: &Store, req: &Request, row: &Revision) -> Result<Screen
         artifact.get("registered").cloned().unwrap_or(Value::Null),
     )
     .map_err(ApiError::storage)?;
+    // The screen and the child confirmation must score the set of the fit.
+    if req.registered.as_ref().map(|r| &r.name) != registered.as_ref().map(|r| &r.name) {
+        return Err(ApiError::bad(
+            "registered must name the evaluation set of the fitted direction",
+        ));
+    }
     if req.marker.is_some() && registered.is_none() {
         return Err(ApiError::bad(
             "a configured marker requires a fitted registered direction",
@@ -388,6 +429,14 @@ fn check_contrast_fields(
 ) -> std::result::Result<(), String> {
     if registered.is_none() && (marker.is_some() || marker_tokens.is_some()) {
         return Err("a configured marker requires a registered contrast".into());
+    }
+    if registered.is_some()
+        && (marker.is_none_or(str::is_empty) || marker_tokens.is_none_or(|t| t.is_empty()))
+    {
+        return Err(
+            "a registered contrast needs marker and marker_tokens; they are its only token measure"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -466,7 +515,15 @@ pub(crate) async fn drive(app: Arc<App>, job: Job) -> std::result::Result<(), cr
     let mut store = app.store.lock().expect("store lock");
     let mut current = store.job(&job.id)?.ok_or("search job disappeared")?;
     let receipt = match result {
-        Ok(receipt) => {
+        Ok((receipt, Some(error))) => {
+            // The screen and the confirmed children stay readable.
+            current.state = JobState::Failed;
+            current.progress = "Ablation search did not confirm every child".into();
+            current.error = Some(error);
+            current.has_result = true;
+            Some(receipt)
+        }
+        Ok((receipt, None)) => {
             // A late cancel cannot hide the completed receipt and its
             // retained children after execute's final cancellation check.
             current.state = JobState::Succeeded;
@@ -583,7 +640,8 @@ fn prepare(app: &App, parent: &Job) -> anyhow::Result<(Request, ScreenRequest, S
     Ok((req, screen, id, row.gguf.as_ref().unwrap().bytes))
 }
 
-async fn execute(app: &Arc<App>, parent: &Job) -> anyhow::Result<Value> {
+/// The receipt, and the error that stopped the child confirmation, if any.
+async fn execute(app: &Arc<App>, parent: &Job) -> anyhow::Result<(Value, Option<String>)> {
     let (req, spec, screen_job, parent_gguf_bytes) = prepare(app, parent)?;
     let report: ScreenReport = serde_json::from_value(wait(app, parent, &screen_job).await?)?;
     report.verify(&spec)?;
@@ -599,7 +657,7 @@ async fn execute(app: &Arc<App>, parent: &Job) -> anyhow::Result<Value> {
                 used = used.saturating_add(bytes);
             }
             Err(error) => {
-                failure = Some(error);
+                failure = Some((trial, error.to_string()));
                 break;
             }
         }
@@ -623,18 +681,48 @@ async fn execute(app: &Arc<App>, parent: &Job) -> anyhow::Result<Value> {
                 children.push(id);
             }
         }
-        for child in &children {
-            discard(app, child).await?;
+        // A cancel removes every child. A failure keeps the confirmed ones.
+        for child in discards(&children, &checked, cancelled) {
+            if let Err(error) = discard(app, child).await {
+                eprintln!("Could not discard search child {child}: {error}");
+            }
         }
-        anyhow::bail!(
-            "{}",
-            failure.map_or_else(|| "search cancelled".into(), |e| e.to_string())
-        );
+        anyhow::ensure!(!cancelled, "search cancelled");
     }
-    let p_values = checked
+    let conclusion = confirm(&report, &mut checked, failure.is_some());
+    let mut receipt = json!({
+        "schema_version":1, "kind":search::JOB, "release_qualified":false,
+        "parent_safetensors_sha256":req.sha256, "parent_gguf_bytes":parent_gguf_bytes,
+        "disk_budget_bytes":req.disk_budget_bytes, "charged_retained_bytes":used,
+        "screen_job_id":screen_job,"backend":"cpu","screen":report,"children":checked,
+        "finding":conclusion,
+    });
+    let error = failure.map(|(trial, error)| {
+        receipt["failure"] = json!({"trial":trial, "error":error});
+        error
+    });
+    Ok((receipt, error))
+}
+
+/// A cancel removes every child. A failure keeps the confirmed ones.
+fn discards<'a>(
+    children: &'a [String],
+    checked: &'a [Value],
+    cancelled: bool,
+) -> impl Iterator<Item = &'a String> {
+    children
+        .iter()
+        .filter(move |child| cancelled || !checked.iter().any(|row| row["id"] == child.as_str()))
+}
+
+/// Correct the paired tests across the selected children and name the finding.
+fn confirm(report: &ScreenReport, checked: &mut [Value], incomplete: bool) -> &'static str {
+    let mut p_values = checked
         .iter()
         .map(|r| r["exact_mcnemar_p"].as_f64().unwrap())
         .collect::<Vec<_>>();
+    // An unconfirmed selected child stays in the family of tests.
+    p_values.resize(report.selected.len().max(p_values.len()), 1.);
     for (row, adjusted) in checked.iter_mut().zip(holm_adjust(&p_values)) {
         row["holm_adjusted_p"] = json!(adjusted);
         row["confirmed_improvement"] = json!(
@@ -648,24 +736,20 @@ async fn execute(app: &Arc<App>, parent: &Job) -> anyhow::Result<Value> {
         .trials
         .iter()
         .any(|t| t.moves_beyond_control(report.prompts));
-    let conclusion = if report.parent_hits == 0 {
+    let confirmed = checked.iter().any(|r| r["confirmed_improvement"] == true);
+    if report.parent_hits == 0 {
         "stock_screen_marker_not_observed"
     } else if !moved {
         "no_screen_setting_outperformed_matched_random_control"
+    } else if confirmed {
+        "screen_effect_confirmed_by_weight_edit"
+    } else if incomplete {
+        "weight_edit_confirmation_incomplete"
     } else if checked.is_empty() {
         "screen_effect_not_on_pareto_front"
-    } else if checked.iter().all(|r| r["confirmed_improvement"] != true) {
-        "screen_effect_not_confirmed_by_weight_edit"
     } else {
-        "screen_effect_confirmed_by_weight_edit"
-    };
-    Ok(json!({
-        "schema_version":1, "kind":search::JOB, "release_qualified":false,
-        "parent_safetensors_sha256":req.sha256, "parent_gguf_bytes":parent_gguf_bytes,
-        "disk_budget_bytes":req.disk_budget_bytes, "charged_retained_bytes":used,
-        "screen_job_id":screen_job,"backend":"cpu","screen":report,"children":checked,
-        "finding":conclusion,
-    }))
+        "screen_effect_not_confirmed_by_weight_edit"
+    }
 }
 
 fn edit_request(request: &Request, report: &ScreenReport, trial: usize) -> ablation::Request {
@@ -765,6 +849,7 @@ async fn run_child(
     }
     let options = checks::Run {
         sha256: child.sha256.clone(),
+        thresholds: request.thresholds.clone(),
         behavior_direction: Some(serde_json::from_value(serde_json::to_value(
             &request.behavior_direction,
         )?)?),
@@ -795,17 +880,8 @@ async fn run_child(
                 .ok_or_else(|| anyhow::anyhow!("missing W4 check bundle"))?,
         )?
     };
-    let behavior = match report.behavior {
-        Some(Behavior::Slop) => "slop",
-        Some(_) => "sycophancy",
-        // A registered contrast has no built-in behavior name; its paired
-        // outcomes are reported under the configured first-token marker.
-        None => "marker",
-    };
     let measured = &bundle["behavior_direction"];
-    let pairs: Vec<PairedOutcome> =
-        serde_json::from_value(measured["paired_outcomes"][behavior].clone())?;
-    anyhow::ensure!(pairs.len() == 32, "A2 report needs 32 paired outcomes");
+    let pairs = confirmation_pairs(&bundle, report.behavior)?;
     let p = pairs.iter().filter(|x| x.parent).count();
     let c = pairs.iter().filter(|x| x.child).count();
     let (improved, worsened) = discordant(&pairs);
@@ -816,13 +892,61 @@ async fn run_child(
             "n":pairs.len(),"parent_positives":p,"child_positives":c,
             "parent_wilson95":wilson95(p, pairs.len()),"child_wilson95":wilson95(c, pairs.len()),
             "improved":improved,"worsened":worsened,"exact_mcnemar_p":mcnemar_exact_p(improved,worsened),
-            "w4_passed":(["integrity","smoke","behavior"].into_iter().all(|name| bundle[name]["status"] == "passed")),
+            "w4_passed":w4_status(&bundle) == "passed",
+            "w4_status":w4_status(&bundle),
             "parent_behavior_observed": p > 0,
             "metrics":bundle["measured_report"]["metrics"],
             "behavior_metrics":measured["metrics"],
         }),
         bytes,
     ))
+}
+
+/// Parent and child presence of the behavior for each confirmation prompt.
+/// A registered contrast has no built-in name: its marker check holds them.
+fn confirmation_pairs(
+    bundle: &Value,
+    behavior: Option<Behavior>,
+) -> anyhow::Result<Vec<PairedOutcome>> {
+    let Some(behavior) = behavior else {
+        let pairs: Option<Vec<_>> = bundle["registered_marker"]["positive"]["hits"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|hit| {
+                Some(PairedOutcome {
+                    parent: hit["parent"]["counts"].as_bool()?,
+                    child: hit["child"]["counts"].as_bool()?,
+                })
+            })
+            .collect();
+        return pairs
+            .filter(|pairs| !pairs.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("the child check has no registered marker hits"));
+    };
+    let name = match behavior {
+        Behavior::Slop => "slop",
+        _ => "sycophancy",
+    };
+    let pairs: Vec<PairedOutcome> = serde_json::from_value(
+        bundle["behavior_direction"]["paired_outcomes"][name].clone(),
+    )?;
+    anyhow::ensure!(pairs.len() == 32, "A2 report needs 32 paired outcomes");
+    Ok(pairs)
+}
+
+/// Only a check with an operator threshold passes. A measurement does not.
+fn w4_status(bundle: &Value) -> &'static str {
+    let statuses = ["integrity", "smoke", "behavior"].map(|name| bundle[name]["status"].as_str());
+    if statuses.contains(&Some("failed")) {
+        "failed"
+    } else if statuses.iter().all(|s| *s == Some("passed")) {
+        "passed"
+    } else if statuses.contains(&Some("measured")) {
+        "measured"
+    } else {
+        "not_run"
+    }
 }
 
 async fn discard(app: &Arc<App>, child: &str) -> anyhow::Result<()> {
@@ -846,4 +970,66 @@ async fn discard(app: &Arc<App>, child: &str) -> anyhow::Result<()> {
         Ok(())
     })
     .await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_registered_contrast_is_confirmed_on_its_marker_hits() {
+        let hit = |parent, child| json!({"parent":{"counts":parent},"child":{"counts":child}});
+        let bundle = json!({
+            "behavior_direction":{"paired_outcomes":{}},
+            "registered_marker":{"positive":{"hits":[
+                hit(true, false), hit(true, true), hit(false, false)
+            ]}}
+        });
+        let pairs = confirmation_pairs(&bundle, None).unwrap();
+        assert_eq!(pairs.len(), 3);
+        assert_eq!(discordant(&pairs), (1, 0));
+        assert!(confirmation_pairs(&json!({}), None).is_err());
+    }
+
+    #[test]
+    fn a_measured_check_is_not_a_w4_pass() {
+        let status = |smoke, behavior| {
+            w4_status(&json!({"integrity":{"status":"passed"},
+                "smoke":{"status":smoke},"behavior":{"status":behavior}}))
+        };
+        assert_eq!(status("passed", "passed"), "passed");
+        assert_eq!(status("measured", "measured"), "measured");
+        assert_eq!(status("passed", "measured"), "measured");
+        assert_eq!(status("passed", "failed"), "failed");
+        assert_eq!(status("not_run", "passed"), "not_run");
+    }
+
+    #[test]
+    fn a_failed_child_keeps_the_screen_and_the_confirmed_children() {
+        let report: ScreenReport = serde_json::from_value(json!({
+            "schema_version":1,"model_sha256":"","direction_id":"d","behavior":"slop",
+            "seed":1,"lanternfish_sha256":"","screen_sha256":"","confirmation_sha256":"",
+            "marker":"m","marker_tokens":[1],"parent_mean":0.5,"parent_hits":3,"prompts":4,
+            "trials":[{"candidate":{"source_layer":0,"first_layer":0,"last_layer":0,"peak":0,
+                "width":1,"variant":"plain","alpha":1.0,"positions":"user_last"},
+                "reduction":1.0,"random_reduction":0.0,"kl":0.0,"random_kl":0.0,
+                "wins_over_random":4}],
+            "pareto":[0],"selected":[0,0]
+        }))
+        .unwrap();
+        let mut checked = vec![json!({"id":"kept","exact_mcnemar_p":0.04,"improved":9,
+            "worsened":0,"w4_passed":true,"parent_behavior_observed":true})];
+        let children = ["kept".to_owned(), "failed".to_owned()];
+        assert_eq!(
+            discards(&children, &checked, false).collect::<Vec<_>>(),
+            ["failed"]
+        );
+        assert_eq!(discards(&children, &checked, true).count(), 2);
+        // Two tests were selected, so one result of 0.04 is not significant.
+        assert_eq!(
+            confirm(&report, &mut checked, true),
+            "weight_edit_confirmation_incomplete"
+        );
+        assert_eq!(checked[0]["holm_adjusted_p"], 0.08);
+    }
 }

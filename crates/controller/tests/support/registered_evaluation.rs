@@ -55,6 +55,11 @@ fn registered_evaluation_requires_operator_and_lists_only_metadata() {
     assert_eq!(register(bad, &auth).0, 400);
     assert_eq!(register(data.clone(), &auth).0, 201);
     assert_eq!(register(data, &auth).0, 409);
+    let split = |digit: &str| json!({"sha256":digit.repeat(64),"rows":2});
+    let contrast = json!({"name":"shed","contrast_only":{"tune_sha256":"e".repeat(64),
+        "sources":{"fit_positive":split("1"),"fit_negative":split("2"),
+                   "screen_positive":split("3"),"screen_negative":split("4")}}});
+    assert_eq!(register(contrast, &auth).0, 201);
     let (status, listed) = app.request("GET", "/api/evaluation-sets", None, "");
     assert_eq!(status, 200);
     let listed: Value = serde_json::from_str(&listed).unwrap();
@@ -167,4 +172,36 @@ fn registered_evaluation_requires_operator_and_lists_only_metadata() {
         "",
     );
     assert_eq!(status, 422, "{body}");
+    // Refused at submit, not after the screen or the worker has run.
+    let search = |body: Value| {
+        app.request(
+            "POST",
+            "/api/scratch/00000000-0000-0000-0000-000000000000/search_ablation",
+            Some(body),
+            "",
+        )
+    };
+    let gguf = json!({
+        "sha256":"a".repeat(64), "direction_id":"unused", "assets_id":"unused",
+        "seed":1, "trial_budget":3, "max_children":1, "disk_budget_bytes":1073741824,
+        "behavior_direction":{"prompt_sets":{"slop":"a".repeat(64),
+            "sycophancy":"b".repeat(64),"response_length":"c".repeat(64)}},
+        "registered":{"name":"garden"}, "marker":"I"
+    });
+    let (status, body) = search(gguf.clone());
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("marker_tokens"), "{body}");
+    let (status, body) = search(json!({
+        "sha256":"a".repeat(64), "direction_id":"unused", "source_layer":0, "seed":1,
+        "targets":["residual"], "registered":{"name":"garden"},
+        "marker":"I", "marker_tokens":[40]
+    }));
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("HGN screening does not support registered"), "{body}");
+    let mut contrast = gguf;
+    contrast["registered"] = json!({"name":"shed"});
+    contrast["marker_tokens"] = json!([40]);
+    let (status, body) = search(contrast);
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("contrast-only"), "{body}");
 }

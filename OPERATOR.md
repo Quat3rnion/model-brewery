@@ -2773,6 +2773,13 @@ tests, with Holm correction across the selected children in that search.
 No result is release-qualified. The job does not request publish or
 approve a child.
 
+`confirmed_improvement` needs `w4_passed`, and W4 passes only against your
+limits. Send `thresholds` with the search request to limit `smoke` and
+`behavior` of each child. Without them, `w4_status` is `measured` and no
+child is confirmed. If a later child fails, the job ends as `failed`. It
+keeps the screen report and the earlier children in its result, with
+`failure` naming the trial that stopped it. A cancel removes all children.
+
 Use `plan_experts` with a registered local GGUF and two independent
 `brewery.expert-activations.v1` JSON observations to generate a REAP map.
 The planner needs Python 3 at `/usr/bin/python3` on the controller. It
@@ -3079,9 +3086,26 @@ Do not delete the Library entry if you need to select that parent later.
 | `POST /api/scratch/{id}/gguf` | `{"sha256":"<hash>","assets_id":"<Library assets ID>"}` | Private BF16 conversion job (`202`). |
 | `POST /api/scratch/{id}/checks` | `{"sha256":"<hash>"}` | Worker check job (`202`), or an integrity-only result (`200`). |
 | `GET /api/scratch/{id}/checks` | None | Current check bundle (`200`), or `404` if there is none. |
-| `POST /api/scratch/{id}/discard` | `{}` | Record with state `discarded` (`200`). The controller removes the files and omits the record from the list. Discard unapproved children before their parent. You cannot discard an approved revision. |
+| `POST /api/scratch/{id}/discard` | `{}` | Record with state `discarded` (`200`). The controller removes the files and omits the record from the list. Discard children before their parent. This route refuses an approved revision and its ancestors. |
+| `POST /api/admin/scratch/{id}/discard-files` | `{"sha256":"<hash>"}` | Operator only. Removes the files of an approved revision or of one of its ancestors (`200`). See below. |
 | `POST /api/scratch/{id}/publish-request` | `{"sha256":"<hash>","acknowledge_bundle":"<bundle-id>"}` | Record with state `publish_requested` (`200`). The Library does not change. |
-| `POST /api/admin/scratch/{id}/approve` | `{"sha256":"<hash>"}` | Record with state `approved` and `library_model_id` (`200`). |
+| `POST /api/admin/scratch/{id}/approve` | `{"sha256":"<hash>","acknowledge_bundle":"<bundle-id>"}` (the ID only for a failed check) | Record with state `approved` and `library_model_id` (`200`). |
+
+The controller keeps at most 64 scratch revisions. An approved revision and
+its ancestors do not count. A queued or running job that will add a revision
+counts. When the limit is reached, discard revisions that you do not need.
+
+The files of an approved revision and its ancestors stay on disk until you
+remove them with `discard-files`. The record stays readable, with state
+`discarded` and `files_discarded_at_ms`. You cannot edit or check it again.
+The Library entry of an approved revision uses the same file. It stays in the
+Library without its file; delete the entry if you do not need it. The call
+returns `409` while a queued or running job reads the files.
+
+At startup the controller removes each directory in the scratch root that no
+listed revision, queued or running job, or Library entry owns. A stopped
+controller or a failed removal can leave such a directory. The log names each
+removed directory.
 
 Send an `Idempotency-Key` with each POST. If the response does not arrive,
 send the same request with the same key. A matching retry returns the current
@@ -3292,10 +3316,18 @@ and sizes. Pass `"registered":{"name":"<set-name>"}` (name only) to
 the tune partition. The controller fills the digest from its own store, so
 the `final_gate` digest never reaches a fitting request. A registered
 `search_ablation` also takes the configured first-token `marker` and optional
-`marker_tokens`. For a GGUF pair, add
+`marker_tokens`. A registered GGUF search needs both, needs a marker set (a
+contrast-only set cannot confirm a child), and must name the set of the fitted
+direction. HGN search does not support registered contrasts yet: the pinned
+HGN runtime cannot score them, so the submit returns `400`. For a GGUF pair, add
 `"registered_marker":{"name":"<set-name>","partition":"tune"}` to `run_checks`.
 Use `final_gate` only once you select the candidate. Compiled-program and HGN
 checks do not accept this option.
+
+The check report names the code that computed it: `script_sha256`,
+`interpreter_sha256` and, with a marker check, `registered_script_sha256`. The
+controller refuses a report without the first two, and the worker refuses a
+report with no metrics.
 
 The first class whose case-insensitive prefix or substring matches wins. Put
 exclusion classes before classes that count when they could both match. The
@@ -3621,10 +3653,35 @@ you run it again.
 
 ### Review and approve
 
-Review `check_bundle` for the exact `sha256`. If smoke or behavior did not
-pass, put the current bundle `id` in `acknowledge_bundle` to confirm that you
-reviewed the incomplete results. A new check replaces the bundle and clears
-its acknowledgement. The controller checks the file hash again before it
+Review `check_bundle` for the exact `sha256`. Smoke and behavior have these
+states:
+
+| Status | Meaning |
+| --- | --- |
+| `measured` | A report exists and you set no limit for this check. It is not a pass. Read `measured_report.metrics` and `behavior_direction.metrics` (parent and child values). |
+| `passed` | Each of your limits holds. |
+| `failed` | A limit does not hold, or the metric was not measured. `reason` gives the parent and child values. |
+| `not_run` | No report exists. |
+
+To set limits, add `thresholds` to the check request:
+
+```json
+{"sha256":"<hash>","thresholds":{
+  "smoke":[{"metric":"perplexity","max_increase":5}],
+  "behavior":[{"metric":"counterfact_locality_probability","max_decrease":0.02}]
+}}
+```
+
+Each limit names one metric and at least one of `min`, `max` (bounds on the
+child value), `max_increase` and `max_decrease` (bounds on the change from the
+parent). The controller applies the limits. It needs both private GGUF files.
+HGN and compiled-program checks do not accept limits. Bundles made before
+limits existed read back as `measured`.
+
+If smoke or behavior is `failed` or `not_run`, put the current bundle `id` in
+`acknowledge_bundle` of the publish request. If one is `failed`, the operator
+must also send `acknowledge_bundle` with the approve request. A new check
+replaces the bundle and clears its acknowledgement. The controller checks the file hash again before it
 accepts the publish request. You cannot change the bundle after the request.
 Discard and recreate a pending scratch revision if it has no bundle.
 

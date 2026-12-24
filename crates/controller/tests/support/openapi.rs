@@ -210,6 +210,11 @@ fn contract_covers_the_controller_operations_and_resolves_local_refs() {
             "requestScratchPublish",
         ),
         ("post", "/api/admin/scratch/{id}/approve", "approveScratch"),
+        (
+            "post",
+            "/api/admin/scratch/{id}/discard-files",
+            "discardScratchFiles",
+        ),
         ("post", "/api/prompts", "createPrompt"),
         ("put", "/api/prompts/{id}", "updatePrompt"),
         ("delete", "/api/prompts/{id}", "deletePrompt"),
