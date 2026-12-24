@@ -240,6 +240,13 @@ fn gguf_workflow_accepts_direct_default_and_rejects_private_options() {
         .unwrap();
     assert_eq!(model["kind"], "gguf");
     assert!(model["path"].as_str().unwrap().ends_with("/converted.gguf"));
+    assert_eq!(
+        model["name"],
+        format!(
+            "Converted GGUF Q4_K_M ({})",
+            done["job_ids"]["convert"].as_str().unwrap()
+        )
+    );
     assert_eq!(model["sha256"], "b".repeat(64));
     assert_eq!(model["bytes"], 9);
     assert_eq!(model["job_id"], done["job_ids"]["convert"]);
