@@ -1406,6 +1406,7 @@ worker environment applies to jobs that run on that worker.
 | Variable | Used by | Meaning |
 | --- | --- | --- |
 | `BREWERY_LISTEN` | controller | Listen address. Default `127.0.0.1:4141`. |
+| `BREWERY_DISPATCH_TIMEOUT_SECS` | controller | How long a launch, such as the relay of a large input, can go without progress before the controller stops it. Default `21600` (six hours). A launch that advances has no total limit. |
 | `BREWERY_DATA` | controller | Absolute path of the controller state directory. |
 | `BREWERY_WEB_DIST` | controller | Built web page. Default `web/dist`. |
 | `BREWERY_DISPATCH` | controller | Path of `brewery-dispatch`. Default: the one on `PATH`. |
