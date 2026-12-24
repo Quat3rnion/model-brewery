@@ -256,6 +256,10 @@ async fn create(State(app): State<Shared>, payload: Payload) -> Result<(StatusCo
     let mut next = state.clone();
     next.rows.insert(id, row.clone());
     ssh.commit(&mut state, next).map_err(ApiError::storage)?;
+    drop(state);
+    store
+        .record_hosts_changed(&row.id)
+        .map_err(ApiError::storage)?;
     Ok((StatusCode::CREATED, Json(row.view())))
 }
 
@@ -300,6 +304,10 @@ async fn update(
     let mut next = state.clone();
     next.rows.insert(id, row.clone());
     ssh.commit(&mut state, next).map_err(ApiError::storage)?;
+    drop(state);
+    store
+        .record_hosts_changed(&row.id)
+        .map_err(ApiError::storage)?;
     Ok(Json(row.view()))
 }
 
@@ -319,6 +327,9 @@ async fn remove(
     next.rows.remove(&id);
     next.retired.insert(id.to_ascii_lowercase());
     ssh.commit(&mut state, next).map_err(ApiError::storage)?;
+    ssh.remove_retired_files(&state.retired);
+    drop(state);
+    store.record_hosts_changed(&id).map_err(ApiError::storage)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -425,5 +436,9 @@ async fn action(
     let mut next = state.clone();
     next.rows.insert(id, row.clone());
     ssh.commit(&mut state, next).map_err(ApiError::storage)?;
+    drop(state);
+    store
+        .record_hosts_changed(&row.id)
+        .map_err(ApiError::storage)?;
     Ok(Json(row.view()))
 }

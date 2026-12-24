@@ -241,6 +241,7 @@ async fn confirm(
         record_audit(&tx, &audit, "applied")?;
         tx.commit().map_err(ApiError::storage)?;
     }
+    app.hosts_changed(&request.worker);
     admin.view(&app).await.map(Json).map_err(ApiError::storage)
 }
 

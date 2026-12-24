@@ -120,10 +120,28 @@ def ready(port, id_, timeout, *, exe=None, unit=None):
     raise RuntimeError(f"Timed out waiting for {wanted}.") from error
 
 
+def history(port, path, key):
+    rows, query = [], "?limit=200"
+    while True:
+        page = request(port, path + query)
+        rows += page[key]
+        if page["next_cursor"] is None:
+            return rows
+        query = f"?limit=200&cursor={page['next_cursor']}"
+
+
 def snapshot(port, directory, label):
-    for path, name in (("/api/state", "state"), ("/api/settings", "settings"),
-                       ("/api/conversions", "conversions")):
-        save(directory / f"{name}.{label}.json", request(port, path))
+    state = request(port, "/api/state")
+    # A release with a paged history keeps only the last ended rows in the
+    # state and the conversion list. An older release returns all of them.
+    paged = "ended_jobs_total" in state
+    if paged:
+        state["jobs"] = history(port, "/api/jobs", "jobs")
+    save(directory / f"state.{label}.json", state)
+    save(directory / f"settings.{label}.json", request(port, "/api/settings"))
+    save(directory / f"conversions.{label}.json",
+         history(port, "/api/conversions/history", "conversions") if paged
+         else request(port, "/api/conversions"))
     tools = request(port, "/mcp", b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}')
     names = {tool["name"] for tool in tools["result"]["tools"]}
     require({"get_state", "get_release_activation", "create_job", "create_conversion"} <= names,

@@ -3012,7 +3012,10 @@ to 4 MiB from the controller and 8 MiB for the whole MCP response. Use a
 smaller trace slice or read the [controller API](api/openapi.json) directly
 if a result is too large.
 
-`list_models`, `list_conversions`, `list_profiles`, `list_saes`,
+`list_jobs` and `list_conversions` read the whole history, newest first. They
+take the filters of `GET /api/jobs` and `GET /api/conversions/history`,
+`cursor`, and `limit` (default 20).
+`list_models`, `list_profiles`, `list_saes`,
 `list_scratch` and `list_interventions` take `offset` and `limit` (1 to 200,
 default 50). A page is at most about 48 KiB. When more items remain, the
 result has `total` and `next_offset`. Reads such as `get_job`, `get_state`
@@ -3178,6 +3181,47 @@ A result older than 30 seconds stays visible while a new check runs, and
 The check does not hash or read model data. A reported `sha256` comes from
 a verified output receipt, not from the file check.
 
+**Change feed.** `GET /api/events` sends these kinds: `job.created`,
+`job.updated`, `model.created`, `model.updated`, `model.deleted`,
+`prompt.created`, `prompt.updated`, `prompt.deleted`, `conversion.created`,
+`conversion.updated`, `scratch.created`, `scratch.updated`, `finding.created`,
+`finding.updated` and `hosts.changed`. Each one has `entity_id`. Job,
+conversion and scratch kinds also have `state`.
+
+`hosts.changed` means: read `hosts`, `capabilities` and `eligibility` again.
+Its `entity_id` is a worker ID, or `*` for several or all workers. The
+controller sends it after administration actions, SSH host and model
+directory changes, settings and Hugging Face token changes, finished runtime
+probes and a restart.
+
+The `event_cursor` does not cover these items. Read them again on a timer or
+when you open the view:
+
+- `models[].available`, `bytes` and `reason`. Only a state read starts the
+  file checks.
+- Changes to worker configuration files that are made outside the controller.
+- Profiles, interventions, SAEs, crosscoders, direction annotations, agent
+  sessions and release activation.
+
+**History.** `GET /api/state` holds all queued and running jobs and the 200
+ended jobs that finished last. `ended_jobs_total` counts all ended jobs.
+`GET /api/conversions` has the same limit for workflows. The controller does
+not delete history by age or count. Read older rows with these routes:
+
+- `GET /api/jobs` returns `{jobs, next_cursor, ended_jobs_total}`, newest
+  first. Filters: `state` (a job state, `active` or `ended`), `kind`, `host`,
+  `prefix` (start of the job ID), and `input_id` together with `kind`.
+- `GET /api/conversions/history` returns
+  `{conversions, next_cursor, ended_conversions_total}`. Filters: `state`,
+  `format`, `host` and `prefix`.
+
+`limit` is 1 to 200 (default 50). To get the next page, send `next_cursor` as
+`cursor` with the same filters. `next_cursor` is null on the last page. The CLI
+commands are `tools/brewery-agent jobs` and `tools/brewery-agent conversions`.
+
+The controller sends JSON replies with `Content-Encoding: gzip` when the
+client accepts it. It never compresses `GET /api/events`.
+
 `GET /api/jobs/{id}` returns `prompt_text`, the text sent to the worker at
 submission. Later edits to a saved prompt do not change this text.
 
@@ -3236,8 +3280,9 @@ string field named `error`.
 Settings and administration routes are in
 [Web settings and administration](#web-settings-and-administration).
 
-Other routes: `GET /api/jobs/{id}`, `POST /api/jobs/{id}/cancel`,
-`GET /api/conversions`, `GET /api/conversions/{id}`,
+Other routes: `GET /api/jobs`, `GET /api/jobs/{id}`,
+`POST /api/jobs/{id}/cancel`, `GET /api/conversions`,
+`GET /api/conversions/history`, `GET /api/conversions/{id}`,
 `POST /api/conversions/{id}/cancel`, and `DELETE /api/models/{id}`. Errors
 use `{"error": "..."}`.
 

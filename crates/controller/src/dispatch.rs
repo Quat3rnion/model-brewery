@@ -1,5 +1,5 @@
 use crate::{
-    App, Error, backend_hf,
+    App, Error, backend_hf, blocking,
     domain::{
         Envelope, GGUF_QUALITY_READY, Host, INDEXED_GGUF_GENERATE, INDEXED_GGUF_QUALITY_READY,
         INDEXED_HF_GENERATE, Job, ProgressDetail, State, candidates,
@@ -12,7 +12,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
 };
 use tokio::{
@@ -21,6 +21,11 @@ use tokio::{
     task::JoinSet,
     time::{Instant, sleep, timeout},
 };
+
+/// The latest progress and detail of each job that has a sample to write.
+pub(crate) type Batch = BTreeMap<String, (Option<String>, Option<ProgressDetail>)>;
+/// Samples wait here for the next turn of the dispatcher loop.
+pub(crate) type Samples = Mutex<Batch>;
 
 // Each relaunch resumes staging. Without any staging advance, this many
 // launches that never reach a running worker job show that none will.
@@ -66,7 +71,11 @@ enum ProbeState {
 pub(crate) type EditorReadiness = [Readiness; 2];
 type ProbeResult = Arc<Mutex<ProbeState>>;
 #[derive(Default)]
-pub(crate) struct HfProbes(Mutex<BTreeMap<(String, Option<uuid::Uuid>), ProbeResult>>);
+pub(crate) struct HfProbes(
+    Mutex<BTreeMap<(String, Option<uuid::Uuid>), ProbeResult>>,
+    // Completed probes, so that the dispatcher loop can report them.
+    Arc<std::sync::atomic::AtomicU64>,
+);
 
 fn describe_readiness(host: &mut Host, capability: &str, result: &Readiness) {
     host.capabilities.insert(capability.into(), result.is_ok());
@@ -383,6 +392,7 @@ impl Dispatcher {
         }
         let dispatch = self.command.clone();
         let deadline = self.hf_probe_timeout;
+        let completed = self.hf_probes.1.clone();
         tokio::spawn(async move {
             let ready = match config {
                 Ok(config) => {
@@ -391,6 +401,7 @@ impl Dispatcher {
                 Err(()) => Err(OFFLINE_PROBE_FAILED.into()),
             };
             *result.lock().expect("HF probe result lock") = ProbeState::Complete(ready);
+            completed.fetch_add(1, Ordering::Release);
         });
     }
 
@@ -445,7 +456,13 @@ impl Dispatcher {
             });
         }
         let duration = if envelope.is_some() {
-            self.launch_timeout
+            // `drive` ends a launch that stops making progress. Cleanup has no
+            // progress samples, so it keeps a total limit.
+            if action == "cleanup" {
+                self.launch_timeout
+            } else {
+                Duration::MAX
+            }
         } else {
             SHORT_RPC
         };
@@ -621,9 +638,11 @@ impl Dispatcher {
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .process_group(0)
             .kill_on_drop(true)
             .spawn()
             .map_err(not_sent)?;
+        let mut group = Group(child.id().unwrap_or(0));
         let mut stdin = child.stdin.take();
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
@@ -644,13 +663,15 @@ impl Dispatcher {
             tokio::try_join!(
                 write,
                 read_limited(stdout, limit),
-                read_limited(stderr, 1024 * 1024),
+                read_tail(stderr, 64 * 1024),
                 child.wait()
             )
         };
         let (_, stdout, stderr, status) = timeout(duration, io)
             .await
             .map_err(|_| format!("{action} timed out"))??;
+        // Reaped: the group ID can now belong to another process.
+        group.0 = 0;
         if !status.success() {
             let refused = status.code() == Some(2);
             let fail = |text: String| -> Error {
@@ -698,10 +719,13 @@ async fn offline_probe(
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .process_group(0)
             .kill_on_drop(true)
             .spawn()?;
+        let mut group = Group(child.id().unwrap_or(0));
         let stdout = child.stdout.take().expect("piped stdout");
         let (bytes, status) = tokio::try_join!(read_limited(stdout, 4096), child.wait())?;
+        group.0 = 0;
         Ok::<_, std::io::Error>(
             status
                 .success()
@@ -780,6 +804,33 @@ fn validate_offline_receipt(reply: &Value, kind: &str) -> Readiness {
     Ok(version.to_owned())
 }
 
+/// The process group of a dispatcher child. A drop before the child is reaped
+/// (a timeout, a cancel or an output limit) also kills what it started, such as
+/// `ssh`. A local worker starts its own session and is not a member.
+struct Group(u32);
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        brewery_worker::supervised::signal_group(self.0, libc::SIGKILL);
+    }
+}
+
+/// Read a pipe to its end and keep its last `max` bytes.
+async fn read_tail(mut pipe: impl AsyncRead + Unpin, max: usize) -> std::io::Result<Vec<u8>> {
+    let mut tail = Vec::new();
+    let mut chunk = [0; 8192];
+    loop {
+        let read = pipe.read(&mut chunk).await?;
+        if read == 0 {
+            return Ok(tail);
+        }
+        tail.extend_from_slice(&chunk[..read]);
+        if tail.len() > max {
+            tail.drain(..tail.len() - max);
+        }
+    }
+}
+
 pub(crate) async fn read_limited(
     pipe: impl AsyncRead + Unpin,
     max: usize,
@@ -797,8 +848,7 @@ pub(crate) async fn read_limited(
 pub async fn run(app: Arc<App>, dispatch: Arc<Dispatcher>) -> Result<(), Error> {
     let mut jobs = JoinSet::new();
     let mut searches = JoinSet::new();
-    let recovered = {
-        let mut store = app.store.lock().expect("store lock");
+    let recovered = app.with_store(|store| -> Result<_, Error> {
         let mut running = store.by_state(State::Running)?;
         for job in &mut running {
             if job.kind == brewery_worker::ablation_search::JOB {
@@ -810,7 +860,13 @@ pub async fn run(app: Arc<App>, dispatch: Arc<Dispatcher>) -> Result<(), Error> 
                     .as_ref()
                     .and_then(|lane| lane.config_for(&job.kind))
                     .is_none())
-                || (job.local_edit && dispatch.local_edit.get(&job.host).is_none())
+                || (job.local_edit
+                    && !dispatch.local_edit.get(&job.host).is_some_and(|lane| {
+                        // Without its grant config the job cannot have started.
+                        job.scratch_job
+                            || job.directory_revision.is_none()
+                            || lane.job_config(&job.id).is_file()
+                    }))
             {
                 job.state = if job.cancel_requested {
                     State::Cancelled
@@ -831,20 +887,27 @@ pub async fn run(app: Arc<App>, dispatch: Arc<Dispatcher>) -> Result<(), Error> 
         running.retain(|job| {
             job.state == State::Running && job.kind != brewery_worker::ablation_search::JOB
         });
-        running
-    };
+        Ok(running)
+    })?;
     for job in recovered {
         let (app, dispatch) = (app.clone(), dispatch.clone());
         jobs.spawn(async move { run_job(&app, &dispatch, job, true).await });
     }
+    let mut probed = 0;
     loop {
+        let completed = dispatch.hf_probes.1.load(Ordering::Acquire);
+        if completed != probed {
+            probed = completed;
+            app.hosts_changed("*");
+        }
         if searches.is_empty()
-            && let Some(job) = crate::scratch::ablation_search::allocate(&app)?
+            && let Some(job) = blocking(|| crate::scratch::ablation_search::allocate(&app))?
         {
             let app = app.clone();
             searches.spawn(async move { crate::scratch::ablation_search::drive(app, job).await });
         }
-        for job in allocate(&app)? {
+        flush_samples(&app)?;
+        for job in blocking(|| allocate(&app))? {
             let (app, dispatch) = (app.clone(), dispatch.clone());
             jobs.spawn(async move { run_job(&app, &dispatch, job, false).await });
         }
@@ -863,7 +926,7 @@ async fn run_job(
     job: Job,
     recovered: bool,
 ) -> Result<(), Error> {
-    match drive(app, dispatch, &job, recovered).await {
+    let done = match drive(app, dispatch, &job, recovered).await {
         Err(error) if !store_fatal(&*error) => update(
             app,
             &job,
@@ -873,7 +936,11 @@ async fn run_job(
             None,
         ),
         done => done,
+    };
+    if job.local_edit && done.is_ok() {
+        app.read_store(|store| app.local_edit.forget_job(store, &job.id, false));
     }
+    done
 }
 
 fn fail_queued(
@@ -896,7 +963,39 @@ fn resumed(hosts: &[Host]) -> Vec<Host> {
     hosts
 }
 
+/// The source grants that a new local edit must find in its own config.
+type Snapshot = (String, Vec<brewery_worker::source_grants::SourceGrant>);
+
 fn allocate(app: &App) -> Result<Vec<Job>, Error> {
+    let (mut launch, snapshots) = allocate_locked(app)?;
+    // The config files need fsyncs, so write them without the store lock. The
+    // job is already `running`, and nothing launches it before this returns.
+    for (id, grants) in snapshots {
+        let Some(index) = launch.iter().position(|job| job.id == id) else {
+            continue;
+        };
+        let job = &launch[index];
+        let written = app.local_edit.get(&job.host).is_some_and(|lane| {
+            lane.snapshot(&job.host, &job.id, &grants, &app.local_edit.protected)
+                .is_ok()
+        });
+        if !written {
+            let job = launch.remove(index);
+            update(
+                app,
+                &job,
+                State::Failed,
+                "Cannot pin model directory access for this job",
+                None,
+                None,
+            )?;
+        }
+    }
+    Ok(launch)
+}
+
+fn allocate_locked(app: &App) -> Result<(Vec<Job>, Vec<Snapshot>), Error> {
+    let mut snapshots = Vec::new();
     let mut store = app.store.lock().expect("store lock");
     let hosts = app.effective_hosts()?;
     store.advance_conversions()?;
@@ -916,7 +1015,7 @@ fn allocate(app: &App) -> Result<Vec<Job>, Error> {
                 .iter()
                 .any(|host| host.id == job.host && host.quantization_pool)
     }) {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), snapshots));
     }
     let mut launch = Vec::new();
     for mut job in store.by_state(State::Queued)? {
@@ -1018,6 +1117,7 @@ fn allocate(app: &App) -> Result<Vec<Job>, Error> {
             continue;
         };
         job.host = host.id.clone();
+        let mut grants = None;
         if job.local_edit && !job.scratch_job {
             let access = match app.editor_grants(&job, &envelope) {
                 Ok(access) => access,
@@ -1037,24 +1137,11 @@ fn allocate(app: &App) -> Result<Vec<Job>, Error> {
                 continue;
             };
             if access.revision.is_some() {
-                let Some(lane) = app.local_edit.get(&job.host) else {
+                if app.local_edit.get(&job.host).is_none() {
                     fail_queued(&mut store, &mut job, "Local editor is unavailable", "local editor unavailable")?;
                     continue;
-                };
-                if lane
-                    .snapshot(
-                        &job.host,
-                        &job.id,
-                        &access.grants,
-                        &app.local_edit.protected,
-                    )
-                    .is_err()
-                {
-                    job.state = State::Failed;
-                    job.progress = "Cannot pin model directory access for this job".into();
-                    store.update(&mut job, None)?;
-                    continue;
                 }
+                grants = Some(access.grants);
             }
         }
         job.pool_slot = pool_slot;
@@ -1071,12 +1158,15 @@ fn allocate(app: &App) -> Result<Vec<Job>, Error> {
         job.progress = "Dispatching to worker".into();
         store.update(&mut job, None)?;
         busy.entry(job.host.clone()).or_default().insert(slot);
+        if let Some(grants) = grants {
+            snapshots.push((job.id.clone(), grants));
+        }
         launch.push(job);
         if !pool_slot {
             break;
         }
     }
-    Ok(launch)
+    Ok((launch, snapshots))
 }
 
 async fn drive(
@@ -1085,14 +1175,14 @@ async fn drive(
     job: &Job,
     recovered: bool,
 ) -> Result<(), Error> {
-    let envelope = app.store.lock().expect("store lock").envelope(&job.id)?;
+    let envelope = app.with_store(|store| store.envelope(&job.id))?;
     if job.kind == brewery_worker::weight_spectra::JOB {
         let result = if recovered {
             Err("Controller interrupted the spectral job; submit a new job".into())
         } else {
             crate::spectra::run(app, &job, envelope).await
         };
-        let mut store = app.store.lock().expect("store lock");
+        return app.with_store(|store| -> Result<(), Error> {
         let mut current = store.job(&job.id)?.ok_or("active job disappeared")?;
         let report = match result {
             _ if current.cancel_requested => {
@@ -1114,7 +1204,8 @@ async fn drive(
         };
         current.has_result = report.is_some();
         store.update(&mut current, report)?;
-        return Ok(());
+        Ok(())
+        });
     }
     let action = match job.kind.as_str() {
         "transfer" => "transfer",
@@ -1129,12 +1220,16 @@ async fn drive(
     let mut staged = None;
     let cadence = dispatch.poll.max(Duration::from_millis(250));
     let mut next_sample = Instant::now();
+    // Each status call is a dispatcher process, and an SSH handshake for a
+    // remote worker. Ask an established job less often.
+    let slowest = dispatch
+        .poll
+        .saturating_mul(5)
+        .min(dispatch.poll.max(Duration::from_secs(10)));
+    let mut interval = dispatch.poll;
     loop {
         let current = app
-            .store
-            .lock()
-            .expect("store lock")
-            .job(&job.id)?
+            .with_store(|store| store.job(&job.id))?
             .ok_or("active job disappeared")?;
         if launch && !current.cancel_requested && !interrupt {
             let mut hosts = app.effective_hosts_for_allocated()?;
@@ -1156,12 +1251,7 @@ async fn drive(
                 }
                 dispatch.describe_hf_probe(host, Some(generation));
             }
-            if app
-                .store
-                .lock()
-                .expect("store lock")
-                .is_conversion_stage(&job.id)?
-            {
+            if app.with_store(|store| store.is_conversion_stage(&job.id))? {
                 hosts = resumed(&hosts);
             }
             let allowed = candidates(&job, &envelope, &hosts)
@@ -1189,13 +1279,18 @@ async fn drive(
                     launch = false;
                     continue;
                 },
-                result = sample_launch_progress(app, dispatch, &job), if action != "cleanup" => return result,
+                stalled = sample_launch_progress(app, dispatch, &job), if action != "cleanup" => {
+                    stalled?;
+                    let limit = dispatch.launch_timeout.as_secs();
+                    (action, Err(format!("{action} made no progress for {limit} s").into()))
+                },
             }
         } else {
             ("status", dispatch.call("status", &job, None).await)
         };
         let launching = launch && op == action;
         launch = false;
+        let previous = std::mem::replace(&mut interval, dispatch.poll);
         match reply {
             Err(err) => {
                 if launching && let Some(refusal) = err.downcast_ref::<LaunchError>() {
@@ -1295,9 +1390,12 @@ async fn drive(
                         return Ok(());
                     }
                     Running => {
+                        if established && !cancelling {
+                            interval = previous.saturating_mul(2).min(slowest);
+                        }
                         established = true;
                         if !cancelling && Instant::now() >= next_sample {
-                            record_sample(app, &job, Some(&reply.progress), reply.progress_detail)?;
+                            record_sample(app, &job, Some(&reply.progress), reply.progress_detail);
                             next_sample = Instant::now() + cadence;
                         }
                     }
@@ -1360,7 +1458,7 @@ async fn drive(
                                 } else {
                                     None
                                 };
-                                record_sample(app, &job, Some(&reply.progress), detail)?;
+                                record_sample(app, &job, Some(&reply.progress), detail);
                                 next_sample = Instant::now() + cadence;
                             }
                         }
@@ -1368,7 +1466,15 @@ async fn drive(
                 }
             }
         }
-        sleep(dispatch.poll).await;
+        if interval > dispatch.poll {
+            // A cancel request must not wait out the backoff.
+            tokio::select! {
+                () = sleep(interval) => {},
+                result = wait_for_cancel(app, &job.id, dispatch.poll) => result?,
+            }
+        } else {
+            sleep(dispatch.poll).await;
+        }
     }
 }
 
@@ -1385,46 +1491,68 @@ async fn abandon(
     update(app, job, State::Failed, progress, Some(error), None)
 }
 
+/// Sample a launch in progress. Returns when the worker showed no advance for
+/// the launch limit.
 async fn sample_launch_progress(app: &App, dispatch: &Dispatcher, job: &Job) -> Result<(), Error> {
     let cadence = dispatch
         .poll
         .saturating_mul(5)
         .max(Duration::from_millis(250));
+    let mut advanced = Instant::now();
+    let mut seen = None;
     loop {
+        let idle = dispatch.launch_timeout.saturating_sub(advanced.elapsed());
+        if idle.is_zero() {
+            return Ok(());
+        }
         // At most one sample in flight per job. Slow RPCs don't produce bursts.
-        sleep(cadence).await;
+        sleep(cadence.min(idle)).await;
         // A sample cannot publish results, release a slot, or trigger a
         // retry. Missing, terminal, and offline replies only clear stale detail.
         match dispatch.call("status", job, None).await {
             Ok(reply) if matches!(reply.state, WorkerState::Queued | WorkerState::Running) => {
-                record_sample(app, job, Some(&reply.progress), reply.progress_detail)?;
+                let position = reply
+                    .progress_detail
+                    .as_deref()
+                    .and_then(ProgressDetail::from_worker)
+                    .map(|detail| detail.position());
+                let now = (reply.progress.clone(), position);
+                if seen.replace(now.clone()) != Some(now) {
+                    advanced = Instant::now();
+                }
+                record_sample(app, job, Some(&reply.progress), reply.progress_detail);
             }
-            _ => record_sample(app, job, None, None)?,
+            _ => record_sample(app, job, None, None),
         }
     }
 }
 
-fn record_sample(
-    app: &App,
-    job: &Job,
-    progress: Option<&str>,
-    raw: Option<Box<RawValue>>,
-) -> Result<(), Error> {
+fn record_sample(app: &App, job: &Job, progress: Option<&str>, raw: Option<Box<RawValue>>) {
     let detail = raw.as_deref().and_then(ProgressDetail::from_worker);
     let progress = progress.map(|text| bounded(text, 2048));
-    app.store
-        .lock()
-        .expect("store lock")
-        .sample_progress(&job.id, progress.as_deref(), detail)
+    let mut samples = app.samples.lock().expect("sample lock");
+    let pending = samples.entry(job.id.clone()).or_default();
+    // A sample without text only replaces the detail.
+    pending.0 = progress.or(pending.0.take());
+    pending.1 = detail;
+}
+
+fn flush_samples(app: &App) -> Result<(), Error> {
+    if app.samples.lock().expect("sample lock").is_empty() {
+        return Ok(());
+    }
+    // Drain under the store lock: an update of a job under the same lock then
+    // cannot be overwritten by an older sample.
+    app.with_store(|store| {
+        let samples = std::mem::take(&mut *app.samples.lock().expect("sample lock"));
+        store.sample_all(samples)
+    })
 }
 
 async fn wait_for_cancel(app: &App, id: &str, poll: Duration) -> Result<(), Error> {
     loop {
         if app
-            .store
-            .lock()
-            .expect("store lock")
-            .job(id)?
+            .read_store(|store| store.job(id))?
             .is_some_and(|job| job.cancel_requested)
         {
             return Ok(());
@@ -1453,7 +1581,9 @@ fn update_prepared(
     result: Option<Value>,
     prepared: Option<crate::scratch::Prepared>,
 ) -> Result<(), Error> {
-    let mut store = app.store.lock().expect("store lock");
+    app.with_store(|store| {
+    // This update is newer than a sample that still waits.
+    app.samples.lock().expect("sample lock").remove(&job.id);
     let mut current = store.job(&job.id)?.ok_or("active job disappeared")?;
     let progress = if state == State::Running && current.cancel_requested {
         "Cancellation requested; waiting for the worker"
@@ -1475,8 +1605,86 @@ fn update_prepared(
         store.update_prepared(&mut current, result, prepared)?;
     }
     Ok(())
+    })
 }
 
 fn bounded(s: &str, max: usize) -> String {
     s[..s.floor_char_boundary(max)].to_owned()
+}
+
+#[cfg(test)]
+mod child_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fn dispatcher(dir: &std::path::Path, script: &str) -> (Dispatcher, Job) {
+        let command = dir.join("dispatch");
+        std::fs::write(&command, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let dispatcher = Dispatcher {
+            command,
+            backend: None,
+            local_edit: Default::default(),
+            ssh_hosts: Arc::new(crate::infra_hosts::Registry::open(dir, None).unwrap()),
+            remote_edit: Arc::new(crate::remote_edit::Installer::open(dir).unwrap()),
+            launch_timeout: Duration::from_secs(1),
+            poll: Duration::from_millis(25),
+            hf_probe_timeout: Duration::from_secs(1),
+            hf_probes: Default::default(),
+        };
+        let job = serde_json::from_value(serde_json::json!({
+            "id":"j", "kind":"inspect", "host":"a", "state":"running", "progress":"",
+            "input_ids":[], "options":{}, "cancel_requested":false, "has_result":false,
+            "created_at":0, "updated_at":0,
+        }))
+        .unwrap();
+        (dispatcher, job)
+    }
+
+    #[tokio::test]
+    async fn a_dispatcher_timeout_kills_its_whole_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = dir.path().join("pid");
+        let (dispatch, job) = dispatcher(
+            dir.path(),
+            &format!("sleep 30 >/dev/null 2>&1 &\necho $! > {}\nwait", pid.display()),
+        );
+        let reply: Result<Value, _> = dispatch
+            .invoke("status", &job, None, None, Duration::from_millis(500), 1024)
+            .await;
+        assert!(reply.unwrap_err().to_string().contains("timed out"));
+        let pid: u32 = std::fs::read_to_string(pid).unwrap().trim().parse().unwrap();
+        // The orphan is a zombie until its new parent reaps it.
+        let alive = || {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .is_ok_and(|stat| !stat.contains(") Z "))
+        };
+        for _ in 0..100 {
+            if !alive() {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!alive(), "the dispatcher's child survived");
+    }
+
+    #[tokio::test]
+    async fn much_dispatcher_stderr_is_truncated_and_does_not_end_the_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let (dispatch, job) = dispatcher(
+            dir.path(),
+            "head -c 3000000 /dev/zero >&2\necho '{\"ok\":true}'",
+        );
+        let reply: Value = dispatch
+            .invoke("status", &job, None, None, Duration::from_secs(20), 1024)
+            .await
+            .unwrap();
+        assert_eq!(reply["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn stderr_keeps_its_last_bytes() {
+        let tail = read_tail(&b"0123456789"[..], 4).await.unwrap();
+        assert_eq!(tail, b"6789");
+    }
 }

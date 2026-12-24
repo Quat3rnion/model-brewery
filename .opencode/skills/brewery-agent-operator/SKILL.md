@@ -25,6 +25,10 @@ Finish each step before the next.
    returns `409` with the reason. Stop and report; do not work around it.
 2. **Snapshot.** In the `state` output, save `event_cursor` with the models,
    prompts, and jobs you read. Everything after the snapshot arrives as events.
+   `jobs` holds only the active jobs and the 200 ended jobs that finished
+   last (`ended_jobs_total` counts all of them). Find older jobs with
+   `tools/brewery-agent jobs` (`--state`, `--kind`, `--host`, `--prefix`,
+   `--input-id` with `--kind`, `--cursor`, `--limit`), or MCP `list_jobs`.
 3. **Suggest paths.** `tools/brewery-agent paths HOST /abs/prefix/`. The worker
    lists existing files and directories only inside its configured
    suggestion roots (at most 32 items; `truncated` tells if more exist; an
@@ -47,9 +51,10 @@ Finish each step before the next.
      use a new key to retry; that queues a second job.
    - Routes: `models`, `prompts`, `jobs`. Keys are scoped per route.
 6. **Follow.** `tools/brewery-agent events --after "$CURSOR"` prints one JSON
-   line per change (`job.created`, `job.updated`, `model.created`,
-   `model.deleted`, `prompt.created`; job events carry `state`). Events say
-   what changed, not the data: use `progress ID` for a compact phase sample
+   line per change (`job.*`, `model.*`, `prompt.*`, `conversion.*`,
+   `scratch.*`, `finding.*`, `hosts.changed`; job, conversion and scratch
+   events carry `state`). `OPERATOR.md`, "Change feed", lists what the cursor
+   does not cover. Events say what changed, not the data: use `progress ID` for a compact phase sample
    or `job ID` for the full record and results. A hash-pass percentage is
    not a whole-job percentage. The optional legacy sample names its source.
    Save the last **processed** event ID and resume with it after a
@@ -137,7 +142,8 @@ a requested custom profile.
 4. Poll. `tools/brewery-agent conversion ID` shows `state` (`running`,
    `succeeded`, `failed`, `cancelled`), `stage`, `job_ids`, `error`, and
    `artifact_model_id`. `running` includes a queued child job.
-   `tools/brewery-agent conversions` lists all workflows. Read each stage with
+   `tools/brewery-agent conversions` returns one page of all workflows, newest
+   first; pass `next_cursor` back as `--cursor`. Read each stage with
    `job` or `progress` and its ID from `job_ids`. The workflow adds no event
    kind; the child jobs emit the normal job events.
 5. Stop on failure. The first failed or cancelled child ends the workflow and

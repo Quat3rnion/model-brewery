@@ -12,6 +12,9 @@ mod infra_hosts;
 #[path = "support/interventions.rs"]
 mod interventions;
 
+#[path = "support/history.rs"]
+mod history;
+
 #[path = "support/hgn_ablation.rs"]
 mod hgn_ablation;
 #[path = "support/mcp.rs"]
@@ -880,6 +883,56 @@ fn malformed_benchmark_allowlists_prevent_controller_startup() {
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr).contains("benchmark_targets"));
     }
+}
+
+#[test]
+fn status_polls_of_a_running_job_back_off_and_a_cancel_stays_prompt() {
+    let mut app = Fixture::new();
+    app.launch_with(&[("BREWERY_POLL_MS", "200".into())]);
+    app.touch("hold");
+    let source = app.register("alpha", "gguf", "/registered/source.gguf");
+    let job = app.enqueue(json!({"kind":"inspect","host":"alpha","input_ids":[source]}));
+    let calls = || {
+        fs::read_to_string(app.path(&format!("{job}.status-calls")))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    wait_for(|| (calls() >= 3).then_some(()));
+    let before = calls();
+    sleep(Duration::from_secs(3));
+    // One call per second at most; without backoff there are about ten.
+    let during = calls() - before;
+    assert!((1..=4).contains(&during), "{during} status calls in 3 s");
+    let started = Instant::now();
+    app.cancel(&job);
+    app.await_job(&job, |job| job["state"] == "cancelled");
+    assert!(started.elapsed() < Duration::from_millis(900), "{:?}", started.elapsed());
+}
+
+#[test]
+fn the_launch_limit_ends_only_a_launch_that_stops_advancing() {
+    let mut app = Fixture::new();
+    app.launch_with(&[("BREWERY_DISPATCH_TIMEOUT_SECS", "2".into())]);
+    let source = app.register("alpha", "gguf", "/registered/source.gguf");
+    let transfer = json!({"kind":"transfer","host":"beta","input_ids":[source]});
+
+    fs::write(app.path("slow-staging"), "advance").unwrap();
+    let advancing = app.enqueue(transfer.clone());
+    wait_for(|| (!app.launches().is_empty()).then_some(()));
+    sleep(Duration::from_millis(3500));
+    assert_eq!(app.launches(), [format!("{advancing} transfer beta")]);
+    app.touch(&format!("{advancing}.release"));
+    app.await_job(&advancing, |job| job["state"] == "succeeded");
+
+    fs::write(app.path("slow-staging"), "stalled").unwrap();
+    let stalled = app.enqueue(transfer);
+    // Killed at the limit and launched again, which resumes staging.
+    wait_for(|| {
+        let launches = app.launches();
+        (launches.iter().filter(|line| line.starts_with(&stalled)).count() == 2).then_some(())
+    });
+    app.cancel(&stalled);
 }
 
 #[test]

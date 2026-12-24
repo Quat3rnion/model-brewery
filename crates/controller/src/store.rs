@@ -4,7 +4,9 @@ use crate::idempotency::{self, Replay, Submission};
 use crate::scratch::{Revision, RevisionState};
 use brewery_worker::hgn_recipe;
 use brewery_worker::operational::Settings;
-use rusqlite::{Connection, OptionalExtension as _, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension as _, Transaction, TransactionBehavior, params,
+};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
@@ -18,6 +20,7 @@ use std::{
 pub(crate) mod agent;
 mod crosscoder;
 mod findings;
+pub(crate) mod history;
 mod interventions;
 mod registered_evaluation;
 mod sae;
@@ -69,19 +72,39 @@ pub(crate) fn store_fatal(error: &(dyn std::error::Error + 'static)) -> bool {
 /// The controller's one store. A handler that panics while it holds the lock
 /// must not stop dispatch: SQLite rolls the open transaction back while the
 /// panic unwinds, so the next caller can use the connection.
-pub struct StoreLock(Mutex<Store>);
+pub struct StoreLock {
+    write: Mutex<Store>,
+    // A second, read-only connection. With WAL it reads while a write is in
+    // progress, so state and feed reads do not wait for the writer lock.
+    read: Mutex<Store>,
+}
 
 impl StoreLock {
-    pub fn new(store: Store) -> Self {
-        Self(Mutex::new(store))
+    pub fn new(store: Store) -> Result<Self> {
+        let read = store.reader()?;
+        Ok(Self {
+            write: Mutex::new(store),
+            read: Mutex::new(read),
+        })
     }
 
+    /// The one writer. A check and the write that depends on it must use one
+    /// guard of this lock.
     pub fn lock(&self) -> std::result::Result<MutexGuard<'_, Store>, Infallible> {
-        Ok(self.0.lock().unwrap_or_else(|poisoned| {
-            self.0.clear_poison();
-            poisoned.into_inner()
-        }))
+        Ok(recover(&self.write))
     }
+
+    /// For reads that do not decide a write.
+    pub fn read(&self) -> MutexGuard<'_, Store> {
+        recover(&self.read)
+    }
+}
+
+fn recover(store: &Mutex<Store>) -> MutexGuard<'_, Store> {
+    store.lock().unwrap_or_else(|poisoned| {
+        store.clear_poison();
+        poisoned.into_inner()
+    })
 }
 
 pub enum PromptDeletion {
@@ -140,7 +163,6 @@ impl Store {
              );
              CREATE INDEX IF NOT EXISTS job_events ON events(job_id, seq);",
         )?;
-        crate::feed::install(&conn)?;
         idempotency::install(&conn)?;
         interventions::install(&conn)?;
         sae::install(&conn)?;
@@ -176,6 +198,8 @@ impl Store {
              );
              CREATE INDEX IF NOT EXISTS scratch_parent ON scratch_revisions(parent_id, state);",
         )?;
+        history::install(&conn)?;
+        crate::feed::install(&conn)?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         fail_unreadable_jobs(&conn)?;
         backfill_model_metadata(&mut conn)?;
@@ -184,6 +208,22 @@ impl Store {
             _lock: lock,
             scratch: directory.canonicalize()?.join("scratch"),
         })
+    }
+
+    fn reader(&self) -> Result<Self> {
+        Ok(Self {
+            conn: Connection::open_with_flags(
+                self.scratch.with_file_name("controller.db"),
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?,
+            _lock: self._lock.try_clone()?,
+            scratch: self.scratch.clone(),
+        })
+    }
+
+    /// One view of the database for several reads, until the value is dropped.
+    pub fn snapshot(&self) -> rusqlite::Result<Transaction<'_>> {
+        self.conn.unchecked_transaction()
     }
 
     pub fn scratch_root(&self) -> &Path {
@@ -313,6 +353,16 @@ impl Store {
         }
         idempotency::record(&tx, submission, &row.id)?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Hosts, capabilities and eligibility do not all live in this database, so
+    /// their writers report a change here, after the change is visible.
+    pub(crate) fn record_hosts_changed(&self, host: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO state_feed(kind, entity_id) VALUES ('hosts.changed', ?)",
+            [host],
+        )?;
         Ok(())
     }
 
@@ -1225,10 +1275,6 @@ impl Store {
     pub fn job(&self, id: &str) -> Result<Option<Job>> {
         read_one(&self.conn, "SELECT body FROM jobs WHERE id = ?", id)
     }
-    pub fn jobs(&self) -> Result<Vec<Job>> {
-        read_list(&self.conn, "SELECT body FROM jobs ORDER BY seq", [])
-    }
-
     pub(crate) fn record_import(
         &self,
         job: &Job,
@@ -1365,6 +1411,17 @@ impl Store {
         }
         Ok(Some(job))
     }
+    /// Write one progress sample for each job in one transaction, so that many
+    /// running jobs cost one fsync.
+    pub fn sample_all(&self, samples: crate::dispatch::Batch) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for (id, (progress, detail)) in samples {
+            self.sample_progress(&id, progress.as_deref(), detail)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn sample_progress(
         &self,
         id: &str,
@@ -1898,13 +1955,13 @@ mod runtime_evidence_tests {
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()
             .unwrap();
-        let store = super::StoreLock::new(Store::open(dir.path()).unwrap());
+        let store = super::StoreLock::new(Store::open(dir.path()).unwrap()).unwrap();
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = store.lock().unwrap();
             panic!("handler bug");
         }));
         assert!(store.lock().unwrap().models().unwrap().is_empty());
-        assert!(!store.0.is_poisoned());
+        assert!(!store.write.is_poisoned());
     }
     #[test]
     fn a_running_finding_replay_keeps_the_controller_busy() {

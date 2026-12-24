@@ -238,6 +238,7 @@ impl Registry {
             return Err("operator host ID conflicts with a retired SSH definition".into());
         }
         out.write_dispatch(&state)?;
+        out.remove_retired_files(&state.retired);
         drop(state);
         Ok(out)
     }
@@ -391,6 +392,28 @@ impl Registry {
         self.editor_login(row)
     }
 
+    /// A retired ID is never used again, and `busy` admits its removal only
+    /// without active jobs, so nothing can use its SSH files.
+    fn remove_retired_files(&self, retired: &BTreeSet<String>) {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(id) = name.to_str().and_then(|name| {
+                name.strip_suffix(".ssh")
+                    .or_else(|| name.strip_suffix(".known-hosts"))
+            }) else {
+                continue;
+            };
+            if retired.contains(&id.to_ascii_lowercase())
+                && let Err(error) = fs::remove_file(entry.path())
+            {
+                eprintln!("Could not remove a retired SSH file: {error}");
+            }
+        }
+    }
+
     fn write_dispatch(&self, state: &State) -> Result<(), Error> {
         let mut hosts = self.base.clone();
         for row in state.rows.values().filter(|r| self.dispatchable(r)) {
@@ -458,6 +481,28 @@ mod tests {
         net::{TcpListener, TcpStream},
         time::{sleep, timeout},
     };
+
+    #[test]
+    fn the_ssh_files_of_a_retired_host_are_removed() {
+        use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+        let data = tempfile::tempdir().unwrap();
+        let dir = data.path().join("ssh-hosts");
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let mut registry = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(dir.join("registry.json"))
+            .unwrap();
+        io::Write::write_all(&mut registry, br#"{"rows":{},"retired":["gone"]}"#).unwrap();
+        for name in ["Gone.ssh", "Gone.known-hosts", "other.ssh"] {
+            fs::write(dir.join(name), "x").unwrap();
+        }
+        Registry::open(data.path(), None).unwrap();
+        assert!(!dir.join("Gone.ssh").exists());
+        assert!(!dir.join("Gone.known-hosts").exists());
+        assert!(dir.join("other.ssh").exists());
+    }
 
     #[test]
     fn state_stays_responsive_while_stat_config_resolution_blocks() {
@@ -533,7 +578,7 @@ mod tests {
             hf_probes: Default::default(),
         };
         let app = Arc::new(App {
-            store: crate::store::StoreLock::new(store),
+            store: crate::store::StoreLock::new(store).unwrap(),
             hosts: Default::default(),
             configured_offline_hosts: Default::default(),
             qsa_managed_hosts: Default::default(),
@@ -560,6 +605,7 @@ mod tests {
             feed_subscribers: Arc::new(Semaphore::new(crate::feed::SUBSCRIBERS)),
             dispatcher: Arc::new(dispatcher),
             scratch_slots: Arc::new(Semaphore::new(1)),
+            samples: Default::default(),
             diffs: Default::default(),
             activation: Default::default(),
         });

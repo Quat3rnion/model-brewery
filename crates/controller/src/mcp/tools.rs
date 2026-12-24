@@ -32,7 +32,8 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("create_prompt", "post", "/api/prompts"),
     ("update_prompt", "put", "/api/prompts/{id}"),
     ("delete_prompt", "delete", "/api/prompts/{id}"),
-    ("list_conversions", "get", "/api/conversions"),
+    ("list_conversions", "get", "/api/conversions/history"),
+    ("list_jobs", "get", "/api/jobs"),
     ("get_conversion", "get", "/api/conversions/{id}"),
     ("create_conversion", "post", "/api/conversions"),
     ("cancel_conversion", "post", "/api/conversions/{id}/cancel"),
@@ -182,7 +183,6 @@ const ROUTES: &[(&str, &str, &str)] = &[
 /// List tools and the key of their page.
 const LISTS: &[(&str, &str)] = &[
     ("list_models", "models"),
-    ("list_conversions", "conversions"),
     ("list_profiles", "profiles"),
     ("list_saes", "saes"),
     ("list_scratch", "revisions"),
@@ -213,6 +213,11 @@ const PARTIAL: &[&str] = &[
 ];
 
 const FINDINGS_PAGE: u64 = 20;
+
+/// History tools page with the cursor of the controller, and the key of their
+/// rows.
+const HISTORY: &[(&str, &str)] = &[("list_jobs", "jobs"), ("list_conversions", "conversions")];
+const HISTORY_PAGE: u64 = 20;
 
 /// The controller pages findings with a cursor. Keep what fits one turn and
 /// name the next cursor when the page can have more.
@@ -629,7 +634,14 @@ impl Server {
                 .as_u64()
                 .unwrap_or_default()
         });
-        let (path, key, allow_duplicate, body) = route.request(args)?;
+        let history = HISTORY.iter().find(|&&(tool, _)| tool == name);
+        if history.is_some() {
+            args.entry("limit").or_insert(json!(HISTORY_PAGE));
+        }
+        // A row too large for one agent turn needs a shorter page, whose
+        // cursor only the controller can give.
+        let mut again = history.map(|&(_, key)| (key, args.clone()));
+        let (mut path, key, allow_duplicate, body) = route.request(args)?;
         let deadline = Instant::now() + Duration::from_millis(wait_ms);
         let result = loop {
             let result = match self
@@ -654,6 +666,24 @@ impl Server {
             }
             sleep_until(deadline.min(Instant::now() + Duration::from_millis(250))).await;
         };
+        let mut result = result;
+        if fit && let Some((rows, mut args)) = again.take() {
+            let all = result[rows].as_array().map_or(0, Vec::len);
+            let fits = result[rows]
+                .as_array()
+                .map_or(0, |found| fitting(found.iter()));
+            if fits < all {
+                args.insert("limit".into(), json!(fits));
+                path = route.request(args)?.0;
+                result = match self
+                    .send(route, &path, None, false, Vec::new(), caller.clone())
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(result) => return Ok(result),
+                };
+            }
+        }
         let data = match name {
             "list_findings" => findings_page(result, findings_limit),
             _ => match list {

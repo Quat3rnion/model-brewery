@@ -60,8 +60,18 @@ class AgentCLI(unittest.TestCase):
                 out = self.invoke(url, *args, data='{"input_ids":["a"]}')
                 self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual([(method, path) for method, path, _, _ in calls], [
-            ("POST", "/api/conversions"), ("GET", "/api/conversions"),
+            ("POST", "/api/conversions"), ("GET", "/api/conversions/history"),
             ("GET", f"/api/conversions/{ident}"), ("POST", f"/api/conversions/{ident}/cancel")])
+
+    def test_history_commands_pass_filters_and_cursor(self):
+        with self.server() as (url, calls):
+            for args in (("jobs", "--state", "failed", "--kind", "plan", "--cursor", "12"),
+                         ("conversions", "--format", "gguf", "--limit", "5")):
+                out = self.invoke(url, *args)
+                self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual([path for _, path, _, _ in calls], [
+            "/api/jobs?state=failed&kind=plan&cursor=12",
+            "/api/conversions/history?format=gguf&limit=5"])
 
     def test_resume_delivers_only_complete_frame_and_marks_resync(self):
         for kind, payload, rc in [("change", '{"id":9,"kind":"job.updated","entity_id":"j","state":"running"}', 0),

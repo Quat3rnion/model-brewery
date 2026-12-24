@@ -73,7 +73,7 @@
             "description": "Current workbench state, including the cursor at the snapshot.",
             "content": {"application/json": {
               "schema": {"$ref": "#/components/schemas/WorkbenchState"},
-              "example": {"hosts": [], "models": [], "prompts": [], "jobs": [], "event_cursor": 0, "eligibility": {"global": {}, "hosts": {}}, "capabilities": {
+              "example": {"hosts": [], "models": [], "prompts": [], "jobs": [], "ended_jobs_total": 0, "event_cursor": 0, "eligibility": {"global": {}, "hosts": {}}, "capabilities": {
                 "compare": false, "inspect": false, "plan": false, "convert": false, "verify": false, "generate": false,
                 "evaluate": false, "baseline": false, "benchmark": false, "transfer": false, "transfer_preview": false, "cache_cleanup": false
               }}
@@ -197,7 +197,7 @@
       "get": {
         "operationId": "streamEvents",
         "summary": "Follow controller changes with Server-Sent Events",
-        "description": "Open this stream with after set to a getState snapshot's event_cursor, or reconnect with Last-Event-ID set to the last change ID processed. An explicit Last-Event-ID takes precedence over after. The cursor is exclusive: first replay retained changes with ID greater than the cursor, then stream new changes. If neither parameter is supplied, start live at the current cursor. The controller retains up to 1024 changes. A stale or ahead cursor gets a resync event with no ID and then the stream closes; fetch getState again and reconnect with its cursor. Treat change events as invalidation notices and use the normal read endpoints for data. Comment heartbeats every 15 seconds carry no event ID or data. The controller closes a stream whose client does not take a change for 30 seconds.",
+        "description": "Change kinds cover jobs, models, prompts, conversions, scratch revisions, findings and workers. hosts.changed means: read getState again for hosts, capabilities and eligibility. It follows administration actions, SSH host and model directory changes, settings and Hugging Face token changes, finished runtime probes and a controller restart. The cursor does NOT cover: model available, bytes and reason (background file checks that only a state read starts); changes to worker configuration files made outside the controller; profiles, interventions, SAEs, crosscoders, direction annotations, agent sessions and release activation. Read those again on a timer or when the view opens.\n\nOpen this stream with after set to a getState snapshot's event_cursor, or reconnect with Last-Event-ID set to the last change ID processed. An explicit Last-Event-ID takes precedence over after. The cursor is exclusive: first replay retained changes with ID greater than the cursor, then stream new changes. If neither parameter is supplied, start live at the current cursor. The controller retains up to 1024 changes. A stale or ahead cursor gets a resync event with no ID and then the stream closes; fetch getState again and reconnect with its cursor. Treat change events as invalidation notices and use the normal read endpoints for data. Comment heartbeats every 15 seconds carry no event ID or data. The controller closes a stream whose client does not take a change for 30 seconds.",
         "parameters": [
           {"name": "after", "in": "query", "description": "Exclusive cursor as nonnegative decimal digits, within the signed 64-bit range.", "schema": {"$ref": "#/components/schemas/EventCursor"}, "example": 12},
           {"name": "Last-Event-ID", "in": "header", "description": "Single exclusive cursor. Decimal digits only; must fit in a nonnegative signed 64-bit integer. Takes precedence over after.", "schema": {"type": "string", "pattern": "^[0-9]+$"}, "example": "12"}
@@ -1155,6 +1155,31 @@
       }
     },
     "/api/jobs": {
+      "get": {
+        "operationId": "listJobs",
+        "summary": "Read the job history, newest first, one page at a time",
+        "description": "Lists active and ended jobs in the order the controller accepted them, newest first. No job is removed by age or count. getState holds only the active jobs and the last ended ones; use this to find older jobs. Rows are job summaries without results; read one with getJob.",
+        "parameters": [
+          {"name":"state","in":"query","schema":{"type":"string","enum":["queued","running","succeeded","failed","cancelled","active","ended"]},"description":"One state, or active (queued and running), or ended."},
+          {"name":"kind","in":"query","schema":{"type":"string"},"description":"Job kind."},
+          {"name":"host","in":"query","schema":{"type":"string"},"description":"Worker ID."},
+          {"name":"prefix","in":"query","schema":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[0-9A-Za-z-]+$"},"description":"Start of the job ID."},
+          {"name":"input_id","in":"query","schema":{"type":"string"},"description":"Jobs that have this input ID. Needs kind."},
+          {"name":"cursor","in":"query","schema":{"type":"string"},"description":"next_cursor of the previous page. Opaque. Keep the same filters."},
+          {"name":"limit","in":"query","schema":{"type":"integer","minimum":1,"maximum":200,"default":50},"description":"Page size."}
+        ],
+        "responses": {
+          "200": {"description":"One page of jobs","content":{"application/json":{"schema":{
+            "type":"object","additionalProperties":false,"required":["jobs","next_cursor","ended_jobs_total"],
+            "properties":{
+              "jobs":{"type":"array","items":{"$ref":"#/components/schemas/Job"}},
+              "next_cursor":{"type":["string","null"],"description":"Null on the last page."},
+              "ended_jobs_total":{"type":"integer","minimum":0,"description":"All ended jobs, without the filters."}
+            }
+          }}}},
+          "400": {"$ref":"#/components/responses/BadRequest"}
+        }
+      },
       "post": {
         "operationId": "createJob",
         "summary": "Validate and enqueue a controller workflow",
@@ -2129,6 +2154,31 @@
         }
       }
     },
+    "/api/conversions/history": {
+      "get": {
+        "operationId": "listConversionHistory",
+        "summary": "Read the conversion history, newest first, one page at a time",
+        "parameters": [
+          {"name":"state","in":"query","schema":{"type":"string","enum":["queued","running","succeeded","failed","cancelled","active","ended"]}},
+          {"name":"format","in":"query","schema":{"type":"string","enum":["hgn","gguf","strata"]},"description":"Output format."},
+          {"name":"host","in":"query","schema":{"type":"string"},"description":"Worker ID."},
+          {"name":"prefix","in":"query","schema":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[0-9A-Za-z-]+$"},"description":"Start of the conversion ID."},
+          {"name":"cursor","in":"query","schema":{"type":"string"},"description":"next_cursor of the previous page. Opaque. Keep the same filters."},
+          {"name":"limit","in":"query","schema":{"type":"integer","minimum":1,"maximum":200,"default":50},"description":"Page size."}
+        ],
+        "responses": {
+          "200": {"description":"One page of conversions","content":{"application/json":{"schema":{
+            "type":"object","additionalProperties":false,"required":["conversions","next_cursor","ended_conversions_total"],
+            "properties":{
+              "conversions":{"type":"array","items":{"$ref":"#/components/schemas/Conversion"}},
+              "next_cursor":{"type":["string","null"],"description":"Null on the last page."},
+              "ended_conversions_total":{"type":"integer","minimum":0,"description":"All ended conversions, without the filters."}
+            }
+          }}}},
+          "400": {"$ref":"#/components/responses/BadRequest"}
+        }
+      }
+    },
     "/api/conversions": {
       "post": {
         "operationId": "createConversion",
@@ -2189,7 +2239,7 @@
         "summary": "List conversion workflows",
         "responses": {
           "200": {
-            "description": "All stored conversion workflows.",
+            "description": "All queued and running workflows and the 200 ended workflows that changed last, oldest first. Read older ones with listConversionHistory.",
             "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/Conversion"}}}}
           },
           "403": {"$ref": "#/components/responses/Forbidden"},
@@ -3420,12 +3470,13 @@
         }
       },
       "WorkbenchState": {
-        "type": "object", "required": ["hosts", "models", "prompts", "jobs", "capabilities", "eligibility", "event_cursor"], "additionalProperties": false,
+        "type": "object", "required": ["hosts", "models", "prompts", "jobs", "ended_jobs_total", "capabilities", "eligibility", "event_cursor"], "additionalProperties": false,
         "properties": {
           "hosts": {"type": "array", "items": {"$ref": "#/components/schemas/Host"}},
           "models": {"type": "array", "items": {"$ref": "#/components/schemas/Model"}},
           "prompts": {"type": "array", "items": {"$ref": "#/components/schemas/Prompt"}},
-          "jobs": {"type": "array", "items": {"$ref": "#/components/schemas/Job"}},
+          "jobs": {"type": "array", "items": {"$ref": "#/components/schemas/Job"}, "description": "All queued and running jobs and the 200 ended jobs that finished last, in the order the controller accepted them. Read older jobs with listJobs or getJob."},
+          "ended_jobs_total": {"type": "integer", "minimum": 0, "description": "All ended jobs that the controller keeps."},
           "capabilities": {"$ref": "#/components/schemas/CapabilityMap", "description": "A capability is true when at least one configured worker supports it."},
           "eligibility": {"$ref": "#/components/schemas/WorkflowEligibility"},
           "event_cursor": {"$ref": "#/components/schemas/EventCursor"}
@@ -3434,11 +3485,12 @@
       "ChangeEvent": {
         "type": "object", "required": ["id", "kind", "entity_id"], "additionalProperties": false,
         "properties": {
-          "id": {"$ref": "#/components/schemas/EventCursor"}, "entity_id": {"$ref": "#/components/schemas/Id"},
-          "kind": {"enum": ["job.created", "job.updated", "model.created", "model.updated", "model.deleted", "prompt.created", "prompt.updated", "prompt.deleted"]},
-          "state": {"$ref": "#/components/schemas/JobState"}
+          "id": {"$ref": "#/components/schemas/EventCursor"},
+          "entity_id": {"type": "string", "description": "ID of the changed record. For hosts.changed, a worker ID, or * for several or all workers."},
+          "kind": {"enum": ["job.created", "job.updated", "model.created", "model.updated", "model.deleted", "prompt.created", "prompt.updated", "prompt.deleted", "conversion.created", "conversion.updated", "scratch.created", "scratch.updated", "finding.created", "finding.updated", "hosts.changed"]},
+          "state": {"type": "string", "description": "The current state of a job, conversion or scratch revision."}
         },
-        "if": {"properties": {"kind": {"enum": ["job.created", "job.updated"]}}},
+        "if": {"properties": {"kind": {"enum": ["job.created", "job.updated", "conversion.created", "conversion.updated", "scratch.created", "scratch.updated"]}}},
         "then": {"required": ["state"]}, "else": {"not": {"required": ["state"]}}
       },
       "ResyncEvent": {

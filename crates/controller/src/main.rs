@@ -86,11 +86,39 @@ struct App {
     model_availability: Arc<model_availability::ModelAvailability>,
     feed_subscribers: Arc<tokio::sync::Semaphore>,
     scratch_slots: Arc<tokio::sync::Semaphore>,
+    samples: dispatch::Samples,
     diffs: diff::Service,
     activation: release_activation::Activation,
 }
 
+/// Run blocking store or file work without holding up the async worker: Tokio
+/// moves the other tasks of this thread elsewhere first.
+pub(crate) fn blocking<T>(work: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current().map(|handle| handle.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
+        _ => work(),
+    }
+}
+
 impl App {
+    /// `work` off the async worker, under the one writer lock.
+    fn with_store<T>(&self, work: impl FnOnce(&mut Store) -> T) -> T {
+        blocking(|| work(&mut self.store.lock().expect("store lock")))
+    }
+
+    /// `work` off the async worker, on the read-only connection.
+    fn read_store<T>(&self, work: impl FnOnce(&Store) -> T) -> T {
+        blocking(|| work(&self.store.read()))
+    }
+
+    /// Report a change of one worker, or of several (`*`), on the state feed.
+    fn hosts_changed(&self, host: &str) {
+        if let Err(error) = self.with_store(|store| store.record_hosts_changed(host)) {
+            eprintln!("Could not record a worker change: {error}");
+        }
+    }
+
     fn defined_hosts(&self) -> Result<Vec<Host>, Error> {
         let mut hosts = self.hosts.read().expect("host list lock").clone();
         let qsa_managed = self.qsa_managed_hosts.read().expect("QSA host lock");
@@ -181,6 +209,8 @@ async fn main() -> Result<(), Error> {
                 local_edit::Lanes::default()
             }),
     );
+    // Nothing is listening yet, so no submission can be writing a config.
+    local_edit.sweep_job_files(&store);
     let ssh_hosts = Arc::new(infra_hosts::Registry::open(&data, config_value.as_ref())?);
     let remote_edit = Arc::new(remote_edit::Installer::open(&data)?);
     let hf_probe_timeout = env_num(dispatch::HF_PROBE_TIMEOUT_SETTING, 120)?;
@@ -230,7 +260,7 @@ async fn main() -> Result<(), Error> {
     }
     let dispatcher = Arc::new(dispatcher);
     let app = Arc::new(App {
-        store: store::StoreLock::new(store),
+        store: store::StoreLock::new(store)?,
         hosts: RwLock::new(hosts),
         configured_offline_hosts,
         qsa_managed_hosts: Default::default(),
@@ -266,6 +296,7 @@ async fn main() -> Result<(), Error> {
         model_availability: Arc::new(model_availability::ModelAvailability::new(&dispatcher)),
         feed_subscribers: Arc::new(tokio::sync::Semaphore::new(feed::SUBSCRIBERS)),
         scratch_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+        samples: Default::default(),
         diffs: diff::Service::default(),
         activation,
     });
@@ -290,16 +321,19 @@ async fn main() -> Result<(), Error> {
     let addr = listener.local_addr()?;
     let router = web::router(app.clone(), addr, dist);
     println!("brewery listening on http://{addr}");
+    // The dispatcher is its own task: its blocking store work must not hold up
+    // the accept loop.
+    let dispatch = tokio::spawn(async move {
+        // Queued work is checked against probed hosts, so dispatch waits.
+        if !probed {
+            probes.await??;
+        }
+        dispatch::run(app, dispatcher).await
+    });
     // A persistence/queue failure must be visible, not an HTTP server that silently stops dispatching.
     tokio::select! {
         result = axum::serve(listener, router) => result?,
-        // Queued work is checked against probed hosts, so dispatch waits.
-        result = async {
-            if !probed {
-                probes.await??;
-            }
-            dispatch::run(app, dispatcher).await
-        } => result?,
+        result = dispatch => result??,
     }
     Ok(())
 }
@@ -312,6 +346,7 @@ async fn startup_probes(
     qsa_ssh_hosts: BTreeSet<String>,
 ) -> Result<(), Error> {
     let dispatcher = &app.dispatcher;
+    let started = std::time::Instant::now();
     let managed = dispatcher
         .probe_qsa_hosts(&mut hosts, app.ssh_hosts.defined_hosts()?, &qsa_ssh_hosts)
         .await;
@@ -324,6 +359,12 @@ async fn startup_probes(
         admin
             .probe_saved_offline_editors(dispatcher, &editor_hosts)
             .await?;
+    }
+    // A client can hold a cursor from before a restart, or from a listener
+    // that did not wait for slow probes.
+    let followed = app.read_store(|store| store.feed_cursor())? > 0;
+    if followed || started.elapsed() >= PROBE_GRACE {
+        app.hosts_changed("*");
     }
     Ok(())
 }

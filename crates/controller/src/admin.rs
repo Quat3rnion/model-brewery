@@ -881,7 +881,11 @@ async fn change(
     // browser connection. A disconnect cannot cause two helpers to overlap.
     tokio::spawn(async move {
         let _lease = lease;
-        apply(app, action).await
+        let host = action.worker().to_owned();
+        let reply = apply(app.clone(), action).await;
+        // Also after a failure, which can have changed a probe result.
+        app.hosts_changed(&host);
+        reply
     })
     .await
     .map_err(ApiError::storage)?

@@ -52,6 +52,31 @@ pub fn install(conn: &Connection) -> rusqlite::Result<()> {
         WHEN OLD.state IS NOT NEW.state OR OLD.body IS NOT NEW.body OR OLD.result IS NOT NEW.result
         BEGIN
             INSERT INTO state_feed(kind, entity_id, state) VALUES ('job.updated', NEW.id, NEW.state);
+        END;
+        CREATE TRIGGER IF NOT EXISTS state_feed_conversion_insert AFTER INSERT ON conversions BEGIN
+            INSERT INTO state_feed(kind, entity_id, state)
+                VALUES ('conversion.created', NEW.id, NEW.state);
+        END;
+        CREATE TRIGGER IF NOT EXISTS state_feed_conversion_update AFTER UPDATE ON conversions
+        WHEN OLD.state IS NOT NEW.state OR OLD.body IS NOT NEW.body BEGIN
+            INSERT INTO state_feed(kind, entity_id, state)
+                VALUES ('conversion.updated', NEW.id, NEW.state);
+        END;
+        CREATE TRIGGER IF NOT EXISTS state_feed_scratch_insert AFTER INSERT ON scratch_revisions BEGIN
+            INSERT INTO state_feed(kind, entity_id, state)
+                VALUES ('scratch.created', NEW.id, NEW.state);
+        END;
+        CREATE TRIGGER IF NOT EXISTS state_feed_scratch_update AFTER UPDATE ON scratch_revisions
+        WHEN OLD.state IS NOT NEW.state OR OLD.body IS NOT NEW.body BEGIN
+            INSERT INTO state_feed(kind, entity_id, state)
+                VALUES ('scratch.updated', NEW.id, NEW.state);
+        END;
+        CREATE TRIGGER IF NOT EXISTS state_feed_finding_insert AFTER INSERT ON findings BEGIN
+            INSERT INTO state_feed(kind, entity_id) VALUES ('finding.created', NEW.id);
+        END;
+        CREATE TRIGGER IF NOT EXISTS state_feed_finding_update AFTER UPDATE ON findings
+        WHEN OLD.body IS NOT NEW.body BEGIN
+            INSERT INTO state_feed(kind, entity_id) VALUES ('finding.updated', NEW.id);
         END;"
     ))?;
     tx.commit()
@@ -158,10 +183,10 @@ pub fn subscribe(
                     change,
                 );
             }
-            let batch = match state.app.store.lock() {
-                Ok(store) => store.feed_batch(state.after).map_err(io::Error::other),
-                Err(_) => Err(io::Error::other("controller store lock poisoned")),
-            };
+            let batch = state
+                .app
+                .read_store(|store| store.feed_batch(state.after))
+                .map_err(io::Error::other);
             match batch {
                 Ok(Batch::Changes(changes)) if changes.is_empty() => sleep(POLL).await,
                 Ok(Batch::Changes(changes)) => state.pending = changes.into_iter(),

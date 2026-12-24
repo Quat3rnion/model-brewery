@@ -362,6 +362,60 @@ impl Lanes {
         self.lanes.get(id)
     }
 
+    /// Remove the grant and scratch configs of a job that no dispatcher call
+    /// can name again. A succeeded trace keeps them for later slice reads.
+    /// `unknown` says whether to remove those of a job that is not stored,
+    /// which is safe only while no submission can be in progress.
+    pub(crate) fn forget_job(&self, store: &crate::store::Store, id: &str, unknown: bool) {
+        let unused = match store.job(id) {
+            Ok(Some(job)) => {
+                job.state.terminal()
+                    && !(job.kind == brewery_worker::trace::JOB
+                        && job.state == crate::domain::State::Succeeded)
+            }
+            Ok(None) => unknown,
+            // An unreadable row says nothing about its files.
+            Err(_) => false,
+        };
+        if !unused {
+            return;
+        }
+        for lane in self.lanes.values() {
+            for path in lane.job_files(id) {
+                if let Err(error) = fs::remove_file(&path)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    eprintln!("Could not remove a job config: {error}");
+                }
+            }
+        }
+    }
+
+    /// The same for each job that left a config behind, at startup.
+    pub(crate) fn sweep_job_files(&self, store: &crate::store::Store) {
+        let mut ids = BTreeSet::new();
+        for lane in self.lanes.values() {
+            let Some(Ok(entries)) = lane.config.parent().map(fs::read_dir) else {
+                continue;
+            };
+            for name in entries.flatten().filter_map(|e| e.file_name().into_string().ok()) {
+                if let Some(id) = name
+                    .strip_prefix("grant-")
+                    .or_else(|| name.strip_prefix("scratch-"))
+                    .and_then(|rest| {
+                        rest.strip_suffix("-dispatch.json")
+                            .or_else(|| rest.strip_suffix("-worker.json"))
+                    })
+                {
+                    ids.insert(id.to_owned());
+                }
+            }
+        }
+        for id in ids {
+            self.forget_job(store, &id, true);
+        }
+    }
+
     pub fn private_heretic_path(&self, path: &Path) -> bool {
         let canonical = path.canonicalize().ok();
         self.lanes
@@ -455,6 +509,19 @@ impl Lane {
             }),
         )?;
         Ok(())
+    }
+
+    fn job_files(&self, id: &str) -> [PathBuf; 4] {
+        ["grant", "scratch"]
+            .map(|kind| {
+                ["dispatch", "worker"].map(|role| {
+                    self.config
+                        .with_file_name(format!("{kind}-{id}-{role}.json"))
+                })
+            })
+            .concat()
+            .try_into()
+            .expect("two kinds with two roles")
     }
 
     pub fn scratch_config(&self, id: &str) -> PathBuf {
@@ -635,4 +702,71 @@ fn private_dir(path: &Path) -> Result<(), Error> {
         return Err("local editor storage must be private and controller-owned".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod job_file_tests {
+    use super::*;
+    use crate::{domain::State, store::Store};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn job_configs_stay_only_while_a_dispatcher_call_can_name_them() {
+        let dir = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let store = Store::open(&dir.path().join("data")).unwrap();
+        let lane = Lane {
+            config: dir.path().join("worker.json"),
+            capabilities: BTreeMap::new(),
+            configured: vec![],
+            root: dir.path().into(),
+            worker: PathBuf::new(),
+            worker_config: json!({}),
+            scratch_env: BTreeMap::new(),
+            scratch_gpu_admission: None,
+            scratch_gpu_env: BTreeMap::new(),
+        };
+        let jobs = [
+            ("running", "weight_propose", State::Running, true),
+            ("done", "weight_propose", State::Succeeded, false),
+            ("kept", "trace", State::Succeeded, true),
+            ("failed", "trace", State::Failed, false),
+        ];
+        let tx = store.submission_transaction().unwrap();
+        for (id, kind, state, _) in &jobs {
+            let job = serde_json::from_value(json!({
+                "id":id, "kind":kind, "host":"a", "state":state, "progress":"", "input_ids":[],
+                "options":{}, "cancel_requested":false, "has_result":false,
+                "created_at":0, "updated_at":0,
+            }))
+            .unwrap();
+            let envelope = serde_json::from_value(json!({
+                "job_id":id, "kind":kind, "inputs":[], "options":{},
+            }))
+            .unwrap();
+            Store::enqueue(&tx, &job, &envelope, None).unwrap();
+        }
+        tx.commit().unwrap();
+        let ids = jobs
+            .iter()
+            .map(|(id, .., kept)| (*id, *kept))
+            .chain([("never-stored", false)]);
+        for (id, _) in ids.clone() {
+            for path in lane.job_files(id) {
+                fs::write(path, "{}").unwrap();
+            }
+        }
+        let mut lanes = Lanes::default();
+        lanes.lanes.insert("a".into(), lane);
+        lanes.forget_job(&store, "never-stored", false);
+        assert!(lanes.get("a").unwrap().job_config("never-stored").exists());
+        lanes.sweep_job_files(&store);
+        for (id, kept) in ids {
+            for path in lanes.get("a").unwrap().job_files(id) {
+                assert_eq!(path.exists(), kept, "{}", path.display());
+            }
+        }
+    }
 }

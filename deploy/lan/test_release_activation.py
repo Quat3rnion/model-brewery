@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 import uuid
@@ -191,6 +192,32 @@ class Releases(unittest.TestCase):
             old, [{"id": "a", "state": "succeeded", "stages": [{"n": 1, "new": None}], "new": 2}]))
         self.assertFalse(release_activation.kept(old, [dict(old[0], state="failed")]))
         self.assertFalse(release_activation.kept(old, []))
+
+
+class Snapshots(unittest.TestCase):
+    def test_a_snapshot_reads_the_whole_history_of_a_paged_release(self):
+        replies = {
+            "/api/state": {"ended_jobs_total": 2, "jobs": [{"id": "b"}]},
+            "/api/settings": {},
+            "/api/jobs?limit=200": {"jobs": [{"id": "b"}], "next_cursor": "7"},
+            "/api/jobs?limit=200&cursor=7": {"jobs": [{"id": "a"}], "next_cursor": None},
+            "/api/conversions/history?limit=200": {"conversions": [{"id": "c"}], "next_cursor": None},
+        }
+
+        def request(_port, path, payload=None):
+            if path != "/mcp":
+                return replies[path]
+            names = ["get_state", "get_release_activation", "create_job", "create_conversion"]
+            return {"result": {"tools": [{"name": name} for name in names], "isError": False,
+                               "structuredContent": {"capabilities": {}}}}
+
+        with mock.patch.object(release_activation, "request", request), \
+                tempfile.TemporaryDirectory() as directory:
+            release_activation.snapshot(1, Path(directory), "before")
+            saved = {name: json.loads((Path(directory) / f"{name}.before.json").read_text())
+                     for name in ("state", "conversions")}
+        self.assertEqual(saved["state"]["jobs"], [{"id": "b"}, {"id": "a"}])
+        self.assertEqual(saved["conversions"], [{"id": "c"}])
 
 
 class Front(http.server.BaseHTTPRequestHandler):
