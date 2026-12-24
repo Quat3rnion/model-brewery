@@ -39,7 +39,7 @@ impl Entry {
         }
         if reasons.is_empty() {
             reasons.push(Reason::link(
-                "Configure a worker in Settings > Hosts.",
+                "Add a worker in Settings > Infrastructure.",
                 "#/settings/infrastructure",
             ));
         }

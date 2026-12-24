@@ -327,7 +327,7 @@ impl Managed {
             .iter()
             .map(|&kind| {
                 let reason = match effective {
-                    None => Some(Reason::settings(host, "policy", "Activate this worker")),
+                    None => Some(Reason::settings(host, "runtimes", "Approve this worker")),
                     Some(host) => standard_job_host_blocker(host, kind),
                 };
                 (
@@ -485,10 +485,12 @@ impl Managed {
                         if self.entries.get(&host.id).is_some_and(|entry| {
                             entry["capabilities"][kind].as_bool() == Some(false)
                         }) {
-                            Some(Reason::settings(
+                            Some(Reason::host_link(
                                 &host,
-                                "policy",
-                                &format!("Enable {kind} in the controller worker policy"),
+                                &format!(
+                                    "Set capabilities.{kind} to true for {} in the controller configuration. This page cannot change it.",
+                                    host.name
+                                ),
                             ))
                         } else if let Native::Managed(profile) = &native {
                             profile.reason(&host, kind, &validation)
@@ -516,14 +518,14 @@ impl Profile {
     fn reason(&self, host: &Host, kind: &str, validation: &Result<(), String>) -> Option<Reason> {
         let (section, action) = match kind {
             "evaluate" | "generate" if !self.policy.evaluation_allowed => {
-                ("policy", "Allow evaluation in the worker policy")
+                ("config", "Allow evaluation in the worker policy")
             }
             "evaluate" | "generate" if !self.eval_ready => (
-                "policy",
+                "config",
                 "Allow GPU loading and pin a Halogen runtime image",
             ),
             "baseline" if !self.policy.baseline_allowed => {
-                ("policy", "Allow baseline endpoints in the worker policy")
+                ("config", "Allow baseline endpoints in the worker policy")
             }
             _ if validation.is_err() => {
                 return validation
@@ -537,7 +539,7 @@ impl Profile {
             "benchmark" if self.settings.enabled_suites.is_empty() => {
                 if self.catalog.adapters.is_empty() {
                     (
-                        "policy",
+                        "config",
                         "Add an approved benchmark suite to the worker catalog",
                     )
                 } else {
@@ -552,6 +554,15 @@ impl Profile {
             }
             _ => return None,
         };
+        if section == "config" {
+            return Some(Reason::host_link(
+                host,
+                &format!(
+                    "{action} for {} in the controller configuration. This page cannot change it.",
+                    host.name
+                ),
+            ));
+        }
         Some(Reason::settings(host, section, action))
     }
 }

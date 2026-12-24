@@ -139,7 +139,7 @@ impl Conversion {
             .ok_or_else(|| {
                 StartError::Blocked(blocked.unwrap_or_else(|| {
                     Reason::link(
-                        "Activate a worker in Settings > Hosts.",
+                        "Approve a worker in Settings > Infrastructure > Runtime enrollment.",
                         "#/settings/infrastructure",
                     )
                 }))
