@@ -1,0 +1,4 @@
+# SHA-256 of the evidence reports that lanternfish-w14b-cuda.md relies on.
+# Paths are relative to the scratch root of the qualification host, which is not
+# durable storage. A digest identifies a report; it does not recreate it.
+a8a3fbc7e35829ff10d82857035282b55e4aae61b80b720cfc7174c72526f9b9  w14b/acceptance-strict/report.json

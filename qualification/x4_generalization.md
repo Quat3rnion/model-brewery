@@ -128,3 +128,5 @@ profile overrides. `results.json` records full-precision perplexity and
 mean KL, the exact random comparisons, and links to managed verification
 receipts. Read the two folds separately. This sample does not establish
 transfer beyond these corpora or this model.
+
+Report digests: [`x4_generalization.evidence.sha256`](x4_generalization.evidence.sha256).

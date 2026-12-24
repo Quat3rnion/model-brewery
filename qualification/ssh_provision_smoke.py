@@ -14,17 +14,19 @@ import sys
 import tempfile
 import time
 
+from acceptance_common import require, stop
+
 
 def keygen(path):
     subprocess.run(["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", path], check=True)
 
 
 def smoke(root, fixture, project):
-    assert os.geteuid() != 0 and socket.if_nameindex() == [(1, "lo")]
+    require(os.geteuid() != 0 and socket.if_nameindex() == [(1, "lo")])
     os.umask(0o077)
     account = pwd.getpwuid(os.geteuid())
     home = Path(account.pw_dir)
-    assert list(home.iterdir()) == []
+    require(list(home.iterdir()) == [])
     target = home / ".local/share/model-brewery/workers/test-worker"
     for name in ("client", "server"):
         keygen(root / name)
@@ -67,7 +69,7 @@ PidFile {root}/sshd.pid
         try:
             end = time.monotonic() + 3
             while True:
-                assert daemon.poll() is None and time.monotonic() < end, "sshd did not start"
+                require(daemon.poll() is None and time.monotonic() < end, "sshd did not start")
                 try:
                     with socket.create_connection(("127.0.0.1", port), 0.2):
                         break
@@ -76,15 +78,15 @@ PidFile {root}/sshd.pid
             bad = dict(host, fingerprint="SHA256:" + "A" * 43, op="test")
             reply = subprocess.run([project / "tools/brewery-provision"], input=json.dumps(bad),
                                    env=env, text=True, capture_output=True, check=True, timeout=12)
-            assert json.loads(reply.stdout)["state"] == "failed"
-            assert "Accepted publickey" not in (root / "sshd.log").read_text()
-            assert request("test") == {"state": "verified", "host_key": " ".join(public_key)}
-            assert not (home / ".local/share/model-brewery").exists()
+            require(json.loads(reply.stdout)["state"] == "failed")
+            require("Accepted publickey" not in (root / "sshd.log").read_text())
+            require(request("test") == {"state": "verified", "host_key": " ".join(public_key)})
+            require(not (home / ".local/share/model-brewery").exists())
             plan = request("plan")
-            assert plan["state"] == "planned" and plan["bundle_id"] == fixture, plan
-            assert not (home / ".local/share/model-brewery").exists()
-            assert request("install", {"confirmation": "a" * 64})["state"] == "failed"
-            assert not (home / ".local/share/model-brewery").exists()
+            require(plan["state"] == "planned" and plan["bundle_id"] == fixture, plan)
+            require(not (home / ".local/share/model-brewery").exists())
+            require(request("install", {"confirmation": "a" * 64})["state"] == "failed")
+            require(not (home / ".local/share/model-brewery").exists())
             # Keep the manifest and file size unchanged but replace one byte.
             # Confirmation must never authorize a different payload.
             with (root / "bundle/brewery-engine").open("r+b") as binary:
@@ -94,20 +96,20 @@ PidFile {root}/sshd.pid
                 binary.write(bytes([last[0] ^ 1]))
                 binary.flush()
                 denied = request("install", {"confirmation": plan["confirmation"]})
-                assert denied == {"state": "failed", "error": "Worker binary does not match its pinned hash"}, denied
+                require(denied == {"state": "failed", "error": "Worker binary does not match its pinned hash"}, denied)
                 binary.seek(-1, os.SEEK_END)
                 binary.write(last)
-            assert not (home / ".local/share/model-brewery").exists()
+            require(not (home / ".local/share/model-brewery").exists())
             result = request("install", {"confirmation": plan["confirmation"]})
-            assert result == {k: v for k, v in plan.items() if k != "confirmation"} | {"state": "installed"}, result
+            require(result == {k: v for k, v in plan.items() if k != "confirmation"} | {"state": "installed"}, result)
             worker = Path(result["worker"])
             config = Path(result["config"])
-            assert worker == target / fixture / "brewery-worker"
-            assert config == target / fixture / "worker.json"
-            assert worker.read_bytes() == (root / "bundle/brewery-worker").read_bytes()
-            assert worker.with_name("brewery-engine").read_bytes() == (root / "bundle/brewery-engine").read_bytes()
-            assert config.stat().st_mode & 0o777 == 0o600
-            assert request("install", {"confirmation": plan["confirmation"]}) == result
+            require(worker == target / fixture / "brewery-worker")
+            require(config == target / fixture / "worker.json")
+            require(worker.read_bytes() == (root / "bundle/brewery-worker").read_bytes())
+            require(worker.with_name("brewery-engine").read_bytes() == (root / "bundle/brewery-engine").read_bytes())
+            require(config.stat().st_mode & 0o777 == 0o600)
+            require(request("install", {"confirmation": plan["confirmation"]}) == result)
             (root / "known").write_text(f"brewery-fixture {' '.join(public_key)}\n")
             rpc = subprocess.run(["/usr/bin/ssh", "-F", "/dev/null", "-T", "-i", root / "client", "-p", str(port),
                                   "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
@@ -118,10 +120,9 @@ PidFile {root}/sshd.pid
                                   f"BREWERY_WORKER_CONFIG={config} {worker} rpc"],
                                  input='{"op":"status","id":"fixture-job"}', capture_output=True, text=True,
                                  check=True, timeout=15)
-            assert json.loads(rpc.stdout)["ok"]["state"] == "missing"
+            require(json.loads(rpc.stdout)["ok"]["state"] == "missing")
         finally:
-            daemon.terminate()
-            daemon.wait(timeout=5)
+            stop(daemon, 5)
     print(f"PASS: wrong SSH/binary pins rejected, dry plan, confirmed install and worker RPC; {root}")
 
 

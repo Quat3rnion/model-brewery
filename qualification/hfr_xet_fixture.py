@@ -20,6 +20,8 @@ import time
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
+from acceptance_common import require
+
 REPO = "fixture/native-xet"
 COMMIT = "fedcba9876543210fedcba9876543210fedcba98"
 WEIGHTS = "model.safetensors"
@@ -197,7 +199,7 @@ def fixture(root, *, helper=None, corrupt=False, hf_token=None, hold_blob=False,
     data = FILES[WEIGHTS]
     seed_bytes = data if not corrupt else data[:-1] + bytes([data[-1] ^ 1])
     seed.write_bytes(seed_bytes)
-    assert sha256(data).hexdigest() == WEIGHTS_SHA256
+    require(sha256(data).hexdigest() == WEIGHTS_SHA256)
     fx = SimpleNamespace(
         repo_id=REPO, commit=COMMIT, files=FILES, xet_files={WEIGHTS}, hf_token=hf_token,
         requests=[], trace=trace,
@@ -224,9 +226,9 @@ def fixture(root, *, helper=None, corrupt=False, hf_token=None, hold_blob=False,
         if not select.select([proc.stdout], [], [], 20)[0]:
             raise TimeoutError("LocalServer did not report seeded metadata")
         metadata = json.loads(proc.stdout.readline())
-        assert metadata["file_size"] == len(data) and metadata["sha256"] == sha256(seed_bytes).hexdigest()
+        require(metadata["file_size"] == len(data) and metadata["sha256"] == sha256(seed_bytes).hexdigest())
         fx.xet_hash = metadata["hash"]
-        assert re.fullmatch(r"[0-9a-f]{64}", fx.xet_hash)
+        require(re.fullmatch(r"[0-9a-f]{64}", fx.xet_hash))
         deadline = time.monotonic() + 5
         while True:
             conn = HTTPConnection(LOOPBACK, fx.local_port, timeout=1)
@@ -282,21 +284,21 @@ def smoke(args):
             (root / "requests.json").write_text(json.dumps(fx.requests, indent=2) + "\n")
             hub, recon, blobs = ([row for row in fx.requests if row["hop"] == hop]
                                  for hop in ("hub", "cas", "blob"))
-            assert any(row["path"].endswith(f"/xet-read-token/{COMMIT}") and row["status"] == 200 for row in hub), hub
-            assert all(row["authorization"] == "hub" for row in hub), hub
-            assert not any("/resolve/" in row["path"] and row["path"].endswith(WEIGHTS) for row in hub), hub
+            require(any(row["path"].endswith(f"/xet-read-token/{COMMIT}") and row["status"] == 200 for row in hub), hub)
+            require(all(row["authorization"] == "hub" for row in hub), hub)
+            require(not any("/resolve/" in row["path"] and row["path"].endswith(WEIGHTS) for row in hub), hub)
             # hf-xet prefetches file ranges past EOF; LocalServer returns 416 for those.
-            assert all(row["authorization"] == "cas" and row["status"] in (200, 416) for row in recon), recon
-            assert any(row["status"] == 200 and row["terms"] > 1 and row["xorbs"] for row in recon), recon
-            assert blobs and all(row["authorization"] == "none" and row["status"] in (200, 206) for row in blobs), blobs
-            assert sum(row["bytes"] for row in blobs) < len(FILES[WEIGHTS]), blobs
+            require(all(row["authorization"] == "cas" and row["status"] in (200, 416) for row in recon), recon)
+            require(any(row["status"] == 200 and row["terms"] > 1 and row["xorbs"] for row in recon), recon)
+            require(blobs and all(row["authorization"] == "none" and row["status"] in (200, 206) for row in blobs), blobs)
+            require(sum(row["bytes"] for row in blobs) < len(FILES[WEIGHTS]), blobs)
             # The pinned native path verifies reconstruction, not the advertised
             # LFS digest. A managed caller must reject this mismatch separately.
-            assert result.returncode == 0, result.stderr
+            require(result.returncode == 0, result.stderr)
             digest = sha256((dest / WEIGHTS).read_bytes()).hexdigest()
-            assert digest == (CORRUPT_SHA256 if corrupt else WEIGHTS_SHA256), digest
-            assert (dest / CONFIG).read_bytes() == FILES[CONFIG]
-            assert not list(dest.rglob("*.incomplete*"))
+            require(digest == (CORRUPT_SHA256 if corrupt else WEIGHTS_SHA256), digest)
+            require((dest / CONFIG).read_bytes() == FILES[CONFIG])
+            require(not list(dest.rglob("*.incomplete*")))
             print(f"{root.name}: exit={result.returncode}, Xet hash {fx.xet_hash}, "
                   f"{sum(row['bytes'] for row in blobs)} Xorb bytes for {len(FILES[WEIGHTS])} file bytes, "
                   f"SHA-256 {digest}" + (" (published LFS SHA-256 differs)" if corrupt else ""))

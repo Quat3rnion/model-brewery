@@ -29,5 +29,6 @@ measurement used ThinkingCap, not v2 base.
 | Halogen rows | `e534fb47cd5a693e0a04d64857ae116ded3510a27dd30ea115cbd274ccf8e0ce` |
 
 Run `hgn_trace_parity.py` in the pinned HGN environment with the matching
-checkpoint, sidecar, config, ID file, and Halogen rows. This result does not
+checkpoint, sidecar, config, ID file, and Halogen rows. The script refuses a
+file that differs from this table, and writes the digests into its report. This result does not
 qualify a release.

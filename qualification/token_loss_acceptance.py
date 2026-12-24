@@ -12,6 +12,7 @@ from urllib.parse import urlencode
 
 from weight_space_acceptance import ARB, PINS, REPO, SAFE, require, save, setup, sha
 from weight_space_pruning_acceptance import Agent, PERCENTAGES
+from acceptance_common import new_evidence, stop
 
 
 def compare_rest_mcp(rest, mcp, path="$"):
@@ -39,7 +40,7 @@ def main():
     require(w12["dense_scope"]["layer"] == 8, "unexpected W12 scope")
     for path, digest in w12["llama_cpp_runtime_pins"].items():
         require(sha(Path(path)) == digest, f"incorrect runtime pin: {path}")
-    args.evidence.mkdir(parents=True, exist_ok=True)
+    new_evidence(args.evidence)
     args.shots.mkdir(parents=True, exist_ok=True)
     binaries = {path.name: sha(path) for path in args.bins.glob("brewery*")}
     runner_sha = sha(args.runner)
@@ -124,8 +125,7 @@ def main():
                 agent.write("discard_scratch", "child-discard", id=child["id"])
                 agent.write("discard_scratch", "parent-discard", id=parent["id"])
             finally:
-                controller.terminate()
-                controller.wait(timeout=20)
+                stop(controller, 20)
 
 
 if __name__ == "__main__":

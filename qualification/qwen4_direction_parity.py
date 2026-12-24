@@ -21,13 +21,15 @@ def run(port, model, pin, reference, every_position):
     def queue(path, body):
         job = api(path, body)
         print(f"Queued {job['id']} ({path})", flush=True)
-        while True:
+        deadline = time.monotonic() + 3600
+        while time.monotonic() < deadline:
             job = api("/api/jobs/" + job["id"])
             if job["state"] == "succeeded":
                 return job["id"], job["result"]
             if job["state"] in ("failed", "cancelled"):
                 raise ValueError(f"{job['id']}: {job.get('error') or job['progress']}")
             time.sleep(15)
+        raise TimeoutError(f"{job['id']} did not end in one hour")
 
     fits = {(r["layer"], r["pos"]): r for r in json.loads((reference / "dir/directions.json").read_text())}
     screens = json.loads((reference / "screen-r3-noembed.json").read_text())["rows"]

@@ -51,7 +51,7 @@ print(json.dumps(out))
 @unittest.skipUnless(os.getenv("BREWERY_TEST_BIN"), "build worker and set BREWERY_TEST_BIN")
 class DistributedTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(dir="/arboretum")
+        self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         binaries = Path(os.environ["BREWERY_TEST_BIN"]).resolve()

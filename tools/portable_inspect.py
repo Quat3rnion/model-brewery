@@ -23,6 +23,10 @@ def valid_name(name):
 
 def json_scalar(value):
     # Browser JSON numbers cannot represent all I64/U64 values or special floats.
+    if isinstance(value, dict):
+        # The graph readers give complex values as {re, im}. The report holds
+        # scalars only, so use the same text as the array readers.
+        value = complex(value["re"], value["im"])
     if isinstance(value, complex):
         return str(value)
     if isinstance(value, int) and abs(value) >= 2**53:

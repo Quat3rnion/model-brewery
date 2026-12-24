@@ -1,0 +1,5 @@
+# SHA-256 of the evidence reports that weight_space_stage2.md relies on.
+# Paths are relative to the scratch root of the qualification host, which is not
+# durable storage. A digest identifies a report; it does not recreate it.
+ce50e330fe2e84e7368fb5d7b0caf8ec9768cdb018534e55d56469f3b8ed9c06  w9-accept/verified/report.json
+a53b803ff303853e30800c4edac3dad062b3ba71ed8e3c1f6ec4e89ac6e0beec  w14c-acceptance-verified/report.json

@@ -11,6 +11,8 @@ import time
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
+from acceptance_common import require, stop
+
 
 def check(bins, root):
     def save(p, value):
@@ -65,28 +67,27 @@ print(json.dumps({'samples':1,'metrics':[{'name':'ok','unit':'count','direction'
                         time.sleep(.05)
                 yield
             finally:
-                p.terminate()
-                p.wait(timeout=6)
+                stop(p, 6)
 
     with server():
         current = call("GET","settings")["hosts"][0]
-        assert current["managed"] and "check" in [s["id"] for s in current["approved_suites"]],current
+        require(current["managed"] and "check" in [s["id"] for s in current["approved_suites"]],current)
         data = dict(revision=current["revision"],benchmark_targets=[
             dict(id="local-test",endpoint="http://127.0.0.1:8080/v1",model="selected-model")
         ],enabled_suites=["check"],baseline_endpoints=[],evaluation_enabled=False)
         updated = call("PUT","settings/probe",data)
-        assert updated["revision"]>current["revision"]
+        require(updated["revision"]>current["revision"])
         try:
             call("PUT","settings/probe",data)
         except HTTPError as e:
-            assert e.code == 409
+            require(e.code == 409)
         else:
             raise AssertionError("stale save accepted")
-        assert not call("GET","state")["jobs"],"settings save started a job"
+        require(not call("GET","state")["jobs"],"settings save started a job")
     with server():
         state = call("GET","state")
-        assert state["hosts"][0]["capabilities"]["benchmark"],state["hosts"][0]
-        assert call("GET","settings")["hosts"][0]["revision"] == updated["revision"]
+        require(state["hosts"][0]["capabilities"]["benchmark"],state["hosts"][0])
+        require(call("GET","settings")["hosts"][0]["revision"] == updated["revision"])
         job = call("POST","jobs",dict(kind="benchmark",host="probe",input_ids=[],
                                      options={"benchmark_target":"local-test","benchmarks":["check"]}))
         for _ in range(120):
@@ -94,8 +95,8 @@ print(json.dumps({'samples':1,'metrics':[{'name':'ok','unit':'count','direction'
             if job["state"] in ("succeeded","failed","cancelled"):
                 break
             time.sleep(.1)
-        assert job["state"]=="succeeded",job
-        assert job["result"]["status"]=="complete" and job["result"]["runs"][0]["metrics"][0]["value"]==1,job["result"]
+        require(job["state"]=="succeeded",job)
+        require(job["result"]["status"]=="complete" and job["result"]["runs"][0]["metrics"][0]["value"]==1,job["result"])
         print("settings applied to worker, stale save rejected, no auto job, survived restart; adapter got selected endpoint/model")
 
 

@@ -7,8 +7,8 @@ case "$mode" in
     *) echo "Usage: sh $0 fetch|offline" >&2; exit 2 ;;
 esac
 cd "$(dirname "$0")"
-root=/arboretum/tmp/brewery-w13
-export TMPDIR=/arboretum/tmp UV_CACHE_DIR="$root/uv-cache"
+root=${BREWERY_COMPILED_ROOT:-/arboretum/tmp/brewery-w13}
+export TMPDIR="${TMPDIR:-/arboretum/tmp}" UV_CACHE_DIR="$root/uv-cache"
 mkdir -p "$root"
 source_pin() {
     project=$1 pin=$2
@@ -30,5 +30,5 @@ fi
 if [ ! -x "$root/.venv/bin/python" ]; then
     uv venv --python 3.12.15 --no-python-downloads "$root/.venv"
 fi
-uv pip sync --only-binary=:all: --python "$root/.venv/bin/python" compiled_program.requirements.txt
+uv pip sync --require-hashes --only-binary=:all: --python "$root/.venv/bin/python" compiled_program.requirements.txt
 "$root/.venv/bin/python" -c 'import sys; assert sys.version_info[:3] == (3, 12, 15)'

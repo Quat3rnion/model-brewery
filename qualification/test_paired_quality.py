@@ -76,7 +76,7 @@ def write_side(side_fixture):
 
 class PairedQuality(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(dir="/arboretum", prefix="paired-quality-test-")
+        self.tmp = tempfile.TemporaryDirectory(prefix="paired-quality-test-")
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.left = build_side(self.root, "left", [True, True, "unparsed", "#### 999999", True],

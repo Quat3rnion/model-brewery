@@ -45,8 +45,9 @@ STORAGE_DTYPES = {
 # becomes an inert placeholder and no global is ever called.
 SAFE_CONTAINERS = {"OrderedDict", "defaultdict"}
 
-# Data-only pickle opcode allowlist. Ext opcodes (out-of-band buffers), BUILD,
+# Data-only pickle opcode allowlist. Ext opcodes (out-of-band buffers),
 # NEWOBJ(_V2), INST, OBJ, STACK_GLOBAL and deprecated encodings are refused.
+# BUILD is accepted only for a safe container, and its state is discarded.
 ALLOWED_OPCODES = frozenset("""
     PROTO STOP GLOBAL PERSID BINPERSID REDUCE
     EMPTY_TUPLE TUPLE TUPLE1 TUPLE2 TUPLE3
@@ -55,7 +56,7 @@ ALLOWED_OPCODES = frozenset("""
     BININT BININT1 BININT2
     BINUNICODE SHORT_BINUNICODE BINUNICODE8 SHORT_BINBYTES BINBYTES BINBYTES8
     BINPUT BINGET MEMOIZE GET
-    MARK POP POP_MARK DUP
+    MARK POP POP_MARK DUP LONG1 BUILD
 """.split())
 
 
@@ -146,6 +147,13 @@ def _interpret_pickle(raw):
                 else:
                     need(isinstance(args, tuple), "pickle REDUCE without a tuple argument")
                     stack.append(_StubRecord(target.tag, args))
+            elif name == "BUILD":
+                # nn.Module.state_dict() sets _metadata this way. Nothing is
+                # restored and no __setstate__ runs: the state is dropped.
+                state = pop()
+                need(bool(stack) and type(stack[-1]).__name__ in SAFE_CONTAINERS
+                     and isinstance(stack[-1], dict) and type(state) is dict,
+                     f"pickle BUILD outside a safe container at {pos}")
             elif name == "MARK":
                 marks.append(len(stack))
             elif name == "EMPTY_TUPLE":
@@ -183,7 +191,7 @@ def _interpret_pickle(raw):
                     target[key] = value
             elif name in ("NONE", "NEWTRUE", "NEWFALSE"):
                 stack.append({"NONE": None, "NEWTRUE": True, "NEWFALSE": False}[name])
-            elif name in ("BININT", "BININT1", "BININT2", "BINUNICODE", "SHORT_BINUNICODE",
+            elif name in ("BININT", "BININT1", "BININT2", "LONG1", "BINUNICODE", "SHORT_BINUNICODE",
                           "BINUNICODE8", "SHORT_BINBYTES", "BINBYTES", "BINBYTES8"):
                 stack.append(arg)
             elif name == "BINPUT":
@@ -301,9 +309,8 @@ def _decode(values, dtype):
         exponent, mantissa = (values >> 2) & 0x1F, (values & 3).astype(np.float32)
         out = np.where(exponent == 0, mantissa * np.float32(2.0 ** -16),
                        (1.0 + mantissa / 4.0) * np.power(np.float32(2.0), (exponent.astype(np.int32) - 15).astype(np.float32)))
-        infinite = (exponent == 31) & (mantissa == 0)
-        out = np.where(infinite, np.float32("inf"), out)
-        out = np.where(exponent == 31, np.float32("nan"), out)
+        out = np.where(exponent == 31, np.where(mantissa == 0, np.float32("inf"),
+                                                np.float32("nan")), out)
         return np.where((values >> 7) & 1, -out, out).astype(np.float32).tolist()
     if dtype == "float8_e8m0fnu":
         out = np.power(np.float32(2.0), (values.astype(np.int32) - 127).astype(np.float32))
@@ -376,7 +383,7 @@ def _npy_values(stream, dtype, shape, fortran, start, count, member):
 def _inspect_npy(path, tensor, start, count):
     size = path.stat().st_size
     need(0 < size <= MAX_FILE_BYTES, "NPY file exceeds size limit")
-    name = path.stem if path.name.endswith(".npy") else path.name
+    name = path.stem
     with path.open("rb") as stream:
         dtype, shape, fortran = _npy_header(stream, path.name)
         entry = _entry(name, str(dtype), shape, dtype.itemsize, path.name)
@@ -513,7 +520,7 @@ def inspect_weights(path, *, tensor=None, start=0, count=0):
     need(tensor is None or (isinstance(tensor, str) and tensor), "tensor must be a non-empty name")
     need(tensor is not None or (start == 0 and count == 0),
          "start/count require a tensor name")
-    suffix = path.suffix
+    suffix = path.suffix.lower()
     if suffix == ".npy":
         return _inspect_npy(path, tensor, start, count)
     if suffix == ".npz":

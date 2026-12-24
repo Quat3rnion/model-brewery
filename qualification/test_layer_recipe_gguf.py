@@ -105,7 +105,7 @@ def read_gguf(path):
 
 class GgufLayerRecipe(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory(dir="/arboretum")
+        temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         self.recipe = self.root / "recipe.json"

@@ -12,6 +12,8 @@ from urllib.error import HTTPError
 
 from gguf_workflow_smoke import checksum, controller, request, save
 
+from acceptance_common import require
+
 REPO = Path(__file__).resolve().parents[1]
 HOST = "fixture"
 KINDS = ("weight_inspect", "weight_propose", "weight_tune", "weight_apply")
@@ -89,7 +91,7 @@ def run(root, bins, gguf_python, fmt="gguf"):
     digest = checksum(source)
 
     with controller(root, 0) as url:
-        assert url.startswith("http://127.0.0.1:") and url != "http://127.0.0.1:4141"
+        require(url.startswith("http://127.0.0.1:") and url != "http://127.0.0.1:4141")
 
         def http(route, body=None):
             return request(url, route, body)[0]
@@ -112,11 +114,14 @@ def run(root, bins, gguf_python, fmt="gguf"):
                     raise RuntimeError(f"timed out: {label} {ident}")
                 time.sleep(0.1)
             save(root / f"{label}.json", detail)
-            assert detail["state"] == expect, (label, detail.get("error"), detail)
+            require(detail["state"] == expect, (label, detail.get("error"), detail))
             return detail
 
         def models():
-            return {m["id"]: m for m in http("state")["models"]}
+            # Availability is probed in the background and is not registration.
+            probe = ("available", "reason", "bytes")
+            return {m["id"]: {k: v for k, v in m.items() if k not in probe}
+                    for m in http("state")["models"]}
 
         def refuse(label, ids, options):
             before = {j["id"] for j in http("state")["jobs"]}
@@ -124,32 +129,32 @@ def run(root, bins, gguf_python, fmt="gguf"):
                 http("jobs", payload("weight_apply", ids, options))
             except HTTPError as exc:
                 body = exc.read().decode()
-                assert exc.code == 400, (label, exc.code, body)
+                require(exc.code == 400, (label, exc.code, body))
                 save(root / f"refused-{label}.json", {"status": exc.code, "body": body})
             else:
                 raise AssertionError(f"{label} was accepted")
-            assert {j["id"] for j in http("state")["jobs"]} == before
+            require({j["id"] for j in http("state")["jobs"]} == before)
 
         state = http("state")
-        assert state["models"] == [] and state["jobs"] == []
-        assert all(state["hosts"][0]["capabilities"].get(k) for k in KINDS), "release lacks managed weight jobs"
+        require(state["models"] == [] and state["jobs"] == [])
+        require(all(state["hosts"][0]["capabilities"].get(k) for k in KINDS), "release lacks managed weight jobs")
         if fmt == "hgn":
-            assert state["hosts"][0]["capabilities"].get("weight_hgn"), "release lacks HGN editing"
+            require(state["hosts"][0]["capabilities"].get("weight_hgn"), "release lacks HGN editing")
         source_id = register(source.name, fmt)
         other_id = register(other.name, fmt)
         cal, held, overlap = [register(f"{p}.json", "weight-calibration")
                               for p in ("calibration", "held-out", "overlap")]
         initial = models()
         inspected = job("inspect", "weight_inspect", [source_id], {"tensor": TENSOR, "index": [0, 1]})
-        assert inspected["result"]["report"]["value"] == 2
+        require(inspected["result"]["report"]["value"] == 2)
         inventory = job("inventory", "weight_inspect", [source_id],
                         {"mode": "inventory", "offset": 0, "limit": 16})["result"]["report"]
         pin = inventory["source_sha256"]
-        assert pin == digest and inventory["total"] == 1
+        require(pin == digest and inventory["total"] == 1)
         tile_opts = {"mode": "tile", "tensor": TENSOR, "origin": [0, 0], "shape": [2, 2],
                      "source_sha256": pin}
         tile = job("tile", "weight_inspect", [source_id], tile_opts)["result"]["report"]
-        assert tile["source_sha256"] == pin and tile["values"] == [[1, 2], [3, 4]]
+        require(tile["source_sha256"] == pin and tile["values"] == [[1, 2], [3, 4]])
         job("stale-tile", "weight_inspect", [other_id], tile_opts, expect="failed")
         manual = job("manual-review", "weight_propose", [source_id], {"source_sha256": pin, "edits": [
             {"tensor": TENSOR, "index": [0, 1], "op": "delta", "value": 0.5},
@@ -158,22 +163,23 @@ def run(root, bins, gguf_python, fmt="gguf"):
                    "source_sha256": pin}
         auto = job("auto-review", "weight_tune", [source_id, cal, held], options)
         tuning = auto["result"]["report"]["tune"]
-        assert tuning["calibration"] == {"before_mse": 0.5, "after_mse": 0}
-        assert tuning["held_out"] == {"before_mse": 0, "after_mse": 1.75, "regression": True}
+        require(tuning["calibration"] == {"before_mse": 0.5, "after_mse": 0})
+        require(tuning["held_out"] == {"before_mse": 0, "after_mse": 1.75, "regression": True})
         declined = job("overlap", "weight_tune", [source_id, cal, overlap], options, expect="failed")
         # The service intentionally does not expose private helper diagnostics.
         # Check the job failed in the real helper, then replay the isolated
         # inputs to distinguish split overlap from unrelated helper errors.
         private_log = root / "worker/jobs" / declined["id"] / "engine-stderr.log"
-        assert "weight helper rejected the job" in private_log.read_text()
-        replay = subprocess.run([root / "python-weight-tune", source, "--source-sha256", digest,
+        require("weight helper rejected the job" in private_log.read_text())
+        tune = json.loads((root / "worker.json").read_text())["engine_env"]["BREWERY_WEIGHT_TUNE"]
+        replay = subprocess.run([tune, source, "--source-sha256", digest,
                                  "--tensor", TENSOR, "--indices", json.dumps(options["indices"]),
                                  "--max-update", "1", "--calibration", inputs/"calibration.json",
                                  "--held-out", inputs/"overlap.json"], capture_output=True,
                                 text=True, timeout=10)
-        assert replay.returncode and "overlap" in replay.stderr.lower(), replay.stderr
-        assert models() == initial and source.read_bytes() == original
-        assert not list((root / "worker").glob("jobs/*/work/edited.*"))
+        require(replay.returncode and "overlap" in replay.stderr.lower(), replay.stderr)
+        require(models() == initial and source.read_bytes() == original)
+        require(not list((root / "worker").glob("jobs/*/work/edited.*")))
 
         for label, ident, proposal_id, reviewed in (
             ("unreviewed", source_id, manual["id"], False),
@@ -188,23 +194,23 @@ def run(root, bins, gguf_python, fmt="gguf"):
             ("auto", auto, [([0, 0], 1, 2), ([1, 1], 4, 3)], (2, 2, 3, 3)),
         ):
             reviewed = review["result"]["report"]["proposal"]
-            assert reviewed["schema"] == "brewery.weight-edit-proposal.v1"
-            assert reviewed["source_sha256"] == digest
-            assert [(e["index"], e["before"], e["after"]) for e in reviewed["edits"]] == edits
+            require(reviewed["schema"] == "brewery.weight-edit-proposal.v1")
+            require(reviewed["source_sha256"] == digest)
+            require([(e["index"], e["before"], e["after"]) for e in reviewed["edits"]] == edits)
             dtype = "BF16" if fmt == "hgn" else "F16"
-            assert all(e["tensor"] == TENSOR and e["dtype"] == dtype for e in reviewed["edits"])
+            require(all(e["tensor"] == TENSOR and e["dtype"] == dtype for e in reviewed["edits"]))
             final = job(f"{label}-apply", "weight_apply", [source_id],
                         {"proposal_job_id": review["id"], "reviewed": True})
             model = models()[final["result"]["library_model_id"]]
             path = Path(model["path"])
-            assert model["host"] == HOST and model["kind"] == fmt
-            assert path == root / "worker" / "jobs" / final["id"] / f"work/edited.{fmt}"
-            assert final["result"]["verified"] is True
-            assert path.read_bytes() == make_matrix(expected)
-            assert source.read_bytes() == original
+            require(model["host"] == HOST and model["kind"] == fmt)
+            require(path == root / "worker" / "jobs" / final["id"] / f"work/edited.{fmt}")
+            require(final["result"]["verified"] is True)
+            require(path.read_bytes() == make_matrix(expected))
+            require(source.read_bytes() == original)
             results[label] = {"job_id": final["id"], "weights": expected, "model_id": model["id"],
                               "path": str(path), "sha256": checksum(path)}
-        assert len(models()) == len(initial) + 2
+        require(len(models()) == len(initial) + 2)
         return {"scratch": str(root), "source": str(source), "source_sha256": digest,
                 "outputs": results, "calibration": tuning["calibration"], "held_out": tuning["held_out"],
                 "rejected": ["overlap", "unreviewed", "wrong-source", "inspect-is-not-proposal"]}

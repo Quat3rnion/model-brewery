@@ -95,7 +95,7 @@ def mini_fixture(root):
 
 class PrepareStructural(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(dir="/arboretum"))
+        self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
     def build(self, name="out", fixture=None, *extra):
@@ -217,7 +217,7 @@ class PrepareStructural(unittest.TestCase):
 class PrepareReviewedFixture(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tmp = Path(tempfile.mkdtemp(dir="/arboretum"))
+        cls.tmp = Path(tempfile.mkdtemp())
         cls.out = cls.tmp / "tokenizer-compat"
         cls.before = {p.name: sha256(p) for p in FIXTURE.iterdir() if p.is_file()}
         cls.proc = run_tool(FIXTURE, cls.out)

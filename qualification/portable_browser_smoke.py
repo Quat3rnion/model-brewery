@@ -9,6 +9,8 @@ import tempfile
 from managed_safetensors_smoke import fixture, write_fixture
 from managed_weight_smoke import HOST, REPO, controller, request, save
 
+from acceptance_common import require
+
 
 def run(root, bins, python, web):
     (root / "bin").symlink_to(bins)
@@ -30,9 +32,9 @@ def run(root, bins, python, web):
             del os.environ[key]
     os.environ["BREWERY_WEB_DIST"] = str(web)
     with controller(root, 0) as url:
-        assert not url.endswith(":4141")
+        require(not url.endswith(":4141"))
         state, _ = request(url, "state")
-        assert state["hosts"][0]["capabilities"].get("portable_inspect"), "missing inspector"
+        require(state["hosts"][0]["capabilities"].get("portable_inspect"), "missing inspector")
         request(url, "models", {"host": HOST, "kind": "hf", "path": str(source),
                                 "name": "Portable fixture"})
         subprocess.run(["node", "--input-type=module", "-e", """
@@ -54,8 +56,8 @@ def run(root, bins, python, web):
             } finally { await browser.close(); }
         """, url], cwd=REPO / "web", timeout=90, check=True)
         state, _ = request(url, "state")
-        assert len(state["jobs"]) == 2 and all(
-            j["kind"] == "portable_inspect" and j["state"] == "succeeded" for j in state["jobs"])
+        require(len(state["jobs"]) == 2 and all(
+            j["kind"] == "portable_inspect" and j["state"] == "succeeded" for j in state["jobs"]))
         print("Library inventory and exact I64 slice passed on a fresh worker.")
 
 

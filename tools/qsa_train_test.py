@@ -47,7 +47,7 @@ class TeacherPlacementTest(unittest.TestCase):
 
 class TeacherSourcePolicyTest(unittest.TestCase):
     def test_standard_dense_qwen_source(self):
-        with tempfile.TemporaryDirectory(dir="/arboretum") as directory:
+        with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             config = {"model_type": "qwen3_5", "text_config": {}, "vision_config": {}}
             payload = json.dumps(config).encode("utf-8")
@@ -72,7 +72,7 @@ class TeacherSourcePolicyTest(unittest.TestCase):
             ({}, "adapter_config.json", "adapter"),
             ({}, "shard-00001-model-00001-of-00001.safetensors", "distributed checkpoint"),
         ):
-            with self.subTest(changes=changes, marker=marker), tempfile.TemporaryDirectory(dir="/arboretum") as directory:
+            with self.subTest(changes=changes, marker=marker), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 (root / "config.json").write_text(json.dumps(config | changes), encoding="utf-8")
                 (root / "model.safetensors").touch()
@@ -82,7 +82,7 @@ class TeacherSourcePolicyTest(unittest.TestCase):
                     teacher_source(root)
 
     def test_disallows_versioned_tokenizer_selector(self):
-        with tempfile.TemporaryDirectory(dir="/arboretum") as directory:
+        with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "tokenizer.json").write_text("{}", encoding="utf-8")
             (root / "tokenizer_config.json").write_text(
@@ -94,7 +94,7 @@ class TeacherSourcePolicyTest(unittest.TestCase):
 
 class OfflineQsaTrainingTest(unittest.TestCase):
     def test_trains_and_exports_only_indexers_from_frozen_qwen(self):
-        with tempfile.TemporaryDirectory(dir="/arboretum") as directory:
+        with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             teacher = root / "teacher"
             tokenizer = Tokenizer(WordLevel({

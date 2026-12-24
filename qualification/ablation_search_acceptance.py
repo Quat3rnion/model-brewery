@@ -17,7 +17,9 @@ from weight_space_acceptance import ARB, PINS, REPO, SAFE, require, save, setup,
 
 sys.path.insert(0, str(REPO / "tools"))
 from direction_prompt_cache import cached_source, group_id, normalize
+from acceptance_common import binary_hashes, check_manifest, new_evidence
 
+A2_RUNNER = "cc9ca0889c004524e2c371fae73276e6e7dca6f30e52473b03710cf5d9f61f36"
 PIN_ROOT = ARB / "pins/lanternfish-1bcb466"
 A1 = ARB / "brewery-a1-evidence"
 EXTRA = (
@@ -166,13 +168,14 @@ def main():
     args = parser.parse_args()
     require((ARB / "xa-scratch").resolve() in args.root.resolve().parents, "use isolated xa-scratch")
     args.root.mkdir(parents=True, exist_ok=True)
-    args.evidence.mkdir(parents=True, exist_ok=True)
+    new_evidence(args.evidence)
     args.web_dist = args.root / "web"
     args.web_dist.mkdir(exist_ok=True)
     require(sha(SAFE) == PINS[SAFE], "SafeTensors digest mismatch")
     args.bins = args.bins.resolve()
     args.runner = args.runner.resolve()
-    subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=PIN_ROOT, check=True)
+    check_manifest(PIN_ROOT / "SHA256SUMS")
+    require(sha(args.runner) == A2_RUNNER, "A2 runner hash mismatch")
     with tempfile.TemporaryDirectory(prefix="isolated-", dir=args.root) as tmp:
         run = Path(tmp)
         env = setup(args, run)
@@ -185,7 +188,7 @@ def main():
             "BREWERY_LANTERNFISH_PROJECTION_LIB_DIR": "/arboretum/llama-a4/build/bin",
             "BREWERY_CONTRAST_CACHE": str(cache),
             "BREWERY_SCRATCH_CHECKS_RUNNER": str(args.runner),
-            "BREWERY_SCRATCH_CHECKS_RUNNER_SHA256": sha(args.runner),
+            "BREWERY_SCRATCH_CHECKS_RUNNER_SHA256": A2_RUNNER,
         })
         save(run, "worker", cfg)
         (run / "worker.json").chmod(0o600)
@@ -207,8 +210,7 @@ def main():
                 require(match and int(match[2]) not in (0, 3000, 4095, 4141), "invalid isolated listen port")
                 report = exercise(match[1], run, pins, args.trials, args.evidence, args.behavior,
                                   args.seed, args.max_children)
-                report["bins"] = {name: sha(args.bins / name)
-                                  for name in ("brewery", "brewery-worker", "brewery-dispatch", "brewery-engine")}
+                report["bins"] = binary_hashes(args.bins)
                 report["runner_sha256"] = sha(args.runner)
                 save(args.evidence, "report", report)
             finally:

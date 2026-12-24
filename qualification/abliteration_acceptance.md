@@ -115,3 +115,5 @@ comparisons have Holm-adjusted p = 1.0. The data do not show a measurable
 reduction for either child. Both completed W4 integrity, smoke and behavior
 checks. Heretic changed the first-token distribution more and had higher
 perplexity than stock.
+
+Report digests: [`abliteration_acceptance.evidence.sha256`](abliteration_acceptance.evidence.sha256).

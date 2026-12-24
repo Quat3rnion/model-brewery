@@ -23,6 +23,7 @@ def module():
     return mod
 
 
+@unittest.skipUnless(HALO.is_dir(), "set HALO_HY4_TOOLS to the halo-infer gguf-tools checkout")
 class Hy4Plan(unittest.TestCase):
     def test_metadata_only_override_and_engram_extent(self):
         plan = module()

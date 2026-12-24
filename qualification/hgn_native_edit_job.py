@@ -12,6 +12,8 @@ import subprocess
 import tempfile
 import time
 
+from acceptance_common import clean_env, require
+
 
 def checkpoint(path):
     parts = []
@@ -57,14 +59,14 @@ def exercise(bins, directory, evidence):
         dispatch = root / "dispatch.json"
         dispatch.write_text(json.dumps({"hosts": {identity: {
             "local": True, "worker": str(bins / "brewery-worker"), "config": str(config)}}}))
-        env = dict(os.environ, BREWERY_DISPATCH_CONFIG=str(dispatch), BREWERY_WORKER_CONFIG=str(config))
+        env = clean_env(dispatch.parent, BREWERY_DISPATCH_CONFIG=dispatch, BREWERY_WORKER_CONFIG=config)
         inp = dict(id="fixture-stock", host=identity, kind="hgn-v2", path=str(path))
 
         def call(action, identity_, job_id, job=None):
             child = subprocess.run([bins / "brewery-dispatch", action, identity_, job_id],
                                    input=json.dumps(job) if job is not None else None,
                                    env=env, capture_output=True, text=True, timeout=10)
-            assert child.returncode == 0, (child.stdout, child.stderr)
+            require(child.returncode == 0, (child.stdout, child.stderr))
             return json.loads(child.stdout)
 
         def run_edit(job_id, layer, pin, producer=None):
@@ -97,32 +99,32 @@ def exercise(bins, directory, evidence):
             raise TimeoutError(job_id)
 
         first = run_edit("h4-first", 0, stock_sha)
-        assert first["state"] == "succeeded", first
+        require(first["state"] == "succeeded", first)
         one = first["result"]["report"]
         second = run_edit("h4-second", 1, one["revision_sha256"], "h4-first")
-        assert second["state"] == "succeeded", second
+        require(second["state"] == "succeeded", second)
         two = second["result"]["report"]
-        assert one["parent_sha256"] == stock_sha == hashlib.sha256(path.read_bytes()).hexdigest()
-        assert two["parent_sha256"] == one["revision_sha256"]
+        require(one["parent_sha256"] == stock_sha == hashlib.sha256(path.read_bytes()).hexdigest())
+        require(two["parent_sha256"] == one["revision_sha256"])
         for jid, report, layer_count in [("h4-first", one, 1), ("h4-second", two, 2)]:
             work = worker / "jobs" / jid / "work" / "brewery-private-hgn-scratch"
             model = work / "model.hgn"
             data = model.read_bytes()
-            assert len(data) == len(stock)
-            assert hashlib.sha256(data).hexdigest() == report["revision_sha256"]
-            assert json.loads((work / "hgn-feedback.json").read_text()) == report
+            require(len(data) == len(stock))
+            require(hashlib.sha256(data).hexdigest() == report["revision_sha256"])
+            require(json.loads((work / "hgn-feedback.json").read_text()) == report)
             for i in range(4):
                 at = offset + i * 64
                 expected = (b"\0" * 4 if i < 2 * layer_count else stock[at:at+4])
-                assert data[at:at+4] == expected and data[at+4:at+64] == stock[at+4:at+64]
+                require(data[at:at+4] == expected and data[at+4:at+64] == stock[at+4:at+64])
             unpublished = subprocess.run(
                 [bins / "brewery-worker", "rpc"],
                 input=json.dumps({"op": "describe", "input": {**inp, "path": str(model)}}),
                 env=env, capture_output=True, text=True, timeout=10)
-            assert "private HGN scratch is not published" in unpublished.stdout, unpublished.stdout
+            require("private HGN scratch is not published" in unpublished.stdout, unpublished.stdout)
         bad = run_edit("h4-bad-pin", 0, "0" * 64)
-        assert bad["state"] == "failed", bad
-        assert not (worker / "jobs" / "h4-bad-pin" / "work").exists()
+        require(bad["state"] == "failed", bad)
+        require(not (worker / "jobs" / "h4-bad-pin" / "work").exists())
         evidence.write_text(json.dumps(dict(parent=stock_sha, first=one, second=two,
                                             private_describe_rejected=True, bad_pin_rejected=True,
                                             release_qualified=False), indent=2) + "\n")
