@@ -3719,8 +3719,10 @@ Findings and replays are not release-qualified.
 Run `sh tools/provision_compiled_program.sh fetch` to fetch the pinned CPU
 compiler sources and Python wheels. Use `offline` in place of `fetch` to
 sync the environment from the local cache. The environment uses Python
-3.12.15 under `/arboretum/tmp/brewery-w13`; it does not modify the system
-Python. Tracr and ALTA both use the Apache-2.0 license. The ALTA compiler uses
+3.12.15 under `/arboretum/tmp/brewery-w13`; set `BREWERY_COMPILED_ROOT` to
+use another directory. It does not modify the system Python. Each wheel is
+installed only when it matches a hash in `compiled_program.requirements.txt`.
+Tracr and ALTA both use the Apache-2.0 license. The ALTA compiler uses
 its pinned source tree; its training and data packages are not required.
 
 Set these controller environment variables before startup:
