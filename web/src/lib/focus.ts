@@ -47,3 +47,33 @@ export async function keepFocus<T>(action: () => Promise<T>, next: () => HTMLEle
     }
   }
 }
+
+/** The heading of the current view. It is the focus target of last resort. */
+export const pageHeading = () => document.querySelector<HTMLElement>('main h1');
+
+/**
+ * Attachment. If an update removes this element while it holds focus, move
+ * focus to `next`. It does nothing if the operator moved on first.
+ */
+export function focusWhenRemoved(next: () => HTMLElement | null | undefined) {
+  return (element: HTMLElement) => {
+    let held = element.contains(document.activeElement);
+    // A browser can send focusout for a removed element, so watch where focus or the pointer goes.
+    // A prevented mousedown does not move focus.
+    const observe = (event: Event) => {
+      const inside = event.target instanceof Node && element.contains(event.target);
+      if (inside || !event.defaultPrevented) held = inside;
+    };
+    document.addEventListener('focusin', observe);
+    document.addEventListener('mousedown', observe);
+    return () => {
+      document.removeEventListener('focusin', observe);
+      document.removeEventListener('mousedown', observe);
+      if (!held) return;
+      const visit = route.capture();
+      void tick().then(() => {
+        if (visit.current() && document.activeElement === document.body) next()?.focus();
+      });
+    };
+  };
+}

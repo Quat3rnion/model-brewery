@@ -39,7 +39,7 @@ Use `--line-strong` for control borders and `--focus` for focus indicators. In d
 
 Use `web/src/components/Submit.svelte` for gated job actions. It disables the button while busy or blocked. It shows the blocking reasons beside the action.
 
-Keep a review step before destructive actions. `web/src/components/CancelButton.svelte` asks the operator to confirm cancellation. `web/src/views/Library.svelte` confirms removal of an entry and states that the source files stay on the host. Entries on Backend downloads cannot be registered again by hand.
+Keep a review step before destructive actions. Use `web/src/components/Confirm.svelte` for each inline confirmation. It focuses the safe choice and returns focus. It does not put the dangerous choice under the pointer, and a double click does not confirm. Put one line on the consequence in its body. `web/src/components/CancelButton.svelte` uses it to confirm cancellation. `web/src/views/Library.svelte` confirms removal of an entry and states that the source files stay on the host. Entries on Backend downloads cannot be registered again by hand.
 
 Show unsaved changes and their available actions. `web/src/views/Settings.svelte` provides Save and Discard changes. `web/src/views/Profiles.svelte` saves a new immutable revision. `web/src/views/Weights.svelte` puts visual and typed GGUF edits in one manual proposal. It shows the proposed values and requires confirmation before it applies a separate revision.
 
@@ -91,7 +91,7 @@ Use semantic links, buttons, forms, labels, and fieldsets. Connect hints to cont
 - Use `keepFocus(action, next)` from `web/src/lib/focus.ts` for an action that disables or removes its own button. Use `openAt(heading)` for an editor that opens below its button.
 - Show the progress and result of a settings action in the section with its button, not at the top of the page.
 - Use `web/src/components/InventoryReadAll.svelte` for a tensor list with more than one remaining page. One click starts one job after the other, and Stop ends the sequence. Use `web/src/components/LayerRange.svelte` to change many layers. It refuses a blank or unknown layer and says what the change does.
-- Use `focusAfterRemoval(() => { open = false; }, () => openButton)` when an action removes the focused control. Give the helper a function that finds the next control after the update. It does not move focus if the action leaves focus on another control.
+- Use `focusAfterRemoval(() => { open = false; }, () => openButton)` when an action removes the focused control. Give the helper a function that finds the next control after the update. It does not move focus if the action leaves focus on another control. If a poll or a parent can remove the control, attach `{@attach focusWhenRemoved(next)}` to it. Without a better target, use `pageHeading`.
 
 Convert uses the four-stage host decisions from `/api/state`. A complete managed HGN request also gets a debounced check at `POST /api/conversions/eligibility`. That check does not queue work. GGUF can run only on the host that holds the selected source. Convert and Profiles keep the selected format in the hash query.
 

@@ -1,52 +1,25 @@
 <script lang="ts">
-  import { api, errorText } from '../lib/api';
+  import { api } from '../lib/api';
   import { brewery } from '../lib/store.svelte';
+  import { focusWhenRemoved, pageHeading } from '../lib/focus';
   import { isActive, isCancelling } from '../lib/format';
   import type { JobSummary } from '../lib/types';
+  import Confirm from './Confirm.svelte';
 
-  let { job, small = true }: { job: JobSummary; small?: boolean } = $props();
-  let confirming = $state(false);
-  let busy = $state(false);
-  let error = $state<string | null>(null);
-  const can = $derived(isActive(job.state) && !isCancelling(job));
+  // next: focus target when the job ends while this control has focus.
+  let { job, small = true, next = pageHeading }: { job: JobSummary; small?: boolean; next?: () => HTMLElement | null | undefined } = $props();
+  const uid = $props.id();
 
   async function cancel() {
-    busy = true;
-    error = null;
-    try {
-      await api.cancelJob(job.id);
-      confirming = false;
-      await brewery.refresh();
-    } catch (e) {
-      error = errorText(e);
-    } finally {
-      busy = false;
-    }
+    await api.cancelJob(job.id);
+    await brewery.refresh();
   }
 </script>
 
-{#if can}
-  <span class="cancel">
-    {#if confirming}
-      <button type="button" class="btn danger {small ? 'small' : ''}" disabled={busy} onclick={cancel}>{busy ? 'Cancelling…' : 'Confirm cancel'}</button>
-      <button type="button" class="btn ghost {small ? 'small' : ''}" disabled={busy} onclick={() => (confirming = false)}>Keep</button>
-    {:else}
-      <button type="button" class="btn danger {small ? 'small' : ''}" onclick={() => (confirming = true)} aria-label="Cancel job {job.id}">Cancel</button>
-    {/if}
-    {#if error}<span class="xs err" role="alert">{error}</span>{/if}
-  </span>
-{:else if isCancelling(job)}
-  <span class="xs muted">Waiting for the job to stop.</span>
+{#if isCancelling(job)}
+  <span class="xs muted" id="{uid}-wait" tabindex="-1" {@attach focusWhenRemoved(next)}>Waiting for the job to stop.</span>
+{:else if isActive(job.state)}
+  <Confirm {small} trigger="Cancel" triggerLabel="Cancel job {job.id}" name="Confirm cancellation" keep="Keep job"
+    confirm="Confirm cancel" busyLabel="Cancelling…" action={cancel}
+    next={() => document.getElementById(`${uid}-wait`) ?? next()}>The job stops. Its partial output is not used.</Confirm>
 {/if}
-
-<style>
-  .cancel {
-    display: inline-flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px;
-  }
-  .err {
-    color: var(--bad);
-  }
-</style>
