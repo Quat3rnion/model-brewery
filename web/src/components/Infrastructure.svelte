@@ -2,7 +2,7 @@
   import { api, ApiError, errorText } from '../lib/api';
   import { onMount, tick } from 'svelte';
   import { adminActionAllowed, parseAdminState, type AdminAction, type AdminState } from '../lib/admin';
-  import { focusAfterRemoval } from '../lib/focus';
+  import { focusAfterRemoval, keepFocus } from '../lib/focus';
   import { route } from '../lib/route.svelte';
   import { formatTime } from '../lib/format';
   import { brewery } from '../lib/store.svelte';
@@ -22,11 +22,14 @@
   let status = $state<'idle' | 'loading' | 'ok' | 'unavailable' | 'error'>('idle');
   let error = $state<string | null>(null);
   let busy = $state<string | null>(null);
-  let actionError = $state<string | null>(null);
-  let actionNote = $state('');
+  /** The result of the last action. It shows in the section with the button. */
+  let outcome = $state<{ section: Section; host: string; error?: boolean; text: string } | null>(null);
   let visitedHosts = $state<string[]>([]);
   let directoryStatus = $state<{host:string;message:string;error?:boolean}|null>(null);
   let mounted = false;
+  type Section = 'policy' | 'weights' | 'enrollment' | 'runtimes';
+  const SECTION: Record<string, Section> = { set_host_policy: 'policy', set_host_resources: 'policy', set_weight_editor: 'weights', setup_weight_editor: 'weights',
+    install_runtime: 'runtimes', enable_runtime: 'runtimes', disable_runtime: 'runtimes' };
   const sections: Record<string, string> = { infrastructure: 'infrastructure', weights: 'weight-settings-h',
     policy: 'host-policy-h', directories: 'model-directories-h', runtimes: 'wk-h' };
   const policy = $derived(hostId ? st?.hosts?.find(h => h.id === hostId) : st?.hosts?.[0]);
@@ -91,7 +94,7 @@
       handle(e);
     }
   }
-  function refresh() { if (confirmRefresh()) void load(); }
+  function refresh() { if (confirmRefresh()) void keepFocus(load, () => document.getElementById('refresh-infrastructure')); }
   function handle(e: unknown) {
     if (e instanceof ApiError && (e.status === 503 || e.status === 404 || e.status === 405)) {
       status = 'unavailable';
@@ -126,31 +129,32 @@
     } finally { busy=null; }
   }
 
-  async function act(a: AdminAction | PolicyAction, label: string): Promise<boolean> {
+  function act(a: AdminAction | PolicyAction, label: string): Promise<boolean> {
+    const heading = document.getElementById(SECTION[a.action] === 'policy' ? 'host-policy-h' : SECTION[a.action] === 'weights' ? 'weight-settings-h' : 'wk-h');
+    return keepFocus(() => perform(a, label), () => ('runtime' in a ? document.getElementById(`runtime-${a.runtime}`) : null) ?? heading);
+  }
+  async function perform(a: AdminAction | PolicyAction, label: string): Promise<boolean> {
     if (!st || blocked) return false;
     busy = label;
-    const enrollmentAction = ['set_resource_policy', 'enroll', 'approve', 'deactivate', 'install_runtime', 'enable_runtime', 'disable_runtime'].includes(a.action);
-    actionError = null;
-    actionNote = '';
+    const section = SECTION[a.action] ?? 'enrollment';
+    outcome = { section, host: a.worker, text: `${label}…` };
     try {
       const s = parseAdminState(await api.adminAction(a));
       if (!s) throw new Error('Invalid infrastructure settings response. Refresh to check the outcome.');
-      await focusAfterRemoval(() => {
-        st = s;
-        confirmDeactivate = null;
-        reviewPool = null;
-      }, () => document.getElementById('wk-h'));
-      if (enrollmentAction && document.activeElement === document.body) document.getElementById('wk-h')?.focus();
-      actionNote = a.action === 'set_resource_policy' ? `Pool membership saved for ${a.worker}.`
+      st = s;
+      confirmDeactivate = null;
+      reviewPool = null;
+      const text = a.action === 'set_resource_policy' ? `Pool membership saved for ${a.worker}.`
         : a.action === 'set_host_policy' ? `Admission policy saved for ${a.worker}.`
         : a.action === 'set_host_resources' ? `Resource limits saved for ${a.worker}.`
         : `${label}: complete.`;
+      outcome = { section, host: a.worker, text };
       void brewery.refresh();
       void refreshReadiness();
       return true;
     } catch (e) {
-      if (e instanceof ApiError && [401,403].includes(e.status)) handle(e);
-      else actionError = `${label}: ${errorText(e)}${e instanceof ApiError && e.status === 409 ? ' Refresh infrastructure and review the latest settings before retrying.' : ''}`;
+      if (e instanceof ApiError && [401,403].includes(e.status)) { handle(e); outcome = null; }
+      else outcome = { section, host: a.worker, error: true, text: `${label}: ${errorText(e)}${e instanceof ApiError && e.status === 409 ? ' Refresh infrastructure and review the latest settings before retrying.' : ''}` };
       return false;
     } finally {
       busy = null;
@@ -175,12 +179,10 @@
     <p class="muted small">Review admission and resource limits for each host. Manage worker enrollment, runtimes and conversion pool membership. The audit log records changes.</p>
   </div>
   <SshHosts {confirmRefresh} onDirty={(dirty) => trackDraft('ssh', '', dirty)} />
-  <div><button type="button" class="btn small" onclick={refresh} disabled={!!busy || status === 'loading'}>Refresh infrastructure</button></div>
+  <div><button id="refresh-infrastructure" type="button" class="btn small" onclick={refresh} disabled={!!busy || status === 'loading'}>Refresh infrastructure</button></div>
     {#if status === 'loading' && !st}<p class="muted">Loading…</p>{/if}
     {#if status === 'unavailable'}<p class="note warn">Infrastructure settings unavailable: {error}</p>{/if}
-    {#if status === 'error'}<div class="note bad" role="alert"><p>{error}</p><button type="button" class="btn small" onclick={refresh}>Retry</button></div>{/if}
-    {#if actionError}<p class="note bad" role="alert">{actionError}</p>{/if}
-    {#if actionNote}<p class="note info" role="status">{actionNote}</p>{/if}
+    {#if status === 'error'}<div class="note bad" role="alert"><p>{error}{#if st} The page shows the last loaded values. You cannot change them until a refresh succeeds.{/if}</p><button type="button" class="btn small" onclick={refresh}>Retry</button></div>{/if}
 
     {#if st}
       <section class="panel" aria-labelledby="host-controls-h">
@@ -199,8 +201,10 @@
               <div class:stack={active} hidden={!active}>
                 <HostPolicy {host} {active} busy={blocked} save={act}
                   onDirty={(dirty) => trackDraft(`policy:${host.id}`, host.id, dirty)} />
+                {@render result('policy', host.id)}
                 <WeightEditorSettings {host} {active} policies={st.hosts} busy={blocked} save={act}
                   onDirty={(dirty) => trackDraft(`editor:${host.id}`, host.id, dirty)} />
+                {@render result('weights', host.id)}
                 <ModelDirectories {host} {active} busy={blocked} save={saveDirectory}
                   onDirty={(dirty) => trackDraft(`directory:${host.id}`, host.id, dirty)} />
                 {#if directoryStatus?.host===host.id}<p class="note small" class:bad={directoryStatus.error} role={directoryStatus.error?'alert':'status'}>{directoryStatus.message}</p>{/if}
@@ -246,6 +250,7 @@
               {:else if w.allow_pool || w.pool_ceiling}
                 <div><button id="review-pool" class="btn small" disabled={blocked} onclick={() => reviewMembership(w.id, w.allow_pool)} aria-describedby="pool-help">Review pool membership</button></div>
               {/if}
+              {@render result('enrollment', w.id)}
               {#if w.runtimes.length}
                 <div class="table-wrap">
                   <table class="data">
@@ -261,15 +266,16 @@
                           <td class="st"><Badge tone={usable ? 'ok' : r.enabled ? 'warn' : 'muted'} label={usable ? 'Ready' : r.enabled ? 'Enabled, not usable' : 'Disabled'} /><Badge tone="muted" label={r.installed ? 'Installed' : 'Not installed'} />{#if !r.available}{' '}<span class="xs muted">{r.reason ?? 'Not available on the worker'}</span>{/if}</td>
                           <td class="r">
                             {#if !r.installed && !installWhy}
-                              <button type="button" class="btn small" disabled={blocked} onclick={() => act({ action: 'install_runtime', worker: w.id, runtime: r.id }, `Install ${r.id} on ${w.id}`)}>{busy === `Install ${r.id} on ${w.id}` ? 'Installing…' : 'Install'}</button>
+                              <button id="runtime-{r.id}" type="button" class="btn small" disabled={blocked && busy !== `Install ${r.id} on ${w.id}`} aria-busy={busy === `Install ${r.id} on ${w.id}`} onclick={() => act({ action: 'install_runtime', worker: w.id, runtime: r.id }, `Install ${r.id} on ${w.id}`)}>{busy === `Install ${r.id} on ${w.id}` ? 'Installing…' : 'Install'}</button>
                             {:else if why && r.available}<span class="xs muted">{why}</span>{:else if why}<span class="xs muted">Cannot enable</span>
-                            {:else}<button type="button" class="btn small" disabled={blocked} onclick={() => act({ action: r.enabled ? 'disable_runtime' : 'enable_runtime', worker: w.id, runtime: r.id }, `${r.enabled ? 'Disable' : 'Enable'} ${r.id} on ${w.id}`)}>{r.enabled ? 'Disable' : 'Enable'}</button>{/if}
+                            {:else}<button id="runtime-{r.id}" type="button" class="btn small" disabled={blocked} onclick={() => act({ action: r.enabled ? 'disable_runtime' : 'enable_runtime', worker: w.id, runtime: r.id }, `${r.enabled ? 'Disable' : 'Enable'} ${r.id} on ${w.id}`)}>{r.enabled ? 'Disable' : 'Enable'}</button>{/if}
                           </td>
                         </tr>
                       {/each}
                     </tbody>
                   </table>
                 </div>
+                {@render result('runtimes', w.id)}
                 <p class="xs muted">Install runs only the operator-provisioned helper on the worker for that runtime; it accepts no paths or commands. Enabling uses an installed runtime and installs nothing. Install results appear in the audit log.</p>
               {/if}
             </li>
@@ -304,6 +310,12 @@
       </section>
     {/if}
 </section>
+
+{#snippet result(section: Section, host: string)}
+  {#if outcome?.section === section && outcome.host === host}
+    <p class="note small" class:bad={outcome.error} class:info={!outcome.error} role={outcome.error ? 'alert' : 'status'}>{outcome.text}</p>
+  {/if}
+{/snippet}
 
 <style>
   .head {

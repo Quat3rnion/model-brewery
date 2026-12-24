@@ -4,7 +4,7 @@
   import { onMount, tick } from 'svelte';
   import { api, errorText } from '../lib/api';
   import { fieldError, visibleBlockers } from '../lib/blockers';
-  import { focusAfterRemoval } from '../lib/focus';
+  import { focusAfterRemoval, keepFocus } from '../lib/focus';
   import {
     DEFAULT_PROVIDER, LIMITS, PROVIDER_KINDS, defaultBaseUrl, endpointChanged, parseProviderSettings,
     providerBody, providerDirty, providerProblems, type Provider, type ProviderKind,
@@ -26,6 +26,8 @@
   let saving = $state(false);
   let saveNotice = $state('');
   let saveError = $state('');
+
+  let saveNote = $state<HTMLElement>();
 
   let keyField = $state<HTMLInputElement>(null!);
   let keyDirty = $state(false);
@@ -122,7 +124,7 @@
           400: 'Check the key. Paste only the API key and try again.',
           403: 'Access denied. Open Settings from the workbench address.',
           409: 'Save the provider first. You cannot change the key while an agent session runs.',
-          503: 'Ask your administrator to check the private key storage of the controller.',
+          503: 'The controller cannot use its private key storage. Give its user write access to the private state directory, then try again.',
         };
         // Never show a response body: an upstream error could echo the key.
         keyError = `HTTP ${r.status}: ${advice[r.status] ?? 'Refresh the provider settings and try again.'}`;
@@ -150,15 +152,15 @@
 
 <svelte:window onpagehide={clearKey} />
 <section class="panel" aria-labelledby="{uid}-h">
-  <header><h2 id="{uid}-h">Agent model provider</h2></header>
+  <header><h2 id="{uid}-h" tabindex="-1">Agent model provider</h2></header>
   <div class="body stack">
     <p class="small muted">The built-in agent sends its requests to this hosted model. It uses the workbench tools and makes scratch revisions only. Only an operator approves a revision in Edits.</p>
     {#if loading}<p role="status" class="small">Loading provider settings…</p>{/if}
     {#if loadError}
       <p class="note warn" role="alert">{loadError}</p>
-      <div><button class="btn small" type="button" onclick={() => { if (confirmRefresh()) void load(); }}>Refresh provider settings</button></div>
+      <div><button class="btn small" type="button" onclick={() => { if (confirmRefresh()) void keepFocus(load, () => document.getElementById(`${uid}-h`)); }}>Refresh provider settings</button></div>
     {:else if !loading}
-      <form class="stack" novalidate onsubmit={save}>
+      <form class="stack" novalidate onsubmit={(event) => { event.preventDefault(); void keepFocus(() => save(event), () => saveNote); }}>
         <div class="grid-2">
           <div class="field">
             <label for="{uid}-kind">Provider kind</label>
@@ -205,9 +207,9 @@
         {#if attempted}<Blockers blockers={problems} />{/if}
         <div class="row">
           <button class="btn primary" type="submit" disabled={saving || (!!saved && !dirty)}>{saving ? 'Saving…' : 'Save provider'}</button>
-          {#if dirty}<button class="btn" type="button" disabled={saving} onclick={() => { reset(saved); saveNotice = saveError = ''; }}>Discard changes</button>{/if}
+          {#if dirty}<button class="btn" type="button" disabled={saving} onclick={() => focusAfterRemoval(() => { reset(saved); saveNotice = saveError = ''; }, () => document.getElementById(`${uid}-kind`))}>Discard changes</button>{/if}
         </div>
-        {#if saveNotice}<p role="status" class="small">{saveNotice}</p>{/if}
+        {#if saveNotice}<p role="status" class="note info small" tabindex="-1" bind:this={saveNote}>{saveNotice}</p>{/if}
         {#if saveError}<p class="note warn" role="alert">{saveError}</p>{/if}
       </form>
 
@@ -215,7 +217,7 @@
         <h3 class="small">API key</h3>
         <p class="small" aria-live="polite">Key status: <strong>{keyConfigured ? 'Configured' : 'Not configured'}</strong></p>
         <p class="small muted" id="{uid}-key-hint">{saved ? 'The saved key is never shown. Set a new key to replace it.' : 'Save the provider before you set its API key.'}</p>
-        <form class="stack" onsubmit={(e) => { e.preventDefault(); void changeKey(false); }}>
+        <form class="stack" onsubmit={(e) => { e.preventDefault(); void keepFocus(() => changeKey(false), () => keyField); }}>
           <div class="field">
             <label for="{uid}-key">New API key</label>
             <input bind:this={keyField} class="input" id="{uid}-key" type="password" autocomplete="off" spellcheck="false" autocapitalize="none"

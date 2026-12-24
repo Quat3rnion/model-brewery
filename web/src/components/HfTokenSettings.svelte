@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
-  import { focusAfterRemoval } from '../lib/focus';
+  import { focusAfterRemoval, keepFocus } from '../lib/focus';
 
   let { confirmRefresh, onDirty }: { confirmRefresh: () => boolean; onDirty: (dirty: boolean) => void } = $props();
   const serviceId = 'backend-hf';
@@ -63,12 +63,12 @@
           400: 'Check the request. For a save, paste only the token and try again.',
           401: 'Sign in to the workbench again, then retry.',
           403: 'Access denied. Open Settings from the workbench address and check that you have permission to change token settings.',
-          404: 'Ask your administrator to check that the built-in downloader is available.',
+          404: 'The built-in downloader is not configured. Set the BREWERY_HF_ variables of the release in the controller service environment, then restart the controller.',
           409: 'The downloader is busy or unavailable. Check Jobs, then refresh the token status before retrying.',
           422: 'The controller could not process the request. Reload Settings and try again.',
-          503: 'Ask your administrator to check the downloader’s token storage and its write permissions.',
+          503: 'The controller cannot write the token file. Give its user write access to the private token directory (mode 0700), then try again.',
         };
-        error = `HTTP ${r.status}: ${advice[r.status] ?? 'Refresh the token status. If the problem persists, report this HTTP status to your administrator.'}`;
+        error = `HTTP ${r.status}: ${advice[r.status] ?? 'Refresh the token status. If the problem continues, read the controller log for this HTTP status.'}`;
         return; // Never display a response body: an upstream error could echo input.
       }
       const data = await r.json();
@@ -92,7 +92,7 @@
 
 <svelte:window onpagehide={clear} />
 <section class="panel" aria-labelledby="hf-token-heading">
-  <header><h2 id="hf-token-heading">Hugging Face access token</h2></header>
+  <header><h2 id="hf-token-heading" tabindex="-1">Hugging Face access token</h2></header>
   <div class="body stack">
     <p class="small muted">Set a read token so the built-in downloader can access private or gated repositories. The saved token is never shown.</p>
     {#if loading}
@@ -100,7 +100,7 @@
     {/if}
     {#if configured !== null}
       <p class="small" aria-live="polite">Token status: <strong>{configured ? 'Configured' : 'Not configured'}</strong></p>
-      <form class="stack" onsubmit={(e) => { e.preventDefault(); void change(false); }}>
+      <form class="stack" onsubmit={(e) => { e.preventDefault(); void keepFocus(() => change(false), () => field); }}>
         <div class="field">
           <label for="hf-new-token">New access token</label>
           <input bind:this={field} class="input" id="hf-new-token" type="password" autocomplete="off" spellcheck="false" autocapitalize="none" required disabled={busy || confirming} oninput={(e) => onDirty(!!e.currentTarget.value)} />
@@ -127,7 +127,7 @@
     {#if !loading && (error || configured === null)}<div><button class="btn small" type="button" disabled={busy} onclick={() => {
       if (confirmRefresh()) {
         clear();
-        void load();
+        void keepFocus(load, () => field ?? document.getElementById('hf-token-heading'));
       }
     }}>Refresh token status</button></div>{/if}
   </div>
