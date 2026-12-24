@@ -10,8 +10,13 @@ from pathlib import Path
 
 root = Path(__file__).parent
 if sys.argv[1] == "hf-token":
-    assert json.load(sys.stdin) == {"action": "slot"}
-    print(json.dumps("a" * 64))
+    if json.load(sys.stdin)["action"] == "slot":
+        print(json.dumps("a" * 64))
+        sys.exit(0)
+    (root / "token-started").touch()
+    while (root / "token-hold").exists():
+        time.sleep(.01)
+    print("true")
     sys.exit(0)
 if sys.argv[1] == "stat":
     if not (root / "model-stat-fixture").exists():
@@ -35,6 +40,8 @@ if sys.argv[1] == "stat":
     sys.exit(0)
 
 if sys.argv[1] == "qsa-probe":
+    while (root / "qsa-probe-delay").exists():
+        time.sleep(.01)
     with (root / "qsa-probe-calls").open("a") as f:
         print(sys.argv[2], file=f)
     if (root / "qsa-runtime-ready").exists():

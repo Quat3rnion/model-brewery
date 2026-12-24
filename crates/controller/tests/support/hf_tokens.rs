@@ -1203,3 +1203,75 @@ fn a_token_change_whose_client_left_still_holds_back_release_activation() {
         (app.json("GET", "/api/releases/activation", None, 200)["state"] == "ready").then_some(())
     });
 }
+
+// Two workers, each with its own token slot.
+fn token_workers(app: &mut Fixture, dispatcher: Option<std::path::PathBuf>) -> String {
+    let operator = app.path("operator");
+    let key = "b".repeat(64);
+    fs::write(&operator, json!({"operator":"fixture","token":key}).to_string()).unwrap();
+    fs::set_permissions(&operator, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut hosts = serde_json::Map::new();
+    for id in ["alpha", "beta"] {
+        let slot = app.path(&format!("slot-{id}"));
+        fs::create_dir(&slot).unwrap();
+        fs::set_permissions(&slot, fs::Permissions::from_mode(0o700)).unwrap();
+        let config = app.path(&format!("{id}.json"));
+        fs::write(
+            &config,
+            json!({"root":app.path(&format!("worker-{id}")), "engine":"/bin/false",
+                "hf_publish":{"python":"/bin/false","token_file":slot.join("token"),"max_bytes":1024}})
+            .to_string(),
+        )
+        .unwrap();
+        hosts.insert(
+            id.into(),
+            json!({"local":true,"worker":"/bin/false","config":config,"hf_token_settings":true,
+                "capabilities":{"publish_hf":true,"inspect":true}}),
+        );
+    }
+    fs::write(app.path("dispatch.json"), json!({"hosts":hosts}).to_string()).unwrap();
+    let mut env = vec![("BREWERY_HF_OPERATOR_FILE", operator)];
+    if let Some(dispatcher) = dispatcher {
+        env.push(("BREWERY_DISPATCH", dispatcher));
+    }
+    app.launch_with(&env);
+    format!("Authorization: Bearer {key}\r\n")
+}
+
+#[test]
+fn token_status_asks_the_workers_at_the_same_time() {
+    let mut app = Fixture::new();
+    let dispatcher = app.path("slow-status");
+    fs::write(&dispatcher, "#!/bin/sh\n[ \"$1\" = hf-token ] || exit 1\ncat >/dev/null\nsleep 3\necho true\n")
+        .unwrap();
+    fs::set_permissions(&dispatcher, fs::Permissions::from_mode(0o700)).unwrap();
+    let bearer = token_workers(&mut app, Some(dispatcher));
+    let begun = std::time::Instant::now();
+    let (status, reply) = app.request("GET", LIST, None, &bearer);
+    assert_eq!(status, 200, "{reply}");
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(reply["hosts"].as_array().unwrap().len(), 2, "{reply}");
+    assert!(begun.elapsed() < std::time::Duration::from_secs(5), "{:?}", begun.elapsed());
+}
+
+#[test]
+fn a_token_change_does_not_let_later_jobs_overtake_a_global_job() {
+    let mut app = Fixture::new();
+    let bearer = token_workers(&mut app, None);
+    let first = app.register("alpha", "gguf", "/models/a.gguf");
+    let second = app.register("beta", "gguf", "/models/b.gguf");
+    app.touch("token-hold");
+    let client = app.open_request("PUT", ALPHA, Some(json!({"token":TOKEN})), &bearer);
+    let started = app.path("token-started");
+    super::wait_for(|| started.exists().then_some(()));
+    let inspect = |input: &str| json!({"kind":"inspect","input_ids":[input],"options":{}});
+    let one = app.enqueue(inspect(&first));
+    let two = app.enqueue(inspect(&second));
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(app.detail(&one)["state"], "queued");
+    assert_eq!(app.detail(&two)["state"], "queued");
+    app.remove("token-hold");
+    drop(client);
+    app.await_job(&one, |job| job["state"] == "succeeded");
+    app.await_job(&two, |job| job["state"] == "succeeded");
+}

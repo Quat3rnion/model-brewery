@@ -283,14 +283,23 @@ impl Dispatcher {
             });
         }
         let mut verified = BTreeMap::new();
-        while let Some(Ok((index, ready))) = probes.join_next().await {
+        // A host stays disabled unless its own probe succeeds, also when a
+        // probe task fails.
+        for host in hosts.iter_mut() {
+            if host.capabilities.get(JOB) == Some(&true) {
+                host.capabilities.insert(JOB.into(), false);
+                host.reasons.insert(
+                    JOB.into(),
+                    "QSA GPU runtime probe failed; check the worker configuration, GPU availability, and Python dependencies".into(),
+                );
+            }
+        }
+        while let Some(result) = probes.join_next().await {
+            let Ok((index, ready)) = result else { continue };
             if let Some(host) = hosts.get_mut(index) {
-                if !ready {
-                    host.capabilities.insert(JOB.into(), false);
-                    host.reasons.insert(
-                        JOB.into(),
-                        "QSA GPU runtime probe failed; check the worker configuration, GPU availability, and Python dependencies".into(),
-                    );
+                if ready {
+                    host.capabilities.insert(JOB.into(), true);
+                    host.reasons.remove(JOB);
                 }
             } else if ready {
                 let host = &enrolled[index - hosts.len()];
@@ -336,12 +345,12 @@ impl Dispatcher {
         while let Some(Ok((index, capability, result))) = probes.join_next().await {
             describe_readiness(&mut hosts[index], capability, &result);
         }
-        for host in hosts {
-            if host.hf_generate_enabled {
-                let config = self.ssh_hosts.config_for(&[&host.id]);
-                self.start_hf_probe(host.id.clone(), None, config.map_err(|_| ()));
-                self.describe_hf_probe(host, None);
-            }
+    }
+
+    pub(crate) fn start_hf_probes(&self, hosts: &[Host]) {
+        for host in hosts.iter().filter(|host| host.hf_generate_enabled) {
+            let config = self.ssh_hosts.config_for(&[&host.id]);
+            self.start_hf_probe(host.id.clone(), None, config.map_err(|_| ()));
         }
     }
 
@@ -1000,6 +1009,11 @@ fn allocate(app: &App) -> Result<Vec<Job>, Error> {
                 .find(|slot| occupied.is_none_or(|slots| !slots.contains(slot)))
                 .map(|slot| (host, slot))
         }) else {
+            // A global task is a barrier, also when a token change holds its
+            // only worker.
+            if !pool_slot {
+                break;
+            }
             // A pinned, busy pool worker need not block another idle worker.
             continue;
         };

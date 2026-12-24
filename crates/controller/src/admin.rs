@@ -1118,12 +1118,15 @@ async fn apply(app: Arc<App>, action: Action) -> ApiResult<Json<Value>> {
         .ok_or(ApiError(StatusCode::NOT_FOUND, "Unknown catalog worker"))?;
     let host = app
         .hosts
+        .read()
+        .expect("host list lock")
         .iter()
         .find(|h| h.id == id)
+        .cloned()
         .ok_or(ApiError(StatusCode::NOT_FOUND, "Unknown catalog worker"))?;
     let mut p = {
         let db = admin.db.lock().map_err(ApiError::storage)?;
-        policy(&db, host, entry).map_err(ApiError::storage)?
+        policy(&db, &host, entry).map_err(ApiError::storage)?
     };
     match &action {
         Action::Enroll { .. } if p.status == Lifecycle::Unregistered => {

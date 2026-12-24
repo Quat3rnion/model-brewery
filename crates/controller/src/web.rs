@@ -463,36 +463,46 @@ async fn put_settings(
     Ok(Json(json!(view)))
 }
 
+const HF_STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 async fn get_hf_tokens(State(app): State<Shared>, headers: HeaderMap) -> Result<Json<Value>> {
     let hosts = app.effective_hosts().map_err(ApiError::storage)?;
-    let mut statuses = Vec::new();
-    for host in &hosts {
-        if app.hf_tokens.uses_worker_settings(&host.id) {
-            if crate::hf_publish::authenticate(&app, &headers).is_ok()
+    let operator = crate::hf_publish::authenticate(&app, &headers).is_ok();
+    let app = &app;
+    // Ask all workers at once: one slow SSH worker must not delay the others.
+    let statuses = futures_util::future::join_all(hosts.iter().map(|host| async move {
+        let configured = if app.hf_tokens.uses_worker_settings(&host.id) {
+            if !(operator
                 && hf_token_enabled(host)
-                && app.hf_tokens.worker_slot_allowed(&host.id, false)
-                && hf_shared_slot(&app, host).await.is_ok()
-                && let Ok(configured) = app
-                    .dispatcher
+                && app.hf_tokens.worker_slot_allowed(&host.id, false))
+            {
+                return None;
+            }
+            tokio::time::timeout(HF_STATUS_TIMEOUT, async {
+                hf_shared_slot(app, host).await.ok()?;
+                app.dispatcher
                     .hf_token(&host.id, brewery_worker::hf_download::TokenRequest::Status)
                     .await
-            {
-                statuses.push(hf_tokens::Status {
-                    id: &host.id,
-                    configured,
-                });
-            }
-        } else if host.capabilities["hf_download"]
-            && let Some(path) = app.hf_tokens.file(&host.id, false)
-            && let Ok(configured) =
-                hf_tokens::PrivateFile::open(path).and_then(|file| file.configured())
-        {
-            statuses.push(hf_tokens::Status {
-                id: &host.id,
-                configured,
-            });
-        }
-    }
+                    .ok()
+            })
+            .await
+            .ok()??
+        } else if host.capabilities["hf_download"] {
+            hf_tokens::PrivateFile::open(app.hf_tokens.file(&host.id, false)?)
+                .and_then(|file| file.configured())
+                .ok()?
+        } else {
+            return None;
+        };
+        Some(hf_tokens::Status {
+            id: &host.id,
+            configured,
+        })
+    }))
+    .await
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
     Ok(Json(json!({"hosts":statuses})))
 }
 
@@ -627,7 +637,13 @@ pub(crate) fn read_hf_token_request<T: serde::de::DeserializeOwned>(
 
 fn change_hf_token(app: &App, id: &str, token: Option<&str>) -> Result<Json<Value>> {
     let store = app.store.lock().map_err(ApiError::storage)?;
-    if !app.hosts.iter().any(|host| host.id == id) {
+    if !app
+        .hosts
+        .read()
+        .expect("host list lock")
+        .iter()
+        .any(|host| host.id == id)
+    {
         return Err(ApiError::not_found("host"));
     }
     let effective = app.effective_hosts().map_err(ApiError::storage)?;
@@ -709,7 +725,8 @@ async fn events(
                 "event stream capacity reached".into(),
             )
         })?;
-    Ok(Sse::new(feed::subscribe(app, permit, after))
+    let changes = feed::bounded(feed::subscribe(app, permit, after), 2 * feed::HEARTBEAT);
+    Ok(Sse::new(changes)
         .keep_alive(KeepAlive::new().interval(feed::HEARTBEAT).text("heartbeat")))
 }
 

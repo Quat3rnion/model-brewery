@@ -375,6 +375,11 @@ files. Reload systemd, reset the failed unit, and start the previous release.
 Check jobs, models, settings, and MCP against the `*.before.json` files before
 you move `release-activation.json` out of the data directory to admit writes.
 
+The controller records a schema version in `controller.db`. A release refuses
+to open a database from a newer schema version. A stored row that does not
+decode is left out of lists and reported in the controller log. An active job
+like that is marked failed at startup.
+
 ## Set up workers
 
 A worker is a host alias in the dispatch file. The dispatch file is the
@@ -1369,7 +1374,10 @@ JSON's top-level `qsa_ssh_hosts` array, beside `hosts`. For example, set
 Settings toggle. If `qsa_ssh_hosts` is omitted or empty, the controller does
 not probe enrolled workers for QSA.
 
-At startup, the controller probes only opted-in hosts. Each startup probe
+At startup, the controller probes only opted-in hosts. The listener waits at
+most two seconds for the probes. A slower probe continues after the listener is
+up, QSA stays unavailable until it succeeds, and queued work starts when the
+probes end. Each startup probe
 reserves the shared GPU through the configured `gpu_queue`. If startup
 reservation or the probe fails, the controller leaves QSA unavailable for that
 run. Correct the cause. Restart the controller to retry the startup probe.

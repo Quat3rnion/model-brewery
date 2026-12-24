@@ -178,7 +178,7 @@
       "get": {
         "operationId": "streamEvents",
         "summary": "Follow controller changes with Server-Sent Events",
-        "description": "Open this stream with after set to a getState snapshot's event_cursor, or reconnect with Last-Event-ID set to the last change ID processed. An explicit Last-Event-ID takes precedence over after. The cursor is exclusive: first replay retained changes with ID greater than the cursor, then stream new changes. If neither parameter is supplied, start live at the current cursor. The controller retains up to 1024 changes. A stale or ahead cursor gets a resync event with no ID and then the stream closes; fetch getState again and reconnect with its cursor. Treat change events as invalidation notices and use the normal read endpoints for data. Comment heartbeats every 15 seconds carry no event ID or data.",
+        "description": "Open this stream with after set to a getState snapshot's event_cursor, or reconnect with Last-Event-ID set to the last change ID processed. An explicit Last-Event-ID takes precedence over after. The cursor is exclusive: first replay retained changes with ID greater than the cursor, then stream new changes. If neither parameter is supplied, start live at the current cursor. The controller retains up to 1024 changes. A stale or ahead cursor gets a resync event with no ID and then the stream closes; fetch getState again and reconnect with its cursor. Treat change events as invalidation notices and use the normal read endpoints for data. Comment heartbeats every 15 seconds carry no event ID or data. The controller closes a stream whose client does not take a change for 30 seconds.",
         "parameters": [
           {"name": "after", "in": "query", "description": "Exclusive cursor as nonnegative decimal digits, within the signed 64-bit range.", "schema": {"$ref": "#/components/schemas/EventCursor"}, "example": 12},
           {"name": "Last-Event-ID", "in": "header", "description": "Single exclusive cursor. Decimal digits only; must fit in a nonnegative signed 64-bit integer. Takes precedence over after.", "schema": {"type": "string", "pattern": "^[0-9]+$"}, "example": "12"}
@@ -253,7 +253,7 @@
       "post": {
         "operationId": "registerWeightCalibration",
         "summary": "Upload one calibration or held-out matrix batch for backend-hf tuning",
-        "description": "Provide numeric matrices, not a server file path. Both must be rectangular, contain finite values and have equal row counts. Register distinct batches for calibration and held-out evaluation. Creating a Library entry does not start tuning.",
+        "description": "Provide numeric matrices, not a server file path. Both must be rectangular, contain finite values and have equal row counts. Register distinct batches for calibration and held-out evaluation. Creating a Library entry does not start tuning. At most 128 batches can be registered; removing one from the Library frees its place.",
         "requestBody": {
           "required": true, "x-brewery-max-body-bytes": 262144,
           "content": {"application/json": {"schema": {

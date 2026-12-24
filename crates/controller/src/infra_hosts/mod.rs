@@ -534,7 +534,7 @@ mod tests {
         };
         let app = Arc::new(App {
             store: crate::store::StoreLock::new(store),
-            hosts: vec![],
+            hosts: Default::default(),
             configured_offline_hosts: Default::default(),
             qsa_managed_hosts: Default::default(),
             settings: Default::default(),
