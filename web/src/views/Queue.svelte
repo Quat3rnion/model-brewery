@@ -3,12 +3,15 @@
   import { brewery } from '../lib/store.svelte';
   import { route } from '../lib/route.svelte';
   import { endedAt, entryLabel, hostName, isActive, isCancelling, kindTitle, formatTime, progressText, shortHash } from '../lib/format';
-  import { filterHash, inGroup, lastQueue, matchesFilter, placeText, queueOrder, queuePlaces, readFilter, type JobFilter } from '../lib/queue';
+  import { filterHash, inGroup, lastQueue, matchesFilter, placeText, queueOrder, queuePlaces, readFilter, type Group, type JobFilter } from '../lib/queue';
   import type { JobSummary } from '../lib/types';
+  import { idPrefix, mergeJobs } from '../lib/history';
+  import { JobHistory } from '../lib/job-history.svelte';
+  import LoadError from '../components/LoadError.svelte';
+  import OlderJobs from '../components/OlderJobs.svelte';
   import JobState from '../components/JobState.svelte';
   import CancelButton from '../components/CancelButton.svelte';
 
-  const jobs = $derived(brewery.state?.jobs ?? []);
   const hosts = $derived(brewery.state?.hosts ?? []);
   const models = $derived(brewery.state?.models ?? []);
   // The filters are in the address, so Back and a reload keep them.
@@ -17,13 +20,37 @@
   $effect(() => { lastQueue.hash = filterHash(filter); });
   const filtered = $derived(!!(filter.kind || filter.host || filter.q || filter.show !== 'all'));
 
-  const kinds = $derived([...new Set([...jobs.map((j) => j.kind), ...(filter.kind ? [filter.kind] : [])])].sort((a, b) => kindTitle(a).localeCompare(kindTitle(b))));
-  const usedHosts = $derived([...new Set([...jobs.map((j) => j.host ?? ''), filter.host])].filter(Boolean)
+  // Older jobs come in pages from the controller, with the same filters. It has
+  // no text filter, but it finds a job by the start of its ID.
+  const history = new JobHistory(() => filter.show === 'active' ? []
+    : [{ state: filter.show === 'failed' ? 'failed' : 'ended', kind: filter.kind, host: filter.host }],
+  { limit: 200, auto: () => !!(filter.kind || filter.host || filter.show === 'failed') });
+  const prefix = $derived(idPrefix(filter.q));
+  const byId = new JobHistory(() => prefix ? [{ prefix }] : []);
+  const jobs = $derived(mergeJobs(history.jobs, byId.rows));
+  const reading = $derived(history.busy || byId.busy);
+
+  // Kinds and hosts of older jobs are not known, so offer each one.
+  const kinds = $derived([...new Set([...jobs.map((j) => j.kind), ...(brewery.hasOlder ? Object.keys(brewery.state?.capabilities ?? {}) : []), ...(filter.kind ? [filter.kind] : [])])].sort((a, b) => kindTitle(a).localeCompare(kindTitle(b))));
+  const usedHosts = $derived([...new Set([...jobs.map((j) => j.host ?? ''), ...(brewery.hasOlder ? hosts.map((h) => h.id) : []), filter.host])].filter(Boolean)
     .sort((a, b) => hostName(hosts, a).localeCompare(hostName(hosts, b))));
-  const inputs = (job: JobSummary) => job.input_ids.map((id) => entryLabel(models.find((m) => m.id === id), jobs)).join(' · ');
+  const modelById = $derived(new Map(models.map((m) => [m.id, m])));
+  const inputs = (job: JobSummary) => job.input_ids.map((id) => entryLabel(modelById.get(id), brewery.jobs)).join(' · ');
   const matching = $derived(jobs.filter((job) => matchesFilter(job, filter, (j) => `${hostName(hosts, j.host)} ${inputs(j)}`)));
   const ordered = $derived(queueOrder(matching.filter((job) => inGroup(job, filter.show))));
-  const places = $derived(queuePlaces(jobs));
+  const places = $derived(queuePlaces(brewery.state?.jobs ?? []));
+  const total = $derived(jobs.filter((job) => isActive(job.state)).length + (brewery.state?.ended_jobs_total ?? 0));
+  /** Jobs of a group. `more` means that older jobs which are not on this page can match too. */
+  function count(group: Group): { n: number; more: boolean } {
+    const n = matching.filter((job) => inGroup(job, group)).length;
+    if (!brewery.hasOlder || group === 'active') return { n, more: false };
+    if (group !== 'failed' && !filter.kind && !filter.host && !filter.q) return { n: group === 'all' ? total : brewery.state!.ended_jobs_total!, more: false };
+    const read = !history.hasMore && !history.error && (filter.show === 'failed' ? group === 'failed' : filter.show !== 'active');
+    return { n, more: !read };
+  }
+  let shownOlder = $state(false);
+  let shown = new Set<string>();
+  const firstNew = () => document.getElementById(`queue-job-${ordered.find((job) => !shown.has(job.id))?.id ?? ordered.at(-1)?.id}`);
   const groups = [['all', 'All'], ['active', 'Active'], ['failed', 'Failed'], ['ended', 'Ended']] as const;
   const jobLink = (id: string) => () => document.getElementById(`queue-job-${id}`);
 </script>
@@ -37,8 +64,9 @@
   <div class="row filters">
     <div class="tabs" role="group" aria-label="Show jobs">
       {#each groups as [group, label] (group)}
+        {@const { n, more } = count(group)}
         <button type="button" class="btn small {filter.show === group ? 'on' : 'ghost'}" aria-pressed={filter.show === group} onclick={() => set({ show: group })}>
-          {label} <span class="num muted">{matching.filter((job) => inGroup(job, group)).length}</span>
+          {label} <span class="num muted">{n.toLocaleString()}{#if more}<span aria-hidden="true">+</span><span class="sr-only"> or more</span>{/if}</span>
         </button>
       {/each}
     </div>
@@ -59,12 +87,21 @@
       </select>
     </div>
   </div>
-  <p class="sr-only" aria-live="polite">{filtered ? `${ordered.length} of ${jobs.length} jobs shown.` : ''}</p>
+  <p class="sr-only" aria-live="polite">{reading ? 'Reading older jobs.' : filtered || shownOlder ? `${ordered.length} of ${total || jobs.length} jobs shown.` : ''}</p>
+  {#if brewery.hasOlder}
+    <div class="xs muted">
+      <p>Showing {ordered.length.toLocaleString()} of {total.toLocaleString()} jobs. Ended jobs stay on the controller.</p>
+      {#if filter.q && filter.show !== 'active' && history.hasMore}
+        <p>The text filter covers only the {jobs.length.toLocaleString()} jobs that this page has read. {prefix ? 'An ID also finds older jobs.' : 'To find an older job, type the start of its ID, or read more jobs.'}</p>
+      {/if}
+    </div>
+  {/if}
 
   {#if ordered.length === 0}
     <div class="empty panel">
-      {#if jobs.length}
-        <p>No job matches these filters.</p>
+      {#if reading}<p>Reading older jobs…</p>
+      {:else if jobs.length || brewery.hasOlder}
+        <p>{history.hasMore || history.error ? 'No job that this page has read matches these filters.' : 'No job matches these filters.'}</p>
         <button type="button" class="btn small" onclick={() => { route.replaceQuery('#/queue'); document.querySelector<HTMLElement>('main h1')?.focus(); }}>Show all jobs</button>
       {:else}No jobs yet. Start one from Transfers, Compare, Convert or Evaluate.{/if}
     </div>
@@ -99,6 +136,8 @@
       {/each}
     </ol>
   {/if}
+  {#if byId.error}<LoadError text="The job ID could not be looked up: {byId.error}" retry={byId.more} />{/if}
+  <OlderJobs {history} onmore={() => { shownOlder = true; shown = new Set(ordered.map((job) => job.id)); }} next={firstNew} />
 </div>
 
 <style>

@@ -95,8 +95,15 @@ async function page(path: string, { cursor, limit }: { cursor?: string; limit?: 
   return { rows: data, next };
 }
 
+/** Filters of the job history. `state` is a job state, `active` or `ended`. `input_id` needs `kind`. */
+export interface JobQuery { state?: string; kind?: string; host?: string; prefix?: string; input_id?: string }
+export type HistoryPage = { next_cursor: string | null } & Record<string, unknown>;
+const history = (path: string, query: object, signal?: AbortSignal) => request<HistoryPage>('GET',
+  `${path}?${new URLSearchParams(Object.entries(query).flatMap(([k, v]) => v === undefined || v === null || v === '' ? [] : [[k, String(v)]]))}`, undefined, signal);
+
 export const api = {
   state: (signal?: AbortSignal) => request<BrewState>('GET', '/api/state', undefined, signal),
+  jobs: (query: JobQuery & { cursor?: string | null; limit?: number }, signal?: AbortSignal) => history('/api/jobs', query, signal),
   // Only job detail includes the submission-time prompt_text.
   job: (id: string, signal?: AbortSignal) => request<JobDetail>('GET', `/api/jobs/${encodeURIComponent(id)}`, undefined, signal),
   releaseActivation: (signal?: AbortSignal) => request<unknown>('GET', '/api/releases/activation', undefined, signal),
@@ -115,6 +122,8 @@ export const api = {
   conversionEligibility: (body: unknown, signal?: AbortSignal) => request<EligibilityEntry>('POST', '/api/conversions/eligibility', body, signal),
   startConversion: (body: unknown, key: string, allowDuplicate = false) => requestWithStatus<unknown>('POST', '/api/conversions', body, undefined, submitHeaders(key, allowDuplicate)),
   conversions: (signal?: AbortSignal) => request<unknown>('GET', '/api/conversions', undefined, signal),
+  conversionHistory: (query: { cursor?: string | null; limit?: number }, signal?: AbortSignal) => history('/api/conversions/history', query, signal),
+  conversion: (id: string, signal?: AbortSignal) => request<unknown>('GET', `/api/conversions/${encodeURIComponent(id)}`, undefined, signal),
   cancelConversion: (id: string) => request<unknown>('POST', `/api/conversions/${encodeURIComponent(id)}/cancel`, {}),
   settings: (signal?: AbortSignal) => request<{ hosts: HostReadiness[] }>('GET', '/api/settings', undefined, signal),
   saveSettings: (host: string, body: unknown) => request<HostReadiness>('PUT', `/api/settings/${encodeURIComponent(host)}`, body),

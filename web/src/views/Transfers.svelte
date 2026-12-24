@@ -17,7 +17,7 @@
   import Confirm from '../components/Confirm.svelte';
 
   const models = $derived(brewery.state?.models ?? []);
-  const jobs = $derived(brewery.state?.jobs ?? []);
+  const jobs = $derived(brewery.jobs);
   const hosts = $derived(brewery.state?.hosts ?? []);
   type CopyKind = 'transfer_preview' | 'transfer';
   const MAX_COPY_INPUTS = 32; // Controller limit for POST /api/jobs inputs.

@@ -16,7 +16,7 @@
 
   // Limit of the controller check, for each checkpoint. See Model lineage in OPERATOR.md.
   const MAX_BYTES = 8 * 1024 ** 3;
-  const jobs = $derived(brewery.state?.jobs ?? []);
+  const jobs = $derived(brewery.jobs);
   const tooLarge = (m: Model) => typeof m.bytes === 'number' && m.bytes > MAX_BYTES;
   const optionLabel = (m: Model) => tooLarge(m)
     ? `${entryLabel(m, jobs)} (${formatBytes(m.bytes)}: larger than 8 GiB)` : entryLabel(m, jobs);

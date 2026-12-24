@@ -6,7 +6,7 @@
   import JobState from './JobState.svelte';
   let { s, resultLinkLabel, allowRepeat = true }: { s: Submitter; resultLinkLabel?: string; allowRepeat?: boolean } = $props();
   // The state of the job now, not at the moment of the request.
-  const current = $derived(brewery.state?.jobs.find((job) => job.id === s.job?.id));
+  const current = $derived(brewery.jobs.find((job) => job.id === s.job?.id));
   let element: HTMLElement | undefined = $state();
   $effect(() => {
     const submitter = s;

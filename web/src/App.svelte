@@ -77,9 +77,14 @@
     { id: 'light', label: 'Light theme' },
   ];
 
+  // Labels show the preset of the job that made an entry, and Library shows if a
+  // job applied an edit. That job can be older than the snapshot.
+  $effect(() => brewery.want((brewery.state?.models ?? [])
+    .filter((m) => m.job_id && (m.kind === 'gguf' || m.host === 'backend-hf')).map((m) => m.job_id)));
+
   // The kind and the short ID tell several open job tabs apart.
   const jobTitle = $derived.by(() => {
-    const job = jobs.find((j) => j.id === route.jobId);
+    const job = brewery.jobs.find((j) => j.id === route.jobId) ?? brewery.details[route.jobId ?? ''];
     return `${job ? kindTitle(job.kind) : 'Job'} ${shortHash(route.jobId)}`;
   });
   $effect(() => {

@@ -25,6 +25,8 @@
   import { brewery } from '../lib/store.svelte';
   import type { JobDetail, JobSummary, Model } from '../lib/types';
   import { inventoryJob, readInventory, supersededInventory, walkInventory } from '../lib/weightmap';
+  import { JobHistory } from '../lib/job-history.svelte';
+  import OlderJobs from './OlderJobs.svelte';
   import JobState from './JobState.svelte';
   import Blockers from './Blockers.svelte';
   import InventoryReadAll from './InventoryReadAll.svelte';
@@ -54,15 +56,17 @@
     ? validSha(source.bundle_sha256) ?? validSha(source.sha256)
     : validSha(source.sha256));
   const ignored = $derived(restarts.get(source.id));
+  // Saved pages of the tensor list can be older than the snapshot.
+  const history = new JobHistory(() => [{ kind: 'weight_inspect', input_id: source.id, host: source.host, state: 'ended' }], { all: true });
   const currentJobs = $derived([...acceptedReads.values()]
     .filter(job => job.host === source.host && job.input_ids[0] === source.id)
-    .map(job => brewery.state?.jobs.find(j => j.id === job.id) ?? brewery.details[job.id] ?? job)
+    .map(job => history.jobs.find(j => j.id === job.id) ?? brewery.details[job.id] ?? job)
     .filter(job => readVisit.shows(job)));
   // Terminal inventory jobs may be reused only after their receipts have been
   // checked. The exporter verifies those bytes again before it writes.
   const jobs = $derived([
     ...currentJobs,
-    ...(brewery.state?.jobs ?? []).filter(job => job.kind === 'weight_inspect' &&
+    ...history.jobs.filter(job => job.kind === 'weight_inspect' &&
       job.host === source.host && job.input_ids[0] === source.id &&
       (readVisit.shows(job) && (job.state !== 'succeeded' || job.has_result !== false)) &&
       !currentJobs.some(current => current.id === job.id)),
@@ -98,7 +102,7 @@
         acceptedReads.set(key, job);
       }
       if (restart) restarts.set(request.input_ids[0], supersededInventory(
-        [...(brewery.state?.jobs ?? []), ...acceptedReads.values()], request.input_ids[0], id));
+        [...history.jobs, ...acceptedReads.values()], request.input_ids[0], id));
       record(acceptedJobSummary(accepted, request));
       void focus?.(() => readLink);
       // A match can return only the ID. A state poll can replace the placeholder.
@@ -285,6 +289,7 @@
 {#if reads.error || reads.replayed}<SubmitStatus s={reads} allowRepeat={!blocked && !flash} />{/if}
 {#if readError}<p class="note bad" role="alert">{readError}</p>{/if}
 {#if detailError}<p class="note bad" role="alert">{detailError} The workbench will retry the job details.</p>{/if}
+{#if history.error}<OlderJobs {history} what="tensor reads" />{/if}
 {#if problem}<p class="note bad" role="alert">{problem}</p>{/if}
 {#if !flash && !blocked}<InventoryReadAll walk={inventory} busy={readPending} error={reads.error || readError || detailError} bind:running={readingAll} onread={(event) => readLayers(event)} />{/if}
 {#if canRead || canRestart}

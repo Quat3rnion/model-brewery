@@ -64,7 +64,7 @@
   // jobs outside the recent queue window. One failed read does not end this.
   const reader = new JobReader(() => {
     const id = pending ? read.job?.id : undefined;
-    return id ? { id, state: brewery.state?.jobs.find(j => j.id === id)?.state } : null;
+    return id ? { id, state: brewery.jobs.find(j => j.id === id)?.state } : null;
   }, { follow: 1500 });
   const status = $derived(!pending ? ended : reader.error ? `Could not read the result: ${reader.error} The page tries again.`
     : reader.detail?.state ?? 'Loading inspection…');

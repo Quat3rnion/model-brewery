@@ -32,6 +32,8 @@
   import FieldError from '../components/FieldError.svelte';
   import Submit from '../components/Submit.svelte';
   import SubmitStatus from '../components/SubmitStatus.svelte';
+  import { JobHistory } from '../lib/job-history.svelte';
+  import OlderJobs from '../components/OlderJobs.svelte';
   import RecentJobs from '../components/RecentJobs.svelte';
   import Badge from '../components/Badge.svelte';
   import JobState from '../components/JobState.svelte';
@@ -42,7 +44,6 @@
 
   const hosts = $derived(brewery.state?.hosts ?? []);
   const models = $derived(brewery.state?.models ?? []);
-  const jobs = $derived(brewery.state?.jobs ?? []);
 
   // ---- Launcher ----
   let hostId = $state('');
@@ -73,8 +74,10 @@
   }
 
   // ---- Scorecard selection ----
-  const benchJobs = $derived(newestFirst(jobs.filter((j) => j.kind === 'benchmark')));
-  const gsmJobs = $derived(newestFirst(jobs.filter((j) => j.kind === 'evaluate' && isTerminal(j.state))));
+  const benchHistory = new JobHistory(() => [{ kind: 'benchmark' }]);
+  const gsmHistory = new JobHistory(() => [{ kind: 'evaluate', state: 'ended' }]);
+  const benchJobs = $derived(newestFirst(benchHistory.jobs.filter((j) => j.kind === 'benchmark')));
+  const gsmJobs = $derived(newestFirst(gsmHistory.jobs.filter((j) => j.kind === 'evaluate' && isTerminal(j.state))));
   const canSelectJobs = $derived(benchJobs.length > 0 || gsmJobs.length > 0);
   let selected = $state<string[]>([]);
   let gsmSelected = $state<string[]>([]);
@@ -105,7 +108,7 @@
   const attempted = new Set<string>();
   $effect(() => {
     for (const id of [...selected, ...gsmSelected]) {
-      const j = jobs.find((x) => x.id === id);
+      const j = benchJobs.find((x) => x.id === id) ?? gsmJobs.find((x) => x.id === id);
       if (!j || !isTerminal(j.state) || loadErrors[id] || freshDetail(j, brewery.details[id])) continue;
       const key = `${id}\u0000${j.state}`;
       if (attempted.has(key)) {
@@ -240,7 +243,7 @@
         <fieldset>
           <legend class="small">Benchmark jobs</legend>
           {#if benchJobs.length === 0}
-            <p class="xs muted">No benchmark jobs yet.</p>
+            <p class="xs muted">{benchHistory.busy ? 'Reading older jobs…' : 'No benchmark jobs yet.'}</p>
           {:else}
             <ul class="joblist">
               {#each benchJobs as j (j.id)}
@@ -256,11 +259,12 @@
               {/each}
             </ul>
           {/if}
+          <OlderJobs history={benchHistory} what="benchmark jobs" />
         </fieldset>
         <fieldset>
           <legend class="small">GSM8K evaluations (separate)</legend>
           {#if gsmJobs.length === 0}
-            <p class="xs muted">No finished GSM8K evaluations.</p>
+            <p class="xs muted">{gsmHistory.busy ? 'Reading older jobs…' : 'No finished GSM8K evaluations.'}</p>
           {:else}
             <ul class="joblist">
               {#each gsmJobs as j (j.id)}
@@ -276,6 +280,7 @@
               {/each}
             </ul>
           {/if}
+          <OlderJobs history={gsmHistory} what="evaluations" />
         </fieldset>
       </div>
     </div>

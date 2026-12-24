@@ -15,6 +15,9 @@
   import { ggufEvidenceIds, inventoryBlocker, resolveGgufSource, validSha, type ExactInventory } from '../../lib/ggufSource';
   import { inventoryJob, supersededInventory, walkInventory } from '../../lib/weightmap';
   import type { JobDetail, JobSummary } from '../../lib/types';
+  import { mergeJobs } from '../../lib/history';
+  import { JobHistory } from '../../lib/job-history.svelte';
+  import OlderJobs from '../OlderJobs.svelte';
   import JobState from '../JobState.svelte';
   import ModelSelect from '../ModelSelect.svelte';
   import InventoryReadAll from '../InventoryReadAll.svelte';
@@ -31,8 +34,11 @@
   let start = $state<SavedGgufProfile | null>(null);
 
   const models = $derived((brewery.state?.models ?? []).filter(m => WEIGHT_SOURCES.includes(m.kind)));
-  const jobs = $derived(brewery.state?.jobs ?? []);
   let sourceId = $state('');
+  // Saved reports of the source can be older than the snapshot.
+  const reports = new JobHistory(() => sourceId ? ['inspect', 'plan'].map(kind => ({ kind, input_id: sourceId, state: 'succeeded' })) : [], { limit: 5 });
+  const history = new JobHistory(() => sourceId ? [{ kind: 'weight_inspect', input_id: sourceId, state: 'ended' }] : [], { all: true });
+  const jobs = $derived(mergeJobs(history.jobs, reports.rows));
   const source = $derived(models.find(m => m.id === sourceId));
   const sourceKey = $derived(source ? JSON.stringify([source.id, source.kind, source.host, source.path, source.sha256, source.bundle_sha256]) : '');
   const evidenceKey = $derived(source ? JSON.stringify(ggufEvidenceIds(source, jobs)) : '');
@@ -313,6 +319,8 @@
     </div>
     <div class="stack">
       <ModelSelect bind:value={sourceId} kinds={WEIGHT_SOURCES} label="Source model" hint="Choose a Library model. You can also add overrides by exact name without a source." />
+      {#if history.error}<OlderJobs {history} what="tensor reads" />{/if}
+      {#if reports.error}<OlderJobs history={reports} what="source reports" />{/if}
       {#if source && !blocked && (need || readJob)}
         <div class="row">
           <button type="button" class="btn" onclick={(event) => readTensors(event)} disabled={!need || readPending || readingAll}>

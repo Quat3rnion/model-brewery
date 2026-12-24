@@ -9,7 +9,8 @@ export const HIDDEN_MS = 10_000;
 const RETRY_MS = 1_500;
 
 export interface PollerOptions<T> {
-  load: (signal: AbortSignal) => Promise<T>;
+  /** `asked` is false when the period ended, and true when a caller or a wake-up asks for a read now. */
+  load: (signal: AbortSignal, asked: boolean) => Promise<T>;
   done: (value: T) => void;
   failed?: (error: unknown) => void;
   /** The current request is slow. It can still answer. */
@@ -50,7 +51,9 @@ export class Poller<T> {
   }
 
   /** Read now. Replaces a waiting timer and a request in flight, so an older answer cannot win. */
-  async refresh(): Promise<void> {
+  refresh(): Promise<void> { return this.#read(true); }
+
+  async #read(asked: boolean): Promise<void> {
     if (this.#timer) clearTimeout(this.#timer);
     this.#timer = null;
     this.#request?.abort();
@@ -65,7 +68,7 @@ export class Poller<T> {
       request.signal.addEventListener('abort', () => reject(request.signal.reason), { once: true });
     });
     try {
-      const value = await Promise.race([load(request.signal), aborted]);
+      const value = await Promise.race([load(request.signal, asked), aborted]);
       if (this.#request !== request) return;
       this.#failures = 0;
       done(value);
@@ -87,6 +90,6 @@ export class Poller<T> {
     }
     const delay = this.#failures ? Math.max(period, Math.min(MAX_BACKOFF_MS, RETRY_MS * 2 ** this.#failures)) : period;
     const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
-    this.#timer = setTimeout(() => void this.refresh(), hidden ? Math.max(delay, HIDDEN_MS) : delay);
+    this.#timer = setTimeout(() => void this.#read(false), hidden ? Math.max(delay, HIDDEN_MS) : delay);
   }
 }

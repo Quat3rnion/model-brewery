@@ -3220,6 +3220,12 @@ not delete history by age or count. Read older rows with these routes:
 `cursor` with the same filters. `next_cursor` is null on the last page. The CLI
 commands are `tools/brewery-agent jobs` and `tools/brewery-agent conversions`.
 
+The workbench follows the change feed. It reads `GET /api/state` after a change
+and each 10 seconds, or each 1.5 seconds when the feed is not available. **Show
+older jobs** in Jobs and **Read older conversions** in Convert read the older
+rows. In Jobs, the group, kind and host filters cover all jobs. Text covers the
+rows on the page. The first four or more characters of a job ID find a job of any age.
+
 The controller sends JSON replies with `Content-Encoding: gzip` when the
 client accepts it. It never compresses `GET /api/events`.
 

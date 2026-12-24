@@ -8,6 +8,9 @@
   import { focusWhenRemoved } from '../lib/focus';
   import { hashParam, route } from '../lib/route.svelte';
   import { formatBytes, formatTime, modelLabel, newestFirst, shortHash } from '../lib/format';
+  import { JobHistory } from '../lib/job-history.svelte';
+  import OlderJobs from '../components/OlderJobs.svelte';
+  import { feed } from '../lib/feed';
   import { keyed } from '../lib/keyed.svelte';
   import { Poller } from '../lib/poller';
   import { obj } from '../lib/reports';
@@ -39,8 +42,8 @@
 
   const POLL_MS = 3000;
   const models = $derived(brewery.state?.models ?? []);
-  const jobs = $derived(brewery.state?.jobs ?? []);
-  const traces = $derived(newestFirst((brewery.state?.jobs ?? []).filter((j) => j.kind === 'trace' && j.state === 'succeeded')));
+  const traceHistory = new JobHistory(() => [{ kind: 'trace', state: 'succeeded' }]);
+  const traces = $derived(newestFirst(traceHistory.jobs.filter((j) => j.kind === 'trace' && j.state === 'succeeded')));
 
   let list = $state.raw<ScratchRevision[] | null>(null);
   let unreadable = $state<string[]>([]);
@@ -52,8 +55,12 @@
   let news = $state('');
 
   const poll = new Poller<unknown>({
-    load: (signal) => api.scratch(signal),
+    load: feed.follow('scratch', (signal) => api.scratch(signal)),
     done: (raw) => {
+      if (raw === null) {
+        updated = new Date();
+        return;
+      }
       const read = parseScratchList(raw);
       const next = read.rows;
       // Mark revisions that appeared after the first load, so new agent steps stand out.
@@ -86,6 +93,9 @@
   const pending = $derived(all.filter((n) => n.rev.state === 'publish_requested').length);
 
   const selectedId = $derived(hashParam(route.hash, 'rev'));
+  const stepHistory = new JobHistory(() => selectedId
+    ? ['scratch_gguf', 'scratch_checks', 'scratch_hgn_checks'].map((kind) => ({ kind, input_id: selectedId })) : []);
+  const jobs = $derived(stepHistory.jobs);
   let heading: HTMLElement | undefined = $state();
   const detailFocus = new DetailFocus(() => selectedId, () => heading);
   const selected = $derived(all.find((n) => n.rev.id === selectedId)?.rev ?? null);
@@ -315,6 +325,7 @@
 
           <div>
             <h3>Checks</h3>
+            {#if stepHistory.error}<OlderJobs history={stepHistory} what="jobs of this revision" />{/if}
             {#if !steps.checks}
               <p class="small muted">This format has no checks.</p>
             {:else if program}
@@ -520,6 +531,7 @@
           </select>
         </div>
       </div>
+      <OlderJobs history={traceHistory} what="traces" />
       <div class="grid-3">
         <div class="field">
           <label for="ed-tp">Prompt</label>
