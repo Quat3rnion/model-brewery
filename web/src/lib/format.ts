@@ -223,6 +223,7 @@ export function kindLabel(kind: string): string {
   if (kind === 'qsa-indexer') return 'Trained QSA indexer';
   if (kind === 'hgn-archive') return 'Structural HGN archive';
   if (kind === 'strata') return 'STRATA pack';
+  if (kind === 'gsm8k-evaluation') return 'GSM8K evaluation results';
   return MODEL_KINDS.find((k) => k.value === kind)?.label ?? kind;
 }
 

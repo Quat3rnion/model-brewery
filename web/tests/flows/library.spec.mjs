@@ -52,7 +52,7 @@ test('Lineage does not offer a checkpoint above its size limit', async ({ page, 
   const panel = page.getByRole('region', { name: 'Model lineage' });
   await panel.getByText('Model lineage', { exact: true }).click();
   await expect(panel.getByText(/up to 8 GiB for each checkpoint/)).toBeVisible();
-  await expect(panel.getByRole('option', { name: /gone-big.*30\.0 GiB: larger than 8 GiB/ }).first()).toBeDisabled();
+  await expect(panel.getByRole('option', { name: /gone-big.*30\.0 GiB: larger than 8 GiB/ }).first()).toHaveAttribute('disabled', '');
 });
 
 test('A removal error stays beside its entry', async ({ page, controller }) => {

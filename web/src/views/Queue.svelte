@@ -183,10 +183,17 @@
     .tabs {
       flex-wrap: wrap;
     }
-    .pick,
+    .pick {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      width: 100%;
+    }
     .pick .input {
       width: 100%;
       max-width: none;
+    }
+    .pick input {
+      grid-column: 1 / -1;
     }
     .job {
       flex-direction: column;
