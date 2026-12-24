@@ -20,6 +20,9 @@ pub(super) struct Policy {
     pub remote_editor: Option<crate::remote_edit::Receipt>,
     #[serde(default)]
     pub model_directories: Vec<brewery_worker::source_grants::SourceGrant>,
+    /// Changes only with `model_directories`. Queued edit jobs pin this value.
+    #[serde(default)]
+    pub directories_revision: u64,
 }
 
 impl Policy {

@@ -523,7 +523,20 @@ printf '%s\n' '{"schema":"brewery.weight-runtime.v1","jobs":["weight_inspect","w
     let (status, queued) = t.request("/api/jobs", NEW_WORK, Some(request.clone()));
     assert_eq!(status, 201, "{queued}");
     assert_eq!(queued["state"], "queued");
-    let (status, revoke) = grant("remove", 2, &sources);
+    // A policy change that leaves the directory grants alone keeps queued work.
+    let (status, changed) = t.admin(Some(json!({"action":"set_host_resources",
+        "worker":"local-eval","revision":2,"resources":{}})));
+    assert_eq!(status, 200, "{changed}");
+    fs::remove_file(t.root.path().join("hold")).unwrap();
+    poll(&running["id"], "state", "succeeded");
+    poll(&queued["id"], "state", "succeeded");
+    fs::write(t.root.path().join("hold"), "").unwrap();
+    let (status, running) = t.request("/api/jobs", NEW_WORK, Some(request.clone()));
+    assert_eq!(status, 201, "{running}");
+    poll(&running["id"], "progress", "worker progress");
+    let (status, queued) = t.request("/api/jobs", NEW_WORK, Some(request.clone()));
+    assert_eq!(status, 201, "{queued}");
+    let (status, revoke) = grant("remove", 3, &sources);
     assert_eq!(status, 200, "{revoke}");
     assert_eq!(confirm(&revoke).0, 200);
     assert_eq!(
