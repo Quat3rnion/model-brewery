@@ -265,6 +265,7 @@ ExecStart=%h/.local/share/model-brewery/current/bin/brewery
 Environment=BREWERY_RELEASE_ACTIVATION=1
 UMask=0077
 Restart=on-failure
+RestartMode=direct
 RestartSec=2s
 # Detached local workers continue when the controller stops or restarts.
 KillMode=process

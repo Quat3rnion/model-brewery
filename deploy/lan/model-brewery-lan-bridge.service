@@ -13,4 +13,5 @@ ExecStart=/usr/bin/python3 -B %h/.local/lib/model-brewery/lan-supervise.py serve
 UMask=0077
 NoNewPrivileges=true
 Restart=on-failure
+RestartMode=direct
 RestartSec=3

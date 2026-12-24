@@ -23,6 +23,7 @@ ExecStart=/usr/bin/flock --exclusive --no-fork /mnt/games/model-brewery/local-sm
 TimeoutStartSec=180
 UMask=0077
 Restart=on-failure
+RestartMode=direct
 RestartSec=10
 # Detached local workers continue when the controller stops or restarts.
 KillMode=process

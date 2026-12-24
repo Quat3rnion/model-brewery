@@ -68,7 +68,7 @@ class UnitBehaviour(unittest.TestCase):
         for unit in self.units:
             systemctl("disable", "--now", unit, check=False)
             systemctl("kill", "--kill-whom=all", "--signal=KILL", unit, check=False)
-            systemctl("reset-failed", unit, check=False)
+            systemctl("reset-failed", unit.replace("@", "@test"), check=False)
             shutil.rmtree(config / f"{unit}.d", ignore_errors=True)
         systemctl("daemon-reload")
 
@@ -121,7 +121,7 @@ class UnitBehaviour(unittest.TestCase):
         template = f"brewery-unit-fail-{uuid.uuid4().hex}@.service"
         text = (UNITS / "model-brewery-failure@.service").read_text()
         text = re.sub(r"(?m)^ExecStart=.*\n", "", text)
-        (self.root / template).write_text(text + f"ExecStart=/usr/bin/touch {marker}-%i\n")
+        (self.root / template).write_text(text + f"ExecStart=/bin/sh -c 'echo %i >> {marker}'\n")
         systemctl("link", str(self.root / template))
         self.units.append(template)
         (self.root / "dispatch.json").write_text('{"hosts": {}}')
@@ -142,7 +142,10 @@ class UnitBehaviour(unittest.TestCase):
         systemctl("daemon-reload")
         systemctl("start", "--no-block", unit)
         self.wait(lambda: show(unit, "ActiveState") == "failed", 40)
-        self.wait(lambda: Path(f"{marker}-test").exists())
+        self.wait(marker.exists)
+        time.sleep(1)
+        # One notice when the unit gives up, not one for each restart.
+        self.assertEqual(marker.read_text(), "test\n")
         self.assertEqual(show(unit, "NRestarts"), "5")
 
     def test_tailnet_does_not_start_until_its_address_is_on_an_interface(self):

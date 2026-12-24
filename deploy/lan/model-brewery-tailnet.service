@@ -18,6 +18,7 @@ ExecStart=%h/.local/lib/model-brewery/caddy run --config Caddyfile --adapter cad
 UMask=0077
 NoNewPrivileges=true
 Restart=on-failure
+RestartMode=direct
 RestartSec=10
 RestartSteps=4
 RestartMaxDelaySec=120
