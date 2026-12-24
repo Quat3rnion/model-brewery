@@ -484,6 +484,22 @@ pub struct Host {
     pub resource_bounds: Option<brewery_worker::resources::Bounds>,
     #[serde(default)]
     pub resources: brewery_worker::resources::Limits,
+    /// Set when this worker's configuration or saved policy is unusable.
+    /// An excluded worker receives no work; every other worker continues.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excluded_reason: Option<String>,
+}
+
+impl Host {
+    pub(crate) fn exclude(&mut self, reason: String) {
+        for (kind, enabled) in &mut self.capabilities {
+            *enabled = false;
+            self.reasons.insert(kind.clone(), reason.clone());
+        }
+        self.pending_capabilities.clear();
+        self.runtime_engine_versions.clear();
+        self.excluded_reason = Some(reason);
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -987,6 +1003,7 @@ impl Host {
             scheduling_paused: false,
             resource_bounds,
             resources: Default::default(),
+            excluded_reason: None,
         })
     }
 
@@ -1107,6 +1124,9 @@ pub fn conversion_candidate_blocker(
                 "Use a worker that is not dedicated to Hy4",
             ));
         }
+    }
+    if let Some(reason) = &host.excluded_reason {
+        return Some(Reason::link(reason, "#/settings/infrastructure"));
     }
     if host.scheduling_paused {
         return Some(Reason::settings(host, "policy", "Resume job scheduling"));
@@ -1264,6 +1284,12 @@ pub fn manual_registration_blocker(host: &str, kind: &str) -> Option<Reason> {
 // Prefer the source host if eligible, avoiding a transfer. Selection of an
 // *idle* host occurs in the scheduler, not during POST.
 pub fn candidates<'a>(job: &Job, envelope: &Envelope, hosts: &'a [Host]) -> Vec<&'a Host> {
+    let mut eligible = eligible_hosts(job, envelope, hosts);
+    eligible.retain(|host| host.excluded_reason.is_none());
+    eligible
+}
+
+fn eligible_hosts<'a>(job: &Job, envelope: &Envelope, hosts: &'a [Host]) -> Vec<&'a Host> {
     if matches!(envelope.inputs.as_slice(), [input] if brewery_worker::qwen4_direction::job(&job.kind, &input.kind)) {
         return hosts.iter().filter(|host| {
             host.id == job.host && envelope.inputs[0].host == host.id

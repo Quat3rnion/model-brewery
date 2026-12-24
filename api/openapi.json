@@ -3325,6 +3325,7 @@
           "benchmarks": {"type": "array", "items": {"$ref": "#/components/schemas/BenchmarkChoice"}},
           "quantization_pool": {"type": "boolean"},
           "scheduling_paused": {"type": "boolean"},
+          "excluded_reason": {"type": "string", "description": "Present when this worker's configuration or saved policy is unusable. The worker receives no work."},
           "resource_bounds": {"$ref": "#/components/schemas/AdminResourceBounds"},
           "resources": {"$ref": "#/components/schemas/AdminResourceLimits"},
           "quantization_backends": {
@@ -4423,6 +4424,7 @@
         "type": "object", "required": ["id", "name", "revision", "paused", "draining", "disabled_jobs", "installed_jobs", "allowed_jobs", "resources", "effective_resources", "resource_bounds", "weight_editor"],
         "properties": {"id": {"$ref": "#/components/schemas/HostId"}, "name": {"$ref": "#/components/schemas/Name"},
           "model_directories": {"$ref": "#/components/schemas/AdminModelDirectories"},
+          "excluded_reason": {"type": "string", "description": "Why the controller excludes this worker."},
           "revision": {"type": "integer", "minimum": 0}, "paused": {"type": "boolean"}, "draining": {"type": "boolean"},
           "weight_editor": {"type": "object", "required": ["available", "enabled", "capabilities"], "properties": {
             "available": {"type": "boolean", "description": "A verified editor is available for this control."},

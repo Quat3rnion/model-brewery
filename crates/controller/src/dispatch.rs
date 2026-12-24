@@ -4,6 +4,7 @@ use crate::{
         Envelope, GGUF_QUALITY_READY, Host, INDEXED_GGUF_GENERATE, INDEXED_GGUF_QUALITY_READY,
         INDEXED_HF_GENERATE, Job, ProgressDetail, State, candidates,
     },
+    store::{Store, store_fatal},
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, value::RawValue};
@@ -788,7 +789,7 @@ pub async fn run(app: Arc<App>, dispatch: Arc<Dispatcher>) -> Result<(), Error> 
     };
     for job in recovered {
         let (app, dispatch) = (app.clone(), dispatch.clone());
-        jobs.spawn(async move { drive(&app, &dispatch, job, true).await });
+        jobs.spawn(async move { run_job(&app, &dispatch, job, true).await });
     }
     loop {
         if searches.is_empty()
@@ -799,7 +800,7 @@ pub async fn run(app: Arc<App>, dispatch: Arc<Dispatcher>) -> Result<(), Error> 
         }
         for job in allocate(&app)? {
             let (app, dispatch) = (app.clone(), dispatch.clone());
-            jobs.spawn(async move { drive(&app, &dispatch, job, false).await });
+            jobs.spawn(async move { run_job(&app, &dispatch, job, false).await });
         }
         tokio::select! {
             Some(completed) = jobs.join_next() => completed??,
@@ -807,6 +808,38 @@ pub async fn run(app: Arc<App>, dispatch: Arc<Dispatcher>) -> Result<(), Error> 
             () = sleep(dispatch.poll) => {},
         }
     }
+}
+
+/// An error that is not store-fatal ends only the job that raised it.
+async fn run_job(
+    app: &Arc<App>,
+    dispatch: &Dispatcher,
+    job: Job,
+    recovered: bool,
+) -> Result<(), Error> {
+    match drive(app, dispatch, &job, recovered).await {
+        Err(error) if !store_fatal(&*error) => update(
+            app,
+            &job,
+            State::Failed,
+            "The controller could not run this job",
+            Some(error.to_string()),
+            None,
+        ),
+        done => done,
+    }
+}
+
+fn fail_queued(
+    store: &mut Store,
+    job: &mut Job,
+    progress: &str,
+    error: impl Into<String>,
+) -> Result<(), Error> {
+    job.state = State::Failed;
+    job.progress = progress.into();
+    job.error = Some(bounded(&error.into(), 4096));
+    store.update(job, None)
 }
 
 fn allocate(app: &App) -> Result<Vec<Job>, Error> {
@@ -836,7 +869,14 @@ fn allocate(app: &App) -> Result<Vec<Job>, Error> {
         if job.kind == brewery_worker::ablation_search::JOB {
             continue;
         }
-        let envelope = store.envelope(&job.id)?;
+        let envelope = match store.envelope(&job.id) {
+            Ok(envelope) => envelope,
+            Err(error) if !store_fatal(&*error) => {
+                fail_queued(&mut store, &mut job, "Stored job request is unreadable", error.to_string())?;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         let eligible = candidates(&job, &envelope, &hosts);
         let readiness_reason = if eligible.is_empty()
             && envelope
@@ -864,23 +904,26 @@ fn allocate(app: &App) -> Result<Vec<Job>, Error> {
             // Offline inference is a global task; preserve its place in the queue.
             break;
         }
-        if eligible.is_empty()
-            || !envelope
-                .inputs
+        let usable = |id: &str| {
+            hosts
                 .iter()
-                .all(|input| hosts.iter().any(|host| host.id == input.host))
-        {
-            job.state = State::Failed;
-            job.progress = if readiness_reason.is_some() {
-                "HF runtime is not ready".into()
+                .any(|host| host.id == id && host.excluded_reason.is_none())
+        };
+        if eligible.is_empty() || !envelope.inputs.iter().all(|input| usable(&input.host)) {
+            let progress = if readiness_reason.is_some() {
+                "HF runtime is not ready"
             } else {
-                "Worker configuration changed before dispatch".into()
+                "Worker configuration changed before dispatch"
             };
-            job.error = Some(readiness_reason.map_or_else(
-                || "No eligible destination or input host remains".into(),
-                |(_, reason)| reason,
-            ));
-            store.update(&mut job, None)?;
+            let excluded = hosts.iter().find_map(|host| {
+                (host.id == job.host || envelope.inputs.iter().any(|i| i.host == host.id))
+                    .then(|| host.excluded_reason.clone())
+                    .flatten()
+            });
+            let error = excluded
+                .or(readiness_reason.map(|(_, reason)| reason))
+                .unwrap_or_else(|| "No eligible destination or input host remains".into());
+            fail_queued(&mut store, &mut job, progress, error)?;
             continue;
         }
         let pool_slot = job.kind == "convert" && eligible.iter().all(|host| host.quantization_pool);
@@ -910,9 +953,15 @@ fn allocate(app: &App) -> Result<Vec<Job>, Error> {
         };
         job.host = host.id.clone();
         if job.local_edit && !job.scratch_job {
-            let Some(access) = app
-                .editor_grants(&job, &envelope)?
-                .filter(|access| access.revision == job.directory_revision)
+            let access = match app.editor_grants(&job, &envelope) {
+                Ok(access) => access,
+                Err(error) if !store_fatal(&*error) => {
+                    fail_queued(&mut store, &mut job, "Local editor is unavailable", error.to_string())?;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let Some(access) = access.filter(|access| access.revision == job.directory_revision)
             else {
                 job.state = State::Failed;
                 job.progress = "Model directory access changed before dispatch".into();
@@ -922,10 +971,10 @@ fn allocate(app: &App) -> Result<Vec<Job>, Error> {
                 continue;
             };
             if access.revision.is_some() {
-                let lane = app
-                    .local_edit
-                    .get(&job.host)
-                    .ok_or("local editor unavailable")?;
+                let Some(lane) = app.local_edit.get(&job.host) else {
+                    fail_queued(&mut store, &mut job, "Local editor is unavailable", "local editor unavailable")?;
+                    continue;
+                };
                 if lane
                     .snapshot(
                         &job.host,
@@ -967,7 +1016,7 @@ fn allocate(app: &App) -> Result<Vec<Job>, Error> {
 async fn drive(
     app: &Arc<App>,
     dispatch: &Dispatcher,
-    job: Job,
+    job: &Job,
     recovered: bool,
 ) -> Result<(), Error> {
     let envelope = app.store.lock().expect("store lock").envelope(&job.id)?;

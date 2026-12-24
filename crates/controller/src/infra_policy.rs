@@ -60,7 +60,10 @@ impl Policy {
         if !self.resources.is_empty() {
             host.resource_bounds
                 .unwrap_or_default()
-                .validate(&self.resources)?;
+                .validate(&self.resources)
+                .map_err(|error| {
+                    format!("Saved resource limits are outside the worker bounds: {error}")
+                })?;
             host.resources = self.resources;
         }
         Ok(())

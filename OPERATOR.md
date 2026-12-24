@@ -4492,6 +4492,13 @@ paused. It does not cancel work that already runs. Existing work can finish.
 A restricted job type must be a configured capability. Removing a restriction
 does not add a capability.
 
+If a saved policy no longer fits the dispatch file or the administration
+catalog, the controller excludes only that worker. The worker gets no work and
+its row in `/api/state` and `/api/admin/state` has `excluded_reason`. The
+controller keeps running and also prints the reason at startup. To repair
+resource limits, send `set_host_resources` with `{}`. For a changed SSH alias,
+restore the alias in the catalog and the dispatch file.
+
 The `hosts` rows in `/api/admin/state` report `installed_jobs`, `allowed_jobs`,
 `resources`, `resource_bounds` and `effective_resources`. `installed_jobs`
 lists job types from host configuration. `allowed_jobs` lists job types that

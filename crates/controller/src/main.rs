@@ -255,6 +255,12 @@ async fn main() -> Result<(), Error> {
         diffs: diff::Service::default(),
         activation,
     });
+    // Report unusable saved policies now. They exclude a worker and do not stop startup.
+    for host in app.effective_hosts()? {
+        if let Some(reason) = &host.excluded_reason {
+            eprintln!("Worker {} is excluded: {reason}", host.id);
+        }
+    }
     let listener = TcpListener::bind(listen).await?;
     let addr = listener.local_addr()?;
     let router = web::router(app.clone(), addr, dist);

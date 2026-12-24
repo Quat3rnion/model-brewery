@@ -869,3 +869,94 @@ fn explicitly_cataloged_local_worker_can_be_deactivated_and_readmitted() {
         true
     );
 }
+
+fn host_row(value: &Value, id: &str) -> Value {
+    value["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|host| host["id"] == id)
+        .unwrap_or_else(|| panic!("no host {id}: {value}"))
+        .clone()
+}
+
+#[test]
+fn a_saved_policy_that_no_longer_fits_excludes_its_host_and_does_not_stop_the_controller() {
+    let mut t = Test::new();
+    let root = t.root.path().to_owned();
+    fs::remove_file(root.join("catalog.json")).unwrap();
+    fs::write(root.join("dispatch"), include_str!("support/dispatch.py")).unwrap();
+    let dispatch = |max: u64| {
+        fs::write(
+            root.join("dispatch.json"),
+            json!({"hosts":{
+                "capped":{"local":true,"capabilities":{"cache_cleanup":true},
+                    "resource_bounds":{"cpu_threads":{"min":1,"max":max}}},
+                "existing":{"local":true,"capabilities":{"cache_cleanup":true}}}})
+            .to_string(),
+        )
+        .unwrap()
+    };
+    dispatch(8);
+    t.launch();
+    let (status, saved) = t.admin(Some(json!({"action":"set_host_resources","worker":"capped",
+        "revision":0,"resources":{"cpu_threads":4}})));
+    assert_eq!(status, 200, "{saved}");
+    t.stop();
+    dispatch(2);
+    t.launch();
+    let (status, state) = t.request("/api/state", "", None);
+    assert_eq!(status, 200, "{state}");
+    let reason = host_row(&state, "capped")["excluded_reason"].clone();
+    assert!(reason.as_str().unwrap().contains("cpu_threads"), "{reason}");
+    assert_eq!(host_row(&state, "capped")["capabilities"]["cache_cleanup"], false);
+    assert!(host_row(&state, "existing").get("excluded_reason").is_none());
+    let (status, admin) = t.admin(None);
+    assert_eq!(status, 200, "{admin}");
+    assert_eq!(host_row(&admin, "capped")["excluded_reason"], reason);
+
+    let (status, job) = t.request(
+        "/api/jobs",
+        "",
+        Some(json!({"kind":"cache_cleanup","host":"existing","input_ids":[],"options":{}})),
+    );
+    assert_eq!(status, 201, "{job}");
+    let path = format!("/api/jobs/{}", job["id"].as_str().unwrap());
+    let until = Instant::now() + Duration::from_secs(8);
+    loop {
+        let row = t.request(&path, "", None).1;
+        if row["state"] == "succeeded" {
+            break;
+        }
+        assert!(Instant::now() < until, "{row}");
+        sleep(Duration::from_millis(25));
+    }
+
+    let (status, repaired) = t.admin(Some(json!({"action":"set_host_resources","worker":"capped",
+        "revision":1,"resources":{}})));
+    assert_eq!(status, 200, "{repaired}");
+    assert!(host_row(&repaired, "capped").get("excluded_reason").is_none());
+}
+
+#[test]
+fn a_changed_catalog_alias_excludes_only_that_worker() {
+    let mut t = Test::new();
+    t.launch();
+    let (status, state) = t.admin(Some(json!({"action":"enroll","worker":"candidate"})));
+    assert_eq!(status, 200, "{state}");
+    t.stop();
+    for name in ["catalog.json", "dispatch.json"] {
+        let file = t.root.path().join(name);
+        let text = fs::read_to_string(&file).unwrap().replace("fixture-ssh", "other-ssh");
+        fs::write(file, text).unwrap();
+    }
+    t.launch();
+    let (status, state) = t.request("/api/state", "", None);
+    assert_eq!(status, 200, "{state}");
+    let reason = host_row(&state, "candidate")["excluded_reason"].clone();
+    assert!(reason.as_str().unwrap().contains("alias"), "{reason}");
+    assert!(host_row(&state, "existing").get("excluded_reason").is_none());
+    let (status, admin) = t.admin(None);
+    assert_eq!(status, 200, "{admin}");
+    assert_eq!(host_row(&admin, "candidate")["excluded_reason"], reason);
+}

@@ -30,6 +30,19 @@ pub struct Store {
     scratch: PathBuf,
 }
 
+/// The controller has three error classes. Store-fatal: the database or the
+/// disk failed, and the process exits. Host-degraded: one worker's
+/// configuration or saved policy is unusable, and only that worker is excluded
+/// (see `Admin::hosts_with_policy`). Job-terminal: every other error that
+/// concerns one job fails that job.
+pub(crate) fn store_fatal(error: &(dyn std::error::Error + 'static)) -> bool {
+    error.is::<std::io::Error>()
+        || matches!(
+            error.downcast_ref(),
+            Some(rusqlite::Error::SqliteFailure(..))
+        )
+}
+
 /// The controller's one store. A handler that panics while it holds the lock
 /// must not stop dispatch: SQLite rolls the open transaction back while the
 /// panic unwinds, so the next caller can use the connection.
@@ -540,7 +553,24 @@ impl Store {
         let pending: Vec<Conversion> = read_list(&self.conn,
             "SELECT c.body FROM conversions c JOIN jobs j ON j.id=c.current_job
              WHERE c.state='running' AND j.state IN ('succeeded','failed','cancelled') ORDER BY c.rowid", [])?;
-        for mut row in pending {
+        for row in pending {
+            let id = row.id.clone();
+            if let Err(error) = self.advance_conversion(row) {
+                if store_fatal(&*error) {
+                    return Err(error);
+                }
+                let mut row: Conversion =
+                    read_one(&self.conn, "SELECT body FROM conversions WHERE id=?", &id)?
+                        .ok_or("conversion disappeared")?;
+                row.finish(State::Failed, Some(error.to_string()));
+                let tx = self.conn.transaction()?;
+                save_conversion(&tx, &row)?;
+                tx.commit()?;
+            }
+        }
+        Ok(())
+    }
+    fn advance_conversion(&mut self, mut row: Conversion) -> Result<()> {
             let job = self
                 .job(row.current_job())?
                 .ok_or("conversion job is missing")?;
@@ -636,7 +666,6 @@ impl Store {
             }
             save_conversion(&tx, &row)?;
             tx.commit()?;
-        }
         Ok(())
     }
     fn next_conversion(
