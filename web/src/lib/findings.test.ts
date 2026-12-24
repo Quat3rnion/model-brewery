@@ -5,8 +5,10 @@ import {
   compareRows,
   findingHref,
   findingIdFromHash,
+  newestVersion,
   parseFinding,
   parseFindingSummaries,
+  replaysOf,
   viewHref,
   type Finding,
 } from './findings';
@@ -56,6 +58,25 @@ describe('parseFindingSummaries', () => {
     expect(parseFindingSummaries([{ ...summary, state: 'other' }]).ok).toBe(false);
     expect(parseFindingSummaries([{ ...summary, model: null }]).ok).toBe(false);
     expect(parseFindingSummaries({}).ok).toBe(false);
+  });
+});
+
+describe('versions', () => {
+  const row = (id: string, parent_id: string | null, replay_of: string | null = null) => ({ ...summary, id, parent_id, replay_of, state: 'ready' as const });
+  // a1 -> a2 -> a3, a replay r1 of a2, and r2, the verdict on that replay.
+  const list = [row('r2', 'r1', 'a2'), row('r1', 'a2', 'a2'), row('a3', 'a2'), row('a2', 'a1'), row('a1', null)];
+  it('follows the versions to the newest one and does not count a replay', () => {
+    expect(newestVersion(list, 'a1')?.id).toBe('a3');
+    expect(newestVersion(list, 'a2')?.id).toBe('a3');
+    expect(newestVersion(list, 'a3')).toBeNull();
+    expect(newestVersion(list, 'r1')?.id).toBe('r2');
+  });
+  it('gives the newest version of each replay', () => {
+    expect(replaysOf(list, 'a2').map((f) => f.id)).toEqual(['r2']);
+    expect(replaysOf(list, 'a3')).toEqual([]);
+  });
+  it('stops on a record that names itself', () => {
+    expect(newestVersion([row('x', 'x')], 'x')).toBeNull();
   });
 });
 

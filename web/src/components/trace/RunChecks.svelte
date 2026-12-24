@@ -3,7 +3,7 @@
   // controller applies the limits; without one, a check reports "measured".
   import { api } from '../../lib/api';
   import { brewery } from '../../lib/store.svelte';
-  import { focusAfterRemoval } from '../../lib/focus';
+  import { captureResultFocus, focusAfterRemoval } from '../../lib/focus';
   import { obj } from '../../lib/reports';
   import { BOUNDS, BOUND_LABEL, buildThresholds, bundleLimits, CHECK_METRICS, metricLabel, type LimitForm } from '../../lib/scratch';
   import { Submission } from '../../lib/submit.svelte';
@@ -40,14 +40,17 @@
   async function run(event: MouseEvent) {
     if (blockers.length) return;
     accepted = null;
+    const focus = captureResultFocus(event);
+    const button = event.currentTarget as HTMLElement;
     const id = rev.id;
     const reply = await submission.send(`edits.checks:${id}`, { sha256: rev.sha256, ...(built.value ? { thresholds: built.value } : {}) },
       (body, key) => api.checkScratch(id, body, key.replace(/^conv-/, 'checks-')), event);
-    if (!reply) return;
+    if (!reply) return void focus?.(() => button);
     // The controller answers with a job, or with the revision when it finished the checks itself.
     const jobId = obj(reply)?.id;
     accepted = { jobId: typeof jobId === 'string' && jobId !== id ? jobId : null };
     onchecked();
+    void focus?.(() => button);
     void brewery.refresh();
   }
 </script>

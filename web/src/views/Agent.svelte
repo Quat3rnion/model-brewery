@@ -2,14 +2,16 @@
   // Built-in workbench agent (W15). The operator starts a session with a goal
   // and a target model, follows its requests and tool calls, and can cancel it.
   // The agent makes scratch revisions only. Approval stays in Edits.
-  import { api, errorText } from '../lib/api';
+  import { api, errorText, type Page } from '../lib/api';
   import { brewery } from '../lib/store.svelte';
+  import { DetailFocus } from '../lib/detail.svelte';
   import { hashParam, route } from '../lib/route.svelte';
   import { Submission } from '../lib/submit.svelte';
-  import { captureResultFocus } from '../lib/focus';
-  import { modelLabel } from '../lib/format';
+  import { captureResultFocus, focusWhenRemoved } from '../lib/focus';
+  import { isActive, kindTitle, modelLabel } from '../lib/format';
   import { keyed } from '../lib/keyed.svelte';
   import { Poller } from '../lib/poller';
+  import { appendOlder, mergeNewest } from '../lib/pages';
   import { reuse } from '../lib/reuse';
   import { visibleBlockers, type Blocker } from '../lib/blockers';
   import {
@@ -18,6 +20,9 @@
   } from '../lib/agent';
   import Badge from '../components/Badge.svelte';
   import Blockers from '../components/Blockers.svelte';
+  import Confirm from '../components/Confirm.svelte';
+  import JobLink from '../components/JobLink.svelte';
+  import JobState from '../components/JobState.svelte';
   import ModelSelect from '../components/ModelSelect.svelte';
 
   const LIST_MS = 3000;
@@ -38,9 +43,19 @@
   // ---- Session list ----
   let sessions = $state.raw<SessionSummary[] | null>(null);
   let listError = $state<string | null>(null);
-  const listPoll = new Poller<unknown>({
+  /** Cursor of the next older page, or null when all sessions are in the list. */
+  let olderCursor = $state<string | null>(null);
+  let olderBusy = $state(false);
+  let olderError = $state<string | null>(null);
+  let olderDone = $state(false);
+  let olderElement: HTMLElement | undefined = $state();
+  const listPoll = new Poller<Page>({
     load: (signal) => api.agentSessions(signal),
-    done: (raw) => { sessions = reuse(sessions, parseSessions(raw)); listError = null; },
+    done: ({ rows, next }) => {
+      if (sessions === null) olderCursor = next;
+      sessions = reuse(sessions, mergeNewest(sessions ?? [], parseSessions(rows)));
+      listError = null;
+    },
     failed: (e) => { listError = errorText(e); },
     every: () => LIST_MS,
   });
@@ -48,16 +63,36 @@
     listPoll.start();
     return () => listPoll.stop();
   });
+  async function loadOlder() {
+    if (olderBusy || !olderCursor) return;
+    olderBusy = true;
+    olderError = null;
+    try {
+      const { rows, next } = await api.agentSessions(undefined, olderCursor);
+      sessions = appendOlder(sessions ?? [], parseSessions(rows));
+      olderCursor = next;
+      olderDone = true;
+    } catch (e) {
+      olderError = errorText(e);
+    } finally { olderBusy = false; }
+  }
 
   // ---- Selected session, polled while it runs ----
   const selectedId = $derived(hashParam(route.hash, 'session'));
   let detail = $state.raw<SessionDetail | null>(null);
   let detailError = $state<string | null>(null);
+  /** The end of a session that the operator follows. */
+  let ended = $state('');
+  let heading: HTMLElement | undefined = $state();
+  const detailFocus = new DetailFocus(() => selectedId, () => heading);
   const detailPoll = new Poller<unknown>({
     load: (signal) => api.agentSession(selectedId!, signal),
     done: (raw) => {
       const next = parseSession(raw);
-      if (next) detail = reuse(detail, next);
+      if (next) {
+        if (detail?.status === 'running' && next.status !== 'running') ended = `The session ended: ${SESSION_STATUS[next.status].label}.`;
+        detail = reuse(detail, next);
+      }
       detailError = next ? null : 'The controller sent a session in an unknown format.';
     },
     failed: (e) => { detailError = errorText(e); },
@@ -66,8 +101,7 @@
   keyed(() => selectedId, (id) => {
     detail = null;
     detailError = null;
-    confirming = false;
-    cancelError = null;
+    ended = '';
     if (!id) return;
     void detailPoll.refresh();
     return () => detailPoll.stop();
@@ -106,32 +140,30 @@
       attempted = false;
       void listPoll.refresh();
       location.hash = `#/agent?session=${encodeURIComponent(created.id)}`;
+      // The form can be far above the new session.
+      void focus?.(() => heading);
     } else if (start.error) {
       void focus?.(() => startStatus?.querySelector<HTMLElement>('[role="alert"]'));
     }
   }
 
   // ---- Cancel ----
-  let confirming = $state(false);
-  let cancelling = $state(false);
-  let cancelError = $state<string | null>(null);
   async function cancel() {
     const id = detail?.id;
     if (!id) return;
-    cancelling = true;
-    cancelError = null;
-    try {
-      const row = parseSession(await api.cancelAgentSession(id));
-      void listPoll.refresh();
-      // The operator can open another session while this request is sent.
-      if (id !== selectedId) return;
-      if (row) detail = row;
-      confirming = false;
-    } catch (e) {
-      if (id === selectedId) cancelError = errorText(e);
-    } finally { cancelling = false; }
+    const row = parseSession(await api.cancelAgentSession(id));
+    void listPoll.refresh();
+    // The operator can open another session while this request is sent.
+    if (row && id === selectedId) {
+      if (row.status !== 'running') ended = `The session ended: ${SESSION_STATUS[row.status].label}.`;
+      detail = row;
+    }
   }
 
+  const jobs = $derived(new Map((brewery.state?.jobs ?? []).map((j) => [j.id, j])));
+  const activeJobs = $derived((detail?.job_ids ?? []).filter((id) => isActive(jobs.get(id)?.state ?? '')).length);
+  /** Older records mix revisions that the session made with those that it only read. */
+  const recorded = $derived(!!detail?.provider);
   const models = $derived(brewery.state?.models ?? []);
   const modelName = (id: string) => {
     const m = models.find((x) => x.id === id);
@@ -139,7 +171,15 @@
   };
   const kindLabel = (k: string) => PROVIDER_KINDS.find((p) => p.id === k)?.label ?? k;
   const short = (id: string) => id.slice(0, 8);
+  const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
 </script>
+
+{#snippet value(raw: unknown)}
+  {@const shown = entryText(raw)}
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard users must be able to scroll a long value.) -->
+  <pre class="mono xs" tabindex={shown.text.length > 400 ? 0 : undefined}>{shown.text}</pre>
+  {#if shown.total}<p class="xs muted">The first {shown.text.length.toLocaleString('en')} of {shown.total.toLocaleString('en')} characters. <a href="/api/agent/sessions/{encodeURIComponent(selectedId ?? '')}">Open the full session (JSON)</a></p>{/if}
+{/snippet}
 
 <div class="stack">
   <div class="head">
@@ -186,7 +226,7 @@
       </section>
 
       <section class="panel" aria-labelledby="ag-list-h">
-        <header><h2 id="ag-list-h">Sessions</h2>{#if sessions}<span class="xs muted">{sessions.length}</span>{/if}</header>
+        <header><h2 id="ag-list-h">Sessions</h2>{#if sessions}<span class="xs muted">{sessions.length}{olderCursor ? ' newest' : ''}</span>{/if}</header>
         <div class="body">
           {#if listError}<p class="note warn small" role="alert">Could not read agent sessions: {listError}</p>{/if}
           {#if sessions === null && !listError}<p class="small muted">Loading…</p>
@@ -196,13 +236,17 @@
               {#each sessions as s (s.id)}
                 {@const st = SESSION_STATUS[s.status]}
                 <li>
-                  <a class="node" href="#/agent?session={encodeURIComponent(s.id)}" aria-current={s.id === selectedId ? 'true' : undefined}>
+                  <a class="node" href="#/agent?session={encodeURIComponent(s.id)}" aria-current={s.id === selectedId ? 'true' : undefined}
+                    onclick={(event) => detailFocus.pick(event, s.id === selectedId)}>
                     <span class="line1"><span class="goal">{s.goal}</span><Badge tone={st.tone} label={st.label} /></span>
-                    <span class="xs muted break">{modelName(s.model_id)} · {s.steps} requests · {s.scratch_ids.length} revisions</span>
+                    <span class="xs muted break">{modelName(s.model_id)} · {plural(s.steps, 'request')} · {plural(s.scratch_ids.length, 'revision')}</span>
                   </a>
                 </li>
               {/each}
             </ul>
+            {#if olderCursor}<button type="button" class="btn small" aria-disabled={olderBusy} onclick={loadOlder} {@attach focusWhenRemoved(() => olderElement)}>{olderBusy ? 'Reading…' : 'Show older sessions'}</button>{/if}
+            <p class="xs muted" role="status" tabindex="-1" bind:this={olderElement}>{olderDone && !olderCursor ? 'All sessions are in the list.' : ''}</p>
+            {#if olderError}<p class="note warn small" role="alert">Could not read older sessions: {olderError}</p>{/if}
           {/if}
         </div>
       </section>
@@ -210,47 +254,70 @@
 
     <section class="panel detail" aria-labelledby="ag-detail-h">
       {#if !selectedId}
-        <header><h2 id="ag-detail-h">Session</h2></header>
+        <header><h2 id="ag-detail-h" tabindex="-1" bind:this={heading}>Session</h2></header>
         <div class="body"><p class="empty">Start a session or select one in the list.</p></div>
       {:else}
         {@const st = detail ? SESSION_STATUS[detail.status] : null}
         <header>
-          <h2 id="ag-detail-h">Session <span class="mono">{short(selectedId)}</span></h2>
+          <h2 id="ag-detail-h" tabindex="-1" bind:this={heading}>Session <span class="mono">{short(selectedId)}</span></h2>
           {#if st}<Badge tone={st.tone} label={st.label} />{/if}
         </header>
         <div class="body stack">
+          <p class="sr-only" role="status">{ended}</p>
           {#if detailError}<p class="note warn small" role="alert">Could not read the session: {detailError}</p>{/if}
           {#if !detail && !detailError}<p class="small muted">Loading…</p>{/if}
           {#if detail}
             <p class="goal-text">{detail.goal}</p>
             <dl class="kv small">
               <dt>Target model</dt><dd class="break">{modelName(detail.model_id)}</dd>
-              <dt>Progress</dt><dd class="num" aria-live="polite">{detail.steps} of {provider?.provider?.max_steps ?? '?'} requests, {detail.tokens} tokens</dd>
+              {#if detail.provider}
+                <dt>Provider</dt><dd class="break">{kindLabel(detail.provider.kind)}, <span class="mono">{detail.provider.model}</span></dd>
+                <dt>Progress</dt><dd class="num" aria-live="polite">{detail.steps} of {detail.provider.max_steps} requests, {detail.tokens} of {detail.provider.max_session_tokens} tokens</dd>
+              {:else}
+                <dt>Progress</dt><dd class="num" aria-live="polite">{plural(detail.steps, 'request')}, {detail.tokens} tokens. The record has no provider or limits.</dd>
+              {/if}
               {#if detail.message}<dt>Message</dt><dd>{detail.message}</dd>{/if}
             </dl>
             {#if detail.status === 'running'}
-              <div class="row">
-                {#if confirming}
-                  <button type="button" class="btn danger" disabled={cancelling} onclick={cancel}>{cancelling ? 'Cancelling…' : 'Confirm cancel'}</button>
-                  <button type="button" class="btn ghost" disabled={cancelling} onclick={() => (confirming = false)}>Keep running</button>
-                {:else}
-                  <button type="button" class="btn danger" onclick={() => (confirming = true)}>Cancel session</button>
-                {/if}
-                {#if cancelError}<span class="xs err" role="alert">{cancelError}</span>{/if}
-              </div>
+              {#key detail.id}
+                <div>
+                <Confirm trigger="Cancel session" name="Confirm cancel" keep="Keep running" confirm="Confirm cancel" busyLabel="Cancelling…"
+                  small={false} boxed action={cancel} next={() => heading}>
+                  The agent sends no more requests. A tool that already started can finish, and queued jobs continue. Cancel those jobs separately.
+                </Confirm>
+                </div>
+              {/key}
+            {:else if activeJobs}
+              <p class="note warn small">{activeJobs === 1 ? '1 job of this session is' : `${activeJobs} jobs of this session are`} still active. The end of a session does not stop its jobs. Open a job below to cancel it.</p>
             {/if}
 
             <div>
-              <h3>Scratch revisions</h3>
+              <h3>{recorded ? 'Revisions this session made' : 'Revisions seen in this session'}</h3>
               {#if detail.scratch_ids.length}
-                <ul class="revs">
+                <ul class="refs">
                   {#each detail.scratch_ids as rev (rev)}
                     <li><a href="#/edits?rev={encodeURIComponent(rev)}">Open revision <span class="mono">{short(rev)}</span> in Edits</a></li>
                   {/each}
                 </ul>
-                <p class="xs muted">Only an operator approves a publish request in Edits. Review the checks there first.</p>
+                <p class="xs muted">{#if !recorded}This record is from an earlier release. The list can include revisions that the session only read, and it can omit revisions that its jobs made.{' '}{/if}Only an operator approves a publish request in Edits. Review the checks there first.</p>
               {:else}
-                <p class="small muted">No scratch revisions yet.</p>
+                <p class="small muted">{recorded ? (detail.status === 'running' ? 'None yet.' : 'None.') : 'None in the record. A job of this session can have made one.'}</p>
+              {/if}
+            </div>
+
+            <div>
+              <h3>Jobs this session queued</h3>
+              {#if detail.job_ids.length}
+                <ul class="refs">
+                  {#each detail.job_ids as id (id)}
+                    {@const job = jobs.get(id)}
+                    <li class="row"><span>{job ? kindTitle(job.kind) : 'Job'} <JobLink {id} label={short(id)} /></span>{#if job}<JobState {job} />{/if}</li>
+                  {/each}
+                </ul>
+              {:else if recorded}
+                <p class="small muted">{detail.status === 'running' ? 'None yet.' : 'None.'}</p>
+              {:else}
+                <p class="small muted">The record of this session does not name its jobs. See <a href="#/queue">Jobs</a>.</p>
               {/if}
             </div>
 
@@ -261,16 +328,16 @@
               {:else}
                 <ol class="entries">
                   {#each detail.entries as e, i (i)}
-                    <li class="entry {e.kind}">
+                    <li class="entry {e.kind}" class:failed={e.kind === 'tool_result' && e.failed}>
                       {#if e.kind === 'assistant'}
                         <p class="label xs">Agent</p>
                         <p class="text">{e.text}</p>
                       {:else if e.kind === 'tool_call'}
-                        <p class="label xs">Tool call: <span class="mono">{e.name}</span></p>
-                        <pre class="mono xs">{entryText(e.arguments)}</pre>
+                        <p class="label xs"><span>Tool call: <span class="mono">{e.name}</span></span>{#if e.changesState}<Badge tone="warn" label="Changes state" />{/if}</p>
+                        {@render value(e.arguments)}
                       {:else}
-                        <p class="label xs">Tool result: <span class="mono">{e.name}</span></p>
-                        <pre class="mono xs">{entryText(e.result)}</pre>
+                        <p class="label xs"><span>Tool result: <span class="mono">{e.name}</span></span>{#if e.failed}<Badge tone="bad" label="Failed" />{/if}</p>
+                        {@render value(e.result)}
                       {/if}
                     </li>
                   {/each}
@@ -310,7 +377,7 @@
     min-height: 88px;
   }
   .sessions,
-  .revs,
+  .refs,
   .entries {
     list-style: none;
     margin: 0;
@@ -368,12 +435,15 @@
   .kv dd {
     margin: 0;
   }
+  h2:focus {
+    outline: none;
+  }
   h3 {
     font-size: var(--fs-md);
     font-weight: 600;
     margin-bottom: var(--s-1);
   }
-  .revs li {
+  .refs li {
     padding: 2px 0;
   }
   .entries {
@@ -391,7 +461,14 @@
   .entry.tool_result {
     border-left-color: var(--line);
   }
+  .entry.failed {
+    border-left-color: var(--bad);
+  }
   .label {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px var(--s-2);
     color: var(--text-2);
     font-weight: 600;
     margin-bottom: 2px;
@@ -409,8 +486,5 @@
     overflow: auto;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
-  }
-  .err {
-    color: var(--bad);
   }
 </style>

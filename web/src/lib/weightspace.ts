@@ -105,6 +105,7 @@ export function estimateTraceBytes(e: EstimateInput): { bytes: number; payload: 
 
 export interface PatchForm {
   source: string;
+  /** Counted from 1, as in the prompt list. The controller counts from 0. */
   prompt: number;
   layer: string;
   role: TraceRole;
@@ -161,10 +162,10 @@ export function buildTraceJob(f: TraceForm): { job: NewJob | null; blockers: str
     const pos = parseIndexList(p.positions, MAX_POSITION);
     if (!pos.ok) out.push(`${n}: positions: ${pos.error}.`);
     else if (pos.value.length > 64) out.push(`${n}: use at most 64 positions.`);
-    if (!Number.isInteger(p.prompt) || p.prompt < 0 || p.prompt > 3) out.push(`${n}: the source prompt must be 0 to 3.`);
+    if (!Number.isInteger(p.prompt) || p.prompt < 1 || p.prompt > MAX_PROMPTS) out.push(`${n}: the source prompt must be 1 to ${MAX_PROMPTS}.`);
     return {
       source_job_id: p.source,
-      source_prompt: p.prompt,
+      source_prompt: p.prompt - 1,
       layer: layer.ok ? layer.value[0] : 0,
       role: p.role,
       positions: pos.ok ? pos.value : [],
@@ -463,6 +464,17 @@ export function lineage(list: readonly ScratchRevision[]): { source: string; nod
       .map((rev) => ({ rev, depth, children: build(rev.id, depth + 1, new Set([...seen, rev.id])) }));
   const sources = [...new Set(list.filter((r) => !ids.has(r.provenance.parent_id)).map((r) => r.provenance.parent_id))].sort();
   return sources.map((source) => ({ source, nodes: build(source, 1, new Set()) }));
+}
+
+/** Consecutive revisions with one child each, and the branches after the last one. */
+export interface LineageRun { nodes: LineageNode[]; branches: LineageRun[] }
+/** A tree that needs an indent only where a revision has two or more children. */
+export function lineageRuns(nodes: readonly LineageNode[]): LineageRun[] {
+  return nodes.map((first) => {
+    const run = [first];
+    while (run[run.length - 1].children.length === 1) run.push(run[run.length - 1].children[0]);
+    return { nodes: run, branches: lineageRuns(run[run.length - 1].children) };
+  });
 }
 
 export function flatten(nodes: LineageNode[]): LineageNode[] {

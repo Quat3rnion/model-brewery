@@ -84,7 +84,7 @@
         {:else}Leave all candidates blank to check up to three eligible entries. For a merge, select the base and both possible parents.{/if}
       </p>
       <div class="row">
-        <button type="submit" class="btn primary" disabled={!model || busy || tooMany}>
+        <button type="submit" class="btn primary" disabled={!model || tooMany} aria-disabled={busy} aria-busy={busy}>
           {busy ? 'Checking lineage…' : 'Check lineage'}
         </button>
       </div>
@@ -111,7 +111,7 @@
               {#if candidate.evidence}
                 {@const evidence = candidate.evidence}
                 <p class="small">{percent(evidence.changed_fraction)} of weights changed in {evidence.changed_tensors} tensors. Relative delta: {percent(evidence.relative_delta)}.</p>
-                <p class="small">{percent(evidence.changed_to_zero_fraction)} of changes set a weight to zero. Rank-one delta energy: {percent(evidence.rank_one_energy_fraction)}. Low-rank delta energy: {percent(evidence.low_rank_energy_fraction)}.</p>
+                <p class="small">{percent(evidence.changed_to_zero_fraction)} of changes set a weight to zero. {#if evidence.rank_energy_coverage === 0}No spectrum was measured, so the rank of the change is not known.{:else}Rank-one delta energy: {percent(evidence.rank_one_energy_fraction)}. Low-rank delta energy: {percent(evidence.low_rank_energy_fraction)}.{#if evidence.rank_energy_coverage !== undefined}{' '}These two values cover the measured tensors only: {percent(evidence.rank_energy_coverage)} of the delta energy.{/if}{/if}</p>
                 {#if evidence.merge}
                   <p class="small">
                     Merge parents: {evidence.merge.parent_ids.map((id, i) => `${label(id)} (${evidence.merge?.weights[i].toFixed(3)})`).join(', ')}.

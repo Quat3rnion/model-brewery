@@ -158,7 +158,7 @@
     </Advanced>
 
     <div class="row action">
-      <button type="button" class="btn primary" disabled={!!blocker || submission.busy} aria-busy={submission.busy} aria-describedby={blocker ? 'wh-why' : undefined} onclick={measure}>
+      <button type="button" class="btn primary" disabled={!!blocker} aria-disabled={submission.busy} aria-busy={submission.busy} aria-describedby={blocker ? 'wh-why' : undefined} onclick={measure}>
         {submission.busy ? 'Queuing…' : 'Measure spectra'}
       </button>
       {#if blocker}<span class="xs err" id="wh-why">{blocker}</span>{/if}

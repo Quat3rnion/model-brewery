@@ -11,6 +11,8 @@ export interface LineageReport {
       changed_to_zero_fraction: number;
       rank_one_energy_fraction: number;
       low_rank_energy_fraction: number;
+      /** Share of the delta energy in the tensors with a measured spectrum. */
+      rank_energy_coverage?: number;
       merge: { parent_ids: string[]; weights: number[]; parent_delta_cosine: number; relative_residual: number } | null;
       tensors: {
         name: string;

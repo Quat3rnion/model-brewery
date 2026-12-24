@@ -68,6 +68,24 @@ export const viewHref = (url: string) => (/^#\/[^\s]*$/.test(url) ? url : null);
 export const apiHref = (url: string) => (/^\/api\/[^\s]*$/.test(url) ? url : null);
 export const agentSessionHref = (agent: Agent) => (agent.kind === 'builtin' ? `#/agent?session=${encodeURIComponent(agent.id)}` : null);
 
+/** A replay on another model names its original as its parent. Later versions of the replay keep replay_of. */
+const isReplay = (f: FindingSummary) => !!f.replay_of && (!f.parent_id || f.parent_id === f.replay_of);
+const nextVersion = (list: readonly FindingSummary[], id: string) => list.find((f) => f.parent_id === id && !isReplay(f));
+
+/** The newest version that follows `id`, or null when `id` is the newest one in the list. */
+export function newestVersion(list: readonly FindingSummary[], id: string): FindingSummary | null {
+  const seen = new Set([id]);
+  let found: FindingSummary | null = null;
+  for (let next = nextVersion(list, id); next && !seen.has(next.id); next = nextVersion(list, next.id)) {
+    seen.add(next.id);
+    found = next;
+  }
+  return found;
+}
+/** Replays of this version, each in its newest version. */
+export const replaysOf = (list: readonly FindingSummary[], id: string): FindingSummary[] =>
+  list.filter((f) => isReplay(f) && f.replay_of === id).map((f) => newestVersion(list, f.id) ?? f);
+
 const rec = (v: unknown): Record<string, unknown> | null => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null);
 const str = (v: unknown): v is string => typeof v === 'string';
 const num = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);

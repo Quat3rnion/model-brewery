@@ -70,6 +70,35 @@ export function publishedLineage(rows: readonly ScratchRevision[]): Set<string> 
   return out;
 }
 
+// ---- Steps that a format has ----
+
+export interface FormatSteps {
+  /** Tensor and behavior diff, token loss, crosscoder and spectra read one SafeTensors file. */
+  compare: boolean;
+  spectra: boolean;
+  checks: boolean;
+  /** Why this format has fewer steps. */
+  note: string | null;
+}
+export function formatSteps(r: ScratchRevision): FormatSteps {
+  const indexed = obj(r.provenance.indexed_hf);
+  if (r.kind === 'scratch_indexed_hf' || indexed) {
+    return { compare: false, spectra: false, checks: false,
+      note: `This revision is an indexed Hugging Face snapshot. It stays private. You cannot check, convert, compare or publish it here.${indexed?.editor ? ' Use the API to restore its parent or to export it.' : ''}` };
+  }
+  if (r.kind === 'scratch_hgn') {
+    return { compare: false, spectra: false, checks: true,
+      note: 'This HGN revision stays private on its worker. You can check its stored files. You cannot compare, convert or publish it here.' };
+  }
+  return { compare: !r.provenance.compiled_program, spectra: true, checks: true, note: null };
+}
+
+/** Why the controller would refuse to discard this revision, or null. */
+export function discardBlock(r: ScratchRevision, rows: readonly ScratchRevision[]): string | null {
+  const children = rows.filter((x) => x.provenance.parent_id === r.id).length;
+  return children ? `Discard its ${children === 1 ? 'child revision' : `${children} child revisions`} first.` : null;
+}
+
 // ---- The edit ----
 
 export const METHODS: Record<string, string> = {

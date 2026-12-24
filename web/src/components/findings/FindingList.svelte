@@ -1,10 +1,19 @@
 <script lang="ts">
   import { brewery } from '../../lib/store.svelte';
   import { formatTime, modelLabel, shortHash } from '../../lib/format';
-  import { STATE_INFO, VERDICT_INFO, findingHref, type FindingSummary } from '../../lib/findings';
+  import { focusWhenRemoved, pageHeading } from '../../lib/focus';
+  import { STATE_INFO, VERDICT_INFO, findingHref, newestVersion, type FindingSummary } from '../../lib/findings';
   import Badge from '../Badge.svelte';
 
-  let { findings, error }: { findings: FindingSummary[] | null; error: string | null } = $props();
+  let { findings, error, more, busy, moreError, onmore }: {
+    findings: FindingSummary[] | null;
+    error: string | null;
+    /** The controller has older findings. */
+    more: boolean;
+    busy: boolean;
+    moreError: string | null;
+    onmore: () => void;
+  } = $props();
 
   const models = $derived(brewery.state?.models ?? []);
   const modelName = (id: string) => {
@@ -21,14 +30,15 @@
 
 <section class="panel" aria-labelledby="fd-list-h">
   <header>
-    <h2 id="fd-list-h">All findings{#if sorted}{' '}<span class="num muted">({sorted.length})</span>{/if}</h2>
+    <h2 id="fd-list-h">All findings{#if sorted}{' '}<span class="num muted">({sorted.length}{more ? ' newest' : ''})</span>{/if}</h2>
     <Badge tone="warn" label="Not release-qualified" />
   </header>
   <div class="body">
     {#if error}
       <p class="note bad small" role="alert">Could not read findings: {error}</p>
-    {:else if sorted === null}
-      <p class="muted small" role="status">Reading findings…</p>
+    {/if}
+    {#if sorted === null}
+      {#if !error}<p class="muted small" role="status">Reading findings…</p>{/if}
     {:else if !sorted.length}
       <p class="empty">No findings yet. An agent records findings with the findings tools.</p>
     {:else}
@@ -47,6 +57,7 @@
           </thead>
           <tbody>
             {#each sorted as f (f.id)}
+              {@const newer = newestVersion(sorted, f.id)}
               <tr>
                 <th scope="row" class="hyp">
                   <a href={findingHref(f.id)} class="break">{f.hypothesis}</a>
@@ -58,7 +69,7 @@
                 </td>
                 <td data-label="State"><Badge tone={STATE_INFO[f.state].tone} label={STATE_INFO[f.state].label} /></td>
                 <td data-label="Model" class="model">{modelName(f.model.id)} <span class="mono xs muted block nowrap" title={f.model.sha256}>{shortHash(f.model.sha256)}</span></td>
-                <td data-label="Version" class="num">v{f.version}</td>
+                <td data-label="Version" class="num">v{f.version} <span class="xs block nowrap" class:muted={!!newer}>{#if newer}Replaced by <a href={findingHref(newer.id)}>v{newer.version}</a>{:else}Newest{/if}</span></td>
                 <td data-label="Lineage" class="small">
                   {#if f.replay_of}Replay of <a class="mono" href={findingHref(f.replay_of)}>{f.replay_of}</a>
                   {:else if f.parent_id}From <a class="mono" href={findingHref(f.parent_id)}>{f.parent_id}</a>
@@ -69,6 +80,8 @@
           </tbody>
         </table>
       </div>
+      {#if more}<div class="more"><button type="button" class="btn small" aria-disabled={busy} onclick={onmore} {@attach focusWhenRemoved(pageHeading)}>{busy ? 'Reading…' : 'Show older findings'}</button></div>{/if}
+      {#if moreError}<p class="note warn small" role="alert">Could not read older findings: {moreError}</p>{/if}
     {/if}
   </div>
 </section>
@@ -91,6 +104,9 @@
     display: block;
     font-weight: 400;
     margin-top: 2px;
+  }
+  .more {
+    margin-top: var(--s-3);
   }
   .model {
     min-width: 9rem;

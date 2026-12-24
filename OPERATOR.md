@@ -1200,7 +1200,8 @@ Read metadata at `GET /api/saes/{id}/versions/{version}`. Append
 `/safetensors` to download the weights. On HTTP 503, wait and retry.
 Use `DELETE /api/saes/{id}/versions/{version}` to delete the weights of a
 version. The metadata stays, the version number is not used again, and
-later weight reads return HTTP 410. The controller does not delete weights
+later weight reads return HTTP 410. In the workbench, use **Saved SAEs** in
+**Trace**. The controller does not delete weights
 by age or count. It reuses freed database pages but does not shrink the
 database file.
 
@@ -1286,7 +1287,8 @@ pair and prompt order. An exact retry returns the
 same immutable version 1 artifact. Read it at `GET /api/crosscoders/{id}`,
 with MCP `crosscoder_diff`, or in **Crosscoder** in the workbench. Append
 `/safetensors` to the REST path to download the weights. Use
-`DELETE /api/crosscoders/{id}` to remove the report and its weights.
+`DELETE /api/crosscoders/{id}`, or **Remove report** in the report view, to
+remove the report and its weights.
 
 The encoder flattens parent then child and uses `W_enc[2*width,features]`
 and `b_enc[features]`. It multiplies rows by `scale`, subtracts
@@ -3051,7 +3053,8 @@ The controller keeps all session transcripts and tool results in its
 database. `GET /api/agent/sessions` and `GET /api/findings` return 100
 entries, newest first. `limit` sets 1 to 200. When older entries exist, the
 `Brewery-Next-Cursor` response header has the `cursor` for the next page.
-Agent and Findings show the first page. A restart does not
+Agent and Findings show the first page, and read an older page when you select
+**Show older sessions** or **Show older findings**. A restart does not
 resume an interrupted session. The provider key is in a separate
 owner-only file, not the database. Do not serve the controller data
 directory or include private credential files in exports. Provider
@@ -3323,6 +3326,10 @@ Do not delete the Library entry if you need to select that parent later.
 The controller keeps at most 64 scratch revisions. An approved revision and
 its ancestors do not count. A queued or running job that will add a revision
 counts. When the limit is reached, discard revisions that you do not need.
+
+To discard a revision in the workbench, select it in **Edits** and use
+**Discard revision**. A publish request cannot go back to the scratch state.
+To decline it, use **Decline and discard**.
 
 The files of an approved revision and its ancestors stay on disk until you
 remove them with `discard-files`, or with **Remove files** in **Edits**. The record stays readable, with state
@@ -3972,7 +3979,8 @@ release-qualified.
 In the workbench, open **Findings** to read the hypothesis, experiment
 timeline, verdict, and links to the evidence. Each write creates a new
 version. Use the returned version ID for the next write. A finished
-version does not change. The list shows the 100 newest versions.
+version does not change. The list shows the 100 newest versions
+first and marks the versions that a newer one replaced.
 
 1. Use `create_finding` (`POST /api/findings`) before the experiments.
    Enter `hypothesis`, `model_id`, and `model_sha256`. For a scratch

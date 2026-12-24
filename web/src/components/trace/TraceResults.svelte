@@ -26,7 +26,7 @@
   import MatrixHeat from './MatrixHeat.svelte';
   import RoutingAtlas from './RoutingAtlas.svelte';
 
-  let props: { jobId: string; result: unknown; hasSae?: boolean } = $props();
+  let props: { jobId: string; result: unknown; hasSae?: boolean; prompts?: string[]; modelName?: string } = $props();
   // Derived: the parent reads these from job objects that polls replace. The
   // effects below must run only when the values change.
   const jobId = $derived(props.jobId);
@@ -195,13 +195,21 @@
     </div>
   {/if}
 
+  {#if props.prompts?.[prompt] !== undefined}
+    <div class="field">
+      <span id="{uid}-text-h">{promptCount > 1 ? `Text of prompt ${prompt + 1}` : 'Prompt text'}</span>
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard users must be able to scroll a long prompt.) -->
+      <pre class="block prompt" tabindex="0" role="region" aria-labelledby="{uid}-text-h">{props.prompts[prompt]}</pre>
+    </div>
+  {/if}
+
   {#if summaryError}
     <p class="note bad" role="alert">{summaryError}</p>
   {:else if !summary}
     <p class="muted small" aria-live="polite">Loading trace summary…</p>
   {:else}
     <dl class="facts small">
-      <div><dt>Model</dt><dd class="mono break">{summary.model_id}</dd></div>
+      <div><dt>Model</dt><dd class="break">{#if props.modelName}{props.modelName}{' '}{/if}<span class="mono" class:muted={!!props.modelName}>{summary.model_id}</span></dd></div>
       <div><dt>Model SHA-256</dt><dd class="mono" title={summary.model_sha256}>{shortHash(summary.model_sha256)}</dd></div>
       {#if summary.runtime === 'hgn_cpu'}
         <div><dt>HGN CPU</dt><dd class="mono" title={summary.runtime_sha256}>{shortHash(summary.runtime_sha256 ?? '')}</dd></div>
@@ -372,6 +380,9 @@
 </div>
 
 <style>
+  .prompt {
+    max-height: 8em;
+  }
   .facts {
     display: flex;
     flex-wrap: wrap;
