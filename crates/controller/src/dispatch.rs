@@ -886,7 +886,7 @@ async fn run_job(
     job: Job,
     recovered: bool,
 ) -> Result<(), Error> {
-    match drive(app, dispatch, &job, recovered).await {
+    let done = match drive(app, dispatch, &job, recovered).await {
         Err(error) if !store_fatal(&*error) => update(
             app,
             &job,
@@ -896,7 +896,11 @@ async fn run_job(
             None,
         ),
         done => done,
+    };
+    if job.local_edit && done.is_ok() {
+        app.read_store(|store| app.local_edit.forget_job(store, &job.id, false));
     }
+    done
 }
 
 fn fail_queued(

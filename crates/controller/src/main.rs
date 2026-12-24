@@ -209,6 +209,8 @@ async fn main() -> Result<(), Error> {
                 local_edit::Lanes::default()
             }),
     );
+    // Nothing is listening yet, so no submission can be writing a config.
+    local_edit.sweep_job_files(&store);
     let ssh_hosts = Arc::new(infra_hosts::Registry::open(&data, config_value.as_ref())?);
     let remote_edit = Arc::new(remote_edit::Installer::open(&data)?);
     let hf_probe_timeout = env_num(dispatch::HF_PROBE_TIMEOUT_SETTING, 120)?;

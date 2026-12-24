@@ -1911,7 +1911,11 @@ async fn cancel_conversion(
 }
 
 async fn cancel(State(app): State<Shared>, Path(id): Path<String>) -> Result<impl IntoResponse> {
-    app.with_store(|store| store.cancel(&id))
+    app.with_store(|store| {
+        let job = store.cancel(&id)?;
+        app.local_edit.forget_job(store, &id, false);
+        Ok::<_, crate::Error>(job)
+    })
         .map_err(ApiError::storage)?
         .map(Json)
         .ok_or_else(|| ApiError::not_found("job"))

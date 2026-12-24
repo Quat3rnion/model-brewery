@@ -327,6 +327,7 @@ async fn remove(
     next.rows.remove(&id);
     next.retired.insert(id.to_ascii_lowercase());
     ssh.commit(&mut state, next).map_err(ApiError::storage)?;
+    ssh.remove_retired_files(&state.retired);
     drop(state);
     store.record_hosts_changed(&id).map_err(ApiError::storage)?;
     Ok(StatusCode::NO_CONTENT)
