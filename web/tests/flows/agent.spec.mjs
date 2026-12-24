@@ -105,7 +105,7 @@ test('Agent starts a session, follows it live, opens scratch edits and cancels i
   const id = '00000000-0000-4000-8000-000000000001';
   const detail = {
     id, goal: 'Lower refusals on layer 12', model_id: 'source-a', status: 'running', steps: 0, tokens: 0,
-    scratch_ids: [], message: null, entries: [],
+    scratch_ids: [], job_ids: [], conversion_ids: [], provider, message: null, entries: [],
   };
   const sessions = [];
   controller.respond('GET', SESSIONS, () => ({ json: sessions.map(({ entries, ...s }) => s) }));
@@ -123,7 +123,7 @@ test('Agent starts a session, follows it live, opens scratch edits and cancels i
       detail.tokens = 830;
       detail.entries = [
         { kind: 'assistant', text: 'I will trace layer 12 first.' },
-        { kind: 'tool_call', name: 'apply_edit', arguments: { layer: 12, method: 'rank_one' } },
+        { kind: 'tool_call', name: 'apply_edit', arguments: { layer: 12, method: 'rank_one' }, changes_state: true },
         { kind: 'tool_result', name: 'apply_edit', result: { id: 'rev-fixture-1' } },
       ];
       detail.scratch_ids = ['rev-fixture-1'];
@@ -165,13 +165,17 @@ test('Agent starts a session, follows it live, opens scratch edits and cancels i
   await shot(page, info, 'agent-running');
   await axe(page);
 
-  await transcript.getByRole('button', { name: 'Cancel session' }).click();
+  await transcript.getByRole('button', { name: 'Cancel session' }).press('Enter');
   expect(controller.requests('POST', `${SESSIONS}/${id}/cancel`)).toHaveLength(0);
-  await transcript.getByRole('button', { name: 'Confirm cancel' }).click();
+  await expect(transcript.getByText('queued jobs continue. Cancel those jobs separately.', { exact: false })).toBeVisible();
+  await expect(transcript.getByRole('button', { name: 'Keep running' })).toBeFocused();
+  await transcript.getByRole('button', { name: 'Confirm cancel' }).press('Enter');
   await expect(transcript.getByText('Cancelled', { exact: true })).toBeVisible();
   await expect(transcript.getByText('The operator cancelled the session.')).toBeVisible();
   expect(controller.requests('POST', `${SESSIONS}/${id}/cancel`).map((r) => r.body)).toEqual([{}]);
   await expect(transcript.getByRole('button', { name: 'Cancel session' })).toHaveCount(0);
+  await expect(transcript.getByRole('heading', { level: 2 })).toBeFocused();
+  await expect(transcript.getByRole('status')).toHaveText('The session ended: Cancelled.');
 
   await link.click();
   await expect(page.getByRole('heading', { name: 'Edit sessions', level: 1 })).toBeVisible();
@@ -193,4 +197,94 @@ test('Agent tells the operator to configure the provider and shows a controller 
   expect(controller.requests('POST', SESSIONS).map((r) => r.body)).toEqual([{ goal: 'Find the refusal direction', model_id: 'gguf-a' }]);
   await shot(page, info, 'agent-empty');
   await axe(page);
+});
+
+const session = (n, over = {}) => ({
+  id: `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`, goal: `Goal ${n}`, model_id: 'source-a', status: 'completed', steps: 4, tokens: 900,
+  scratch_ids: [], job_ids: [], conversion_ids: [], provider, message: null, entries: [], ...over,
+});
+function serveSessions(controller, rows) {
+  providerStore(controller, { provider: { ...provider, model: 'new-model', max_steps: 2 }, key_configured: true });
+  controller.respond('GET', SESSIONS, { json: rows.map(({ entries, ...s }) => s) });
+  for (const row of rows) controller.respond('GET', `${SESSIONS}/${row.id}`, { json: row });
+}
+
+test('a session shows its own provider, limits, revisions, jobs, changes and failures', async ({ page, controller }, info) => {
+  const row = session(1, {
+    status: 'cancelled', scratch_ids: ['rev-made-1'], job_ids: ['running-job', 'evaluation-result', 'job-that-left-the-list'],
+    entries: [
+      { kind: 'tool_call', name: 'rome_edit', arguments: { layer: 12 }, changes_state: true },
+      { kind: 'tool_result', name: 'rome_edit', result: { error: 'The worker is busy.' }, failed: true },
+      { kind: 'tool_call', name: 'get_job', arguments: { id: 'x' }, changes_state: false },
+      { kind: 'tool_result', name: 'get_job', result: { log: 'x'.repeat(9000) }, failed: false },
+    ],
+  });
+  serveSessions(controller, [row]);
+  await controller.open(page, `agent?session=${row.id}`);
+  const detail = page.getByRole('region', { name: /^Session [0-9a-f]{8}$/ });
+  // The present settings are for the next session.
+  await expect(detail.getByText('4 of 12 requests, 900 of 20000 tokens')).toBeVisible();
+  await expect(detail.getByText('Anthropic, claude-fixture')).toBeVisible();
+  await expect(detail.getByRole('heading', { name: 'Revisions this session made' })).toBeVisible();
+  await expect(detail.getByText('1 job of this session is still active.', { exact: false })).toBeVisible();
+  await expect(detail.locator('a[href="#/jobs/running-job"]')).toBeVisible();
+  await expect(detail.locator('a[href="#/jobs/job-that-left-the-list"]')).toBeVisible();
+  const entries = detail.locator('.entries').getByRole('listitem');
+  await expect(entries.nth(0)).toContainText('Changes state');
+  await expect(entries.nth(1)).toContainText('Failed');
+  await expect(entries.nth(2)).not.toContainText('Changes state');
+  await expect(entries.nth(3)).not.toContainText('Failed');
+  await expect(entries.nth(3)).toContainText(/The first 4,000 of 9,0\d\d characters/);
+  await expect(entries.nth(3).getByRole('link', { name: 'Open the full session (JSON)' })).toHaveAttribute('href', `${SESSIONS}/${row.id}`);
+  await axe(page);
+  await shot(page, info, 'agent-ended');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(0);
+});
+
+test('a record of an earlier release does not claim limits, revisions or jobs', async ({ page, controller }) => {
+  const { provider: _p, job_ids: _j, conversion_ids: _c, ...old } = session(1);
+  serveSessions(controller, [old]);
+  await controller.open(page, `agent?session=${old.id}`);
+  const detail = page.getByRole('region', { name: /^Session [0-9a-f]{8}$/ });
+  await expect(detail.getByText('4 requests, 900 tokens. The record has no provider or limits.')).toBeVisible();
+  await expect(detail.getByRole('heading', { name: 'Revisions seen in this session' })).toBeVisible();
+  await expect(detail.getByText('The record of this session does not name its jobs.', { exact: false })).toBeVisible();
+});
+
+test('focus and a status message follow a session that ends under an open choice', async ({ page, controller }) => {
+  const row = session(1, { status: 'running' });
+  serveSessions(controller, [row]);
+  await controller.open(page, `agent?session=${row.id}`);
+  const detail = page.getByRole('region', { name: /^Session [0-9a-f]{8}$/ });
+  await detail.getByRole('button', { name: 'Cancel session' }).press('Enter');
+  await expect(detail.getByRole('button', { name: 'Keep running' })).toBeFocused();
+  controller.respond('GET', `${SESSIONS}/${row.id}`, { json: { ...row, status: 'completed' } });
+  await expect(detail.getByRole('status')).toHaveText('The session ended: Completed.');
+  await expect(detail.getByRole('heading', { level: 2 })).toBeFocused();
+});
+
+test('the session list reads older pages and a selection shows its detail', async ({ page, controller }) => {
+  const rows = Array.from({ length: 6 }, (_, i) => session(6 - i));
+  serveSessions(controller, rows);
+  const list = rows.map(({ entries, ...s }) => s);
+  controller.respond('GET', SESSIONS, ({ search }) => new URLSearchParams(search).get('cursor') === rows[3].id
+    ? { json: list.slice(4) } : { json: list.slice(0, 4), headers: { 'Brewery-Next-Cursor': rows[3].id } });
+  await controller.open(page, 'agent');
+  const panel = page.getByRole('region', { name: 'Sessions' });
+  await expect(panel.getByRole('listitem')).toHaveCount(4);
+  await expect(panel.getByText('4 newest')).toBeVisible();
+  await panel.getByRole('button', { name: 'Show older sessions' }).press('Enter');
+  await expect(panel.getByRole('listitem')).toHaveCount(6);
+  await expect(panel.getByRole('status')).toBeFocused();
+  // The next poll reads the first page only. The older rows stay.
+  const reads = controller.requests('GET', SESSIONS).length;
+  await expect.poll(() => controller.requests('GET', SESSIONS).length, { timeout: 8000 }).toBeGreaterThan(reads);
+  await expect(panel.getByRole('listitem')).toHaveCount(6);
+  const link = panel.getByRole('link', { name: /Goal 2/ });
+  await link.click();
+  const heading = page.getByRole('region', { name: /^Session [0-9a-f]{8}$/ }).getByRole('heading', { level: 2 });
+  if (page.viewportSize().width < 960) {
+    await expect(heading).toBeInViewport();
+    await expect(heading).toBeFocused();
+  } else await expect(link).toBeFocused();
 });
