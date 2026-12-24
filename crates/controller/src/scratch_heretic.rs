@@ -156,7 +156,7 @@ fn submit(
             "use the current SHA-256 of a canonical base file or indexed HF tree",
         ));
     }
-    if store.scratch_count().map_err(ApiError::storage)? >= LIMIT {
+    if store.scratch_reserved().map_err(ApiError::storage)? >= LIMIT {
         return Err(conflict("scratch revision limit reached"));
     }
     let bytes = if indexed {
@@ -269,11 +269,29 @@ fn parent(
     Ok((model, None))
 }
 
-pub(crate) fn finish(
+/// A verified receipt and the pinned base of the child that it describes.
+pub(super) struct Plan {
+    options: Options,
+    base: Model,
+    indexed: bool,
+    scratch_parent: Option<indexed::Evidence>,
+    output: std::path::PathBuf,
+}
+
+/// The imported child. The store lock is not held while it is hashed and copied.
+pub(crate) struct Built {
+    guard: Uncommitted,
+    sha256: String,
+    tensors: Vec<TensorInfo>,
+    delta: Summary,
+    indexed_hf: Option<indexed::Evidence>,
+}
+
+pub(super) fn plan(
     store: &Store,
     job: &Job,
     result: &Value,
-) -> std::result::Result<(Revision, Value, Uncommitted), crate::Error> {
+) -> std::result::Result<Plan, crate::Error> {
     let envelope = store.envelope(&job.id)?;
     let options = Options::parse(&job.kind, &Value::Object(envelope.options))?;
     let base = envelope
@@ -319,25 +337,41 @@ pub(crate) fn finish(
     if store.scratch_count()? >= LIMIT || store.scratch(&job.id)?.is_some() {
         return Err("scratch revision limit reached or Heretic job already imported".into());
     }
-    let root = store.scratch_root();
-    remove(root, &job.id).map_err(|e| e.1)?;
-    let guard = Uncommitted::new(root.join(&job.id)).map_err(|e| e.1)?;
-    let (sha256, tensors, delta, indexed_hf) = if current.kind == "hf" {
+    Ok(Plan {
+        indexed: current.kind == "hf",
+        base: base.clone(),
+        options,
+        scratch_parent,
+        output,
+    })
+}
+
+pub(super) fn build(
+    root: &FsPath,
+    id: &str,
+    plan: &Plan,
+    result: &Value,
+) -> std::result::Result<Built, crate::Error> {
+    remove(root, id).map_err(|e| e.1)?;
+    let guard = Uncommitted::new(root.join(id)).map_err(|e| e.1)?;
+    let (sha256, tensors, delta, indexed_hf) = if plan.indexed {
         if result["journal"]["source_format"] != "indexed_hf" {
             return Err("missing indexed Heretic export".into());
         }
         let report = hf::import_export(
-            FsPath::new(&base.path),
-            &options.base_sha256,
-            &output.join("export"),
+            FsPath::new(&plan.base.path),
+            &plan.options.base_sha256,
+            &plan.output.join("export"),
             result["export_sha256"].as_str().unwrap(),
             &guard.path,
             512 << 20,
             || Ok(()),
         )?;
-        let (root_model, root_sha256) = scratch_parent
+        let (root_model, root_sha256) = plan
+            .scratch_parent
+            .clone()
             .map(|e| (e.root_model, e.root_sha256))
-            .unwrap_or_else(|| (base.id.clone(), options.base_sha256.clone()));
+            .unwrap_or_else(|| (plan.base.id.clone(), plan.options.base_sha256.clone()));
         let evidence = indexed::Evidence {
             root_model,
             root_sha256,
@@ -353,9 +387,9 @@ pub(crate) fn finish(
         )
     } else {
         let built = scratch::import(
-            FsPath::new(&base.path),
-            &options.base_sha256,
-            &output.join(scratch::MODEL),
+            FsPath::new(&plan.base.path),
+            &plan.options.base_sha256,
+            &plan.output.join(scratch::MODEL),
             result["export_sha256"].as_str().unwrap(),
             &guard.path,
         )?;
@@ -364,6 +398,35 @@ pub(crate) fn finish(
         }
         (built.sha256, built.tensors, built.delta, None)
     };
+    Ok(Built {
+        guard,
+        sha256,
+        tensors,
+        delta,
+        indexed_hf,
+    })
+}
+
+pub(crate) fn finish(
+    store: &Store,
+    job: &Job,
+    result: &Value,
+    built: Option<Built>,
+) -> std::result::Result<(Revision, Value, Uncommitted), crate::Error> {
+    // Check the rows again: the state can change while the files are written.
+    let plan = plan(store, job, result)?;
+    let root = store.scratch_root();
+    let Built {
+        guard,
+        sha256,
+        tensors,
+        delta,
+        indexed_hf,
+    } = match built {
+        Some(built) => built,
+        None => build(root, &job.id, &plan, result)?,
+    };
+    let Plan { options, base, .. } = plan;
     let journal = &result["journal"];
     let provenance = Provenance {
         indexed_hf,
@@ -404,6 +467,7 @@ pub(crate) fn finish(
         library_model_id: None,
         provenance,
         delta,
+        files_discarded_at_ms: None,
         check_bundle: None,
         gguf: None,
     };

@@ -51,6 +51,7 @@
 | `discardScratch` | `discard_scratch` |
 | `requestScratchPublish` | `request_publish` |
 | `approveScratch` | Excluded: Operator approves publication. |
+| `discardScratchFiles` | Excluded: Operator removes files of published lineage. |
 | `createPrompt` | `create_prompt` |
 | `updatePrompt` | `update_prompt` |
 | `deletePrompt` | `delete_prompt` |

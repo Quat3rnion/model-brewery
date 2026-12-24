@@ -1,5 +1,6 @@
 #include "gpu_backend.h"
 #include "gyro.h"
+#include "../gpu_test_buffer.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -31,12 +32,13 @@ void probe_gpu(const gyro::Matrix& m, const std::uint8_t* packed, const float* x
     GYRO_API(Stream_t) stream{};
     checked(GYRO_API(StreamCreateWithFlags)(&stream, GYRO_API(StreamNonBlocking)));
     std::uint8_t* dp = nullptr;
-    float *dx = nullptr, *dy = nullptr, *work = nullptr;
+    float* dx = nullptr;
     std::int8_t* ds = nullptr;
-    const std::size_t nx = m.columns * sizeof(float), ny = m.rows * sizeof(float);
+    const std::size_t nx = m.columns * sizeof(float);
     checked(GYRO_API(Malloc)(reinterpret_cast<void**>(&dp), m.packed_bytes));
     checked(GYRO_API(Malloc)(reinterpret_cast<void**>(&dx), nx));
-    checked(GYRO_API(Malloc)(reinterpret_cast<void**>(&dy), ny));
+    const bool rotate = m.rotation_block && basis == gyro::Basis::original;
+    gpu_test::Buffer output(m.rows), work(rotate ? m.columns : 0);
     // Keep transfers synchronous so this probe isolates the launcher and stream.
     checked(GYRO_API(Memcpy)(dp, packed, m.packed_bytes, GYRO_API(MemcpyHostToDevice)));
     checked(GYRO_API(Memcpy)(dx, x, nx, GYRO_API(MemcpyHostToDevice)));
@@ -45,18 +47,21 @@ void probe_gpu(const gyro::Matrix& m, const std::uint8_t* packed, const float* x
         checked(GYRO_API(Malloc)(reinterpret_cast<void**>(&ds), m.columns));
         checked(GYRO_API(Memcpy)(ds, signs, m.columns, GYRO_API(MemcpyHostToDevice)));
     }
-    if (m.rotation_block && basis == gyro::Basis::original) {
-        if (gyro::forward_gpu(m, dp, dx, basis, ds, dy, nullptr, stream) != GYRO_API(ErrorInvalidValue))
+    if (rotate) {
+        output.poison(stream);
+        if (gyro::forward_gpu(m, dp, dx, basis, ds, output.data(), nullptr, stream) != GYRO_API(ErrorInvalidValue))
             std::exit(1);
-        checked(GYRO_API(Malloc)(reinterpret_cast<void**>(&work), nx));
+        checked(GYRO_API(StreamSynchronize)(stream));
+        output.verify(true);
     }
-    checked(gyro::forward_gpu(m, dp, dx, basis, ds, dy, work, stream));
+    output.poison(stream);
+    work.poison(stream);
+    checked(gyro::forward_gpu(m, dp, dx, basis, ds, output.data(), work.data(), stream));
     checked(GYRO_API(StreamSynchronize)(stream));
-    checked(GYRO_API(Memcpy)(y, dy, ny, GYRO_API(MemcpyDeviceToHost)));
-    if (work) checked(GYRO_API(Free)(work));
+    output.verify(false, y);
+    work.verify(false);
     if (ds) checked(GYRO_API(Free)(ds));
     checked(GYRO_API(Free)(dx));
-    checked(GYRO_API(Free)(dy));
     checked(GYRO_API(Free)(dp));
     checked(GYRO_API(StreamDestroy)(stream));
 }
