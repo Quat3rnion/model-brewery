@@ -2486,8 +2486,12 @@ fn hashing_a_private_gguf_does_not_hold_the_store_lock() {
         sleep(Duration::from_millis(25));
     };
     assert_eq!(job["state"], "succeeded", "{job}");
-    // The controller hashes 512 MiB; a read that needs the store must not wait.
-    assert!(slowest < Duration::from_millis(750), "{slowest:?}");
+    // The controller hashes 512 MiB; a read that needs the store must not wait
+    // for it. Hash a sixteenth here, so that the limit follows the machine load.
+    let start = Instant::now();
+    sha(&vec![0_u8; 32 << 20]);
+    let hash = start.elapsed() * 16;
+    assert!(slowest < hash / 2, "read {slowest:?}, hash {hash:?}");
 }
 
 #[test]
