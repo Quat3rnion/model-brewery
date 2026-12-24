@@ -496,7 +496,7 @@
       {#if count <= MAX_RANGES}<label for={id}>{label}</label>{:else}<span class="lab">{label}</span>{/if}
       <span class="step-row">
         <!-- Not "disabled" at the end of the tensor: the button keeps the keyboard focus. -->
-        <button type="button" class="btn arrow" aria-label="Previous {label.toLowerCase()}" aria-disabled={at === 0} onclick={() => { if (at > 0) open(at - 1); }}>
+        <button type="button" class="btn arrow" aria-label="Previous {label.toLowerCase().slice(0, -1)} range" aria-disabled={at === 0} onclick={() => { if (at > 0) open(at - 1); }}>
           <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M10 3 5 8l5 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" /></svg>
         </button>
         {#if count <= MAX_RANGES}
@@ -506,7 +506,7 @@
         {:else}
           <output {id} class="num small">{range(at, size, total)} of {total.toLocaleString()}</output>
         {/if}
-        <button type="button" class="btn arrow" aria-label="Next {label.toLowerCase()}" aria-disabled={at === count - 1} onclick={() => { if (at < count - 1) open(at + 1); }}>
+        <button type="button" class="btn arrow" aria-label="Next {label.toLowerCase().slice(0, -1)} range" aria-disabled={at === count - 1} onclick={() => { if (at < count - 1) open(at + 1); }}>
           <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="m6 3 5 5-5 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" /></svg>
         </button>
       </span>

@@ -303,7 +303,7 @@
 {:else if !problem}
   <p class="small">Source SHA-256: <code class="mono" style="overflow-wrap:anywhere">{sourceSha}</code></p>
   {#if trellisReasons.length}<p class="note warn small" id="recipe-ht-help">HT3 and HT4 are not available for some layers. {trellisReasons.join(' ')}</p>{/if}
-  <p class="hint">Choose a default type, then set other types for a range of layers or for one layer.</p>
+  <p class="hint">Choose a default type and optional layer overrides.</p>
   <div class="grid-3">
     <label class="field">
       Default type

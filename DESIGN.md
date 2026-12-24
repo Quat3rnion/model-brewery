@@ -73,6 +73,8 @@ Use the neutral **Measured** badge for a check that has a report and no operator
 
 Name the revisions, traces or job beside each comparison. Drop a reply when the selection changed after the request.
 
+In the weight editor, check a bulk change against the free places in the proposal before it starts. Change all of the cells or none, and state both numbers. Put draft changes in `DraftHistory.record` (`web/src/lib/weight-history.svelte.ts`) so that Undo can take them back. Keep long tables in a scroll box, with Create proposal and Apply outside it. Draw a selection ring over data colors in two tones.
+
 ## Accessibility and responsive layout
 
 Keep a skip link and focus the main landmark when an operator activates it. After a route change, `web/src/App.svelte` moves focus to the view heading. Keep one page `h1` in each view.
@@ -85,6 +87,10 @@ Use semantic links, buttons, forms, labels, and fieldsets. Connect hints to cont
 - Use `<HostSelect workflow="compare" kind="compare" bind:value={host} />`. `kind` is the capability to check when eligibility is absent. Pass `gguf={{ kind: 'hf', rocmfpx: true }}` with `workflow="gguf_output"` to check a specific GGUF source and encoder. Ineligible hosts remain visible with their reasons, but cannot be selected. Manual registration uses `hideIneligible` to omit those hosts. When the form can use a default host or keep a previous choice, check its current decision with `hostWorkflowEligibility(snapshot, hostId, workflow, gguf?)`.
 - For each problem, make a `Blocker` with `text` and optional `field`, `host` and `fixAnchor`. Keep the complete list for validation. Set `touched[field] = true` when the operator leaves a field and set `attempted = true` on submit. Pass `visibleBlockers(all, touched, attempted)` to `<Blockers blockers={visible} />`. Use `fieldError(visible, field)` for the first inline error. `ModelSelect` and `HostSelect` accept `error` and `onblur`; for native controls, set `aria-invalid` and point `aria-describedby` to the `id` of `<FieldError {id} {error} />` when an error is visible.
 - Call `const guard = unsavedChanges(() => dirty)` during setup. Use `if (!guard.confirm()) return` before a host switch or editor close. The guard also prompts before hash navigation or browser unload while the draft is dirty. Read `route.hash` for accepted deep links.
+- Use the `.segmented` class from `web/src/app.css` for a radio group that looks like one control. Put `on` on the chosen label. A disabled option needs a visible reason.
+- Use `keepFocus(action, next)` from `web/src/lib/focus.ts` for an action that disables or removes its own button. Use `openAt(heading)` for an editor that opens below its button.
+- Show the progress and result of a settings action in the section with its button, not at the top of the page.
+- Use `web/src/components/InventoryReadAll.svelte` for a tensor list with more than one remaining page. One click starts one job after the other, and Stop ends the sequence. Use `web/src/components/LayerRange.svelte` to change many layers. It refuses a blank or unknown layer and says what the change does.
 - Use `focusAfterRemoval(() => { open = false; }, () => openButton)` when an action removes the focused control. Give the helper a function that finds the next control after the update. It does not move focus if the action leaves focus on another control.
 
 Convert uses the four-stage host decisions from `/api/state`. A complete managed HGN request also gets a debounced check at `POST /api/conversions/eligibility`. That check does not queue work. GGUF can run only on the host that holds the selected source. Convert and Profiles keep the selected format in the hash query.

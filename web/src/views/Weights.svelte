@@ -822,6 +822,9 @@
     align-items: flex-start;
     gap: var(--s-1);
   }
+  header .segmented {
+    flex: none;
+  }
   .sub {
     margin: 0;
     padding: var(--s-3);
