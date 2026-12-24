@@ -97,6 +97,7 @@ pub fn router(app: Shared, listen: SocketAddr, dist: PathBuf) -> Router {
             get(crate::routing_atlas::get),
         )
         .route("/jobs/{id}/cancel", post(cancel))
+        .route("/state/capabilities", get(crate::mcp::capabilities))
         .route("/conversions", get(list_conversions).post(add_conversion))
         .route("/conversions/{id}", get(get_conversion))
         .route("/conversions/{id}/cancel", post(cancel_conversion))

@@ -2,6 +2,7 @@ mod hosted;
 
 use crate::{
     App,
+    findings::Page,
     hf_tokens::PrivateFile,
     idempotency::Replay,
     mcp::Server,
@@ -9,7 +10,7 @@ use crate::{
 };
 use axum::{
     Extension, Json, Router,
-    extract::{DefaultBodyLimit, Path, State, rejection::JsonRejection},
+    extract::{DefaultBodyLimit, Path, Query, State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post, put},
@@ -46,7 +47,7 @@ enum Kind {
     Openai,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Provider {
     kind: Kind,
@@ -96,7 +97,16 @@ pub(crate) struct Summary {
     status: Status,
     steps: u64,
     tokens: u64,
+    /// Revisions that this session and its jobs made.
     scratch_ids: Vec<String>,
+    /// Jobs that this session queued. They continue after a cancel.
+    #[serde(default)]
+    job_ids: Vec<String>,
+    #[serde(default)]
+    conversion_ids: Vec<String>,
+    /// The provider and limits of this session. Absent for older sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider: Option<Provider>,
     message: Option<String>,
 }
 
@@ -110,9 +120,21 @@ pub(crate) struct Session {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Entry {
-    Assistant { text: String },
-    ToolCall { name: String, arguments: Value },
-    ToolResult { name: String, result: Value },
+    Assistant {
+        text: String,
+    },
+    ToolCall {
+        name: String,
+        arguments: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        changes_state: Option<bool>,
+    },
+    ToolResult {
+        name: String,
+        result: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failed: Option<bool>,
+    },
 }
 
 pub(crate) struct Service {
@@ -347,14 +369,49 @@ fn no_active_session(app: &App) -> Result<()> {
     Ok(())
 }
 
-async fn list(State(app): AppState) -> Result<Json<Vec<Summary>>> {
-    Ok(Json(
-        app.store
-            .lock()
+async fn list(State(app): AppState, Query(page): Query<Page>) -> Result<Response> {
+    let limit = page.limit()?;
+    let store = app.store.lock().map_err(ApiError::storage)?;
+    let cursor = page.cursor.map(|id| id.to_string());
+    if let Some(cursor) = &cursor
+        && store
+            .agent_session(cursor)
             .map_err(ApiError::storage)?
-            .agent_sessions()
-            .map_err(ApiError::storage)?,
-    ))
+            .is_none()
+    {
+        return Err(ApiError::bad("unknown cursor"));
+    }
+    let mut rows = store
+        .agent_sessions(cursor.as_deref(), limit + 1)
+        .map_err(ApiError::storage)?;
+    for row in &mut rows {
+        add_job_output(&store, row)?;
+    }
+    Ok(page.respond(rows, limit, |row| &row.id))
+}
+
+/// Add what the session's jobs made after the tool call returned.
+fn add_job_output(store: &crate::store::Store, info: &mut Summary) -> Result<()> {
+    for id in &info.conversion_ids {
+        if let Some(conversion) = store.conversion(id).map_err(ApiError::storage)? {
+            let jobs = serde_json::to_value(conversion).map_err(ApiError::storage)?;
+            for job in jobs["job_ids"].as_object().into_iter().flatten() {
+                if let Some(job) = job.1.as_str()
+                    && !info.job_ids.iter().any(|id| id == job)
+                {
+                    info.job_ids.push(job.into());
+                }
+            }
+        }
+    }
+    // A job that makes a revision gives the revision its own ID.
+    for id in &info.job_ids {
+        if !info.scratch_ids.contains(id) && store.scratch(id).map_err(ApiError::storage)?.is_some()
+        {
+            info.scratch_ids.push(id.clone());
+        }
+    }
+    Ok(())
 }
 
 async fn detail(State(app): AppState, Path(id): Path<Uuid>) -> Result<Json<Session>> {
@@ -362,12 +419,13 @@ async fn detail(State(app): AppState, Path(id): Path<Uuid>) -> Result<Json<Sessi
 }
 
 fn read_session(app: &App, id: &str) -> Result<Session> {
-    app.store
-        .lock()
-        .map_err(ApiError::storage)?
+    let store = app.store.lock().map_err(ApiError::storage)?;
+    let mut row = store
         .agent_session(id)
         .map_err(ApiError::storage)?
-        .ok_or_else(|| ApiError::not_found("agent session"))
+        .ok_or_else(|| ApiError::not_found("agent session"))?;
+    add_job_output(&store, &mut row.info)?;
+    Ok(row)
 }
 
 async fn start(
@@ -471,6 +529,9 @@ async fn start(
             steps: 0,
             tokens: 0,
             scratch_ids: vec![],
+            job_ids: vec![],
+            conversion_ids: vec![],
+            provider: Some(provider.clone()),
             message: None,
         },
         entries: vec![],
@@ -507,10 +568,11 @@ async fn cancel(State(app): AppState, Path(id): Path<Uuid>) -> Result<Json<Sessi
     {
         let _ = tx.send(());
     }
-    let row = store
+    let mut row = store
         .agent_session(&id)
         .map_err(ApiError::storage)?
         .ok_or_else(|| ApiError::not_found("agent session"))?;
+    add_job_output(&store, &mut row.info)?;
     Ok(Json(row))
 }
 
@@ -557,7 +619,8 @@ async fn run(
 ) -> Result<()> {
     let start = read_session(app, id)?.info;
     let deadline = Instant::now() + Duration::from_secs(provider.timeout_seconds);
-    let mut hosted = hosted::Conversation::new(client, provider, key, &mcp.list(), &start);
+    let mut hosted =
+        hosted::Conversation::new(client, provider, key, &mcp.list(), mcp.job_kinds(), &start);
     let mut calls = 0;
     loop {
         let usage = update(app, id, |row| {
@@ -604,7 +667,7 @@ async fn run(
                 return Ok(());
             }
             Err(hosted::Failure::Provider(message)) => {
-                update(app, id, |row| finish(row, Status::Failed, message))?;
+                update(app, id, |row| finish(row, Status::Failed, &message))?;
                 return Ok(());
             }
         };
@@ -664,53 +727,48 @@ async fn run(
                 row.entries.push(Entry::ToolCall {
                     name: call.name.clone(),
                     arguments: call.arguments.clone(),
+                    changes_state: Some(mcp.changes_state(&call.name)),
                 });
                 true
             })? {
                 return Ok(());
             }
             calls += 1;
-            let input = json!({"name":call.name,"arguments":call.arguments});
-            let pending = mcp.call_as(&input, crate::findings::Caller::Builtin(id.to_owned()));
-            tokio::pin!(pending);
-            let reply = tokio::select! {
-                biased;
-                _ = cancel.changed() => return Ok(()),
-                _ = sleep_until(deadline) => {
-                    update(app, id, |row| finish(row, Status::BudgetExhausted, TIME_LIMIT))?;
-                    return Ok(());
-                },
-                // Once polled, let controller writes finish even if the session stops.
-                first = poll_once(pending.as_mut()) => match first {
-                    Some(reply) => reply,
-                    None => tokio::select! {
-                        _ = cancel.changed() => pending.await,
-                        _ = sleep_until(deadline) => {
-                            update(app, id, |row| finish(row, Status::BudgetExhausted, TIME_LIMIT))?;
-                            pending.await
-                        },
-                        reply = &mut pending => reply,
+            let (mut value, mut error) = if call.name == hosted::LOAD_TOOLS {
+                hosted.load(&call.arguments)
+            } else {
+                let input = json!({"name":call.name,"arguments":call.arguments});
+                let pending = mcp.call_as(&input, crate::findings::Caller::Builtin(id.to_owned()));
+                tokio::pin!(pending);
+                let reply = tokio::select! {
+                    biased;
+                    _ = cancel.changed() => return Ok(()),
+                    _ = sleep_until(deadline) => {
+                        update(app, id, |row| finish(row, Status::BudgetExhausted, TIME_LIMIT))?;
+                        return Ok(());
+                    },
+                    // Once polled, let controller writes finish even if the session stops.
+                    first = poll_once(pending.as_mut()) => match first {
+                        Some(reply) => reply,
+                        None => tokio::select! {
+                            _ = cancel.changed() => pending.await,
+                            _ = sleep_until(deadline) => {
+                                update(app, id, |row| finish(row, Status::BudgetExhausted, TIME_LIMIT))?;
+                                pending.await
+                            },
+                            reply = &mut pending => reply,
+                        }
                     }
+                };
+                match reply {
+                    Ok(mut value) => (value["structuredContent"].take(), value["isError"] == true),
+                    Err(message) => (json!({"error":message}), true),
                 }
             };
-            let (mut value, mut error) = match reply {
-                Ok(mut value) => (value["structuredContent"].take(), value["isError"] == true),
-                Err(message) => (json!({"error":message}), true),
-            };
-            let scratch = !error
-                && value["qualification"] == "not release-qualified"
-                && matches!(
-                    value["state"].as_str(),
-                    Some("scratch" | "publish_requested")
-                );
-            let scratch = if scratch {
-                value["id"]
-                    .as_str()
-                    .filter(|id| Uuid::parse_str(id).is_ok())
-                    .map(str::to_owned)
-            } else {
-                None
-            };
+            // A later read of a revision or job is not this session's work.
+            let made = (!error && mcp.changes_state(&call.name))
+                .then(|| Made::by(&call.name, &call.arguments, &value))
+                .flatten();
             if hosted.contains_secret(&value) {
                 value = json!({"error":"The tool result contains private data. It was not sent to the provider."});
                 error = true;
@@ -720,14 +778,20 @@ async fn run(
             }
             let text = value.to_string();
             let running = update(app, id, |row| {
-                if let Some(scratch) = scratch
-                    && !row.info.scratch_ids.contains(&scratch)
-                {
-                    row.info.scratch_ids.push(scratch);
+                if let Some(made) = made {
+                    let (ids, made) = match made {
+                        Made::Scratch(made) => (&mut row.info.scratch_ids, made),
+                        Made::Job(made) => (&mut row.info.job_ids, made),
+                        Made::Conversion(made) => (&mut row.info.conversion_ids, made),
+                    };
+                    if !ids.contains(&made) {
+                        ids.push(made);
+                    }
                 }
                 row.entries.push(Entry::ToolResult {
                     name: call.name,
                     result: value,
+                    failed: Some(error),
                 });
                 row.info.status == Status::Running
             })?;
@@ -737,6 +801,31 @@ async fn run(
             results.push((call.id, text, error));
         }
         hosted.add_results(results);
+    }
+}
+
+/// What one successful write tool made.
+enum Made {
+    Scratch(String),
+    Job(String),
+    Conversion(String),
+}
+
+impl Made {
+    fn by(tool: &str, arguments: &Value, result: &Value) -> Option<Self> {
+        let id = result["id"].as_str()?;
+        if Uuid::parse_str(id).is_err() || tool.starts_with("cancel_") {
+            return None;
+        }
+        if result["job_ids"].is_object() {
+            Some(Self::Conversion(id.into()))
+        } else if result["input_ids"].is_array() && result["state"].is_string() {
+            Some(Self::Job(id.into()))
+        } else if result["state"] == "scratch" && arguments["id"] != id {
+            Some(Self::Scratch(id.into()))
+        } else {
+            None
+        }
     }
 }
 

@@ -48,6 +48,21 @@
         }
       }
     },
+    "/api/state/capabilities": {
+      "get": {
+        "operationId": "getStateCapabilities",
+        "summary": "Read the worker capabilities without the job, model and prompt lists",
+        "responses": {
+          "200": {"description": "Workers with their capabilities and reasons, the aggregate capabilities and the event cursor.", "content": {"application/json": {"schema": {"type": "object", "required": ["hosts", "capabilities", "event_cursor"], "properties": {
+            "hosts": {"type": "array", "items": {"type": "object"}},
+            "capabilities": {"type": "object", "additionalProperties": {"type": "boolean"}},
+            "event_cursor": {"type": "integer", "minimum": 0}
+          }}}}},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "500": {"$ref": "#/components/responses/StorageError"}
+        }
+      }
+    },
     "/api/state": {
       "get": {
         "operationId": "getState",
@@ -126,8 +141,12 @@
     "/api/findings": {
       "get": {
         "operationId": "listFindings",
-        "summary": "List the 100 newest finding versions",
-        "responses": {"200":{"description":"Finding version summaries","content":{"application/json":{"schema":{"type":"array","items":{"$ref":"#/components/schemas/FindingSummary"}}}}}}
+        "summary": "List finding versions, newest first, one page at a time",
+        "parameters": [
+          {"name":"cursor","in":"query","schema":{"type":"string","format":"uuid"},"description":"Return entries older than this finding ID. Use the Brewery-Next-Cursor header of the previous page."},
+          {"name":"limit","in":"query","schema":{"type":"integer","minimum":1,"maximum":200,"default":100},"description":"Page size."}
+        ],
+        "responses": {"200":{"description":"Finding version summaries","headers":{"Brewery-Next-Cursor":{"description":"Cursor of the older page. Absent on the last page.","schema":{"type":"string","format":"uuid"}}},"content":{"application/json":{"schema":{"type":"array","items":{"$ref":"#/components/schemas/FindingSummary"}}}}}}
       },
       "post": {
         "operationId": "createFinding",
@@ -1556,6 +1575,12 @@
         "operationId":"getSaeVersion","summary":"Read one immutable SAE version",
         "parameters":[{"$ref":"#/components/parameters/ResourceId"},{"$ref":"#/components/parameters/InterventionVersion"}],
         "responses":{"200":{"$ref":"#/components/responses/SaeVersion"},"404":{"$ref":"#/components/responses/NotFound"}}
+      },
+      "delete":{
+        "operationId":"removeSaeWeights","summary":"Remove the weights of one SAE version",
+        "description":"Delete the weight file. The metadata record stays with removed_at_ms, and the version number is not used again. Later weight reads return 410. A repeated request returns the same record.",
+        "parameters":[{"$ref":"#/components/parameters/ResourceId"},{"$ref":"#/components/parameters/InterventionVersion"}],
+        "responses":{"200":{"$ref":"#/components/responses/SaeVersion"},"404":{"$ref":"#/components/responses/NotFound"}}
       }
     },
     "/api/saes/{id}/versions/{version}/safetensors": {
@@ -1564,7 +1589,7 @@
         "parameters":[{"$ref":"#/components/parameters/ResourceId"},{"$ref":"#/components/parameters/InterventionVersion"}],
         "responses":{
           "200":{"description":"Original F32 SafeTensors file.","content":{"application/octet-stream":{"schema":{"type":"string","format":"binary"}}}},
-          "404":{"$ref":"#/components/responses/NotFound"}, "503":{"description":"Another SAE request is active. Retry later."}
+          "404":{"$ref":"#/components/responses/NotFound"}, "410":{"description":"The weights were removed."}, "503":{"description":"Another SAE request is active. Retry later."}
         }
       }
     },
@@ -1594,6 +1619,15 @@
         "parameters":[{"$ref":"#/components/parameters/CrosscoderId"}],
         "responses":{
           "200":{"$ref":"#/components/responses/CrosscoderReport"},"400":{"$ref":"#/components/responses/InvalidPath"},
+          "404":{"$ref":"#/components/responses/NotFound"}
+        }
+      },
+      "delete": {
+        "operationId":"removeCrosscoder","summary":"Remove a crosscoder report and its weights",
+        "description":"Delete the report and its weight file. Findings keep the values that they recorded.",
+        "parameters":[{"$ref":"#/components/parameters/CrosscoderId"}],
+        "responses":{
+          "204":{"description":"Removed."},"400":{"$ref":"#/components/responses/InvalidPath"},
           "404":{"$ref":"#/components/responses/NotFound"}
         }
       }
@@ -1734,8 +1768,12 @@
     "/api/agent/sessions": {
       "get": {
         "operationId": "listAgentSessions",
-        "summary": "Read summaries of the most recent 100 agent sessions",
-        "responses": {"200": {"description": "Session summaries, most recent first.", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/AgentSessionSummary"}}}}}}
+        "summary": "Read agent session summaries, most recent first, one page at a time",
+        "parameters": [
+          {"name":"cursor","in":"query","schema":{"type":"string","format":"uuid"},"description":"Return entries older than this session ID. Use the Brewery-Next-Cursor header of the previous page."},
+          {"name":"limit","in":"query","schema":{"type":"integer","minimum":1,"maximum":200,"default":100},"description":"Page size."}
+        ],
+        "responses": {"200": {"description": "Session summaries, most recent first.", "headers":{"Brewery-Next-Cursor":{"description":"Cursor of the older page. Absent on the last page.","schema":{"type":"string","format":"uuid"}}}, "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/AgentSessionSummary"}}}}}}
       },
       "post": {
         "operationId": "startAgentSession",
@@ -3929,7 +3967,8 @@
           "properties":{
             "id":{"$ref":"#/components/schemas/Id"},"version":{"type":"integer","minimum":1},
             "created_at_ms":{"type":"integer","minimum":0},
-            "weights_sha256":{"$ref":"#/components/schemas/ScratchHash"},"weights_bytes":{"type":"integer","minimum":1,"maximum":134217728}
+            "weights_sha256":{"$ref":"#/components/schemas/ScratchHash"},"weights_bytes":{"type":"integer","minimum":1,"maximum":134217728},
+            "removed_at_ms":{"type":"integer","minimum":0,"description":"Present after the weights of this version were removed."}
           }
         }],
         "unevaluatedProperties":false
@@ -4285,7 +4324,7 @@
           "model": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Provider model ID, at most 200 UTF-8 bytes."},
           "max_tokens": {"type": "integer", "minimum": 1, "maximum": 16384, "description": "Maximum output tokens per request. Cannot exceed max_session_tokens."},
           "max_steps": {"type": "integer", "minimum": 1, "maximum": 32, "description": "Maximum provider requests and maximum tool calls in one session."},
-          "max_session_tokens": {"type": "integer", "minimum": 1, "maximum": 250000, "description": "Total provider-reported input and output token limit. Input use is known only after a request finishes."},
+          "max_session_tokens": {"type": "integer", "minimum": 1, "maximum": 250000, "description": "Total provider-reported input and output token limit. Cached input counts as one tenth. Input use is known only after a request finishes."},
           "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 900},
           "request_timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 120}
         }
@@ -4300,7 +4339,10 @@
           "id": {"$ref": "#/components/schemas/Id"}, "goal": {"type": "string"}, "model_id": {"$ref": "#/components/schemas/Id"},
           "status": {"enum": ["running", "completed", "cancelled", "failed", "budget_exhausted"]},
           "steps": {"type": "integer", "minimum": 0}, "tokens": {"type": "integer", "minimum": 0},
-          "scratch_ids": {"type": "array", "items": {"$ref": "#/components/schemas/Id"}},
+          "scratch_ids": {"type": "array", "items": {"$ref": "#/components/schemas/Id"}, "description": "Revisions that the session or its queued jobs made. A revision that the session only read is not listed."},
+          "job_ids": {"type": "array", "items": {"$ref": "#/components/schemas/Id"}, "description": "Jobs that the session queued, with the jobs of its conversions. They continue after a cancel. Jobs of a finding replay are not listed."},
+          "conversion_ids": {"type": "array", "items": {"$ref": "#/components/schemas/Id"}},
+          "provider": {"$ref": "#/components/schemas/AgentProvider", "description": "Provider, model and limits of this session. Absent for sessions that an earlier release recorded."},
           "message": {"type": ["string", "null"]}
         }
       },
@@ -4308,8 +4350,8 @@
         "allOf": [{"$ref": "#/components/schemas/AgentSessionSummary"}, {"type": "object", "required": ["entries"], "properties": {
           "entries": {"type": "array", "items": {"oneOf": [
             {"type": "object", "required": ["kind", "text"], "properties": {"kind": {"const": "assistant"}, "text": {"type": "string"}}},
-            {"type": "object", "required": ["kind", "name", "arguments"], "properties": {"kind": {"const": "tool_call"}, "name": {"type": "string"}, "arguments": {"type": "object"}}},
-            {"type": "object", "required": ["kind", "name", "result"], "properties": {"kind": {"const": "tool_result"}, "name": {"type": "string"}, "result": {}}}
+            {"type": "object", "required": ["kind", "name", "arguments"], "properties": {"kind": {"const": "tool_call"}, "name": {"type": "string"}, "arguments": {"type": "object"}, "changes_state": {"type": "boolean", "description": "The tool writes to the workbench."}}},
+            {"type": "object", "required": ["kind", "name", "result"], "properties": {"kind": {"const": "tool_result"}, "name": {"type": "string"}, "result": {}, "failed": {"type": "boolean", "description": "The result is an error."}}}
           ]}}
         }}]
       },

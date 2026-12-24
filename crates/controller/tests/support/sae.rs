@@ -214,3 +214,132 @@ fn sae_jump_relu_uses_strict_thresholds_and_immutable_bindings() {
         ])
     );
 }
+
+#[test]
+fn sae_weights_live_in_files_that_migrate_verify_and_can_be_removed() {
+    let mut app = Fixture::new();
+    fs::write(
+        app.path("dispatch.json"),
+        r#"{"hosts":{"alpha":{"local":true,"capabilities":{"trace":true}}}}"#,
+    )
+    .unwrap();
+    app.launch();
+    let model = app.register("alpha", "gguf", "/models/sae.gguf");
+    let meta = json!({
+        "schema_version":1,"name":"Files","model_id":model,"model_sha256":"a".repeat(64),
+        "layer":0,"role":"l_out","d_in":1,"d_sae":2,"activation":{"kind":"relu"},
+        "normalization":{"scale":1.0,"subtract_decoder_bias":false},"provenance":{"method":"fixture"}
+    });
+    let blob = weights();
+    let artifact = upload(&app, "/api/saes", &meta, &blob, 201);
+    let file = app
+        .path("state/weights")
+        .join(format!("sae-{}-1.safetensors", id(&artifact)));
+    assert_eq!(fs::read(&file).unwrap(), blob);
+    let stored = |app: &Fixture| -> usize {
+        rusqlite::Connection::open(app.path("state/controller.db"))
+            .unwrap()
+            .query_row("SELECT sum(length(weights)) FROM sae_versions", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(stored(&app), 0);
+
+    // A database from an earlier release holds the bytes. The next start moves them.
+    app.stop();
+    rusqlite::Connection::open(app.path("state/controller.db"))
+        .unwrap()
+        .execute("UPDATE sae_versions SET weights=?1", [&blob])
+        .unwrap();
+    fs::remove_file(&file).unwrap();
+    for _ in 0..2 {
+        app.launch();
+        assert_eq!(stored(&app), 0);
+        assert_eq!(fs::read(&file).unwrap(), blob);
+        app.stop();
+    }
+    app.launch();
+
+    let route = format!("/api/saes/{}/versions/1", id(&artifact));
+    assert_eq!(
+        app.bytes("GET", &format!("{route}/safetensors")),
+        (200, blob.clone())
+    );
+    let mut corrupt = blob.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    fs::write(&file, corrupt).unwrap();
+    assert_eq!(app.bytes("GET", &format!("{route}/safetensors")).0, 500);
+
+    let trace = app.enqueue(
+        json!({"kind":"trace","input_ids":[model],"prompt":"one two",
+        "options":{"layers":[0],"roles":["l_out"],"positions":[0,1],"top_k":2,
+            "sae":{"id":artifact["id"],"version":1,"top_k":2}}}),
+    );
+    app.await_job(&trace, |job| job["state"] == "succeeded");
+    let removed = app.json("DELETE", &route, None, 200);
+    assert!(removed["removed_at_ms"].is_u64(), "{removed}");
+    assert_eq!(app.json("DELETE", &route, None, 200), removed);
+    assert!(!file.exists());
+    assert_eq!(app.json("GET", &route, None, 200), removed);
+    assert_eq!(app.json("GET", "/api/saes", None, 200), json!([]));
+    assert_eq!(app.bytes("GET", &format!("{route}/safetensors")).0, 410);
+    let failed = app.json(
+        "GET",
+        &format!("/api/jobs/{trace}/trace/features?start=0&end=2"),
+        None,
+        410,
+    );
+    assert!(
+        failed["error"].as_str().unwrap().contains("removed"),
+        "{failed}"
+    );
+}
+
+#[test]
+fn a_stalled_sae_download_does_not_block_other_sae_requests() {
+    let mut app = Fixture::new();
+    fs::write(
+        app.path("dispatch.json"),
+        r#"{"hosts":{"alpha":{"local":true,"capabilities":{"trace":true}}}}"#,
+    )
+    .unwrap();
+    app.launch();
+    let model = app.register("alpha", "gguf", "/models/sae.gguf");
+    // Large enough that the socket buffers cannot hold the whole download.
+    let (d_in, d_sae) = (64, 65536);
+    let sizes = [d_in * d_sae, d_sae * d_in, d_sae, d_in];
+    let shapes = [
+        ("W_enc", json!([d_in, d_sae])),
+        ("W_dec", json!([d_sae, d_in])),
+        ("b_enc", json!([d_sae])),
+        ("b_dec", json!([d_in])),
+    ];
+    let mut header = serde_json::Map::new();
+    let mut end = 0;
+    for ((name, shape), size) in shapes.into_iter().zip(sizes) {
+        header.insert(
+            name.into(),
+            json!({"dtype":"F32","shape":shape,"data_offsets":[end, end + 4 * size]}),
+        );
+        end += 4 * size;
+    }
+    let header = serde_json::to_vec(&header).unwrap();
+    let mut blob = (header.len() as u64).to_le_bytes().to_vec();
+    blob.extend(header);
+    blob.resize(blob.len() + end, 0);
+    let meta = json!({
+        "schema_version":1,"name":"Large","model_id":model,"model_sha256":"a".repeat(64),
+        "layer":0,"role":"l_out","d_in":d_in,"d_sae":d_sae,"activation":{"kind":"relu"},
+        "normalization":{"scale":1.0,"subtract_decoder_bias":false},"provenance":{"method":"fixture"}
+    });
+    let artifact = upload(&app, "/api/saes", &meta, &blob, 201);
+    let route = format!("/api/saes/{}/versions/1/safetensors", id(&artifact));
+    let mut stalled = app.open_request("GET", &route, None, "");
+    let mut first = [0; 12];
+    stalled.read_exact(&mut first).unwrap();
+    assert_eq!(&first[9..], b"200");
+    let (status, body) = app.bytes("GET", &route);
+    assert_eq!(status, 200);
+    assert!(body == blob);
+}
