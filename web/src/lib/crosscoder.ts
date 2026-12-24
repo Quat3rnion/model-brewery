@@ -53,6 +53,12 @@ export interface CrosscoderReport {
   pairs?: CrosscoderPair[];
   weights_sha256?: string;
   weights_bytes?: number;
+  /** A side with this share of the decoder norm or less does not use the feature. */
+  unique_norm_ratio?: number;
+  /** A shared feature with a decoder cosine below this value is Changed. */
+  changed_cosine_below?: number;
+  /** Activation rows that the trainer reports for each split. */
+  rows?: { train: number; heldout: number };
 }
 
 const ID_RE = /^[0-9a-f]{64}$/;
@@ -118,6 +124,7 @@ export function parseCrosscoder(raw: unknown): Parsed<CrosscoderReport> {
     if (!p) return { ok: false, error: 'The crosscoder report has a feature that is not valid.' };
     features.push(p);
   }
+  const training = rec(r.training);
   const opt = <T>(v: unknown, ok: (v: unknown) => boolean) => (ok(v) ? (v as T) : undefined);
   return {
     ok: true,
@@ -137,6 +144,9 @@ export function parseCrosscoder(raw: unknown): Parsed<CrosscoderReport> {
       pairs: Array.isArray(r.pairs) && r.pairs.every(isPair) ? (r.pairs as CrosscoderPair[]) : undefined,
       weights_sha256: opt<string>(r.weights_sha256, (v) => typeof v === 'string'),
       weights_bytes: opt<number>(r.weights_bytes, num),
+      unique_norm_ratio: opt<number>(r.unique_norm_ratio, num),
+      changed_cosine_below: opt<number>(r.changed_cosine_below, num),
+      rows: num(training?.train_rows) && num(training.heldout_rows) ? { train: training.train_rows, heldout: training.heldout_rows } : undefined,
     },
   };
 }

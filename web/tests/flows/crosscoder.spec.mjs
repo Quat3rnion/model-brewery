@@ -35,7 +35,8 @@ const features = Array.from({ length: 96 }, (_, feature) => {
 const report = {
   id: XC, schema_version: 1, version: 1, qualification: 'not_release_qualified',
   parent: { id: PARENT, sha256: SHA_P }, child: { id: CHILD, sha256: SHA }, layer: 6, role: 'l_out',
-  width: 896, k: 8, method: 'batchtopk',
+  width: 896, k: 8, method: 'batchtopk', unique_norm_ratio: 0.1, changed_cosine_below: 0.995,
+  training: { train_rows: 1200, heldout_rows: 300 },
   pairs: [0, 1, 2, 3].map((i) => ({ parent_job_id: `trace-p${i}`, child_job_id: `trace-c${i}`, split: i < 3 ? 'train' : 'heldout' })), weights_sha256: 'd'.repeat(64), weights_bytes: 3_538_944,
   metrics: {
     parent: { mse: 0.0123, explained_variance: 0.912, l0: 7.9, dead_features: 12 },
@@ -90,6 +91,14 @@ test('Edits opens a crosscoder report for the revision and the report reads only
   await expect(main.getByText('batchtopk, 96 features, k = 8')).toBeVisible();
   await expect(main.getByText('4 (3 train, 1 held out)')).toBeVisible();
   await expect(main.getByRole('definition').filter({ hasText: /^896$/ })).toBeVisible();
+
+  await expect(main.getByText('1,200 train, 300 held out')).toBeVisible();
+  await expect(main.getByRole('region', { name: 'Reconstruction' })).toContainText('The trainer reports these values for the held-out rows.');
+  await expect(main.getByRole('region', { name: 'Features', exact: true })).toContainText('Unique: the other side has 10.0% or less of the decoder norm. Changed: the decoder cosine is below 0.995.');
+  await expect(main.getByText('They do not prove that a feature caused a model change.', { exact: false })).toBeVisible();
+  await expect(main.getByText(/lost these directions|gained these directions/)).toHaveCount(0);
+  const button = await main.getByRole('link', { name: /Download crosscoder weights/ }).evaluate((link) => link.getBoundingClientRect().right - link.closest('.body').getBoundingClientRect().right);
+  expect(button).toBeLessThanOrEqual(0);
 
   const changed = main.getByRole('region', { name: /^Changed/ });
   await expect(changed.getByRole('table')).toBeVisible();

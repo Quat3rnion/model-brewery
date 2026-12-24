@@ -1,3 +1,4 @@
+import AxeBuilder from '@axe-core/playwright';
 import { test, expect } from './fixtures.mjs';
 import { inventory } from './mock/jobs.mjs';
 
@@ -25,4 +26,8 @@ test('circuit heatmap separates roles, signed scores, and unconfirmed sites', as
   await expect(page.getByRole('table', { name: 'Measured activation patches' }).getByRole('cell', { name: '-3' })).toBeVisible();
   await expect(page.getByText('Pearson r: undefined')).toBeVisible();
   await expect(page.getByText('Spearman rho: undefined')).toBeVisible();
+  await expect(page.getByText('token 4 logit minus token 5 logit', { exact: false })).toBeVisible();
+  const { violations } = await new AxeBuilder({ page }).include('main').withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22a', 'wcag22aa']).analyze();
+  expect(violations.map(({ id, nodes }) => ({ id, targets: nodes.map(n => n.target) }))).toEqual([]);
+  await expect(page.getByLabel('Node role')).toHaveCSS('min-height', '36px');
 });

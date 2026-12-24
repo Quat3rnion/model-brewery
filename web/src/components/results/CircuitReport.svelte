@@ -32,8 +32,7 @@
   <h3 id="circuit-h">Activation attribution</h3>
   <p class="muted small">{NOT_RELEASE_QUALIFIED}</p>
   <p>
-    Objective: token {String(result.target_id)} logit{#if typeof result.contrast_id === 'number'}
-      minus token {result.contrast_id} logit{/if}.
+    Objective: token {String(result.target_id)} logit{#if typeof result.contrast_id === 'number'}{' '}minus token {result.contrast_id} logit{/if}.
     Clean: <span class="num">{String(result.clean_metric)}</span>.
     Corrupt: <span class="num">{String(result.corrupt_metric)}</span>.
   </p>
@@ -42,13 +41,14 @@
     Orange shows negative attribution. Blue shows positive attribution.
     The color scale is the same for all roles.
   </p>
-  <label>Node role
-    <select value={role} onchange={(event) => { selected = event.currentTarget.value; }}>
+  <label class="field role"><span>Node role</span>
+    <select class="input" value={role} onchange={(event) => { selected = event.currentTarget.value; }}>
       {#each roles as r (r)}<option value={r}>{r}</option>{/each}
     </select>
   </label>
-  <div class="table-wrap">
-    <table aria-label="Attribution by layer and position">
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard users must be able to scroll this table.) -->
+  <div class="table-wrap" tabindex="0" role="region" aria-label="Attribution, scrollable">
+    <table class="data num" aria-label="Attribution by layer and position">
       <thead>
         <tr><th scope="col">Layer</th>
           {#each positions as p (p)}<th scope="col">{p} ({clean[p]} → {corrupt[p]})</th>{/each}
@@ -73,13 +73,14 @@
     </table>
   </div>
   <h4>Measured activation patches</h4>
-  <p>Pearson r: {typeof result.pearson_r === 'number' ? String(result.pearson_r) : 'undefined'}</p>
-  <p>Spearman rho: {typeof result.spearman_rho === 'number' ? String(result.spearman_rho) : 'undefined'}</p>
+  <p class="small">Pearson r: {typeof result.pearson_r === 'number' ? String(result.pearson_r) : 'undefined'}</p>
+  <p class="small">Spearman rho: {typeof result.spearman_rho === 'number' ? String(result.spearman_rho) : 'undefined'}</p>
   <p class="muted small">Each patch replaces one corrupt activation with its clean value.
     The measured change is relative to the unpatched corrupt prompt.
     The correlation uses only the sites that were patched.</p>
-  <div class="table-wrap">
-    <table aria-label="Measured activation patches">
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard users must be able to scroll this table.) -->
+  <div class="table-wrap" tabindex="0" role="region" aria-label="Patches, scrollable">
+    <table class="data num" aria-label="Measured activation patches">
       <thead><tr>
         <th scope="col">Rank</th><th scope="col">Layer</th><th scope="col">Position</th><th scope="col">Role</th>
         <th scope="col">Attribution</th><th scope="col">Measured change</th>
@@ -99,9 +100,19 @@
 </section>
 
 <style>
-  .table-wrap { overflow-x: auto; }
-  table { width: 100%; border-collapse: collapse; }
-  th, td { text-align: start; padding: 0.35rem 0.5rem; white-space: nowrap; }
-  .heat { background-color: color-mix(in srgb, #368fff var(--heat), transparent); }
-  .heat.negative { background-color: color-mix(in srgb, #ec7916 var(--heat), transparent); }
+  .role {
+    max-width: 16rem;
+  }
+  h4 {
+    font-size: var(--fs-md);
+  }
+  .heat {
+    background: color-mix(in srgb, var(--info) var(--heat), var(--surface));
+  }
+  .heat.negative {
+    background: color-mix(in srgb, var(--warn) var(--heat), var(--surface));
+  }
+  table th[scope='row'] {
+    white-space: nowrap;
+  }
 </style>
