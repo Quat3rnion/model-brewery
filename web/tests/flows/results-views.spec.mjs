@@ -46,7 +46,7 @@ test('A circuit report keeps the layer in view and its scroll areas take focus',
   }));
   await controller.open(page, 'jobs/circuit-1');
   await expect(page.getByText('token 4 logit minus token 7 logit', { exact: false })).toBeVisible();
-  const area = page.getByRole('region', { name: 'Attribution scroll area' });
+  const area = page.getByRole('region', { name: 'Attribution, scrollable' });
   await area.focus();
   await expect(area).toBeFocused();
   await area.evaluate((el) => { el.scrollLeft = 2000; });
