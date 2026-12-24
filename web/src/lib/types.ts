@@ -162,7 +162,9 @@ export interface BrewState {
   hosts: Host[];
   models: Model[];
   prompts: Prompt[];
+  /** Active jobs and the ended jobs that finished last. Older ones are in GET /api/jobs. */
   jobs: JobSummary[];
+  ended_jobs_total?: number;
   capabilities?: Record<string, unknown>;
   eligibility?: WorkflowEligibility;
   event_cursor?: number;

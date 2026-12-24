@@ -2,8 +2,9 @@
 // Convert page shows them; it never POSTs on its own. The list survives
 // reloads because it lives in the controller.
 
-import { api, errorText } from './api';
+import { api, ApiError, errorText } from './api';
 import { isActiveConversion, newerConversion, parseConversion, parseConversions, type Conversion, type ConversionBody } from './conversion';
+import { feed } from './feed';
 import { Submission } from './submit.svelte';
 import { captureResultFocus } from './focus';
 import { Poller } from './poller';
@@ -12,17 +13,34 @@ import { reuse } from './reuse';
 const ACTIVE_MS = 2_000;
 const IDLE_MS = 10_000;
 
+const newestFirst = (list: Conversion[]) => list.sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
+
 export class Conversions {
+  /** Active runs, the ended runs that changed last, and older runs that the page read. Newest first. */
   list = $state.raw<Conversion[]>([]);
+  /** All ended runs on the controller. Null until the first history read. */
+  endedTotal = $state<number | null>(null);
+  olderBusy = $state(false);
+  olderError = $state<string | null>(null);
+  /** The controller has ended runs that are not in the list. */
+  hasOlder = $derived((this.endedTotal ?? 0) > this.list.filter((c) => !isActiveConversion(c)).length);
+  #cursor: string | null = null;
   loaded = $state(false);
   /** 'unavailable' when the controller has no conversion API (404/405). */
   status = $state<'ok' | 'error' | 'unavailable'>('ok');
   error = $state<string | null>(null);
   #users = 0;
   #poll = new Poller<unknown>({
-    load: (signal) => api.conversions(signal),
+    load: feed.follow('conversion', (signal) => api.conversions(signal)),
     done: (raw) => {
-      this.list = reuse(this.list, parseConversions(raw).sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0)));
+      if (raw !== null) {
+        const next = parseConversions(raw);
+        const now = new Set(next.map((c) => c.id));
+        const before = this.list;
+        // The reply has only the newest ended runs. Keep the others: a run is never removed.
+        this.list = reuse(before, newestFirst([...next, ...before.filter((c) => !isActiveConversion(c) && !now.has(c.id))]));
+        if (this.list !== before) void this.#total();
+      }
       this.status = 'ok';
       this.error = null;
       this.loaded = true;
@@ -49,6 +67,50 @@ export class Conversions {
 
   /** Read the list now. A read that started before a POST cannot replace the new record. */
   refresh(): Promise<void> { return this.#poll.refresh(); }
+
+  async #total() {
+    try {
+      this.endedTotal = Number((await api.conversionHistory({ limit: 1 })).ended_conversions_total) || 0;
+      if (this.olderError && !this.olderBusy) this.olderError = null;
+    } catch (e) {
+      // An earlier controller has no history route, and its list is complete.
+      const absent = e instanceof ApiError && (e.status === 404 || e.status === 405);
+      this.olderError = absent ? null : errorText(e);
+    }
+  }
+
+  /** Read older runs until one is new to the list. */
+  more = async () => {
+    if (this.olderBusy) return;
+    this.olderBusy = true;
+    this.olderError = null;
+    try {
+      const before = this.list.length;
+      do {
+        const page = await api.conversionHistory({ cursor: this.#cursor, limit: 100 });
+        this.#cursor = page.next_cursor;
+        this.endedTotal = Number(page.ended_conversions_total) || 0;
+        const known = new Set(this.list.map((c) => c.id));
+        this.list = newestFirst([...this.list, ...parseConversions(page.conversions).filter((c) => !known.has(c.id))]);
+      } while (this.#cursor && this.list.length === before);
+    } catch (e) {
+      this.olderError = errorText(e);
+    } finally { this.olderBusy = false; }
+  };
+
+  /** Read one run by ID, for a link to a run that is not in the list. Returns false when it does not exist. */
+  async find(id: string): Promise<boolean> {
+    try {
+      const c = parseConversion(await api.conversion(id));
+      if (!c) throw new Error('The controller sent a conversion in an unknown format.');
+      this.upsert(c);
+      this.list = newestFirst([...this.list]);
+      return true;
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404) return false;
+      throw e;
+    }
+  }
 
   /** Merge a record returned by POST or cancel without waiting for the next poll. */
   upsert(c: Conversion) {

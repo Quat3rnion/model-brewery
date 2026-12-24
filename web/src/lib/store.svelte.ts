@@ -1,7 +1,9 @@
 import { untrack } from 'svelte';
-import { api, bodyChars, errorText } from './api';
-import type { BrewState, JobDetail } from './types';
-import { isTerminal } from './format';
+import { api, ApiError, bodyChars, errorText } from './api';
+import type { BrewState, JobDetail, JobSummary } from './types';
+import { isActive, isTerminal } from './format';
+import { mergeJobs, ID_PREFIX } from './history';
+import { feed } from './feed';
 import { Poller } from './poller';
 import { reuse } from './reuse';
 
@@ -22,8 +24,7 @@ const MAX_RETRY_MS = 60_000;
  */
 export class Brewery {
   // Raw: each poll keeps the objects that did not change, so a reader runs
-  // again only for the jobs, hosts and models that did. event_cursor alone
-  // cannot tell: it does not cover host policy, eligibility or file checks.
+  // again only for the jobs, hosts and models that did.
   state = $state.raw<BrewState | null>(null);
   connection = $state<Connection>('connecting');
   lastError = $state<string | null>(null);
@@ -32,19 +33,43 @@ export class Brewery {
   /** Full job records by ID, oldest first. Do not add rows here; use loadJob. */
   details = $state.raw<Record<string, JobDetail>>({});
 
+  /** Ended jobs that left the snapshot while this page was open. */
+  #left = $state.raw<JobSummary[]>([]);
+  /** Ended jobs that views read from the history. */
+  #older = $state.raw<JobSummary[]>([]);
+  /** Jobs of the snapshot, and those that left it while the page was open, in submission order. */
+  recent = $derived(mergeJobs(this.state?.jobs ?? [], this.#left));
+  /** Each job that this page knows. Use it for a lookup by ID, not for a list: it has gaps. */
+  jobs = $derived(mergeJobs(this.recent, this.#older));
+  /** The controller has ended jobs that are not in the snapshot. */
+  hasOlder = $derived((this.state?.ended_jobs_total ?? 0) > (this.state?.jobs ?? []).filter((job) => !isActive(job.state)).length);
+  /** Job IDs that the controller does not have. */
+  missing = $state.raw<ReadonlySet<string>>(new Set());
+  /** The last error of a lookup, for each job ID. */
+  lookupErrors = $state.raw<Readonly<Record<string, string>>>({});
+
+  #lookups = new Map<string, { count: number; until: number }>();
+  #wanted = new Set<string>();
+  #looking = false;
   #started = false;
   #reads = new Map<string, { state: string | undefined; read: Promise<JobDetail> }>();
   #failed = new Map<string, { error: unknown; count: number; until: number }>();
   #evicted = new Set<string>();
-  #poll = new Poller<BrewState>({
-    load: (signal) => api.state(signal),
+  #poll = new Poller<BrewState | null>({
+    load: feed.follow(undefined, (signal) => api.state(signal)),
     every: () => FAST_MS,
     done: (next) => {
-      this.state = reuse(this.state, normalize(next));
+      if (next) {
+        const before = this.state?.jobs ?? [];
+        this.state = reuse(this.state, normalize(next));
+        this.#keepLeft(before);
+      }
       this.connection = 'live';
       this.lastError = null;
       this.lastUpdated = new Date();
+      if (!next) return;
       this.#dropStaleDetails();
+      if (this.#started) feed.open(next.event_cursor);
     },
     failed: (error) => this.#stale(errorText(error)),
     slow: () => this.#stale('The controller has not answered yet.'),
@@ -131,6 +156,71 @@ export class Brewery {
     this.details = next;
   }
 
+  #keepLeft(before: readonly JobSummary[]) {
+    // Without older jobs on the controller, a job that is gone was removed.
+    if (!this.hasOlder) return;
+    const now = new Set(this.state!.jobs.map((job) => job.id));
+    const gone = before.filter((job) => !now.has(job.id));
+    if (!gone.length) return;
+    const ended = gone.filter((job) => !isActive(job.state));
+    if (ended.length) this.#left = mergeJobs(ended, this.#left);
+    // These ended and left between two reads. Get their last state.
+    this.want(gone.filter((job) => isActive(job.state)).map((job) => job.id));
+  }
+
+  /** Add ended jobs that a view read from the history. */
+  remember(jobs: readonly JobSummary[]) {
+    const ended = jobs.filter((job) => !isActive(job.state));
+    if (ended.length) this.#older = mergeJobs(ended, untrack(() => this.#older));
+  }
+
+  /**
+   * Get the summaries of jobs that are older than the snapshot. An effect can
+   * call it on each poll: it sends one request for each unknown ID, and tries
+   * again later after an error. Then `jobs`, `missing` or `lookupErrors` has the ID.
+   */
+  want(ids: Iterable<string | null | undefined>) {
+    void this.lastUpdated;
+    if (!this.hasOlder) return;
+    const known = new Set(this.jobs.map((job) => job.id));
+    untrack(() => {
+      for (const id of ids) {
+        const last = id && this.#lookups.get(id);
+        if (id && !known.has(id) && !this.missing.has(id) && !(last && Date.now() < last.until)) this.#wanted.add(id);
+      }
+      if (this.#wanted.size && !this.#looking) void this.#lookup();
+    });
+  }
+
+  async #lookup() {
+    this.#looking = true;
+    try {
+      while (this.#wanted.size) {
+        const ids = [...this.#wanted].slice(0, 6);
+        const found: JobSummary[] = [];
+        const missing: string[] = [];
+        const errors = { ...this.lookupErrors };
+        await Promise.all(ids.map(async (id) => {
+          const count = (this.#lookups.get(id)?.count ?? 0) + 1;
+          try {
+            const job = await findJob(id);
+            delete errors[id];
+            this.#lookups.delete(id);
+            if (job) found.push(job);
+            else missing.push(id);
+          } catch (error) {
+            errors[id] = errorText(error);
+            this.#lookups.set(id, { count, until: Date.now() + Math.min(MAX_RETRY_MS, RETRY_MS * 2 ** count) });
+          }
+        }));
+        for (const id of ids) this.#wanted.delete(id);
+        this.remember(found);
+        if (missing.length) this.missing = new Set([...this.missing, ...missing]);
+        this.lookupErrors = errors;
+      }
+    } finally { this.#looking = false; }
+  }
+
   #dropStaleDetails() {
     // A cached detail of a job that was not terminal must be refreshed by its view.
     const stale = (this.state?.jobs ?? []).filter((job) => this.details[job.id] && this.details[job.id].state !== job.state);
@@ -138,6 +228,23 @@ export class Brewery {
     const next = { ...this.details };
     for (const job of stale) delete next[job.id];
     this.details = next;
+  }
+}
+
+/** The summary of one job by its whole ID. A list row has no result, which can be large. */
+async function findJob(id: string): Promise<JobSummary | undefined> {
+  const signal = AbortSignal.timeout(JOB_TIMEOUT_MS);
+  if (ID_PREFIX.test(id)) {
+    const rows = (await api.jobs({ prefix: id, limit: 1 }, signal)).jobs as JobSummary[];
+    const job = rows.find((row) => row.id === id);
+    if (job || !rows.length) return job;
+  }
+  try {
+    const { result, events, prompt_text, ...summary } = await api.job(id, signal);
+    return summary as JobSummary;
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404) return undefined;
+    throw error;
   }
 }
 

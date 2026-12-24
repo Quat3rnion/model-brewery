@@ -1,6 +1,7 @@
 import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { endedTotal, page, snapshot } from './history.mjs';
 import { catalog, ggufCatalog, conversion, conversionEligibility, detail, job, scenario, weightRead } from './scenarios.mjs';
 
 const hgnCatalog = JSON.parse(readFileSync(catalog, 'utf8'));
@@ -21,6 +22,26 @@ export async function startController(assets) {
   const fingerprints = new Map();
   let data = scenario('live-shaped', hgnCatalog.catalog_sha256);
   let seq = 0;
+  // The change feed. While a test overrides a followed read, its answers can
+  // change at any time, so the feed reports a change of that subject.
+  const streams = new Set();
+  const FOLLOWED = { 'GET /api/state': 'job.updated', 'GET /api/conversions': 'conversion.updated', 'GET /api/scratch': 'scratch.updated' };
+  const send = (kind, entity_id = 'fixture') => {
+    data.eventCursor += 1;
+    for (const stream of streams) stream.write(`event: change\nid: ${data.eventCursor}\ndata: ${JSON.stringify({ id: data.eventCursor, kind, entity_id })}\n\n`);
+  };
+  const closeStreams = () => {
+    for (const stream of streams) stream.end(`event: resync\ndata: ${JSON.stringify({ reason: 'stale', event_cursor: data.eventCursor })}\n\n`);
+  };
+  function events(req, res, after) {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    res.write(': heartbeat\n\n');
+    streams.add(res);
+    // Changes between the snapshot and this request.
+    if (after < data.eventCursor) res.write(`event: change\nid: ${data.eventCursor}\ndata: ${JSON.stringify({ id: data.eventCursor, kind: 'job.updated', entity_id: 'fixture' })}\n\n`);
+    const timer = setInterval(() => { for (const [path, kind] of Object.entries(FOLLOWED)) if (responses.has(path)) send(kind); }, 500);
+    res.on('close', () => { clearInterval(timer); streams.delete(res); });
+  }
   const id = (prefix) => `${prefix}-mock-${++seq}`;
   const key = (method, path) => `${method} ${path}`;
   function submit(path, body, headers, create) {
@@ -52,12 +73,27 @@ export async function startController(assets) {
     if (header !== undefined) submissions.set(scope, { fingerprint, record });
     return json(record, 201);
   }
-  const api = async (method, path, body, headers) => {
+  const api = async (method, path, body, headers, search) => {
     switch (key(method, path)) {
       case 'GET /api/state':
         return json({ hosts: data.hosts, models: data.models, prompts: data.prompts,
-          jobs: data.jobs.map(summary), capabilities: data.capabilities, eligibility: data.eligibility, event_cursor: data.eventCursor });
-      case 'GET /api/conversions': return json(data.conversions);
+          jobs: snapshot(data.jobs, row => row.finished_at ?? row.updated_at ?? 0).map(summary), ended_jobs_total: endedTotal(data.jobs), capabilities: data.capabilities, eligibility: data.eligibility, event_cursor: data.eventCursor });
+      case 'GET /api/jobs': {
+        const found = page(data.jobs, search, {
+          kind: (row, kind) => row.kind === kind, host: (row, host) => row.host === host,
+          input_id: (row, input) => row.input_ids.includes(input),
+        });
+        return found.error ? error(400, found.error)
+          : json({ jobs: found.rows.map(summary), next_cursor: found.next, ended_jobs_total: endedTotal(data.jobs) });
+      }
+      case 'GET /api/conversions': return json(snapshot(data.conversions, row => row.updated_at ?? 0));
+      case 'GET /api/conversions/history': {
+        const found = page(data.conversions, search, {
+          format: (row, format) => (row.format ?? 'hgn') === format, host: (row, host) => row.host === host,
+        });
+        return found.error ? error(400, found.error)
+          : json({ conversions: found.rows, next_cursor: found.next, ended_conversions_total: endedTotal(data.conversions) });
+      }
       case 'GET /api/profiles': return json(data.profiles);
       case 'GET /api/profiles/catalog': return json(hgnCatalog);
       case 'GET /api/profiles/gguf-catalog': return json(gguf);
@@ -162,13 +198,18 @@ export async function startController(assets) {
       try { body = raw ? JSON.parse(raw) : undefined; } catch { body = raw; }
       const request = { method, path, search, body, headers: { ...req.headers } };
       log.push(request);
+      if (path === '/api/events' && !data.down && !data.status && !responses.has(key(method, path))) {
+        events(req, res, Number(new URLSearchParams(search).get('after') ?? data.eventCursor));
+        return;
+      }
       try {
         const override = responses.get(key(method, path));
         const answer = override
           ? (typeof override === 'function' ? await override(request) : override)
           : data.down ? { down: true }
           : data.status ? error(data.status, `Fixture HTTP ${data.status}`)
-          : await api(method, path, body, request.headers);
+          : await api(method, path, body, request.headers, search);
+        if (method !== 'GET' && !data.down) send(path.startsWith('/api/conversions') ? 'conversion.updated' : 'job.updated');
         if (answer.down) req.socket.destroy();
         else if (answer.status === 204) res.writeHead(204).end();
         else res.writeHead(answer.status ?? 200, {
@@ -190,10 +231,25 @@ export async function startController(assets) {
     open: (page, route = 'library') => page.goto(`${origin}/#/${route}`),
     load(name) {
       data = scenario(name, hgnCatalog.catalog_sha256);
+      closeStreams();
       responses.clear();
       submissions.clear();
       fingerprints.clear();
     },
+    /** Put rows before the rows of the scenario: they are older. */
+    seed({ jobs = [], conversions = [] }) {
+      data.jobs.unshift(...structuredClone(jobs));
+      data.conversions.unshift(...structuredClone(conversions));
+      send('job.created');
+      send('conversion.created');
+    },
+    /** Change the records and report it on the feed. */
+    change(update, kind = 'job.updated') {
+      update(data);
+      send(kind);
+    },
+    /** Change something that the feed does not cover. */
+    silent: (update) => update(data),
     respond: (method, path, response) => responses.set(key(method, path), response),
     requests: (method, path) => structuredClone(log.filter((r) => (!method || r.method === method) && (!path || r.path === path))),
     close: () => new Promise((resolve, reject) => {

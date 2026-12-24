@@ -55,6 +55,51 @@ describe('state polls', () => {
   });
 });
 
+describe('jobs older than the snapshot', () => {
+  const page = vi.spyOn(api, 'jobs');
+  afterEach(() => { page.mockReset(); });
+  it('gets a wanted job once, and remembers an ID that does not exist', async () => {
+    const store = await loaded([job('b', 'succeeded', { created_at: 2 })]);
+    store.want(['a']);
+    expect(page).not.toHaveBeenCalled();
+    state.mockImplementation(async () => snapshot([job('b', 'succeeded', { created_at: 2 })], { ended_jobs_total: 3 }));
+    await store.refresh();
+    page.mockImplementation(async ({ prefix }) => ({ next_cursor: null, jobs: prefix === 'a' ? [job('a', 'succeeded', { created_at: 1 })] : [] }));
+    for (let i = 0; i < 3; i++) {
+      store.want(['a', 'gone', 'b', null]);
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    expect(page).toHaveBeenCalledTimes(2);
+    expect(store.jobs.map((j) => j.id)).toEqual(['a', 'b']);
+    expect(store.missing.has('gone')).toBe(true);
+  });
+  it('tries again later after an error', async () => {
+    state.mockImplementation(async () => snapshot([], { ended_jobs_total: 1 }));
+    const store = new Brewery();
+    await store.refresh();
+    page.mockRejectedValueOnce(new ApiError('down', 500));
+    store.want(['a']);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(store.lookupErrors.a).toBe('down');
+    store.want(['a']);
+    expect(page).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(10_000);
+    page.mockResolvedValue({ next_cursor: null, jobs: [job('a', 'failed')] });
+    store.want(['a']);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(store.jobs.map((j) => j.id)).toEqual(['a']);
+    expect(store.lookupErrors.a).toBeUndefined();
+  });
+  it('keeps an ended job that leaves the snapshot and gets the end of an active one', async () => {
+    const store = await loaded([job('a', 'succeeded', { created_at: 1 }), job('b', 'running', { created_at: 2 })]);
+    page.mockResolvedValue({ next_cursor: null, jobs: [job('b', 'failed', { created_at: 2 })] });
+    state.mockImplementation(async () => snapshot([job('c', 'succeeded', { created_at: 3 })], { ended_jobs_total: 3 }));
+    await store.refresh();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(store.jobs.map((j) => [j.id, j.state])).toEqual([['a', 'succeeded'], ['b', 'failed'], ['c', 'succeeded']]);
+  });
+});
+
 describe('loadJob', () => {
   it('shares one request and caches a finished record', async () => {
     const store = await loaded([job('a', 'succeeded')]);

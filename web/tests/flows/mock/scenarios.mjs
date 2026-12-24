@@ -101,6 +101,16 @@ export function detail(summary, result) {
   };
 }
 
+/** Ended jobs in submission order, one minute apart, all older than the rows of each scenario. */
+export function oldJobs(count, fields = () => ({})) {
+  return Array.from({ length: count }, (_, i) => {
+    const at = time - (count - i) * 60_000;
+    return detail(job(`${(i + 0x10000000).toString(16)}-0000-4000-8000-000000000000`, 'transfer', {
+      state: 'succeeded', input_ids: ['gguf-a'], created_at: at, updated_at: at, started_at: at, finished_at: at, ...fields(i),
+    }), {});
+  });
+}
+
 const activeJobs = [
   detail(job('running-job', 'inspect', {
     input_ids: ['source-a'], state: 'running', progress: 0.5, started_at: time,
