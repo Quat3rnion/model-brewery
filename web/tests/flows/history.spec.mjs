@@ -127,7 +127,7 @@ test('With 5,000 ended jobs, a poll of the Jobs page makes no long task at 4x CP
   for (let i = 1; i <= 6; i++) {
     controller.change(data => {
       const running = data.jobs.find(row => row.id === 'running-job');
-      running.progress = i / 10;
+      running.progress = `${i * 10}%`;
       running.updated_at += 1000;
     });
     await page.waitForTimeout(1800);
@@ -144,7 +144,7 @@ test('Convert pages through old conversions and opens a link to one', async ({ p
   controller.load('conversions');
   const jobs = [detail(job('old-plan', 'plan', { ...past, input_ids: ['source-a'] }), { components: {} }), ...oldJobs(250)];
   controller.seed({ jobs, conversions: Array.from({ length: 330 }, (_, i) => conversion(`old-run-${String(i).padStart(3, '0')}`, {
-    state: 'succeeded', stage: 'verify', created_at: TIME + i, updated_at: TIME + i, job_ids: { plan: 'old-plan' },
+    state: 'succeeded', stage: 'verify', created_at: TIME + i, updated_at: TIME + i, job_ids: { inspect: 'old-inspect', plan: 'old-plan' },
   })) });
   await controller.open(page, 'convert?run=old-run-000');
   const runs = page.getByRole('region', { name: /^Conversions/ });
@@ -179,7 +179,10 @@ test('Cancel of a conversion offers the safe choice first and cancels it', async
 });
 
 test.describe('A job older than the snapshot works in', () => {
-  const trace = (id, fields) => detail(job(id, 'trace', { ...past, input_ids: ['gguf-a'], ...fields }), { kind: 'trace', prompts: [{ bytes: 1, manifest_sha256: SHA }] });
+  const trace = (id, fields) => detail(job(id, 'trace', { ...past, input_ids: ['gguf-a'], ...fields }), {
+    kind: 'trace', schema_version: 1, model_id: 'gguf-a', model_sha256: SHA, lanternfish_commit: 'fixture', executable_sha256: SHA, bytes: 1,
+    prompts: [{ index: 0, bytes: 1, manifest_sha256: SHA }],
+  });
 
   test('Job details', async ({ page, controller }) => {
     bury(controller, 'results', detail(job('old-verify', 'verify', { ...past, input_ids: ['bundle-a'] }), { file_verification: { status: 'passed' }, report: { passed: true } }));
