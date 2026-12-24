@@ -34,12 +34,16 @@ export function focusWhenRemoved(next: () => HTMLElement | null | undefined) {
   return (element: HTMLElement) => {
     let held = element.contains(document.activeElement);
     // A browser can send focusout for a removed element, so watch where focus or the pointer goes.
-    const observe = (event: Event) => { held = event.target instanceof Node && element.contains(event.target); };
+    // A prevented mousedown does not move focus.
+    const observe = (event: Event) => {
+      const inside = event.target instanceof Node && element.contains(event.target);
+      if (inside || !event.defaultPrevented) held = inside;
+    };
     document.addEventListener('focusin', observe);
-    document.addEventListener('pointerdown', observe);
+    document.addEventListener('mousedown', observe);
     return () => {
       document.removeEventListener('focusin', observe);
-      document.removeEventListener('pointerdown', observe);
+      document.removeEventListener('mousedown', observe);
       if (!held) return;
       const visit = route.capture();
       void tick().then(() => {

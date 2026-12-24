@@ -112,7 +112,7 @@
   }
 </script>
 
-<svelte:window {onmousedown} />
+<svelte:window onmousedowncapture={onmousedown} />
 
 {#if open}
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions (Escape is a shortcut for the safe button.) -->
