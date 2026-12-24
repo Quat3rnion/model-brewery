@@ -832,10 +832,6 @@
     min-width: 36px;
     padding: 0;
   }
-  .arrow[aria-disabled='true'] {
-    opacity: 0.5;
-    cursor: not-allowed;
-  }
   output {
     padding: 0 var(--s-2);
     white-space: nowrap;

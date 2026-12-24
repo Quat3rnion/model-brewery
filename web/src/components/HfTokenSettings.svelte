@@ -1,6 +1,7 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
-  import { focusAfterRemoval, keepFocus } from '../lib/focus';
+  import { onMount } from 'svelte';
+  import { keepFocus } from '../lib/focus';
+  import Confirm from './Confirm.svelte';
 
   let { confirmRefresh, onDirty }: { confirmRefresh: () => boolean; onDirty: (dirty: boolean) => void } = $props();
   const serviceId = 'backend-hf';
@@ -8,17 +9,13 @@
   let field = $state<HTMLInputElement>(null!);
   let loading = $state(true);
   let busy = $state(false);
-  let confirming = $state(false);
   let notice = $state('');
   let error = $state('');
-  let removeButton = $state<HTMLButtonElement>();
-  let removeConfirm = $state<HTMLButtonElement>();
   const policy = { cache: 'no-store', credentials: 'same-origin', redirect: 'error', mode: 'same-origin' } as const;
 
   function clear() {
     if (field) field.value = '';
     onDirty(false);
-    confirming = false;
   }
   async function load() {
     loading = true;
@@ -39,7 +36,7 @@
   onMount(() => { void load(); });
 
   async function change(remove: boolean) {
-    if (configured === null || busy || (remove && !confirming)) return;
+    if (configured === null || busy) return;
     const token = remove ? '' : field?.value.trim();
     if (!remove && !token) {
       error = 'Enter an access token.';
@@ -55,8 +52,7 @@
         ...policy, referrerPolicy: 'same-origin', method: remove ? 'DELETE' : 'PUT', headers: { 'Content-Type': 'application/json' },
         body: remove ? '{}' : JSON.stringify({ token }),
       });
-      if (remove) await focusAfterRemoval(clear, () => field);
-      else clear();
+      if (!remove) clear();
       const r = await pending;
       if (!r.ok) {
         const advice: Record<number, string> = {
@@ -77,16 +73,9 @@
       notice = remove ? 'Token removed.' : 'Token saved.';
     } catch { error = 'Could not confirm the change. Refresh the token status.'; }
     finally {
-      clear(); busy = false;
-      if (remove && document.activeElement === document.body) {
-        await tick();
-        if (document.activeElement === document.body) field?.focus();
-      }
+      if (!remove) clear();
+      busy = false;
     }
-  }
-  async function reviewRemoval() {
-    if (field?.value && !window.confirm('Discard the unsaved token?')) return;
-    await focusAfterRemoval(() => { clear(); confirming = true; notice = error = ''; }, () => removeConfirm);
   }
 </script>
 
@@ -103,22 +92,16 @@
       <form class="stack" onsubmit={(e) => { e.preventDefault(); void keepFocus(() => change(false), () => field); }}>
         <div class="field">
           <label for="hf-new-token">New access token</label>
-          <input bind:this={field} class="input" id="hf-new-token" type="password" autocomplete="off" spellcheck="false" autocapitalize="none" required disabled={busy || confirming} oninput={(e) => onDirty(!!e.currentTarget.value)} />
+          <input bind:this={field} class="input" id="hf-new-token" type="password" autocomplete="off" spellcheck="false" autocapitalize="none" required disabled={busy} oninput={(e) => onDirty(!!e.currentTarget.value)} />
         </div>
         <div class="row">
-          <button class="btn primary" type="submit" disabled={busy || confirming}>{configured ? 'Replace token' : 'Set token'}</button>
-          {#if configured && !confirming}
-            <button bind:this={removeButton} class="btn" type="button" disabled={busy} onclick={reviewRemoval}>Remove token</button>
+          <button class="btn primary" type="submit" disabled={busy}>{configured ? 'Replace token' : 'Set token'}</button>
+          {#if configured}
+            <Confirm trigger="Remove token" triggerClass="" small={false} name="Confirm token removal" keep="Keep token" confirm="Confirm removal" busyLabel="Removing…"
+              blocked={busy} action={() => change(true)} next={() => field}>Remove the saved token? Downloads that need it will no longer have access.</Confirm>
           {/if}
         </div>
       </form>
-      {#if confirming}
-        <p class="small">Remove the saved token? Downloads that need it will no longer have access.</p>
-        <div class="row">
-          <button bind:this={removeConfirm} class="btn danger" type="button" onclick={() => change(true)}>Confirm removal</button>
-          <button class="btn" type="button" onclick={() => focusAfterRemoval(() => confirming = false, () => removeButton)}>Keep token</button>
-        </div>
-      {/if}
     {:else if !loading && !error}
       <p class="muted small">Token settings for the built-in downloader are unavailable.</p>
     {/if}

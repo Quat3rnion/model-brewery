@@ -11,6 +11,7 @@
   import ModelDirectories from './ModelDirectories.svelte';
   import { directoryReceipt, type DirectoryChange } from '../lib/model-directories';
   import HostPolicy from './HostPolicy.svelte';
+  import Confirm from './Confirm.svelte';
   import SshHosts from './SshHosts.svelte';
   import Badge from '../components/Badge.svelte';
 
@@ -74,10 +75,6 @@
     });
     return () => document.removeEventListener('focusin', cancel);
   });
-  let confirmDeactivate = $state<string | null>(null);
-  let reviewPool = $state<{ worker: string; allow: boolean } | null>(null);
-  let reviewButton = $state<HTMLButtonElement>();
-  let deactivateButton = $state<HTMLButtonElement>();
   const selectedWorker = $derived(st?.workers.find(w => w.id === hostId));
   const blocked = $derived(!!busy || status !== 'ok');
 
@@ -142,8 +139,6 @@
       const s = parseAdminState(await api.adminAction(a));
       if (!s) throw new Error('Invalid infrastructure settings response. Refresh to check the outcome.');
       st = s;
-      confirmDeactivate = null;
-      reviewPool = null;
       const text = a.action === 'set_resource_policy' ? `Pool membership saved for ${a.worker}.`
         : a.action === 'set_host_policy' ? `Admission policy saved for ${a.worker}.`
         : a.action === 'set_host_resources' ? `Resource limits saved for ${a.worker}.`
@@ -159,16 +154,6 @@
     } finally {
       busy = null;
     }
-  }
-  async function reviewMembership(worker: string, allowed: boolean) {
-    reviewPool = { worker, allow: !allowed };
-    await tick();
-    reviewButton?.focus();
-  }
-  function confirmMembership() {
-    if (!reviewPool || !selectedWorker || reviewPool.worker !== selectedWorker.id || reviewPool.allow === selectedWorker.allow_pool) return;
-    const action = { action: 'set_resource_policy', worker: reviewPool.worker, allow_pool: reviewPool.allow } as const;
-    if (!adminActionAllowed(selectedWorker, action)) void act(action, `Change pool membership for ${action.worker}`);
   }
   const STATUS_TONE: Record<string, 'ok' | 'warn' | 'muted' | 'info'> = { active: 'ok', pending: 'warn', unregistered: 'muted', inactive: 'muted' };
 </script>
@@ -230,25 +215,17 @@
                   {#if can}<button type="button" class="btn small" disabled={blocked} onclick={() => act({ action: a, worker: w.id }, `${label} ${w.id}`)}>{busy === `${label} ${w.id}` ? `${label}…` : label}</button>{/if}
                 {/each}
                 {#if w.can_deactivate}
-                  {#if confirmDeactivate === w.id}
-                    <button bind:this={deactivateButton} type="button" class="btn small danger" disabled={blocked} onclick={() => act({ action: 'deactivate', worker: w.id }, `Deactivate ${w.id}`)}>Confirm deactivate</button>
-                    <button type="button" class="btn small ghost" onclick={() => focusAfterRemoval(() => confirmDeactivate = null, () => document.getElementById('deactivate-worker'))}>Keep active</button>
-                  {:else}
-                    <button id="deactivate-worker" type="button" class="btn small danger" disabled={blocked} onclick={async () => { confirmDeactivate = w.id; await tick(); deactivateButton?.focus(); }}>Deactivate</button>
-                  {/if}
+                  <Confirm trigger="Deactivate" name="Confirm deactivation of {w.name ?? w.id}" keep="Keep active" confirm="Confirm deactivate" busyLabel="Deactivating…"
+                    {blocked} action={() => act({ action: 'deactivate', worker: w.id }, `Deactivate ${w.id}`)} next={() => document.getElementById('wk-h')} />
                 {/if}
                 {#if !w.can_enroll && !w.can_approve && !w.can_deactivate}<span class="xs muted">No enrollment action is possible now.</span>{/if}
               </div>
               <p class="small"><strong>Conversion pool:</strong> {w.allow_pool ? 'Member' : 'Not a member'}</p>
               <span class="xs muted" id="pool-help">{!w.pool_ceiling && !w.allow_pool ? adminActionAllowed(w, { action: 'set_resource_policy', worker: w.id, allow_pool: true }) : 'The controller can assign conversions to pool members when you do not specify a worker.'}</span>
-              {#if reviewPool?.worker === w.id && reviewPool.allow !== w.allow_pool}
-                <div class="note stack">
-                  <p>{reviewPool.allow ? 'Add' : 'Remove'} {w.name ?? w.id} {reviewPool.allow ? 'to' : 'from'} the conversion pool?</p>
-                  <div class="row"><button bind:this={reviewButton} class="btn primary" disabled={blocked} onclick={confirmMembership}>Confirm pool membership</button>
-                    <button class="btn" disabled={blocked} onclick={() => focusAfterRemoval(() => reviewPool = null, () => document.getElementById('review-pool'))}>Cancel pool change</button></div>
-                </div>
-              {:else if w.allow_pool || w.pool_ceiling}
-                <div><button id="review-pool" class="btn small" disabled={blocked} onclick={() => reviewMembership(w.id, w.allow_pool)} aria-describedby="pool-help">Review pool membership</button></div>
+              {#if w.allow_pool || w.pool_ceiling}
+                <div><Confirm trigger="Review pool membership" triggerClass="" describedby="pool-help" name="Change pool membership of {w.name ?? w.id}" keep="Cancel pool change" confirm="Confirm pool membership" busyLabel="Saving…"
+                  {blocked} action={() => act({ action: 'set_resource_policy', worker: w.id, allow_pool: !w.allow_pool }, `Change pool membership for ${w.id}`)}
+                  next={() => document.getElementById('wk-h')}>{w.allow_pool ? 'Remove' : 'Add'} {w.name ?? w.id} {w.allow_pool ? 'from' : 'to'} the conversion pool?</Confirm></div>
               {/if}
               {@render result('enrollment', w.id)}
               {#if w.runtimes.length}

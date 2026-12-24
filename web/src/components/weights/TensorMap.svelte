@@ -346,10 +346,6 @@
     overflow-wrap: anywhere;
     cursor: pointer;
   }
-  .btn[aria-disabled='true'] {
-    opacity: 0.5;
-    cursor: not-allowed;
-  }
   .now {
     margin: 0;
     min-height: 1.5em;

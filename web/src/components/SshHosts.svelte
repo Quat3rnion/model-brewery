@@ -3,6 +3,7 @@
   import { fieldError, visibleBlockers } from '../lib/blockers';
   import { focusAfterRemoval, keepFocus } from '../lib/focus';
   import Badge from './Badge.svelte';
+  import Confirm from './Confirm.svelte';
   import FieldError from './FieldError.svelte';
   import { listHosts, listIdentities, permitted, probeHostKey, problems, refusal, removeHost, saveHost, sshAction, validEndpoint, type Action, type Definition, type HostKey, type SshHost } from '../lib/ssh-hosts';
   let { confirmRefresh, onDirty }: { confirmRefresh: () => boolean; onDirty: (dirty: boolean) => void } = $props();
@@ -25,7 +26,7 @@
   const shown = $derived(visibleBlockers(issues, touched));
   const STATUS = { defined: ['muted', 'Defined'], verified: ['info', 'Connection verified'], planned: ['warn', 'Plan ready for review'], installed: ['ok', 'Installed'] } as const;
   const WORKING = { test: 'Testing the connection…', plan: 'Preparing the installation plan…', install: 'Installing the worker. This can take some minutes…' } as const;
-  let removing = $state(''), approved = $state('');
+  let approved = $state('');
   let firstField = $state<HTMLInputElement>();
   let heading = $state<HTMLElement>();
   let original = $state('');
@@ -49,7 +50,7 @@
   const key = (h:SshHost) => JSON.stringify([h.id,h.revision,h.confirmation]);
   async function run(work:()=>Promise<void>) {
     if (busy) return;
-    busy = true; error = note = approved = removing = '';
+    busy = true; error = note = approved = '';
     if (!acting) result = '';
     try { await work(); } catch(e) { error = e instanceof Error ? e.message : 'Request failed. Refresh the list.'; }
     finally { busy = false; acting = ''; }
@@ -66,7 +67,7 @@
     custom = h?.identity_file ?? '';
     choice = custom && !inventory?.identities.some(i=>i.path === custom) ? 'custom' : custom;
     original = fields(draft, h?.identity_file);
-    error = note = removing = approved = '';
+    error = note = approved = '';
     await tick();
     firstField?.focus();
   }
@@ -107,13 +108,13 @@
     return keepFocus(() => run(async () => { update(await sshAction(h,a,confirmed)); note = {test:'Connection verified.',plan:'Installation plan ready for review.',install:'Installation complete.'}[a]; }),
       () => document.getElementById(`ssh-host-${h.id}`));
   }
-  function remove(h:SshHost) {
-    if (removing !== key(h)) return;
-    return keepFocus(() => run(async () => {
-      await removeHost(h);
-      await focusAfterRemoval(() => hosts = hosts.filter(x=>x.id!==h.id), () => heading);
-      note = 'Host definition removed. Remote files were not changed.';
-    }), () => document.getElementById(`ssh-remove-${h.id}`) ?? heading);
+  async function remove(h:SshHost) {
+    if (busy) return false;
+    busy = true; error = note = approved = result = '';
+    // The confirmation shows an error of this request.
+    try { await removeHost(h); } finally { busy = false; }
+    hosts = hosts.filter(x=>x.id!==h.id);
+    note = 'Host definition removed. Remote files were not changed.';
   }
 </script>
 
@@ -197,16 +198,14 @@
                 <!-- The running button stays focusable, so the keyboard position is not lost. -->
                 <button class="btn small" type="button" disabled={(busy && acting !== `${a}:${h.id}`) || !!why} aria-busy={acting === `${a}:${h.id}`} aria-describedby={why ? `ssh-why-${h.id}` : undefined} onclick={()=>action(h,a)}>{label}</button>
               {/each}
-              <button id="ssh-remove-{h.id}" class="btn small ghost" type="button" disabled={busy} onclick={()=>{approved='';removing=key(h);}}>Remove definition</button>
+              <Confirm trigger="Remove definition" triggerClass="ghost" name="Confirm removal of {h.name}" keep="Keep host" confirm="Confirm removal" busyLabel="Removing…"
+                disabled={busy} action={()=>remove(h)} next={()=>heading}>Remove this definition from the controller? No remote software or data will be deleted.</Confirm>
             </div>
             {#if reasons(h).length}<p class="xs muted" id="ssh-why-{h.id}">{reasons(h).join(' ')}</p>{/if}
             {#if h.status === 'installed'}
               <p class="small">Next: <a href="#/settings/infrastructure?host={encodeURIComponent(h.id)}&section=policy">set the admission policy and limits</a>, or <a href="#/settings/infrastructure?host={encodeURIComponent(h.id)}&section=runtimes">review the runtimes</a> of this host.</p>
             {/if}
-            {#if removing === key(h)}
-              <p class="small">Remove this definition from the controller? No remote software or data will be deleted.</p>
-              <div class="row"><button class="btn danger" type="button" onclick={()=>remove(h)}>Confirm removal</button><button class="btn" type="button" onclick={()=>focusAfterRemoval(()=>removing='', ()=>document.getElementById(`ssh-remove-${h.id}`))}>Keep host</button></div>
-            {:else if permitted(h,'install')}
+            {#if permitted(h,'install')}
               <div class="note info stack">
                 <strong>Installation plan</strong>
                 <p class="small">Install the verified Brewery worker, engine and worker configuration in the home directory of {h.user} on {h.host}. No system services or accounts are changed.</p>

@@ -330,3 +330,39 @@ test('weight editing gives one reason when a host has no setup record', async ({
   await expect(editor.getByText('did not report', { exact: false })).toHaveCount(0);
 });
 
+
+test('each settings confirmation focuses the safe choice and never loses focus', async ({ page, controller }) => {
+  controller.respond('GET', '/api/admin/ssh-hosts', { json: { available: true, hosts: [sshHost] } });
+  controller.respond('DELETE', `/api/admin/ssh-hosts/${sshHost.id}`, { status: 204 });
+  controller.respond('GET', '/api/settings/hf-tokens', { json: { hosts: [{ id: 'backend-hf', configured: true }] } });
+  controller.respond('DELETE', '/api/settings/backend-hf/hf-token', { json: { id: 'backend-hf', configured: false } });
+  controller.respond('GET', '/api/settings/agent-provider', { json: { key_configured: true, provider: {
+    kind: 'anthropic', base_url: 'https://api.example/v1', model: 'fixture', max_steps: 12, max_tokens: 1024, max_session_tokens: 20000, timeout_seconds: 180, request_timeout_seconds: 30 } } });
+  const admin = adminState();
+  Object.assign(admin.workers[0], { can_deactivate: true });
+  controller.respond('GET', '/api/admin/state', { json: admin });
+  controller.respond('POST', '/api/admin/actions', { status: 409, json: { error: 'Fixture conflict.' } });
+  await controller.open(page, 'settings');
+  for (const [trigger, keep] of [['Remove definition', 'Keep host'], ['Deactivate', 'Keep active'], ['Review pool membership', 'Cancel pool change'], ['Remove token', 'Keep token'], ['Remove key', 'Keep key']]) {
+    await button(page, trigger).press('Enter');
+    await expect(button(page, keep)).toBeFocused();
+    await scan(page);
+    await page.keyboard.press('Escape');
+    await expect(button(page, trigger)).toBeFocused();
+  }
+  // A refused action keeps the choice open and says why beside it.
+  await button(page, 'Deactivate').press('Enter');
+  await button(page, 'Confirm deactivate').press('Enter');
+  await expect(page.getByRole('region', { name: 'Runtime enrollment' }).getByRole('alert')).toContainText('Fixture conflict.');
+  await expect(button(page, 'Confirm deactivate')).toBeFocused();
+  await page.keyboard.press('Escape');
+
+  await button(page, 'Remove token').press('Enter');
+  await page.getByRole('group', { name: 'Confirm token removal' }).getByRole('button', { name: 'Confirm removal' }).press('Enter');
+  await expect(page.getByText('Token removed.')).toBeVisible();
+  await expect(page.getByLabel('New access token')).toBeFocused();
+  await button(page, 'Remove definition').press('Enter');
+  await button(page, 'Confirm removal').press('Enter');
+  await expect(page.getByText('Host definition removed.', { exact: false })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'SSH hosts' })).toBeFocused();
+});

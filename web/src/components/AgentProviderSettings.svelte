@@ -10,6 +10,7 @@
     providerBody, providerDirty, providerProblems, type Provider, type ProviderKind,
   } from '../lib/agent';
   import Blockers from './Blockers.svelte';
+  import Confirm from './Confirm.svelte';
   import FieldError from './FieldError.svelte';
 
   let { confirmRefresh, onDirty }: { confirmRefresh: () => boolean; onDirty: (dirty: boolean) => void } = $props();
@@ -32,11 +33,8 @@
   let keyField = $state<HTMLInputElement>(null!);
   let keyDirty = $state(false);
   let keyBusy = $state(false);
-  let confirming = $state(false);
   let keyNotice = $state('');
   let keyError = $state('');
-  let removeButton = $state<HTMLButtonElement>();
-  let removeConfirm = $state<HTMLButtonElement>();
 
   const problems = $derived(providerProblems(draft));
   const shown = $derived(visibleBlockers(problems, touched, attempted));
@@ -98,10 +96,9 @@
   function clearKey() {
     if (keyField) keyField.value = '';
     keyDirty = false;
-    confirming = false;
   }
   async function changeKey(remove: boolean) {
-    if (!saved || keyBusy || (remove && !confirming)) return;
+    if (!saved || keyBusy) return;
     const key = remove ? '' : keyField?.value.trim();
     if (!remove && !key) {
       keyError = 'Enter an API key.';
@@ -116,8 +113,7 @@
         headers: { 'Content-Type': 'application/json' },
         body: remove ? undefined : JSON.stringify({ key }),
       });
-      if (remove) await focusAfterRemoval(clearKey, () => keyField);
-      else clearKey();
+      if (!remove) clearKey();
       const r = await pending;
       if (!r.ok) {
         const advice: Record<number, string> = {
@@ -136,17 +132,9 @@
       keyNotice = remove ? 'Key removed.' : 'Key saved.';
     } catch { keyError = 'Could not confirm the change. Refresh the provider settings.'; }
     finally {
-      clearKey();
+      if (!remove) clearKey();
       keyBusy = false;
-      if (remove && document.activeElement === document.body) {
-        await tick();
-        if (document.activeElement === document.body) keyField?.focus();
-      }
     }
-  }
-  async function reviewRemoval() {
-    if (keyField?.value && !window.confirm('Discard the unsaved key?')) return;
-    await focusAfterRemoval(() => { clearKey(); confirming = true; keyNotice = keyError = ''; }, () => removeConfirm);
   }
 </script>
 
@@ -221,22 +209,16 @@
           <div class="field">
             <label for="{uid}-key">New API key</label>
             <input bind:this={keyField} class="input" id="{uid}-key" type="password" autocomplete="off" spellcheck="false" autocapitalize="none"
-              aria-describedby="{uid}-key-hint" disabled={!saved || keyBusy || confirming} oninput={(e) => (keyDirty = !!e.currentTarget.value)} />
+              aria-describedby="{uid}-key-hint" disabled={!saved || keyBusy} oninput={(e) => (keyDirty = !!e.currentTarget.value)} />
           </div>
           <div class="row">
-            <button class="btn primary" type="submit" disabled={!saved || keyBusy || confirming}>{keyConfigured ? 'Replace key' : 'Set key'}</button>
-            {#if keyConfigured && !confirming}
-              <button bind:this={removeButton} class="btn" type="button" disabled={keyBusy} onclick={reviewRemoval}>Remove key</button>
+            <button class="btn primary" type="submit" disabled={!saved || keyBusy}>{keyConfigured ? 'Replace key' : 'Set key'}</button>
+            {#if keyConfigured}
+              <Confirm trigger="Remove key" triggerClass="" small={false} name="Confirm key removal" keep="Keep key" confirm="Confirm removal" busyLabel="Removing…"
+                blocked={keyBusy} action={() => changeKey(true)} next={() => keyField}>Remove the saved key? The agent cannot start a session until you set a key again.</Confirm>
             {/if}
           </div>
         </form>
-        {#if confirming}
-          <p class="small">Remove the saved key? The agent cannot start a session until you set a key again.</p>
-          <div class="row">
-            <button bind:this={removeConfirm} class="btn danger" type="button" onclick={() => changeKey(true)}>Confirm removal</button>
-            <button class="btn" type="button" onclick={() => focusAfterRemoval(() => (confirming = false), () => removeButton)}>Keep key</button>
-          </div>
-        {/if}
         {#if keyNotice}<p role="status" class="small">{keyNotice}</p>{/if}
         {#if keyError}<p class="note warn" role="alert">{keyError}</p>{/if}
       </div>
