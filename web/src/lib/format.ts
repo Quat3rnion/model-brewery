@@ -1,3 +1,4 @@
+import type { Job } from './contract.gen';
 import type { Host, JobState, JobSummary, Model, Progress } from './types';
 
 export const TERMINAL: ReadonlySet<string> = new Set(['succeeded', 'failed', 'cancelled', 'interrupted', 'missing']);
@@ -227,7 +228,8 @@ export function kindLabel(kind: string): string {
   return MODEL_KINDS.find((k) => k.value === kind)?.label ?? kind;
 }
 
-const KIND_TITLES: Record<string, string> = {
+// A kind that the contract adds must get a title here, or the type check fails.
+const KIND_TITLES = {
   qsa_train: 'Train QSA indexer',
   transfer_preview: 'Transfer preview',
   transfer: 'Transfer',
@@ -267,10 +269,17 @@ const KIND_TITLES: Record<string, string> = {
   scratch_hgn_ablation: 'Scratch HGN ablation',
   scratch_hgn_checks: 'Scratch HGN checks',
   scratch_locate_edit: 'Locate edit',
-};
+  scratch_gguf: 'Scratch GGUF export',
+  scratch_checks: 'Scratch checks',
+  screen_ablation: 'Ablation screen',
+  qwen4_ablation_screen: 'Qwen4 ablation screen',
+  heretic: 'Heretic run',
+  heretic_reproduce: 'Heretic reproduction',
+  runtime: 'GGUF runtime stage',
+} satisfies Record<Job['kind'], string>;
 
 export function kindTitle(kind: string): string {
-  return KIND_TITLES[kind] ?? kind;
+  return (KIND_TITLES as Record<string, string>)[kind] ?? kind;
 }
 
 export const WEIGHT_SOURCES = ['gguf', 'hgn', 'safetensors', 'hf'];

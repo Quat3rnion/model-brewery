@@ -2428,17 +2428,55 @@ quality, runtime behavior or release qualification, and this workflow has no
 runtime quality gate. The writer's own boundary applies: derived text weights,
 zero Section 2 placeholders, and the pinned non-draft text scope.
 
-### Job kinds
+### Job and model kinds
 
-`transfer`, `transfer_preview`, `cache_cleanup`, `compare`, `inspect`,
-`plan`, `convert`, `verify`, `generate`, `evaluate`, `baseline`, `benchmark`,
-`qsa_train`.
+The controller's contract (`api/openapi.json`) gives these lists. After a
+change of the contract, run `npm run contract` in `web/`. `bf16-checkpoint` is
+accepted as an alias of `hf`.
 
-### Model kinds
+<!-- contract:kinds -->
+Job kinds that you can submit (`JobKind`):
 
-`gguf`, `hf` (alias `bf16-checkpoint`), `hgn`, `brewery-bundle`, `hgn-v2`,
-`ht43`, `gsm8k-baseline`, `gsm8k-evaluation`, `gsm8k-predictions`, `assets`, `imatrix`, `ngram`,
-`vision`, `mtp`, `qsa-corpus`, `qsa-indexer`.
+| Kind | Options schema |
+| --- | --- |
+| `compare` | `CompareOptions` |
+| `trace` | `TraceOptions` |
+| `inspect` | `InspectOptions` |
+| `plan` | `PlanOptions` |
+| `convert` | `ConvertJobOptions` |
+| `verify` | `VerifyOptions` |
+| `generate` | `GenerateOptions` |
+| `evaluate` | `EvaluateOptions` |
+| `baseline` | `BaselineOptions` |
+| `benchmark` | `BenchmarkOptions` |
+| `transfer` | `EmptyOptions` |
+| `transfer_preview` | `EmptyOptions` |
+| `cache_cleanup` | `CacheCleanupOptions` |
+| `hf_download` | `HfDownloadOptions` |
+| `hf_register` | `HfRegisterOptions` |
+| `publish_hf` | Not through `createJob`; it has its own route. |
+| `weight_inspect` | `WeightInspectOptions` |
+| `weight_propose` | `WeightProposeOptions` |
+| `weight_tune` | `WeightTuneOptions` |
+| `weight_apply` | `WeightApplyOptions` |
+| `portable_inspect` | `PortableInspectOptions` |
+| `exl3_layer` | `Exl3LayerOptions` |
+| `sensitivity` | `SensitivityOptions` |
+| `circuit` | `CircuitOptions` |
+| `quantization_damage` | `QuantizationDamageOptions` |
+| `behavior_direction` | `BehaviorDirectionOptions` |
+| `qsa_train` | `QsaTrainOptions` |
+| `imatrix` | `ImatrixOptions` |
+| `gguf_quality` | `GgufQualityOptions` |
+| `strata_inspect` | see `NewJob` |
+| `strata_verify` | `StrataVerifyOptions` |
+
+Job kinds that only the controller makes: `scratch_gguf`, `scratch_checks`, `scratch_locate_edit`, `scratch_hgn_ablation`, `scratch_hgn_checks`, `scratch_indexed_hf`, `weight_spectra`, `search_ablation`, `screen_ablation`, `screen_hgn_ablation`, `qwen4_ablation_screen`, `heretic`, `heretic_reproduce`, `imported_direction`, `runtime`.
+
+Model and input kinds (`ModelKind`): `gguf`, `hf`, `safetensors`, `weights`, `hgn`, `hgn-archive`, `brewery-bundle`, `hgn-v2`, `ht43`, `gsm8k-baseline`, `gsm8k-predictions`, `gsm8k-evaluation`, `assets`, `imatrix`, `imatrix-calibration`, `ngram`, `vision`, `mtp`, `weight-calibration`, `qsa-corpus`, `qsa-indexer`, `strata`.
+
+Change feed kinds (`ChangeEvent`): `job.created`, `job.updated`, `model.created`, `model.updated`, `model.deleted`, `prompt.created`, `prompt.updated`, `prompt.deleted`, `conversion.created`, `conversion.updated`, `scratch.created`, `scratch.updated`, `finding.created`, `finding.updated`, `hosts.changed`.
+<!-- /contract:kinds -->
 
 ### Job rules
 
@@ -2534,14 +2572,28 @@ plain local worker.
 ### Dispatch protocol
 
 `brewery-dispatch ACTION HOST JOB_ID` where `ACTION` is `start`, `status`,
-`cancel`, `preview_transfer`, `transfer`, or `cleanup`.
+`cancel`, `preview_transfer`, `transfer`, `cleanup`, `trace-read`,
+`direction-model`, `gguf-eligibility` or `protocol`. Host actions without a job
+ID are `hf-token HOST`, `qsa-probe HOST`, `suggest-paths HOST`, `stat HOST` and
+`offline-inference-probe HOST KIND [SECONDS]`.
+
+`protocol` asks the worker for its protocol number and prints
+`{"protocol":2}`. A worker that does not know the request is older than the
+number. Before the controller starts a job of these kinds, it asks, and fails
+the job on an older worker with "Update the worker on this host": a
+`weight_apply` of a `gguf` or `hgn` source, `scratch_checks`, each stage of a
+STRATA conversion, and a `circuit` with 2 or 3 patched sites. Other kinds run on
+an older worker as before. A status reply that the controller cannot read 21
+times in a row fails the job.
 
 The dispatch binary reads the dispatch file from `BREWERY_DISPATCH_CONFIG`,
 or from `~/.config/model-brewery/dispatch.json` when that variable is unset.
 The target host must be listed in the file. The controller passes the dispatch
 file path to the dispatch processes it starts.
 
-`start`, `preview_transfer`, and `transfer` read this JSON on stdin:
+`start`, `preview_transfer`, and `transfer` read this JSON on stdin. `stat`,
+`suggest-paths`, `hf-token`, `trace-read`, `direction-model` and
+`gguf-eligibility` read their own JSON request.
 
 ```json
 {
@@ -2555,8 +2607,9 @@ file path to the dispatch processes it starts.
 }
 ```
 
-`status`, `cancel`, and `cleanup` read no stdin. Each action prints one JSON
-object on stdout:
+`cleanup` also reads this JSON. `status` and `cancel` read no stdin. A
+`resources` key holds the host limits of the job when the operator set any.
+Each job action prints one JSON object on stdout:
 
 ```json
 { "state": "running", "progress": "decoding token 4 of 16" }
@@ -3283,8 +3336,35 @@ Settings and administration routes are in
 Other routes: `GET /api/jobs`, `GET /api/jobs/{id}`,
 `POST /api/jobs/{id}/cancel`, `GET /api/conversions`,
 `GET /api/conversions/history`, `GET /api/conversions/{id}`,
-`POST /api/conversions/{id}/cancel`, and `DELETE /api/models/{id}`. Errors
-use `{"error": "..."}`.
+`POST /api/conversions/{id}/cancel`, and `DELETE /api/models/{id}`.
+
+### Errors, caching and files outside the API
+
+Each JSON error is `{"error": "...", "code": "..."}` with the header
+`Brewery-Error: 1`. `error` is for people and can change. `code` is stable:
+`release_draining`, `calibration_registered`, or the name of the status, for
+example `conflict` or `not_found`. `/mcp` uses JSON-RPC errors. A request with a
+method that can change state gets 503 `release_draining` during a release
+activation; cancel passes.
+
+`/api/openapi.json`, `/api/interp/benchmark` and the two profile catalogs have
+an `ETag` and `Cache-Control: no-cache`. Send `If-None-Match` to get 304. Each
+other API reply has `no-store`.
+
+`DELETE /api/admin/ssh-hosts/{id}` takes the revision in `If-Match: "3"`. A JSON
+body `{"revision":3}` also works.
+
+The web server also serves two files that are not API operations. Their names
+or content carry a version:
+
+- `/live-progress/current.json`: optional observation with
+  `"schema":"brewery-live-progress-v1"`, written by
+  `deploy/lan/observe_progress.py`.
+- `/tensor-plans/v2/{sha256}.json`: optional published tensor plan with
+  `"schema":2`.
+
+A change of shape gets a new version. A reader ignores a version that it does
+not know.
 
 ### Spectral weight health
 
@@ -4925,7 +5005,8 @@ idempotency key.
 The SSH host form stores host ID, display name, address, user, port and host-key
 fingerprint in the private controller registry under
 `$BREWERY_DATA/ssh-hosts`. It writes a private dispatch overlay. It does not
-edit the operator dispatch file or `~/.ssh/config`.
+edit the operator dispatch file or `~/.ssh/config`. The host IDs `auto`,
+`hf-tokens` and `agent-provider` are reserved, also in the dispatch file.
 
 In **Add SSH host**, enter the address and port, then probe the host key. The
 controller requests the Ed25519 public key from that endpoint without logging
