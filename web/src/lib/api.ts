@@ -69,8 +69,9 @@ async function requestWithStatus<T>(method: string, path: string, body?: unknown
   if (!response.ok) {
     const error = data && typeof data === 'object' ? (data as { error?: unknown }).error : undefined;
     // Controller ApiError (including JSON extractor errors) is a JSON object
-    // with exactly one field. Do not use a proxy's status code as provenance.
-    const controllerError = typeof error === 'string' && Object.keys(data as object).length === 1 &&
+    // with `error` and, from this release, `code`. Do not use a proxy's status
+    // code as provenance.
+    const controllerError = typeof error === 'string' && Object.keys(data as object).every((key) => key === 'error' || key === 'code') &&
       response.headers.get('content-type') === 'application/json' && response.headers.get('brewery-error') === '1';
     if (response.status === 503 && controllerError && method !== 'GET' && /release activation/i.test(error as string)) {
       for (const notify of writeRefused) notify();

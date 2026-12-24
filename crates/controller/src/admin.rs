@@ -181,7 +181,7 @@ impl ApiError {
 }
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.0, Json(json!({"error":self.1}))).into_response()
+        crate::web::ApiError(self.0, self.1.into()).into_response()
     }
 }
 type ApiResult<T> = Result<T, ApiError>;

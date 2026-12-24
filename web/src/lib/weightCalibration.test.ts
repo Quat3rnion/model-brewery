@@ -25,6 +25,6 @@ it.each([
 it('directs the user to the existing Library entry after a duplicate upload', async () => {
   const file = new File(['{"activations":[[1]],"targets":[[2]]}'], 'again.json');
   await expect(uploadBatch(file, async () => Response.json(
-    { error: 'this calibration batch is already registered' }, { status: 409 },
+    { error: 'this calibration batch is already registered', code: 'calibration_registered' }, { status: 409 },
   ))).rejects.toThrow(/select its Library entry/i);
 });

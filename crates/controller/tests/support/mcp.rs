@@ -455,7 +455,7 @@ fn mcp_conversion_create_replays_the_http_submission() {
     assert_eq!(conflict["result"]["isError"], true, "{conflict}");
     assert_eq!(
         conflict["result"]["structuredContent"],
-        json!({"status":409,"details":{"error":"Idempotency-Key already used for a different request"}})
+        json!({"status":409,"details":{"error":"Idempotency-Key already used for a different request","code":"conflict"}})
     );
     args["idempotency_key"] = json!("conversion-mcp-new");
     let new = call(&t, "create_conversion", args);
@@ -481,7 +481,10 @@ fn mcp_conversion_lists_reads_and_cancels_one_workflow() {
         assert_eq!(reply["result"]["isError"], false, "{name}: {reply}");
         reply["result"]["structuredContent"].clone()
     };
-    assert_eq!(ok("list_conversions", json!({})), json!({"conversions":[]}));
+    assert_eq!(
+        ok("list_conversions", json!({})),
+        json!({"conversions":[],"ended_conversions_total":0,"next_cursor":null})
+    );
     let source = t.register("alpha", "gguf", "/models/source.gguf");
     let created = t.json(
         "POST",
@@ -534,7 +537,7 @@ fn mcp_conversion_lists_reads_and_cancels_one_workflow() {
         assert_eq!(reply["result"]["isError"], true, "{reply}");
         assert_eq!(
             reply["result"]["structuredContent"],
-            json!({"status":404,"details":{"error":"conversion not found"}})
+            json!({"status":404,"details":{"error":"conversion not found","code":"not_found"}})
         );
     }
 

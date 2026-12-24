@@ -1,5 +1,10 @@
 use serde_json::{Value, json};
 
+#[path = "support/compatibility.rs"]
+mod compatibility;
+#[path = "support/contract.rs"]
+mod contract;
+
 #[path = "support/hf_download.rs"]
 mod hf_download;
 
@@ -178,7 +183,7 @@ impl Fixture {
         path: &str,
         body: Option<Value>,
         headers: &str,
-    ) -> TcpStream {
+    ) -> contract::Checked {
         let addr = self.addr.unwrap();
         let mut conn = TcpStream::connect(addr).unwrap();
         conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -198,7 +203,7 @@ impl Fixture {
             .unwrap();
         }
         write!(conn, "\r\n{}", body.as_deref().unwrap_or("")).unwrap();
-        conn
+        contract::Checked::new(conn, method, path)
     }
 
     fn request(
@@ -360,7 +365,7 @@ fn suggestions_bound_dispatch_and_leave_compute_idle() {
             Some(json!({"host":"alpha","prefix":prefix})),
             502,
         );
-        assert_eq!(error, json!({"error":"path suggestions unavailable"}));
+        assert_eq!(error, json!({"error":"path suggestions unavailable","code":"bad_gateway"}));
     }
     assert_eq!(
         app.json(

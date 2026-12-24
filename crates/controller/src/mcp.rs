@@ -69,7 +69,16 @@ async fn message(State(server): State<Arc<tools::Server>>, request: Request) -> 
         }
     }
     if request.method() != Method::POST {
-        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")]).into_response();
+        let mut reply = error(
+            StatusCode::METHOD_NOT_ALLOWED,
+            Value::Null,
+            -32600,
+            "use POST for MCP",
+        );
+        reply
+            .headers_mut()
+            .insert(header::ALLOW, header::HeaderValue::from_static("POST"));
+        return reply;
     }
     if !has_json(request.headers()) {
         return error(

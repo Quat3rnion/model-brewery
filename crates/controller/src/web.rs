@@ -29,6 +29,7 @@ use brewery_worker::{
     trace::{self, ReadReply, Slice, View},
 };
 use serde_json::{Value, json, value::RawValue};
+use sha2::{Digest as _, Sha256};
 use std::{collections::BTreeMap, net::SocketAddr, os::fd::AsRawFd, path::PathBuf, sync::Arc};
 use tower::ServiceExt;
 use tower_http::{CompressionLevel, compression::CompressionLayer, services::ServeFile};
@@ -40,18 +41,15 @@ pub fn router(app: Shared, listen: SocketAddr, dist: PathBuf) -> Router {
     let api = Router::new()
         .route(
             "/openapi.json",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "application/json")],
-                    include_str!("../../../api/openapi.json"),
-                )
+            get(|headers: HeaderMap| async move {
+                fixed_json(&headers, include_str!("../../../api/openapi.json"))
             }),
         )
         .route(
             "/interp/benchmark",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "application/json")],
+            get(|headers: HeaderMap| async move {
+                fixed_json(
+                    &headers,
                     include_str!("../../../qualification/interp_benchmark.v1.json"),
                 )
             }),
@@ -118,20 +116,14 @@ pub fn router(app: Shared, listen: SocketAddr, dist: PathBuf) -> Router {
         )
         .route(
             "/profiles/catalog",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "application/json")],
-                    crate::profiles::CATALOG_JSON,
-                )
+            get(|headers: HeaderMap| async move {
+                fixed_json(&headers, crate::profiles::CATALOG_JSON)
             }),
         )
         .route(
             "/profiles/gguf-catalog",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "application/json")],
-                    crate::gguf::CATALOG_JSON,
-                )
+            get(|headers: HeaderMap| async move {
+                fixed_json(&headers, crate::gguf::CATALOG_JSON)
             }),
         )
         .merge(crate::admin::router())
@@ -155,15 +147,19 @@ pub fn router(app: Shared, listen: SocketAddr, dist: PathBuf) -> Router {
             )
         })
         .layer(DefaultBodyLimit::max(256 * 1024))
+        .layer(middleware::from_fn(json_errors))
         .layer(middleware::from_fn_with_state(
             app.clone(),
             crate::release_activation::admission,
         ))
         .with_state(app.clone());
     let mcp = Arc::new(crate::mcp::Server::new(api.clone()));
-    let agent = crate::agent::router(app.clone(), mcp.clone()).layer(
-        middleware::from_fn_with_state(app, crate::release_activation::admission),
-    );
+    let agent = crate::agent::router(app.clone(), mcp.clone())
+        .layer(middleware::from_fn(json_errors))
+        .layer(middleware::from_fn_with_state(
+            app,
+            crate::release_activation::admission,
+        ));
     // Replies can be large and repeat. The default predicate leaves event
     // streams and tiny bodies alone. The in-process MCP calls use `api`, so
     // they are not compressed.
@@ -173,6 +169,31 @@ pub fn router(app: Shared, listen: SocketAddr, dist: PathBuf) -> Router {
         .merge(crate::mcp::router(mcp).layer(gzip))
         .fallback(move |req| static_asset(dist.clone(), req))
         .layer(middleware::from_fn_with_state(listen, guard))
+}
+
+/// A document that is built into the controller. A client that has it asks with
+/// its ETag and gets no body. The tag is weak: compression changes the bytes.
+fn fixed_json(headers: &HeaderMap, body: &'static str) -> Response {
+    let digest = format!("{:x}", Sha256::digest(body));
+    let tag = format!("W/\"{}\"", &digest[..32]);
+    let known = headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|value| value.split(',').any(|item| item.trim() == tag));
+    let validators = [
+        (header::CACHE_CONTROL, "no-cache".to_owned()),
+        (header::ETAG, tag),
+    ];
+    if known {
+        return (StatusCode::NOT_MODIFIED, validators).into_response();
+    }
+    (
+        validators,
+        [(header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+        .into_response()
 }
 
 async fn static_asset(dist: PathBuf, req: Request) -> Response {
@@ -275,7 +296,7 @@ async fn guard(State(listen): State<SocketAddr>, req: Request, next: Next) -> Re
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"),
     );
-    if api {
+    if api && !headers.contains_key(header::CACHE_CONTROL) {
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     response
@@ -1945,11 +1966,55 @@ impl ApiError {
 }
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (
-            self.0,
-            [("brewery-error", "1")],
-            Json(json!({"error":self.1})),
-        )
-            .into_response()
+        envelope(self.0, error_code(self.0), &self.1)
+    }
+}
+
+/// The one JSON error form of the API. `error` is for people; `code` is stable.
+pub(crate) fn envelope(status: StatusCode, code: &str, error: &str) -> Response {
+    (
+        status,
+        [("brewery-error", "1")],
+        Json(json!({"error":error, "code":code})),
+    )
+        .into_response()
+}
+
+/// The code of a status. A response with a more exact code names it itself.
+fn error_code(status: StatusCode) -> &'static str {
+    match status.as_u16() {
+        403 => "forbidden",
+        404 => "not_found",
+        405 => "method_not_allowed",
+        406 => "not_acceptable",
+        409 => "conflict",
+        410 => "gone",
+        413 => "payload_too_large",
+        415 => "unsupported_media_type",
+        422 => "invalid_data",
+        429 => "busy",
+        502 => "bad_gateway",
+        503 => "unavailable",
+        504 => "timeout",
+        500.. => "internal_error",
+        _ => "invalid_request",
+    }
+}
+
+/// A bare `Path`, `Query` or body extractor rejects with plain text. Put that
+/// text in the envelope.
+pub(crate) async fn json_errors(request: Request, next: Next) -> Response {
+    let response = next.run(request).await;
+    let status = response.status();
+    let plain = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|value| value.as_bytes().starts_with(b"text/plain"));
+    if !(status.is_client_error() || status.is_server_error()) || !plain {
+        return response;
+    }
+    match axum::body::to_bytes(response.into_body(), 4096).await {
+        Ok(text) => envelope(status, error_code(status), &String::from_utf8_lossy(&text)),
+        Err(_) => envelope(status, error_code(status), "request rejected"),
     }
 }

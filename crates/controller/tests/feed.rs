@@ -1,3 +1,6 @@
+#[path = "support/contract.rs"]
+mod contract;
+
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -107,7 +110,7 @@ impl Rig {
         } else {
             write!(conn, "\r\n").unwrap();
         }
-        Http::read(conn)
+        Http::read(contract::Checked::new(conn, verb, path))
     }
 
     fn json(&self, verb: &str, path: &str, payload: Option<Value>, status: u16) -> Value {
@@ -139,11 +142,11 @@ impl Drop for Rig {
 struct Http {
     status: u16,
     headers: String,
-    body: BufReader<TcpStream>,
+    body: BufReader<contract::Checked>,
 }
 
 impl Http {
-    fn read(conn: TcpStream) -> Self {
+    fn read(conn: contract::Checked) -> Self {
         let mut body = BufReader::new(conn);
         let mut status = String::new();
         body.read_line(&mut status).unwrap();
