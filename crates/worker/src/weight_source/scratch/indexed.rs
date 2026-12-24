@@ -537,25 +537,34 @@ pub fn build(
     let mut tile = Vec::new();
     for info in &tensors {
         let t = &model.entries[&info.name];
-        let [.., rows, cols] = t.shape.as_slice() else {
-            anyhow::bail!("invalid BF16 delta matrix");
-        };
         let embedding = info.name == EMBEDDING;
-        let row_group = if embedding { 1 } else { *rows };
-        let matrix = row_group
-            .checked_mul(*cols)
-            .and_then(|n| n.checked_mul(2))
-            .filter(|n| (1..=MAX_TILE as u64).contains(n))
-            .context("invalid BF16 delta matrix")? as usize;
-        ensure!(
-            t.dtype == "BF16" && t.bytes % matrix as u64 == 0,
-            "invalid BF16 delta matrix"
-        );
+        // Restore only copies bytes, so it needs no whole matrix in memory.
+        let step = if undo_file.is_some() {
+            MAX_TILE
+        } else {
+            let [.., rows, cols] = t.shape.as_slice() else {
+                anyhow::bail!("invalid BF16 delta matrix");
+            };
+            let row_group = if embedding { 1 } else { *rows };
+            let matrix = row_group
+                .checked_mul(*cols)
+                .and_then(|n| n.checked_mul(2))
+                .filter(|n| (1..=MAX_TILE as u64).contains(n))
+                .context("invalid BF16 delta matrix")? as usize;
+            ensure!(
+                t.dtype == "BF16" && t.bytes % matrix as u64 == 0,
+                "invalid BF16 delta matrix"
+            );
+            if embedding {
+                MAX_TILE / matrix * matrix
+            } else {
+                matrix
+            }
+        };
         let target = targets
             .get_mut(&t.file)
             .context("changed shard was not copied")?;
         let source = &mut model.files[t.file].0;
-        let step = if embedding { MAX_TILE / matrix * matrix } else { matrix };
         for at in (0..t.bytes).step_by(step) {
             tile.resize((t.bytes - at).min(step as u64) as usize, 0);
             check()?;
@@ -597,6 +606,10 @@ pub fn build(
             "HF source changed during scratch creation"
         );
     }
+    ensure!(
+        request.edit.is_none() || child != model.manifest,
+        "the indexed edit changed no weight"
+    );
     if let Some((_, original)) = undo {
         ensure!(
             child == original.parent,
