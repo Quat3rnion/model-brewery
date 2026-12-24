@@ -9,7 +9,7 @@ use brewery_worker::{behavior_direction, weight_source::scratch::indexed as nati
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(super) struct Evidence {
     pub(super) root_model: String,
     pub(super) root_sha256: String,
@@ -192,7 +192,7 @@ fn submit(
         None
     };
     request.plan().map_err(|e| ApiError::bad(e.to_string()))?;
-    if store.scratch_count().map_err(ApiError::storage)? >= LIMIT {
+    if store.scratch_reserved().map_err(ApiError::storage)? >= LIMIT {
         return Err(conflict("scratch revision limit reached"));
     }
     let hosts = app.effective_hosts().map_err(ApiError::storage)?;
@@ -317,6 +317,7 @@ pub(crate) fn finish(
             }),
         },
         delta: report.delta,
+        files_discarded_at_ms: None,
         check_bundle: None,
         gguf: None,
     };

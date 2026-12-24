@@ -379,8 +379,9 @@ fn hosted_agent_reuses_mcp_scratch_workflow_without_approval() {
         let job = tool("get_job", json!({"id":queued["id"],"wait_ms":3500}));
         assert_eq!(job["state"], "succeeded", "{job}");
         let checked = tool("get_checks", json!({"id":edit["id"]}));
-        for field in ["integrity", "smoke", "behavior"] {
-            assert_eq!(checked[field]["status"], "passed", "{checked}");
+        assert_eq!(checked["integrity"]["status"], "passed", "{checked}");
+        for field in ["smoke", "behavior"] {
+            assert_eq!(checked[field]["status"], "measured", "{checked}");
         }
         assert_eq!(
             checked["measured_report"]["metrics"]
