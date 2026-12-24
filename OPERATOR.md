@@ -3048,7 +3048,8 @@ are already in Library. The check accepts F32, F16, and BF16 in standalone
 or sharded SafeTensors and in floating-point GGUF. Compare the same format
 and storage dtype. Matching tensor names, shapes, and types serve as the
 architecture check. This does not compare tokenizers or model configs.
-Each checkpoint can be up to 8 GiB. Only one read can run at a time.
+Each checkpoint can be up to 8 GiB. Only one read can run at a time. A
+read has 90 seconds, plus one second for each 50 MiB of weights.
 
 Use `most_likely` for the suggested base and relation. Read `candidates`
 for input hashes, changed fractions, zeroing evidence, and bounding boxes.
