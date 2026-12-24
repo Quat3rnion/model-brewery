@@ -231,6 +231,9 @@ fn findings_page(result: Value, limit: Option<u64>) -> Value {
     page
 }
 
+/// `get_state` with `capabilities_only` reads this route instead.
+const CAPABILITIES: &str = "/api/state/capabilities";
+
 const TRACE_VIEWS: &[(&str, &str)] = &[
     ("manifest", "/api/jobs/{id}/trace"),
     ("tensor", "/api/jobs/{id}/trace/tensor"),
@@ -249,6 +252,12 @@ fn every_http_operation_has_an_mcp_tool_or_an_exclusion() {
             .unwrap();
         expected.entry(operation).or_default().push(name);
     }
+    expected.insert(
+        contract["paths"][CAPABILITIES]["get"]["operationId"]
+            .as_str()
+            .unwrap(),
+        vec!["get_state"],
+    );
     for &(_, path) in TRACE_VIEWS {
         let operation = contract["paths"][path]["get"]["operationId"]
             .as_str()
@@ -312,6 +321,7 @@ pub(crate) struct Server {
     api: Router,
     routes: BTreeMap<&'static str, Route>,
     trace_views: BTreeMap<&'static str, Route>,
+    capabilities: Route,
     catalog: Value,
     job_kinds: BTreeMap<String, Value>,
 }
@@ -522,6 +532,7 @@ impl Server {
             .collect();
         Self {
             api,
+            capabilities: Route::new(&contract, "get", CAPABILITIES, None),
             routes,
             trace_views,
             catalog: json!({"tools":tools}),
@@ -561,19 +572,21 @@ impl Server {
                 .clone(),
             None => Map::new(),
         };
-        let route = if name == "read_trace" {
-            args.remove("view")
-                .and_then(|v| self.trace_views.get(v.as_str()?))
-                .ok_or("read_trace requires a supported view")?
-        } else {
-            self.routes.get(name).ok_or("unknown tool")?
-        };
         let capabilities_only = if name == "get_state" {
             args.remove("capabilities_only").map_or(Ok(false), |flag| {
                 flag.as_bool().ok_or("capabilities_only must be a boolean")
             })?
         } else {
             false
+        };
+        let route = if capabilities_only {
+            &self.capabilities
+        } else if name == "read_trace" {
+            args.remove("view")
+                .and_then(|v| self.trace_views.get(v.as_str()?))
+                .ok_or("read_trace requires a supported view")?
+        } else {
+            self.routes.get(name).ok_or("unknown tool")?
         };
         let wait_ms = if name == "get_job" {
             args.remove("wait_ms").map_or(Ok(0), |ms| {
@@ -640,7 +653,6 @@ impl Server {
             sleep_until(deadline.min(Instant::now() + Duration::from_millis(250))).await;
         };
         let data = match name {
-            "get_state" if capabilities_only => compact_capabilities(result),
             "list_findings" => findings_page(result, findings_limit),
             _ => match list {
                 Some(&(_, key)) => select.list(key, result, fit),
@@ -944,14 +956,6 @@ impl Route {
         };
         Ok((path, key, allow_duplicate, body))
     }
-}
-
-fn compact_capabilities(mut state: Value) -> Value {
-    let mut hosts = state["hosts"].take();
-    for host in hosts.as_array_mut().expect("workbench hosts") {
-        object_mut(host).remove("capability_reasons");
-    }
-    json!({"hosts":hosts,"capabilities":state["capabilities"].take(),"event_cursor":state["event_cursor"].take()})
 }
 
 fn multipart(body: &[u8]) -> Result<(String, Vec<u8>), Value> {

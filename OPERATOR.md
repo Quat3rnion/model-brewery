@@ -2808,6 +2808,8 @@ and `get_conversion` take `pointer`, a JSON Pointer to one part of the
 result, with `offset` and `limit` for an array. When such a result is too
 large for a hosted agent turn, the agent receives the size and the pointer
 of each part that was left out.
+`get_state` with `capabilities_only` reads `GET /api/state/capabilities`,
+which does not read the job, model or prompt lists.
 
 ### Hosted workbench agent
 

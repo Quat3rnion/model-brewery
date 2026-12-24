@@ -48,6 +48,21 @@
         }
       }
     },
+    "/api/state/capabilities": {
+      "get": {
+        "operationId": "getStateCapabilities",
+        "summary": "Read the worker capabilities without the job, model and prompt lists",
+        "responses": {
+          "200": {"description": "Workers with their capabilities and reasons, the aggregate capabilities and the event cursor.", "content": {"application/json": {"schema": {"type": "object", "required": ["hosts", "capabilities", "event_cursor"], "properties": {
+            "hosts": {"type": "array", "items": {"type": "object"}},
+            "capabilities": {"type": "object", "additionalProperties": {"type": "boolean"}},
+            "event_cursor": {"type": "integer", "minimum": 0}
+          }}}}},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "500": {"$ref": "#/components/responses/StorageError"}
+        }
+      }
+    },
     "/api/state": {
       "get": {
         "operationId": "getState",

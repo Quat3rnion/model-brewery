@@ -5,6 +5,7 @@
 | `getOpenApi` | Excluded: HTTP contract discovery; MCP uses `tools/list`. |
 | `getInterpBenchmark` | `interp_benchmark` |
 | `getState` | `get_state` |
+| `getStateCapabilities` | `get_state` |
 | `listEvaluationSets` | `list_evaluation_sets` |
 | `registerEvaluationSet` | Excluded: Operator registers reviewed evaluation sets. |
 | `listFindings` | `list_findings` |
