@@ -3302,7 +3302,9 @@ Call `list_evaluation_sets` or `GET /api/evaluation-sets` to read set names
 and sizes. Pass `"registered":{"name":"<set-name>"}` (name only) to
 `compute_direction` or `search_ablation` to fit or screen with that set on
 the tune partition. The controller fills the digest from its own store, so
-the `final_gate` digest never reaches a fitting request. A registered
+the `final_gate` digest never reaches a fitting request. Fitting refuses a tune
+file that has the same prompt, without case or spacing differences, in both
+the train and the held-out split. A registered
 `search_ablation` also needs the configured first-token `marker` and its
 `marker_tokens`. This works for GGUF only. The HGN screen refuses a
 registered contrast, because its runtime scores only the built-in behaviors.
