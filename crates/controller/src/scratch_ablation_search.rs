@@ -331,6 +331,15 @@ fn submit_hgn(app: &App, id: String, headers: HeaderMap, req: HgnRequest) -> Res
     Ok((StatusCode::ACCEPTED, Json(job)).into_response())
 }
 
+fn check_fitted_set(requested: Option<&Registered>, fitted: Option<&Registered>) -> Result<()> {
+    if requested.map(|r| &r.name) != fitted.map(|r| &r.name) {
+        return Err(ApiError::bad(
+            "registered must name the evaluation set of the fitted direction",
+        ));
+    }
+    Ok(())
+}
+
 fn unsupported_hgn_contrast() -> ApiError {
     ApiError::bad(
         "HGN screening does not support registered contrasts yet; the pinned HGN runtime cannot score them",
@@ -361,11 +370,7 @@ fn screen_request(store: &Store, req: &Request, row: &Revision) -> Result<Screen
     )
     .map_err(ApiError::storage)?;
     // The screen and the child confirmation must score the set of the fit.
-    if req.registered.as_ref().map(|r| &r.name) != registered.as_ref().map(|r| &r.name) {
-        return Err(ApiError::bad(
-            "registered must name the evaluation set of the fitted direction",
-        ));
-    }
+    check_fitted_set(req.registered.as_ref(), registered.as_ref())?;
     if req.marker.is_some() && registered.is_none() {
         return Err(ApiError::bad(
             "a configured marker requires a fitted registered direction",
@@ -989,6 +994,21 @@ mod tests {
         assert_eq!(pairs.len(), 3);
         assert_eq!(discordant(&pairs), (1, 0));
         assert!(confirmation_pairs(&json!({}), None).is_err());
+    }
+
+    #[test]
+    fn the_search_must_name_the_fitted_set() {
+        let set = |name: &str| Registered {
+            name: name.into(),
+            sha256: String::new(),
+            splits: None,
+        };
+        let (garden, shed) = (set("garden"), set("shed"));
+        assert!(check_fitted_set(Some(&garden), Some(&garden)).is_ok());
+        assert!(check_fitted_set(None, None).is_ok());
+        assert!(check_fitted_set(Some(&shed), Some(&garden)).is_err());
+        assert!(check_fitted_set(None, Some(&garden)).is_err());
+        assert!(check_fitted_set(Some(&garden), None).is_err());
     }
 
     #[test]
