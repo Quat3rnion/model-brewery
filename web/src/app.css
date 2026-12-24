@@ -356,6 +356,55 @@ input[type='checkbox'] {
   }
 }
 
+/* Radio group drawn as one control. Put "on" on the chosen label. */
+.segmented {
+  display: inline-flex;
+  flex-wrap: wrap;
+  max-width: 100%;
+  padding: 2px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  background: var(--surface);
+}
+.segmented label {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: var(--r-sm);
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.segmented label:hover {
+  color: var(--text);
+  background: var(--accent-soft);
+}
+.segmented label.on {
+  background: var(--accent);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+.segmented input {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  margin: 0;
+  cursor: inherit;
+}
+.segmented label:has(input:focus-visible) {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+.segmented label:has(input:disabled) {
+  opacity: 0.5;
+  color: var(--text-2);
+  background: transparent;
+  cursor: not-allowed;
+}
+
 .table-wrap {
   overflow-x: auto;
 }
