@@ -9,7 +9,7 @@ import time
 from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from uuid import UUID
 
@@ -96,10 +96,17 @@ def main():
     p.add_argument("--url", type=loopback, default="http://127.0.0.1:4141")
     verbs = p.add_subparsers(dest="cmd", required=True)
     for cmd in ["describe", "state", "job", "progress", "cancel", "forget-model",
-                "conversions", "conversion", "cancel-conversion"]:
+                "conversion", "cancel-conversion"]:
         sub = verbs.add_parser(cmd)
-        if cmd not in ("describe", "state", "conversions"):
+        if cmd not in ("describe", "state"):
             sub.add_argument("id", type=uuid)
+    for cmd, narrow in (("jobs", "kind"), ("conversions", "format")):
+        sub = verbs.add_parser(cmd, help=f"one page of the {cmd} history, newest first; "
+                               "pass next_cursor back as --cursor")
+        for option in ("state", narrow, "host", "prefix", "cursor", "limit"):
+            sub.add_argument(f"--{option}")
+        if cmd == "jobs":
+            sub.add_argument("--input-id", help="needs --kind")
     sub = verbs.add_parser("create", help="create once or recover the ID with the original request and key")
     sub.add_argument("resource", choices=["models", "prompts", "jobs", "conversions"])
     sub.add_argument("--key", required=True)
@@ -141,8 +148,13 @@ def main():
         route, method, body = f"conversions/{a.id}/cancel", "POST", b"{}"
     elif cmd == "conversion":
         route = f"conversions/{a.id}"
-    elif cmd == "conversions":
-        route = "conversions"
+    elif cmd in ("jobs", "conversions"):
+        query = {key: value for key in ("state", "kind", "format", "host", "prefix", "input_id",
+                                        "cursor", "limit")
+                 if (value := getattr(a, key, None)) is not None}
+        route = "jobs" if cmd == "jobs" else "conversions/history"
+        if query:
+            route += f"?{urlencode(query)}"
     elif cmd == "forget-model":
         route, method = f"models/{a.id}", "DELETE"
     elif cmd in ("job", "wait", "progress"):

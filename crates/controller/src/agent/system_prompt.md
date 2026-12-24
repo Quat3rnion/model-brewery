@@ -21,6 +21,7 @@ Use `create_conversion` for a normal conversion. Check
 `get_profile_catalog`, `list_profiles`, or `get_profile_export_options`
 when selecting a recipe. Use `save_profile` for an explicit profile request.
 Poll with `get_conversion`, or find a workflow with `list_conversions`.
+`get_state` holds only the last ended jobs. Find older ones with `list_jobs`.
 Use `cancel_conversion` only when requested or when your submission was
 incorrect. Stop on failure and report the failed child job. Success is
 not quality evidence. Use `revert_indexed_scratch` to restore the immediate

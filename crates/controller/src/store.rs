@@ -18,6 +18,7 @@ use std::{
 pub(crate) mod agent;
 mod crosscoder;
 mod findings;
+pub(crate) mod history;
 mod interventions;
 mod registered_evaluation;
 mod sae;
@@ -176,6 +177,7 @@ impl Store {
              );
              CREATE INDEX IF NOT EXISTS scratch_parent ON scratch_revisions(parent_id, state);",
         )?;
+        history::install(&conn)?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         fail_unreadable_jobs(&conn)?;
         backfill_model_metadata(&mut conn)?;
@@ -1224,10 +1226,6 @@ impl Store {
     pub fn job(&self, id: &str) -> Result<Option<Job>> {
         read_one(&self.conn, "SELECT body FROM jobs WHERE id = ?", id)
     }
-    pub fn jobs(&self) -> Result<Vec<Job>> {
-        read_list(&self.conn, "SELECT body FROM jobs ORDER BY seq", [])
-    }
-
     pub(crate) fn record_import(
         &self,
         job: &Job,

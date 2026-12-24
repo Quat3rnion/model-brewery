@@ -10,12 +10,15 @@ use crate::{
     },
     eligibility, feed, hf_tokens,
     idempotency::{self, Replay, Submission},
-    store::Store,
+    store::{Store, history::Filter},
     suggestions::{self, SuggestError, Suggestions},
 };
 use axum::{
     Extension, Json, Router,
-    extract::{DefaultBodyLimit, Path, Query, Request, State, rejection::JsonRejection},
+    extract::{
+        DefaultBodyLimit, Path, Query, Request, State,
+        rejection::{JsonRejection, QueryRejection},
+    },
     http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response, Sse, sse::KeepAlive},
@@ -28,7 +31,7 @@ use brewery_worker::{
 use serde_json::{Value, json, value::RawValue};
 use std::{collections::BTreeMap, net::SocketAddr, os::fd::AsRawFd, path::PathBuf, sync::Arc};
 use tower::ServiceExt;
-use tower_http::services::ServeFile;
+use tower_http::{CompressionLevel, compression::CompressionLayer, services::ServeFile};
 
 type Shared = Arc<App>;
 type Result<T> = std::result::Result<T, ApiError>;
@@ -84,7 +87,7 @@ pub fn router(app: Shared, listen: SocketAddr, dist: PathBuf) -> Router {
         .route("/models/{id}", delete(delete_model))
         .route("/prompts", post(add_prompt))
         .route("/prompts/{id}", delete(delete_prompt).put(update_prompt))
-        .route("/jobs", post(add_job))
+        .route("/jobs", get(list_jobs).post(add_job))
         .route("/jobs/{id}", get(job))
         .route("/jobs/{id}/trace", get(trace_manifest))
         .route("/jobs/{id}/sensitivity", get(crate::sensitivity::get))
@@ -100,6 +103,7 @@ pub fn router(app: Shared, listen: SocketAddr, dist: PathBuf) -> Router {
         .route("/jobs/{id}/cancel", post(cancel))
         .route("/state/capabilities", get(crate::mcp::capabilities))
         .route("/conversions", get(list_conversions).post(add_conversion))
+        .route("/conversions/history", get(conversion_history))
         .route("/conversions/{id}", get(get_conversion))
         .route("/conversions/{id}/cancel", post(cancel_conversion))
         .route(
@@ -160,9 +164,13 @@ pub fn router(app: Shared, listen: SocketAddr, dist: PathBuf) -> Router {
     let agent = crate::agent::router(app.clone(), mcp.clone()).layer(
         middleware::from_fn_with_state(app, crate::release_activation::admission),
     );
+    // Replies can be large and repeat. The default predicate leaves event
+    // streams and tiny bodies alone. The in-process MCP calls use `api`, so
+    // they are not compressed.
+    let gzip = CompressionLayer::new().quality(CompressionLevel::Fastest);
     Router::new()
-        .nest("/api", api.merge(agent))
-        .merge(crate::mcp::router(mcp))
+        .nest("/api", api.merge(agent).layer(gzip.clone()))
+        .merge(crate::mcp::router(mcp).layer(gzip))
         .fallback(move |req| static_asset(dist.clone(), req))
         .layer(middleware::from_fn_with_state(listen, guard))
 }
@@ -353,8 +361,17 @@ async fn state(State(app): State<Shared>) -> Result<Json<Value>> {
         host.refresh_capability_reasons();
     }
     let mut models = store.models().map_err(ApiError::storage)?;
-    let jobs = store.jobs().map_err(ApiError::storage)?;
-    app.model_availability.refresh(&hosts, &jobs, &mut models);
+    let jobs = store.snapshot_jobs().map_err(ApiError::storage)?;
+    let producers = store
+        .producers(
+            &models
+                .iter()
+                .filter_map(|model| model.job_id.as_deref())
+                .collect::<Vec<_>>(),
+        )
+        .map_err(ApiError::storage)?;
+    app.model_availability
+        .refresh(&hosts, &producers, &mut models);
     let capabilities: BTreeMap<_, _> = KINDS
         .iter()
         .map(|&kind| (kind, hosts.iter().any(|host| host.capabilities[kind])))
@@ -364,6 +381,7 @@ async fn state(State(app): State<Shared>) -> Result<Json<Value>> {
         "models": models,
         "prompts": store.prompts().map_err(ApiError::storage)?,
         "jobs": jobs,
+        "ended_jobs_total": store.ended_jobs().map_err(ApiError::storage)?,
         "capabilities": capabilities,
         "eligibility": eligibility::snapshot(&hosts),
         "event_cursor": store.feed_cursor().map_err(ApiError::storage)?,
@@ -1691,7 +1709,129 @@ fn admit_conversion(
 
 async fn list_conversions(State(app): State<Shared>) -> Result<Json<Vec<Conversion>>> {
     let store = app.store.lock().map_err(ApiError::storage)?;
-    Ok(Json(store.conversions().map_err(ApiError::storage)?))
+    Ok(Json(
+        store.snapshot_conversions().map_err(ApiError::storage)?,
+    ))
+}
+
+const PAGE_DEFAULT: usize = 50;
+const PAGE_MAX: usize = 200;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JobQuery {
+    state: Option<String>,
+    kind: Option<String>,
+    host: Option<String>,
+    prefix: Option<String>,
+    input_id: Option<String>,
+    limit: Option<usize>,
+    cursor: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConversionQuery {
+    state: Option<String>,
+    format: Option<String>,
+    host: Option<String>,
+    prefix: Option<String>,
+    limit: Option<usize>,
+    cursor: Option<String>,
+}
+
+fn history_filter<'a>(
+    state: Option<&'a str>,
+    prefix: Option<&'a str>,
+    limit: Option<usize>,
+    cursor: Option<&str>,
+) -> Result<Filter<'a>> {
+    if state.is_some_and(|state| {
+        !matches!(
+            state,
+            "queued" | "running" | "succeeded" | "failed" | "cancelled" | "active" | "ended"
+        )
+    }) {
+        return Err(ApiError::bad("unknown state filter"));
+    }
+    if prefix.is_some_and(|prefix| {
+        !(1..=64).contains(&prefix.len())
+            || !prefix
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    }) {
+        return Err(ApiError::bad(
+            "prefix must be 1 to 64 letters, digits or hyphens",
+        ));
+    }
+    let limit = limit.unwrap_or(PAGE_DEFAULT);
+    if !(1..=PAGE_MAX).contains(&limit) {
+        return Err(ApiError::bad("limit must be from 1 to 200"));
+    }
+    let cursor = cursor
+        .map(|cursor| {
+            cursor
+                .parse::<i64>()
+                .ok()
+                .filter(|cursor| *cursor >= 0)
+                .ok_or_else(|| ApiError::bad("cursor must come from next_cursor"))
+        })
+        .transpose()?;
+    Ok(Filter {
+        state,
+        prefix,
+        limit,
+        cursor,
+        ..Filter::default()
+    })
+}
+
+async fn list_jobs(
+    State(app): State<Shared>,
+    query: std::result::Result<Query<JobQuery>, QueryRejection>,
+) -> Result<Json<Value>> {
+    let Query(query) = query.map_err(|error| ApiError::bad(error.body_text()))?;
+    if query.input_id.is_some() && query.kind.is_none() {
+        return Err(ApiError::bad("input_id needs a kind filter"));
+    }
+    let mut filter = history_filter(
+        query.state.as_deref(),
+        query.prefix.as_deref(),
+        query.limit,
+        query.cursor.as_deref(),
+    )?;
+    filter.kind = query.kind.as_deref();
+    filter.host = query.host.as_deref();
+    filter.input_id = query.input_id.as_deref();
+    let store = app.store.lock().map_err(ApiError::storage)?;
+    let page = store.job_page(&filter).map_err(ApiError::storage)?;
+    Ok(Json(json!({
+        "jobs": page.rows,
+        "next_cursor": page.next_cursor.map(|cursor| cursor.to_string()),
+        "ended_jobs_total": store.ended_jobs().map_err(ApiError::storage)?,
+    })))
+}
+
+async fn conversion_history(
+    State(app): State<Shared>,
+    query: std::result::Result<Query<ConversionQuery>, QueryRejection>,
+) -> Result<Json<Value>> {
+    let Query(query) = query.map_err(|error| ApiError::bad(error.body_text()))?;
+    let mut filter = history_filter(
+        query.state.as_deref(),
+        query.prefix.as_deref(),
+        query.limit,
+        query.cursor.as_deref(),
+    )?;
+    filter.kind = query.format.as_deref();
+    filter.host = query.host.as_deref();
+    let store = app.store.lock().map_err(ApiError::storage)?;
+    let page = store.conversion_page(&filter).map_err(ApiError::storage)?;
+    Ok(Json(json!({
+        "conversions": page.rows,
+        "next_cursor": page.next_cursor.map(|cursor| cursor.to_string()),
+        "ended_conversions_total": store.ended_conversions().map_err(ApiError::storage)?,
+    })))
 }
 
 async fn get_conversion(

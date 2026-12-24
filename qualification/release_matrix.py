@@ -99,7 +99,12 @@ def main(argv=None):
             _, state = get(opener, f"{args.controller}/api/state")
             if not isinstance(state.get("jobs"), list):
                 raise ValueError("controller state has no jobs list")
-            print(f"No job IDs selected ({len(state['jobs'])} jobs in controller).", file=sys.stderr)
+            # The state holds only the last ended jobs; an older controller holds all.
+            total = len(state["jobs"])
+            if "ended_jobs_total" in state:
+                total = state["ended_jobs_total"] + sum(
+                    job.get("state") in ("queued", "running") for job in state["jobs"])
+            print(f"No job IDs selected ({total} jobs in controller).", file=sys.stderr)
         else:
             snapshot = Path(tempfile.mkdtemp(prefix="snapshot-", dir=args.exports.resolve()))
             print(f"Controller exports from {args.controller}: {snapshot}", file=sys.stderr)

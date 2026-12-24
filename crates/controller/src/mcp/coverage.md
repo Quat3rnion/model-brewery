@@ -120,7 +120,9 @@
 | `saveProfile` | `save_profile` |
 | `checkConversionEligibility` | `check_conversion_eligibility` |
 | `createConversion` | `create_conversion` |
-| `listConversions` | `list_conversions` |
+| `listConversions` | Excluded: bounded list for the workbench; `list_conversions` reads the whole history. |
+| `listConversionHistory` | `list_conversions` |
+| `listJobs` | `list_jobs` |
 | `getConversion` | `get_conversion` |
 | `cancelConversion` | `cancel_conversion` |
 | `getReleaseActivation` | `get_release_activation` |

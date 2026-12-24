@@ -1,7 +1,7 @@
 use crate::{
     backend_hf,
     dispatch::Dispatcher,
-    domain::{Host, Job, Model},
+    domain::{Host, Model},
     infra_hosts, local_edit, remote_edit,
     suggestions::read_only_dispatch,
 };
@@ -131,12 +131,19 @@ enum Editor {
     Remote(uuid::Uuid),
 }
 
+/// What chooses the executor, from the job that made a model.
+pub(crate) struct Producer {
+    pub local_edit: bool,
+    pub remote_editor: Option<uuid::Uuid>,
+    pub weight_apply: bool,
+}
+
 impl Executor {
-    fn for_model(host: &Host, model: &Model, producer: Option<&Job>) -> Self {
+    fn for_model(host: &Host, model: &Model, producer: Option<&Producer>) -> Self {
         if model.host == backend_hf::ID {
             return Self::Backend {
                 editor: model.kind == "weight-calibration"
-                    || producer.is_some_and(|job| job.kind == "weight_apply"),
+                    || producer.is_some_and(|job| job.weight_apply),
             };
         }
         if let Some(job) = producer {
@@ -182,9 +189,13 @@ impl ModelAvailability {
         }
     }
 
-    pub fn refresh(self: &Arc<Self>, hosts: &[Host], jobs: &[Job], models: &mut [Model]) {
+    pub fn refresh(
+        self: &Arc<Self>,
+        hosts: &[Host],
+        producers: &HashMap<String, Producer>,
+        models: &mut [Model],
+    ) {
         let hosts: HashMap<_, _> = hosts.iter().map(|host| (host.id.as_str(), host)).collect();
-        let jobs: HashMap<_, _> = jobs.iter().map(|job| (job.id.as_str(), job)).collect();
         let now = Instant::now();
         let mut cache = self.cache.lock().expect("model state cache");
         let mut registered = HashSet::new();
@@ -195,7 +206,7 @@ impl ModelAvailability {
                 model.reason = Some("The owning worker is not configured or is disabled.".into());
                 continue;
             };
-            let producer = model.job_id.as_deref().and_then(|id| jobs.get(id).copied());
+            let producer = model.job_id.as_deref().and_then(|id| producers.get(id));
             let probe = Probe {
                 executor: Executor::for_model(host, model, producer),
                 generation: host.provision_binding.clone(),

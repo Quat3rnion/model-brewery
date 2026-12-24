@@ -481,7 +481,10 @@ fn mcp_conversion_lists_reads_and_cancels_one_workflow() {
         assert_eq!(reply["result"]["isError"], false, "{name}: {reply}");
         reply["result"]["structuredContent"].clone()
     };
-    assert_eq!(ok("list_conversions", json!({})), json!({"conversions":[]}));
+    assert_eq!(
+        ok("list_conversions", json!({})),
+        json!({"conversions":[],"next_cursor":null,"ended_conversions_total":0})
+    );
     let source = t.register("alpha", "gguf", "/models/source.gguf");
     let created = t.json(
         "POST",
@@ -953,11 +956,12 @@ fn mcp_capabilities_do_not_read_the_job_history() {
     let mut app = Fixture::new();
     app.launch();
     let before = call(&app, "get_state", json!({"capabilities_only":true}));
-    // A row that cannot decode fails each read of the job list.
+    // A list skips a row that does not decode, but a body that is not text
+    // fails each read of the job list.
     rusqlite::Connection::open(app.path("state/controller.db"))
         .unwrap()
         .execute(
-            "INSERT INTO jobs(id,state,body,envelope) VALUES ('unreadable','succeeded','x','x')",
+            "INSERT INTO jobs(id,state,body,envelope) VALUES ('unreadable','succeeded',x'00','x')",
             [],
         )
         .unwrap();

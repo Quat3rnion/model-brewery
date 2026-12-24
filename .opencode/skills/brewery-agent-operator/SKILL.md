@@ -25,6 +25,10 @@ Finish each step before the next.
    returns `409` with the reason. Stop and report; do not work around it.
 2. **Snapshot.** In the `state` output, save `event_cursor` with the models,
    prompts, and jobs you read. Everything after the snapshot arrives as events.
+   `jobs` holds only the active jobs and the 200 ended jobs that finished
+   last (`ended_jobs_total` counts all of them). Find older jobs with
+   `tools/brewery-agent jobs` (`--state`, `--kind`, `--host`, `--prefix`,
+   `--input-id` with `--kind`, `--cursor`, `--limit`), or MCP `list_jobs`.
 3. **Suggest paths.** `tools/brewery-agent paths HOST /abs/prefix/`. The worker
    lists existing files and directories only inside its configured
    suggestion roots (at most 32 items; `truncated` tells if more exist; an
@@ -137,7 +141,8 @@ a requested custom profile.
 4. Poll. `tools/brewery-agent conversion ID` shows `state` (`running`,
    `succeeded`, `failed`, `cancelled`), `stage`, `job_ids`, `error`, and
    `artifact_model_id`. `running` includes a queued child job.
-   `tools/brewery-agent conversions` lists all workflows. Read each stage with
+   `tools/brewery-agent conversions` returns one page of all workflows, newest
+   first; pass `next_cursor` back as `--cursor`. Read each stage with
    `job` or `progress` and its ID from `job_ids`. The workflow adds no event
    kind; the child jobs emit the normal job events.
 5. Stop on failure. The first failed or cancelled child ends the workflow and
