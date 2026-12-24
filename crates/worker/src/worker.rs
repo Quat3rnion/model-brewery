@@ -3790,6 +3790,7 @@ impl Worker {
             | Rpc::DirectionModel(_)
             | Rpc::OfflineInferenceProbe { .. }
             | Rpc::QsaProbe
+            | Rpc::Protocol
             | Rpc::DescribeProgress { .. }
             | Rpc::StageProgress { .. } => unreachable!(),
         }
@@ -3896,6 +3897,7 @@ fn main() {
                     "JSON exceeds limit"
                 );
                 let value = match request {
+                    Rpc::Protocol => json!({"protocol": PROTOCOL}),
                     Rpc::OfflineInferenceProbe { kind, timeout_secs } => {
                         offline_inference_probe(&kind, timeout_secs)?
                     }

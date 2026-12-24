@@ -6,7 +6,7 @@ use crate::{App, store::Store, web::ApiError};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, State, rejection::JsonRejection},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     routing::{get, post, put},
 };
 use serde::Deserialize;
@@ -109,6 +109,32 @@ fn ssh_body<T: serde::de::DeserializeOwned>(payload: Payload, message: &'static 
         return Err(invalid(StatusCode::UNPROCESSABLE_ENTITY));
     }
     serde_json::from_str(raw.get()).map_err(|_| invalid(StatusCode::UNPROCESSABLE_ENTITY))
+}
+
+/// The revision that the operator saw: `If-Match: "3"`, or the older JSON body.
+fn removal_revision(
+    headers: &HeaderMap,
+    payload: std::result::Result<Option<Json<Box<RawValue>>>, JsonRejection>,
+) -> Result<u64> {
+    let invalid = || ApiError::bad("invalid If-Match revision");
+    let matched = match crate::web::single(headers, "if-match").map_err(|()| invalid())? {
+        Some(tag) => Some(
+            tag.trim_matches('"')
+                .parse::<u64>()
+                .map_err(|_| invalid())?,
+        ),
+        None => None,
+    };
+    let sent = payload
+        .transpose()
+        .map(|payload| body::<Revision>(payload).map(|body| body.revision))
+        .transpose()?;
+    match (matched, sent) {
+        (Some(matched), Some(sent)) if matched != sent => Err(invalid()),
+        (matched, sent) => matched
+            .or(sent)
+            .ok_or_else(|| ApiError::bad("send the revision in If-Match")),
+    }
 }
 
 async fn discover_key(State(app): State<Shared>, payload: Payload) -> Result<Json<Value>> {
@@ -314,9 +340,10 @@ async fn update(
 async fn remove(
     State(app): State<Shared>,
     Path(id): Path<String>,
-    payload: Payload,
+    headers: HeaderMap,
+    payload: std::result::Result<Option<Json<Box<RawValue>>>, JsonRejection>,
 ) -> Result<StatusCode> {
-    let Revision { revision } = body(payload)?;
+    let revision = removal_revision(&headers, payload)?;
     let ssh = &app.ssh_hosts;
     let _change = ssh.mutate()?;
     let store = app.store.lock().map_err(ApiError::storage)?;

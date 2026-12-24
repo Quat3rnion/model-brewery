@@ -357,12 +357,22 @@ fn definition_edits_are_local_durable_and_revision_guarded() {
     app.launch();
     assert_eq!(app.json("GET", ROUTE, None, 200)["hosts"][0], row);
     app.json("DELETE", &resource, Some(json!({"revision":999})), 409);
-    app.json(
-        "DELETE",
-        &resource,
-        Some(json!({"revision":row["revision"]})),
-        204,
-    );
+    // A client or proxy can drop the body of a DELETE: If-Match names the
+    // revision then. Neither form may be missing or disagree.
+    for (body, headers, status) in [
+        (None, "", 400),
+        (None, "If-Match: \"999\"\r\n", 409),
+        (
+            Some(json!({"revision":row["revision"]})),
+            "If-Match: \"999\"\r\n",
+            400,
+        ),
+    ] {
+        let (answer, reply) = app.request("DELETE", &resource, body, headers);
+        assert_eq!(answer, status, "{reply}");
+    }
+    let tag = format!("If-Match: \"{}\"\r\n", row["revision"]);
+    assert_eq!(app.request("DELETE", &resource, None, &tag).0, 204);
     assert_eq!(app.json("GET", ROUTE, None, 200)["hosts"], json!([]));
 }
 

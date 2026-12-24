@@ -1,15 +1,23 @@
 // Synthetic controller records. Use the wire shape, not data from a live host.
+import { readFileSync } from 'node:fs';
+
 const time = Date.UTC(2026, 0, 1);
 const sha = 'a'.repeat(64);
 export const catalog = new URL('../../../../crates/controller/src/profile_catalog.json', import.meta.url);
 export const ggufCatalog = new URL('../../../../crates/controller/src/gguf_catalog.json', import.meta.url);
 
-const kinds = [
+const offered = [
   'baseline', 'benchmark', 'cache_cleanup', 'compare', 'convert', 'evaluate', 'exl3_layer',
   'generate', 'hf_download', 'inspect', 'plan', 'transfer', 'transfer_preview', 'verify',
   'weight_apply', 'weight_inspect', 'weight_propose', 'weight_tune', 'gguf_output',
   'gguf_hf_output', 'gguf_safetensors_output', 'gguf_rocmfpx_output',
 ];
+
+// The host map names every job kind and each extra capability, as on the wire.
+const { components } = JSON.parse(readFileSync(new URL('../../../../api/openapi.json', import.meta.url), 'utf8'));
+const jobKinds = components.schemas.JobKind.enum;
+const kinds = [...jobKinds, ...components.schemas.HostCapabilityMap.propertyNames.anyOf[1].enum];
+const offByDefault = new Set(['hf_download', ...kinds.filter((kind) => !offered.includes(kind))]);
 const capabilities = (allowed) => Object.fromEntries(kinds.map((kind) => [kind, allowed.includes(kind)]));
 const stages = ['inspect', 'plan', 'convert', 'verify'];
 const simple = ['compare', 'generate', 'baseline', 'evaluate', 'benchmark', 'transfer', 'transfer_preview'];
@@ -67,7 +75,7 @@ const workers = [
     id: 'worker-a', name: 'Worker A', quantization_pool: true, quantization_backends: { ht: ['cpu'] },
     baseline_sources: [{ id: 'fixture-baseline', label: 'Fixture baseline' }],
     benchmark_targets: [target], benchmarks: [suite],
-    capabilities: capabilities(kinds.filter((k) => k !== 'hf_download')),
+    capabilities: capabilities(kinds.filter((k) => !offByDefault.has(k))),
   },
   {
     id: 'worker-b', name: 'Worker B', quantization_pool: false,
@@ -75,7 +83,7 @@ const workers = [
     capabilities: capabilities(['transfer', 'transfer_preview', 'cache_cleanup']),
   },
 ].map((host) => ({
-  ...host, scheduling_paused: false,
+  quantization_backends: {}, ...host, scheduling_paused: false,
   reasons: Object.fromEntries(kinds.filter((kind) => !host.capabilities[kind]).map((kind) => [kind, `${kind} is not configured on this worker.`])),
 }));
 
@@ -89,7 +97,7 @@ const models = [
 export function job(id, kind, fields = {}) {
   return {
     id, kind, host: 'worker-a', input_ids: [], options: {}, state: 'queued',
-    cancel_requested: false, has_result: false, progress: null, pool_slot: null,
+    cancel_requested: false, has_result: false, progress: '', pool_slot: false,
     created_at: time, updated_at: time, ...fields,
   };
 }
@@ -113,8 +121,8 @@ export function oldJobs(count, fields = () => ({})) {
 
 const activeJobs = [
   detail(job('running-job', 'inspect', {
-    input_ids: ['source-a'], state: 'running', progress: 0.5, started_at: time,
-    progress_detail: { phase: 'Scanning tensors', done: 50, total: 100, unit: 'tensors' },
+    input_ids: ['source-a'], state: 'running', progress: 'Scanning tensors', started_at: time,
+    progress_detail: { phase: 'scanning_tensors', completed: 50, total: 100, unit: 'items', updated_at_ms: time },
   })),
   detail(job('queued-job', 'verify', { input_ids: ['bundle-a'] })),
   detail(job('cancelling-job', 'transfer', {
@@ -181,7 +189,7 @@ const conversionJobs = [
 
 export function conversion(id, fields = {}) {
   return {
-    id, format: 'hgn', host: 'worker-a', state: 'running', stage: 'inspect', job_ids: {},
+    id, host: 'worker-a', state: 'running', stage: 'inspect', job_ids: {},
     input_ids: ['source-a'], options: { profile: 'v2' }, cancel_requested: false,
     created_at: time, updated_at: time, ...fields,
   };
@@ -198,8 +206,10 @@ const runs = [
 const revision = { created_at: time, overrides: {} };
 function savedProfiles(catalogSha) {
   return [
-    { ...revision, format: 'hgn', name: 'Fixture HGN profile', revision: sha, catalog_sha256: catalogSha, base: 'v2' },
-    { ...revision, format: 'gguf', name: 'Fixture GGUF profile', revision: 'b'.repeat(64), preset: 'Q8_0' },
+    { ...revision, format: 'hgn', name: 'Fixture HGN profile', revision: sha, catalog_sha256: catalogSha, base: 'v2',
+      size: { base_bytes: 2048, predicted_bytes: 2048, delta_bytes: 0 }, architecture: 'qwen4' },
+    { ...revision, format: 'gguf', name: 'Fixture GGUF profile', revision: 'b'.repeat(64), preset: 'Q8_0',
+      encoder_revision: 'fixture-encoder', requires_imatrix: false },
   ];
 }
 
@@ -216,7 +226,10 @@ function settings(hosts) {
     }));
     const reason = readiness.evaluate.reason;
     return {
-      id, name, managed: true, management: { available: true },
+      id, name, managed: true, management: {
+        href: `#/settings/infrastructure?host=${id}`, available: true,
+        state_url: '/api/admin/state', action_url: '/api/admin/actions', actions: [],
+      },
       evaluation: { status: 'managed', ...(reason ? { reason: reason.text, reason_detail: reason } : {}) },
       ready: Object.values(readiness).some((row) => row.ready), readiness,
       revision: 1, approved_ports: [8081], evaluation_allowed: capabilities.evaluate,
@@ -254,6 +267,7 @@ export function scenario(name, catalogSha) {
     case 'settings-blocked':
       data = { ...base, hosts: [workers[0], {
         ...workers[1], scheduling_paused: true, capabilities: capabilities(['benchmark']),
+        reasons: Object.fromEntries(kinds.filter((kind) => kind !== 'benchmark').map((kind) => [kind, `${kind} is not configured on this worker.`])),
         capability_reasons: {
           evaluate: policyReason('worker-b', 'Allow evaluation in the worker policy.'),
         },
@@ -275,7 +289,7 @@ export function scenario(name, catalogSha) {
   return structuredClone({
     jobs: [], conversions: [], profiles: [], eventCursor: 10,
     settings: settings(data.hosts),
-    capabilities: capabilities(kinds.filter((kind) => data.hosts.some((host) => host.capabilities[kind]))),
+    capabilities: Object.fromEntries(jobKinds.map((kind) => [kind, data.hosts.some((host) => host.capabilities[kind])])),
     ...data,
     hosts,
     eligibility: eligibility(hosts, name === 'capabilities-off'),

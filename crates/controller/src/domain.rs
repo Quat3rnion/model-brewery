@@ -513,6 +513,12 @@ impl Host {
     }
 }
 
+/// Static routes under `/api/settings/` take these names. A host with one of
+/// them could never save its settings.
+pub(crate) fn reserved_host_id(id: &str) -> bool {
+    matches!(id, "hf-tokens" | "agent-provider")
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Reason {
     pub text: String,
@@ -736,6 +742,7 @@ impl Host {
     pub fn from_config(id: &str, config: &Value) -> Result<Self, String> {
         if !valid_token(id)
             || id == "auto"
+            || reserved_host_id(id)
             || id.contains(':')
             || !id.as_bytes()[0].is_ascii_alphanumeric()
             || !config.is_object()

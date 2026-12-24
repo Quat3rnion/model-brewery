@@ -38,7 +38,7 @@ fn seed(app: &Fixture) {
         let job = seeded_id("aaaaaaaa", index);
         let body = json!({
             "id":id, "host":"alpha", "state":"succeeded", "stage":"verify",
-            "job_ids":{"verify":job}, "input_ids":["model-0"], "options":{},
+            "job_ids":{"inspect":job,"verify":job}, "input_ids":["model-0"], "options":{},
             "cancel_requested":false, "created_at":index, "updated_at":index,
         });
         tx.execute(

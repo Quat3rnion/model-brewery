@@ -154,9 +154,10 @@ pub(crate) async fn admission(
         && receipt.state.guards_writes()
         && !(receipt.state == Phase::Draining && is_cancel(&req))
     {
-        return Err(ApiError(
+        return Ok(crate::web::envelope(
             StatusCode::SERVICE_UNAVAILABLE,
-            "Controller is draining for release activation; check /api/releases/activation.".into(),
+            "release_draining",
+            "Controller is draining for release activation; check /api/releases/activation.",
         ));
     }
     let lease = MutationLease {

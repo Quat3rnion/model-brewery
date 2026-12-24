@@ -672,6 +672,8 @@ fn run() -> Wire<Value> {
             config(dest)?.rpc(dest, Rpc::HfToken(request))
         }
         [action, dest] if action == "qsa-probe" => config(dest)?.rpc(dest, Rpc::QsaProbe),
+        // The controller names the job that it is about to start.
+        [action, dest, _] if action == "protocol" => config(dest)?.rpc(dest, Rpc::Protocol),
         [action, dest, kind] if action == "offline-inference-probe" => {
             config(dest)?.rpc(dest, Rpc::OfflineInferenceProbe { kind: kind.clone(), timeout_secs: None })
         }

@@ -9,6 +9,14 @@ import time
 from pathlib import Path
 
 root = Path(__file__).parent
+if sys.argv[1] == "protocol":
+    # An older worker does not know the request.
+    if (root / "old-worker").exists():
+        print(json.dumps({"error":"alpha: unknown variant `protocol`, expected one of `status` or `start`"}))
+        sys.exit(2)
+    print(json.dumps({"protocol": 2}))
+    sys.exit(0)
+
 if sys.argv[1] == "hf-token":
     if json.load(sys.stdin)["action"] == "slot":
         print(json.dumps("a" * 64))
@@ -217,6 +225,9 @@ if action == "trace-read":
         assert query == {"view": "tensor", "prompt": 0, "layer": 0,
                          "role": "l_out", "start": 0, "end": 1}
         out({"status": "ok", "data": {"rows": [{"data_base64": "AACAPw=="}]}})
+elif action == "status" and (root / "unreadable-status").exists():
+    # A state that this controller does not know.
+    print(json.dumps({"state":"paused","progress":"paused"}))
 elif action == "status":
     with (root / f"{job_id}.status-calls").open("a") as calls:
         print(time.time(), file=calls)

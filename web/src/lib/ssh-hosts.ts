@@ -38,6 +38,8 @@ async function request(url: string, method = 'GET', body?: unknown): Promise<unk
   const r = await fetch(url,{method,mode:'same-origin',referrerPolicy:'same-origin',credentials:'same-origin',redirect:'error',cache:'no-store',
     headers:body ? {'Content-Type':'application/json'} : undefined,body:body ? JSON.stringify(body) : undefined});
   if (!r.ok) {
+    const sent = await r.json().then((value) => value?.error, () => undefined);
+    const server = typeof sent === 'string' ? sent : '';
     if (body && typeof body === 'object' && 'identity_file' in body && typeof body.identity_file === 'string' && [400,422].includes(r.status))
       throw new Error(`HTTP ${r.status}: Check the host fields and login identity. Select a listed key or enter the absolute path to a private key the controller can read.`);
     if (url === '/api/admin/ssh-host-key') {
@@ -49,7 +51,7 @@ async function request(url: string, method = 'GET', body?: unknown): Promise<unk
       if (issue[r.status]) throw new Error(`HTTP ${r.status}: ${issue[r.status]}`);
     }
     const reason: Record<number,string> = {400:'Check the host fields.',401:'Sign in to Settings.',403:'Check your Settings access.',409:'The host changed, is busy, or cannot perform this action. Refresh and review it again.',502:'The SSH helper refused the action. Check the address, account and trusted fingerprint.',503:'The SSH helper is unavailable.'};
-    throw new Error(`HTTP ${r.status}: ${reason[r.status] ?? 'Refresh the host list and check the controller configuration.'}`);
+    throw new Error(`HTTP ${r.status}: ${server || (reason[r.status] ?? 'Refresh the host list and check the controller configuration.')}`);
   }
   return r.status === 204 ? null : await r.json();
 }

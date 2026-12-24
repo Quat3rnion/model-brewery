@@ -397,7 +397,7 @@ fn accepts_only_a_passing_runtime_record_for_the_selected_artifact() {
         "INSERT INTO conversions(id,state,current_job,body) VALUES (?1,'succeeded',?2,?3)",
         ("fixture-conversion", job_id, json!({
             "id":"fixture-conversion","host":"beta","state":"succeeded","stage":"runtime","quality_status":"passed",
-            "job_ids":{"convert":producer,"runtime":job_id},"input_ids":[],"options":{},"cancel_requested":false,
+            "job_ids":{"inspect":producer,"convert":producer,"runtime":job_id},"input_ids":[],"options":{},"cancel_requested":false,
             "created_at":1,"updated_at":1,"artifact_model_id":model
         }).to_string()),
     ).unwrap();
@@ -562,7 +562,7 @@ fn same_hash_private_ggufs_cannot_share_runtime_evidence() {
             ),
         )
         .unwrap();
-        let mut jobs = json!({"convert":producer,"verify":verified});
+        let mut jobs = json!({"inspect":producer,"convert":producer,"verify":verified});
         let (state, stage, quality, current) = if let Some(ratio) = ratio {
             let runtime = format!("{label}-runtime");
             let options = json!({

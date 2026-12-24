@@ -3,6 +3,7 @@ use crate::{
     domain::{Model, NewModel},
     web::ApiError,
 };
+use axum::response::{IntoResponse, Response};
 use axum::{
     Json,
     extract::{State, rejection::JsonRejection},
@@ -59,7 +60,7 @@ pub fn is_managed(root: Option<&Path>, model: &Model) -> bool {
 pub async fn register(
     State(app): State<Arc<App>>,
     payload: Result<Json<Box<RawValue>>, JsonRejection>,
-) -> Result<(StatusCode, Json<Model>), ApiError> {
+) -> Result<Response, ApiError> {
     let bad = || ApiError::bad("invalid calibration batch");
     let Json(raw) =
         payload.map_err(|err| ApiError(err.status(), "invalid calibration request".into()))?;
@@ -113,9 +114,10 @@ pub async fn register(
         .iter()
         .any(|m| m.host == backend_hf::ID && m.path == model.path)
     {
-        return Err(ApiError(
+        return Ok(crate::web::envelope(
             StatusCode::CONFLICT,
-            "this calibration batch is already registered".into(),
+            "calibration_registered",
+            "this calibration batch is already registered",
         ));
     }
     // The limit counts registered batches. A removed batch frees its place.
@@ -132,7 +134,7 @@ pub async fn register(
     }
     publish(root, &path, &bytes).map_err(ApiError::storage)?;
     store.add_model(&model, None).map_err(ApiError::storage)?;
-    Ok((StatusCode::CREATED, Json(model)))
+    Ok((StatusCode::CREATED, Json(model)).into_response())
 }
 
 fn publish(root: &Path, path: &Path, bytes: &[u8]) -> Result<(), crate::Error> {

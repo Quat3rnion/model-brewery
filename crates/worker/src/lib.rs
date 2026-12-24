@@ -324,6 +324,8 @@ pub struct Bundle {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Rpc {
+    /// Report [`PROTOCOL`]. A worker that does not know it is older than it.
+    Protocol,
     QsaProbe,
     HfToken(hf_download::TokenRequest),
     OfflineInferenceProbe {

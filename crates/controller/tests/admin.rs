@@ -1,3 +1,6 @@
+#[path = "support/contract.rs"]
+mod contract;
+
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -137,7 +140,9 @@ impl Test {
             .unwrap();
         write!(stream,"{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: {media_type}\r\nContent-Length: {}\r\n{headers}\r\n{body}",self.addr,body.len()).unwrap();
         let mut raw = String::new();
-        stream.read_to_string(&mut raw).unwrap();
+        contract::Checked::new(stream, method, path)
+            .read_to_string(&mut raw)
+            .unwrap();
         let (head, body) = raw.split_once("\r\n\r\n").unwrap();
         (
             head.split_whitespace().nth(1).unwrap().parse().unwrap(),

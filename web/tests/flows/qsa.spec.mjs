@@ -24,6 +24,8 @@ test('train on the teacher worker and inspect the resulting component', async ({
   const teacher = data.models.find(m => m.id === 'source-a');
   teacher.sha256 = 'a'.repeat(64);
   const host = data.hosts.find(h => h.id === teacher.host);
+  // An older controller does not name this capability at all.
+  for (const map of [host.capabilities, host.reasons, host.capability_reasons]) delete map.qsa_train;
   // Selecting an indexer must also work on an installation without a converter.
   if (info.project.name.endsWith('dark')) data.eligibility.global.managed_conversion = { eligible:false, reasons:[] };
   for (const id of ['train', 'eval', 'foreign']) data.models.push({

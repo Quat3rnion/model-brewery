@@ -13,7 +13,7 @@
   import { JobReader } from '../lib/job-reader.svelte';
   import LoadError from '../components/LoadError.svelte';
   import { lastQueue, placeText, queuePlaces } from '../lib/queue';
-  import type { JobEvent } from '../lib/types';
+  import type { JobDetail, JobEvent } from '../lib/types';
 
   let { id }: { id: string } = $props();
 
@@ -29,7 +29,7 @@
   const notFound = $derived(reader.notFound);
 
   const history = $derived(summarizeHistory(detail?.events ?? []));
-  const job = $derived(detail && summary ? { ...detail, ...summary, result: detail.result, events: detail.events } : (detail ?? summary));
+  const job = $derived(detail && summary ? { ...detail, ...summary, result: detail.result, events: detail.events } : ((detail ?? summary) as JobDetail | null | undefined));
   const elapsed = $derived(job ? formatElapsed(job.started_at, job.finished_at) : '');
   const hint = $derived(isTerminal(job?.state) && job?.state !== 'succeeded' ? jobFixHint(job?.error, job?.host, id) : null);
   const hasResult = $derived(!!job?.has_result || (detail?.result !== undefined && detail?.result !== null));
