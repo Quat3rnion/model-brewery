@@ -75,6 +75,9 @@
   <h4>Measured activation patches</h4>
   <p class="small">Pearson r: {typeof result.pearson_r === 'number' ? String(result.pearson_r) : 'undefined'}</p>
   <p class="small">Spearman rho: {typeof result.spearman_rho === 'number' ? String(result.spearman_rho) : 'undefined'}</p>
+  {#if typeof result.pearson_r !== 'number' || typeof result.spearman_rho !== 'number'}
+    <p class="muted small">A correlation needs four or more patched sites, and the values must not all be equal.</p>
+  {/if}
   <p class="muted small">Each patch replaces one corrupt activation with its clean value.
     The measured change is relative to the unpatched corrupt prompt.
     The correlation uses only the sites that were patched.</p>

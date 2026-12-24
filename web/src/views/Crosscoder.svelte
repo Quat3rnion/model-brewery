@@ -19,6 +19,7 @@
     type FeatureClass,
   } from '../lib/crosscoder';
   import Badge from '../components/Badge.svelte';
+  import Confirm from '../components/Confirm.svelte';
   import FeatureScatter from '../components/crosscoder/FeatureScatter.svelte';
   import FeatureTable from '../components/crosscoder/FeatureTable.svelte';
 
@@ -29,6 +30,14 @@
   let report = $state.raw<CrosscoderReport | null>(null);
   let error = $state<string | null>(null);
   let loading = $state(false);
+  /** ID of the report that the operator removed here. */
+  let removedId = $state<string | null>(null);
+  let removedElement: HTMLElement | undefined = $state();
+  async function remove() {
+    const target = id;
+    await api.removeCrosscoder(target);
+    removedId = target;
+  }
   $effect(() => {
     const target = id;
     report = null;
@@ -85,6 +94,8 @@
 
   {#if !valid}
     <p class="note bad small" role="alert">The report ID is not valid. Open a report from a revision in <a href="#/edits">Edits</a> with its 64-character hexadecimal ID.</p>
+  {:else if removedId === id}
+    <p class="note info small" role="status" tabindex="-1" bind:this={removedElement}>You removed crosscoder report <span class="mono">{id.slice(0, 12)}</span> and its weights. Findings keep the values that they recorded.</p>
   {:else if error}
     <p class="note bad small" role="alert">Could not read crosscoder report <span class="mono">{id.slice(0, 12)}</span>: {error}</p>
   {:else if loading || !report}
@@ -117,6 +128,9 @@
           </a>
           {#if r.weights_sha256}<span class="xs muted">SHA-256 <span class="mono" title={r.weights_sha256}>{shortHash(r.weights_sha256)}</span></span>{/if}
         </div>
+        <Confirm trigger="Remove report…" name="Confirm report removal" keep="Keep report" confirm="Remove report" busyLabel="Removing…" boxed action={remove} next={() => removedElement}>
+          Remove this report and its weight file? You cannot get them back. Findings keep the values that they recorded.
+        </Confirm>
       </div>
     </section>
 

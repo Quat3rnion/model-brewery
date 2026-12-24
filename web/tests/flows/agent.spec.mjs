@@ -9,7 +9,7 @@ const SESSIONS = '/api/agent/sessions';
 const SECRET = 'sk-synthetic-provider-key-0001';
 const provider = {
   kind: 'anthropic', base_url: 'https://api.anthropic.com/v1', model: 'claude-fixture',
-  max_tokens: 1024, max_steps: 12, max_session_tokens: 20000, timeout_seconds: 180, request_timeout_seconds: 30,
+  max_tokens: 1024, max_steps: 12, max_session_tokens: 100000, timeout_seconds: 180, request_timeout_seconds: 30,
 };
 
 async function axe(page) {
@@ -223,7 +223,7 @@ test('a session shows its own provider, limits, revisions, jobs, changes and fai
   await controller.open(page, `agent?session=${row.id}`);
   const detail = page.getByRole('region', { name: /^Session [0-9a-f]{8}$/ });
   // The present settings are for the next session.
-  await expect(detail.getByText('4 of 12 requests, 900 of 20000 tokens')).toBeVisible();
+  await expect(detail.getByText('4 of 12 requests, 900 of 100000 tokens')).toBeVisible();
   await expect(detail.getByText('Anthropic, claude-fixture')).toBeVisible();
   await expect(detail.getByRole('heading', { name: 'Revisions this session made' })).toBeVisible();
   await expect(detail.getByText('1 job of this session is still active.', { exact: false })).toBeVisible();

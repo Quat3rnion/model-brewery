@@ -133,6 +133,15 @@ export const api = {
   findings: (signal?: AbortSignal, at?: { cursor?: string; limit?: number }) => page('/api/findings', at, signal),
   finding: (id: string, signal?: AbortSignal) => request<unknown>('GET', `/api/findings/${encodeURIComponent(id)}`, undefined, signal),
   crosscoder: (id: string, signal?: AbortSignal) => request<unknown>('GET', `/api/crosscoders/${encodeURIComponent(id)}`, undefined, signal),
+  /** Removes the report and its weight file. */
+  removeCrosscoder: (id: string) => request<void>('DELETE', `/api/crosscoders/${encodeURIComponent(id)}`),
+  // The list has the latest version of each SAE.
+  saes: (signal?: AbortSignal) => request<unknown>('GET', '/api/saes', undefined, signal),
+  saeVersion: (id: string, version: number, signal?: AbortSignal) =>
+    request<unknown>('GET', `/api/saes/${encodeURIComponent(id)}/versions/${version}`, undefined, signal),
+  /** Removes the weight file of one version. The record stays. */
+  removeSaeWeights: (id: string, version: number) =>
+    request<unknown>('DELETE', `/api/saes/${encodeURIComponent(id)}/versions/${version}`),
   diff: (kind: 'tensors' | 'traces' | 'behavior' | 'token-loss', query: string, signal?: AbortSignal) => request<unknown>('GET', `/api/diff/${kind}?${query}`, undefined, signal),
   // Spectral weight health (X2). The controller answers 202 with the job ID.
   weightSpectra: (body: import('./spectra').SpectraRequest, key: string) =>

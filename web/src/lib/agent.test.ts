@@ -19,7 +19,7 @@ describe('provider settings', () => {
   it('uses the controller defaults', () => {
     expect(DEFAULT_PROVIDER).toEqual({
       kind: 'anthropic', base_url: 'https://api.anthropic.com/v1', model: '',
-      max_tokens: 1024, max_steps: 12, max_session_tokens: 20000, timeout_seconds: 180, request_timeout_seconds: 30,
+      max_tokens: 1024, max_steps: 12, max_session_tokens: 100000, timeout_seconds: 180, request_timeout_seconds: 30,
     });
     expect(defaultBaseUrl('openai')).toBe('https://api.openai.com/v1');
   });

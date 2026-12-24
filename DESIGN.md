@@ -55,7 +55,7 @@ Keep workflow stages and result types distinct. `web/src/components/ConversionRu
 
 Preserve provenance in reports. Keep the host, target, model, job ID, hashes, protocol, and reported metrics near the result when the view provides them. Label endpoint benchmark results, GSM8K scores (including the full pinned split), scratch revisions, and scratch diffs as not release-qualified.
 
-Findings is read-only. Keep each detail route under `#/findings`. Show
+Findings is read-only. Keep each detail route under `#/findings`. An old version links to its newest version and to its replays. Show
 the experiment timeline, artifact links, verdict, and provenance for that
 version. Show the original and replay numbers side by side. Label differences
 in text; a difference does not determine the verdict.
@@ -71,11 +71,23 @@ Only the operator approves a scratch publish request. `web/src/components/trace/
 
 Use the neutral **Measured** badge for a check that has a report and no operator limit. Use **Passed** and **Failed** only for a check that an operator limit decides. `web/src/components/trace/RunChecks.svelte` sets the limits.
 
+Offer only the steps that a scratch format has. `formatSteps` in `web/src/lib/scratch.ts` is the one list. Indexed Hugging Face and HGN revisions stay private, and a note says so. To decline a publish request, the operator discards the revision.
+
+The approval dialog keeps its evidence in a scroll area and its decision in view. On a phone it fills the screen. It stays open and says so when another client changes the revision.
+
+**Agent** shows what the record of the session says: its own provider and limits, the revisions that it made and the jobs that it queued. Mark tool calls that change state and results that failed. Say that queued jobs continue after a cancel.
+
+Prompts have numbers from 1 in each view. The controller counts from 0.
+
 Name the revisions, traces or job beside each comparison. Drop a reply when the selection changed after the request.
 
 ## Accessibility and responsive layout
 
 Keep a skip link and focus the main landmark when an operator activates it. After a route change, `web/src/App.svelte` moves focus to the view heading. Keep one page `h1` in each view.
+
+Keep a clock or a poll time out of live regions. Announce only a change that the operator needs, such as a new revision or the end of a session.
+
+In a list with a detail panel, use `DetailFocus` from `web/src/lib/detail.svelte.ts`. In one column, a selection moves focus to the panel heading. A button that starts a read uses `aria-disabled` while it works, so that it keeps focus.
 
 Use semantic links, buttons, forms, labels, and fieldsets. Connect hints to controls with `aria-describedby`. Use `aria-invalid` for invalid fields. Keep the global `:focus-visible` outline and reduced-motion rule in `web/src/app.css`.
 
@@ -92,6 +104,8 @@ Convert uses the four-stage host decisions from `/api/state`. A complete managed
 Pair status color with words and shapes. `web/src/components/Badge.svelte` gives each status a text label and a shape. Do not use color as the only state signal.
 
 At 760 px, the header stops being sticky and the section links wrap. Shared two- and three-column grids become one column. At 640 px, `stackable` tables use a block layout. Cells with `data-label` show their labels. Put wide tables in `.table-wrap`.
+
+The lineage tree in Edits keeps a chain on one level. Only a revision with two or more children starts a new level.
 
 Keep wide data views inside local scroll areas. `web/src/components/weights/HeatGrid.svelte` and `web/src/components/trace/MatrixHeat.svelte` use a scroll wrapper and keyboard grid semantics. `MatrixHeat.svelte` also gives the values as a table. Above 4,096 cells it draws a canvas and shows the table in pages. Use `.break` for long paths, hashes, and IDs so they do not widen the page.
 

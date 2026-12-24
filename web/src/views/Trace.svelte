@@ -27,6 +27,7 @@
   import JobProgress from '../components/JobProgress.svelte';
   import CancelButton from '../components/CancelButton.svelte';
   import JobLink from '../components/JobLink.svelte';
+  import SaeLibrary from '../components/trace/SaeLibrary.svelte';
   import TraceResults from '../components/trace/TraceResults.svelte';
   import LoadError from '../components/LoadError.svelte';
   import { JobReader } from '../lib/job-reader.svelte';
@@ -423,6 +424,8 @@
       </div>
     </section>
   {/if}
+
+  <SaeLibrary modelName={(id) => modelLabel(models.find((m) => m.id === id)) || id} />
 </div>
 
 <style>

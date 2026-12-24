@@ -50,7 +50,7 @@ export function defaultBaseUrl(kind: ProviderKind): string {
 
 export const DEFAULT_PROVIDER: Provider = {
   kind: 'anthropic', base_url: defaultBaseUrl('anthropic'), model: '',
-  max_tokens: 1024, max_steps: 12, max_session_tokens: 20000, timeout_seconds: 180, request_timeout_seconds: 30,
+  max_tokens: 1024, max_steps: 12, max_session_tokens: 100000, timeout_seconds: 180, request_timeout_seconds: 30,
 };
 
 type Limit = 'max_tokens' | 'max_steps' | 'max_session_tokens' | 'timeout_seconds' | 'request_timeout_seconds';

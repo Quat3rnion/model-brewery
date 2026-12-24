@@ -66,3 +66,27 @@ test('prompt numbers are the same in the form, the result and an activation patc
   await main.getByRole('button', { name: 'Queue trace' }).click();
   await expect.poll(() => controller.requests('POST', '/api/jobs')[0]?.body.options.activation_patches[0].source_prompt).toBe(1);
 });
+
+test('the operator removes the weights of one SAE version', async ({ page, controller }) => {
+  traces(controller, []);
+  const sae = (version, over = {}) => ({ schema_version: 1, id: 'sae-1', version, name: 'Fixture SAE', model_id: 'gguf-a', model_sha256: SHA, layer: 3, role: 'l_out',
+    d_in: 8, d_sae: 32, created_at_ms: 1_790_000_000_000 + version, weights_sha256: SHA, weights_bytes: 4096, ...over });
+  controller.respond('GET', '/api/saes', { json: [sae(2)] });
+  controller.respond('GET', '/api/saes/sae-1/versions/1', { json: sae(1, { removed_at_ms: 1_790_000_100_000 }) });
+  controller.respond('DELETE', '/api/saes/sae-1/versions/2', { json: sae(2, { removed_at_ms: 1_790_000_200_000 }) });
+  await controller.open(page, 'trace');
+  const panel = page.getByRole('region', { name: 'Saved SAEs' });
+  expect(controller.requests('GET', '/api/saes')).toEqual([]);
+  await panel.getByText('Versions and weights').click();
+  const rows = panel.getByRole('table', { name: 'SAE versions' }).getByRole('row');
+  await expect(rows.filter({ hasText: 'v1' })).toContainText('Removed on');
+  const trigger = panel.getByRole('button', { name: 'Remove weights of Fixture SAE v2' });
+  await trigger.press('Enter');
+  await expect(panel.getByRole('button', { name: 'Keep weights' })).toBeFocused();
+  const { violations } = await new AxeBuilder({ page }).include('main').withTags(wcag).analyze();
+  expect(violations.map(({ id, nodes }) => ({ id, targets: nodes.map(n => n.target) }))).toEqual([]);
+  await panel.getByRole('button', { name: 'Remove weights', exact: true }).press('Enter');
+  await expect(rows.filter({ hasText: 'v2' }).getByText('Removed on', { exact: false })).toBeFocused();
+  await expect(trigger).toHaveCount(0);
+  expect(controller.requests('DELETE')).toHaveLength(1);
+});

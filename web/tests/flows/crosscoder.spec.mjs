@@ -144,3 +144,16 @@ test('crosscoder report shows a missing report, a bad schema and a child that is
   expect(controller.requests('GET', '/api/crosscoders/xyz')).toEqual([]);
   await scan(page, info);
 });
+
+test('the operator removes a crosscoder report', async ({ page, controller }) => {
+  mockReport(controller);
+  controller.respond('DELETE', `/api/crosscoders/${XC}`, { status: 204 });
+  await controller.open(page, `edits/crosscoder?id=${XC}`);
+  const main = page.getByRole('main');
+  await main.getByRole('button', { name: 'Remove report…' }).press('Enter');
+  await expect(main.getByRole('button', { name: 'Keep report' })).toBeFocused();
+  expect(controller.requests('DELETE')).toEqual([]);
+  await main.getByRole('button', { name: 'Remove report', exact: true }).press('Enter');
+  await expect(main.getByRole('status').filter({ hasText: 'You removed crosscoder report' })).toBeFocused();
+  expect(controller.requests('DELETE')).toHaveLength(1);
+});
