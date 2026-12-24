@@ -5024,7 +5024,11 @@ not a Hugging Face token.
    `hf_publish` with `python`, `token_file`, `max_bytes`, and `gguf_split`
    if you publish GGUF files larger than 48 GB. Give absolute paths to a
    trusted Python with `huggingface_hub` and `hf_xet`, and to
-   `llama-gguf-split`. On an indexed scratch editor, set `hf_publish` in
+   `llama-gguf-split`. Set `gguf_split_sha256` to the SHA-256 of that file.
+   The engine refuses to split without it, and it runs a private copy, so
+   do not use a build that loads libraries relative to its own directory.
+   The engine compares the type, shape and payload hash of each tensor in
+   the parts with the original before it uploads them. On an indexed scratch editor, set `hf_publish` in
    the editor generation's worker config. The editor and its normal worker
    must use the same credential file. For local scratch on the same
    machine, set `hf_publish.scratch_root` to the private controller scratch

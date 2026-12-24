@@ -1,6 +1,7 @@
 //! Stage a pinned artifact, commit to a fixed Hub origin, then check that commit.
 use crate::{
     Job,
+    gguf_conversion::Tool,
     hf_download::{committed_paths, metadata_client, page},
     progress::Progress,
 };
@@ -194,6 +195,14 @@ fn check_gguf_set(root: &Path, names: &[String]) -> Result<BTreeSet<String>> {
     Ok(tensors)
 }
 
+fn content(root: &Path, names: &[String]) -> Result<crate::gguf::Content> {
+    let mut content = crate::gguf::Content::default();
+    for name in names {
+        content.add(open_regular_linked(&root.join(name))?)?;
+    }
+    Ok(content)
+}
+
 fn card(spec: &PublishSpec, kind: &str) -> String {
     let library = if kind == "gguf" {
         "gguf"
@@ -229,11 +238,23 @@ fn split(
     size: u64,
     reserve: u64,
 ) -> Result<Vec<String>> {
+    let dir = output.parent().context("invalid GGUF split stage")?;
     let exe = cfg
         .gguf_split
         .as_ref()
         .context("configure llama-gguf-split for GGUF files above 48 GB")?;
-    let dir = output.parent().context("invalid GGUF split stage")?;
+    let expected = cfg
+        .gguf_split_sha256
+        .as_deref()
+        .context("configure gguf_split_sha256 to pin llama-gguf-split")?;
+    // The stage directory is inside the private publication directory.
+    let tool = Tool::stage_digest(
+        dir.parent().context("invalid publication stage")?,
+        Tool::from_path(exe.clone())?,
+        expected,
+        "gguf-split",
+        "GGUF splitter",
+    )?;
     ensure!(
         available(dir)?.saturating_sub(reserve) >= size.saturating_add(8 << 20),
         "not enough disk space to split GGUF"
@@ -365,6 +386,17 @@ pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
         ensure!(
             Some(check_gguf_set(&stage, &names)?) == original_tensors,
             "GGUF split tensor inventory differs from the original"
+        );
+        // Names alone do not prove that the splitter kept the pinned source.
+        let before = content(&pinned, std::slice::from_ref(&source[0].path))?;
+        let after = content(&stage, &names)?;
+        ensure!(
+            before.tensors == after.tensors,
+            "GGUF split tensor type, shape or payload differs from the original"
+        );
+        ensure!(
+            before.metadata == after.metadata,
+            "GGUF split metadata differs from the original"
         );
         fs::remove_dir_all(&pinned)?;
         expected.clear();

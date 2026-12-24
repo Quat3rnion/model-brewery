@@ -5,9 +5,9 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::{BufReader, Read, Seek},
+    io::{self, BufReader, Read, Seek, SeekFrom},
     path::Path,
 };
 
@@ -44,6 +44,7 @@ struct Metadata {
     split: (Option<u64>, Option<u64>),
     split_tensors: Option<u64>,
     alignment: u64,
+    fields: Vec<(String, u64, u64)>,
 }
 
 pub(crate) const MAX_TENSORS: usize = 1_000_000;
@@ -53,11 +54,68 @@ pub(crate) struct Shard {
     pub index: Option<u64>,
     pub total_tensors: Option<u64>,
     pub tensors: BTreeSet<String>,
+    extents: BTreeMap<String, Extent>,
+    data: u64,
+    /// Key, and the byte range of its type and value.
+    fields: Vec<(String, u64, u64)>,
+}
+
+struct Extent {
+    ty: u64,
+    shape: Vec<u64>,
+    offset: u64,
+    bytes: u64,
+}
+
+/// What a split must preserve: each tensor's type, shape and payload, and each
+/// metadata value that does not describe the split itself.
+#[derive(Default, PartialEq)]
+pub(crate) struct Content {
+    pub tensors: BTreeMap<String, (u64, Vec<u64>, [u8; 32])>,
+    pub metadata: BTreeMap<String, [u8; 32]>,
+}
+
+impl Content {
+    pub(crate) fn add(&mut self, file: File) -> Result<()> {
+        let mut reader = file.try_clone()?;
+        let shard = shard(file)?;
+        let mut range = |start: u64, len: u64| -> Result<[u8; 32]> {
+            reader.seek(SeekFrom::Start(start))?;
+            let mut hash = Sha256::new();
+            ensure!(
+                io::copy(&mut (&mut reader).take(len), &mut hash)? == len,
+                "GGUF file changed while being compared"
+            );
+            Ok(hash.finalize().into())
+        };
+        for (key, start, end) in shard.fields {
+            if key.starts_with("split.") {
+                continue;
+            }
+            let digest = range(start, end - start)?;
+            ensure!(
+                *self.metadata.entry(key).or_insert(digest) == digest,
+                "GGUF split metadata values disagree"
+            );
+        }
+        for (name, extent) in shard.extents {
+            let digest = range(shard.data + extent.offset, extent.bytes)?;
+            ensure!(
+                self.tensors
+                    .insert(name, (extent.ty, extent.shape, digest))
+                    .is_none(),
+                "duplicate GGUF tensor across split shards"
+            );
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn shard(file: File) -> Result<Shard> {
     let bytes = file.metadata()?.len();
-    let (metadata, mut r, (limit, tensor_count)) = read_metadata(file, false)?;
+    let (mut metadata, mut r, (limit, tensor_count)) = read_metadata(file, false)?;
+    let fields = std::mem::take(&mut metadata.fields);
+    let mut extents = BTreeMap::new();
     ensure!(
         tensor_count <= MAX_TENSORS as u64,
         "GGUF tensor count exceeds inspection bounds"
@@ -67,7 +125,7 @@ pub(crate) fn shard(file: File) -> Result<Shard> {
     for _ in 0..tensor_count {
         let name = read_string(&mut r, limit, 63)?;
         ensure!(
-            !name.is_empty() && !name.contains('\0') && tensors.insert(name),
+            !name.is_empty() && !name.contains('\0') && tensors.insert(name.clone()),
             "invalid or duplicate GGUF tensor name"
         );
         let dims = number(&mut r, 4)?;
@@ -114,9 +172,18 @@ pub(crate) fn shard(file: File) -> Result<Shard> {
         payload = offset
             .checked_add(bytes)
             .context("GGUF tensor extent overflow")?;
+        extents.insert(
+            name,
+            Extent {
+                ty,
+                shape: tensor.shape,
+                offset,
+                bytes,
+            },
+        );
     }
+    let data = align(r.stream_position()?, metadata.alignment)?;
     if tensor_count > 0 {
-        let data = align(r.stream_position()?, metadata.alignment)?;
         let payload = align(payload, metadata.alignment)?;
         ensure!(
             data.checked_add(payload).is_some_and(|end| end <= bytes),
@@ -128,6 +195,9 @@ pub(crate) fn shard(file: File) -> Result<Shard> {
         index: metadata.split.1,
         total_tensors: metadata.split_tensors,
         tensors,
+        extents,
+        data,
+        fields,
     })
 }
 
@@ -147,8 +217,10 @@ fn read_metadata(file: File, trace: bool) -> Result<(Metadata, BufReader<File>, 
         (None, None, None, None, None);
     let mut split_tensors = None;
     let mut alignment = None;
+    let mut fields = Vec::new();
     for _ in 0..count {
         let key = read_string(&mut r, limit, 4096)?;
+        let value_at = r.stream_position()?;
         let ty = number(&mut r, 4)?;
         match key.as_str() {
             "general.architecture" | "deepseek4.variant" | "tokenizer.chat_template" if trace => {
@@ -226,6 +298,7 @@ fn read_metadata(file: File, trace: bool) -> Result<(Metadata, BufReader<File>, 
             r.stream_position()? <= limit,
             "GGUF metadata exceeds inspection bounds"
         );
+        fields.push((key, value_at, r.stream_position()?));
     }
     ensure!(
         tensors > 0
@@ -242,6 +315,7 @@ fn read_metadata(file: File, trace: bool) -> Result<(Metadata, BufReader<File>, 
             split: (split_count, split_index),
             split_tensors,
             alignment: alignment.unwrap_or(32),
+            fields,
         },
         r,
         (limit, tensors),

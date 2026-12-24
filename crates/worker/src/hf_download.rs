@@ -273,6 +273,8 @@ pub const MAX_FILES: usize = 4096;
 pub struct PublishConfig {
     pub python: PathBuf,
     pub gguf_split: Option<PathBuf>,
+    /// SHA-256 of `gguf_split`. A split publication requires it.
+    pub gguf_split_sha256: Option<String>,
     pub token_file: PathBuf,
     pub max_bytes: u64,
     pub fixture_port: Option<u16>,
@@ -287,6 +289,10 @@ impl PublishConfig {
         for path in [&self.gguf_split, &self.scratch_root].into_iter().flatten() {
             crate::absolute(path)?;
         }
+        ensure!(
+            self.gguf_split_sha256.as_deref().is_none_or(crate::is_digest),
+            "gguf_split_sha256 must be a lowercase SHA-256"
+        );
         ensure!(
             (1..=i64::MAX as u64).contains(&self.max_bytes)
                 && self.fixture_port != Some(0)
