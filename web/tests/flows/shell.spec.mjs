@@ -105,9 +105,13 @@ test('Back returns to the filters, the scroll position and the job that was open
   await page.getByRole('combobox', { name: 'Job kind' }).selectOption('verify');
   const link = page.locator('#queue-job-old-15');
   await link.scrollIntoViewIfNeeded();
-  const before = await page.evaluate(() => window.scrollY);
-  expect(before).toBeGreaterThan(200);
+  // The web font changes the row heights when it arrives.
+  await page.evaluate(async () => { await Promise.all([...document.fonts].map(font => font.load())); await document.fonts.ready; });
+  // The click itself can scroll, so read the position when it lands.
+  await page.evaluate(() => addEventListener('click', () => { window.leftAt = window.scrollY; }, { capture: true, once: true }));
   await link.click();
+  const before = await page.evaluate(() => window.leftAt);
+  expect(before).toBeGreaterThan(200);
   await expect(page.getByRole('heading', { level: 1 })).toBeFocused();
   expect(await page.evaluate(() => window.scrollY)).toBe(0);
   await expect(page).toHaveTitle(/Bundle verify old-15/);

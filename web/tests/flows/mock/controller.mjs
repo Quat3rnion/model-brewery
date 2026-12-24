@@ -146,7 +146,9 @@ export async function startController(assets) {
       });
       case 'POST /api/conversions/eligibility': return json(conversionEligibility(data, body));
       case 'POST /api/conversions': return submit(path, body, headers, () => {
-        const entry = conversion(id('conversion'), body);
+        const { format, ...rest } = body;
+        // Like the controller, name only a format other than HGN.
+        const entry = conversion(id('conversion'), format && format !== 'hgn' ? body : rest);
         const child = detail(job(id('job'), 'inspect', { host: entry.host, input_ids: entry.input_ids }));
         entry.job_ids.inspect = child.id;
         data.conversions.push(entry);
