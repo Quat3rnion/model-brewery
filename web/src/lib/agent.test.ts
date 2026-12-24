@@ -19,7 +19,7 @@ describe('provider settings', () => {
   it('uses the controller defaults', () => {
     expect(DEFAULT_PROVIDER).toEqual({
       kind: 'anthropic', base_url: 'https://api.anthropic.com/v1', model: '',
-      max_tokens: 1024, max_steps: 12, max_session_tokens: 20000, timeout_seconds: 180, request_timeout_seconds: 30,
+      max_tokens: 1024, max_steps: 12, max_session_tokens: 100000, timeout_seconds: 180, request_timeout_seconds: 30,
     });
     expect(defaultBaseUrl('openai')).toBe('https://api.openai.com/v1');
   });
@@ -65,7 +65,8 @@ describe('agent sessions', () => {
   const summary = { id: 's1', goal: 'Lower refusals', model_id: 'm1', status: 'running', steps: 2, tokens: 300, scratch_ids: ['r1'], message: null };
 
   it('parses summaries and details', () => {
-    expect(parseSessions([summary, { bad: true }])).toEqual([summary]);
+    expect(parseSessions([summary, { bad: true }])).toEqual([{ ...summary, job_ids: [], provider: null }]);
+    expect(parseSessions([{ ...summary, job_ids: ['j1'], provider }])[0]).toMatchObject({ job_ids: ['j1'], provider });
     expect(parseSessions('nope')).toEqual([]);
     const detail = parseSession({ ...summary, entries: [
       { kind: 'assistant', text: 'Plan' },
@@ -77,17 +78,26 @@ describe('agent sessions', () => {
     expect(parseSession({ ...summary, status: 'weird', entries: [] })).toBeNull();
   });
 
+  it('marks tool calls that change state and results that failed', () => {
+    const { entries } = parseSession({ ...summary, entries: [
+      { kind: 'tool_call', name: 'apply_edit', arguments: {}, changes_state: true },
+      { kind: 'tool_call', name: 'get_job', arguments: {}, changes_state: false },
+      { kind: 'tool_result', name: 'a', result: { error: 'x' }, failed: true },
+      { kind: 'tool_result', name: 'b', result: { error: null, metrics: 1 }, failed: false },
+      { kind: 'tool_result', name: 'old record', result: { error: 'x' } },
+    ] })!;
+    expect(entries.map((e) => e.kind === 'tool_call' ? e.changesState : e.kind === 'tool_result' && e.failed)).toEqual([true, false, true, false, true]);
+  });
+
   it('labels every status with text', () => {
     expect(Object.keys(SESSION_STATUS).sort()).toEqual(['budget_exhausted', 'cancelled', 'completed', 'failed', 'running']);
     expect(SESSION_STATUS.budget_exhausted.label).toBe('Limit reached');
   });
 
-  it('formats tool values and truncates long values', () => {
-    expect(entryText({ a: 1 })).toBe('{\n  "a": 1\n}');
-    expect(entryText('plain')).toBe('plain');
-    const long = entryText('x'.repeat(5000));
-    expect(long.length).toBeLessThan(4100);
-    expect(long.endsWith('(Shortened for display.)')).toBe(true);
+  it('formats tool values, and gives the full length of a long value', () => {
+    expect(entryText({ a: 1 })).toEqual({ text: '{\n  "a": 1\n}', total: null });
+    expect(entryText('plain')).toEqual({ text: 'plain', total: null });
+    expect(entryText('x'.repeat(5000))).toEqual({ text: 'x'.repeat(4000), total: 5000 });
   });
 
   it('checks the goal size in UTF-8 bytes', () => {

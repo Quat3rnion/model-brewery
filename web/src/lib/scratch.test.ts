@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildThresholds, editFields, editSummary, markerRows, metricRows, parseScratchList, type LimitForm } from './scratch';
+import { buildThresholds, discardBlock, editFields, editSummary, formatSteps, markerRows, metricRows, parseScratchList, type LimitForm } from './scratch';
 import type { CheckBundle, ScratchRevision } from './weightspace';
 
 const SHA = 'a'.repeat(64);
@@ -30,6 +30,22 @@ describe('parseScratchList', () => {
     expect(row.check_bundle!.job_refs).toEqual([]);
   });
   it('rejects a reply that is not a list', () => { expect(() => parseScratchList({})).toThrow(); });
+});
+
+describe('steps of a format', () => {
+  it('offers no step that the controller refuses', () => {
+    const steps = (r: ScratchRevision) => { const { note, ...rest } = formatSteps(r); return rest; };
+    expect(steps(revision('direct'))).toEqual({ compare: true, spectra: true, checks: true });
+    expect(steps(revision('ablate_direction', { indexed_hf: { editor: 'e' } }, { kind: 'scratch_indexed_hf' }))).toEqual({ compare: false, spectra: false, checks: false });
+    expect(steps(revision('ablate_direction', {}, { kind: 'scratch_hgn' }))).toEqual({ compare: false, spectra: false, checks: true });
+    expect(steps(revision('compile_program', { compiled_program: {} }))).toEqual({ compare: false, spectra: true, checks: true });
+  });
+  it('names the children that block a discard', () => {
+    const child = (id: string) => revision('direct', { parent_id: 'rev-1' }, { id });
+    expect(discardBlock(revision('copy'), [revision('copy')])).toBeNull();
+    expect(discardBlock(revision('copy'), [child('c1')])).toBe('Discard its child revision first.');
+    expect(discardBlock(revision('copy'), [child('c1'), child('c2')])).toBe('Discard its 2 child revisions first.');
+  });
 });
 
 describe('editFields', () => {
