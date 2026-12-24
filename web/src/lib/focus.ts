@@ -22,3 +22,28 @@ export async function focusAfterRemoval(update: () => void, next: () => HTMLElem
   await tick();
   if (previous && !previous.isConnected && document.activeElement === document.body) next()?.focus();
 }
+
+/** Bring a heading to the top of the window and focus it, for a part that opens below the control. */
+export async function openAt(heading: () => HTMLElement | null | undefined) {
+  await tick();
+  const el = heading();
+  el?.scrollIntoView({ block: 'start' });
+  el?.focus({ preventScroll: true });
+}
+
+/**
+ * Run an action whose button is disabled or removed while it runs. If focus was
+ * on that button, put it back there, or on the next control when the button is gone.
+ */
+export async function keepFocus<T>(action: () => Promise<T>, next: () => HTMLElement | null | undefined): Promise<T> {
+  const trigger = document.activeElement;
+  try {
+    return await action();
+  } finally {
+    await tick();
+    if (trigger instanceof HTMLElement && trigger !== document.body && document.activeElement === document.body) {
+      if (trigger.isConnected && !trigger.matches(':disabled')) trigger.focus({ preventScroll: true });
+      if (document.activeElement === document.body) next()?.focus();
+    }
+  }
+}
