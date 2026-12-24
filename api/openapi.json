@@ -197,7 +197,7 @@
       "get": {
         "operationId": "streamEvents",
         "summary": "Follow controller changes with Server-Sent Events",
-        "description": "Open this stream with after set to a getState snapshot's event_cursor, or reconnect with Last-Event-ID set to the last change ID processed. An explicit Last-Event-ID takes precedence over after. The cursor is exclusive: first replay retained changes with ID greater than the cursor, then stream new changes. If neither parameter is supplied, start live at the current cursor. The controller retains up to 1024 changes. A stale or ahead cursor gets a resync event with no ID and then the stream closes; fetch getState again and reconnect with its cursor. Treat change events as invalidation notices and use the normal read endpoints for data. Comment heartbeats every 15 seconds carry no event ID or data. The controller closes a stream whose client does not take a change for 30 seconds.",
+        "description": "Change kinds cover jobs, models, prompts, conversions, scratch revisions, findings and workers. hosts.changed means: read getState again for hosts, capabilities and eligibility. It follows administration actions, SSH host and model directory changes, settings and Hugging Face token changes, finished runtime probes and a controller restart. The cursor does NOT cover: model available, bytes and reason (background file checks that only a state read starts); changes to worker configuration files made outside the controller; profiles, interventions, SAEs, crosscoders, direction annotations, agent sessions and release activation. Read those again on a timer or when the view opens.\n\nOpen this stream with after set to a getState snapshot's event_cursor, or reconnect with Last-Event-ID set to the last change ID processed. An explicit Last-Event-ID takes precedence over after. The cursor is exclusive: first replay retained changes with ID greater than the cursor, then stream new changes. If neither parameter is supplied, start live at the current cursor. The controller retains up to 1024 changes. A stale or ahead cursor gets a resync event with no ID and then the stream closes; fetch getState again and reconnect with its cursor. Treat change events as invalidation notices and use the normal read endpoints for data. Comment heartbeats every 15 seconds carry no event ID or data. The controller closes a stream whose client does not take a change for 30 seconds.",
         "parameters": [
           {"name": "after", "in": "query", "description": "Exclusive cursor as nonnegative decimal digits, within the signed 64-bit range.", "schema": {"$ref": "#/components/schemas/EventCursor"}, "example": 12},
           {"name": "Last-Event-ID", "in": "header", "description": "Single exclusive cursor. Decimal digits only; must fit in a nonnegative signed 64-bit integer. Takes precedence over after.", "schema": {"type": "string", "pattern": "^[0-9]+$"}, "example": "12"}
@@ -3485,11 +3485,12 @@
       "ChangeEvent": {
         "type": "object", "required": ["id", "kind", "entity_id"], "additionalProperties": false,
         "properties": {
-          "id": {"$ref": "#/components/schemas/EventCursor"}, "entity_id": {"$ref": "#/components/schemas/Id"},
-          "kind": {"enum": ["job.created", "job.updated", "model.created", "model.updated", "model.deleted", "prompt.created", "prompt.updated", "prompt.deleted"]},
-          "state": {"$ref": "#/components/schemas/JobState"}
+          "id": {"$ref": "#/components/schemas/EventCursor"},
+          "entity_id": {"type": "string", "description": "ID of the changed record. For hosts.changed, a worker ID, or * for several or all workers."},
+          "kind": {"enum": ["job.created", "job.updated", "model.created", "model.updated", "model.deleted", "prompt.created", "prompt.updated", "prompt.deleted", "conversion.created", "conversion.updated", "scratch.created", "scratch.updated", "finding.created", "finding.updated", "hosts.changed"]},
+          "state": {"type": "string", "description": "The current state of a job, conversion or scratch revision."}
         },
-        "if": {"properties": {"kind": {"enum": ["job.created", "job.updated"]}}},
+        "if": {"properties": {"kind": {"enum": ["job.created", "job.updated", "conversion.created", "conversion.updated", "scratch.created", "scratch.updated"]}}},
         "then": {"required": ["state"]}, "else": {"not": {"required": ["state"]}}
       },
       "ResyncEvent": {

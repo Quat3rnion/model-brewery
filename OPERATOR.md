@@ -3170,6 +3170,28 @@ A result older than 30 seconds stays visible while a new check runs, and
 The check does not hash or read model data. A reported `sha256` comes from
 a verified output receipt, not from the file check.
 
+**Change feed.** `GET /api/events` sends these kinds: `job.created`,
+`job.updated`, `model.created`, `model.updated`, `model.deleted`,
+`prompt.created`, `prompt.updated`, `prompt.deleted`, `conversion.created`,
+`conversion.updated`, `scratch.created`, `scratch.updated`, `finding.created`,
+`finding.updated` and `hosts.changed`. Each one has `entity_id`. Job,
+conversion and scratch kinds also have `state`.
+
+`hosts.changed` means: read `hosts`, `capabilities` and `eligibility` again.
+Its `entity_id` is a worker ID, or `*` for several or all workers. The
+controller sends it after administration actions, SSH host and model
+directory changes, settings and Hugging Face token changes, finished runtime
+probes and a restart.
+
+The `event_cursor` does not cover these items. Read them again on a timer or
+when you open the view:
+
+- `models[].available`, `bytes` and `reason`. Only a state read starts the
+  file checks.
+- Changes to worker configuration files that are made outside the controller.
+- Profiles, interventions, SAEs, crosscoders, direction annotations, agent
+  sessions and release activation.
+
 **History.** `GET /api/state` holds all queued and running jobs and the 200
 ended jobs that finished last. `ended_jobs_total` counts all ended jobs.
 `GET /api/conversions` has the same limit for workflows. The controller does

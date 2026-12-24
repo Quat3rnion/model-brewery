@@ -238,17 +238,74 @@ fn feed_replays_exact_snapshot_boundary_across_restart() {
             json!({"id":id,"kind":kind,"entity_id":model_id})
         );
     }
+    // A restart can change the workers, so it says so.
+    assert_eq!(
+        replay.event("change").data,
+        json!({"id":cursor+3,"kind":"hosts.changed","entity_id":"*"})
+    );
     let prompt = app.prompt();
     let frame = replay.event("change");
-    assert_eq!(frame.id, Some(cursor + 3));
+    assert_eq!(frame.id, Some(cursor + 4));
     assert_eq!(
         frame.data,
-        json!({"id":cursor+3,"kind":"prompt.created","entity_id":prompt["id"]})
+        json!({"id":cursor+4,"kind":"prompt.created","entity_id":prompt["id"]})
     );
     assert_eq!(
         app.json("GET", "/api/state", None, 200)["event_cursor"],
-        cursor + 3
+        cursor + 4
     );
+}
+
+#[test]
+fn conversions_scratch_findings_and_workers_reach_the_feed() {
+    let mut app = Rig::new();
+    app.prompt();
+    app.stop();
+    {
+        let db = rusqlite::Connection::open(app.root.path().join("state/controller.db")).unwrap();
+        db.execute_batch(
+            "INSERT INTO jobs(id,state,body,envelope) VALUES ('j','succeeded','{}','{}');",
+        )
+        .unwrap();
+    }
+    app.start();
+    let cursor = app.json("GET", "/api/state", None, 200)["event_cursor"]
+        .as_i64()
+        .unwrap();
+    let db = rusqlite::Connection::open(app.root.path().join("state/controller.db")).unwrap();
+    db.execute_batch(
+        "INSERT INTO conversions(id,state,current_job,body) VALUES ('c','running','j','{}');
+         UPDATE conversions SET state='succeeded' WHERE id='c';
+         INSERT INTO scratch_revisions(id,parent_id,state,body) VALUES ('s','p','scratch','{}');
+         UPDATE scratch_revisions SET state='discarded' WHERE id='s';
+         INSERT INTO findings(id,body) VALUES ('f','{}');
+         UPDATE findings SET body='{\"state\":\"running\"}' WHERE id='f';",
+    )
+    .unwrap();
+    let row = app.json("GET", "/api/settings", None, 200)["hosts"][0].clone();
+    app.json(
+        "PUT",
+        "/api/settings/local",
+        Some(json!({"revision":row["revision"],"profile_binding":row["profile_binding"],
+            "benchmark_targets":[],"enabled_suites":[],
+            "baseline_endpoints":[],"evaluation_enabled":false})),
+        200,
+    );
+    let mut stream = app.request("GET", &format!("/api/events?after={cursor}"), "", None);
+    for (kind, id, state) in [
+        ("conversion.created", "c", Some("running")),
+        ("conversion.updated", "c", Some("succeeded")),
+        ("scratch.created", "s", Some("scratch")),
+        ("scratch.updated", "s", Some("discarded")),
+        ("finding.created", "f", None),
+        ("finding.updated", "f", None),
+        ("hosts.changed", "local", None),
+    ] {
+        let data = stream.event("change").data;
+        assert_eq!(data["kind"], kind, "{data}");
+        assert_eq!(data["entity_id"], id);
+        assert_eq!(data["state"].as_str(), state);
+    }
 }
 
 #[test]

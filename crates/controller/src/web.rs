@@ -469,6 +469,7 @@ async fn put_settings(
             }
             PutError::Invalid(error) => ApiError::bad(error),
         })?;
+    store.record_hosts_changed(&id).map_err(ApiError::storage)?;
     let effective = app.effective_hosts().map_err(ApiError::storage)?;
     let view = app
         .settings
@@ -633,6 +634,7 @@ async fn worker_hf_token(
         } else {
             app.dispatcher.remove_hf_token(&worker).await
         };
+        app.hosts_changed(&worker);
         result.map_err(|_| {
             ApiError(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -694,6 +696,7 @@ fn change_hf_token(app: &App, id: &str, token: Option<&str>) -> Result<Json<Valu
                 "Hugging Face token storage unavailable".into(),
             )
         })?;
+    store.record_hosts_changed(id).map_err(ApiError::storage)?;
     Ok(Json(json!(hf_tokens::Status { id, configured })))
 }
 

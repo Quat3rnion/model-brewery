@@ -141,7 +141,6 @@ impl Store {
              );
              CREATE INDEX IF NOT EXISTS job_events ON events(job_id, seq);",
         )?;
-        crate::feed::install(&conn)?;
         idempotency::install(&conn)?;
         interventions::install(&conn)?;
         sae::install(&conn)?;
@@ -178,6 +177,7 @@ impl Store {
              CREATE INDEX IF NOT EXISTS scratch_parent ON scratch_revisions(parent_id, state);",
         )?;
         history::install(&conn)?;
+        crate::feed::install(&conn)?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         fail_unreadable_jobs(&conn)?;
         backfill_model_metadata(&mut conn)?;
@@ -315,6 +315,16 @@ impl Store {
         }
         idempotency::record(&tx, submission, &row.id)?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Hosts, capabilities and eligibility do not all live in this database, so
+    /// their writers report a change here, after the change is visible.
+    pub(crate) fn record_hosts_changed(&self, host: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO state_feed(kind, entity_id) VALUES ('hosts.changed', ?)",
+            [host],
+        )?;
         Ok(())
     }
 

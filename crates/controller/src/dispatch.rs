@@ -12,7 +12,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
 };
 use tokio::{
@@ -66,7 +66,11 @@ enum ProbeState {
 pub(crate) type EditorReadiness = [Readiness; 2];
 type ProbeResult = Arc<Mutex<ProbeState>>;
 #[derive(Default)]
-pub(crate) struct HfProbes(Mutex<BTreeMap<(String, Option<uuid::Uuid>), ProbeResult>>);
+pub(crate) struct HfProbes(
+    Mutex<BTreeMap<(String, Option<uuid::Uuid>), ProbeResult>>,
+    // Completed probes, so that the dispatcher loop can report them.
+    Arc<std::sync::atomic::AtomicU64>,
+);
 
 fn describe_readiness(host: &mut Host, capability: &str, result: &Readiness) {
     host.capabilities.insert(capability.into(), result.is_ok());
@@ -383,6 +387,7 @@ impl Dispatcher {
         }
         let dispatch = self.command.clone();
         let deadline = self.hf_probe_timeout;
+        let completed = self.hf_probes.1.clone();
         tokio::spawn(async move {
             let ready = match config {
                 Ok(config) => {
@@ -391,6 +396,7 @@ impl Dispatcher {
                 Err(()) => Err(OFFLINE_PROBE_FAILED.into()),
             };
             *result.lock().expect("HF probe result lock") = ProbeState::Complete(ready);
+            completed.fetch_add(1, Ordering::Release);
         });
     }
 
@@ -837,7 +843,13 @@ pub async fn run(app: Arc<App>, dispatch: Arc<Dispatcher>) -> Result<(), Error> 
         let (app, dispatch) = (app.clone(), dispatch.clone());
         jobs.spawn(async move { run_job(&app, &dispatch, job, true).await });
     }
+    let mut probed = 0;
     loop {
+        let completed = dispatch.hf_probes.1.load(Ordering::Acquire);
+        if completed != probed {
+            probed = completed;
+            app.hosts_changed("*");
+        }
         if searches.is_empty()
             && let Some(job) = crate::scratch::ablation_search::allocate(&app)?
         {

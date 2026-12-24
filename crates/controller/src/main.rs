@@ -91,6 +91,18 @@ struct App {
 }
 
 impl App {
+    /// Report a change of one worker, or of several (`*`), on the state feed.
+    fn hosts_changed(&self, host: &str) {
+        if let Err(error) = self
+            .store
+            .lock()
+            .expect("store lock")
+            .record_hosts_changed(host)
+        {
+            eprintln!("Could not record a worker change: {error}");
+        }
+    }
+
     fn defined_hosts(&self) -> Result<Vec<Host>, Error> {
         let mut hosts = self.hosts.read().expect("host list lock").clone();
         let qsa_managed = self.qsa_managed_hosts.read().expect("QSA host lock");
@@ -312,6 +324,7 @@ async fn startup_probes(
     qsa_ssh_hosts: BTreeSet<String>,
 ) -> Result<(), Error> {
     let dispatcher = &app.dispatcher;
+    let started = std::time::Instant::now();
     let managed = dispatcher
         .probe_qsa_hosts(&mut hosts, app.ssh_hosts.defined_hosts()?, &qsa_ssh_hosts)
         .await;
@@ -324,6 +337,12 @@ async fn startup_probes(
         admin
             .probe_saved_offline_editors(dispatcher, &editor_hosts)
             .await?;
+    }
+    // A client can hold a cursor from before a restart, or from a listener
+    // that did not wait for slow probes.
+    let followed = app.store.lock().expect("store lock").feed_cursor()? > 0;
+    if followed || started.elapsed() >= PROBE_GRACE {
+        app.hosts_changed("*");
     }
     Ok(())
 }

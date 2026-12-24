@@ -51,9 +51,10 @@ Finish each step before the next.
      use a new key to retry; that queues a second job.
    - Routes: `models`, `prompts`, `jobs`. Keys are scoped per route.
 6. **Follow.** `tools/brewery-agent events --after "$CURSOR"` prints one JSON
-   line per change (`job.created`, `job.updated`, `model.created`,
-   `model.deleted`, `prompt.created`; job events carry `state`). Events say
-   what changed, not the data: use `progress ID` for a compact phase sample
+   line per change (`job.*`, `model.*`, `prompt.*`, `conversion.*`,
+   `scratch.*`, `finding.*`, `hosts.changed`; job, conversion and scratch
+   events carry `state`). `OPERATOR.md`, "Change feed", lists what the cursor
+   does not cover. Events say what changed, not the data: use `progress ID` for a compact phase sample
    or `job ID` for the full record and results. A hash-pass percentage is
    not a whole-job percentage. The optional legacy sample names its source.
    Save the last **processed** event ID and resume with it after a
