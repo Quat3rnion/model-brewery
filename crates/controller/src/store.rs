@@ -22,6 +22,28 @@ mod interventions;
 mod registered_evaluation;
 mod sae;
 
+/// Raise this when an older release cannot safely use a newer database.
+const SCHEMA_VERSION: i64 = 1;
+
+/// A list leaves out a row that does not decode. An active job like that must
+/// also leave its compute slot, so end it. The body stays as stored.
+fn fail_unreadable_jobs(conn: &Connection) -> Result<()> {
+    let mut statement =
+        conn.prepare("SELECT id, body FROM jobs WHERE state IN ('queued','running')")?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, body) in rows {
+        if let Err(error) = serde_json::from_str::<Job>(&body) {
+            eprintln!("Job {id} is unreadable and was marked failed: {error}");
+            conn.execute("UPDATE jobs SET state='failed' WHERE id=?", [&id])?;
+        }
+    }
+    Ok(())
+}
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 pub struct Store {
@@ -86,6 +108,14 @@ impl Store {
         fs2::FileExt::try_lock_exclusive(&lock)
             .map_err(|e| format!("cannot lock the controller data directory: {e}"))?;
         let mut conn = Connection::open(directory.join("controller.db"))?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version > SCHEMA_VERSION {
+            return Err(format!(
+                "the controller database has schema version {version}, from a newer release; \
+                 this release supports version {SCHEMA_VERSION}"
+            )
+            .into());
+        }
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=FULL;
@@ -145,6 +175,8 @@ impl Store {
              );
              CREATE INDEX IF NOT EXISTS scratch_parent ON scratch_revisions(parent_id, state);",
         )?;
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        fail_unreadable_jobs(&conn)?;
         backfill_model_metadata(&mut conn)?;
         Ok(Self {
             conn,
@@ -1869,6 +1901,37 @@ mod runtime_evidence_tests {
         assert!(store.activation_busy().unwrap());
     }
     #[test]
+    fn a_row_that_does_not_decode_does_not_fail_the_list() {
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store
+            .conn
+            .execute_batch(
+                "INSERT INTO models(id,body) VALUES
+                     ('bad','{\"format\":\"from-a-later-release\"}'),
+                     ('good','{\"id\":\"good\",\"name\":\"g\",\"host\":\"a\",\"path\":\"/g\",\"kind\":\"gguf\"}');
+                 INSERT INTO jobs(id,state,body,envelope) VALUES
+                     ('j','running','{\"host\":\"a\",\"kind\":\"inspect\"}','{}');",
+            )
+            .unwrap();
+        assert_eq!(store.models().unwrap().len(), 1);
+        drop(store);
+        // A job that cannot be read must not keep its compute slot.
+        let store = Store::open(dir.path()).unwrap();
+        let state: String = store
+            .conn
+            .query_row("SELECT state FROM jobs WHERE id='j'", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(state, "failed");
+        store.conn.execute_batch("PRAGMA user_version=999").unwrap();
+        drop(store);
+        let error = Store::open(dir.path()).err().expect("newer database").to_string();
+        assert!(error.contains("newer release"), "{error}");
+    }
+    #[test]
     fn indexed_gguf_runtime_evidence_requires_exact_output_identity() {
         let dir = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
@@ -2003,5 +2066,13 @@ fn read_list<T: DeserializeOwned>(
 ) -> Result<Vec<T>> {
     let mut statement = conn.prepare(sql)?;
     let rows = statement.query_map(args, |row| row.get::<_, String>(0))?;
-    rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+    let mut list = Vec::new();
+    for row in rows {
+        // One row that does not decode must not hide all the others.
+        match serde_json::from_str(&row?) {
+            Ok(item) => list.push(item),
+            Err(error) => eprintln!("Skipped an unreadable stored row: {error}"),
+        }
+    }
+    Ok(list)
 }
