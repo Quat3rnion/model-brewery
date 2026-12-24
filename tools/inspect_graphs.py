@@ -163,7 +163,7 @@ BYTES = {
     "FLOAT": 4, "DOUBLE": 8, "INT32": 4, "UINT32": 4, "UINT8": 1, "INT16": 2,
     "INT8": 1, "BOOL": 1, "COMPLEX64": 8, "INT64": 8, "QINT8": 1,
     "QUINT8": 1, "QINT32": 4, "BFLOAT16": 2, "QINT16": 2, "QUINT16": 2,
-    "UINT16": 2, "COMPLEX128": 16, "HALF": 2, "FLOAT16": 2,
+    "UINT16": 2, "COMPLEX128": 16, "HALF": 2, "FLOAT16": 2, "UINT64": 8,
     "FLOAT8E4M3FN": 1, "FLOAT8E4M3FNUZ": 1, "FLOAT8E5M2": 1,
     "FLOAT8E5M2FNUZ": 1, "FLOAT8E8M0": 1, "FLOAT8E4M3B11FNUZ": 1,
     "FLOAT8E5M2FNUZ": 1, "FLOAT8E8M0FNU": 1,
@@ -278,12 +278,17 @@ def decimal(text, what):
 
 def parse_onnx_tensor(view):
     """Return metadata for one TensorProto; data payloads stay unread."""
+    # Repeated scalars arrive packed (one range) or one field per element, so
+    # both forms are kept: ranges/loose for fixed width, repeated for varints.
     info = {"dims": [], "dtype": None, "name": None, "ranges": {},
-            "external": None, "location": None, "varint_values": {},
+            "external": None, "location": None, "repeated": {}, "loose": {},
             "string_ranges": []}
     for number, wire, payload in fields(view):
         if number == 1 and wire == 0:
             info["dims"].append(payload)
+        elif number == 1 and wire == 2:
+            info["dims"].extend(decode_varints(view.subview(*payload).read(payload[1])))
+            need(len(info["dims"]) <= 1024, "ONNX rank exceeds limit")
         elif number == 2 and wire == 0:
             info["dtype"] = payload
         elif number == 8 and wire == 2:
@@ -297,13 +302,17 @@ def parse_onnx_tensor(view):
             info["external"][key] = value
         elif number == 14 and wire == 0:
             info["location"] = payload
-        elif number in (4, 5, 9, 10) and wire == 2:
+        elif number in (4, 9, 10) and wire == 2:
+            # raw_data is singular; a split packed field is refused.
+            need(number == 9 or number not in info["ranges"], "repeated packed data field")
             info["ranges"][number] = (view.base + payload[0], payload[1])
+        elif (number, wire) in ((4, 5), (10, 1)):
+            info["loose"].setdefault(number, bytearray()).extend(payload)
         elif number == 6 and wire == 2:
             info["string_ranges"].append((view.base + payload[0], payload[1]))
-        elif number in (7, 11) and wire == 0:
-            # Non-packed repeated varints: fields() decodes each element once.
-            info["varint_values"].setdefault(number, []).append(payload)
+        elif number in (5, 7, 11) and wire in (0, 2):
+            info["repeated"].setdefault(number, []).append(
+                payload if wire == 0 else (view.base + payload[0], payload[1]))
     return info
 
 
@@ -316,10 +325,11 @@ def onnx_strings(fd, info):
 
 
 def onnx_values(fd, parent, info, dtype, numel, start, count, allow_external):
+    need(dtype == "STRING" or dtype in BYTES, f"no value decoder for {dtype}")
     if info["external"] is not None or info["location"] == 1:
         need(allow_external, "external data not permitted")
         need(dtype != "STRING", "external STRING initializer")
-        location = info["external"].get("location")
+        location = (info["external"] or {}).get("location")
         need(location, "external data without location")
         side_fd = confined_sidecar(parent, location)
         try:
@@ -335,43 +345,50 @@ def onnx_values(fd, parent, info, dtype, numel, start, count, allow_external):
         finally:
             os.close(side_fd)
         return decode_fixed(dtype, raw, count)
-    for number in (9, 4, 5, 7, 10, 11):
-        if number == 9 and 9 in info["ranges"]:
-            payload = info["ranges"][9]
-            width = BYTES[dtype]
-            need(payload[1] == numel * width, "raw_data length disagrees with shape")
-            view = View(fd, payload[0] + start * width, count * width)
-            return decode_fixed(dtype, view.read(count * width), count)
-        if number == 4 and 4 in info["ranges"] and dtype in ("FLOAT", "COMPLEX64"):
-            payload = info["ranges"][4]
-            need(payload[1] == numel * BYTES[dtype], "float_data length disagrees with shape")
-            view = View(fd, payload[0] + start * BYTES[dtype], count * BYTES[dtype])
-            return decode_fixed(dtype, view.read(count * BYTES[dtype]), count)
-        if number == 5 and 5 in info["ranges"]:
-            payload = info["ranges"][5]
-            values = decode_varints(View(fd, payload[0], payload[1]).read(payload[1]))
-            need(start + count <= len(values), "slice exceeds tensor")
-            window = values[start:start + count]
-            if dtype == "BOOL":
-                return [bool(value) for value in window]
-            need(dtype in ("INT32", "UINT32"), f"int32_data cannot hold {dtype}")
-            return [value - (1 << 32) if value >= 1 << 31 else value for value in window] \
-                if dtype == "INT32" else window
-        if number in (7, 11):
-            values = info["varint_values"].get(number)
-            if values is None:
-                continue
-            need(start + count <= len(values), "slice exceeds tensor")
-            window = values[start:start + count]
-            if number == 7:
-                window = [value - (1 << 64) if value >= 1 << 63 else value
-                          for value in window]
+    width = BYTES[dtype]
+    if 9 in info["ranges"]:
+        payload = info["ranges"][9]
+        need(payload[1] == numel * width, "raw_data length disagrees with shape")
+        view = View(fd, payload[0] + start * width, count * width)
+        return decode_fixed(dtype, view.read(count * width), count)
+    for number, kinds, field in ((4, ("FLOAT", "COMPLEX64"), "float_data"),
+                                 (10, ("DOUBLE", "COMPLEX128"), "double_data")):
+        packed, loose = info["ranges"].get(number), info["loose"].get(number)
+        if dtype not in kinds or (packed is None and loose is None):
+            continue
+        need(packed is None or loose is None, f"mixed {field} encodings")
+        size = packed[1] if loose is None else len(loose)
+        need(size == numel * width, f"{field} length disagrees with shape")
+        if loose is not None:
+            return decode_fixed(dtype, bytes(loose[start * width:(start + count) * width]), count)
+        view = View(fd, packed[0] + start * width, count * width)
+        return decode_fixed(dtype, view.read(count * width), count)
+    for number, kinds, field in (
+            (5, ("INT32", "INT16", "INT8", "UINT16", "UINT8", "BOOL", "FLOAT16",
+                 "BFLOAT16"), "int32_data"),
+            (7, ("INT64",), "int64_data"),
+            (11, ("UINT32", "UINT64"), "uint64_data")):
+        items = info["repeated"].get(number)
+        if items is None:
+            continue
+        need(dtype in kinds, f"{field} cannot hold {dtype}")
+        values = []
+        for item in items:
+            if isinstance(item, int):
+                values.append(item)
+            else:
+                values.extend(decode_varints(View(fd, *item).read(item[1])))
+        need(len(values) == numel, f"{field} length disagrees with shape")
+        window = values[start:start + count]
+        if dtype == "BOOL":
+            return [bool(value) for value in window]
+        if number == 11:
             return window
-        if number == 10 and 10 in info["ranges"] and dtype in ("DOUBLE", "COMPLEX128"):
-            payload = info["ranges"][10]
-            need(payload[1] == numel * BYTES[dtype], "double_data length disagrees with shape")
-            view = View(fd, payload[0] + start * BYTES[dtype], count * BYTES[dtype])
-            return decode_fixed(dtype, view.read(count * BYTES[dtype]), count)
+        # Negative integers are sign-extended to 64 bits, and half floats are
+        # bit patterns, so keep the element's own width and reinterpret it.
+        mask = (1 << (8 * width)) - 1
+        raw = b"".join((value & mask).to_bytes(width, "little") for value in window)
+        return decode_fixed(dtype, raw, count)
     raise ValueError(f"initializer carries no data to decode as {dtype}")
 
 
@@ -394,6 +411,8 @@ def onnx_row(fd, parent, info, tensor, start, count, allow_external):
                     "values": strings[start:start + count]}
         return {"name": name, "dtype": dtype, "shape": list(dims), "bytes": size}
     size = element_bytes(dtype, numel)
+    raw = info["ranges"].get(9)
+    need(raw is None or raw[1] == size, "raw_data length disagrees with shape")
     if tensor is not None and name == tensor:
         need(count >= 1, "count must be at least one")
         need(start + count <= numel, "slice exceeds tensor")

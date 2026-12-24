@@ -429,7 +429,10 @@ bundle under its usual kind. Use **Weights (read only)** for other containers.
 Register a dedicated directory for an ONNX model with external data or a
 TensorFlow V2 checkpoint with data shards. Registering a file alone does not
 grant access to its neighbors. PyTorch ZIP input uses a limited data-only
-parser. Unsupported pickle instructions and legacy pickle files are refused.
+parser. It accepts `state_dict` files, and it drops the object state (for
+example `_metadata`) without restoring it. Unsupported pickle instructions and
+legacy pickle files are refused. An ONNX value read has no decoder for the
+types smaller than one byte.
 
 For the API, send `POST /api/jobs` with `kind: "portable_inspect"`, the
 source host, one registered input ID and `options: {"offset":0,"limit":64}`.

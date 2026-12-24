@@ -165,7 +165,7 @@ def tf_string_payload(strings):
 
 class GraphInspection(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(dir="/arboretum", prefix="inspect-graphs-")
+        tmp = tempfile.TemporaryDirectory(prefix="inspect-graphs-")
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
 
@@ -246,6 +246,27 @@ class GraphInspection(unittest.TestCase):
             self.inventory(path, tensor="w", start=0, count=0)
         with self.assertRaises(ValueError):
             self.inventory(path, tensor="missing", start=0, count=1)
+
+    def test_onnx_unpacked_fixed_data_and_missing_location(self):
+        path = self.root / "model.onnx"
+        unpacked = b"".join(tag(4, 5) + struct.pack("<f", v) for v in (1.5, -2.0))
+        doubles = b"".join(tag(10, 1) + struct.pack("<d", v) for v in (2.5, -4.0))
+        path.write_bytes(onnx_model([
+            onnx_tensor("f", 1, [2]) + unpacked,
+            onnx_tensor("d", 11, [2]) + doubles,
+            onnx_tensor("lost", 1, [1], data_location=1),
+        ]))
+        self.assertEqual(self.inventory(path, tensor="f", start=1, count=1)[0]["values"], [-2.0])
+        self.assertEqual(self.inventory(path, tensor="d", start=0, count=2)[1]["values"],
+                         [2.5, -4.0])
+        with self.assertRaisesRegex(ValueError, "without location"):
+            self.inventory(path, tensor="lost", start=0, count=1, allow_external=True)
+
+    def test_onnx_inventory_refuses_raw_data_that_disagrees_with_the_shape(self):
+        path = self.root / "model.onnx"
+        path.write_bytes(onnx_model([onnx_tensor("w", 1, [4], raw=b"\0" * 4)]))
+        with self.assertRaisesRegex(ValueError, "disagrees with shape"):
+            self.inventory(path)
 
     # -- TensorFlow -------------------------------------------------------
 
