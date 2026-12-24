@@ -408,6 +408,9 @@ class ReleaseActivationTest(unittest.TestCase):
         good, binary = self.stage("a" * 40)
         self.assertEqual(self.status(), {"state": "idle"})
         model, job, queued = self.held_job()
+        conversion = {"format": "gguf", "input_ids": [model["id"]]}
+        flow = self.request("/api/conversions", conversion)
+        self.assertEqual(flow[0], 201, flow)
         stale = self.stale.read_text()
         bridge_before = self.trusted()
 
@@ -441,15 +444,19 @@ class ReleaseActivationTest(unittest.TestCase):
                 self.assertEqual(self.exe(), self.previous)
                 self.assertTrue(self.status()["busy"])
                 self.assertEqual(self.request("/api/jobs", job)[0], 503)
-                denied = self.mcp("create_conversion", {"format": "gguf", "input_ids": [model["id"]],
-                                                        "idempotency_key": "drain-test"})
-                self.assertEqual(denied["result"]["structuredContent"]["status"], 503, denied)
+                denied = self.mcp("create_conversion", {**conversion, "idempotency_key": "drain-test"})
+                rejection = denied["result"]["structuredContent"]
+                self.assertEqual(rejection["status"], 503, denied)
+                self.assertIn("draining", rejection["details"]["error"])
                 self.release_hold(queued)
                 self.assertEqual(activation.wait(timeout=45), 0, self.status())
             finally:
                 activation.kill()
         self.assertEqual(self.status()["state"], "succeeded")
         self.assertEqual(self.exe(), binary)
+        self.assertEqual(self.request(f"/api/conversions/{flow[1]['id']}")[1]["state"], "succeeded")
+        self.assertEqual(self.mcp("get_release_activation", {})["result"]["structuredContent"],
+                         self.status())
         self.wait(lambda: HTTP.open(self.front, timeout=2).status == 200)
         installed = binary.parents[1]
         environment = release_activation.process_environment(Path(
@@ -476,6 +483,7 @@ class ReleaseActivationTest(unittest.TestCase):
                          drop_ins)
         self.assertEqual(self.trusted(), trust)
         self.assertIn(model["id"], [m["id"] for m in self.request("/api/models")[1]])
+        self.assertEqual(self.request("/api/jobs", job)[0], 201)
 
         # The third release keeps one rollback in the trust list, not two.
         third, newest = self.stage("c" * 40)
