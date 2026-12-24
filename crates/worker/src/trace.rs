@@ -1130,8 +1130,9 @@ pub fn read(root: &Path, slice: &Slice, result: &Value) -> Result<ReadReply> {
                     summary["hgn_projection"] = json!(projection);
                 }
             } else {
-                summary["lanternfish_commit"] = json!(COMMIT);
+                summary["lanternfish_commit"] = result["lanternfish_commit"].clone();
             }
+            summary["executable_sha256"] = result["executable_sha256"].clone();
             summary
         }
         View::ModelLogits | View::LogitLens => {
@@ -1190,4 +1191,41 @@ pub fn read(root: &Path, slice: &Slice, result: &Value) -> Result<ReadReply> {
         return Ok(ReadReply::TooLarge);
     }
     Ok(ReadReply::Ok(data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_view_reports_the_runtime_that_ran() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("0");
+        fs::create_dir(&dir).unwrap();
+        let data = serde_json::to_vec(&json!({
+            "schema_version": 1, "kind": JOB, "spec": direction_probe(),
+            "model": {}, "tokens": [], "tensors": [], "missing": [], "interventions": [],
+            "model_logits": [], "logit_lens": [],
+        }))
+        .unwrap();
+        fs::write(dir.join("manifest.json"), &data).unwrap();
+        let result = json!({
+            "lanternfish_commit": ROUTING_COMMIT,
+            "executable_sha256": ROUTING_SHA256,
+            "prompts": [{"bytes": data.len(), "manifest_sha256": format!("{:x}", Sha256::digest(&data))}],
+        });
+        let slice = Slice {
+            view: View::Manifest,
+            prompt: 0,
+            layer: None,
+            role: None,
+            start: None,
+            end: None,
+        };
+        let ReadReply::Ok(summary) = read(root.path(), &slice, &result).unwrap() else {
+            panic!("manifest view")
+        };
+        assert_eq!(summary["lanternfish_commit"], ROUTING_COMMIT);
+        assert_eq!(summary["executable_sha256"], ROUTING_SHA256);
+    }
 }

@@ -4017,13 +4017,14 @@
       "TraceSummary": {
         "type":"object",
         "allOf":[{"$ref":"#/components/schemas/TraceExport"}],
-        "required":["schema_version","prompt","model","model_id","model_sha256","spec","tokens","tensor_count","missing_count","intervention_count","logit_lens_count","model_logits_count"],
+        "required":["schema_version","prompt","model","model_id","model_sha256","executable_sha256","spec","tokens","tensor_count","missing_count","intervention_count","logit_lens_count","model_logits_count"],
         "oneOf":[{"required":["lanternfish_commit"]},{"required":["runtime","runtime_sha256"]}],
         "properties":{
           "schema_version":{"const":1},"prompt":{"type":"integer"},"model":{"type":"object"},
           "model_id":{"$ref":"#/components/schemas/Id"},"model_sha256":{"$ref":"#/components/schemas/Sha256"},
           "lanternfish_commit":{"type":"string"},"runtime":{"const":"hgn_cpu"},
           "runtime_sha256":{"$ref":"#/components/schemas/Sha256"},"spec":{"$ref":"#/components/schemas/TraceCapture"},
+          "executable_sha256":{"$ref":"#/components/schemas/Sha256","description":"Digest of the executable that ran this trace."},
           "tokens":{"type":"array","items":{"type":"object","required":["position","token_id"],"properties":{"position":{"$ref":"#/components/schemas/TracePosition"},"token_id":{"type":"integer"}}}},
           "tensor_count":{"type":"integer"},"missing_count":{"type":"integer"},"intervention_count":{"type":"integer"},
           "hgn_projection":{"type":"object","additionalProperties":false,
