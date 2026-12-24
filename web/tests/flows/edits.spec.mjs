@@ -177,6 +177,182 @@ test('the operator removes the files of published revisions only', async ({ page
   expect(controller.requests('POST')).toHaveLength(0);
   await panel(page).getByRole('button', { name: 'Remove files', exact: true }).click();
   await expect(panel(page).getByText('The files of this revision were removed', { exact: false })).toBeVisible();
+  await expect(panel(page).getByRole('heading', { level: 2 })).toBeFocused();
   await expect(panel(page).getByRole('button', { name: 'Tensor diff' })).toHaveCount(0);
   expect(controller.requests('POST').map(r => r.body)).toEqual([{ sha256: SHA }]);
+});
+
+const focused = (page) => page.evaluate(() => document.activeElement?.tagName);
+const tree = (page) => page.getByRole('navigation', { name: /^Revisions of/ });
+const pendingRow = (n, over = {}) => revision(n, { state: 'publish_requested', check_bundle: bundle(), ...over });
+
+test('an indexed Hugging Face revision offers only the steps that it has', async ({ page, controller }) => {
+  serve(controller, [revision(1, { kind: 'scratch_indexed_hf', method: 'ablate_direction', provenance: { indexed_hf: { root_model: 'source-a', editor: uuid(50) } } })]);
+  await controller.open(page, `edits?rev=${uuid(1)}`);
+  await expect(panel(page).getByText('This revision is an indexed Hugging Face snapshot.', { exact: false })).toBeVisible();
+  await expect(panel(page).getByText('This format has no checks.')).toBeVisible();
+  await expect(panel(page).getByText(/Not converted|before a publish request/)).toHaveCount(0);
+  for (const name of ['Tensor diff', 'Behavior diff', 'Token loss diff', 'Open report', 'Run checks', 'Measure spectra']) {
+    await expect(page.getByRole('button', { name })).toHaveCount(0);
+  }
+  await expect(panel(page).getByRole('button', { name: 'Discard revision…' })).toBeEnabled();
+  await scan(page, 'main');
+});
+
+test('the operator declines a publish request', async ({ page, controller }) => {
+  let list = [revision(1), pendingRow(2, { parent: uuid(1) })];
+  controller.respond('GET', '/api/scratch', () => ({ json: list }));
+  let refuse = true;
+  controller.respond('POST', `/api/scratch/${uuid(2)}/discard`, () => {
+    if (refuse) return { status: 409, json: { error: 'wait for active scratch jobs to finish' } };
+    const row = { ...list[1], state: 'discarded' };
+    list = [list[0]];
+    return { json: row };
+  });
+  await controller.open(page, `edits?rev=${uuid(1)}`);
+  // The controller refuses a parent while it has children.
+  await expect(panel(page).getByRole('button', { name: 'Discard revision…' })).toBeDisabled();
+  await expect(panel(page).getByText('Discard its child revision first.')).toBeVisible();
+  await page.evaluate(id => { location.hash = `#/edits?rev=${id}`; }, uuid(2));
+  await expect(page.getByText('1 publish request waits for approval.', { exact: false })).toBeVisible();
+  await panel(page).getByRole('button', { name: 'Decline and discard…' }).press('Enter');
+  await expect(panel(page).getByRole('button', { name: 'Keep revision' })).toBeFocused();
+  await scan(page, '.detail');
+  const confirm = panel(page).getByRole('button', { name: 'Discard revision', exact: true });
+  await confirm.press('Enter');
+  await expect(panel(page).getByRole('alert')).toContainText('wait for active scratch jobs to finish');
+  expect(await focused(page)).toBe('BUTTON');
+  refuse = false;
+  await page.waitForTimeout(900);
+  await confirm.press('Enter');
+  const note = panel(page).getByRole('status').filter({ hasText: `You discarded revision ${uuid(2).slice(0, 8)}` });
+  await expect(note).toBeFocused();
+  await expect(page.getByText('waits for approval', { exact: false })).toHaveCount(0);
+  await expect(note.getByRole('link', { name: 'Open its parent' })).toHaveAttribute('href', `#/edits?rev=${uuid(1)}`);
+  expect(controller.requests('POST').map(r => r.body)).toEqual([{}, {}]);
+});
+
+test('the live region is quiet until the list changes', async ({ page, controller }) => {
+  const list = [revision(1)];
+  serve(controller, list);
+  await controller.open(page, `edits?rev=${uuid(1)}`);
+  await expect(page.getByText('Updates every 3 seconds.', { exact: false })).toBeVisible();
+  await page.evaluate(() => {
+    window.liveChanges = [];
+    for (const region of document.querySelectorAll('main [aria-live], main [role=status], main [role=alert]')) {
+      new MutationObserver(() => window.liveChanges.push(region.textContent)).observe(region, { childList: true, characterData: true, subtree: true });
+    }
+  });
+  const reads = controller.requests('GET', '/api/scratch').length;
+  await expect.poll(() => controller.requests('GET', '/api/scratch').length, { timeout: 15_000 }).toBeGreaterThanOrEqual(reads + 3);
+  expect(await page.evaluate(() => window.liveChanges)).toEqual([]);
+  list.push(pendingRow(2));
+  await expect.poll(() => page.evaluate(() => window.liveChanges.join(' ')), { timeout: 8000 }).toContain('Waits for approval: 00000000.');
+});
+
+test('a long chain stays on one level and shows the selected revision', async ({ page, controller }) => {
+  const chain = Array.from({ length: 24 }, (_, i) => revision(i + 1, i ? { parent: uuid(i) } : {}));
+  serve(controller, [...chain, revision(40, { parent: uuid(24) }), revision(41, { parent: uuid(24) })]);
+  await controller.open(page, `edits?rev=${uuid(22)}`);
+  const links = tree(page).getByRole('link');
+  await expect(links).toHaveCount(26);
+  const boxes = await links.evaluateAll(nodes => nodes.map(n => { const { left, width, height } = n.getBoundingClientRect(); return { left, width, height }; }));
+  for (const box of boxes.slice(0, 24)) expect(box.left).toBe(boxes[0].left);
+  expect(boxes[24].left).toBeGreaterThan(boxes[0].left); // The fork starts a level.
+  for (const box of boxes) expect(box.width).toBeGreaterThan(200);
+  await expect(links.nth(24)).toContainText(`Child of ${uuid(24).slice(0, 8)}`);
+  const inside = await tree(page).locator('[aria-current=true]').evaluate((node) => {
+    const box = node.closest('.box').getBoundingClientRect(), own = node.getBoundingClientRect();
+    return own.top >= box.top && own.bottom <= box.bottom;
+  });
+  expect(inside).toBe(true);
+  expect(await page.evaluate(() => scrollY)).toBe(0);
+  await scan(page, 'main');
+  await noOverflow(page);
+  if (process.env.EDITS_SHOTS) await page.screenshot({ path: `${process.env.EDITS_SHOTS}/chain-${test.info().project.name}.png` });
+});
+
+test('a selection in the lineage shows its detail', async ({ page, controller }) => {
+  serve(controller, Array.from({ length: 12 }, (_, i) => revision(i + 1, i ? { parent: uuid(i) } : {})));
+  await controller.open(page, 'edits');
+  const link = tree(page).getByRole('link').first();
+  await link.click();
+  const heading = panel(page).getByRole('heading', { level: 2 });
+  await expect(heading).toBeInViewport();
+  await expect(page.viewportSize().width < 960 ? heading : link).toBeFocused();
+});
+
+test('approval gives focus to its result', async ({ page, controller }) => {
+  const row = pendingRow(1);
+  serve(controller, [row]);
+  controller.respond('POST', `/api/admin/scratch/${uuid(1)}/approve`, () => {
+    Object.assign(row, { state: 'approved', library_model_id: 'library-new' });
+    return { json: row };
+  });
+  await controller.open(page, `edits?rev=${uuid(1)}`);
+  const open = panel(page).getByRole('button', { name: 'Approve publication…' });
+  await open.press('Enter');
+  const dialog = page.getByRole('dialog', { name: 'Approve publication' });
+  await dialog.getByRole('button', { name: 'Keep pending' }).press('Enter');
+  await expect(open).toBeFocused();
+  await open.press('Enter');
+  await dialog.getByRole('button', { name: 'Approve this hash' }).press('Enter');
+  await expect(panel(page).getByRole('status').filter({ hasText: 'Approved. Library entry library-new' })).toBeFocused();
+});
+
+for (const [name, change, text] of [
+  ['approved', (list) => { list[0] = { ...list[0], state: 'approved', library_model_id: 'library-new' }; }, 'The state is now Approved.'],
+  ['discarded', (list) => { list.length = 0; }, 'This revision was discarded.'],
+]) {
+  test(`the approval dialog stays open and says that the revision was ${name}`, async ({ page, controller }) => {
+    const list = [pendingRow(1)];
+    serve(controller, list);
+    await controller.open(page, `edits?rev=${uuid(1)}`);
+    await panel(page).getByRole('button', { name: 'Approve publication…' }).press('Enter');
+    const dialog = page.getByRole('dialog', { name: 'Approve publication' });
+    await expect(dialog).toBeVisible();
+    change(list);
+    await expect(dialog.getByRole('status')).toContainText(text, { timeout: 8000 });
+    await expect(dialog.getByRole('button', { name: 'Approve this hash' })).toHaveAttribute('aria-disabled', 'true');
+    await scan(page, 'dialog');
+    await dialog.getByRole('button', { name: 'Close' }).press('Enter');
+    await expect(dialog).toHaveCount(0);
+    await expect(panel(page).getByRole('heading', { level: 2 })).toBeFocused();
+    expect(controller.requests('POST')).toEqual([]);
+  });
+}
+
+test('the approval dialog keeps its decision in view', async ({ page, controller }) => {
+  serve(controller, [pendingRow(1, { check_bundle: bundle({ measured_report: destroyed, thresholds: { behavior: [{ metric: 'perplexity', max_increase: 5 }] },
+    behavior: { status: 'failed', reason: 'perplexity: parent 13.4, child 9210 breaks max_increase 5' } }) })]);
+  await page.setViewportSize({ width: page.viewportSize().width, height: 700 });
+  await controller.open(page, `edits?rev=${uuid(1)}`);
+  await panel(page).getByRole('button', { name: 'Approve publication…' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Approve publication' });
+  for (const control of [dialog.getByRole('heading', { level: 2 }), dialog.getByRole('checkbox'), dialog.getByRole('button', { name: 'Keep pending' }), dialog.getByRole('button', { name: 'Approve this hash' })]) {
+    await expect(control).toBeInViewport({ ratio: 1 });
+  }
+  const evidence = dialog.getByRole('region', { name: 'What you approve' });
+  expect(await evidence.evaluate(e => [e.clientHeight > 200, e.scrollWidth <= e.clientWidth])).toEqual([true, true]);
+  await scan(page, 'dialog');
+});
+
+test('a read keeps the focus on its button', async ({ page, controller }) => {
+  serve(controller, [revision(1, { check_bundle: bundle(), gguf }), revision(2, { parent: uuid(1), gguf })]);
+  const reply = (over) => async () => { await new Promise(r => setTimeout(r, 300)); return { json: { a: 'library-source', b: uuid(1), tensors: [], metrics: [], ...over } }; };
+  controller.respond('GET', '/api/diff/tensors', reply());
+  controller.respond('GET', '/api/diff/behavior', reply());
+  controller.respond('POST', `/api/scratch/${uuid(1)}/checks`, { status: 409, json: { error: 'the worker is busy' } });
+  await controller.open(page, `edits?rev=${uuid(1)}`);
+  for (const [name, result] of [['Tensor diff', 'No tensor changed.'], ['Behavior diff', 'No behavior metrics.']]) {
+    const button = panel(page).getByRole('button', { name });
+    await button.press('Enter');
+    await expect(panel(page).getByText(result)).toBeVisible();
+    await expect(button).toBeFocused();
+  }
+  await panel(page).getByText('Run checks', { exact: true }).first().click();
+  const run = panel(page).getByRole('button', { name: 'Run checks' });
+  await run.press('Enter');
+  await expect(panel(page).getByText('the worker is busy')).toBeVisible();
+  await expect(run).toBeFocused();
 });
