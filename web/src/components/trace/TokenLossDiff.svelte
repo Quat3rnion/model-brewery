@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api, errorText } from '../../lib/api';
   import { shortHash } from '../../lib/format';
+  import { keyed } from '../../lib/keyed.svelte';
 
   interface Sentence {
     index: number;
@@ -43,10 +44,7 @@
   const label = (token: Token) => token.piece.trim() ? token.piece : token.piece ? 'Space' : `Token ${token.id}`;
   const lossLabel = (n: number) => n < 0 ? 'Lower loss' : n > 0 ? 'Higher loss' : 'No change';
 
-  $effect(() => {
-    void child;
-    return () => active?.abort();
-  });
+  keyed(() => child, () => () => active?.abort());
 
   async function load(sentence?: number, start?: number) {
     active?.abort();

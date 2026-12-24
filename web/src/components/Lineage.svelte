@@ -21,6 +21,7 @@
   const labels: Record<string, string> = {
     rank_one_edit: 'Rank-one edit', low_rank_edit: 'Low-rank edit', sparse_edit: 'Sparse edit',
     fine_tune: 'Possible fine-tune', pruning: 'Pruning', merge: 'Merge',
+    unclassified: 'Related, kind not determined',
   };
   const statuses: Record<string, string> = {
     related: 'Related weights', no_match: 'No match', identical_weights: 'Identical weights',

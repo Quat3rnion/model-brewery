@@ -17,6 +17,8 @@ from tokenizers.pre_tokenizers import Whitespace
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from hgn_trace_fixture import fixture
 
+from acceptance_common import require
+
 CONTRAST = "c844b9b32e5547473b0b30268d99dde456657a5c3d5f98d4e92bbeffd4ac7987"
 
 
@@ -28,7 +30,7 @@ def contrast_fixture(root, cache):
     # The synthetic tokenizer maps each exact chat prompt to four known tokens.
     # The last three include a class token and two shared template tokens.
     prompts = cache / (CONTRAST + ".json")
-    assert digest(prompts) == CONTRAST
+    require(digest(prompts) == CONTRAST)
     vocab = ("<unk>", "poslow", "poshigh", "neglow", "neghigh", "tailY", "tailX", "ignored")
     tokenizer = Tokenizer(WordLevel({word: i for i, word in enumerate(vocab)}, unk_token="<unk>"))
     tokenizer.pre_tokenizer = Whitespace()
@@ -44,7 +46,7 @@ def contrast_fixture(root, cache):
                       f"<|im_start|>user\n{turns['user']}<|im_end|>\n"
                       "<|im_start|>assistant\n<think>\n\n</think>\n\n")
             replacements.append(Replace(prompt, f"ignored {cls}{size} tailY tailX"))
-    assert counts == {"train": 12, "held_out": 8}
+    require(counts == {"train": 12, "held_out": 8})
     tokenizer.normalizer = Sequence(replacements)
     fixture(root, tokenizer=tokenizer, embedding_rows=[
         (0, -1), (2, 1), (4, 1), (-2, 1), (-4, 1), (0, 1), (1, 0), (1, -1),
@@ -65,14 +67,14 @@ def check_oracle(row):
     expected_negative = [(1 - mean(cos)) / 3, (1 + mean(sin)) / 3] + [0] * 126
     unit_error = max(abs(a - b) for a, b in zip(row["unit_vector"], [1] + [0] * 127, strict=True))
     negative_error = max(abs(a - b) for a, b in zip(row["negative_mean"], expected_negative, strict=True))
-    assert unit_error < 1e-7 and negative_error < 1e-7
+    require(unit_error < 1e-7 and negative_error < 1e-7)
     for key, expected in {
         "norm": 2 * mean(cos) / 3,
         "held_out_margin": margin,
         "held_out_cohens_d": cohens_d,
         "mean_residual_norm": 4 * (mean(math.hypot(x, 1) for x in xs) + 2) / 3,
     }.items():
-        assert math.isclose(row[key], expected, rel_tol=1e-6), (key, row[key], expected)
+        require(math.isclose(row[key], expected, rel_tol=1e-6), (key, row[key], expected))
     return {"expected_cohens_d": cohens_d, "max_unit_error": unit_error,
             "max_negative_mean_error": negative_error}
 
@@ -106,17 +108,17 @@ def exercise(engine, cache, receipt):
         if process.returncode:
             raise RuntimeError(process.stderr)
         result = json.loads(process.stdout)
-        assert result["schema_version"] == 2 and not result["release_qualified"]
-        assert result["model_sha256"] == sha and result["runtime"] == "hgn_cpu"
-        assert result["last_k"] == 3 and result["position"] is None
-        assert result["assets_sha256"] == {name: pin["sha256"] for name, pin in assets.items()}
+        require(result["schema_version"] == 2 and not result["release_qualified"])
+        require(result["model_sha256"] == sha and result["runtime"] == "hgn_cpu")
+        require(result["last_k"] == 3 and result["position"] is None)
+        require(result["assets_sha256"] == {name: pin["sha256"] for name, pin in assets.items()})
         fit = result["fit"]
-        assert (fit["train_pairs"], fit["held_out_pairs"]) == (12, 8)
-        assert [row["layer"] for row in fit["layers"]] == [0, 1]
-        assert fit["selected_layer"] == 0, fit["selected_layer"]
+        require((fit["train_pairs"], fit["held_out_pairs"]) == (12, 8))
+        require([row["layer"] for row in fit["layers"]] == [0, 1])
+        require(fit["selected_layer"] == 0, fit["selected_layer"])
         for row in fit["layers"]:
-            assert row["held_out_cohens_d"] > 1
-            assert math.isclose(math.hypot(*row["unit_vector"]), 1, abs_tol=1e-7)
+            require(row["held_out_cohens_d"] > 1)
+            require(math.isclose(math.hypot(*row["unit_vector"]), 1, abs_tol=1e-7))
             oracle = check_oracle(row)
         receipt.write_text(json.dumps(result, indent=2) + "\n")
         print(json.dumps({"runtime_sha256": result["runtime_sha256"], "model_sha256": sha,

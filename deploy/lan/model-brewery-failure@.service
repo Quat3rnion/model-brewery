@@ -1,0 +1,8 @@
+[Unit]
+Description=Model Brewery failure notice for %i
+
+[Service]
+Type=oneshot
+ExecStart=-/usr/bin/systemd-cat -t model-brewery -p err /bin/echo "Model Brewery unit %i failed. Read: journalctl --user -u %i"
+# A desktop notice, when the host has a desktop session.
+ExecStart=-/usr/bin/notify-send -u critical "Model Brewery" "%i failed"

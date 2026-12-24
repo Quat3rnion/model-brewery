@@ -20,7 +20,7 @@ sys.path.insert(0, str(TOOL.parent))
 @unittest.skipUnless(FIXTURE, "set BREWERY_TEST_IQ1_S_GGUF to the real mixed IQ1_S fixture")
 class ExactSlice(unittest.TestCase):
     def setUp(self):
-        scratch = tempfile.TemporaryDirectory(prefix="ggml-in-hgn-", dir="/arboretum")
+        scratch = tempfile.TemporaryDirectory(prefix="ggml-in-hgn-")
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name)
         self.source = Path(FIXTURE)

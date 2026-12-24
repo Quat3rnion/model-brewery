@@ -40,6 +40,7 @@ mod spectra;
 mod store;
 mod suggestions;
 mod web;
+mod weight_files;
 mod weights;
 
 use dispatch::Dispatcher;
@@ -127,6 +128,12 @@ async fn main() -> Result<(), Error> {
         println!("brewery-release-activation-v1");
         return Ok(());
     }
+    // `flock --no-fork` passes the workflow lock to this process. A detached
+    // worker that inherits it keeps the lock after the controller stops.
+    // SAFETY: this only sets close-on-exec; it closes no descriptor.
+    unsafe {
+        libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, libc::CLOSE_RANGE_CLOEXEC);
+    }
     let listen: SocketAddr = env::var("BREWERY_LISTEN")
         .unwrap_or_else(|_| "127.0.0.1:4141".into())
         .parse()?;
@@ -161,6 +168,10 @@ async fn main() -> Result<(), Error> {
     let dist = std::path::absolute(env_path("BREWERY_WEB_DIST", "web/dist"))?;
     let dist = dist.canonicalize().unwrap_or(dist);
     let store = Store::open(&data)?;
+    // Cleanup only. A row that does not decode must not stop the controller.
+    if let Err(error) = scratch::reconcile(&store) {
+        eprintln!("Scratch cleanup stopped: {error}");
+    }
     let activation = release_activation::Activation::new(&data)?;
     let local_edit = Arc::new(
         local_edit::Lanes::prepare(&data, &dist, config_value.as_ref())

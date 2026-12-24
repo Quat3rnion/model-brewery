@@ -1,3 +1,4 @@
+use sha2::{Digest, Sha256};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use brewery_worker::{Bundle, CHUNK, Description, Plan, Rpc};
 use serde_json::{Value, json};
@@ -312,7 +313,9 @@ else:
             command,
             Some(&publish("hf", "indexed-producer", &json!(pin), host)),
         );
-        assert!(!status.success(), "{reply}");
+        // A transport-shape denial exits nonzero; a policy denial is a
+        // recorded failed reply.
+        assert!(!status.success() || reply["error"].is_string(), "{reply}");
         assert_eq!(reply["state"], "failed");
     };
     reject("start", "publish-wrong-host", "a");
@@ -440,8 +443,18 @@ fn indexed_scratch_edits_bf16_residual_writers_and_restores_parent() {
         prepare_gguf("snapshot-gguf", "snapshot-edit", &edit["revision_sha256"])["ok"]["state"],
         "queued"
     );
-    assert!(prepare_gguf("snapshot-wrong-pin", "snapshot-edit", &json!(pin))["error"].is_string());
-    assert!(prepare_gguf("snapshot-wrong-producer", "missing", &edit["revision_sha256"])["error"].is_string());
+    assert_eq!(
+        prepare_gguf("snapshot-wrong-pin", "snapshot-edit", &json!(pin))["ok"]["state"],
+        "failed"
+    );
+    assert_eq!(
+        prepare_gguf(
+            "snapshot-wrong-producer",
+            "missing",
+            &edit["revision_sha256"]
+        )["ok"]["state"],
+        "failed"
+    );
     assert!(!child_path.join(".cache").exists());
     assert_eq!(
         fs::read(child_path.join("tokenizer-compat/tokenizer.json")).unwrap(),
@@ -486,24 +499,37 @@ fn indexed_scratch_edits_bf16_residual_writers_and_restores_parent() {
             "kernel":{"shape":"flat","peak":0,"width":1.,"min_weight":0.},"variant":"plain","alpha":1.}}}),
     );
     assert_eq!(embedded["delta"]["changed_tensors"], 8);
-    let edited_shard = backing.join("snapshot-embedding-edit/brewery-private-hf-scratch")
+    let edited_shard = backing
+        .join("snapshot-embedding-edit/brewery-private-hf-scratch")
         .join(unchanged.file_name().unwrap());
-    assert_eq!(tensor(&edited_shard, QWEN_EMBEDDING), [0, 0x4000, 0, 0x4080]);
-    assert_eq!(tensor(&edited_shard, QWEN_PLE_VALUE), [0, 0, 0x4040, 0x4080]);
+    assert_eq!(
+        tensor(&edited_shard, QWEN_EMBEDDING),
+        [0, 0x4000, 0, 0x4080]
+    );
+    assert_eq!(
+        tensor(&edited_shard, QWEN_PLE_VALUE),
+        [0, 0, 0x4040, 0x4080]
+    );
     let restored = submit(
         "snapshot-embedding-revert",
         json!({"parent_sha256":embedded["revision_sha256"],"producer":"snapshot-embedding-edit","revert":true}),
     );
     assert_eq!(restored["revision_sha256"], pin);
-    assert_eq!(fixture_tree_pin(&backing.join("snapshot-embedding-revert/brewery-private-hf-scratch")), pin);
+    assert_eq!(
+        fixture_tree_pin(&backing.join("snapshot-embedding-revert/brewery-private-hf-scratch")),
+        pin
+    );
 }
 
 fn testrpc_prepare(rig: &Rig, id: &str, job: Value) -> Value {
-    rig.rpc_raw(&serde_json::to_value(Rpc::Prepare {
-        id: id.into(),
-        action: "start".into(),
-        job: serde_json::from_value(job).unwrap(),
-    }).unwrap())
+    rig.rpc_raw(
+        &serde_json::to_value(Rpc::Prepare {
+            id: id.into(),
+            action: "start".into(),
+            job: serde_json::from_value(job).unwrap(),
+        })
+        .unwrap(),
+    )
 }
 
 #[test]
@@ -594,13 +620,20 @@ fn strata_prepare_does_not_write_outside_worker_job_scope() {
     fs::write(&t.b, config.to_string()).unwrap();
     fs::set_permissions(&t.b, fs::Permissions::from_mode(0o600)).unwrap();
 
-    for (kind, outside) in [("strata_inspect", "outside-inspect"), ("strata_verify", "outside-verify")] {
+    for (kind, outside) in [
+        ("strata_inspect", "outside-inspect"),
+        ("strata_verify", "outside-verify"),
+    ] {
         let job = json!({"kind":kind,"inputs":[{"host":"b","kind":"strata","path":source}]});
         let reply = testrpc_prepare(&t, outside, job);
-        assert!(!t.root.join("b/jobs").join(outside).exists(), "{kind}: {reply}");
+        assert!(
+            !t.root.join("b/jobs").join(outside).exists(),
+            "{kind}: {reply}"
+        );
         assert_eq!(reply["error"], "scratch worker config is scoped to one job");
     }
-    let job = json!({"kind":"strata_inspect","inputs":[{"host":"b","kind":"strata","path":source}]});
+    let job =
+        json!({"kind":"strata_inspect","inputs":[{"host":"b","kind":"strata","path":source}]});
     let denied = testrpc_prepare(&t, "scoped-job", job.clone());
     assert_eq!(denied["ok"]["state"], "failed", "{denied}");
     assert_eq!(testrpc_prepare(&t, "scoped-job", job), denied);
@@ -1594,6 +1627,59 @@ fn cancelled_safetensors_job_removes_unpublished_weight_output() {
 }
 
 #[test]
+fn cancelled_heretic_job_removes_its_run_directory() {
+    let t = Rig::new();
+    let source = t.src.join("model.safetensors");
+    fs::write(&source, b"fixture").unwrap();
+    let runtime = t.root.join("heretic-runtime");
+    let run = runtime.join("runs/brewery-abc123");
+    let other = runtime.join("runs/brewery-zzz999");
+    fs::create_dir_all(&other).unwrap();
+    // The stub leaves what a killed engine leaves: its run and the marker.
+    fs::write(
+        t.root.join("engine"),
+        format!(
+            "#!/bin/sh\nset -eu\ncat >/dev/null\nmkdir {run}\nprintf %s {run} > heretic-run\nexec sleep 60\n",
+            run = run.display()
+        ),
+    )
+    .unwrap();
+    let pin = format!("{:x}", Sha256::digest(b"fixture"));
+    let id = "heretic-cancelled";
+    let mut config: Value = serde_json::from_slice(&fs::read(&t.b).unwrap()).unwrap();
+    let admission = t.root.join("heretic-admission");
+    fs::write(&admission, "#!/bin/sh\nshift 2\nexec \"$@\"\n").unwrap();
+    fs::set_permissions(&admission, fs::Permissions::from_mode(0o700)).unwrap();
+    config["admission"] = json!(admission);
+    config["engine_env"] =
+        json!({ "BREWERY_HERETIC_RUNTIME": runtime, "BREWERY_ALLOW_GPU_LOAD": "1" });
+    config["scratch_access"] = json!({"job_id":id,"paths":{(source.to_str().unwrap()):pin}});
+    fs::write(&t.b, config.to_string()).unwrap();
+    fs::set_permissions(&t.b, fs::Permissions::from_mode(0o600)).unwrap();
+    let started = t.dispatch(
+        "start",
+        id,
+        Some(&json!({
+            "kind":"heretic",
+            "inputs":[{"kind":"safetensors","host":"b","path":source,"sha256":pin}],
+            "options":{"kind":"heretic","base_sha256":pin,"base_hf_commit":null,"manifest":null,
+                "invocation":{"profile":"fixture","trials":1,"trial_index":0,"seed":0}}
+        })),
+    );
+    assert_ne!(started["state"], "failed", "{started}");
+    let marker = t.root.join("b/jobs").join(id).join("work/heretic-run");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !marker.exists() {
+        assert!(Instant::now() < deadline, "engine did not start: {}", t.dispatch("status", id, None));
+        thread::sleep(Duration::from_millis(20));
+    }
+    t.dispatch("cancel", id, None);
+    t.wait(id, "cancelled");
+    assert!(!run.exists(), "cancelled run directory stayed");
+    assert!(other.exists());
+}
+
+#[test]
 fn packed_gate_denial_is_terminal_for_the_same_job_id() {
     let t = Rig::new();
     let source = t.src.join("packed.gguf");
@@ -1639,18 +1725,19 @@ fn weight_hgn_requires_explicit_opt_in_and_resolves_only_single_files() {
     config["engine_env"] = json!({"BREWERY_WEIGHT_EDIT":t.root.join("engine")});
     fs::write(&t.b, config.to_string()).unwrap();
     let input = json!({"kind":"hgn","host":"b","path":hgn});
-    assert!(
-        resolve_input(
-            &t,
-            "unconfigured",
-            "start",
-            "weight_inspect",
-            0,
-            input.clone()
-        )["error"]
-            .as_str()
-            .unwrap()
-            .contains("HGN weight editing is not configured")
+    resolve_input(
+        &t,
+        "unconfigured",
+        "start",
+        "weight_inspect",
+        0,
+        input.clone(),
+    );
+    assert_eq!(
+        t.rpc(Rpc::Status {
+            id: "unconfigured".into()
+        })["error"],
+        "HGN weight editing is not configured on this worker"
     );
     config["engine_env"]["BREWERY_WEIGHT_HGN"] = json!("1");
     fs::write(&t.b, config.to_string()).unwrap();

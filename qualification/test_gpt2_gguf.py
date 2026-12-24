@@ -13,7 +13,7 @@ CLI = Path(__file__).resolve().parents[1] / "tools/gguf-export-hf"
 
 class Gpt2Gguf(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(dir="/arboretum")
+        tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.source = self.root / "weights.safetensors"

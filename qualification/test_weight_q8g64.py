@@ -83,7 +83,7 @@ class FixedScale(unittest.TestCase):
 
     @unittest.skipUnless(os.getenv("BREWERY_Q8G64_C_ORACLE") == "1", "set BREWERY_Q8G64_C_ORACLE=1")
     def test_against_c_decoder_and_preserves_every_other_byte_and_value(self):
-        with tempfile.TemporaryDirectory(prefix="q8g64-oracle-", dir="/arboretum") as directory:
+        with tempfile.TemporaryDirectory(prefix="q8g64-oracle-") as directory:
             library = Path(directory) / "decoder.so"
             subprocess.run([
                 "resource-queue", "run", "--resource", "build", "--flock", "build",

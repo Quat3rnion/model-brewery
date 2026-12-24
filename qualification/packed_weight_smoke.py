@@ -9,6 +9,8 @@ import sys
 import gguf
 import numpy as np
 
+from acceptance_common import require
+
 
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 NAME = "blk.0.attn_q.weight"
@@ -27,7 +29,7 @@ def run(source, out, kind):
     pin = hashlib.sha256(data).hexdigest()
     out.mkdir(exist_ok=False)
     tensor = next(t for t in gguf.GGUFReader(source).tensors if t.name == NAME)
-    assert tensor.tensor_type.name == kind
+    require(tensor.tensor_type.name == kind)
     w = gguf.dequantize(tensor.data, tensor.tensor_type)
     # Set one code to a different representable code in the same block.
     j = next(i for i in range(1, 32) if w[0, i] != w[0, 0])
@@ -49,16 +51,16 @@ def run(source, out, kind):
         proposal = cli(*args)
         pp = out/(mode+".json")
         pp.write_text(json.dumps(proposal))
-        assert proposal["edits"][0]["after"] == goal
+        require(proposal["edits"][0]["after"] == goal)
         dest = out/(mode+".gguf")
         cli("weight_edit.py", "apply", source, pp, dest)
         other = dest.read_bytes()
-        assert len(other) == len(data) and sum(x != y for x, y in zip(data, other)) == 1
+        require(len(other) == len(data) and sum(x != y for x, y in zip(data, other)) == 1)
         again = next(t for t in gguf.GGUFReader(dest).tensors if t.name == NAME)
-        assert again.tensor_type == tensor.tensor_type
+        require(again.tensor_type == tensor.tensor_type)
         z = gguf.dequantize(again.data, again.tensor_type)
-        assert z[0, 0] == goal and np.count_nonzero(z != w) == 1
-    assert source.read_bytes() == data
+        require(z[0, 0] == goal and np.count_nonzero(z != w) == 1)
+    require(source.read_bytes() == data)
     return {"codec": kind, "manual_and_tuned": True, "before": float(w[0, 0]), "after": goal}
 
 

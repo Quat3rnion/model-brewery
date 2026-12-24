@@ -18,6 +18,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from acceptance_common import stop
 
 
 def require(ok, message):
@@ -88,8 +89,7 @@ ForceCommand {forced}
                 raise RuntimeError("sshd not ready")
             yield fixture
         finally:
-            proc.terminate()
-            proc.wait(timeout=8)
+            stop(proc, 8)
 
 
 def smoke(bin_dir, web_dist, models, root, ssh_fixture, suite=None, report_file=None):

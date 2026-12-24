@@ -1,10 +1,9 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
-  import { api, errorText } from '../lib/api';
+  import { api } from '../lib/api';
   import { brewery } from '../lib/store.svelte';
   import { hashParam, route } from '../lib/route.svelte';
   import { Submitter } from '../lib/submit.svelte';
-  import { capability, formatBytes, formatTime, isTerminal, modelLabel, newestFirst } from '../lib/format';
+  import { capability, formatBytes, formatTime, modelLabel, newestFirst } from '../lib/format';
   import { obj } from '../lib/reports';
   import {
     MAX_PATCHES,
@@ -29,7 +28,8 @@
   import CancelButton from '../components/CancelButton.svelte';
   import JobLink from '../components/JobLink.svelte';
   import TraceResults from '../components/trace/TraceResults.svelte';
-  import type { JobDetail } from '../lib/types';
+  import LoadError from '../components/LoadError.svelte';
+  import { JobReader } from '../lib/job-reader.svelte';
 
   const HGN_KINDS = ['hgn', 'hgn-v2'];
   const TRACE_KINDS = ['gguf', ...HGN_KINDS];
@@ -179,26 +179,8 @@
   });
   const selectedId = $derived(hashParam(hash, 'job') ?? traces[0]?.id ?? null);
   const selected = $derived(traces.find((j) => j.id === selectedId) ?? null);
-  let detail = $state<JobDetail | null>(null);
-  let detailError = $state<string | null>(null);
-  $effect(() => {
-    const id = selected?.id;
-    const state = selected?.state;
-    detail = null;
-    detailError = null;
-    if (!id || state !== 'succeeded') return;
-    let stop = false;
-    untrack(() => brewery.loadJob(id, !isTerminal(state)))
-      .then((d) => {
-        if (!stop) detail = d;
-      })
-      .catch((e) => {
-        if (!stop) detailError = errorText(e);
-      });
-    return () => {
-      stop = true;
-    };
-  });
+  const reader = new JobReader(() => selected?.state === 'succeeded' ? selected : null);
+  const detail = $derived(reader.finished);
   const uid = $props.id();
 </script>
 
@@ -423,8 +405,8 @@
           <JobProgress job={selected} label="Trace progress" />
           <div><CancelButton job={selected} small={false} /></div>
         {:else if selected.state === 'succeeded'}
-          {#if detailError}<p class="note bad" role="alert">{detailError}</p>
-          {:else if detail}<TraceResults jobId={selected.id} result={detail.result} hasSae={!!detail.options?.sae} />
+          {#if detail}<TraceResults jobId={selected.id} result={detail.result} hasSae={!!detail.options?.sae} />
+          {:else if reader.error}<LoadError text="The trace could not be loaded: {reader.error}" retry={reader.retry} />
           {:else}<p class="muted small">Loading…</p>{/if}
         {:else}
           <p class="note bad" role="alert">The trace did not finish ({selected.state}). {selected.error ?? ''}</p>

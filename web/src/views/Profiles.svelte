@@ -21,14 +21,13 @@
   import LayerMap from '../components/profiles/LayerMap.svelte';
   import TensorList from '../components/profiles/TensorList.svelte';
   import Badge from '../components/Badge.svelte';
+  import LoadError from '../components/LoadError.svelte';
   import GgufEditor from '../components/profiles/GgufEditor.svelte';
   import { focusAfterRemoval } from '../lib/focus';
   import { hashParam, route } from '../lib/route.svelte';
   import { unsavedChanges } from '../lib/unsaved-changes.svelte';
 
-  $effect(() => {
-    void profileStore.load();
-  });
+  $effect(() => { void profileStore.load(); });
   const cat = $derived(profileStore.catalog);
   const format = $derived(hashParam(route.hash, 'format') === 'gguf' ? 'gguf' : 'hgn');
   function setFormat(event: MouseEvent, next: 'hgn' | 'gguf') {
@@ -141,16 +140,17 @@
   </div>
 
   {#if format === 'gguf'}
-    {#if profileStore.status === 'loading' || profileStore.status === 'idle'}<p class="muted">Loading…</p>
-    {:else if profileStore.gguf}<GgufEditor catalog={profileStore.gguf} />
+    {#if profileStore.ggufSavedError}<LoadError text="Saved GGUF profiles could not be loaded: {profileStore.ggufSavedError}" retry={() => profileStore.load(true)} />{/if}
+    {#if profileStore.gguf}<GgufEditor catalog={profileStore.gguf} />
+    {:else if profileStore.ggufStatus === 'loading' || profileStore.ggufStatus === 'idle'}<p class="muted">Loading…</p>
     {:else if profileStore.ggufStatus === 'unavailable'}<p class="note warn">This controller does not provide GGUF output profiles.</p>
-    {:else}<div class="note bad" role="alert"><p>The GGUF catalog could not be loaded.</p><button type="button" class="btn small" onclick={() => profileStore.load(true)}>Retry</button></div>{/if}
-  {:else if profileStore.status === 'loading' && !cat}
+    {:else}<LoadError text="The GGUF catalog could not be loaded: {profileStore.ggufError}" retry={() => profileStore.load(true)} />{/if}
+  {:else if (profileStore.status === 'loading' || profileStore.status === 'idle') && !cat}
     <p class="muted">Loading catalog…</p>
   {:else if profileStore.status === 'unavailable'}
     <p class="note warn">This controller does not provide conversion profiles.</p>
   {:else if profileStore.status === 'error'}
-    <div class="note bad" role="alert"><p>The catalog could not be loaded: {profileStore.error}</p><button type="button" class="btn small" onclick={() => profileStore.load(true)}>Retry</button></div>
+    <LoadError text="The catalog could not be loaded: {profileStore.error}" retry={() => profileStore.load(true)} />
   {:else if cat}
     <section class="panel" aria-labelledby="pl-h">
       <header>

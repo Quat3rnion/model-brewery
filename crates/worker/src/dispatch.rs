@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, Read, Write},
     path::PathBuf,
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -70,6 +70,8 @@ impl Host {
                     "-o",
                     "PermitLocalCommand=no",
                     "-o",
+                    "LogLevel=ERROR",
+                    "-o",
                     "ControlMaster=no",
                     "-o",
                     "ControlPath=none",
@@ -119,6 +121,43 @@ fn managed_remote_path(path: &str) -> bool {
         })
 }
 
+/// The stderr of one transport child. A run can start thousands of children,
+/// so only the newest part is kept, and it is shown only when a child fails.
+struct Diagnostics(Option<std::thread::JoinHandle<Vec<u8>>>);
+
+const DIAGNOSTIC_TAIL: usize = 4096;
+
+impl Diagnostics {
+    fn drain(child: &mut std::process::Child) -> Self {
+        Self(child.stderr.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                let mut tail = Vec::new();
+                let mut chunk = [0; 4096];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) => return tail,
+                        Ok(n) => {
+                            tail.extend_from_slice(&chunk[..n]);
+                            let excess = tail.len().saturating_sub(DIAGNOSTIC_TAIL);
+                            tail.drain(..excess);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => return tail,
+                    }
+                }
+            })
+        }))
+    }
+
+    fn report(self, failed: bool) {
+        if let Some(Ok(tail)) = self.0.map(std::thread::JoinHandle::join)
+            && failed
+        {
+            let _ = std::io::stderr().write_all(&tail);
+        }
+    }
+}
+
 #[derive(Debug)]
 enum Error {
     Transport(anyhow::Error),
@@ -159,11 +198,12 @@ impl Config {
             .command()?;
         c.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+            .stderr(Stdio::piped());
         let mut child = c
             .spawn()
             .context("launch source worker transport")
             .map_err(Error::Transport)?;
+        let diagnostics = Diagnostics::drain(&mut child);
         let result = (|| {
             serde_json::to_writer(
                 child.stdin.take().unwrap(),
@@ -239,6 +279,7 @@ impl Config {
             .wait()
             .context("wait for source transport")
             .map_err(Error::Transport)?;
+        diagnostics.report(result.is_err() || !status.success());
         if result.is_ok() && !status.success() {
             return Err(Error::Transport(anyhow::anyhow!(
                 "worker transport to {source} exited {status}"
@@ -255,11 +296,12 @@ impl Config {
             .command()?;
         c.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+            .stderr(Stdio::piped());
         let mut child = c
             .spawn()
             .context("launch worker transport")
             .map_err(Error::Transport)?;
+        let diagnostics = Diagnostics::drain(&mut child);
         let mut stdin = child.stdin.take().unwrap();
         if let Err(e) = serde_json::to_writer(&mut stdin, &request) {
             drop(stdin);
@@ -274,6 +316,7 @@ impl Config {
             Rpc::DirectionModel(_) => 2048,
             // The 4 KiB engine reply gains a worker envelope and expected pin.
             Rpc::OfflineInferenceProbe { .. } => 8192,
+            Rpc::Read { .. } => CHUNK_LIMIT,
             _ => LIMIT,
         };
         let value = decode_limited::<Value>(child.stdout.take().unwrap(), limit);
@@ -284,6 +327,7 @@ impl Config {
             .wait()
             .context("wait for worker transport")
             .map_err(Error::Transport)?;
+        diagnostics.report(value.is_err() || !status.success());
         if !status.success() {
             return Err(Error::Transport(anyhow::anyhow!(
                 "worker transport to {alias} exited {status}"
@@ -321,11 +365,20 @@ fn stage(cfg: &Config, action: &str, dest: &str, id: &str, job: Job) -> Wire<Rep
             "STRATA jobs require a direct input on the selected source worker",
         )?;
     }
-    if job.inputs.first().is_some_and(|i| brewery_worker::qwen4_direction::job(&job.kind, &i.kind)) {
-        ensure_wire(action == "start" && job.inputs.len() == 1 && job.inputs[0].host == dest,
-            "Qwen4 direction jobs require an indexed HF input on the source worker")?;
+    if job
+        .inputs
+        .first()
+        .is_some_and(|i| brewery_worker::qwen4_direction::job(&job.kind, &i.kind))
+    {
+        ensure_wire(
+            action == "start" && job.inputs.len() == 1 && job.inputs[0].host == dest,
+            "Qwen4 direction jobs require an indexed HF input on the source worker",
+        )?;
     }
-    if matches!(job.kind.as_str(), hf_download::REGISTER | hf_download::PUBLISH) {
+    if matches!(
+        job.kind.as_str(),
+        hf_download::REGISTER | hf_download::PUBLISH
+    ) {
         ensure_wire(
             action == "start" && matches!(job.inputs.as_slice(), [i] if i.host == dest),
             "Hugging Face job requires a direct artifact on the selected worker",
@@ -460,6 +513,8 @@ fn stage(cfg: &Config, action: &str, dest: &str, id: &str, job: Job) -> Wire<Rep
                 .zip(plan.offsets)
                 .filter(|(entry, offset)| *offset < entry.bytes)
                 .collect();
+            // A target that does not name a chunk size accepts only CHUNK.
+            let max_chunk = plan.max_chunk.map(|max| max.min(MAX_CHUNK));
             // Bound live transport processes and buffered chunks independently
             // of the CPU budget. Each file keeps its existing ordered offsets.
             const RELAYS: usize = 4;
@@ -502,6 +557,7 @@ fn stage(cfg: &Config, action: &str, dest: &str, id: &str, job: Job) -> Wire<Rep
                                     root: d.root.clone(),
                                     entry: entry.clone(),
                                     offset,
+                                    max: max_chunk,
                                 },
                             )?;
                             checkpoint(0)?;

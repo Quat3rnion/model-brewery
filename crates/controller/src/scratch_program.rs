@@ -149,7 +149,7 @@ pub(super) async fn compile(
 fn build(app: &App, request: Compile, key: Option<&Submission<'_>>) -> Mutation {
     let (root, reserve) = {
         let store = app.store.lock().map_err(ApiError::storage)?;
-        if store.scratch_count().map_err(ApiError::storage)? >= LIMIT {
+        if store.scratch_reserved().map_err(ApiError::storage)? >= LIMIT {
             return Err(conflict("scratch revision limit reached"));
         }
         (
@@ -243,6 +243,7 @@ fn build(app: &App, request: Compile, key: Option<&Submission<'_>>) -> Mutation 
             delta_bytes: 0,
             delta_sha256: EMPTY_SHA256.into(),
         },
+        files_discarded_at_ms: None,
         check_bundle: None,
         gguf: None,
     };

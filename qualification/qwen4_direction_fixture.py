@@ -4,12 +4,13 @@ import argparse
 from hashlib import sha256
 import itertools
 import json
-import os
 from pathlib import Path
 import subprocess
 import time
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+
+from acceptance_common import clean_env, require, stop
 
 
 def write(path, obj):
@@ -126,17 +127,17 @@ def check(bins, runtime, work, port):
             result = api("/api/jobs/" + job["id"])
             if result["state"] == "succeeded":
                 return result["result"]
-            assert result["state"] not in {"failed", "cancelled"}, result
+            require(result["state"] not in {"failed", "cancelled"}, result)
             time.sleep(0.25)
         raise AssertionError(f"timed out: {job['id']}")
 
     def mcp(name, arguments):
         reply = api("/mcp", dict(jsonrpc="2.0", id=1, method="tools/call",
                                  params=dict(name=name, arguments=arguments)))
-        assert not reply.get("error") and not reply["result"]["isError"], reply
+        require(not reply.get("error") and not reply["result"]["isError"], reply)
         return reply["result"]["structuredContent"]
 
-    config = dict(os.environ, BREWERY_LISTEN=base.removeprefix("http://"),
+    config = clean_env(work, BREWERY_LISTEN=base.removeprefix("http://"),
                   BREWERY_DATA=str(work / "state"), BREWERY_DISPATCH=str(bins / "brewery-dispatch"),
                   BREWERY_DISPATCH_CONFIG=str(work / "dispatch.json"),
                   BREWERY_EVALUATION_OPERATOR_FILE=str(credential), BREWERY_POLL_MS="50",
@@ -145,7 +146,7 @@ def check(bins, runtime, work, port):
         proc = subprocess.Popen([bins / "brewery"], env=config, stdout=log, stderr=log)
         try:
             for _ in range(400):
-                assert proc.poll() is None, (work / "controller.log").read_text()
+                require(proc.poll() is None, (work / "controller.log").read_text())
                 if "brewery listening" in (work / "controller.log").read_text():
                     break
                 time.sleep(0.1)
@@ -163,18 +164,18 @@ def check(bins, runtime, work, port):
                 options=dict(model_sha256=pin, layers=[0, 1], last_k=2, registered=dict(name="tiny-qwen4")),
             ))
             fit = terminal(fit_job)
-            assert fit["runtime"] == "qwen4_moe" and fit["last_k"] == 2, fit
-            assert fit["contrast_sha256"] == contrast
-            assert (fit["fit"]["train_pairs"], fit["fit"]["held_out_pairs"]) == (2, 2)
+            require(fit["runtime"] == "qwen4_moe" and fit["last_k"] == 2, fit)
+            require(fit["contrast_sha256"] == contrast)
+            require((fit["fit"]["train_pairs"], fit["fit"]["held_out_pairs"]) == (2, 2))
             # Reference values from NumPy projection of directly captured
             # residuals of token IDs [10, user_token, 11], seed 316.
             for row, expected in zip(fit["fit"]["layers"], [-2.02982, -0.99631], strict=True):
-                assert abs(sum(x * x for x in row["unit_vector"]) - 1) < 1e-5
-                assert abs(row["held_out_cohens_d"] - expected) < 0.03, row
+                require(abs(sum(x * x for x in row["unit_vector"]) - 1) < 1e-5)
+                require(abs(row["held_out_cohens_d"] - expected) < 0.03, row)
             for actual, expected in zip(fit["fit_cohens_d"], [9.21813, 8.49021], strict=True):
-                assert abs(actual - expected) < 0.03, fit
+                require(abs(actual - expected) < 0.03, fit)
             selected = api(f"/api/directions/{fit_job['id']}/versions/2?layer=1")
-            assert selected["direction"]["fit_cohens_d"] == [fit["fit_cohens_d"][1]]
+            require(selected["direction"]["fit_cohens_d"] == [fit["fit_cohens_d"][1]])
             screens = []
             for mode, enabled in [("weight_edit", False), ("weight_edit", True),
                                   ("ple_output_reference", True)]:
@@ -183,27 +184,27 @@ def check(bins, runtime, work, port):
                     qwen4=True, sha256=pin, direction_id=fit_job["id"], source_layer=1,
                     marker_token=2, alphas=[1.0], include_embeddings=enabled, embedding_mode=mode,
                 )))
-                assert result["embedding_mode"] == mode and result["include_embeddings"] == enabled
-                assert result["rows"][0]["positive"]["mean_kl_first"] == 0
-                assert result["rows"][1]["negative"]["mean_kl_first"] > 0, result
-                assert result["rows"][1]["negative"]["n"] == 2
+                require(result["embedding_mode"] == mode and result["include_embeddings"] == enabled)
+                require(result["rows"][0]["positive"]["mean_kl_first"] == 0)
+                require(result["rows"][1]["negative"]["mean_kl_first"] > 0, result)
+                require(result["rows"][1]["negative"]["n"] == 2)
                 screens.append(result["rows"][1])
-            assert len({r["negative"]["mean_kl_first"] for r in screens}) == 3, screens
+            require(len({r["negative"]["mean_kl_first"] for r in screens}) == 3, screens)
 
             def worker(action, job, body=None):
-                env = dict(os.environ, BREWERY_DISPATCH_CONFIG=str(work / "dispatch.json"))
+                env = clean_env(work, BREWERY_DISPATCH_CONFIG=work / "dispatch.json")
                 raw = subprocess.run([bins / "brewery-dispatch", action, "fixture", job],
                                      input=json.dumps(body) if body is not None else "",
                                      text=True, capture_output=True, env=env)
-                assert raw.returncode in (0, 2), raw.stderr
+                require(raw.returncode in (0, 2), raw.stderr)
                 return json.loads(raw.stdout)
 
             def worker_result(name, job):
                 first = worker("start", name, job)
-                assert first["state"] != "failed", first
+                require(first["state"] != "failed", first)
                 for _ in range(450):
                     row = worker("status", name)
-                    assert row["state"] != "failed", row
+                    require(row["state"] != "failed", row)
                     if row["state"] == "succeeded":
                         return row["result"]
                     time.sleep(0.1)
@@ -215,7 +216,7 @@ def check(bins, runtime, work, port):
                 inputs=[dict(source_input, id="no-such-producer", indexed_qwen4_direction_source=pin)],
                 options=dict(model_sha256=pin, layers=[1], registered=fit["registered"]),
             ))
-            assert rejected["state"] == "failed", rejected
+            require(rejected["state"] == "failed", rejected)
             edit = worker_result("fixture-edit", dict(kind="scratch_indexed_hf", inputs=[source_input], options={
                 "parent_sha256": pin, "edit": {
                     "include_embeddings": True, "direction": fit["fit"]["layers"][1]["unit_vector"],
@@ -224,7 +225,7 @@ def check(bins, runtime, work, port):
                 },
             }))
             child = edit["report"]["revision_sha256"]
-            assert edit["report"]["delta"]["changed_tensors"] == 8 and child != pin, edit
+            require(edit["report"]["delta"]["changed_tensors"] == 8 and child != pin, edit)
             scratch = dict(source_input, id="fixture-edit", indexed_qwen4_direction_source=child)
             scratch_fit = worker_result("scratch-fit", dict(
                 kind="behavior_direction", inputs=[scratch], options=dict(
@@ -232,7 +233,7 @@ def check(bins, runtime, work, port):
                     registered=fit["registered"],
                 ),
             ))
-            assert scratch_fit["model_id"] == scratch["id"] and scratch_fit["model_sha256"] == child
+            require(scratch_fit["model_id"] == scratch["id"] and scratch_fit["model_sha256"] == child)
             scratch_screen = worker_result("scratch-screen", dict(
                 kind="qwen4_ablation_screen", inputs=[scratch], options=dict(
                     model_sha256=child, source_layer=1, registered=fit["registered"],
@@ -244,20 +245,19 @@ def check(bins, runtime, work, port):
             # Stock on the physical child should agree with the parent's
             # weight-edit screen to BF16 tolerance, but not require bit parity.
             for side in ("positive", "negative"):
-                assert abs(scratch_screen["rows"][0][side]["mean_p_marker"] - screens[1][side]["mean_p_marker"]) < 0.0005
+                require(abs(scratch_screen["rows"][0][side]["mean_p_marker"] - screens[1][side]["mean_p_marker"]) < 0.0005)
             undo = worker_result("fixture-revert", dict(
                 kind="scratch_indexed_hf", inputs=[source_input],
                 options=dict(parent_sha256=child, producer="fixture-edit", revert=True),
             ))
-            assert undo["report"]["revision_sha256"] == pin
-            assert not list((work / "staging").iterdir()), "Qwen4 staging was not removed"
+            require(undo["report"]["revision_sha256"] == pin)
+            require(not list((work / "staging").iterdir()), "Qwen4 staging was not removed")
             print(json.dumps({"controller": base, "fit": fit_job["id"], "model_sha256": pin,
                               "contrast_sha256": contrast, "fit_layers": 2, "screen_modes": 3,
                               "indexed_scratch": {"edited_tree_sha256": child, "reverted_tree_sha256": pin,
                                                   "fit": True, "screen": True}}))
         finally:
-            proc.terminate()
-            proc.wait(timeout=10)
+            stop(proc, 10)
 
 
 if __name__ == "__main__":
@@ -267,5 +267,5 @@ if __name__ == "__main__":
     parser.add_argument("work", type=Path)
     parser.add_argument("--port", type=int, default=4259)
     args = parser.parse_args()
-    assert args.port not in {3000, 4095, 4141}
+    require(args.port not in {3000, 4095, 4141})
     check(args.binaries.resolve(), args.runtime.resolve(), args.work.resolve(), args.port)

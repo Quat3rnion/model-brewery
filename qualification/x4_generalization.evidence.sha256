@@ -1,0 +1,5 @@
+# SHA-256 of the evidence reports that x4_generalization.md relies on.
+# Paths are relative to the scratch root of the qualification host, which is not
+# durable storage. A digest identifies a report; it does not recreate it.
+eb8e7d6a3aadea6ee8a4cd6277a6fe4614c89e7b53e6671492b93c96ca2bc39e  x4g-evidence/plans.json
+c1aac591f333249c880b3c0e878845402ead31d5beb0d9348d0fbee266cbaed8  x4g-evidence/results.json

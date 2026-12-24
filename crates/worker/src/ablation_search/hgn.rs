@@ -86,33 +86,22 @@ impl Request {
     pub fn parse(value: &Value) -> Result<Self> {
         let r: Self = serde_json::from_value(value.clone())?;
         ensure!(
+            r.registered.is_none(),
+            "HGN screens cannot run a registered contrast: the pinned HGN runtime scores only the built-in behaviors. Use a built-in behavior, or screen a GGUF"
+        );
+        ensure!(
             crate::is_digest(&r.model_sha256)
                 && !r.direction_id.is_empty()
                 && r.direction_id.len() <= 128
                 && r.source_layer < 4096
                 && (1..=4).contains(&r.targets.len())
                 && r.targets.iter().collect::<BTreeSet<_>>().len() == r.targets.len()
-                && (r.behavior.is_some() != r.registered.is_some())
-                && (r.marker.is_some() == r.marker_tokens.is_some())
-                && (r.registered.is_some() == r.marker.is_some())
-                && if r.registered.is_some() {
-                    (1..=crate::behavior_direction::MAX_REGISTERED_ROWS).contains(&r.held_out_pairs)
-                } else {
-                    r.held_out_pairs == 8
-                },
+                && r.behavior.is_some()
+                && r.marker.is_none()
+                && r.marker_tokens.is_none()
+                && r.held_out_pairs == 8,
             "invalid HGN screen pins, contrast source or trial inventory"
         );
-        if let Some(registered) = &r.registered {
-            registered.check()?;
-            let tokens = r.marker_tokens.as_ref().expect("checked above");
-            ensure!(
-                r.marker.as_deref().is_some_and(|m| !m.is_empty() && m.len() <= 128)
-                    && (1..=16).contains(&tokens.len())
-                    && tokens.iter().all(|&i| i < 262144)
-                    && tokens.iter().collect::<BTreeSet<_>>().len() == tokens.len(),
-                "invalid configured first-token marker"
-            );
-        }
         ensure!(
             !r.alphas().is_empty()
                 && r.alphas().len() <= 4
@@ -422,53 +411,40 @@ mod tests {
             "first_layer": null,
             "last_layer": null,
             "targets": ["residual", "dense", "experts", "all"],
-            "registered": {"name": "garden", "sha256": PIN},
-            "marker": "I",
-            "marker_tokens": [40],
+            "behavior": "response_length",
             "seed": 3,
             "vector": [1.0, 0.0, 0.0],
             "alphas": [1.0, 2.0],
             "assets_sha256": {"sidecar": "e".repeat(64), "config": "e".repeat(64), "tokenizer": "e".repeat(64)},
-            "held_out_pairs": 320,
+            "held_out_pairs": 8,
         })
     }
 
     #[test]
-    fn hgn_screen_parses_registered_contrast_with_configured_marker() {
+    fn hgn_screen_refuses_a_registered_contrast_the_runtime_cannot_run() {
         let r = Request::parse(&request_base()).unwrap();
-        assert!(r.behavior.is_none());
-        assert_eq!(r.registered.as_ref().unwrap().name, "garden");
-        assert_eq!(r.pin(), PIN);
-        assert_eq!(r.cache_var(), crate::scratch_eval::registered::CACHE);
-        assert_eq!(r.held_out_pairs, 320);
-        assert_eq!(r.targets.len(), 4);
         assert_eq!(r.configurations().unwrap().len(), 8);
-        let mut builtin = request_base();
-        builtin.as_object_mut().unwrap().remove("registered");
-        builtin.as_object_mut().unwrap().remove("marker");
-        builtin.as_object_mut().unwrap().remove("marker_tokens");
-        builtin["behavior"] = json!("response_length");
-        builtin["held_out_pairs"] = json!(8);
-        assert!(Request::parse(&builtin).is_ok());
-        let mut too_many = request_base();
-        too_many["held_out_pairs"] = json!(513);
-        assert!(Request::parse(&too_many).is_err());
-        let mut both = request_base();
-        both["behavior"] = json!("slop");
-        assert!(Request::parse(&both).is_err());
+        let mut registered = request_base();
+        registered.as_object_mut().unwrap().remove("behavior");
+        registered["registered"] = json!({"name": "garden", "sha256": PIN});
+        registered["marker"] = json!("I");
+        registered["marker_tokens"] = json!([40]);
+        registered["held_out_pairs"] = json!(320);
+        let error = Request::parse(&registered).err().unwrap().to_string();
+        assert!(error.contains("cannot run a registered contrast"), "{error}");
         let mut no_rows = request_base();
         no_rows["held_out_pairs"] = json!(0);
         assert!(Request::parse(&no_rows).is_err());
     }
 
     #[test]
-    fn hgn_screen_scores_must_echo_the_configured_first_token_marker() {
+    fn hgn_screen_scores_need_a_marker_and_every_trial() {
         let r = Request::parse(&request_base()).unwrap();
         let mut scores = Scores {
             marker: "I".into(),
             marker_tokens: vec![40],
-            prompts: 320,
-            parent_hits: 24,
+            prompts: 8,
+            parent_hits: 6,
             parent_mean: 0.6,
             control_mean: 0.3,
             trials: (0..8)
@@ -479,12 +455,12 @@ mod tests {
                     random_control_shift: 0.02,
                     kl: 0.01 * (i as f64 + 1.0),
                     random_kl: 0.01,
-                    wins_over_random: 200,
+                    wins_over_random: 5,
                 })
                 .collect(),
         };
         scores.verify(&r).unwrap();
-        scores.marker = "In".into();
+        scores.marker.clear();
         assert!(scores.verify(&r).is_err());
         scores.marker = "I".into();
         scores.trials.truncate(7);
@@ -492,14 +468,14 @@ mod tests {
     }
 
     #[test]
-    fn hgn_screen_report_binds_registered_contrast_and_pareto_front() {
+    fn hgn_screen_report_binds_the_contrast_and_pareto_front() {
         let r = Request::parse(&request_base()).unwrap();
         let (pareto, selected) = {
             let scores = Scores {
                 marker: "I".into(),
                 marker_tokens: vec![40],
-                prompts: 320,
-                parent_hits: 24,
+                prompts: 8,
+                parent_hits: 6,
                 parent_mean: 0.6,
                 control_mean: 0.3,
                 trials: r.configurations().unwrap().iter().enumerate().map(|(i, _)| Trial {
@@ -509,7 +485,7 @@ mod tests {
                     random_control_shift: 0.02,
                     kl: 0.01 * (i as f64 + 1.0),
                     random_kl: 0.01,
-                    wins_over_random: 200,
+                    wins_over_random: 5,
                 }).collect(),
             };
             scores.frontier()
@@ -526,19 +502,19 @@ mod tests {
             targets: vec![Target::Residual, Target::Dense, Target::Experts, Target::All],
             second_source_layer: None,
             configurations: r.configurations().unwrap(),
-            behavior: None,
-            registered: r.registered.clone(),
+            behavior: r.behavior,
+            registered: None,
             seed: 3,
             runtime: crate::trace::HGN_RUNTIME.into(),
             runtime_sha256: crate::trace::HGN_RUNTIME_SHA256.trim_end().into(),
             executable_sha256: "d".repeat(64),
             assets_sha256: r.assets_sha256.clone(),
-            contrast_sha256: PIN.into(),
+            contrast_sha256: r.pin().into(),
             scores: Scores {
                 marker: "I".into(),
                 marker_tokens: vec![40],
-                prompts: 320,
-                parent_hits: 24,
+                prompts: 8,
+                parent_hits: 6,
                 parent_mean: 0.6,
                 control_mean: 0.3,
                 trials: r.configurations().unwrap().iter().enumerate().map(|(i, _)| Trial {
@@ -548,7 +524,7 @@ mod tests {
                     random_control_shift: 0.02,
                     kl: 0.01 * (i as f64 + 1.0),
                     random_kl: 0.01,
-                    wins_over_random: 200,
+                    wins_over_random: 5,
                 }).collect(),
             },
             pareto,

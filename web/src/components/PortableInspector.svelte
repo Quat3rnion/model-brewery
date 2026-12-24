@@ -1,12 +1,13 @@
 <script lang="ts">
-  import { tick, untrack } from 'svelte';
+  import { tick } from 'svelte';
   import { brewery } from '../lib/store.svelte';
-  import { errorText } from '../lib/api';
-  import { hostName, isTerminal, modelLabel } from '../lib/format';
+  import { hostName, modelLabel } from '../lib/format';
   import { portableReport, type PortableReport, type PortableTensor } from '../lib/portable';
   import { Submitter } from '../lib/submit.svelte';
   import { weightCapability } from '../lib/weight-access';
   import type { Model } from '../lib/types';
+  import { JobReader } from '../lib/job-reader.svelte';
+  import { keyed } from '../lib/keyed.svelte';
   import Submit from './Submit.svelte';
   import JobLink from './JobLink.svelte';
 
@@ -21,7 +22,7 @@
   let start = $state(0), count = $state(16);
   let pending = $state(false);
   let failure = $state('');
-  let status = $state('');
+  let ended = $state('');
   let heading: HTMLHeadingElement;
   let firstIndex = $state<HTMLInputElement>();
   const busy = $derived(read.busy || pending);
@@ -50,7 +51,6 @@
       () => { failure = ''; }, () => {
         request = options;
         pending = true;
-        status = 'Loading inspection…';
       });
   }
 
@@ -60,38 +60,37 @@
     void inspect(event, { offset: 0, limit: 64 });
   }
 
-  // Recheck the accepted ID on controller refreshes, including replay receipts
-  // that have no state and jobs outside the recent queue window.
-  $effect(() => {
-    const id = read.job?.id;
+  // Follow the accepted ID, including replay receipts that have no state and
+  // jobs outside the recent queue window. One failed read does not end this.
+  const reader = new JobReader(() => {
+    const id = pending ? read.job?.id : undefined;
+    return id ? { id, state: brewery.state?.jobs.find(j => j.id === id)?.state } : null;
+  }, { follow: 1500 });
+  const status = $derived(!pending ? ended : reader.error ? `Could not read the result: ${reader.error} The page tries again.`
+    : reader.detail?.state ?? 'Loading inspection…');
+  function finish(state: string, problem = '') {
+    ended = state;
+    failure = problem;
+    pending = false;
+  }
+  keyed(() => reader.finished ? 'finished' : reader.notFound ? 'missing' : '', outcome => {
     const options = request;
-    if (!pending || !id || !options) return;
-    void brewery.lastUpdated;
-    let current = true;
-    untrack(() => brewery.loadJob(id)).then(job => {
-      if (!current) return;
-      status = job.state;
-      if (!isTerminal(job.state)) return;
-      pending = false;
-      if (job.state !== 'succeeded') {
-        failure = job.error || `Inspection ${job.state}.`;
-        return;
-      }
-      const report = portableReport(job.result);
-      if (!report) failure = 'The job did not return a valid inspection report.';
-      else if ('tensor' in options) {
-        const t = report.tensors[0];
-        if (t?.name !== options.tensor || !t.values) failure = 'The worker did not return values for this tensor.';
-        else slice = { start: options.start, values: t.values };
-      } else {
-        page = report;
-        selected = undefined;
-        slice = undefined;
-      }
-    }).catch(error => {
-      if (current) { pending = false; failure = errorText(error); status = 'Could not load result'; }
-    });
-    return () => { current = false; };
+    if (!outcome || !options) return;
+    const job = reader.finished;
+    if (!job) return finish('missing', 'This job does not exist or was removed.');
+    if (job.state !== 'succeeded') return finish(job.state, job.error || `Inspection ${job.state}.`);
+    const report = portableReport(job.result);
+    if (!report) return finish(job.state, 'The job did not return a valid inspection report.');
+    if ('tensor' in options) {
+      const t = report.tensors[0];
+      if (t?.name !== options.tensor || !t.values) return finish(job.state, 'The worker did not return values for this tensor.');
+      slice = { start: options.start, values: t.values };
+    } else {
+      page = report;
+      selected = undefined;
+      slice = undefined;
+    }
+    finish(job.state);
   });
 </script>
 

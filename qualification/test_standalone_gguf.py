@@ -72,7 +72,7 @@ class StandaloneGguf(unittest.TestCase):
                                               capture_output=True).returncode, 0)
 
     def test_only_the_selected_file_and_assets_are_inputs(self):
-        with tempfile.TemporaryDirectory(dir="/arboretum") as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             assets = base / "assets"
             assets.mkdir()

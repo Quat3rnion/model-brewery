@@ -60,13 +60,14 @@ The Rust binaries go to `target/release/`. The web page goes to `web/dist/`.
 Install each source revision in its own directory. This keeps a running
 release separate from the clone and preserves earlier releases.
 
-Run this block from the clone root:
+For the first installation, run this block from the clone root. For an update,
+set `release="$base/staging/$release_id"`; see [Stop and update](#stop-and-update).
 
 ```sh
 set -eu
 
 base="$HOME/.local/share/model-brewery"
-release_id="$(git rev-parse --short=12 HEAD)"
+release_id="$(git rev-parse HEAD)"
 release="$base/releases/$release_id"
 
 if [ -e "$release" ] || [ -L "$release" ]; then
@@ -80,6 +81,15 @@ install -m 755 target/release/brewery-dispatch "$release/bin/brewery-dispatch"
 install -m 755 target/release/brewery-worker "$release/bin/brewery-worker"
 install -m 755 target/release/brewery-engine "$release/bin/brewery-engine"
 cp -a web/dist "$release/web/dist"
+git rev-parse HEAD > "$release/REVISION"
+```
+
+When the release has all its files, including the optional ones below, write
+the checksum list. The update command refuses a release without it.
+
+```sh
+(cd "$release" && find . -type f ! -name REVISION ! -name SHA256SUMS \
+  -printf '%P\0' | sort -z | xargs -0 sha256sum > SHA256SUMS)
 ```
 
 ### Stage the optional QSA trainer on a GPU worker
@@ -176,7 +186,8 @@ The command compares the package inputs to the recorded digests, checks that the
 two binaries match the build host architecture, and prints the archive digest.
 The archive contains only the worker, engine, the two runtime launchers, and
 the manifest-verified runtime files. It contains no SSH credentials.
-Set these variables on the controller with absolute paths:
+The release activation command binds these variables from the release. For a
+first installation, set them on the controller with absolute paths:
 
 ```ini
 Environment=BREWERY_REMOTE_EDITOR_PROVISION=/path/to/release/bin/brewery-editor-provision
@@ -194,7 +205,7 @@ installation:
 set -eu
 
 base="$HOME/.local/share/model-brewery"
-release_id="$(git rev-parse --short=12 HEAD)"
+release_id="$(git rev-parse HEAD)"
 release="$base/releases/$release_id"
 
 for path in "$base/state" "$base/current"; do
@@ -224,6 +235,9 @@ already exists:
 ```sh
 set -eu
 
+install -m 600 -D deploy/lan/model-brewery-failure@.service \
+  "$HOME/.config/systemd/user/model-brewery-failure@.service"
+
 unit="$HOME/.config/systemd/user/model-brewery.service"
 mkdir -p "$HOME/.config/systemd/user"
 
@@ -236,6 +250,9 @@ umask 077
 cat > "$unit" <<'EOF'
 [Unit]
 Description=Model Brewery local controller and web page
+OnFailure=model-brewery-failure@%N.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -245,9 +262,13 @@ Environment=BREWERY_WEB_DIST=%h/.local/share/model-brewery/current/web/dist
 Environment=BREWERY_DISPATCH=%h/.local/share/model-brewery/current/bin/brewery-dispatch
 WorkingDirectory=%h/.local/share/model-brewery/current
 ExecStart=%h/.local/share/model-brewery/current/bin/brewery
+Environment=BREWERY_RELEASE_ACTIVATION=1
 UMask=0077
 Restart=on-failure
+RestartMode=direct
 RestartSec=2s
+# Detached local workers continue when the controller stops or restarts.
+KillMode=process
 
 [Install]
 WantedBy=default.target
@@ -397,9 +418,6 @@ confirmation step.
 
 ## Stop and update
 
-Check the workbench for queued or running jobs before you stop the controller.
-A restart can interrupt active work.
-
 Stop the service without deleting state:
 
 ```sh
@@ -413,31 +431,25 @@ systemctl --user disable model-brewery.service
 ```
 
 Both commands keep the service file, releases, clone, and state directory.
+The stop ends only the controller. Detached local workers continue. To end
+them too, run `systemctl --user kill --kill-whom=all model-brewery.service`.
 
-To update, build from the new source revision with the commands in [Build](#build).
-Then run only the first command block in [Install a release](#install-a-release).
-Do not recreate or replace the state directory.
-Use a new commit so the release path is new. Check the path before you switch
-the service:
+To update, build from the new source revision with the commands in
+[Build](#build). Then run the first block in
+[Install a release](#install-a-release) with
+`release="$base/staging/$release_id"`, add any optional files, and write
+`SHA256SUMS`. Do not recreate or replace the state directory.
+
+The activation command waits until no job runs, installs the release under
+`releases/`, switches the service, checks it and rolls back if a check fails:
 
 ```sh
-set -eu
-
-base="$HOME/.local/share/model-brewery"
-release_id="$(git rev-parse --short=12 HEAD)"
-release="$base/releases/$release_id"
-next="$base/.current-$release_id.new"
-
-if [ ! -d "$release" ] || [ -e "$next" ] || [ -L "$next" ]; then
-  printf 'Check the new release and link paths before continuing.\n' >&2
-  exit 1
-fi
-
-ln -s "$release" "$next"
-systemctl --user stop model-brewery.service
-mv -T "$next" "$base/current"
-systemctl --user start model-brewery.service
+python3 -B deploy/lan/release_activation.py \
+  --unit model-brewery.service --data "$base/state" --port 4141 --no-bridge \
+  "$base/staging/$release_id"
 ```
 
-Verify the service again after the update. The old release and state remain in
-place. Do not remove either during an update.
+Add `--dry-run` first to see the plan. If you installed the gateway, give
+`--bridge-unit` and `--front-url` in place of `--no-bridge`. See
+[Activate a release when idle](OPERATOR.md#activate-a-release-when-idle).
+The command also moves the `current` link. Old releases remain in place.

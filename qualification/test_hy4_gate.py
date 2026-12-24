@@ -219,5 +219,5 @@ def progress_trace(job_dir):
 
 if __name__ == "__main__":
     binaries, tools, codec = (Path(p).resolve(strict=True) for p in sys.argv[1:])
-    with tempfile.TemporaryDirectory(prefix="brewery-hy4-gate-", dir=os.getenv("TMPDIR", "/arboretum")) as d:
+    with tempfile.TemporaryDirectory(prefix="brewery-hy4-gate-", dir=tempfile.gettempdir()) as d:
         exercise(Path(d), binaries, tools, codec)

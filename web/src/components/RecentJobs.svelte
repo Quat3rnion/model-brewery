@@ -1,12 +1,12 @@
 <script lang="ts">
   import JobProgress from './JobProgress.svelte';
   import { brewery } from '../lib/store.svelte';
-  import { errorText } from '../lib/api';
   import { formatTime, hostName, isCancelling, isTerminal, kindTitle, modelLabel, newestFirst, shortHash } from '../lib/format';
   import JobState from './JobState.svelte';
   import CancelButton from './CancelButton.svelte';
   import JobResult from './results/JobResult.svelte';
-  import type { JobDetail } from '../lib/types';
+  import LoadError from './LoadError.svelte';
+  import { JobReader } from '../lib/job-reader.svelte';
 
   let { kinds, title, limit = 5 }: { kinds: string[]; title: string; limit?: number } = $props();
 
@@ -16,31 +16,7 @@
   const uid = $props.id();
 
   let open = $state<string | null>(null);
-  let detail = $state<JobDetail | null>(null);
-  let loadError = $state<string | null>(null);
-
-  const openJob = $derived(jobs.find((j) => j.id === open));
-  $effect(() => {
-    const j = openJob;
-    if (!j) {
-      detail = null;
-      return;
-    }
-    if (!isTerminal(j.state)) {
-      detail = null;
-      return;
-    }
-    const id = j.id;
-    loadError = null;
-    brewery
-      .loadJob(id)
-      .then((d) => {
-        if (open === id) detail = d;
-      })
-      .catch((e) => {
-        if (open === id) loadError = errorText(e);
-      });
-  });
+  const reader = new JobReader(() => jobs.find((j) => j.id === open && isTerminal(j.state)));
 
   function where(host: string | undefined, requested: string | undefined) {
     const name = hostName(hosts, host);
@@ -86,8 +62,8 @@
           </div>
           {#if open === job.id}
             <div class="result" id="{uid}-r-{job.id}">
-              {#if loadError}<p class="note bad" role="alert">{loadError}</p>
-              {:else if detail && detail.id === job.id}<JobResult job={detail} />
+              {#if reader.finished}<JobResult job={reader.finished} />
+              {:else if reader.error}<LoadError text="The result could not be loaded: {reader.error}" retry={reader.retry} />
               {:else}<p class="xs muted">Loading result…</p>{/if}
             </div>
           {/if}

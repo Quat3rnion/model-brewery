@@ -176,6 +176,15 @@ mod tests {
     use crate::gguf_quality::{JOB, STAGE};
 
     #[test]
+    fn concurrent_job_slots_use_different_cpus() {
+        let cpus = [0, 1, 2, 3, 8, 9, 10, 11];
+        assert_eq!(slot_cpus(&cpus, 4, 0), [0, 1, 2, 3]);
+        assert_eq!(slot_cpus(&cpus, 4, 1), [8, 9, 10, 11]);
+        assert_eq!(slot_cpus(&cpus, 4, 2), [0, 1, 2, 3]);
+        assert_eq!(slot_cpus(&cpus[..2], 4, 1), [0, 1]);
+    }
+
+    #[test]
     fn inspection_and_gguf_keep_managed_launch_limits() {
         let managed = Limits {
             concurrency: Some(2),
@@ -221,9 +230,27 @@ pub fn disk_check(path: &Path, minimum: u64) -> Result<()> {
     Ok(())
 }
 
+/// The CPUs of one job slot. Concurrent jobs get different CPUs while the mask
+/// has enough of them; after that the slots wrap.
+fn slot_cpus(allowed: &[usize], limit: usize, slot: u64) -> Vec<usize> {
+    let count = allowed.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    let first = (slot % count as u64) as usize * limit % count;
+    (0..limit.min(count))
+        .map(|i| allowed[(first + i) % count])
+        .collect()
+}
+
 // Ordinary worker descendants inherit the selected subset of the existing
 // Linux CPU mask. Never widen the host/cgroup's affinity.
-pub fn cap_cpu(command: &mut Command, requested: u64, operator: Option<&str>) -> Result<u64> {
+pub fn cap_cpu(
+    command: &mut Command,
+    requested: u64,
+    operator: Option<&str>,
+    slot: u64,
+) -> Result<u64> {
     use std::os::unix::process::CommandExt;
     let configured = operator.map(str::parse::<u64>).transpose()?.unwrap_or(4);
     ensure!((1..=64).contains(&configured), "invalid worker CPU ceiling");
@@ -234,16 +261,16 @@ pub fn cap_cpu(command: &mut Command, requested: u64, operator: Option<&str>) ->
     }
     let available = std::thread::available_parallelism().map_or(1, usize::from) as u64;
     let limit = requested.min(configured).min(available);
-    let mut selected = 0;
-    for cpu in 0..libc::CPU_SETSIZE as usize {
-        if unsafe { libc::CPU_ISSET(cpu, &mask) } {
-            if selected < limit {
-                selected += 1;
-            } else {
-                unsafe { libc::CPU_CLR(cpu, &mut mask) };
-            }
+    let allowed: Vec<_> = (0..libc::CPU_SETSIZE as usize)
+        .filter(|&cpu| unsafe { libc::CPU_ISSET(cpu, &mask) })
+        .collect();
+    let chosen = slot_cpus(&allowed, limit as usize, slot);
+    for cpu in &allowed {
+        if !chosen.contains(cpu) {
+            unsafe { libc::CPU_CLR(*cpu, &mut mask) };
         }
     }
+    let selected = chosen.len() as u64;
     ensure!(selected > 0, "no CPU available for worker launch");
     for key in brewery_hash_pool::CPU_ENV {
         command.env(key, selected.to_string());

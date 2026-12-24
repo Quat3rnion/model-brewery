@@ -179,7 +179,8 @@ fn samples_lower_ranks_without_requiring_a_patch_at_each_rank() {
     assert_eq!(sites[0]["patched_delta"], -4.);
     assert_eq!(sites[1]["patched_delta"], 2.);
     assert!(sites[2]["patched_delta"].is_null());
-    assert!((result["spearman_rho"].as_f64().unwrap() - 1.).abs() < 1e-12);
+    // Two measured pairs always correlate at +-1, so none is reported.
+    assert!(result["spearman_rho"].is_null());
 }
 
 #[test]
@@ -202,7 +203,7 @@ fn ranks_signed_margins_and_confirms_only_the_top_sites() {
     assert_eq!(sites[1]["patched_delta"], 2.);
     assert_eq!(sites[2]["role"], "ffn_out");
     assert!(sites[2]["patched_delta"].is_null());
-    assert_eq!(result["pearson_r"], 1.);
+    assert!(result["pearson_r"].is_null());
     for mode in ["length", "objective", "digest", "not-patched"] {
         let output = run(mode);
         assert!(!output.status.success(), "{mode} accepted");

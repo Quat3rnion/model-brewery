@@ -4,7 +4,7 @@
 // A finished job is never shown as a pass unless its result says so.
 
 import type { JobDetail, JobSummary } from './types';
-import { isActive } from './format';
+import { endedAt, formatTime, isActive, shortHash } from './format';
 
 export const NOT_RELEASE_QUALIFIED = 'Not release-qualified';
 
@@ -25,6 +25,10 @@ export interface ReportLine {
   label: string;
   detail: string;
   jobId: string | null;
+  /** When the job that gives this line ended. */
+  at?: string;
+  /** The last verdict, while a newer job has none. */
+  previous?: ReportLine;
 }
 
 export function obj(v: unknown): Record<string, unknown> | null {
@@ -181,6 +185,43 @@ export function benchmarkLine(job: JobSummary | null, detail: JobDetail | undefi
     detail: `${accuracyText(score)}.${delta} ${disclaimer}`,
     jobId: id,
   };
+}
+
+/** SHA-256 of the bundle that a verify job read, as short text. */
+export function verifiedHash(detail: JobDetail | undefined, bundle: string): string | null {
+  const inputs = obj(detail?.result)?.inputs;
+  const input = Array.isArray(inputs) ? inputs.map(obj).find((i) => i?.id === bundle) : undefined;
+  const sha = input?.bundle_sha256 ?? input?.sha256;
+  return typeof sha === 'string' && sha ? shortHash(sha) : null;
+}
+
+const NO_VERDICT: ReportStatus[] = ['queued', 'running', 'cancelled', 'interrupted'];
+
+/**
+ * The newest line for one bundle, with the time and the verified hash. A newer
+ * job without a verdict does not hide the last verdict.
+ */
+export function bundleLine(
+  jobs: JobSummary[], details: Readonly<Record<string, JobDetail>>, kind: string, bundle: string,
+  line: (job: JobSummary | null, detail: JobDetail | undefined) => ReportLine,
+): ReportLine {
+  const dated = (job: JobSummary | null): ReportLine => {
+    const detail = job ? details[job.id] : undefined;
+    const base = line(job, detail);
+    if (!job || isActive(job.state)) return base;
+    const hash = base.status === 'passed' || base.status === 'failed' ? verifiedHash(detail, bundle) : null;
+    return { ...base, at: formatTime(endedAt(job)) || undefined, detail: hash ? `${base.detail} Bundle SHA-256 ${hash}.` : base.detail };
+  };
+  const latest = latestJobFor(jobs, kind, bundle);
+  const now = dated(latest);
+  if (!latest || !NO_VERDICT.includes(now.status)) return now;
+  const before = latestVerdictJob(jobs, kind, bundle);
+  return before ? { ...now, previous: dated(before) } : now;
+}
+
+/** Newest job of a kind that ended with a result or an error. */
+export function latestVerdictJob(jobs: JobSummary[], kind: string, bundle: string): JobSummary | null {
+  return latestJobFor(jobs.filter((j) => j.state === 'succeeded' || j.state === 'failed'), kind, bundle);
 }
 
 export function lineTone(status: ReportStatus): 'ok' | 'bad' | 'warn' | 'info' | 'muted' {

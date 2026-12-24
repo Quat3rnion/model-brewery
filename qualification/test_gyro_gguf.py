@@ -80,7 +80,7 @@ def fixture(replacements=None, kind=145, profile="S", width=128, rows=1, payload
 
 class GyroQualification(unittest.TestCase):
     def inspect(self, raw, *args):
-        with tempfile.TemporaryDirectory(dir="/arboretum") as directory:
+        with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "arbitrary-name.gguf"
             path.write_bytes(raw)
             run = subprocess.run(
@@ -152,7 +152,7 @@ class GyroQualification(unittest.TestCase):
                     self.assertIn(message, run.stderr)
 
     def test_decode_rejects_unverified_codebook_or_out_of_bounds_block(self):
-        with tempfile.NamedTemporaryFile(dir="/arboretum") as book:
+        with tempfile.NamedTemporaryFile() as book:
             book.write(bytes(8192))
             book.flush()
             args = ("--tensor", WEIGHT, "--codebook", book.name)

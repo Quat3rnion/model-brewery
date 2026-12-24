@@ -18,6 +18,8 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 from sensitivity_acceptance import wait
 
+from acceptance_common import MANIFESTS, check_manifest, require, stop
+
 
 REPO = Path(__file__).resolve().parents[1]
 W4 = "9678f9afdc31b2a9be7fec2045997e2360693ee72b893287c0d539983bff4923"
@@ -85,18 +87,18 @@ def prepare(scratch, cache):
     for category, digest in DOLLY_SPLITS.items():
         split = load(verified(cache / f"{digest}.json", digest))
         held_out = [row["positive"]["user"] for row in split["rows"] if row["split"] == "held_out"]
-        assert len(held_out) == 8 and all((category, line) in raw for line in held_out)
+        require(len(held_out) == 8 and all((category, line) in raw for line in held_out))
         lines.extend(normalize(line) for line in held_out)
-    assert len(set(lines)) == 16
-    assert not {line.casefold() for line in lines} & {
+    require(len(set(lines)) == 16)
+    require(not {line.casefold() for line in lines} & {
         normalize(line).casefold() for line in w4.read_text().splitlines()
-    }
+    })
     dolly = handoff / "dolly.txt"
     dolly.write_bytes(("\n".join(lines) + "\n").encode())
     verified(dolly, DOLLY)
     (handoff / "w4.txt").write_bytes(w4.read_bytes())
     weights = load(handoff / "spec.json")["weights"]
-    assert len(set(weights)) == 170
+    require(len(set(weights)) == 170)
     for name, digest in CORPORA.items():
         save(handoff / f"{name}.json", {"weights": weights, "corpus_sha256": digest})
         print(f"{name}: {digest}")
@@ -107,20 +109,20 @@ def attribution(root, ref, quant, reference, quantized, spec, backend):
     from gguf.quants import GGMLQuantizationType, dequantize
 
     manifest = load(root / "gradient.json")
-    assert manifest["backend"] == backend and manifest["placement"]["strict"]
-    assert manifest["corpus_sha256"] == spec["corpus_sha256"]
-    assert manifest["dtype"] == "f32_le" and manifest["objective"] == "mean_next_token_nll"
-    assert [row["name"] for row in manifest["gradients"]] == spec["weights"]
-    assert len(manifest["tokens"]) == 16
-    assert manifest["observation_count"] == sum(len(ids) - 1 for ids in manifest["tokens"])
+    require(manifest["backend"] == backend and manifest["placement"]["strict"])
+    require(manifest["corpus_sha256"] == spec["corpus_sha256"])
+    require(manifest["dtype"] == "f32_le" and manifest["objective"] == "mean_next_token_nll")
+    require([row["name"] for row in manifest["gradients"]] == spec["weights"])
+    require(len(manifest["tokens"]) == 16)
+    require(manifest["observation_count"] == sum(len(ids) - 1 for ids in manifest["tokens"]))
     scores = {}
     for row in manifest["gradients"]:
         name = row["name"]
         a, b = reference.tensors[name], quantized.tensors[name]
-        assert a.kind == 0 and list(a.dims) == row["shape"] and a.dims == b.dims
+        require(a.kind == 0 and list(a.dims) == row["shape"] and a.dims == b.dims)
         cols, nrows = a.dims
         row_bytes = b.size // nrows
-        assert Path(row["file"]).name == row["file"]
+        require(Path(row["file"]).name == row["file"])
         ref.seek(reference.base + a.relative)
         quant.seek(quantized.base + b.relative)
         digest = hashlib.sha256()
@@ -135,7 +137,7 @@ def attribution(root, ref, quant, reference, quantized, spec, backend):
                 packed = np.frombuffer(quant.read(rows * row_bytes), "u1").reshape(rows, row_bytes)
                 y = dequantize(packed, GGMLQuantizationType(b.kind)).reshape(-1)
                 chunks.append(float(np.dot(g.astype("f8"), (y - x).astype("f8"))))
-            assert not gradient.read(1) and digest.hexdigest() == row["sha256"]
+            require(not gradient.read(1) and digest.hexdigest() == row["sha256"])
         scores[name] = math.fsum(chunks)
     return scores, manifest
 
@@ -160,7 +162,7 @@ def corpus_pairs(scores, quantized, base, align):
                 break
         if len(pairs) == 3:
             break
-    assert len(pairs) == 3
+    require(len(pairs) == 3)
     return pairs
 
 
@@ -170,14 +172,14 @@ def random_pairs(template, seed, quantized, base, align):
     for pair in template:
         upper, lower = pair["raise"], pair["lower"]
         high, low = quantized.tensors[upper], quantized.tensors[lower]
-        assert high.dims == low.dims
+        require(high.dims == low.dims)
         pool = [n for n in base if n.startswith("blk.") and n not in seen
                 and quantized.tensors[n].dims == high.dims]
         rise = rng.choice(sorted(n for n in pool if base[n] == base[upper]))
         fall = rng.choice(sorted(n for n in pool if base[n] == base[lower]))
         a, b = quantized.tensors[rise], quantized.tensors[fall]
         delta = align(b.size, quantized.alignment) - align(a.size, quantized.alignment)
-        assert delta == pair["bytes_moved"]
+        require(delta == pair["bytes_moved"])
         selected.append({"raise": rise, "lower": fall, "bytes_moved": delta})
         seen.update((rise, fall))
     return selected
@@ -207,13 +209,13 @@ def plan(scratch, evidence):
         reference, quantized = read_gguf(ref), read_gguf(quant)
         base = {n: TYPES[t.kind] for n, t in quantized.tensors.items()
                 if t.kind in TYPES and n != "output.weight"}
-        assert base == prior["uniform_profile"]["overrides"]
+        require(base == prior["uniform_profile"]["overrides"])
         ordinary = {f"seed-{seed}": random_pairs(template, seed, quantized, base, align)
                     for seed in range(1, 7)}
-        assert all(prior_controls[name] == pairs for name, pairs in ordinary.items())
+        require(all(prior_controls[name] == pairs for name, pairs in ordinary.items()))
         for train, test in (("dolly", "w4"), ("w4", "dolly")):
             spec = load(scratch / "handoff" / f"{train}.json")
-            assert spec["corpus_sha256"] == CORPORA[train] != CORPORA[test]
+            require(spec["corpus_sha256"] == CORPORA[train] != CORPORA[test])
             scores = {}
             manifests = {}
             for backend in ("cpu", "cuda"):
@@ -224,15 +226,15 @@ def plan(scratch, evidence):
                 save(evidence / f"{train}-{backend}-ranking.json", scores[backend])
                 save(evidence / f"{train}-{backend}-gradient.json", manifests[backend])
             cpu, gpu = manifests["cpu"], manifests["cuda"]
-            assert cpu["placement"]["device"] == "CPU" and "CUDA" in gpu["placement"]["device"]
-            assert cpu["tokens"] == gpu["tokens"]
+            require(cpu["placement"]["device"] == "CPU" and "CUDA" in gpu["placement"]["device"])
+            require(cpu["tokens"] == gpu["tokens"])
             loss_error = abs(cpu["loss"] - gpu["loss"])
-            assert loss_error < 5e-5, loss_error
+            require(loss_error < 5e-5, loss_error)
             pairs = corpus_pairs(scores["cuda"], quantized, base, align)
-            assert pairs == corpus_pairs(scores["cpu"], quantized, base, align)
+            require(pairs == corpus_pairs(scores["cpu"], quantized, base, align))
             if train == "w4":
-                assert pairs == swaps(prior["layer_pairs"])
-                assert overrides(pairs) == prior["profile"]["overrides"]
+                require(pairs == swaps(prior["layer_pairs"]))
+                require(overrides(pairs) == prior["profile"]["overrides"])
             exchange = {"uniform": [], "corpus": pairs} | ordinary
             used = [overrides(p) for p in exchange.values()]
             # Fixed seed sequence; skip duplicate recipes before any evaluation.
@@ -244,10 +246,10 @@ def plan(scratch, evidence):
                     exchange[f"corpus-matched-seed-{seed}"] = control
                     used.append(profile)
                 seed += 1
-                assert seed <= 100
+                require(seed <= 100)
             if train == "w4":
-                assert all(prior_controls[name] == rows for name, rows in exchange.items()
-                           if name.startswith("corpus-matched"))
+                require(all(prior_controls[name] == rows for name, rows in exchange.items()
+                           if name.startswith("corpus-matched")))
             plans[train] = {
                 "train": train, "train_sha256": CORPORA[train], "positions": cpu["observation_count"],
                 "test": test, "test_sha256": CORPORA[test], "cpu_mean_nll": cpu["loss"],
@@ -278,25 +280,25 @@ def controls_summary(rows, prefix):
 
 
 def evaluate(scratch, evidence, work):
+    require(not (evidence / "results.json").exists(), "use a new evidence directory: results exist")
     original_tools = load(X4C / "final/brewery-accept-tools.json")
     verified(REFERENCE, REFERENCE_SHA)
     verified(QUANTIZER, original_tools["quantizer_sha256"])
     verified(EVAL, original_tools["kl_sha256"])
-    verified(PIN / "SHA256SUMS", original_tools["pin_manifest_sha256"])
+    require(original_tools["pin_manifest_sha256"] == MANIFESTS[PIN.name], "X4c used another runtime")
+    check_manifest(PIN / "SHA256SUMS")
+    check_manifest(W0_LIBS)
     verified(PIN / "lanternfish", original_tools["lanternfish_sha256"])
     for name in ("brewery", "brewery-dispatch", "brewery-engine", "brewery-worker"):
         verified(scratch / "bins" / name, original_tools[name])
-    for line in W0_LIBS.read_text().splitlines():
-        digest, path = line.split()
-        verified(Path(path), digest)
     save(evidence / "tools.json", original_tools)
     plans = load(evidence / "plans.json")
-    assert {p["train"]: p["test"] for p in plans.values()} == {"w4": "dolly", "dolly": "w4"}
+    require({p["train"]: p["test"] for p in plans.values()} == {"w4": "dolly", "dolly": "w4"})
     for fold in plans.values():
-        assert fold["train_sha256"] == CORPORA[fold["train"]]
-        assert fold["test_sha256"] == CORPORA[fold["test"]]
-        assert len(fold["profiles"]) == 11
-    assert plans["dolly"]["profiles"]["uniform"] == plans["w4"]["profiles"]["uniform"]
+        require(fold["train_sha256"] == CORPORA[fold["train"]])
+        require(fold["test_sha256"] == CORPORA[fold["test"]])
+        require(len(fold["profiles"]) == 11)
+    require(plans["dolly"]["profiles"]["uniform"] == plans["w4"]["profiles"]["uniform"])
     corpora = {name: verified(scratch / "handoff" / f"{name}.txt", digest).read_bytes()
                for name, digest in CORPORA.items()}
     bins = scratch / "bins"
@@ -325,13 +327,13 @@ def evaluate(scratch, evidence, work):
         controller = subprocess.Popen([bins / "brewery"], env=stack, stdout=stream, stderr=stream)
         try:
             def listen():
-                assert controller.poll() is None, f"Controller stopped: {log}"
+                require(controller.poll() is None, f"Controller stopped: {log}")
                 prefix = "brewery listening on http://127.0.0.1:"
                 return next((line.removeprefix(prefix) for line in log.read_text().splitlines()
                              if line.startswith(prefix)), None)
 
             port = int(wait(listen, timeout=10))
-            assert 1024 <= port <= 65535 and port not in (3000, 4095, 4141)
+            require(1024 <= port <= 65535 and port not in (3000, 4095, 4141))
             origin = f"http://127.0.0.1:{port}"
 
             def http(path, data=None):
@@ -355,26 +357,26 @@ def evaluate(scratch, evidence, work):
                     print(f"Convert {label}", flush=True)
                     profile = http("/api/profiles", dict(format="gguf", preset="Q4_K_M",
                                                         name=f"X4g {label}", overrides=overrides))
-                    assert profile["overrides"] == overrides
+                    require(profile["overrides"] == overrides)
                     req = dict(format="gguf", input_ids=[ref_id], profile_revision=profile["revision"],
                                options={"threads": 16})
                     jid = http("/api/conversions", req)["id"]
                     receipt = wait(lambda: terminal(jid), timeout=1200)
                     save(evidence / f"{label}-receipt.json", receipt)
-                    assert receipt["state"] == "succeeded" and receipt["stage"] == "verify", receipt
-                    assert receipt["profile_revision"] == profile["revision"]
+                    require(receipt["state"] == "succeeded" and receipt["stage"] == "verify", receipt)
+                    require(receipt["profile_revision"] == profile["revision"])
                     model = next(m for m in http("/api/models") if m["id"] == receipt["artifact_model_id"])
                     output = Path(model["path"]).resolve(strict=True)
-                    assert output.is_relative_to(worker)
+                    require(output.is_relative_to(worker))
                     size, digest = output.stat().st_size, sha(output)
-                    assert size == TARGET_BYTES, (label, size)
+                    require(size == TARGET_BYTES, (label, size))
                     conversions[key] = (output, {"bytes": size, "sha256": digest, "conversion_id": jid,
                                                   "profile_revision": profile["revision"],
                                                   "receipt": f"{label}-receipt.json"})
                 return conversions[key]
 
             uniform, info = managed("uniform", plans["w4"]["profiles"]["uniform"])
-            assert info["sha256"] == load(X4 / "cpu/recipe-trace.json")["uniform"]["sha256"]
+            require(info["sha256"] == load(X4 / "cpu/recipe-trace.json")["uniform"]["sha256"])
             known = load(X4C / "final/brewery-comparison.json")["rows"]
             for train, fold in plans.items():
                 test = fold["test"]
@@ -389,11 +391,11 @@ def evaluate(scratch, evidence, work):
                                                 input=corpora[test], stdout=subprocess.PIPE, stderr=err,
                                                 check=True, timeout=120)
                     raw = json.loads(result.stdout)
-                    assert raw["prompts"] == 16 and raw["positions"] == EVAL_POSITIONS[test]
+                    require(raw["prompts"] == 16 and raw["positions"] == EVAL_POSITIONS[test])
                     row = {"perplexity": raw["proposal_perplexity"], "mean_kl": raw["proposal_mean_kl"]} | info
                     if test == "w4" and (name == "uniform" or name.startswith("seed-")):
                         for value, expected in zip((row["perplexity"], row["mean_kl"]), known[name], strict=True):
-                            assert math.isclose(value, expected, rel_tol=1e-6), (label, value, expected)
+                            require(math.isclose(value, expected, rel_tol=1e-6), (label, value, expected))
                     rows[name] = row
                     save(evidence / f"{train}-to-{test}-partial.json", rows)
                 results[train] = {
@@ -405,8 +407,7 @@ def evaluate(scratch, evidence, work):
                 }
                 save(evidence / "results.json", results)
         finally:
-            controller.terminate()
-            controller.wait(timeout=10)
+            stop(controller, 10)
 
 
 if __name__ == "__main__":

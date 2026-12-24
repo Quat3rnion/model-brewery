@@ -25,6 +25,17 @@ class PortableInspection(unittest.TestCase):
         self.path.write_bytes(struct.pack("<Q", len(header)) + header
                               + struct.pack("<HHq", 0x3f80, 0xc000, 2**60 + 1))
 
+    def test_complex_nan_values_reach_the_report_as_text(self):
+        # float_data holds (re, im) pairs for COMPLEX64.
+        data = struct.pack("<2f", float("nan"), 1.0)
+        tensor = (b"\x08\x01\x10\x0e" + b'"' + bytes([len(data)]) + data + b"B\x01c")
+        graph = b"*" + bytes([len(tensor)]) + tensor
+        path = self.root / "complex.onnx"
+        path.write_bytes(b":" + bytes([len(graph)]) + graph)
+        done = self.run_tool(path, tensor="c", start=0, count=1)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout)["tensors"][0]["values"], ["(nan+1j)"])
+
     def run_tool(self, path, **options):
         return subprocess.run([sys.executable, "-I", "-B", TOOL, path, json.dumps(options)],
                               text=True, capture_output=True, timeout=10)

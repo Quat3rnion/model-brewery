@@ -5,10 +5,11 @@
   import DirectionResult from '../components/abliteration/DirectionResult.svelte';
   import HereticResult from '../components/abliteration/HereticResult.svelte';
   import SearchResult from '../components/abliteration/SearchResult.svelte';
-  import { abliterationKinds as kinds, behaviorNames, hgnScreen, type DirectionArtifact, type HgnScreenReceipt, type SearchReceipt } from '../lib/abliteration';
+  import { abliterationKinds as kinds, behaviorNames, parseDirection, parseSearch, type DirectionArtifact } from '../lib/abliteration';
   import { api, ApiError, errorText } from '../lib/api';
   import { isActive, newestFirst, stateLabel, stateTone } from '../lib/format';
   import { obj } from '../lib/reports';
+  import { parseScratchRevision } from '../lib/scratch';
   import { hashParam, route } from '../lib/route.svelte';
   import { brewery } from '../lib/store.svelte';
   import type { JobDetail, JobSummary } from '../lib/types';
@@ -29,10 +30,7 @@
   let childError = $state<string | null>(null);
   let error = $state<string | null>(null);
   let loading = $state(false);
-  const search = $derived(detail?.kind === 'screen_hgn_ablation' && obj(obj(detail.result)?.scores)
-    ? hgnScreen(detail.result as HgnScreenReceipt)
-    : detail?.kind === 'search_ablation' && obj(obj(detail.result)?.screen)
-      ? detail.result as SearchReceipt : null);
+  const search = $derived(detail && ['search_ablation', 'screen_hgn_ablation'].includes(detail.kind) ? parseSearch(detail.kind, detail.result) : null);
 
   $effect(() => {
     const id = selected;
@@ -51,10 +49,10 @@
       // Current direction jobs write immutable version 2. Old jobs keep v1.
       async function loadDirection() {
         try {
-          return await api.direction(id, 2, signal);
+          return parseDirection(await api.direction(id, 2, signal));
         } catch (e) {
           if (!(e instanceof ApiError) || e.status !== 404) throw e;
-          return await api.direction(id, 1, signal);
+          return parseDirection(await api.direction(id, 1, signal));
         }
       }
       try {
@@ -73,7 +71,8 @@
           const childId = obj(row.result)?.scratch_id;
           if (typeof childId === 'string') {
             try {
-              const rev = await api.scratchRevision(childId, signal);
+              const rev = parseScratchRevision(await api.scratchRevision(childId, signal));
+              if (!rev) throw new Error('The controller sent a scratch revision in an unknown format.');
               if (!signal.aborted) child = rev;
             } catch (e) {
               if (!signal.aborted) childError = errorText(e);

@@ -10,9 +10,39 @@ pub const RUNTIME: &str = "BREWERY_HERETIC_RUNTIME";
 pub const COMMIT: &str = "4f89482c0d63f2552a582215939910f9f45a3e5f";
 pub const TRANSFORMERS_COMMIT: &str = "c7dbc44b01662fbf53f9e39bd0ab1902f3e4a20c";
 pub const MAX_REQUEST: usize = 128 << 10;
+/// In the job work directory: the path of the engine's private run directory.
+pub const RUN_MARKER: &str = "heretic-run";
 
 pub fn indexed(kind: &str, input: &str) -> bool {
     kind == RUN && input == "hf"
+}
+
+/// Remove the run directory of a failed or cancelled job. A killed engine
+/// cannot do it. Only a directory directly under the runtime's runs/ goes.
+pub fn discard_run(work: &Path, runtime: &Path) -> std::io::Result<()> {
+    use std::{io::Read, os::unix::ffi::OsStringExt};
+    let marker = match std::fs::File::open(work.join(RUN_MARKER)) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut bytes = Vec::new();
+    marker.take(4096).read_to_end(&mut bytes)?;
+    let run = PathBuf::from(std::ffi::OsString::from_vec(bytes));
+    if !run_name(&run) || run.parent() != Some(&runtime.canonicalize()?.join("runs")) {
+        return Ok(());
+    }
+    match std::fs::remove_dir_all(run) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+pub fn run_name(path: &Path) -> bool {
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+        n.strip_prefix("brewery-")
+            .is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+    })
 }
 
 pub fn job(kind: &str) -> bool {
@@ -191,10 +221,7 @@ impl Options {
         let path = PathBuf::from(receipt["run_directory"].as_str().unwrap_or_default());
         crate::absolute(&path)?;
         ensure!(
-            path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n
-                .strip_prefix("brewery-")
-                .is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_alphanumeric())))
-                && run_root.is_none_or(|root| path.parent() == Some(root)),
+            run_name(&path) && run_root.is_none_or(|root| path.parent() == Some(root)),
             "invalid private Heretic export directory"
         );
         Ok(path)

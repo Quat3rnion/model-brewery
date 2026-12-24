@@ -141,6 +141,8 @@ impl Site {
     }
 }
 
+const MIN_PAIRS: usize = 4;
+
 /// Pearson and Spearman correlations on signed, measured pairs only.
 pub fn correlations(sites: &[Site]) -> (Option<f64>, Option<f64>) {
     let (x, y): (Vec<_>, Vec<_>) = sites
@@ -171,7 +173,8 @@ fn ranks(values: &[f64]) -> Vec<f64> {
 }
 
 fn pearson(x: &[f64], y: &[f64]) -> Option<f64> {
-    if x.len() < 2 || x.iter().all(|v| *v == x[0]) || y.iter().all(|v| *v == y[0]) {
+    // Two points always give +-1; three say little more.
+    if x.len() < MIN_PAIRS || x.iter().all(|v| *v == x[0]) || y.iter().all(|v| *v == y[0]) {
         return None;
     }
     let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
@@ -288,6 +291,7 @@ mod tests {
             (1., Some(10.)),
             (1., Some(20.)),
             (3., Some(20.)),
+            (5., Some(30.)),
             (4., None),
         ]
         .map(|(attribution, patched_delta)| Site {
@@ -300,6 +304,25 @@ mod tests {
             patched_delta,
         });
         let (_, rho) = correlations(&sites);
-        assert!((rho.unwrap() - 0.5).abs() < 1e-12);
+        assert!((rho.unwrap() - 5. / 6.).abs() < 1e-12);
+    }
+
+    #[test]
+    fn correlations_need_four_measured_pairs() {
+        let sites = |n: usize| -> Vec<Site> {
+            (0..n)
+                .map(|i| Site {
+                    key: Key {
+                        layer: i,
+                        role: Role::LOut,
+                        position: 0,
+                    },
+                    attribution: i as f64,
+                    patched_delta: Some(i as f64),
+                })
+                .collect()
+        };
+        assert_eq!(correlations(&sites(3)), (None, None));
+        assert!(correlations(&sites(4)).0.is_some());
     }
 }

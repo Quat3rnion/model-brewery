@@ -1257,13 +1257,22 @@ async fn drive(
                             )?;
                             return Ok(());
                         }
-                        update(
+                        let result = reply.result.map(Value::Object);
+                        // Large file work must not run under the store lock.
+                        let prepared = match &result {
+                            Some(result) if !current.cancel_requested => {
+                                crate::scratch::prepare(app, &job, result.clone()).await
+                            }
+                            _ => None,
+                        };
+                        update_prepared(
                             app,
                             &job,
                             State::Succeeded,
                             &reply.progress,
                             None,
-                            reply.result.map(Value::Object),
+                            result,
+                            prepared,
                         )?;
                         return Ok(());
                     }
@@ -1432,6 +1441,18 @@ fn update(
     error: Option<String>,
     result: Option<Value>,
 ) -> Result<(), Error> {
+    update_prepared(app, job, state, progress, error, result, None)
+}
+
+fn update_prepared(
+    app: &App,
+    job: &Job,
+    state: State,
+    progress: &str,
+    error: Option<String>,
+    result: Option<Value>,
+    prepared: Option<crate::scratch::Prepared>,
+) -> Result<(), Error> {
     let mut store = app.store.lock().expect("store lock");
     let mut current = store.job(&job.id)?.ok_or("active job disappeared")?;
     let progress = if state == State::Running && current.cancel_requested {
@@ -1451,7 +1472,7 @@ fn update(
         current.error = error;
         current.progress_detail = None;
         current.has_result = result.is_some();
-        store.update(&mut current, result)?;
+        store.update_prepared(&mut current, result, prepared)?;
     }
     Ok(())
 }

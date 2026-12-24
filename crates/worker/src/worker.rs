@@ -13,8 +13,8 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env,
     fs::{self, File},
-    io::Write,
-    os::unix::{fs::MetadataExt, process::CommandExt},
+    io::{Read, Write},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -51,6 +51,14 @@ struct Config {
     hy4_plan: Option<Hy4Plan>,
     weight_editor_host: Option<String>,
     qsa_training: Option<QsaTraining>,
+    /// The longest time one engine job can run.
+    #[serde(default = "engine_deadline")]
+    engine_deadline_secs: u64,
+    /// The longest time an engine process tree can do no work.
+    #[serde(default = "engine_stall")]
+    engine_stall_secs: u64,
+    #[serde(default = "engine_log_cap")]
+    engine_log_cap_bytes: u64,
 }
 
 #[derive(Deserialize)]
@@ -67,7 +75,15 @@ impl QsaTraining {
         command
             .args(["run", "--resource", "gpu", "--exclusive", "--flock", "gpu"])
             .args([
-                "--holder", holder, "--purpose", purpose, "--wait", wait, "--max-hold", lease, "--",
+                "--holder",
+                holder,
+                "--purpose",
+                purpose,
+                "--wait",
+                wait,
+                "--max-hold",
+                lease,
+                "--",
             ]);
         command
     }
@@ -194,6 +210,17 @@ fn reserve() -> u64 {
     1024 * 1024 * 1024
 }
 
+// These limits stop hung engines. Long conversions must never reach them.
+fn engine_deadline() -> u64 {
+    7 * 24 * 3600
+}
+fn engine_stall() -> u64 {
+    6 * 3600
+}
+fn engine_log_cap() -> u64 {
+    64 * 1024 * 1024
+}
+
 fn standalone_gguf(job: &Job) -> bool {
     job.options["output_format"] == "gguf"
         && job
@@ -203,7 +230,9 @@ fn standalone_gguf(job: &Job) -> bool {
 }
 
 fn indexed_gguf_source(input: &Input) -> bool {
-    input.extra.contains_key(weight_source::scratch::indexed::GGUF_SOURCE)
+    input
+        .extra
+        .contains_key(weight_source::scratch::indexed::GGUF_SOURCE)
 }
 
 impl Config {
@@ -221,15 +250,21 @@ impl Config {
     }
 
     fn strata_allowed(&self, action: &str, job: &Job) -> bool {
-        action == "start" && job.prompt.is_none()
+        action == "start"
+            && job.prompt.is_none()
             && self.pinned_publication.is_none()
-            && !self.engine_env.contains_key("BREWERY_EXPECTED_SOURCE_SHA256")
+            && !self
+                .engine_env
+                .contains_key("BREWERY_EXPECTED_SOURCE_SHA256")
             && env::var_os("BREWERY_EXPECTED_SOURCE_SHA256").is_none()
             && self.scratch_access.is_none()
             && self.hy4_plan.is_none()
             && self.weight_editor_host.is_none()
             && self.backend_weight_download_root.is_none()
-            && self.hf_download.as_ref().is_none_or(|config| config.allow_other_jobs)
+            && self
+                .hf_download
+                .as_ref()
+                .is_none_or(|config| config.allow_other_jobs)
             && matches!(job.inputs.as_slice(), [input] if strata::source(&input.kind, &input.path))
             && strata::expected_sha256(&job.kind, &job.options).is_ok()
     }
@@ -272,7 +307,10 @@ impl Config {
             ensure!(
                 cfg.weight_editor_host.is_some()
                     && weight_source::scratch::indexed::private_path(root)
-                    && cfg.source_roots.iter().all(|source| !root.starts_with(source) && !source.starts_with(root)),
+                    && cfg
+                        .source_roots
+                        .iter()
+                        .all(|source| !root.starts_with(source) && !source.starts_with(root)),
                 "indexed scratch needs private storage disjoint from approved source roots"
             );
             operational::private_root(root)?;
@@ -378,6 +416,12 @@ impl Config {
                 "Source grants require a trusted local editor config without other execution policies"
             );
         }
+        ensure!(
+            cfg.engine_deadline_secs > 0
+                && cfg.engine_stall_secs > 0
+                && cfg.engine_log_cap_bytes >= 4096,
+            "invalid engine supervision limits"
+        );
         if let Some(bounds) = &cfg.resource_bounds {
             bounds.check_ranges()?;
         }
@@ -465,21 +509,23 @@ impl Config {
         }
         if let Some(download) = &cfg.hf_download {
             download.validate()?;
-            ensure!(download.allow_other_jobs || (
-                cfg.pinned_publication.is_none()
-                    && cfg.admission.is_none()
-                    && cfg.managed_settings.is_none()
-                    && cfg.source_roots.is_empty()
-                    && cfg.engine_env.is_empty()
-                    && cfg.hf_publish.is_none()),
+            ensure!(
+                download.allow_other_jobs
+                    || (cfg.pinned_publication.is_none()
+                        && cfg.admission.is_none()
+                        && cfg.managed_settings.is_none()
+                        && cfg.source_roots.is_empty()
+                        && cfg.engine_env.is_empty()
+                        && cfg.hf_publish.is_none()),
                 "Hugging Face downloads require a dedicated worker"
             );
         }
         if let Some(publish) = &cfg.hf_publish {
             publish.validate()?;
             ensure!(
-                cfg.hf_download.as_ref().is_none_or(|download| download.token_file.as_ref() == Some(&publish.token_file))
-                    && cfg.scratch_access.is_none()
+                cfg.hf_download.as_ref().is_none_or(
+                    |download| download.token_file.as_ref() == Some(&publish.token_file)
+                ) && cfg.scratch_access.is_none()
                     && cfg.hy4_plan.is_none()
                     && cfg.backend_weight_download_root.is_none(),
                 "Hugging Face jobs must share one per-worker credential store"
@@ -487,23 +533,37 @@ impl Config {
             if let Some(root) = &publish.scratch_root {
                 operational::private_root(root)?;
                 let cache = cfg.cache_dir();
-                ensure!([&cfg.root, &cache].into_iter()
-                    .chain(cfg.source_roots.iter())
-                    .chain(cfg.source_grants.iter().map(|grant| &grant.path))
-                    .all(|other| !root.starts_with(other) && !other.starts_with(root)),
-                    "Private publication scratch must be outside ordinary source and worker roots");
+                ensure!(
+                    [&cfg.root, &cache]
+                        .into_iter()
+                        .chain(cfg.source_roots.iter())
+                        .chain(cfg.source_grants.iter().map(|grant| &grant.path))
+                        .all(|other| !root.starts_with(other) && !other.starts_with(root)),
+                    "Private publication scratch must be outside ordinary source and worker roots"
+                );
             }
         }
         if let Some(path) = cfg.hf_token_path() {
-            let parent = path.parent().context("invalid Hugging Face credential path")?;
+            let parent = path
+                .parent()
+                .context("invalid Hugging Face credential path")?;
             let cache = cfg.cache_dir();
-            let paths = [&cfg.root, &cache].into_iter()
+            let paths = [&cfg.root, &cache]
+                .into_iter()
                 .chain(cfg.source_roots.iter())
                 .chain(cfg.source_grants.iter().map(|grant| &grant.path))
                 .chain(cfg.indexed_scratch_root.iter())
-                .chain(cfg.hf_publish.iter().flat_map(|publish| publish.scratch_root.iter()));
-            ensure!(paths.into_iter().all(|root| !parent.starts_with(root) && !root.starts_with(parent)),
-                "Hugging Face credentials must stay outside worker state and source roots");
+                .chain(
+                    cfg.hf_publish
+                        .iter()
+                        .flat_map(|publish| publish.scratch_root.iter()),
+                );
+            ensure!(
+                paths
+                    .into_iter()
+                    .all(|root| !parent.starts_with(root) && !root.starts_with(parent)),
+                "Hugging Face credentials must stay outside worker state and source roots"
+            );
         }
         if let Some(root) = &cfg.backend_weight_download_root {
             operational::private_root(root)?;
@@ -535,7 +595,9 @@ impl Config {
     }
 
     fn hf_token_path(&self) -> Option<&Path> {
-        self.hf_publish.as_ref().map(|cfg| cfg.token_file.as_path())
+        self.hf_publish
+            .as_ref()
+            .map(|cfg| cfg.token_file.as_path())
             .or_else(|| self.hf_download.as_ref()?.token_file.as_deref())
     }
 }
@@ -570,15 +632,23 @@ fn gguf_eligibility(job: Job) -> Result<Value> {
     let temp = tempfile::tempdir_in(&worker.cfg.root)?;
     let request = temp.path().join("request.json");
     fs::write(&request, serde_json::to_vec(&job)?)?;
-    let output = Command::new(&worker.cfg.engine)
+    let mut command = Command::new(&worker.cfg.engine);
+    command
         .arg("--gguf-eligibility")
         .current_dir(temp.path())
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .envs(&worker.cfg.engine_env)
-        .stdin(File::open(request)?)
-        .stderr(Stdio::null())
-        .output()?;
+        .stdin(File::open(request)?);
+    // The controller waits 30 s for this call.
+    let output = supervised::capture(
+        &mut command,
+        supervised::Limits {
+            deadline: std::time::Duration::from_secs(25),
+            stall: None,
+            stdout: 2048,
+        },
+    )?;
     ensure!(output.status.success(), "GGUF eligibility check failed");
     decode_limited(output.stdout.as_slice(), 2048)
 }
@@ -604,6 +674,36 @@ struct Record {
     started: Option<u64>,
     #[serde(default)]
     started_ms: Option<u64>,
+    /// A supervisor was launched. It holds its lock for as long as it lives.
+    #[serde(default)]
+    supervised: bool,
+    /// The CPU set of this job when it runs with a thread cap.
+    #[serde(default)]
+    cpu_slot: Option<u64>,
+}
+
+impl Record {
+    fn live(&self) -> bool {
+        matches!(self.reply.state.as_str(), "queued" | "running")
+    }
+}
+
+const SUPERVISOR_LOCK: &str = "supervisor.lock";
+const DIGEST_LOCKS: &str = "digest-locks";
+const WAITING_FOR_SLOT: &str = "waiting for a conversion slot";
+
+// Only static messages may enter the externally visible error of a job. An
+// error whose text names a path gets a general message.
+fn public_error(error: &anyhow::Error) -> String {
+    let text = error.to_string();
+    if text.split_whitespace().any(|word| {
+        word.trim_start_matches(['(', '"', '\'', '`'])
+            .starts_with('/')
+    }) {
+        "Worker could not admit this job; check source access and worker configuration".into()
+    } else {
+        text
+    }
 }
 
 fn boot_id() -> Result<String> {
@@ -638,7 +738,9 @@ impl Worker {
             && req.for_job(&job.kind) == req
             && matches!(action, "start" | "transfer" | "preview_transfer")
             && resources::Bounds::MAX.validate(&req).is_ok()
-            && req.concurrency.is_none_or(|n| supported.concurrency.is_some_and(|bound| n <= bound.max))
+            && req
+                .concurrency
+                .is_none_or(|n| supported.concurrency.is_some_and(|bound| n <= bound.max))
             && (req.cpu_threads.is_none() || supported.cpu_threads.is_some())
             && (req.min_free_ram_bytes.is_none() || supported.min_free_ram_bytes.is_some())
             && (req.disk_reserve_bytes.is_none() || supported.disk_reserve_bytes.is_some())
@@ -679,20 +781,62 @@ impl Worker {
         }
         let ceiling = self.resource_bounds().concurrency.map_or(1, |r| r.max);
         let cap = job.resources.concurrency.unwrap_or(1).min(ceiling);
-        let mut active = 0;
+        let active = self.active_records()?;
+        Ok((active.iter().filter(|r| r.reply.state == "running").count() as u64) < cap)
+    }
+
+    /// Queued and running jobs. A record that cannot be read counts only while
+    /// its supervisor lives, so that one bad file does not stop all other jobs.
+    fn active_records(&self) -> Result<Vec<Record>> {
+        let mut active = Vec::new();
         for entry in fs::read_dir(&self.jobs)? {
             let entry = entry?;
-            let id = entry.file_name();
-            if let Some(r) = self.get(id.to_str().context("invalid worker job name")?)?
-                && r.reply.state == "running"
-            {
-                active += 1;
-                if active >= cap {
-                    return Ok(false);
+            let name = entry.file_name();
+            let Some(id) = name.to_str().filter(|id| token(id).is_ok()) else {
+                continue;
+            };
+            match self.get(id) {
+                Ok(Some(r)) if r.live() => active.push(r),
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!("Unreadable worker job record {id}: {error:#}");
+                    ensure!(
+                        !self.supervisor_alive(id)?,
+                        "cannot read the record of a supervised job"
+                    );
                 }
             }
         }
-        Ok(true)
+        Ok(active)
+    }
+
+    fn supervisor_alive(&self, id: &str) -> Result<bool> {
+        let file = match File::open(self.directory(id)?.join(SUPERVISOR_LOCK)) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        match fs2::FileExt::try_lock_shared(&file) {
+            Ok(()) => Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(true),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Take the supervisor lock of a job, or nothing when a supervisor has it.
+    fn claim_supervisor(&self, id: &str) -> Result<Option<File>> {
+        let file = supervised::lock_file(&self.directory(id)?.join(SUPERVISOR_LOCK))?;
+        // A liveness check holds a shared lock for a very short time.
+        for _ in 0..40 {
+            match fs2::FileExt::try_lock_exclusive(&file) {
+                Ok(()) => return Ok(Some(file)),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5))
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(None)
     }
 
     fn active_input(r: &Record) -> Option<(usize, usize)> {
@@ -755,22 +899,50 @@ impl Worker {
         let base = self.directory(id)?;
         Ok(move |detail: &ProgressDetail| {
             ensure!(!base.join("cancelled").exists(), "cancel requested");
+            ensure!(
+                !process::stop_requested(),
+                "worker supervisor was asked to stop"
+            );
             // An unavailable progress sidecar must not change job results.
             let _ = progress::publish(&base.join("worker-progress.json"), detail);
             Ok(())
         })
     }
-    fn get(&self, id: &str) -> Result<Option<Record>> {
+    fn record(&self, id: &str) -> Result<Option<Record>> {
         let p = self.directory(id)?.join("state.json");
         if !p.exists() {
             return Ok(None);
         }
-        let mut r: Record = load(&p)?;
-        if r.reply.state == "running"
-            && let Some(boot) = &r.boot
-            && *boot != boot_id()?
-        {
-            r.reply = Reply::error("compute host rebooted; job will not be restarted");
+        Ok(Some(load(&p)?))
+    }
+    /// The record with the verdict for a job that lost its supervisor. All
+    /// readers use this, so the stored state of such a job does not matter.
+    fn get(&self, id: &str) -> Result<Option<Record>> {
+        let Some(mut r) = self.record(id)? else {
+            return Ok(None);
+        };
+        let rebooted = |r: &Record| -> Result<bool> {
+            Ok(match &r.boot {
+                Some(boot) if r.reply.state == "running" => *boot != boot_id()?,
+                _ => false,
+            })
+        };
+        let orphaned = r.live() && r.supervised && !self.supervisor_alive(id)?;
+        if orphaned {
+            // A supervisor writes its last state before it releases the lock.
+            r = self.record(id)?.context("job is missing")?;
+        }
+        let rebooted = rebooted(&r)?;
+        if r.live() && (orphaned || rebooted) {
+            r.reply = if r.cancel {
+                Reply::new("cancelled", "cancelled")
+            } else if rebooted {
+                Reply::error("compute host rebooted; job will not be restarted")
+            } else {
+                Reply::error(
+                    "worker supervisor exited before the job finished; job will not be restarted",
+                )
+            };
         }
         Ok(Some(r))
     }
@@ -782,6 +954,27 @@ impl Worker {
         if !p.exists() {
             fs::create_dir(&p)?;
             File::open(&self.jobs)?.sync_all()?;
+        }
+        // `load` refuses a larger file, so never write one.
+        if serde_json::to_vec(r)?.len() as u64 >= LIMIT {
+            let message = "worker job record exceeds its 16 MiB limit";
+            atomic(
+                &p.join("state.json"),
+                &Record {
+                    job: None,
+                    action: r.action.clone(),
+                    reply: Reply::error(message),
+                    cancel: r.cancel,
+                    inputs: BTreeMap::new(),
+                    pins: BTreeSet::new(),
+                    boot: None,
+                    started: None,
+                    started_ms: None,
+                    supervised: r.supervised,
+                    cpu_slot: None,
+                },
+            )?;
+            bail!("{message}");
         }
         atomic(&p.join("state.json"), r)
     }
@@ -827,9 +1020,13 @@ impl Worker {
                     && r.job.as_ref().is_none_or(|job| !matches!(
                         job.kind.as_str(),
                         sensitivity::JOB | circuit::JOB | damage::JOB | qwen4_direction::SCREEN
-                    ) && !scratch_eval::private_output(&job.kind)
-                        && !job.inputs.first().is_some_and(|input|
-                            indexed_gguf_source(input) || qwen4_direction::job(&job.kind, &input.kind)))
+                    ) && !scratch_eval::private_output(
+                        &job.kind
+                    ) && !job
+                        .inputs
+                        .first()
+                        .is_some_and(|input| indexed_gguf_source(input)
+                            || qwen4_direction::job(&job.kind, &input.kind)))
                     && !r.inputs.values().any(scratch_eval::granted),
                 "job output is not published"
             );
@@ -974,7 +1171,10 @@ impl Worker {
             "indexed Qwen4 source must be a Library checkpoint under an approved root"
         );
         let (path, _) = self.source(&input.path)?;
-        ensure!(!weight_source::scratch::indexed::private_path(&path), "private Qwen4 input needs its indexed producer");
+        ensure!(
+            !weight_source::scratch::indexed::private_path(&path),
+            "private Qwen4 input needs its indexed producer"
+        );
         let mut resolved = input.clone();
         resolved.path = path;
         resolved.extra.insert("sha256".into(), json!(pin));
@@ -982,21 +1182,36 @@ impl Worker {
     }
 
     fn indexed_gguf_output(&self, input: &Input, source: &Input) -> Result<Input> {
-        let producer = input.path.strip_prefix(&self.jobs)?.components().next()
-            .and_then(|p| p.as_os_str().to_str()).context("missing GGUF producer")?;
+        let producer = input
+            .path
+            .strip_prefix(&self.jobs)?
+            .components()
+            .next()
+            .and_then(|p| p.as_os_str().to_str())
+            .context("missing GGUF producer")?;
         let path = self.directory(producer)?.join("work/converted.gguf");
         let row = self.require(producer)?;
         ensure!(
-            row.reply.state == "succeeded" && !row.cancel && row.action == "start"
+            row.reply.state == "succeeded"
+                && !row.cancel
+                && row.action == "start"
                 && row.job.as_ref().is_some_and(|job| job.kind == "convert"
-                    && job.inputs.first().is_some_and(|first| to_value(first).ok() == to_value(source).ok()))
-                && input.kind == "gguf" && input.path == path,
+                    && job
+                        .inputs
+                        .first()
+                        .is_some_and(|first| to_value(first).ok() == to_value(source).ok()))
+                && input.kind == "gguf"
+                && input.path == path,
             "private GGUF verification must use this revision's converted output"
         );
-        let result = row.reply.result.context("missing private GGUF conversion receipt")?;
+        let result = row
+            .reply
+            .result
+            .context("missing private GGUF conversion receipt")?;
         let a = &result["artifact"];
         ensure!(
-            result["file_verification"]["status"] == "passed" && a["kind"] == "gguf"
+            result["file_verification"]["status"] == "passed"
+                && a["kind"] == "gguf"
                 && a["path"].as_str().map(Path::new) == Some(&path)
                 && a["bytes"].as_u64().is_some_and(|bytes| bytes > 0)
                 && a["sha256"].as_str().is_some_and(is_digest),
@@ -1004,7 +1219,9 @@ impl Worker {
         );
         let mut resolved = input.clone();
         resolved.extra.clear();
-        resolved.extra.insert("id".into(), input.extra["id"].clone());
+        resolved
+            .extra
+            .insert("id".into(), input.extra["id"].clone());
         resolved.extra.insert("sha256".into(), a["sha256"].clone());
         Ok(resolved)
     }
@@ -1012,27 +1229,51 @@ impl Worker {
     fn hf_publish_source(&self, input: &Input, spec: &hf_download::PublishSpec) -> Result<PathBuf> {
         if let Some(producer) = &spec.producer {
             if input.kind == "hf" {
-                ensure!(input.extra["id"] == *producer, "HF scratch producer changed");
+                ensure!(
+                    input.extra["id"] == *producer,
+                    "HF scratch producer changed"
+                );
                 let mut pinned = input.clone();
-                pinned.extra.insert(weight_source::scratch::indexed::GGUF_SOURCE.into(), json!(spec.source_sha256));
+                pinned.extra.insert(
+                    weight_source::scratch::indexed::GGUF_SOURCE.into(),
+                    json!(spec.source_sha256),
+                );
                 return Ok(self.indexed_gguf_input(&pinned)?.path);
             }
             ensure!(input.kind == "gguf", "invalid scratch publication kind");
             let row = self.require(producer)?;
-            let a = row.reply.result.as_ref().context("missing private GGUF receipt")?;
-            let root = row.job.as_ref().filter(|job| job.kind == "convert")
-                .and_then(|job| job.inputs.first()).context("missing private GGUF source")?;
+            let a = row
+                .reply
+                .result
+                .as_ref()
+                .context("missing private GGUF receipt")?;
+            let root = row
+                .job
+                .as_ref()
+                .filter(|job| job.kind == "convert")
+                .and_then(|job| job.inputs.first())
+                .context("missing private GGUF source")?;
             let path = self.directory(producer)?.join("work/converted.gguf");
-            ensure!(row.reply.state == "succeeded" && !row.cancel && row.action == "start"
-                && root.extra["id"] == input.extra["id"] && indexed_gguf_source(root)
-                && a["file_verification"]["status"] == "passed"
-                && a["artifact"]["kind"] == "gguf" && a["artifact"]["path"].as_str().map(Path::new) == Some(&path)
-                && a["artifact"]["sha256"] == spec.source_sha256,
-                "private GGUF receipt does not match the selected revision and hash");
+            ensure!(
+                row.reply.state == "succeeded"
+                    && !row.cancel
+                    && row.action == "start"
+                    && root.extra["id"] == input.extra["id"]
+                    && indexed_gguf_source(root)
+                    && a["file_verification"]["status"] == "passed"
+                    && a["artifact"]["kind"] == "gguf"
+                    && a["artifact"]["path"].as_str().map(Path::new) == Some(&path)
+                    && a["artifact"]["sha256"] == spec.source_sha256,
+                "private GGUF receipt does not match the selected revision and hash"
+            );
             cache::no_symlink_open(&path, libc::O_RDONLY)?;
             return Ok(path);
         }
-        let scratch_root = self.cfg.hf_publish.as_ref().and_then(|cfg| cfg.scratch_root.as_ref())
+        let scratch_root = self
+            .cfg
+            .hf_publish
+            .as_ref()
+            .and_then(|cfg| cfg.scratch_root.as_ref())
             .filter(|root| input.path.starts_with(root));
         let Some(scratch_root) = scratch_root else {
             return Ok(self.source(&input.path)?.0);
@@ -1044,7 +1285,10 @@ impl Worker {
             "safetensors" => weight_source::scratch::MODEL,
             _ => bail!("invalid local scratch publication kind"),
         };
-        ensure!(input.path == scratch_root.join(id).join(name), "invalid local scratch publication path");
+        ensure!(
+            input.path == scratch_root.join(id).join(name),
+            "invalid local scratch publication path"
+        );
         cache::no_symlink_open(&input.path, libc::O_RDONLY)?;
         Ok(input.path.clone())
     }
@@ -1319,19 +1563,18 @@ impl Worker {
             "scratch worker config is scoped to one job"
         );
         if strata::job(&job.kind) {
-            if let Some(r) = self.get(id)? {
-                if let Some(old) = r.job {
-                    ensure!(
-                        r.action == action && to_value(old)? == to_value(job)?,
-                        "job ID already has a different request"
-                    );
-                }
-                return Ok(r.reply);
+            if let Some(reply) = self.prepared(id, &action, &job)? {
+                return Ok(reply);
             }
             let reply = if !self.cfg.strata_allowed(&action, &job)
-                || !job.inputs.iter().all(|input| token(&input.host).is_ok() && absolute(&input.path).is_ok())
+                || !job
+                    .inputs
+                    .iter()
+                    .all(|input| token(&input.host).is_ok() && absolute(&input.path).is_ok())
             {
-                Reply::error("STRATA jobs require one direct .strata input and valid options on a standard worker")
+                Reply::error(
+                    "STRATA jobs require one direct .strata input and valid options on a standard worker",
+                )
             } else if !self.supports_resources(&action, &job) {
                 Reply::error("Worker does not support requested resource controls")
             } else {
@@ -1344,10 +1587,88 @@ impl Worker {
             token(&input.kind)?;
             absolute(&input.path)?;
         }
+        if let Some(reply) = self.prepared(id, &action, &job)? {
+            return Ok(reply);
+        }
+        // A request that its grant does not authorize is not recorded, so the
+        // grant holder can still use the ID.
+        if let Some(edit) = &self.cfg.hgn_edit {
+            if job.kind == hgn_edit::JOB {
+                edit.authorize(id, &action, &job)?;
+            } else if job.kind == hgn_checks::JOB {
+                hgn_checks::authorize(edit, id, &action, &job)?;
+            }
+        }
+        // Each other denial is a recorded result: the same request can never
+        // start later, so a retry must not be needed.
+        let reply = self
+            .admit(id, &action, &job)
+            .unwrap_or_else(|error| Reply::error(public_error(&error)));
+        self.record_prepare(id, action, job, reply)
+    }
+
+    fn prepared(&self, id: &str, action: &str, job: &Job) -> Result<Option<Reply>> {
+        let Some(r) = self.get(id)? else {
+            return Ok(None);
+        };
+        if let Some(old) = &r.job {
+            ensure!(
+                r.action == action && to_value(old)? == to_value(job)?,
+                "job ID already has a different request"
+            );
+        }
+        Ok(Some(r.reply))
+    }
+
+    /// Accept the converted pack of a STRATA conversion as the second input of
+    /// its own verify stage. Every other stage refuses a STRATA input.
+    fn strata_verify_stage(&self, job: &Job) -> Result<()> {
+        let refused = "STRATA inputs only support structural inspect and verify jobs";
         ensure!(
-            job.inputs.iter().all(|input| input.kind != strata::KIND),
-            "STRATA inputs only support structural inspect and verify jobs"
+            job.kind == "verify"
+                && strata::conversion(&job.options)
+                && job.inputs.len() == 2
+                && job.inputs[0].kind != strata::KIND
+                && job.inputs[1].kind == strata::KIND
+                && job.inputs[0].host == job.inputs[1].host,
+            "{refused}"
         );
+        let pack = &job.inputs[1].path;
+        let producer = pack
+            .strip_prefix(&self.jobs)
+            .ok()
+            .and_then(|p| p.components().next())
+            .and_then(|p| p.as_os_str().to_str())
+            .context(refused)?;
+        ensure!(
+            pack.as_os_str()
+                == self
+                    .directory(producer)?
+                    .join("work/converted.strata")
+                    .as_os_str(),
+            "{refused}"
+        );
+        let row = self.get(producer)?.context(refused)?;
+        ensure!(
+            row.reply.state == "succeeded"
+                && !row.cancel
+                && row.action == "start"
+                && row.job.as_ref().is_some_and(|convert| {
+                    convert.kind == "convert" && strata::conversion(&convert.options)
+                })
+                && row.reply.result.as_ref().is_some_and(|result| {
+                    result["artifact"]["kind"] == strata::KIND
+                        && result["artifact"]["path"].as_str().map(Path::new) == Some(pack)
+                }),
+            "{refused}"
+        );
+        Ok(())
+    }
+
+    fn admit(&self, id: &str, action: &str, job: &Job) -> Result<Reply> {
+        if job.inputs.iter().any(|input| input.kind == strata::KIND) {
+            self.strata_verify_stage(job)?;
+        }
         let indexed_gguf = job.inputs.first().is_some_and(indexed_gguf_source);
         let offline_eval = runtime_eval::requested(&job.kind, &job.options);
         if offline_eval {
@@ -1358,18 +1679,13 @@ impl Worker {
                 && runtime_eval::capability(&job.inputs[0].kind).is_some()
                 && self.cfg.pinned_publication.is_none();
             if !valid {
-                return self.record_prepare(
-                    id,
-                    action,
-                    job,
-                    Reply::error(
-                        "Offline inference requires one direct model and the pinned CPU runner",
-                    ),
-                );
+                return Ok(Reply::error(
+                    "Offline inference requires one direct model and the pinned CPU runner",
+                ));
             }
             if let Err(reason) = runtime_eval::configured(&job.inputs[0].kind, &self.cfg.engine_env)
             {
-                return self.record_prepare(id, action, job, Reply::error(reason.to_string()));
+                return Ok(Reply::error(reason.to_string()));
             }
         }
         if matches!(job.kind.as_str(), gguf_quality::JOB | gguf_quality::STAGE) {
@@ -1402,22 +1718,14 @@ impl Worker {
                     && job.inputs.get(1).is_some_and(|i| i.kind == "gguf")
             };
             if !configured || !valid {
-                return self.record_prepare(
-                    id,
-                    action,
-                    job,
-                    Reply::error(
-                        "GGUF quality requires pinned inputs, an offline tool and a pinned corpus",
-                    ),
-                );
+                return Ok(Reply::error(
+                    "GGUF quality requires pinned inputs, an offline tool and a pinned corpus",
+                ));
             }
             if let Err(reason) = runtime_eval::system_libraries(&self.cfg.engine_env) {
-                return self.record_prepare(
-                    id,
-                    action,
-                    job,
-                    Reply::error(format!("GGUF quality is unavailable: {reason}")),
-                );
+                return Ok(Reply::error(format!(
+                    "GGUF quality is unavailable: {reason}"
+                )));
             }
         }
         if job.kind == imatrix::JOB {
@@ -1485,7 +1793,10 @@ impl Worker {
                     && (job.prompt.is_none() || indexed_gguf && offline_eval)
                     && (indexed_gguf
                         || indexed_publish
-                        || job.inputs.first().is_some_and(|i| qwen4_direction::job(&job.kind, &i.kind))
+                        || job
+                            .inputs
+                            .first()
+                            .is_some_and(|i| qwen4_direction::job(&job.kind, &i.kind))
                         || matches!(
                             job.kind.as_str(),
                             "weight_inspect"
@@ -1500,20 +1811,11 @@ impl Worker {
         }
         if self.cfg.hy4_plan.as_ref().map_or_else(
             || job.options.get(hy4::OPTION).is_some(),
-            |plan| !plan.validate(&action, &job),
+            |plan| !plan.validate(action, job),
         ) {
             return Ok(Reply::error(
                 "Only the configured direct Hy4 metadata plan is allowed",
             ));
-        }
-        if let Some(r) = self.get(id)? {
-            if let Some(old) = r.job {
-                ensure!(
-                    r.action == action && to_value(old)? == to_value(job)?,
-                    "job ID already has a different request"
-                );
-            }
-            return Ok(r.reply);
         }
         let access = self
             .cfg
@@ -1542,14 +1844,11 @@ impl Worker {
                 .hgn_edit
                 .as_ref()
                 .context("private HGN edits are not configured")?
-                .authorize(id, &action, &job)?;
+                .authorize(id, action, job)?;
             if self.hgn_parent(&job.inputs[0], &req).is_err() {
-                return self.record_prepare(
-                    id,
-                    action,
-                    job,
-                    Reply::error("Pinned private HGN parent is unavailable on the source worker"),
-                );
+                return Ok(Reply::error(
+                    "Pinned private HGN parent is unavailable on the source worker",
+                ));
             }
         } else if job.kind == hgn_checks::JOB {
             ensure!(access.is_none(), "invalid HGN worker configuration");
@@ -1558,7 +1857,7 @@ impl Worker {
                 .hgn_edit
                 .as_ref()
                 .context("private HGN checks are not configured")?;
-            let req = hgn_checks::authorize(edit, id, &action, &job)?;
+            let req = hgn_checks::authorize(edit, id, action, job)?;
             let env = &self.cfg.engine_env;
             if ![trace::HGN_PYTHON, trace::HGN_ASSETS]
                 .iter()
@@ -1568,13 +1867,12 @@ impl Worker {
                     .is_some_and(|s| is_digest(s))
                 || self.hgn_check_sources(&job.inputs[0], &req).is_err()
             {
-                return self.record_prepare(
-                    id, action, job,
-                    Reply::error("Pinned HGN check inputs or CPU trace runtime unavailable on the source worker"),
-                );
+                return Ok(Reply::error(
+                    "Pinned HGN check inputs or CPU trace runtime unavailable on the source worker",
+                ));
             }
         } else if scratch_eval::private_output(&job.kind) || access.is_some() {
-            let valid = access.is_some_and(|access| access.permits(&action, &job))
+            let valid = access.is_some_and(|access| access.permits(action, job))
                 && (job.kind != scratch_eval::CHECKS
                     || [
                         scratch_eval::SCRIPT,
@@ -1593,12 +1891,9 @@ impl Worker {
                         .get(scratch_eval::RUNNER_SHA)
                         .is_some_and(|sha| is_digest(sha)));
             if !valid {
-                return self.record_prepare(
-                    id,
-                    action,
-                    job,
-                    Reply::error("Invalid scratch access, job, or worker check configuration"),
-                );
+                return Ok(Reply::error(
+                    "Invalid scratch access, job, or worker check configuration",
+                ));
             }
             if job.kind == scratch_eval::CHECKS
                 && !self
@@ -1607,12 +1902,9 @@ impl Worker {
                     .get(scratch_eval::RUNNER_LIB_DIR)
                     .is_some_and(|p| Path::new(p).is_absolute())
             {
-                return self.record_prepare(
-                    id,
-                    action,
-                    job,
-                    Reply::error("BREWERY_SCRATCH_CHECKS_RUNNER_LIB_DIR must be an absolute path"),
-                );
+                return Ok(Reply::error(
+                    "BREWERY_SCRATCH_CHECKS_RUNNER_LIB_DIR must be an absolute path",
+                ));
             }
             if job.kind == scratch_eval::CHECKS {
                 let options = scratch_eval::check_options(&job.options)?;
@@ -1633,14 +1925,9 @@ impl Worker {
                             .get(key)
                             .is_some_and(|p| Path::new(p).is_absolute())
                     {
-                        return self.record_prepare(
-                            id,
-                            action,
-                            job,
-                            Reply::error(format!(
-                                "{key} must be an absolute path for behavior checks"
-                            )),
-                        );
+                        return Ok(Reply::error(format!(
+                            "{key} must be an absolute path for behavior checks"
+                        )));
                     }
                 }
             }
@@ -1673,7 +1960,7 @@ impl Worker {
                     None
                 };
                 if let Some(error) = error {
-                    return self.record_prepare(id, action, job, Reply::error(error));
+                    return Ok(Reply::error(error));
                 }
             }
             if heretic::job(&job.kind)
@@ -1689,21 +1976,15 @@ impl Worker {
                         .get(heretic::RUNTIME)
                         .is_none_or(|p| !Path::new(p).is_absolute()))
             {
-                return self.record_prepare(
-                    id,
-                    action,
-                    job,
-                    Reply::error("Heretic requires a pinned runtime and GPU admission"),
-                );
+                return Ok(Reply::error(
+                    "Heretic requires a pinned runtime and GPU admission",
+                ));
             }
         }
-        if !self.supports_resources(&action, &job) {
-            return self.record_prepare(
-                id,
-                action,
-                job,
-                Reply::error("Worker does not support requested resource controls"),
-            );
+        if !self.supports_resources(action, job) {
+            return Ok(Reply::error(
+                "Worker does not support requested resource controls",
+            ));
         }
         if self.cfg.backend_weight_download_root.is_some()
             && !(action == "start"
@@ -1728,36 +2009,41 @@ impl Worker {
                     _ => false,
                 })
         {
-            return self.record_prepare(
-                id,
-                action,
-                job,
-                Reply::error("unsupported backend weight job"),
-            );
+            return Ok(Reply::error("unsupported backend weight job"));
         }
         if job.kind == hf_download::REGISTER {
-            let reply = if self.cfg.hf_download.as_ref().is_some_and(|config| config.allow_other_jobs)
-                && action == "start" && job.prompt.is_none()
+            let reply = if self
+                .cfg
+                .hf_download
+                .as_ref()
+                .is_some_and(|config| config.allow_other_jobs)
+                && action == "start"
+                && job.prompt.is_none()
                 && matches!(job.inputs.as_slice(), [input] if input.kind == "hf")
                 && hf_download::Spec::registration(&job.options).is_ok()
             {
                 Reply::new("queued", "waiting for snapshot verification")
             } else {
-                Reply::error("Hugging Face registration requires a configured worker, one HF input and a full commit")
+                Reply::error(
+                    "Hugging Face registration requires a configured worker, one HF input and a full commit",
+                )
             };
-            return self.record_prepare(id, action, job, reply);
+            return Ok(reply);
         }
         if job.kind == hf_download::PUBLISH {
             let reply = if self.cfg.hf_publish.is_some()
-                && action == "start" && job.prompt.is_none()
+                && action == "start"
+                && job.prompt.is_none()
                 && matches!(job.inputs.as_slice(), [input] if matches!(input.kind.as_str(), "hf" | "safetensors" | "gguf"))
                 && hf_download::PublishSpec::parse(&job.options).is_ok()
             {
                 Reply::new("queued", "waiting to publish to Hugging Face")
             } else {
-                Reply::error("Hugging Face publication needs an enabled worker, one artifact, and verified admission")
+                Reply::error(
+                    "Hugging Face publication needs an enabled worker, one artifact, and verified admission",
+                )
             };
-            return self.record_prepare(id, action, job, reply);
+            return Ok(reply);
         }
         if job.kind == "hf_download" {
             let reply = if self.cfg.hf_download.is_none() {
@@ -1769,25 +2055,43 @@ impl Worker {
             } else {
                 Reply::new("queued", "waiting for download worker")
             };
-            return self.record_prepare(id, action, job, reply);
+            return Ok(reply);
         }
-        if self.cfg.hf_download.as_ref().is_some_and(|config| !config.allow_other_jobs) {
-            return self.record_prepare(
-                id,
-                action,
-                job,
-                Reply::error("This worker only runs Hugging Face download jobs"),
-            );
+        if self
+            .cfg
+            .hf_download
+            .as_ref()
+            .is_some_and(|config| !config.allow_other_jobs)
+        {
+            return Ok(Reply::error(
+                "This worker only runs Hugging Face download jobs",
+            ));
         }
-        if job.inputs.first().is_some_and(|i| qwen4_direction::job(&job.kind, &i.kind)) {
-            let cache = self.cfg.engine_env.get(scratch_eval::registered::CACHE)
-                .map(Path::new).context("registered contrast cache is not configured")?;
+        if job
+            .inputs
+            .first()
+            .is_some_and(|i| qwen4_direction::job(&job.kind, &i.kind))
+        {
+            let cache = self
+                .cfg
+                .engine_env
+                .get(scratch_eval::registered::CACHE)
+                .map(Path::new)
+                .context("registered contrast cache is not configured")?;
             let cache_md = fs::symlink_metadata(cache)?;
             ensure!(
-                action == "start" && job.inputs.len() == 1 && job.prompt.is_none()
-                    && self.cfg.engine_env.get(qwen4_direction::RUNTIME_ENV).is_some_and(|p| Path::new(p).is_absolute())
-                    && cache.is_absolute() && cache.canonicalize()? == cache
-                    && cache_md.is_dir() && cache_md.uid() == unsafe { libc::geteuid() }
+                action == "start"
+                    && job.inputs.len() == 1
+                    && job.prompt.is_none()
+                    && self
+                        .cfg
+                        .engine_env
+                        .get(qwen4_direction::RUNTIME_ENV)
+                        .is_some_and(|p| Path::new(p).is_absolute())
+                    && cache.is_absolute()
+                    && cache.canonicalize()? == cache
+                    && cache_md.is_dir()
+                    && cache_md.uid() == unsafe { libc::geteuid() }
                     && cache_md.mode() & 0o077 == 0
                     && !self.cfg.source_roots.iter().any(|p| cache.starts_with(p)),
                 "Qwen4 directions need a direct source, pinned CPU runtime and private registered cache"
@@ -1827,14 +2131,9 @@ impl Worker {
                     absolute(trace::EXECUTABLE) && absolute(trace::LIB_DIR)
                 };
             if !allowed {
-                return self.record_prepare(
-                    id,
-                    action,
-                    job,
-                    Reply::error(
-                        "Invalid direction request or unavailable CPU trace runtime or cache",
-                    ),
-                );
+                return Ok(Reply::error(
+                    "Invalid direction request or unavailable CPU trace runtime or cache",
+                ));
             }
         }
         if job.kind == ablation_search::SCREEN
@@ -1851,12 +2150,9 @@ impl Worker {
                     .is_some_and(|p| Path::new(p).is_absolute())
             })
         {
-            return self.record_prepare(
-                id,
-                action,
-                job,
-                Reply::error("Configure the pinned CPU ablation runtime and contrast cache"),
-            );
+            return Ok(Reply::error(
+                "Configure the pinned CPU ablation runtime and contrast cache",
+            ));
         }
         if job.kind == ablation_search::hgn::JOB {
             let absolute = |key| {
@@ -1881,7 +2177,7 @@ impl Worker {
                     .get(trace::HGN_PYTHON_SHA256)
                     .is_some_and(|s| is_digest(s));
             if !allowed {
-                return self.record_prepare(id, action, job, Reply::error(
+                return Ok(Reply::error(
                     "Invalid HGN screen request or unavailable pinned CPU trace runtime or cache",
                 ));
             }
@@ -1920,12 +2216,9 @@ impl Worker {
                         _ => false,
                     });
             if !allowed {
-                return self.record_prepare(
-                    id,
-                    action,
-                    job,
-                    Reply::error("Invalid trace request or unavailable pinned CPU trace runtime"),
-                );
+                return Ok(Reply::error(
+                    "Invalid trace request or unavailable pinned CPU trace runtime",
+                ));
             }
         }
         if job.kind == sensitivity::JOB {
@@ -1942,12 +2235,9 @@ impl Worker {
                     )
                 });
             if !allowed {
-                return self.record_prepare(
-                    id,
-                    action,
-                    job,
-                    Reply::error("Invalid sensitivity request or unavailable pinned backend"),
-                );
+                return Ok(Reply::error(
+                    "Invalid sensitivity request or unavailable pinned backend",
+                ));
             }
         }
         if job.kind == circuit::JOB {
@@ -1958,12 +2248,9 @@ impl Worker {
                 && circuit::Request::parse(&job.options).is_ok()
                 && sensitivity::configured(&self.cfg.engine_env, locate_edit::Backend::Cpu, None);
             if !allowed {
-                return self.record_prepare(
-                    id,
-                    action,
-                    job,
-                    Reply::error("Invalid circuit request or unavailable pinned CPU runtime"),
-                );
+                return Ok(Reply::error(
+                    "Invalid circuit request or unavailable pinned CPU runtime",
+                ));
             }
         }
         if job.kind == damage::JOB {
@@ -1976,12 +2263,9 @@ impl Worker {
                     damage::configured(&self.cfg.engine_env, &req, self.cfg.admission.as_deref())
                 });
             if !allowed {
-                return self.record_prepare(
-                    id,
-                    action,
-                    job,
-                    Reply::error("Invalid damage map request or unavailable pinned backend"),
-                );
+                return Ok(Reply::error(
+                    "Invalid damage map request or unavailable pinned backend",
+                ));
             }
         }
         if job.kind == qsa::JOB
@@ -1989,28 +2273,26 @@ impl Worker {
                 || action != "start"
                 || job.prompt.is_some()
                 || qsa::Spec::parse(&job.options).is_err()
-                || !qsa::layout(job.inputs.iter().map(|i| {
-                    (i.kind.as_str(), i.host.as_str(), i.path.as_path())
-                })))
+                || !qsa::layout(
+                    job.inputs
+                        .iter()
+                        .map(|i| (i.kind.as_str(), i.host.as_str(), i.path.as_path())),
+                ))
         {
-            return self.record_prepare(
-                id, action, job,
-                Reply::error("QSA training requires the configured runtime and direct teacher, training and held-out inputs"),
-            );
+            return Ok(Reply::error(
+                "QSA training requires the configured runtime and direct teacher, training and held-out inputs",
+            ));
         }
         if job.kind != qsa::JOB
-            && !matches!(action.as_str(), "transfer" | "preview_transfer")
+            && !matches!(action, "transfer" | "preview_transfer")
             && job
                 .inputs
                 .iter()
                 .any(|i| matches!(i.kind.as_str(), qsa::CORPUS | qsa::INDEXER))
         {
-            return self.record_prepare(
-                id,
-                action,
-                job,
-                Reply::error("QSA artifacts and corpora are not conversion or inference inputs"),
-            );
+            return Ok(Reply::error(
+                "QSA artifacts and corpora are not conversion or inference inputs",
+            ));
         }
         if job.options["output_format"] == hgn_recipe::FORMAT {
             if self.cfg.pinned_publication.is_some()
@@ -2020,14 +2302,9 @@ impl Worker {
                     .contains_key("BREWERY_EXPECTED_SOURCE_SHA256")
                 || env::var_os("BREWERY_EXPECTED_SOURCE_SHA256").is_some()
             {
-                return self.record_prepare(
-                    id,
-                    action,
-                    job,
-                    Reply::error(
-                        "Native HT3/HT4 layer recipes cannot run on a source-pinned worker",
-                    ),
-                );
+                return Ok(Reply::error(
+                    "Native HT3/HT4 layer recipes cannot run on a source-pinned worker",
+                ));
             }
             let configured = self.cfg.backend_weight_download_root.is_none()
                 && self.cfg.weight_editor_host.is_none()
@@ -2052,10 +2329,9 @@ impl Worker {
                         .map(|i| (i.kind.as_str(), i.host.as_str())),
                 )
             {
-                return self.record_prepare(
-                    id, action, job,
-                    Reply::error("Native HT3/HT4 layer recipes require a pinned helper and direct local inputs"),
-                );
+                return Ok(Reply::error(
+                    "Native HT3/HT4 layer recipes require a pinned helper and direct local inputs",
+                ));
             }
         }
         if job.options.get("encoder_family").is_some()
@@ -2086,15 +2362,12 @@ impl Worker {
                     .get("BREWERY_GGUF_ROCMFPX_SHA256")
                     .is_some_and(|sha| is_digest(sha));
             if !valid {
-                return self.record_prepare(
-                    id,
-                    action,
-                    job,
-                    Reply::error("Worker does not support the pinned ROCmFPX GGUF encoder"),
-                );
+                return Ok(Reply::error(
+                    "Worker does not support the pinned ROCmFPX GGUF encoder",
+                ));
             }
         }
-        if standalone_gguf(&job) {
+        if standalone_gguf(job) {
             let source = &job.inputs[0];
             let assets = if job.kind == "verify" { 2 } else { 1 };
             let matrix = assets + 1;
@@ -2140,7 +2413,7 @@ impl Worker {
                 None
             };
             if let Some(error) = denial {
-                return self.record_prepare(id, action, job, Reply::error(error));
+                return Ok(Reply::error(error));
             }
         }
         if job.kind == brewery_worker::exl3_layer::JOB {
@@ -2187,7 +2460,7 @@ impl Worker {
                 }
             };
             if let Some(error) = reply {
-                return self.record_prepare(id, action, job, Reply::error(error));
+                return Ok(Reply::error(error));
             }
         }
         if matches!(
@@ -2231,7 +2504,7 @@ impl Worker {
                     None
                 };
                 if let Some(error) = denial {
-                    return self.record_prepare(id, action, job, Reply::error(error));
+                    return Ok(Reply::error(error));
                 }
             }
             if let Some(packed) = job.options.get("packed") {
@@ -2245,12 +2518,9 @@ impl Worker {
                 {
                     // Persist this denial so status can distinguish it from
                     // a Prepare request that never reached the worker.
-                    return self.record_prepare(
-                        id,
-                        action,
-                        job,
-                        Reply::error("packed weight editing is not configured on this worker"),
-                    );
+                    return Ok(Reply::error(
+                        "packed weight editing is not configured on this worker",
+                    ));
                 }
             }
             if job.inputs.first().is_some_and(|input| input.kind == "hgn") {
@@ -2275,7 +2545,7 @@ impl Worker {
                 );
             }
         }
-        self.record_prepare(id, action, job, Reply::new("queued", "resolving inputs"))
+        Ok(Reply::new("queued", "resolving inputs"))
     }
 
     fn record_prepare(
@@ -2298,6 +2568,8 @@ impl Worker {
                 boot: None,
                 started: None,
                 started_ms: None,
+                supervised: false,
+                cpu_slot: None,
             },
         )?;
         Ok(reply)
@@ -2321,6 +2593,8 @@ impl Worker {
             boot: None,
             started: None,
             started_ms: None,
+            supervised: false,
+            cpu_slot: None,
         });
         match r.reply.state.as_str() {
             "queued" => {
@@ -2376,7 +2650,9 @@ impl Worker {
         let job = r.job.as_ref().unwrap();
         if strata::job(&job.kind) {
             ensure!(
-                index == 0 && r.action == "start" && provided.is_none()
+                index == 0
+                    && r.action == "start"
+                    && provided.is_none()
                     && to_value(&input)? == to_value(&original)?,
                 "STRATA jobs require an unchanged direct input"
             );
@@ -2387,9 +2663,14 @@ impl Worker {
             let file = weight_source::open_regular(&input.path)
                 .context("Source input unavailable: STRATA needs a regular file without links")?;
             input.extra.clear();
-            input.extra.insert(strata::STAMP.into(), to_value(strata::Stamp::new(&file.metadata()?))?);
+            input.extra.insert(
+                strata::STAMP.into(),
+                to_value(strata::Stamp::new(&file.metadata()?))?,
+            );
             ensure!(
-                r.inputs.get(&index).is_none_or(|prior| prior.extra == input.extra),
+                r.inputs
+                    .get(&index)
+                    .is_none_or(|prior| prior.extra == input.extra),
                 "STRATA source changed while resolving"
             );
             r.inputs.insert(index, input.clone());
@@ -2398,7 +2679,9 @@ impl Worker {
         }
         if qwen4_direction::job(&job.kind, &original.kind) {
             ensure!(
-                index == 0 && r.action == "start" && provided.is_none()
+                index == 0
+                    && r.action == "start"
+                    && provided.is_none()
                     && to_value(&input)? == to_value(&original)?,
                 "Qwen4 directions require an unchanged direct input"
             );
@@ -2409,7 +2692,9 @@ impl Worker {
         }
         if job.kind == hf_download::REGISTER {
             ensure!(
-                index == 0 && provided.is_none() && r.action == "start"
+                index == 0
+                    && provided.is_none()
+                    && r.action == "start"
                     && to_value(&input)? == to_value(&original)?
                     && self.source(&input.path).is_ok(),
                 "registration requires an unchanged, authorized direct input"
@@ -2419,9 +2704,13 @@ impl Worker {
             return Ok(to_value(original)?);
         }
         if job.kind == hf_download::PUBLISH {
-            ensure!(index == 0 && provided.is_none() && r.action == "start"
-                && to_value(&input)? == to_value(&original)?,
-                "publication requires an unchanged direct input");
+            ensure!(
+                index == 0
+                    && provided.is_none()
+                    && r.action == "start"
+                    && to_value(&input)? == to_value(&original)?,
+                "publication requires an unchanged direct input"
+            );
             let spec = hf_download::PublishSpec::parse(&job.options)?;
             input.path = self.hf_publish_source(&input, &spec)?;
             r.inputs.insert(index, input);
@@ -2936,7 +3225,10 @@ impl Worker {
         Ok(to_value(input)?)
     }
 
-    fn cleanup(&self, id: &str) -> Result<Reply> {
+    /// Remove unpinned cache bundles and, for a full cleanup, the work
+    /// directories of failed and cancelled jobs. Items move to a trash
+    /// directory under the state lock and are deleted after its release.
+    fn cleanup(&self, id: &str, state: File) -> Result<Reply> {
         let mut r = self.require(id)?;
         if r.reply.state != "queued" {
             return Ok(r.reply);
@@ -2954,18 +3246,35 @@ impl Worker {
                     .filter(|s| is_digest(s))
                     .context("invalid cleanup digest")
             })
-            .transpose()?;
+            .transpose()?
+            .map(str::to_owned);
         let mut pinned = BTreeSet::new();
+        let mut ended = Vec::new();
         for f in fs::read_dir(&self.jobs)? {
-            let p = f?.path().join("state.json");
-            if !p.exists() {
+            let f = f?;
+            let name = f.file_name();
+            let Some(job_id) = name.to_str().filter(|id| token(id).is_ok()) else {
                 continue;
-            }
-            let r: Record = load(&p)?;
-            if matches!(r.reply.state.as_str(), "queued" | "running") {
-                pinned.extend(r.pins);
+            };
+            match self.get(job_id) {
+                Ok(Some(other)) if other.live() => pinned.extend(other.pins),
+                Ok(Some(other)) if matches!(other.reply.state.as_str(), "failed" | "cancelled") => {
+                    ended.push((job_id.to_owned(), other.job));
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    // Its pins are unknown, so no bundle is safe to remove.
+                    eprintln!("Unreadable worker job record {job_id}: {error:#}");
+                    r.reply = Reply::error(format!(
+                        "cleanup removed nothing: the record of job {job_id} cannot be read"
+                    ));
+                    self.put(id, &r)?;
+                    return Ok(r.reply);
+                }
             }
         }
+        let trash = self.cfg.root.join("trash");
+        fs::create_dir_all(&trash)?;
         let mut removed = BTreeSet::new();
         let mut skipped = BTreeSet::new();
         for dir in [&self.cache.complete, &self.cache.partial] {
@@ -2973,7 +3282,7 @@ impl Worker {
                 let f = f?;
                 let digest = f.file_name().to_string_lossy().into_owned();
                 if !is_digest(&digest)
-                    || selected.is_some_and(|s| s != digest)
+                    || selected.as_ref().is_some_and(|s| *s != digest)
                     || !f.file_type()?.is_dir()
                 {
                     continue;
@@ -2981,15 +3290,63 @@ impl Worker {
                 if pinned.contains(&digest) {
                     skipped.insert(digest);
                 } else {
-                    fs::remove_dir_all(f.path())?;
+                    let place = dir.file_name().unwrap_or_default().to_string_lossy();
+                    fs::rename(f.path(), trash.join(format!("{place}-{digest}-{id}")))?;
                     removed.insert(digest);
                 }
             }
             File::open(dir)?.sync_all()?;
         }
-        r.reply = Reply::success(json!({"removed":removed,"skipped":skipped}));
-        self.put(id, &r)?;
+        let mut swept = BTreeSet::new();
+        let mut indexed = Vec::new();
+        if selected.is_none() {
+            for (job_id, job) in ended {
+                let work = self.directory(&job_id)?.join("work");
+                if fs::symlink_metadata(&work).is_ok_and(|m| m.is_dir()) {
+                    fs::rename(&work, trash.join(format!("work-{job_id}-{id}")))?;
+                    swept.insert(job_id.clone());
+                }
+                // Indexed scratch can be on another filesystem. An ended job
+                // never starts again, so it can be removed without a rename.
+                if job.is_some_and(|job| job.kind == weight_source::scratch::indexed::JOB) {
+                    let private = self.indexed_work(&job_id)?;
+                    if private != work && fs::symlink_metadata(&private).is_ok_and(|m| m.is_dir()) {
+                        indexed.push(private);
+                        swept.insert(job_id);
+                    }
+                }
+            }
+        }
+        drop(state);
+        for entry in fs::read_dir(&trash)? {
+            fs::remove_dir_all(entry?.path())?;
+        }
+        for private in indexed {
+            fs::remove_dir_all(private)?;
+        }
+        // The cache lock is exclusive, so no digest lock is in use.
+        let locks = self.cfg.root.join(DIGEST_LOCKS);
+        if locks.is_dir() {
+            fs::remove_dir_all(locks)?;
+        }
+        let _state = self.state_lock()?;
+        r = self.require(id)?;
+        if r.reply.state == "queued" {
+            r.reply = Reply::success(json!({"removed":removed,"skipped":skipped,"swept":swept}));
+            self.put(id, &r)?;
+        }
         Ok(r.reply)
+    }
+
+    /// Transfers of one digest serialize; different digests do not. Cleanup
+    /// takes the same file exclusively, so it sees no transfer.
+    fn cache_lock(&self, digest: &str) -> Result<(File, File)> {
+        ensure!(is_digest(digest), "invalid cache digest");
+        let all = supervised::lock_file(&self.cfg.root.join("cache.lock"))?;
+        fs2::FileExt::lock_shared(&all)?;
+        let locks = self.cfg.root.join(DIGEST_LOCKS);
+        fs::create_dir_all(&locks)?;
+        Ok((all, lock(&locks.join(digest))?))
     }
 
     fn handle(&self, request: Rpc) -> Result<Value> {
@@ -3055,7 +3412,10 @@ impl Worker {
                 return Ok(to_value(trace::read(&dir, &slice, &result)?)?);
             }
             Rpc::Describe { input } => {
-                ensure!(input.kind != strata::KIND, "STRATA jobs do not accept staged inputs");
+                ensure!(
+                    input.kind != strata::KIND,
+                    "STRATA jobs do not accept staged inputs"
+                );
                 let (p, root) = self
                     .source(&input.path)
                     .context("Source input unavailable")?;
@@ -3076,11 +3436,12 @@ impl Worker {
                 root,
                 entry,
                 offset,
+                max,
             } => {
                 let (_, boundary) = self
                     .source(&root.join(&entry.path))
                     .context("Source input unavailable")?;
-                return Ok(json!(cache::read(&root, &[boundary], &entry, offset)?));
+                return Ok(json!(cache::read(&root, &[boundary], &entry, offset, max)?));
             }
             request => request,
         };
@@ -3128,6 +3489,15 @@ impl Worker {
                 return Ok(to_value(Reply::new("missing", "not found"))?);
             };
             let base = self.directory(id)?;
+            // A live supervisor owns the job. Report it as running, so that no
+            // caller launches it again and hashes its inputs a second time.
+            if r.reply.state == "queued" && r.supervised {
+                r.reply.state = "running".into();
+                if r.reply.progress != WAITING_FOR_SLOT {
+                    r.reply.progress = "launching on worker".into();
+                }
+                return Ok(to_value(r.reply)?);
+            }
             if r.reply.state == "running"
                 && !r.cancel
                 && let (Some(started), Some(job)) = (r.started, r.job.as_ref())
@@ -3217,10 +3587,12 @@ impl Worker {
             }
             return Ok(to_value(r.reply)?);
         }
-        let _cache = if matches!(
-            &request,
-            Rpc::Plan { .. } | Rpc::Seal { .. } | Rpc::Write { .. } | Rpc::Cleanup { .. }
-        ) {
+        let _digest = match &request {
+            Rpc::Plan { bundle, .. } => Some(self.cache_lock(&bundle.digest)?),
+            Rpc::Write { digest, .. } | Rpc::Seal { digest, .. } => Some(self.cache_lock(digest)?),
+            _ => None,
+        };
+        let _cleanup = if matches!(&request, Rpc::Cleanup { .. }) {
             Some(lock(&self.cfg.root.join("cache.lock"))?)
         } else {
             None
@@ -3241,16 +3613,10 @@ impl Worker {
                     ))?));
                 }
                 if !matches!(request, Status | Generation) {
-                    for entry in fs::read_dir(&self.jobs)? {
-                        let entry = entry?;
-                        if let Some(id) = entry.file_name().to_str().filter(|id| token(id).is_ok())
-                            && self.get(id)?.is_some_and(|r| {
-                                matches!(r.reply.state.as_str(), "queued" | "running")
-                            })
-                        {
-                            bail!("worker has queued or running jobs");
-                        }
-                    }
+                    ensure!(
+                        self.active_records()?.is_empty(),
+                        "worker has queued or running jobs"
+                    );
                 }
                 let result = match request {
                     Status => private.configured(),
@@ -3265,9 +3631,11 @@ impl Worker {
                         ensure!(is_digest(&generation), "invalid credential generation");
                         private.remove_generation(&generation)
                     }
-                    Generation => return Ok(json!(private.generation().map_err(|_| {
-                        anyhow::anyhow!("Hugging Face token storage unavailable")
-                    })?)),
+                    Generation => {
+                        return Ok(json!(private.generation().map_err(|_| {
+                            anyhow::anyhow!("Hugging Face token storage unavailable")
+                        })?));
+                    }
                     Slot => unreachable!(),
                 };
                 Ok(json!(result.map_err(|_| anyhow::anyhow!(
@@ -3286,8 +3654,11 @@ impl Worker {
                 ensure!(
                     r.job.as_ref().is_none_or(|job| !matches!(
                         job.kind.as_str(),
-                        hgn_edit::JOB | hgn_checks::JOB | weight_source::scratch::indexed::JOB
-                            | strata::INSPECT | strata::VERIFY
+                        hgn_edit::JOB
+                            | hgn_checks::JOB
+                            | weight_source::scratch::indexed::JOB
+                            | strata::INSPECT
+                            | strata::VERIFY
                     )),
                     "direct-input jobs do not accept staged inputs"
                 );
@@ -3383,17 +3754,31 @@ impl Worker {
                 }
                 Ok(to_value(r.reply)?)
             }
-            Rpc::Cleanup { id } => Ok(to_value(self.cleanup(&id)?)?),
+            Rpc::Cleanup { id } => Ok(to_value(self.cleanup(&id, state)?)?),
             Rpc::Start { id } => {
-                let r = self.require(&id)?;
-                if r.reply.state != "queued" {
+                let mut r = self.require(&id)?;
+                // A queued record with a supervisor is already launched.
+                if r.reply.state != "queued" || r.supervised {
                     return Ok(to_value(r.reply)?);
                 }
                 ensure!(
                     r.action == "start" && r.inputs.len() == r.job.as_ref().unwrap().inputs.len(),
                     "job inputs unresolved"
                 );
-                process::detach(&self.cfg_path, &self.directory(&id)?, &id)?;
+                let base = self.directory(&id)?;
+                let Some(claim) = self.claim_supervisor(&id)? else {
+                    return Ok(to_value(r.reply)?);
+                };
+                // The new process inherits the lock, so no reader can see a
+                // launched job without one.
+                r.supervised = true;
+                self.put(&id, &r)?;
+                if let Err(error) = process::detach(&self.cfg_path, &base, &id, &claim) {
+                    eprintln!("Cannot launch the worker supervisor: {error:#}");
+                    r.reply = Reply::error("cannot launch the worker supervisor");
+                    self.put(&id, &r)?;
+                    return Ok(to_value(r.reply)?);
+                }
                 Ok(to_value(Reply::new("queued", "launch submitted"))?)
             }
             Rpc::Describe { .. }
@@ -3440,18 +3825,7 @@ fn offline_inference_probe(kind: &str, timeout_secs: Option<u64>) -> Result<Valu
         .stderr(Stdio::null());
     // The transport can time out before the worker's engine responds.
     // Do not leave the engine running if this RPC is killed.
-    let parent = std::process::id() as libc::pid_t;
-    unsafe {
-        command.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if libc::getppid() != parent {
-                return Err(std::io::Error::other("offline runtime probe parent exited"));
-            }
-            Ok(())
-        });
-    }
+    supervised::isolate(&mut command);
     let timeout = timeout_secs.unwrap_or(if kind == "hf" { 120 } else { 30 });
     ensure!(
         (1..=if kind == "hf" { 600 } else { 30 }).contains(&timeout),
@@ -3472,6 +3846,7 @@ fn offline_inference_probe(kind: &str, timeout_secs: Option<u64>) -> Result<Valu
             // The configured pin is independent of the engine's receipt.
             // Never accept an expected pin supplied by the engine.
             object.remove("expected_sha256");
+            object.insert("protocol".into(), json!(PROTOCOL));
             if object.get("ready") == Some(&Value::Bool(true))
                 && let Some(expected) = cfg.engine_env.get(pin).filter(|s| is_digest(s))
             {
@@ -3480,18 +3855,20 @@ fn offline_inference_probe(kind: &str, timeout_secs: Option<u64>) -> Result<Valu
             return Ok(reply);
         }
         if out.metadata()?.len() > 4096 {
-            let _ = child.kill();
+            supervised::signal_group(child.id(), libc::SIGKILL);
             let _ = child.wait();
             bail!("offline runtime probe output exceeded its limit");
         }
         if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
+            supervised::signal_group(child.id(), libc::SIGKILL);
             let _ = child.wait();
-            return Ok(json!({"ready":false,"reason":if kind == "hf" {
-                format!("HF runtime probe timed out after {timeout} s")
-            } else {
-                "Pinned offline runtime probe timed out".into()
-            }}));
+            return Ok(
+                json!({"ready":false,"protocol":PROTOCOL,"reason":if kind == "hf" {
+                    format!("HF runtime probe timed out after {timeout} s")
+                } else {
+                    "Pinned offline runtime probe timed out".into()
+                }}),
+            );
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
@@ -3505,9 +3882,23 @@ fn main() {
         let args: Vec<_> = env::args().skip(1).collect();
         match args.as_slice() {
             [op] if op == "rpc" => {
-                let request = decode(std::io::stdin().lock())?;
+                // Only a transfer chunk can be larger than other requests.
+                let mut body = Vec::new();
+                std::io::stdin()
+                    .lock()
+                    .take(CHUNK_LIMIT + 1)
+                    .read_to_end(&mut body)?;
+                let length = body.len() as u64;
+                ensure!(length <= CHUNK_LIMIT, "JSON exceeds limit");
+                let request: Rpc = serde_json::from_slice(&body)?;
+                ensure!(
+                    length <= LIMIT || matches!(request, Rpc::Write { .. }),
+                    "JSON exceeds limit"
+                );
                 let value = match request {
-                    Rpc::OfflineInferenceProbe { kind, timeout_secs } => offline_inference_probe(&kind, timeout_secs)?,
+                    Rpc::OfflineInferenceProbe { kind, timeout_secs } => {
+                        offline_inference_probe(&kind, timeout_secs)?
+                    }
                     // Do not initialize or lock worker state for this read-only RPC.
                     Rpc::QsaProbe => {
                         let (cfg, _) = Config::load()?;
@@ -3525,10 +3916,17 @@ fn main() {
                             .arg(&cfg.engine)
                             .arg("--qsa-probe")
                             .envs(&cfg.engine_env)
-                            .stdin(Stdio::null())
-                            .stderr(Stdio::null());
+                            .stdin(Stdio::null());
                         qsa.configure(&mut command);
-                        let output = command.output()?;
+                        // The controller waits 30 s for this call.
+                        let output = supervised::capture(
+                            &mut command,
+                            supervised::Limits {
+                                deadline: std::time::Duration::from_secs(25),
+                                stall: None,
+                                stdout: 4096,
+                            },
+                        )?;
                         let receipt: Value = decode_limited(output.stdout.as_slice(), 4096)?;
                         ensure!(
                             output.status.success() && qsa::probe_receipt(&receipt),
@@ -3580,6 +3978,10 @@ fn main() {
                             w.cfg.scratch_access.is_none(),
                             "scratch worker config does not describe bundles"
                         );
+                        ensure!(
+                            w.cfg.weight_editor_host.is_none(),
+                            "Remote editor does not permit transfer or cache operations"
+                        );
                         let (p, root) =
                             w.source(&input.path).context("Source input unavailable")?;
                         let mut emit = |detail: &ProgressDetail| -> Result<()> {
@@ -3589,7 +3991,10 @@ fn main() {
                             out.flush()?;
                             Ok(())
                         };
-                        ensure!(input.kind != strata::KIND, "STRATA jobs do not accept staged inputs");
+                        ensure!(
+                            input.kind != strata::KIND,
+                            "STRATA jobs do not accept staged inputs"
+                        );
                         to_value(cache::describe(
                             &p,
                             &input.kind,

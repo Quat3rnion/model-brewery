@@ -18,6 +18,7 @@ from weight_space_acceptance import ARB, PINS, REPO, SAFE, require, save, setup,
 
 sys.path.insert(0, str(REPO / "tools"))
 from direction_prompt_cache import normalize
+from acceptance_common import stop
 
 
 PROMPTS = {
@@ -62,6 +63,21 @@ for group in ("scorer", "modifier"):
     return set(json.loads(result.stdout))
 
 
+def isolated_runtime(source, runtime):
+    """Copy a Heretic runtime so that an acceptance profile never enters a live one."""
+    runtime.mkdir(mode=0o700)
+    for name in ("configs", "prompts"):
+        shutil.copytree(source / name, runtime / name)
+    shutil.copyfile(REPO / "tools/heretic/run.py", runtime / "run.py")
+    shutil.copyfile(REPO / "tools/heretic/uv.lock", runtime / "uv.lock")
+    subprocess.run(["cp", "-al", str(source / "venv"), str(runtime / "venv")], check=True)
+    with (runtime / "identity.json").open("w") as identity:
+        subprocess.run([runtime / "venv/bin/python", "-IB", runtime / "run.py", "identity", runtime],
+                       stdout=identity, check=True)
+    (runtime / "runs").mkdir(mode=0o700)
+    return runtime
+
+
 def extended_cache(source, dest, excluded):
     dest.mkdir(exist_ok=True)
     for digest in PROMPTS.values():
@@ -94,7 +110,6 @@ def main():
         cli.add_argument("--" + name, type=Path, required=True)
     cli.add_argument("--resume", action="store_true", help="Reuse an isolated stack by replaying the same idempotent requests.")
     args = cli.parse_args()
-    excluded = install_acceptance_profile(args.runtime.resolve(), args.contrast_cache.resolve())
     run = args.root.resolve()
     approved = (ARB / "xa-scratch").resolve()
     require(run.is_relative_to(approved) and run != approved,
@@ -102,9 +117,14 @@ def main():
     require(sha(args.runner) == A2_RUNNER, "A2 runner hash mismatch")
     if not args.resume:
         run.mkdir(mode=0o700, parents=True)
+        isolated_runtime(args.runtime.resolve(), run / "heretic")
+    runtime = run / "heretic"
+    excluded = install_acceptance_profile(runtime, args.contrast_cache.resolve())
     cache = run / "contrast-cache"
     prompt_pins = extended_cache(args.contrast_cache, cache, excluded)
     evidence = run / "evidence"
+    # A resumed run must not leave the report of the run that stopped.
+    (evidence / "report.json").unlink(missing_ok=True)
     dist = run / "web"
     if args.resume:
         require((run / "state" / "controller.db").is_file(), "missing isolated acceptance state")
@@ -128,7 +148,7 @@ def main():
     worker["admission"] = str(wrapper)
     worker["engine_env"].update({
         "BREWERY_ALLOW_GPU_LOAD": "1",
-        "BREWERY_HERETIC_RUNTIME": str(args.runtime.resolve()),
+        "BREWERY_HERETIC_RUNTIME": str(runtime),
         "BREWERY_CONTRAST_CACHE": str(cache),
         "BREWERY_SCRATCH_CHECKS_RUNNER": str(args.runner.resolve()),
         "BREWERY_SCRATCH_CHECKS_RUNNER_SHA256": A2_RUNNER,
@@ -143,7 +163,7 @@ def main():
             try:
                 exercise(run, evidence, proc, prompt_pins, args.resume)
             finally:
-                proc.terminate()
+                stop(proc)
 
 
 def exercise(run, evidence, proc, prompt_pins, resume):

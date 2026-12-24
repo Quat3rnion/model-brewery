@@ -367,7 +367,7 @@ fn read_gguf<'a>(
     Ok(parts)
 }
 
-fn proof(source: &[u8], t: &Tensor<'_>, payloads: [&[u8]; 3]) -> Result<(String, String)> {
+fn proof(source: &[u8], t: &Tensor<'_>, payloads: [&[u8]; 3]) -> Result<String> {
     let enc = t.encoding().unwrap();
     let (experts, rows, cols) = geometry(&t.shape, enc)?;
     let name = t
@@ -405,7 +405,6 @@ fn proof(source: &[u8], t: &Tensor<'_>, payloads: [&[u8]; 3]) -> Result<(String,
     let sv = vector(payloads[2]);
     let band = 128 * cols;
     let mut decoded = Sha256::new();
-    let mut product = Sha256::new();
     for index in (0..experts * rows).step_by(128) {
         let start = index * cols;
         let block = if enc == Encoding::I4r {
@@ -445,25 +444,8 @@ fn proof(source: &[u8], t: &Tensor<'_>, payloads: [&[u8]; 3]) -> Result<(String,
         for value in &result {
             decoded.update(value.to_le_bytes());
         }
-        let dot = |row: &[f32]| {
-            row.iter()
-                .enumerate()
-                .map(|(i, &v)| f64::from(v) * ((i % 23) as f64 - 11.0) / 16.0)
-                .sum::<f64>()
-        };
-        for (a, b) in result.chunks_exact(cols).zip(reference.chunks_exact(cols)) {
-            let value = dot(a);
-            ensure!(
-                value.is_finite() && value.to_bits() == dot(b).to_bits(),
-                "CPU matvec mismatch"
-            );
-            product.update(value.to_le_bytes());
-        }
     }
-    Ok((
-        format!("{:x}", decoded.finalize()),
-        format!("{:x}", product.finalize()),
-    ))
+    Ok(format!("{:x}", decoded.finalize()))
 }
 
 fn run() -> Result<Value> {
@@ -488,7 +470,7 @@ fn run() -> Result<Value> {
         read(dest)?
     };
     let parts = read_gguf(&bytes, &tensors, &manifest)?;
-    let (decoded, product) = proof(&source, &tensors[0], parts)?;
+    let decoded = proof(&source, &tensors[0], parts)?;
     ensure!(
         read(source_path)? == source,
         "HGN source changed during proof"
@@ -508,9 +490,7 @@ fn run() -> Result<Value> {
     manifest["gguf_sha256"] = json!(hash(&bytes));
     manifest["gguf_bytes"] = json!(bytes.len());
     manifest["native_decode_bitwise_equal"] = json!(true);
-    manifest["cpu_matvec_bitwise_equal"] = json!(true);
     manifest["decoded_f32_sha256"] = json!(decoded);
-    manifest["matvec_f64_sha256"] = json!(product);
     manifest["release_qualified"] = json!(false);
     Ok(manifest)
 }

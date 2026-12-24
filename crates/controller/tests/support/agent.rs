@@ -170,6 +170,20 @@ fn hosted_finding_records_the_session_not_the_supplied_client_label() {
     let hash = sha(&fs::read(&source).unwrap());
     t.launch();
     let model = model(&t, &source);
+    // The scratch copy records the hash that the finding states.
+    assert_eq!(
+        t.admin(Some(
+            json!({"action":"set_weight_editor","worker":"existing","revision":0,"enabled":true})
+        ))
+        .0,
+        200
+    );
+    let (status, copy) = t.request(
+        "/api/scratch",
+        "",
+        Some(json!({"parent_id":model["id"],"parent_sha256":hash})),
+    );
+    assert_eq!(status, 201, "{copy}");
     let (base, rx) = mock();
     assert_eq!(put(&t, SETTINGS, provider("openai", &base)).0, 200);
     assert_eq!(put(&t, KEY, json!({"key":TOKEN})).0, 200);
@@ -208,7 +222,7 @@ fn hosted_finding_records_the_session_not_the_supplied_client_label() {
 fn hosted_agent_reuses_mcp_scratch_workflow_without_approval() {
     fn system_prompt<'a>(kind: &str, body: &'a Value) -> &'a str {
         if kind == "anthropic" {
-            body["system"].as_str().unwrap()
+            body["system"][0]["text"].as_str().unwrap()
         } else {
             assert_eq!(body["messages"][0]["role"], "system");
             body["messages"][0]["content"].as_str().unwrap()
@@ -314,30 +328,25 @@ fn hosted_agent_reuses_mcp_scratch_workflow_without_approval() {
                 "missing {instruction}: {prompt}"
             );
         }
-        let projected: Vec<_> = first.body["tools"]
+        // The first request declares a small part of the catalog, and each
+        // tool of the MCP catalog can be loaded.
+        let declared: Vec<_> = first.body["tools"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|entry| {
-                if kind == "anthropic" {
-                    json!([entry["name"], entry["description"], entry["input_schema"]])
-                } else {
-                    let function = &entry["function"];
-                    json!([
-                        function["name"],
-                        function["description"],
-                        function["parameters"]
-                    ])
-                }
-            })
+            .map(|entry| entry.get("function").unwrap_or(entry))
             .collect();
-        let expected: Vec<_> = mcp["result"]["tools"]
+        let names: Vec<_> = declared.iter().map(|tool| tool["name"].clone()).collect();
+        assert_eq!(names, ["load_tools", "get_state", "list_models", "get_job"]);
+        let load = declared[0]
+            .get("input_schema")
+            .unwrap_or(&declared[0]["parameters"]);
+        let loadable = load["properties"]["names"]["items"]["enum"]
             .as_array()
-            .unwrap()
-            .iter()
-            .map(|entry| json!([entry["name"], entry["description"], entry["inputSchema"]]))
-            .collect();
-        assert_eq!(projected, expected);
+            .unwrap();
+        for tool in mcp["result"]["tools"].as_array().unwrap() {
+            assert!(loadable.contains(&tool["name"]), "{}", tool["name"]);
+        }
 
         let mut request = Some(first);
         let mut turn = 0;
@@ -379,8 +388,9 @@ fn hosted_agent_reuses_mcp_scratch_workflow_without_approval() {
         let job = tool("get_job", json!({"id":queued["id"],"wait_ms":3500}));
         assert_eq!(job["state"], "succeeded", "{job}");
         let checked = tool("get_checks", json!({"id":edit["id"]}));
-        for field in ["integrity", "smoke", "behavior"] {
-            assert_eq!(checked[field]["status"], "passed", "{checked}");
+        assert_eq!(checked["integrity"]["status"], "passed", "{checked}");
+        for field in ["smoke", "behavior"] {
+            assert_eq!(checked[field]["status"], "measured", "{checked}");
         }
         assert_eq!(
             checked["measured_report"]["metrics"]
@@ -649,4 +659,368 @@ fn hosted_agent_stops_at_cancel_and_budget_limits() {
     assert_eq!(exhausted["status"], "budget_exhausted", "{exhausted}");
     assert_eq!(exhausted["message"], "The session reached its time limit.");
     drop(held);
+}
+
+/// The documented hosted tool rules: names, an object root without
+/// combinators, and `items` on each array.
+fn tool_rule_violation(tools: &[Value]) -> Option<String> {
+    fn walk(value: &Value) -> Option<&'static str> {
+        match value {
+            Value::Object(map) => {
+                if map.get("type") == Some(&json!("array")) && !map.contains_key("items") {
+                    return Some("array schema missing items");
+                }
+                if let Some(properties) = map.get("properties").and_then(Value::as_object)
+                    && properties.keys().any(|key| {
+                        key.is_empty()
+                            || key.len() > 64
+                            || !key
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+                    })
+                {
+                    return Some("property name");
+                }
+                map.values().find_map(walk)
+            }
+            Value::Array(items) => items.iter().find_map(walk),
+            _ => None,
+        }
+    }
+    tools.iter().enumerate().find_map(|(index, tool)| {
+        let tool = tool.get("function").unwrap_or(tool);
+        let schema = tool.get("input_schema").unwrap_or(&tool["parameters"]);
+        let name = tool["name"].as_str().unwrap_or_default();
+        let reason = if name.is_empty() || name.len() > 64 {
+            Some("tool name")
+        } else if schema["type"] != "object" {
+            Some("root type must be object")
+        } else if ["oneOf", "anyOf", "allOf", "enum", "not"]
+            .iter()
+            .any(|key| schema.get(key).is_some())
+        {
+            Some("input_schema does not support oneOf, allOf, or anyOf at the top level")
+        } else {
+            walk(schema)
+        };
+        reason.map(|reason| format!("tools.{index}.{name}: {reason}"))
+    })
+}
+
+#[test]
+fn hosted_agent_completes_three_steps_inside_the_default_budget_and_strict_schema_rules() {
+    for kind in ["anthropic", "openai"] {
+        let mut t = Test::new();
+        let source = fixture(&t, &[1., 2., 3., 4., 5., 6.]);
+        t.launch();
+        let parent = model(&t, &source);
+        let (base, rx) = mock();
+        // The limits that the workbench sets by default.
+        let mut config = provider(kind, &base);
+        config["timeout_seconds"] = json!(180);
+        config["request_timeout_seconds"] = json!(30);
+        assert_eq!(put(&t, SETTINGS, config).0, 200);
+        assert_eq!(put(&t, KEY, json!({"key":TOKEN})).0, 200);
+        let (status, session) = start(&t, &parent, "budget", "List the Library.");
+        assert_eq!(status, 201, "{session}");
+        let path = format!("{SESSIONS}/{}", session["id"].as_str().unwrap());
+
+        let steps = [
+            (
+                "load_tools",
+                json!({"names":["create_job"], "job_kind":"inspect"}),
+            ),
+            ("list_models", json!({})),
+            ("get_state", json!({"capabilities_only":true})),
+        ];
+        let mut used = 0;
+        let mut prefix = 0;
+        for turn in 0..=steps.len() {
+            let request = next(&rx);
+            let tools = request.body["tools"].as_array().unwrap();
+            let bytes = serde_json::to_vec(tools).unwrap().len();
+            let input = serde_json::to_vec(&request.body).unwrap().len() as u64 / 4;
+            eprintln!(
+                "{kind} turn {turn}: {} tools, {bytes} tool bytes, {input} input tokens",
+                tools.len()
+            );
+            if let Some(reason) = tool_rule_violation(tools) {
+                request.reply("400 Bad Request", "", json!({"error":{"message":reason}}));
+                let failed = terminal(&t, &path);
+                panic!("the provider rejected the request: {failed}");
+            }
+            assert!(bytes <= 16 * 1024, "tool catalog of {bytes} bytes");
+            if turn > 0 {
+                // The loaded tool is declared, in a form the provider accepts.
+                assert!(
+                    tools.iter().any(|tool| {
+                        tool.get("function").unwrap_or(tool)["name"] == "create_job"
+                    })
+                );
+            }
+            // Providers report the repeated tools and system prompt as cached.
+            let cached = prefix.min(input);
+            let system = serde_json::to_vec(
+                &request
+                    .body
+                    .get("system")
+                    .unwrap_or(&request.body["messages"][0]),
+            )
+            .unwrap()
+            .len() as u64;
+            prefix = (bytes as u64 + system) / 4;
+            used += input - cached + cached / 10 + 10;
+            let mut reply = match steps.get(turn) {
+                Some((name, args)) => use_tool(kind, turn, name, args.clone()),
+                None => finish(kind, "Done."),
+            };
+            if kind == "anthropic" {
+                reply["usage"]["input_tokens"] = json!(input - cached);
+                reply["usage"]["cache_read_input_tokens"] = json!(cached);
+            } else {
+                reply["usage"] = json!({"prompt_tokens":input,"completion_tokens":10,"total_tokens":input + 10,
+                    "prompt_tokens_details":{"cached_tokens":cached}});
+            }
+            if turn > 0 {
+                let result = last_result(kind, &request.body, turn - 1);
+                assert!(result.get("error").is_none(), "{result}");
+            }
+            request.reply("200 OK", "", reply);
+        }
+        let done = terminal(&t, &path);
+        assert_eq!(done["status"], "completed", "{done}");
+        assert_eq!(done["tokens"], used);
+    }
+}
+
+#[test]
+fn hosted_agent_shows_bounded_provider_errors_without_the_key() {
+    let mut t = Test::new();
+    let source = fixture(&t, &[1., 2., 3., 4., 5., 6.]);
+    t.launch();
+    let parent = model(&t, &source);
+    let (base, rx) = mock();
+    assert_eq!(put(&t, SETTINGS, provider("openai", &base)).0, 200);
+    assert_eq!(put(&t, KEY, json!({"key":TOKEN})).0, 200);
+    let run = |key: &str, status: &str, body: Value| {
+        let until = Instant::now() + Duration::from_secs(4);
+        let session = loop {
+            let (code, session) = start(&t, &parent, key, "Show the error.");
+            if code == 201 {
+                break session;
+            }
+            assert!(Instant::now() < until, "{session}");
+            sleep(Duration::from_millis(20));
+        };
+        next(&rx).reply(status, "", body);
+        let done = terminal(
+            &t,
+            &format!("{SESSIONS}/{}", session["id"].as_str().unwrap()),
+        );
+        assert_eq!(done["status"], "failed", "{done}");
+        done["message"].as_str().unwrap().to_owned()
+    };
+    let message = run(
+        "schema",
+        "400 Bad Request",
+        json!({"error":{"message":format!("tools.3: unsupported schema {}", "x".repeat(9000))}}),
+    );
+    assert!(message.contains("tools.3: unsupported schema"), "{message}");
+    assert!(message.len() < 700, "{}", message.len());
+    for (key, status, body) in [
+        (
+            "echo",
+            "400 Bad Request",
+            json!({"error":{"message":format!("bad {TOKEN}")}}),
+        ),
+        (
+            "masked",
+            "401 Unauthorized",
+            json!({"error":{"message":"Incorrect key test-cre***copy"}}),
+        ),
+        (
+            "partial",
+            "400 Bad Request",
+            json!({"error":{"message":format!("bad {}", &TOKEN[..12])}}),
+        ),
+    ] {
+        let message = run(key, status, body);
+        assert!(!message.contains("test-cre"), "{key}: {message}");
+    }
+}
+
+#[test]
+fn hosted_agent_reads_a_large_library_in_pages() {
+    let mut t = Test::new();
+    let source = fixture(&t, &[1., 2., 3., 4., 5., 6.]);
+    t.launch();
+    let parent = model(&t, &source);
+    let folder = "m".repeat(120);
+    for n in 0..400 {
+        let (status, row) = t.request(
+            "/api/models",
+            "",
+            Some(json!({"host":"existing","kind":"gguf",
+                "path":format!("/models/{folder}/model-{n:03}.gguf")})),
+        );
+        assert_eq!(status, 201, "{row}");
+    }
+    let (base, rx) = mock();
+    assert_eq!(put(&t, SETTINGS, provider("openai", &base)).0, 200);
+    assert_eq!(put(&t, KEY, json!({"key":TOKEN})).0, 200);
+    let (status, session) = start(&t, &parent, "pages", "Read the Library.");
+    assert_eq!(status, 201, "{session}");
+    next(&rx).reply(
+        "200 OK",
+        "",
+        use_tool("openai", 0, "list_models", json!({})),
+    );
+    let second = next(&rx);
+    let page = last_result("openai", &second.body, 0);
+    assert!(page.get("error").is_none(), "{page}");
+    assert_eq!(page["total"], 401);
+    let next_offset = page["next_offset"].as_u64().unwrap();
+    assert_eq!(page["models"].as_array().unwrap().len() as u64, next_offset);
+    second.reply(
+        "200 OK",
+        "",
+        use_tool(
+            "openai",
+            1,
+            "list_models",
+            json!({"offset":next_offset,"limit":2}),
+        ),
+    );
+    let third = next(&rx);
+    let rest = last_result("openai", &third.body, 1);
+    assert_eq!(rest["models"].as_array().unwrap().len(), 2);
+    assert_ne!(rest["models"][0]["id"], page["models"][0]["id"]);
+    // A read that is too large for a turn names what it left out.
+    third.reply("200 OK", "", use_tool("openai", 2, "get_state", json!({})));
+    let fourth = next(&rx);
+    let state = last_result("openai", &fourth.body, 2);
+    assert!(state.get("error").is_none(), "{state}");
+    assert_eq!(state["models"]["pointer"], "/models", "{state}");
+    fourth.reply(
+        "200 OK",
+        "",
+        use_tool(
+            "openai",
+            3,
+            "get_state",
+            json!({"pointer":"/models","offset":400}),
+        ),
+    );
+    let fifth = next(&rx);
+    let tail = last_result("openai", &fifth.body, 3);
+    assert_eq!(tail["items"].as_array().unwrap().len(), 1, "{tail}");
+    fifth.reply("200 OK", "", finish("openai", "Read."));
+}
+
+#[test]
+fn hosted_sessions_record_changes_failures_own_revisions_jobs_and_limits() {
+    let mut t = Test::new();
+    let source = fixture(&t, &[1., 2., 3., 4., 5., 6.]);
+    let hash = sha(&fs::read(&source).unwrap());
+    t.launch();
+    let parent = model(&t, &source);
+    assert_eq!(
+        t.admin(Some(
+            json!({"action":"set_weight_editor","worker":"existing","revision":0,"enabled":true})
+        ))
+        .0,
+        200
+    );
+    let scratch = |t: &Test| {
+        let (status, row) = t.request(
+            "/api/scratch",
+            "",
+            Some(json!({"parent_id":parent["id"],"parent_sha256":hash})),
+        );
+        assert_eq!(status, 201, "{row}");
+        row
+    };
+    let (status, gguf) = t.request(
+        "/api/models",
+        "",
+        Some(json!({"host":"existing","kind":"gguf","path":"/models/inspect.gguf"})),
+    );
+    assert_eq!(status, 201, "{gguf}");
+    // A revision that the session only reads.
+    let foreign = scratch(&t);
+    let (base, rx) = mock();
+    assert_eq!(put(&t, SETTINGS, provider("openai", &base)).0, 200);
+    assert_eq!(put(&t, KEY, json!({"key":TOKEN})).0, 200);
+    let (status, session) = start(&t, &parent, "record", "Record what you do.");
+    assert_eq!(status, 201, "{session}");
+    let path = format!("{SESSIONS}/{}", session["id"].as_str().unwrap());
+    let calls = [
+        ("get_scratch", json!({"id":foreign["id"]})),
+        (
+            "create_scratch",
+            json!({"parent_id":parent["id"],"parent_sha256":hash,"idempotency_key":"own"}),
+        ),
+        (
+            "get_scratch",
+            json!({"id":"00000000-0000-4000-8000-000000000000"}),
+        ),
+        (
+            "create_job",
+            json!({"kind":"inspect","input_ids":[gguf["id"]],"idempotency_key":"inspect"}),
+        ),
+    ];
+    for (turn, (name, args)) in calls.iter().enumerate() {
+        next(&rx).reply("200 OK", "", use_tool("openai", turn, name, args.clone()));
+    }
+    next(&rx).reply("200 OK", "", finish("openai", "Done."));
+    let done = terminal(&t, &path);
+    assert_eq!(done["status"], "completed", "{done}");
+    let entries = done["entries"].as_array().unwrap();
+    let of = |kind: &str, field: &str| -> Vec<Value> {
+        entries
+            .iter()
+            .filter(|entry| entry["kind"] == kind)
+            .map(|entry| entry[field].clone())
+            .collect()
+    };
+    assert_eq!(of("tool_call", "changes_state"), [false, true, false, true]);
+    assert_eq!(of("tool_result", "failed"), [false, false, true, false]);
+    let own = &of("tool_result", "result")[1]["id"];
+    assert_eq!(done["scratch_ids"], json!([own]));
+    let job = &of("tool_result", "result")[3]["id"];
+    assert_eq!(done["job_ids"], json!([job]), "{done}");
+    assert_eq!(done["provider"]["kind"], "openai");
+    assert_eq!(done["provider"]["model"], "fixture-tools");
+    assert_eq!(done["provider"]["max_steps"], 12);
+    let (_, list) = t.request(SESSIONS, "", None);
+    assert_eq!(list[0]["job_ids"], done["job_ids"]);
+
+    // Sessions page with a cursor, and the newest comes first.
+    let (status, second) = loop_start(&t, &parent, "second");
+    assert_eq!(status, 201, "{second}");
+    drop(next(&rx));
+    let (_, page) = t.request(&format!("{SESSIONS}?limit=1"), "", None);
+    assert_eq!(page.as_array().unwrap().len(), 1);
+    assert_eq!(page[0]["id"], second["id"]);
+    let (_, older) = t.request(
+        &format!(
+            "{SESSIONS}?limit=1&cursor={}",
+            second["id"].as_str().unwrap()
+        ),
+        "",
+        None,
+    );
+    assert_eq!(older[0]["id"], session["id"]);
+    assert_eq!(t.request(&format!("{SESSIONS}?limit=0"), "", None).0, 400);
+}
+
+fn loop_start(t: &Test, model: &Value, key: &str) -> (u16, Value) {
+    let until = Instant::now() + Duration::from_secs(4);
+    loop {
+        let reply = start(t, model, key, "Wait for the last tool.");
+        if reply.0 != 409 || Instant::now() >= until {
+            return reply;
+        }
+        sleep(Duration::from_millis(20));
+    }
 }

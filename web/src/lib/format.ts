@@ -142,7 +142,22 @@ export function toMillis(at: unknown): number {
   return NaN;
 }
 
-export function formatTime(at: number | string | undefined): string {
+/** When a job ended: the reported time, or the last update from a controller that does not report one. */
+export function endedAt(job: Pick<JobSummary, 'finished_at' | 'updated_at'>): number | undefined {
+  const at = toMillis(job.finished_at);
+  return Number.isFinite(at) ? at : job.updated_at;
+}
+
+/** Elapsed time such as "2 h 5 min". Empty when a time is missing. */
+export function formatElapsed(from: unknown, to: unknown): string {
+  const s = Math.round((toMillis(to) - toMillis(from)) / 1000);
+  if (!Number.isFinite(s) || s < 0) return '';
+  if (s < 60) return `${s} s`;
+  if (s < 3600) return `${Math.floor(s / 60)} min ${s % 60} s`;
+  return `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min`;
+}
+
+export function formatTime(at: number | string | null | undefined): string {
   if (at === undefined || at === null || at === '') return '';
   const d = new Date(toMillis(at));
   if (Number.isNaN(d.getTime())) return String(at);

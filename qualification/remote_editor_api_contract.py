@@ -18,6 +18,8 @@ from urllib.request import Request
 from managed_hfr_smoke import Smoke, controller, save, st_tensor
 from ssh_provision_smoke import keygen
 
+from acceptance_common import require, stop
+
 HOST = "frame-hy4-plan"
 PROJECT = Path(__file__).resolve().parents[1]
 
@@ -33,24 +35,24 @@ def verify(smoke, host, models, missing, credential="fixture", extra=()):
         }, status=expect)
 
     before = row()
-    assert before["weight_editor"]["setup"]["status"] == "needs_setup"
+    require(before["weight_editor"]["setup"]["status"] == "needs_setup")
     choices = before["weight_editor"]["setup"]["credentials"]
-    assert {"id": "fixture", "label": "Fixture key"} in choices
-    assert {choice["id"] for choice in choices} == {"fixture", *extra}
-    assert before["weight_editor"]["setup"]["blocker"] is None
+    require({"id": "fixture", "label": "Fixture key"} in choices)
+    require({choice["id"] for choice in choices} == {"fixture", *extra})
+    require(before["weight_editor"]["setup"]["blocker"] is None)
     rev = before["revision"]
     install(rev, models, "not-configured", 409)
-    assert row()["revision"] == rev
+    require(row()["revision"] == rev)
     install(rev, models)
     ready = row()
-    assert ready["weight_editor"]["setup"]["status"] == "verified"
-    assert ready["weight_editor"]["setup"]["model_directory"] == models
-    assert set(ready["allowed_jobs"]) - set(before["allowed_jobs"]) == {
+    require(ready["weight_editor"]["setup"]["status"] == "verified")
+    require(ready["weight_editor"]["setup"]["model_directory"] == models)
+    require(set(ready["allowed_jobs"]) - set(before["allowed_jobs"]) == {
         "weight_inspect", "weight_propose", "weight_apply", "weight_tune"
-    }
+    })
     install(rev, models, expect=409)
     install(ready["revision"], missing, expect=409)
-    assert row() == ready
+    require(row() == ready)
     return ready
 
 
@@ -75,21 +77,21 @@ def saved_logins(api, root, user, port, other_port, fingerprint, editors, server
     wrong_host = save_login("wrong-host", {"host": "127.0.0.2"})
     stale = f"saved-ssh:separate-login:{same['revision']}"
     setup_view = next(x for x in api.call("admin/state")["hosts"] if x["id"] == HOST)["weight_editor"]["setup"]
-    assert {choice["id"] for choice in setup_view["credentials"]} == {"fixture", stale}, setup_view
+    require({choice["id"] for choice in setup_view["credentials"]} == {"fixture", stale}, setup_view)
 
     # The two endpoints intentionally share the same Ed25519 host key. No SSH
     # login (not even a pre-auth keyscan) may reach the actual worker.
     log = server_log.read_bytes()
     setup(f"saved-ssh:wrong-port:{other['revision']}")
     setup(f"saved-ssh:wrong-host:{wrong_host['revision']}")
-    assert server_log.read_bytes() == log and not editors.exists()
+    require(server_log.read_bytes() == log and not editors.exists())
     worker_pin = known.read_bytes()
     known.write_bytes(f"{HOST} ".encode() + (root / "rpc-key.pub").read_bytes())
     try:
         choices = next(x for x in api.call("admin/state")["hosts"] if x["id"] == HOST)
-        assert choices["weight_editor"]["setup"]["credentials"] == [{"id": "fixture", "label": "Fixture key"}]
+        require(choices["weight_editor"]["setup"]["credentials"] == [{"id": "fixture", "label": "Fixture key"}])
         setup(stale)
-        assert server_log.read_bytes() == log and not editors.exists()
+        require(server_log.read_bytes() == log and not editors.exists())
     finally:
         known.write_bytes(worker_pin)
     with api.opener.open(Request(f"{api.url}/api/admin/ssh-hosts/separate-login",
@@ -97,22 +99,22 @@ def saved_logins(api, root, user, port, other_port, fingerprint, editors, server
                          {"Content-Type": "application/json"}, method="PUT"), timeout=4) as reply:
         same = json.load(reply)
     setup(stale)
-    assert server_log.read_bytes() == log and not editors.exists()
+    require(server_log.read_bytes() == log and not editors.exists())
     current = f"saved-ssh:separate-login:{same['revision']}"
     identity = root / "provision-key"
     identity.chmod(0o644)
     try:
         setup(current)
-        assert not editors.exists()
+        require(not editors.exists())
     finally:
         identity.chmod(0o600)
     return current, (current,)
 
 
 def fixture(root, bins, editor_runtime, old_controller, editor_archive):
-    assert os.geteuid() != 0 and socket.if_nameindex() == [(1, "lo")]
+    require(os.geteuid() != 0 and socket.if_nameindex() == [(1, "lo")])
     home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
-    assert list(home.iterdir()) == []
+    require(list(home.iterdir()) == [])
     os.umask(0o077)
     for name in ("server", "rpc-key", "provision-key"):
         keygen(root / name)
@@ -208,7 +210,7 @@ IdentityFile {root / 'rpc-key'}
         try:
             end = time.monotonic() + 3
             while True:
-                assert daemon.poll() is None and other_daemon.poll() is None and time.monotonic() < end, "sshd did not start"
+                require(daemon.poll() is None and other_daemon.poll() is None and time.monotonic() < end, "sshd did not start")
                 try:
                     with socket.create_connection(("127.0.0.1", port), 0.2), \
                          socket.create_connection(("127.0.0.1", other_port), 0.2):
@@ -219,7 +221,7 @@ IdentityFile {root / 'rpc-key'}
                 # Assert the new contract is absent on the pre-change binary.
                 with controller(root, old_controller, env) as url:
                     rows = Smoke(root, url, None).call("admin/state")["hosts"]
-                    assert next(x for x in rows if x["id"] == HOST)["weight_editor"].get("setup") is None
+                    require(next(x for x in rows if x["id"] == HOST)["weight_editor"].get("setup") is None)
             for missing_env, blocker, message in (
                 ("BREWERY_REMOTE_EDITOR_PROVISION", "runtime", "trusted remote editor helper"),
                 ("BREWERY_REMOTE_EDITOR_PACKAGE", "runtime", "pinned remote editor runtime package"),
@@ -229,12 +231,12 @@ IdentityFile {root / 'rpc-key'}
                     api = Smoke(root, url, None)
                     worker = next(x for x in api.call("admin/state")["hosts"] if x["id"] == HOST)
                     setup = worker["weight_editor"]["setup"]
-                    assert setup["blocker"] == blocker and message in setup["reason"], setup
+                    require(setup["blocker"] == blocker and message in setup["reason"], setup)
                     error = api.call("admin/actions", {
                         "action": "setup_weight_editor", "worker": HOST, "revision": worker["revision"],
                         "model_directory": str(models), "credential": "fixture",
                     }, status=409)["error"]
-                    assert (message if blocker == "runtime" else "verified SSH login") in error, error
+                    require((message if blocker == "runtime" else "verified SSH login") in error, error)
             save(credentials, {"fixture": row, "original": original_key_row})
             with controller(root, bins, env) as url:
                 api = Smoke(root, url, None)
@@ -242,14 +244,14 @@ IdentityFile {root / 'rpc-key'}
                     "action": "setup_weight_editor", "worker": HOST, "revision": 0,
                     "model_directory": str(models), "credential": "original",
                 }, status=409)
-                assert not (home / ".local/share/model-brewery/editors").exists()
+                require(not (home / ".local/share/model-brewery/editors").exists())
             save(credentials, {"fixture": row})
             with controller(root, bins, env) as url:
                 api = Smoke(root, url, None)
                 current, choices = saved_logins(api, root, user, port, other_port, f"SHA256:{digest}",
                                                home / ".local/share/model-brewery/editors", server_log, known)
                 ready = verify(api, HOST, str(models), str(root / "missing"), current, choices)
-                assert "plan" in ready["allowed_jobs"]
+                require("plan" in ready["allowed_jobs"])
                 model = api.call("models", {
                     "host": HOST, "kind": "safetensors", "name": "fixture",
                     "path": str(models / "tensor.safetensors"),
@@ -263,24 +265,22 @@ IdentityFile {root / 'rpc-key'}
                 api = Smoke(root, url, None)
                 def state():
                     return next(x for x in api.call("admin/state")["hosts"] if x["id"] == HOST)
-                assert state() == ready
+                require(state() == ready)
                 api.call("admin/actions", {"action": "set_weight_editor", "worker": HOST,
                                            "revision": ready["revision"], "enabled": False})
-                assert state()["allowed_jobs"] == ["plan"]
-                assert state()["weight_editor"]["setup"]["status"] == "verified"
+                require(state()["allowed_jobs"] == ["plan"])
+                require(state()["weight_editor"]["setup"]["status"] == "verified")
                 api.call("admin/actions", {"action": "set_weight_editor", "worker": HOST,
                                            "revision": ready["revision"] + 1, "enabled": True})
-                assert set(state()["allowed_jobs"]) == set(ready["allowed_jobs"])
-            assert sha256(planner.read_bytes()).hexdigest() == planner_digest
+                require(set(state()["allowed_jobs"]) == set(ready["allowed_jobs"]))
+            require(sha256(planner.read_bytes()).hexdigest() == planner_digest)
             proc = subprocess.run(["/usr/bin/ssh", "-F", alias, "-T", HOST, "brewery-worker rpc"],
                                   input='{"op":"status","id":"fixture"}', capture_output=True, text=True,
                                   check=True, timeout=5)
-            assert json.loads(proc.stdout)["ok"]["state"] == "missing"
+            require(json.loads(proc.stdout)["ok"]["state"] == "missing")
         finally:
-            other_daemon.terminate()
-            other_daemon.wait(timeout=5)
-            daemon.terminate()
-            daemon.wait(timeout=5)
+            stop(other_daemon, 5)
+            stop(daemon, 5)
     print(f"PASS: forced-command planner unchanged; verified separate SSH runtime, inventory, restart, invalid key/path, stale revision and rollback; {root}")
 
 

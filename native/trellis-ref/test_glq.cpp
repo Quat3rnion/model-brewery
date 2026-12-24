@@ -11,6 +11,7 @@
 
 #ifdef GLQ_TEST_GPU
 #include "glq_gpu.h"
+#include "../gpu_test_buffer.h"
 #if defined(__HIPCC__)
 #define GPU(name) hip##name
 #else
@@ -71,15 +72,24 @@ static void run_gpu(glq::Layer layer, int batch, const std::vector<float>& x,
     move(layer.trellis_packed2, residual);
     move(layer.su, su);
     move(layer.sv, sv);
-    DeviceBuffer<float> xx(x.size()), work(x.size()), yy(expected.size());
+    DeviceBuffer<float> xx(x.size());
+    gpu_test::Buffer work(x.size()), yy(expected.size());
     gpu_check(GPU(Memcpy)(xx.ptr, x.data(), x.size() * sizeof(float), GPU(MemcpyHostToDevice)));
-    require(glq::linear_gpu(layer, batch, xx.ptr, x.size(), yy.ptr, expected.size(),
-                            work.ptr, x.size() - 1, stream) == trellis_ref::invalid, "workspace accepted");
-    gpu_check(glq::linear_gpu(layer, batch, xx.ptr, x.size(), yy.ptr, expected.size(),
-                              work.ptr, x.size(), stream));
+    yy.poison(stream);
+    work.poison(stream);
+    require(glq::linear_gpu(layer, batch, xx.ptr, x.size(), yy.data(), expected.size(),
+                            work.data(), x.size() - 1, stream) == trellis_ref::invalid, "workspace accepted");
+    gpu_check(GPU(StreamSynchronize)(stream));
+    yy.verify(true);
+    work.verify(true);
+    yy.poison(stream);
+    work.poison(stream);
+    gpu_check(glq::linear_gpu(layer, batch, xx.ptr, x.size(), yy.data(), expected.size(),
+                              work.data(), x.size(), stream));
     gpu_check(GPU(StreamSynchronize)(stream));
     std::vector<float> actual(expected.size());
-    gpu_check(GPU(Memcpy)(actual.data(), yy.ptr, actual.size() * sizeof(float), GPU(MemcpyDeviceToHost)));
+    yy.verify(false, actual.data());
+    work.verify(false);
     compare(actual, expected, "GPU");
 }
 #endif

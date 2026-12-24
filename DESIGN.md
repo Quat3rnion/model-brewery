@@ -67,7 +67,11 @@ matched random controls. Tables give the numeric plot values and paired child
 results. Keep Heretic optimization scores separate from the held-out scores
 in **Edits**. Put configs and the reproduce journal in disclosures.
 
-Only the operator approves a scratch publish request. `web/src/components/trace/ApproveScratch.svelte` shows the exact SHA-256 and the check results in a confirmation dialog before it sends the approval. Do not present a requested option or a single score as proof.
+Only the operator approves a scratch publish request. `web/src/components/trace/ApproveScratch.svelte` shows the exact SHA-256, the edit, the check results and the parent and child values in a confirmation dialog before it sends the approval. A failed check needs an acknowledgement in the dialog. Do not present a requested option or a single score as proof.
+
+Use the neutral **Measured** badge for a check that has a report and no operator limit. Use **Passed** and **Failed** only for a check that an operator limit decides. `web/src/components/trace/RunChecks.svelte` sets the limits.
+
+Name the revisions, traces or job beside each comparison. Drop a reply when the selection changed after the request.
 
 ## Accessibility and responsive layout
 
@@ -89,9 +93,16 @@ Pair status color with words and shapes. `web/src/components/Badge.svelte` gives
 
 At 760 px, the header stops being sticky and the section links wrap. Shared two- and three-column grids become one column. At 640 px, `stackable` tables use a block layout. Cells with `data-label` show their labels. Put wide tables in `.table-wrap`.
 
-Keep wide data views inside local scroll areas. `web/src/components/weights/HeatGrid.svelte` and `web/src/components/trace/MatrixHeat.svelte` use a scroll wrapper and keyboard grid semantics. `MatrixHeat.svelte` also gives the values as a table. Use `.break` for long paths, hashes, and IDs so they do not widen the page.
+Keep wide data views inside local scroll areas. `web/src/components/weights/HeatGrid.svelte` and `web/src/components/trace/MatrixHeat.svelte` use a scroll wrapper and keyboard grid semantics. `MatrixHeat.svelte` also gives the values as a table. Above 4,096 cells it draws a canvas and shows the table in pages. Use `.break` for long paths, hashes, and IDs so they do not widen the page.
 
 In Jobs, the tensor sensitivity result uses a layer-by-tensor table as its heatmap. Keep the Fisher values as text in the cells, identify missing measurements with text, and show the element-weighted layer mean in a separate column. Shade measured cells relative to the largest value in that job. Keep the table in its own scroll area.
+
+## Polling and state
+
+- `web/src/lib/poller.ts` is the only polling loop. It sends one request at a time, stops a request that hangs, backs off after errors, and reads again when the tab becomes visible. Do not write another timer loop.
+- `web/src/lib/store.svelte.ts` keeps the objects that did not change between polls. Do not change the objects in `brewery.state` or `brewery.details`.
+- Do not read a job, host or revision object in an effect: a poll can replace it. Use `keyed(() => id, …)` from `web/src/lib/keyed.svelte.ts` with IDs and states. A component prop such as `id={job.id}` also reads the object, so derive the value in the component first.
+- Use `JobReader` for the full record of one job. Its `finished` value is null until the record has the state that the job list shows. Show `LoadError` with Retry when a read fails.
 
 ## Workbench flow tests
 

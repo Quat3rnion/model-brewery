@@ -135,7 +135,7 @@ class GgmlNativeCodes(unittest.TestCase):
         self.assertEqual(len(source), len(patched))
         self.assertEqual({i: b for i, (a, b) in enumerate(zip(source, patched)) if a != b},
                          byte_changes)
-        with tempfile.TemporaryDirectory(prefix="brewery-ggml-codes-", dir="/arboretum") as scratch:
+        with tempfile.TemporaryDirectory(prefix="brewery-ggml-codes-") as scratch:
             path = Path(scratch) / "edited.gguf"
             path.write_bytes(patched)
             actual = self.native_decode(path)

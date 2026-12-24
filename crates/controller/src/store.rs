@@ -21,6 +21,7 @@ mod findings;
 mod interventions;
 mod registered_evaluation;
 mod sae;
+mod scratch;
 
 /// Raise this when an older release cannot safely use a newer database.
 const SCHEMA_VERSION: i64 = 1;
@@ -259,22 +260,6 @@ impl Store {
             "SELECT body FROM scratch_revisions WHERE id=?",
             id,
         )
-    }
-
-    pub fn scratches(&self) -> Result<Vec<Revision>> {
-        read_list(
-            &self.conn,
-            "SELECT body FROM scratch_revisions WHERE state <> 'discarded' ORDER BY rowid",
-            [],
-        )
-    }
-
-    pub fn scratch_count(&self) -> Result<u32> {
-        Ok(self.conn.query_row(
-            "SELECT count(*) FROM scratch_revisions WHERE state <> 'discarded'",
-            [],
-            |row| row.get(0),
-        )?)
     }
 
     pub fn has_scratch_children(&self, id: &str) -> Result<bool> {
@@ -1417,7 +1402,17 @@ impl Store {
         )?;
         Ok(())
     }
-    pub fn update(&mut self, job: &mut Job, mut result: Option<Value>) -> Result<()> {
+    pub fn update(&mut self, job: &mut Job, result: Option<Value>) -> Result<()> {
+        self.update_prepared(job, result, None)
+    }
+
+    /// `update` with the file work of a scratch job already done.
+    pub(crate) fn update_prepared(
+        &mut self,
+        job: &mut Job,
+        mut result: Option<Value>,
+        prepared: Option<crate::scratch::Prepared>,
+    ) -> Result<()> {
         // One transaction: no reader can see a terminal success without its immutable result.
         if job.state == State::Succeeded
             && matches!(job.kind.as_str(), brewery_worker::qwen4_direction::SCREEN | brewery_worker::behavior_direction::JOB)
@@ -1449,12 +1444,28 @@ impl Store {
         }
         let mut scratch = None;
         let mut scratch_guard = None;
-        let mut heretic_output = None;
+        let heretic_output = brewery_worker::heretic::job(&job.kind)
+            .then(|| {
+                let result = result.as_ref().unwrap_or(&Value::Null);
+                crate::scratch::heretic::run_directory(self, job, result)
+            })
+            .flatten();
         if job.scratch_job && job.state == State::Succeeded {
+            use crate::scratch::Work;
+            let (mut locate, mut heretic, mut gguf, mut broken) = (None, None, None, None);
+            match prepared {
+                Some(Ok(Work::Locate(built))) => locate = Some(built),
+                Some(Ok(Work::Heretic(built))) => heretic = Some(built),
+                Some(Ok(Work::Gguf(file))) => gguf = Some(file),
+                Some(Err(error)) => broken = Some(error),
+                None => {}
+            }
             let verified = if job.cancel_requested {
                 job.state = State::Cancelled;
                 job.progress = "Scratch job cancelled".into();
                 Err("cancelled".into())
+            } else if let Some(error) = broken {
+                Err(error)
             } else if job.kind == brewery_worker::hgn_edit::JOB {
                 crate::scratch::hgn_edit::finish(self, job, result.as_ref().unwrap_or(&Value::Null))
                     .map(Some)
@@ -1469,23 +1480,34 @@ impl Store {
                 crate::scratch::indexed::finish(self, job, result.as_ref().unwrap_or(&Value::Null))
                     .map(Some)
             } else if job.kind == brewery_worker::locate_edit::JOB {
-                crate::scratch::locate::finish(self, job, result.as_ref().unwrap_or(&Value::Null))
-                    .map(|(revision, safe_result, guard)| {
+                crate::scratch::locate::finish(
+                    self,
+                    job,
+                    result.as_ref().unwrap_or(&Value::Null),
+                    locate,
+                )
+                .map(|(revision, safe_result, guard)| {
                         scratch_guard = Some(guard);
                         Some((revision, safe_result))
                     })
             } else if brewery_worker::heretic::job(&job.kind) {
-                crate::scratch::heretic::finish(self, job, result.as_ref().unwrap_or(&Value::Null))
-                    .map(|(revision, safe_result, guard)| {
+                crate::scratch::heretic::finish(
+                    self,
+                    job,
+                    result.as_ref().unwrap_or(&Value::Null),
+                    heretic,
+                )
+                .map(|(revision, safe_result, guard)| {
                         scratch_guard = Some(guard);
-                        heretic_output = result
-                            .as_ref()
-                            .and_then(|r| r["run_directory"].as_str())
-                            .map(str::to_owned);
                         Some((revision, safe_result))
                     })
             } else {
-                crate::scratch::jobs::finish(self, job, result.as_ref().unwrap_or(&Value::Null))
+                crate::scratch::jobs::finish(
+                    self,
+                    job,
+                    result.as_ref().unwrap_or(&Value::Null),
+                    gguf,
+                )
             };
             match verified {
                 Ok(Some((revision, safe_result))) => {

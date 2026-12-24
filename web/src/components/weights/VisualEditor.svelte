@@ -23,6 +23,7 @@
   import {
     isDtype, isPacked, type Neighbors,
     findRead,
+    readIndex,
     inventoryJob,
     keyOf,
     legend,
@@ -76,8 +77,16 @@
   const submitted = $derived([...acceptedReads.values()]
     .filter(job => job.host === source.host && job.input_ids[0] === source.id).reverse());
   const readVisit = new ReadVisit();
-  const jobs = $derived([...stateJobs, ...submitted.filter(j => !stateJobs.some(row => row.id === j.id))
-    .map(job => brewery.details[job.id] ?? job)].filter(job => readVisit.shows(job)));
+  // Polls replace the job list. Keep the previous array while the reads of this
+  // source are the same, so the inventory and tile overview are not built again.
+  let lastJobs: JobSummary[] = [];
+  const jobs = $derived.by(() => {
+    const next = sourceReads();
+    if (next.length !== lastJobs.length || next.some((job, i) => job !== lastJobs[i])) lastJobs = next;
+    return lastJobs;
+  });
+  const sourceReads = (): JobSummary[] => [...stateJobs, ...submitted.filter(j => !stateJobs.some(row => row.id === j.id))
+    .map(job => brewery.details[job.id] ?? job)].filter(job => job.kind === 'weight_inspect' && job.input_ids[0] === source.id && readVisit.shows(job));
   const models = $derived(brewery.state?.models ?? []);
 
   // Ignore old reports only when the user asks the worker to read again.
@@ -207,6 +216,7 @@
     tensorName = null;
     selected = new Set();
     focusKey = null;
+    removed = null;
   });
 
   const req = $derived(p ? tileRequest(p, { lead, tr, tc }) : null);
@@ -251,11 +261,12 @@
   // Tile status for the overview: only tiles that were really read carry a value.
   const tiles = $derived.by(() => {
     if (!p || !tensor || !sha || p.gridRows * p.gridCols > 1024) return null;
+    const find = readIndex(usable, source.id);
     const out: { tr: number; tc: number; state: 'none' | 'active' | 'read' | 'failed'; absMax: number | null }[] = [];
     for (let r = 0; r < p.gridRows; r++)
       for (let c = 0; c < p.gridCols; c++) {
         const rq = tileRequest(p, { lead, tr: r, tc: c });
-        const j = findRead(usable, source.id, tileJob(source.id, source.host, sha, tensor.name, rq, !float).options!);
+        const j = find(tileJob(source.id, source.host, sha, tensor.name, rq, !float).options!);
         const d = j?.state === 'succeeded' ? brewery.details[j.id] : undefined;
         const t = d ? readTile(d.result, { tensor: tensor.name, origin: rq.origin, shape: rq.shape, sha, dtype: tensor.dtype, full: tensor.shape }) : null;
         out.push({ tr: r, tc: c, state: !j ? 'none' : j.state === 'succeeded' ? 'read' : isActive(j.state) ? 'active' : 'failed', absMax: t && typeof t === 'object' ? t.absMax : null });
@@ -267,10 +278,15 @@
 
   // ---- Pending manual edits (all tensors), keyed tensor|index. ----
   let lastSha: string | null = null;
+  /** Edits removed because the worker read another file. Their stored values are not valid any more. */
+  let removed = $state.raw<{ from: string; to: string; edits: DraftEdit[] } | null>(null);
   $effect(() => {
     if (sha && lastSha !== sha) {
       if (lastSha) {
-        for (const [key, edit] of pending) if (edit.observed) pending.delete(key);
+        const dropped = [...pending].filter(([, edit]) => edit.observed);
+        for (const [key] of dropped) pending.delete(key);
+        if (dropped.length) removed = { from: lastSha, to: sha, edits: dropped.map(([, edit]) => edit) };
+        notice = null;
         known.clear(); levels.clear(); selected = new Set(); focusKey = null;
       }
       lastSha = sha;
@@ -288,23 +304,25 @@
     }
     return out;
   }
-  function setAfter(index: number[], before: number, after: number | null): boolean {
+  function setAfter(index: number[], before: number, after: number | null, typed?: number): boolean {
     if (!tensor || !sha || after === null) return false;
     const id = editKey({ tensor: tensor.name, index });
     const current = pending.get(id);
     if (current && !current.observed) return false;
     if (after === before) pending.delete(id);
     else if (!current && pending.size >= MAX_EDITS) return false;
-    else pending.set(id, { tensor: tensor.name, index, op: 'set', value: after, observed: { before, sha, packed: isPacked(tensor.dtype) } });
+    else pending.set(id, { tensor: tensor.name, index, op: 'set', value: after, observed: { before, sha, packed: isPacked(tensor.dtype) },
+      ...(typed !== undefined && typed !== after ? { requested: typed } : {}) });
     return true;
   }
-  function apply(fn: (before: number, current: number) => number | null) {
+  /** `typed` gives the exact number that the operator asked for, before it is rounded to the tensor type. */
+  function apply(fn: (before: number, current: number) => number | null, typed?: (before: number) => number) {
     if (!canChange || mode !== 'manual' || !tensor) return;
     let refused = 0;
     for (const c of selectedCells()) {
       const current = pending.get(`${tensor.name}|${c.key}`);
       const cur = current?.observed ? current.value : c.before;
-      if (!setAfter(c.index, c.before, fn(c.before, cur))) refused++;
+      if (!setAfter(c.index, c.before, fn(c.before, cur), typed?.(c.before))) refused++;
     }
     notice = refused ? `${refused} ${refused === 1 ? 'cell was' : 'cells were'} not changed. Check the ${tensor.dtype} range, the edit limit, and whether the draft already has a text edit for that cell.` : null;
   }
@@ -436,6 +454,16 @@
       {/if}
       {#if source.sha256 && sha && source.sha256 !== sha}
         <p class="note warn small">The Library hash ({shortHash(source.sha256)}) differs from the file the worker read ({shortHash(sha)}). Edits use the file the worker read.</p>
+      {/if}
+      {#if removed}
+        <div class="note warn small removed" role="status">
+          <p>The source file changed from {shortHash(removed.from)} to {shortHash(removed.to)}. {removed.edits.length} visual {removed.edits.length === 1 ? 'edit was' : 'edits were'} removed, because the stored values are not valid for the new file.</p>
+          <details>
+            <summary>Removed edits as text</summary>
+            <pre class="mono xs">{removed.edits.map(e => `${e.tensor} ${e.index.join(',')} ${e.op} ${e.requested ?? e.value}`).join('\n')}</pre>
+          </details>
+          <div><button type="button" class="btn small" onclick={() => (removed = null)}>Dismiss</button></div>
+        </div>
       {/if}
       {#if inventoryError}<p class="note bad" role="alert">{inventoryError}</p>{/if}
       {#if inventoryDetailError}<p class="note bad" role="alert">{inventoryDetailError} The workbench will retry the job details.</p>{/if}
@@ -610,8 +638,8 @@
             <div class="row pad">
               <label class="sr-only" for="vw-exact">Exact value or change</label>
               <input id="vw-exact" class="input mono" bind:value={exactText} inputmode="decimal" autocomplete="off" spellcheck="false" placeholder="0.125" aria-invalid={!!exactText.trim() && !exactParsed.ok} />
-              <button type="button" class="btn small" disabled={!sel.length || !exactParsed.ok} onclick={() => exactParsed.ok && apply(() => roundTo(float!, exactParsed.value))}>Set to value</button>
-              <button type="button" class="btn small" disabled={!sel.length || !exactParsed.ok} onclick={() => exactParsed.ok && apply((before) => roundTo(float!, before + exactParsed.value))}>Add to stored value</button>
+              <button type="button" class="btn small" disabled={!sel.length || !exactParsed.ok} onclick={() => exactParsed.ok && apply(() => roundTo(float!, exactParsed.value), () => exactParsed.ok ? exactParsed.value : NaN)}>Set to value</button>
+              <button type="button" class="btn small" disabled={!sel.length || !exactParsed.ok} onclick={() => exactParsed.ok && apply((before) => roundTo(float!, before + exactParsed.value), (before) => exactParsed.ok ? before + exactParsed.value : NaN)}>Add to stored value</button>
               {#if exactText.trim() && !exactParsed.ok}<span class="xs ferr">{exactParsed.error}</span>{/if}
             </div>
           </details>
@@ -673,6 +701,18 @@
   }
   .h {
     scroll-margin-top: 72px;
+  }
+  .removed {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s-2);
+  }
+  .removed pre {
+    max-height: 12em;
+    overflow: auto;
+    margin: var(--s-2) 0 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
   .tn {
     font-weight: 500;

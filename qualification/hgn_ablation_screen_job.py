@@ -18,12 +18,14 @@ from tokenizers.pre_tokenizers import Whitespace
 
 from hgn_direction_job import digest, fixture
 
+from acceptance_common import require
+
 CONTRAST = "f42e2aac3d2c0faad8d0f0e5e2a2c2a5c8580bb1f51ece3e6a30b26eac3c24b6"
 
 
 def exercise(bins, cache):
     pin = cache / f"{CONTRAST}.json"
-    assert digest(pin) == CONTRAST
+    require(digest(pin) == CONTRAST)
     with TemporaryDirectory(prefix="hgn-screen-") as temporary:
         root = Path(temporary)
         source = root / "source"
@@ -74,7 +76,7 @@ def exercise(bins, cache):
             cli = subprocess.run([bins / "brewery-dispatch", action, "local", job], env=env,
                                  input=json.dumps(payload) if payload is not None else "",
                                  capture_output=True, text=True, timeout=15)
-            assert cli.returncode == 0, (action, cli.stdout, cli.stderr)
+            require(cli.returncode == 0, (action, cli.stdout, cli.stderr))
             return json.loads(cli.stdout)
 
         def run(job, kind, options, prompt=None):
@@ -90,7 +92,7 @@ def exercise(bins, cache):
                 if status["state"] != "succeeded":
                     for log in (root / "worker/jobs" / job).rglob("engine-stderr.log"):
                         print(log.read_text()[-4096:], file=sys.stderr)
-                assert status["state"] == "succeeded", status
+                require(status["state"] == "succeeded", status)
             finally:
                 if status["state"] in ("running", "queued"):
                     call("cancel", job)
@@ -102,16 +104,16 @@ def exercise(bins, cache):
             "targets": ["residual", "dense", "experts", "all"], "behavior": "response_length",
             "seed": 7, "vector": vector, "assets_sha256": pins, "held_out_pairs": 8,
         })
-        assert not screen["release_qualified"]
-        assert screen["model_sha256"] == sha and screen["assets_sha256"] == pins
-        assert screen["contrast_sha256"] == CONTRAST
+        require(not screen["release_qualified"])
+        require(screen["model_sha256"] == sha and screen["assets_sha256"] == pins)
+        require(screen["contrast_sha256"] == CONTRAST)
         scores = screen["scores"]
-        assert scores["marker_tokens"] == [3] and scores["parent_hits"] == scores["prompts"] == 8
-        assert abs(scores["control_mean"] - 0.75) < 1e-6
-        assert scores["parent_mean"] > 0.99 and scores["trials"][0]["reduction"] > 0.24
-        assert scores["trials"][0]["wins_over_random"] == 8
-        assert scores["trials"][0]["control_shift"] == 0
-        assert 0 in screen["selected"] and 2 not in screen["selected"], screen["selected"]
+        require(scores["marker_tokens"] == [3] and scores["parent_hits"] == scores["prompts"] == 8)
+        require(abs(scores["control_mean"] - 0.75) < 1e-6)
+        require(scores["parent_mean"] > 0.99 and scores["trials"][0]["reduction"] > 0.24)
+        require(scores["trials"][0]["wins_over_random"] == 8)
+        require(scores["trials"][0]["control_shift"] == 0)
+        require(0 in screen["selected"] and 2 not in screen["selected"], screen["selected"])
 
         second = [0.6, 0.8] + [0] * 126
         extended = run("synthetic-rank-two-screen", "screen_hgn_ablation", {
@@ -124,12 +126,12 @@ def exercise(bins, cache):
                                "second_vector": [0, 1] + [0] * 126},
         })
         configs = extended["configurations"]
-        assert [(r["last_k"], r["alpha"], r["rank"]) for r in configs] == [
-            (1, 1, 2), (1, 2, 2), (3, 1, 2), (3, 2, 2)]
-        assert abs(configs[0]["direction_cosine"] - 0.6) < 1e-7
-        assert configs[-1]["direction_cosine"] == 0
-        assert len(extended["scores"]["trials"]) == 4
-        assert "vector" not in json.dumps(extended)
+        require([(r["last_k"], r["alpha"], r["rank"]) for r in configs] == [
+            (1, 1, 2), (1, 2, 2), (3, 1, 2), (3, 2, 2)])
+        require(abs(configs[0]["direction_cosine"] - 0.6) < 1e-7)
+        require(configs[-1]["direction_cosine"] == 0)
+        require(len(extended["scores"]["trials"]) == 4)
+        require("vector" not in json.dumps(extended))
 
         trace = run("synthetic-trace", "trace", {
             "layers": [1], "positions": [512], "roles": ["l_out"], "top_k": 0,
@@ -139,18 +141,18 @@ def exercise(bins, cache):
                                "vector": vector, "second_vector": second, "alpha": 1,
                                "assets_sha256": pins},
         })
-        assert len(trace["prompts"]) == 2
+        require(len(trace["prompts"]) == 2)
         summary = call("trace-read", "synthetic-trace", {"view": "manifest", "prompt": 0})
-        assert len(summary["data"]["tokens"]) == 513
+        require(len(summary["data"]["tokens"]) == 513)
         projection = summary["data"]["hgn_projection"]
-        assert projection["target"] == "residual" and projection["first_layer"] == projection["last_layer"] == 1
-        assert projection["alpha"] == 1 and projection["rank"] == 2
-        assert abs(projection["direction_cosine"] - 0.6) < 1e-7
+        require(projection["target"] == "residual" and projection["first_layer"] == projection["last_layer"] == 1)
+        require(projection["alpha"] == 1 and projection["rank"] == 2)
+        require(abs(projection["direction_cosine"] - 0.6) < 1e-7)
         row = call("trace-read", "synthetic-trace", {
             "view": "tensor", "prompt": 0, "layer": 1, "role": "l_out", "start": 512, "end": 513,
         })["data"]["rows"][0]
         values = struct.unpack("<512f", base64.b64decode(row["data_base64"]))
-        assert values[::128] == (0.0,) * 4 and values[1::128] == (0.0,) * 4
+        require(values[::128] == (0.0,) * 4 and values[1::128] == (0.0,) * 4)
         return {"screen": screen, "extended": extended, "trace_tokens": 513,
                 "trace_stream_components": list(zip(values[::128], values[1::128])),
                 "trace_manifest_sha256": trace["prompts"][0]["manifest_sha256"]}

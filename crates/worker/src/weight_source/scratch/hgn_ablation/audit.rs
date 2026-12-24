@@ -146,6 +146,16 @@ pub fn audit(
         !selected.is_empty() && selected.len() == feedback.tensors.len(),
         "HGN feedback does not cover the selected writers"
     );
+    // Every other payload, side planes included, must be the parent's bytes.
+    let edited: std::collections::BTreeSet<_> = selected.iter().map(|w| w.index).collect();
+    for index in (0..parent.layout.entries.len()).filter(|i| !edited.contains(i)) {
+        ensure!(
+            parent.layout.entries[index].checksum == child.layout.entries[index].checksum
+                && parent.fingerprint(index)?.sha256 == child.fingerprint(index)?.sha256,
+            "stored HGN changed an unselected tensor: {}",
+            parent.layout.entries[index].name
+        );
+    }
     let axes = control_axes(r.len());
     let mut result = BTreeMap::new();
     for w in selected {

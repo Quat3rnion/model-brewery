@@ -15,7 +15,7 @@ spec.loader.exec_module(ops)
 
 class Admission(unittest.TestCase):
     def test_four_recipe_envelopes_and_combined_roles(self):
-        with tempfile.TemporaryDirectory(dir="/arboretum") as directory:
+        with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "base"
             components = root / "components"
@@ -67,7 +67,7 @@ class Admission(unittest.TestCase):
                     ops.precheck(req)
 
     def test_prepare_fails_before_input_resolution_for_cross_host_or_low_ram(self):
-        with tempfile.TemporaryDirectory(dir="/arboretum") as directory:
+        with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "base"
             source.mkdir()

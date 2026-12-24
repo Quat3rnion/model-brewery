@@ -45,9 +45,9 @@ $(BUILD)/gyro-cuda.o: gyro_gpu.cu gpu_backend.h gyro.h layout.h $(PIN)
 	$(CUDA) -c $< -o $@
 $(BUILD)/gyro-rocm.o: gyro_gpu.cu gpu_backend.h gyro.h layout.h $(PIN)
 	$(HIP) -x hip -c $< -o $@
-$(BUILD)/probe-cuda.o: probe_gpu.cu gpu_backend.h gyro.h $(PIN)
+$(BUILD)/probe-cuda.o: probe_gpu.cu gpu_backend.h gyro.h ../gpu_test_buffer.h $(PIN)
 	$(CUDA) -c $< -o $@
-$(BUILD)/probe-rocm.o: probe_gpu.cu gpu_backend.h gyro.h $(PIN)
+$(BUILD)/probe-rocm.o: probe_gpu.cu gpu_backend.h gyro.h ../gpu_test_buffer.h $(PIN)
 	$(HIP) -x hip -c $< -o $@
 $(BUILD)/libgyro.a: $(CORE)
 	$(AR) rcs $@ $^

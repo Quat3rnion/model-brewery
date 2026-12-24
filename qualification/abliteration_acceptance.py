@@ -14,9 +14,10 @@ import time
 from urllib.request import ProxyHandler, Request, build_opener
 
 from ablation_search_acceptance import A1, PIN_ROOT, prepare
-from heretic_acceptance import A2_RUNNER, extended_cache, install_acceptance_profile, wilson
+from heretic_acceptance import A2_RUNNER, extended_cache, install_acceptance_profile, isolated_runtime, wilson
 from weight_space_acceptance import ARB, PINS, QUANT, REPO, SAFE, W0_LIBS, require, save, setup, sha
 from scratch_checks import BENIGN_REFUSAL_SHA256, REFUSAL_PREFIXES, begins, normalized
+from acceptance_common import check_manifest, new_evidence, stop
 
 
 A3 = ARB / "a3-evidence/sweep/report.json"
@@ -310,7 +311,7 @@ def main():
     run = args.root.resolve()
     require(run.is_relative_to((ARB / "xa-scratch/a7").resolve()) and not run.exists(),
             "use a fresh directory under isolated A7 scratch")
-    args.evidence.mkdir(parents=True, exist_ok=True)
+    new_evidence(args.evidence)
     run.mkdir(mode=0o700)
     args.web_dist = run / "web"
     args.web_dist.mkdir()
@@ -318,20 +319,11 @@ def main():
     require(sha(SAFE) == PINS[SAFE] and sha(QUANT) == PINS[QUANT]
             and sha(args.runner) == A2_RUNNER, "runtime or model hash mismatch")
     for pins_dir in (PIN_ROOT, ARB / "pins/lanternfish-d842085"):
-        subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=pins_dir, check=True)
-    subprocess.run(["sha256sum", "-c", ARB / "pins/lanternfish-0ea30b3.libs.sha256"], check=True)
+        check_manifest(pins_dir / "SHA256SUMS")
+    check_manifest(ARB / "pins/lanternfish-0ea30b3.libs.sha256")
     runtime = run / "heretic"
     require(args.runtime.resolve() == (ARB / "heretic").resolve(), "unexpected A6 runtime source")
-    runtime.mkdir(mode=0o700)
-    for name in ("configs", "prompts"):
-        shutil.copytree(args.runtime / name, runtime / name)
-    shutil.copyfile(REPO / "tools/heretic/run.py", runtime / "run.py")
-    shutil.copyfile(REPO / "tools/heretic/uv.lock", runtime / "uv.lock")
-    subprocess.run(["cp", "-al", str(args.runtime / "venv"), str(runtime / "venv")], check=True)
-    with (runtime / "identity.json").open("w") as identity:
-        subprocess.run([runtime / "venv/bin/python", "-IB", runtime / "run.py", "identity", runtime],
-                       stdout=identity, check=True)
-    (runtime / "runs").mkdir(mode=0o700)
+    isolated_runtime(args.runtime, runtime)
     excluded = install_acceptance_profile(runtime, A1 / "fresh-cache")
     cache, native_pins = prepare(run, args.evidence)
     # The A5 slop set overlaps the A6 optimization set. Use the disjoint A6
@@ -386,8 +378,7 @@ def main():
             require(match and int(match[2]) not in {0, 3000, 4095, 4141}, "invalid isolated bind")
             native, heretic, gguf = run_flow(Mcp(match[1], args.evidence), run, pins, previous)
         finally:
-            proc.terminate()
-            proc.wait(timeout=10)
+            stop(proc, 10)
     refusal = benign_refusal(run, args.runner, gguf, {"native": native, "heretic": heretic})
     save(args.evidence, "report", report(native[1], heretic[1], gguf, pins,
          {path.name: sha(path) for path in args.bins.glob("brewery*")}, refusal))

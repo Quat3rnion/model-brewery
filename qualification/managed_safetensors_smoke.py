@@ -12,6 +12,8 @@ from urllib.error import HTTPError
 
 from managed_weight_smoke import HOST, TENSOR, controller, matrix, request, save, setup
 
+from acceptance_common import require
+
 FLOAT = "layer.float"
 INTEGER = "layer.indices"
 SHARD = "model-00001-of-00002.safetensors"
@@ -68,12 +70,12 @@ def describe(path):
     snapshot = {}
     for file in files:
         info = file.stat()
-        assert not file.is_symlink() and file.is_file() and info.st_nlink == 1, file
+        require(not file.is_symlink() and file.is_file() and info.st_nlink == 1, file)
         name = file.relative_to(path).as_posix() if path.is_dir() else ""
-        assert info.st_size < 8192 or (name == PROOF_ASSET and info.st_size == PROOF_ASSET_BYTES), file
+        require(info.st_size < 8192 or (name == PROOF_ASSET and info.st_size == PROOF_ASSET_BYTES), file)
         snapshot[name] = (file.read_bytes(), (info.st_dev, info.st_ino))
     if path.is_dir():
-        assert not any(p.is_dir() for p in path.rglob("*"))
+        require(not any(p.is_dir() for p in path.rglob("*")))
     return snapshot
 
 
@@ -96,7 +98,7 @@ def standard_read(path, kind):
             for name in reader.keys():
                 view = reader.get_slice(name)
                 seen[name] = (view.get_dtype(), view.get_shape())
-    assert seen == {TENSOR: ("BF16", [2, 2]), FLOAT: ("F32", [1, 2]), INTEGER: ("I64", [2])}
+    require(seen == {TENSOR: ("BF16", [2, 2]), FLOAT: ("F32", [1, 2]), INTEGER: ("I64", [2])})
     return True
 
 
@@ -122,7 +124,7 @@ def run(root, args, kind):
         for helper in ("edit", "tune"):
             launcher = bins / f"brewery-weight-{helper}"
             capability = json.loads(subprocess.check_output([launcher, "--capabilities"], timeout=15))
-            assert capability["proof_source_fds"] is True
+            require(capability["proof_source_fds"] is True)
         with (source / PROOF_ASSET).open("xb") as asset:
             asset.truncate(PROOF_ASSET_BYTES)
         original[PROOF_ASSET] = bytes(PROOF_ASSET_BYTES)
@@ -137,7 +139,7 @@ def run(root, args, kind):
         built = subprocess.check_output([bins / "brewery-worker", "build-weight-chunk-index",
                                          receipt, pin, chunk_index], timeout=20)
         index_pin = json.loads(built)["ok"]["sha256"]
-        assert index_pin == sha256(chunk_index.read_bytes()).hexdigest()
+        require(index_pin == sha256(chunk_index.read_bytes()).hexdigest())
         worker = root / "worker.json"
         config = json.loads(worker.read_bytes())
         config["engine_env"].update(BREWERY_WEIGHT_CHUNK_INDEX=str(chunk_index),
@@ -147,7 +149,7 @@ def run(root, args, kind):
     save(inputs / "held.json", {"activations": [[1, 1], [2, -1]], "targets": [[3, 7], [0, 2]]})
 
     with controller(root, 0) as url:
-        assert url.startswith("http://127.0.0.1:") and not url.endswith(":4141"), url
+        require(url.startswith("http://127.0.0.1:") and not url.endswith(":4141"), url)
 
         def http(route, body=None):
             return request(url, route, body)[0]
@@ -165,8 +167,8 @@ def run(root, args, kind):
             except HTTPError as error:
                 response = error.read().decode()
                 save(root / f"{label}.json", {"status": error.code, "response": response})
-                assert error.code in statuses, (label, error.code, response)
-                assert http("state") == current, label
+                require(error.code in statuses, (label, error.code, response))
+                require(http("state") == current, label)
                 return error.code
             raise AssertionError(f"{label}: accepted")
 
@@ -177,16 +179,16 @@ def run(root, args, kind):
                 row = http(f"jobs/{ident}")
                 if row["state"] not in {"queued", "running"}:
                     break
-                assert time.monotonic() < deadline, (label, ident)
+                require(time.monotonic() < deadline, (label, ident))
                 time.sleep(0.1)
             save(root / f"{label}.json", row)
-            assert row["state"] == expected, (label, row)
+            require(row["state"] == expected, (label, row))
             return row
 
         state = http("state")
         cap = state["hosts"][0]["capabilities"].get("weight_safetensors", False)
-        assert not state["models"] and not state["jobs"]
-        assert cap == (not (args.expect_old or args.no_cap)), state["hosts"]
+        require(not state["models"] and not state["jobs"])
+        require(cap == (not (args.expect_old or args.no_cap)), state["hosts"])
         if args.expect_old and kind == "safetensors":
             status = refuse("old-register-safetensors", lambda: register(source, kind), (400,))
             return {"format": kind, "refusal": status}
@@ -204,15 +206,15 @@ def run(root, args, kind):
 
         def inspect(label, ident, opts, expected_sha):
             result = job(label, "weight_inspect", [ident], opts)["result"]
-            assert result["source_format"] == kind and result["report"]["source_sha256"] == expected_sha
+            require(result["source_format"] == kind and result["report"]["source_sha256"] == expected_sha)
             return result["report"]
 
         inventory = inspect("inventory", source_id, inventory_opts, pin)
         tensors = {row["name"]: row for row in inventory["tensors"]}
-        assert inventory["total"] == 3 and set(tensors) == {TENSOR, FLOAT, INTEGER}
-        assert [(tensors[n]["dtype"], tensors[n]["shape"]) for n in (TENSOR, FLOAT, INTEGER)] == [
-            ("BF16", [2, 2]), ("F32", [1, 2]), ("I64", [2])]
-        assert tensors[TENSOR]["editable"] is True and tensors[INTEGER]["editable"] is False
+        require(inventory["total"] == 3 and set(tensors) == {TENSOR, FLOAT, INTEGER})
+        require([(tensors[n]["dtype"], tensors[n]["shape"]) for n in (TENSOR, FLOAT, INTEGER)] == [
+            ("BF16", [2, 2]), ("F32", [1, 2]), ("I64", [2])])
+        require(tensors[TENSOR]["editable"] is True and tensors[INTEGER]["editable"] is False)
 
         for label, invalid_name in (("over-limit", "x" * 96), ("metadata", "__metadata__"),
                                     ("control", "tensor\n"), ("non-ascii", "ténsor")):
@@ -228,20 +230,20 @@ def run(root, args, kind):
         def tile(label, ident, expected_sha, values):
             result = inspect(label, ident, {"mode": "tile", "tensor": TENSOR, "origin": [0, 0],
                                            "shape": [2, 2], "source_sha256": expected_sha}, expected_sha)
-            assert result["tensor"] == TENSOR and result["values"] == [list(values[:2]), list(values[2:])], result
+            require(result["tensor"] == TENSOR and result["values"] == [list(values[:2]), list(values[2:])], result)
 
         tile("source-tile", source_id, pin, ORIGINAL)
         scalar = inspect("source-scalar", source_id, {"tensor": TENSOR, "index": [0, 1]}, pin)
-        assert scalar["tensor"] == TENSOR and scalar["value"] == 2
+        require(scalar["tensor"] == TENSOR and scalar["value"] == 2)
         manual = job("manual-proposal", "weight_propose", [source_id], {"source_sha256": pin, "edits": [
             {"tensor": TENSOR, "index": [0, 1], "op": "delta", "value": 0.5}]})
         auto = job("tune-proposal", "weight_tune", [source_id, cal, held], {
             "source_sha256": pin, "tensor": TENSOR, "indices": [[0, 0], [1, 1]], "max_update": 1})
         metrics = auto["result"]["report"]["tune"]
-        assert metrics["calibration"] == {"before_mse": 0.5, "after_mse": 0}
-        assert metrics["held_out"] == {"before_mse": 0, "after_mse": 1.75, "regression": True}
-        assert http("state")["models"] == initial_models and describe(source) == source_before
-        assert not list((root / "worker").glob("jobs/*/work/edited.*"))
+        require(metrics["calibration"] == {"before_mse": 0.5, "after_mse": 0})
+        require(metrics["held_out"] == {"before_mse": 0, "after_mse": 1.75, "regression": True})
+        require(http("state")["models"] == initial_models and describe(source) == source_before)
+        require(not list((root / "worker").glob("jobs/*/work/edited.*")))
         approve = {"proposal_job_id": manual["id"], "reviewed": True}
         refuse("wrong-source", lambda: post("weight_apply", [other_id], approve), (400,))
         refuse("unreviewed", lambda: post("weight_apply", [source_id], {**approve, "reviewed": False}), (400,))
@@ -253,8 +255,8 @@ def run(root, args, kind):
                 stream.write(b"X")
             tile("untouched-sidecar-not-read", source_id, pin, ORIGINAL)
             failed = job("corrupt-sidecar-apply", "weight_apply", [source_id], approve, expected="failed")
-            assert not (root / "worker/jobs" / failed["id"] / "work/edited.hf").exists()
-            assert http("state")["models"] == initial_models
+            require(not (root / "worker/jobs" / failed["id"] / "work/edited.hf").exists())
+            require(http("state")["models"] == initial_models)
             with asset.open("r+b") as stream:
                 stream.seek(-1, os.SEEK_END)
                 stream.write(b"\0")
@@ -265,41 +267,41 @@ def run(root, args, kind):
             ("auto", auto, [([0, 0], 1, 2), ([1, 1], 4, 3)], (2, 2, 3, 3)),
         ):
             proposal = review["result"]["report"]["proposal"]
-            assert review["result"]["source_format"] == kind
-            assert proposal["schema"] == "brewery.weight-edit-proposal.v1" and proposal["source_sha256"] == pin
-            assert [(e["index"], e["before"], e["after"]) for e in proposal["edits"]] == edits
-            assert all(e["dtype"] == "BF16" and e["tensor"] == TENSOR for e in proposal["edits"])
+            require(review["result"]["source_format"] == kind)
+            require(proposal["schema"] == "brewery.weight-edit-proposal.v1" and proposal["source_sha256"] == pin)
+            require([(e["index"], e["before"], e["after"]) for e in proposal["edits"]] == edits)
+            require(all(e["dtype"] == "BF16" and e["tensor"] == TENSOR for e in proposal["edits"]))
             final = job(f"{label}-apply", "weight_apply", [source_id],
                         {"proposal_job_id": review["id"], "reviewed": True})
             result = final["result"]
-            assert result["verified"] is True and result["source_format"] == kind
-            assert result["source_sha256"] == pin
-            assert result["proposal_sha256"] == review["result"]["artifact"]["sha256"]
+            require(result["verified"] is True and result["source_format"] == kind)
+            require(result["source_sha256"] == pin)
+            require(result["proposal_sha256"] == review["result"]["artifact"]["sha256"])
             model = next(m for m in http("state")["models"] if m["id"] == result["library_model_id"])
             output = Path(model["path"])
-            assert model["host"] == HOST and model["kind"] == kind
-            assert output == root / "worker/jobs" / final["id"] / f"work/edited.{kind}"
+            require(model["host"] == HOST and model["kind"] == kind)
+            require(output == root / "worker/jobs" / final["id"] / f"work/edited.{kind}")
             actual = describe(output)
             expected = fixture(kind, values)
             if args.packaged_proof:
                 expected[PROOF_ASSET] = original[PROOF_ASSET]
-            assert {name: data for name, (data, _) in actual.items()} == expected
-            assert not {inode for _, inode in actual.values()} & {inode for _, inode in source_before.values()}
+            require({name: data for name, (data, _) in actual.items()} == expected)
+            require(not {inode for _, inode in actual.values()} & {inode for _, inode in source_before.values()})
             output_pin = digest(expected)
             artifact = result["artifact"]
-            assert result["report"]["output_sha256"] == output_pin == artifact["sha256"]
+            require(result["report"]["output_sha256"] == output_pin == artifact["sha256"])
             if kind == "hf":
-                assert artifact["bundle_sha256"] == output_pin
-                assert artifact["files"] == [
+                require(artifact["bundle_sha256"] == output_pin)
+                require(artifact["files"] == [
                     {"path": name, "bytes": len(data), "sha256": sha256(data).hexdigest()}
-                    for name, data in sorted(expected.items())]
-            assert describe(source) == source_before
+                    for name, data in sorted(expected.items())])
+            require(describe(source) == source_before)
             if not args.packaged_proof:
                 # Scaled outputs need their own independent proof before sparse reopening.
                 tile(f"{label}-reuse-tile", model["id"], output_pin, values)
             outputs[label] = {"path": str(output), "sha256": output_pin,
                               "standard_reader": standard_read(output, kind), "job_id": final["id"]}
-        assert len(http("state")["models"]) == len(initial_models) + 2
+        require(len(http("state")["models"]) == len(initial_models) + 2)
         summary = {"format": kind, "source": str(source), "source_sha256": pin, "outputs": outputs}
         if args.packaged_proof:
             summary.update(chunk_index_sha256=index_pin, source_bytes=sum(map(len, original.values())),
