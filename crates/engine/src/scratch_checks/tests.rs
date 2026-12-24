@@ -118,7 +118,8 @@ print(json.dumps(dict(schema="brewery.scratch-behavior.v1", qualification="not r
     runner_sha256=sha(a.runner), revision_sha256=digest, parent_sha256=sha(a.parent_safetensors),
     parent_gguf_sha256=sha(a.parent_gguf), revision_gguf_sha256=sha(a.child_gguf),
     fixture_sha256=pins, parent_generation=" parent", child_generation=" child",
-    metrics=[dict(name="perplexity", parent=1., child=2., better="lower")])))
+    metrics=[] if pathlib.Path(a.cache, "empty").exists()
+        else [dict(name="perplexity", parent=1., child=2., better="lower")])))
 "#,
     )
     .unwrap();
@@ -186,6 +187,10 @@ print(json.dumps(dict(schema="brewery.scratch-behavior.v1", qualification="not r
         String::from_utf8_lossy(&output.stderr),
         fs::read_to_string(root.join("verified/scratch-checks.log")).unwrap_or_default(),
     );
+    fs::write(root.join("empty"), b"").unwrap();
+    let output = run("no-metrics", digest(&runner), Some(&configured));
+    assert!(!output.status.success(), "an empty metric list is not a report");
+    fs::remove_file(root.join("empty")).unwrap();
     fs::write(root.join("bad"), b"").unwrap();
     let output = run("wrong-report", digest(&runner), Some(&configured));
     assert!(!output.status.success());
