@@ -6,6 +6,7 @@ import {
   filterFeatures,
   isCrosscoderId,
   parseCrosscoder,
+  MAX_POINTS,
   scatterPoints,
   weightsUrl,
   type CrosscoderFeature,
@@ -138,6 +139,14 @@ describe('parseCrosscoder optional fields', () => {
 });
 
 describe('scatterPoints', () => {
+  it('limits the points and keeps the rarer classes', () => {
+    const many = Array.from({ length: 50_000 }, (_, i) => feat(i, i % 1000 === 0 ? 'changed' : 'shared', 1, 1, 0.5));
+    const s = scatterPoints(many);
+    expect(s.points.length).toBe(MAX_POINTS);
+    expect(s.total).toBe(50_000);
+    expect(s.points.filter((p) => p.cls === 'changed')).toHaveLength(50);
+    expect(new Set(s.points.map((p) => p.feature)).size).toBe(MAX_POINTS);
+  });
   it('plots the stored child share against cosine and omits null values', () => {
     const s = scatterPoints(features);
     expect(s.omitted).toBe(2);

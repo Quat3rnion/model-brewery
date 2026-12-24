@@ -28,7 +28,7 @@
   let directoryStatus = $state<{host:string;message:string;error?:boolean}|null>(null);
   let mounted = false;
   const sections: Record<string, string> = { infrastructure: 'infrastructure', weights: 'weight-settings-h',
-    policy: 'host-policy-h', directories: 'model-directories-h' };
+    policy: 'host-policy-h', directories: 'model-directories-h', runtimes: 'wk-h' };
   const policy = $derived(hostId ? st?.hosts?.find(h => h.id === hostId) : st?.hosts?.[0]);
   $effect(() => {
     if (settingsLoaded && !hostId && st) {
@@ -253,11 +253,12 @@
                     <thead><tr><th scope="col">Runtime</th><th scope="col">State</th><th scope="col"><span class="sr-only">Action</span></th></tr></thead>
                     <tbody>
                       {#each w.runtimes as r (r.id)}
+                        {@const usable = r.enabled && r.installed && r.available}
                         {@const why = adminActionAllowed(w, { action: r.enabled ? 'disable_runtime' : 'enable_runtime', worker: w.id, runtime: r.id })}
                         {@const installWhy = adminActionAllowed(w, { action: 'install_runtime', worker: w.id, runtime: r.id })}
                         <tr>
                           <th scope="row">{r.label ?? r.id}{#if r.label && r.label !== r.id}{' '}<span class="mono xs muted">{r.id}</span>{/if}</th>
-                          <td class="st"><Badge tone={r.enabled ? 'ok' : 'muted'} label={r.enabled ? 'Enabled' : 'Disabled'} /><Badge tone={r.installed ? 'ok' : 'muted'} label={r.installed ? 'Installed' : 'Not installed'} />{#if !r.available}{' '}<span class="xs muted">{r.reason ?? 'Not available on the worker'}</span>{/if}</td>
+                          <td class="st"><Badge tone={usable ? 'ok' : r.enabled ? 'warn' : 'muted'} label={usable ? 'Ready' : r.enabled ? 'Enabled, not usable' : 'Disabled'} /><Badge tone="muted" label={r.installed ? 'Installed' : 'Not installed'} />{#if !r.available}{' '}<span class="xs muted">{r.reason ?? 'Not available on the worker'}</span>{/if}</td>
                           <td class="r">
                             {#if !r.installed && !installWhy}
                               <button type="button" class="btn small" disabled={blocked} onclick={() => act({ action: 'install_runtime', worker: w.id, runtime: r.id }, `Install ${r.id} on ${w.id}`)}>{busy === `Install ${r.id} on ${w.id}` ? 'Installing…' : 'Install'}</button>

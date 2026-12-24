@@ -171,6 +171,11 @@ export function filterFeatures(features: readonly CrosscoderFeature[], cls: Feat
   return rows.sort((a, b) => by[sort](a, b) || a.feature - b.feature);
 }
 
+function sample<T>(rows: readonly T[], n: number): T[] {
+  if (rows.length <= n) return [...rows];
+  return Array.from({ length: Math.max(0, n) }, (_, i) => rows[Math.floor((i * rows.length) / n)]);
+}
+
 export interface ScatterPoint {
   feature: number;
   cls: FeatureClass;
@@ -178,13 +183,20 @@ export interface ScatterPoint {
   x: number;
   y: number;
 }
-/** Points for features with both a child share and a cosine. */
-export function scatterPoints(features: readonly CrosscoderFeature[]): { points: ScatterPoint[]; omitted: number } {
+export const MAX_POINTS = 5_000;
+/**
+ * Points for features with both a child share and a cosine, at most `max`.
+ * Classes other than Shared keep their points first. The rest is an even sample.
+ */
+export function scatterPoints(features: readonly CrosscoderFeature[], max = MAX_POINTS): { points: ScatterPoint[]; omitted: number; total: number } {
   const points: ScatterPoint[] = [];
   let omitted = 0;
   for (const f of features) {
     if (f.child_norm_ratio === null || f.decoder_cosine === null) omitted++;
     else points.push({ feature: f.feature, cls: f.classification, x: f.child_norm_ratio, y: f.decoder_cosine });
   }
-  return { points, omitted };
+  const total = points.length;
+  if (total <= max) return { points, omitted, total };
+  const rare = sample(points.filter((p) => p.cls !== 'shared'), max);
+  return { points: [...rare, ...sample(points.filter((p) => p.cls === 'shared'), max - rare.length)], omitted, total };
 }

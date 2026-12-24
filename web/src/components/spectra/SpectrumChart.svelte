@@ -27,7 +27,7 @@
   const xt = $derived(decades(0, Math.log10(n)).map((e) => Math.round(10 ** e)));
   const sideText = (t?: SpectraSide) => {
     const v = t?.singular_values ?? [];
-    return v.length ? `σmax ${fmt(Math.max(...v))}, σmin ${fmt(Math.min(...v))}, ${v.length} values, ${t?.method || 'method not reported'}` : 'No singular values';
+    return v.length ? `σmax ${fmt(Math.max(...v))}, σmin ${fmt(Math.min(...v))}, ${v.length} values, ${t?.method || 'method not reported'}${t?.captured_energy_fraction != null ? `, ${(t.captured_energy_fraction * 100).toFixed(1)}% of the energy captured` : ''}${t?.alpha_ks != null ? `, alpha fit on ${t.alpha_tail_count ?? '?'} values with KS distance ${fmt(t.alpha_ks)}` : ''}` : 'No singular values';
   };
 </script>
 

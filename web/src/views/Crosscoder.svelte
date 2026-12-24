@@ -26,7 +26,7 @@
   const rev = $derived(hashParam(route.hash, 'rev'));
   const valid = $derived(isCrosscoderId(id));
 
-  let report = $state<CrosscoderReport | null>(null);
+  let report = $state.raw<CrosscoderReport | null>(null);
   let error = $state<string | null>(null);
   let loading = $state(false);
   $effect(() => {
@@ -54,7 +54,7 @@
   });
 
   const counts = $derived(report ? classCounts(report.features) : null);
-  const scatter = $derived(report ? scatterPoints(report.features) : { points: [], omitted: 0 });
+  const scatter = $derived(report ? scatterPoints(report.features) : { points: [], omitted: 0, total: 0 });
   const pairs = $derived(pairSplit(report?.pairs));
   const backRev = $derived(rev ?? report?.child.id ?? null);
   const models = $derived(brewery.state?.models ?? []);
@@ -162,6 +162,7 @@
         <p class="xs muted" id="xc-s-d">
           Child share is child / (parent + child) decoder norm. 0.5: equal norms. Near 0: near-zero child decoder norm. Near 1: near-zero parent decoder norm. Low cosine: the direction changed.
           {#if scatter.omitted}{scatter.omitted} features have no child share or cosine and are not plotted.{/if}
+          {#if scatter.points.length < scatter.total}The plot shows {scatter.points.length} of {scatter.total} features. The classes other than Shared come first. The tables have all features.{/if}
         </p>
         {#if scatter.points.length}
           <FeatureScatter

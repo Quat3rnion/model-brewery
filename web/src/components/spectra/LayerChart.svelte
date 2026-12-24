@@ -3,7 +3,7 @@
   // delta strip under them. Layers that changed by 1% or more get a warn band
   // in the plot and a filled warn bar in the strip, so the shape and the
   // position also carry the signal. The values table repeats every number.
-  import { changed, largestChange, linePath, ticks, type LayerPoint } from '../../lib/spectra';
+  import { largestChange, linePath, ticks, type LayerPoint } from '../../lib/spectra';
   import { fmt } from '../../lib/weightspace';
 
   let { label, points, hasReference }: { label: string; points: LayerPoint[]; hasReference: boolean } = $props();
@@ -35,9 +35,11 @@
   const barW = $derived(Math.max(2, Math.min(14, step * 0.6)));
 
   const top = $derived(largestChange(points));
-  const changedCount = $derived(points.filter((p) => changed(p.delta, p.reference)).length);
+  const changedCount = $derived(points.filter((p) => p.changedTensors > 0).length);
   const labelEvery = $derived(Math.max(1, Math.ceil(points.length / Math.max(1, Math.floor(plotW / 28)))));
-  const pct = (p: LayerPoint) => (p.reference ? ` (${((p.delta! / Math.abs(p.reference)) * 100).toFixed(1)}%)` : '');
+  const pct = (v: number) => `${v > 0 ? '+' : ''}${Math.abs(v) >= 100 ? 'more than 100 times' : `${(v * 100).toFixed(1)}%`}`;
+  const averaged = $derived(points.some((p) => p.tensors > 1));
+  const randomized = $derived(points.reduce((n, p) => n + p.randomized, 0));
 </script>
 
 <figure class="chart">
@@ -45,7 +47,7 @@
   <div class="frame" bind:clientWidth={width}>
     <svg role="img" aria-label="{label} by layer" aria-describedby="{uid}-s" width={width} height={dTop + DH + 14} viewBox="0 0 {width} {dTop + DH + 14}">
       {#each points as p (p.layer)}
-        {#if changed(p.delta, p.reference)}
+        {#if p.changedTensors}
           <rect class="band" x={x(p.layer) - Math.max(3, step / 2)} y={T} width={Math.max(6, step)} height={H - T - B} />
         {/if}
       {/each}
@@ -71,12 +73,12 @@
       {#each points as p (p.layer)}
         {#if p.delta !== null && p.delta !== 0}
           {@const h = dy(p.delta)}
-          <rect class="bar" class:hot={changed(p.delta, p.reference)} x={x(p.layer) - barW / 2} y={h > 0 ? dMid - h : dMid} width={barW} height={Math.max(1, Math.abs(h))} />
+          <rect class="bar" class:hot={p.changedTensors > 0} x={x(p.layer) - barW / 2} y={h > 0 ? dMid - h : dMid} width={barW} height={Math.max(1, Math.abs(h))} />
         {/if}
       {/each}
       {#each points as p (p.layer)}
         <rect class="hit" x={x(p.layer) - Math.max(3, step / 2)} y={0} width={Math.max(6, step)} height={dTop + DH}>
-          <title>Layer {p.layer}: source {fmt(p.source)}{hasReference ? `, reference ${fmt(p.reference)}, change ${fmt(p.delta)}` : ''}</title>
+          <title>Layer {p.layer}: source {fmt(p.source)}{hasReference ? `, reference ${fmt(p.reference)}, ${averaged ? 'mean change' : 'change'} ${fmt(p.delta)}, ${p.changedTensors} of ${p.compared} tensors changed` : ''}</title>
         </rect>
       {/each}
     </svg>
@@ -85,10 +87,11 @@
     {#if !hasReference}
       No reference. The chart shows the source only.
     {:else if top}
-      <strong>Largest change: layer {top.layer}</strong>, {fmt(top.delta)}{pct(top)}. {changedCount} of {points.length} layers changed by 1% or more.
+      <strong>Largest change: layer {top.layer}</strong>, {pct(top.peak!)} in one tensor. {changedCount} of {points.length} layers have a tensor that changed by 1% or more.
     {:else}
-      No layer changed by 1% or more.
+      No tensor changed by 1% or more.
     {/if}
+    {#if randomized}{' '}{randomized} {randomized === 1 ? 'tensor uses' : 'tensors use'} a randomized estimate of the leading singular values.{/if}
   </p>
 </figure>
 

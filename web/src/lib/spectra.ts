@@ -16,6 +16,12 @@ export interface SpectraSide {
   effective_rank: number | null;
   stable_rank: number | null;
   alpha: number | null;
+  /** Share of the squared Frobenius norm in the computed singular values. Below 1 for a randomized result. */
+  captured_energy_fraction: number | null;
+  /** Quality of the alpha fit: values in the tail, its start, and the KS distance. */
+  alpha_tail_count: number | null;
+  alpha_xmin: number | null;
+  alpha_ks: number | null;
 }
 export interface SpectraTensor {
   name: string;
@@ -52,6 +58,10 @@ function sideOf(v: unknown): SpectraSide | undefined {
     effective_rank: num(r.effective_rank),
     stable_rank: num(r.stable_rank),
     alpha: num(r.alpha),
+    captured_energy_fraction: num(r.captured_energy_fraction),
+    alpha_tail_count: num(r.alpha_tail_count),
+    alpha_xmin: num(r.alpha_xmin),
+    alpha_ks: num(r.alpha_ks),
   };
 }
 
@@ -93,11 +103,25 @@ export interface LayerPoint {
   layer: number;
   source: number | null;
   reference: number | null;
+  /** Mean change over the tensors. Opposite changes can cancel in it. */
   delta: number | null;
   tensors: number;
+  /** Tensors with a comparison, and those that changed by 1% or more. */
+  compared: number;
+  changedTensors: number;
+  /** The largest relative change of one tensor, with its sign. */
+  peak: number | null;
+  /** Tensors whose values come from a randomized decomposition. */
+  randomized: number;
 }
 
 const mean = (xs: number[]) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null);
+
+/** Source minus reference for one tensor. A null delta from the controller means that it did not compare them. */
+export function tensorDelta(t: SpectraTensor, metric: MetricKey): number | null {
+  const a = t.source?.[metric] ?? null, b = t.reference?.[metric] ?? null;
+  return t.delta === undefined && a !== null && b !== null ? a - b : t.delta?.[metric] ?? null;
+}
 
 /** Mean of each metric per layer, over all tensors or one tensor group. */
 export function layerSeries(r: SpectraResult, metric: MetricKey, group = ''): LayerPoint[] {
@@ -108,17 +132,28 @@ export function layerSeries(r: SpectraResult, metric: MetricKey, group = ''): La
   }
   return [...by.entries()].sort(([a], [b]) => a - b).map(([layer, ts]) => {
     const s: number[] = [], ref: number[] = [], d: number[] = [];
+    let changedTensors = 0;
+    let peak: number | null = null;
     for (const t of ts) {
       const a = t.source?.[metric] ?? null, b = t.reference?.[metric] ?? null;
+      const dv = tensorDelta(t, metric);
       if (a !== null) s.push(a);
       if (b !== null) ref.push(b);
-      const given = t.delta?.[metric] ?? null;
-      const dv = t.delta === undefined && a !== null && b !== null ? a - b : given;
-      if (dv !== null) d.push(dv);
+      if (dv !== null) {
+        d.push(dv);
+        if (changed(dv, b)) {
+          changedTensors += 1;
+          const relative = dv / Math.max(Math.abs(b ?? 0), 1e-12);
+          if (peak === null || Math.abs(relative) > Math.abs(peak)) peak = relative;
+        }
+      }
     }
-    return { layer, source: mean(s), reference: mean(ref), delta: mean(d), tensors: ts.length };
+    return { layer, source: mean(s), reference: mean(ref), delta: mean(d), tensors: ts.length, compared: d.length, changedTensors, peak,
+      randomized: ts.filter((t) => isRandomized(t.source) || isRandomized(t.reference)).length };
   });
 }
+
+export const isRandomized = (side?: SpectraSide): boolean => !!side && (side.method === 'randomized' || (side.captured_energy_fraction !== null && side.captured_energy_fraction < 0.9999));
 
 /** A relative change of 1% or more of the reference value. */
 export const CHANGE_REL = 0.01;
@@ -128,14 +163,10 @@ export function changed(delta: number | null, reference: number | null): boolean
   return base > 1e-12 ? Math.abs(delta) / base >= CHANGE_REL : Math.abs(delta) > 1e-6;
 }
 
-/** The layer with the largest relative change, if any layer changed. */
+/** The layer with the largest relative change of one tensor, if any tensor changed. */
 export function largestChange(points: LayerPoint[]): LayerPoint | null {
-  let best: LayerPoint | null = null, score = 0;
-  for (const p of points) {
-    if (!changed(p.delta, p.reference)) continue;
-    const s = Math.abs(p.delta!) / Math.max(Math.abs(p.reference ?? 0), 1e-12);
-    if (s > score) [best, score] = [p, s];
-  }
+  let best: LayerPoint | null = null;
+  for (const p of points) if (p.peak !== null && (!best || Math.abs(p.peak) > Math.abs(best.peak!))) best = p;
   return best;
 }
 
