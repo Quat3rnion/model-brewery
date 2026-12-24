@@ -4238,7 +4238,7 @@
           "model": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Provider model ID, at most 200 UTF-8 bytes."},
           "max_tokens": {"type": "integer", "minimum": 1, "maximum": 16384, "description": "Maximum output tokens per request. Cannot exceed max_session_tokens."},
           "max_steps": {"type": "integer", "minimum": 1, "maximum": 32, "description": "Maximum provider requests and maximum tool calls in one session."},
-          "max_session_tokens": {"type": "integer", "minimum": 1, "maximum": 250000, "description": "Total provider-reported input and output token limit. Input use is known only after a request finishes."},
+          "max_session_tokens": {"type": "integer", "minimum": 1, "maximum": 250000, "description": "Total provider-reported input and output token limit. Cached input counts as one tenth. Input use is known only after a request finishes."},
           "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 900},
           "request_timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 120}
         }

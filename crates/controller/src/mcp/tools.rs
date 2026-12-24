@@ -260,6 +260,7 @@ pub(crate) struct Server {
     routes: BTreeMap<&'static str, Route>,
     trace_views: BTreeMap<&'static str, Route>,
     catalog: Value,
+    job_kinds: BTreeMap<String, Value>,
 }
 
 impl Server {
@@ -430,16 +431,37 @@ impl Server {
         trace_props.insert("view".into(), json!({"type":"string","enum":TRACE_VIEWS.iter().map(|(view, _)| view).collect::<Vec<_>>()}));
         tools.push(tool("read_trace", "Read a trace manifest, tensor slice, logit lens or model logits. Limit large reads with the layer and token range filters.",
             json!({"type":"object","properties":trace_props,"required":["id","view"],"oneOf":variants}), true));
+        let job_kinds = routes["create_job"].schema["oneOf"]
+            .as_array()
+            .expect("job variants")
+            .iter()
+            .flat_map(|variant| {
+                let mut rules = variant.clone();
+                // The fields of every kind are in the tool declaration already.
+                if let Some(parts) = rules["allOf"].as_array_mut() {
+                    parts.retain(|part| part["properties"]["kind"]["enum"].as_array().is_none());
+                }
+                kinds(variant)
+                    .into_iter()
+                    .map(move |kind| (kind, rules.clone()))
+            })
+            .collect();
         Self {
             api,
             routes,
             trace_views,
             catalog: json!({"tools":tools}),
+            job_kinds,
         }
     }
 
     pub(crate) fn list(&self) -> Value {
         self.catalog.clone()
+    }
+
+    /// The argument rules of each `create_job` kind.
+    pub(crate) fn job_kinds(&self) -> &BTreeMap<String, Value> {
+        &self.job_kinds
     }
 
     pub(crate) async fn call(&self, params: &Value) -> Result<Value, &'static str> {
@@ -881,6 +903,21 @@ fn job_schema(contract: &Value, schema: &Value) -> Value {
     }
     result["oneOf"] = variants;
     result
+}
+
+/// The `kind` values that one job variant accepts.
+fn kinds(variant: &Value) -> Vec<String> {
+    let kind = &variant["properties"]["kind"];
+    let mut found: Vec<String> = kind["const"]
+        .as_str()
+        .into_iter()
+        .chain(kind["enum"].as_array().into_iter().flatten().filter_map(Value::as_str))
+        .map(str::to_owned)
+        .collect();
+    for part in variant["allOf"].as_array().into_iter().flatten() {
+        found.extend(kinds(part));
+    }
+    found
 }
 
 fn profile_schema(contract: &Value, schema: &Value) -> Value {

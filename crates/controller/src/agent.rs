@@ -557,7 +557,14 @@ async fn run(
 ) -> Result<()> {
     let start = read_session(app, id)?.info;
     let deadline = Instant::now() + Duration::from_secs(provider.timeout_seconds);
-    let mut hosted = hosted::Conversation::new(client, provider, key, &mcp.list(), &start);
+    let mut hosted = hosted::Conversation::new(
+        client,
+        provider,
+        key,
+        &mcp.list(),
+        mcp.job_kinds(),
+        &start,
+    );
     let mut calls = 0;
     loop {
         let usage = update(app, id, |row| {
@@ -604,7 +611,7 @@ async fn run(
                 return Ok(());
             }
             Err(hosted::Failure::Provider(message)) => {
-                update(app, id, |row| finish(row, Status::Failed, message))?;
+                update(app, id, |row| finish(row, Status::Failed, &message))?;
                 return Ok(());
             }
         };
@@ -670,32 +677,36 @@ async fn run(
                 return Ok(());
             }
             calls += 1;
-            let input = json!({"name":call.name,"arguments":call.arguments});
-            let pending = mcp.call_as(&input, crate::findings::Caller::Builtin(id.to_owned()));
-            tokio::pin!(pending);
-            let reply = tokio::select! {
-                biased;
-                _ = cancel.changed() => return Ok(()),
-                _ = sleep_until(deadline) => {
-                    update(app, id, |row| finish(row, Status::BudgetExhausted, TIME_LIMIT))?;
-                    return Ok(());
-                },
-                // Once polled, let controller writes finish even if the session stops.
-                first = poll_once(pending.as_mut()) => match first {
-                    Some(reply) => reply,
-                    None => tokio::select! {
-                        _ = cancel.changed() => pending.await,
-                        _ = sleep_until(deadline) => {
-                            update(app, id, |row| finish(row, Status::BudgetExhausted, TIME_LIMIT))?;
-                            pending.await
-                        },
-                        reply = &mut pending => reply,
+            let (mut value, mut error) = if call.name == hosted::LOAD_TOOLS {
+                hosted.load(&call.arguments)
+            } else {
+                let input = json!({"name":call.name,"arguments":call.arguments});
+                let pending = mcp.call_as(&input, crate::findings::Caller::Builtin(id.to_owned()));
+                tokio::pin!(pending);
+                let reply = tokio::select! {
+                    biased;
+                    _ = cancel.changed() => return Ok(()),
+                    _ = sleep_until(deadline) => {
+                        update(app, id, |row| finish(row, Status::BudgetExhausted, TIME_LIMIT))?;
+                        return Ok(());
+                    },
+                    // Once polled, let controller writes finish even if the session stops.
+                    first = poll_once(pending.as_mut()) => match first {
+                        Some(reply) => reply,
+                        None => tokio::select! {
+                            _ = cancel.changed() => pending.await,
+                            _ = sleep_until(deadline) => {
+                                update(app, id, |row| finish(row, Status::BudgetExhausted, TIME_LIMIT))?;
+                                pending.await
+                            },
+                            reply = &mut pending => reply,
+                        }
                     }
+                };
+                match reply {
+                    Ok(mut value) => (value["structuredContent"].take(), value["isError"] == true),
+                    Err(message) => (json!({"error":message}), true),
                 }
-            };
-            let (mut value, mut error) = match reply {
-                Ok(mut value) => (value["structuredContent"].take(), value["isError"] == true),
-                Err(message) => (json!({"error":message}), true),
             };
             let scratch = !error
                 && value["qualification"] == "not release-qualified"

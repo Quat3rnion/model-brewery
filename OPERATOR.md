@@ -2810,9 +2810,20 @@ if a result is too large.
    publication, but only an operator can approve it in Edits. Results are
    not release-qualified.
 
+The first request of a session declares only `load_tools`, `get_state`,
+`list_models` and `get_job`. The agent calls `load_tools` to declare other
+tools. All MCP tools stay available. The schemas that the provider receives
+have no `oneOf`, `anyOf`, `allOf`, `enum` or `not` at the root. The
+controller still checks the full rules. If the provider rejects a request,
+the session message shows the provider's error text, at most 500
+characters. It does not show the text of an authentication error, or a
+text that contains part of the key.
+
 Only one session can run at a time. Settings limits the number of hosted
 requests, tool calls, and output tokens per request. The session token
-limit uses the input and output counts that the provider reports. A
+limit uses the input and output counts that the provider reports. Input
+that the provider reports as read from its prompt cache counts as one
+tenth. A
 request can exceed the remaining budget because input token use is known
 only after the reply. If this occurs, the controller does not execute
 tools from that reply. The request timeout and the session time limit
