@@ -20,6 +20,9 @@ pub(super) struct Policy {
     pub remote_editor: Option<crate::remote_edit::Receipt>,
     #[serde(default)]
     pub model_directories: Vec<brewery_worker::source_grants::SourceGrant>,
+    /// Changes only with `model_directories`. Queued edit jobs pin this value.
+    #[serde(default)]
+    pub directories_revision: u64,
 }
 
 impl Policy {
@@ -60,7 +63,10 @@ impl Policy {
         if !self.resources.is_empty() {
             host.resource_bounds
                 .unwrap_or_default()
-                .validate(&self.resources)?;
+                .validate(&self.resources)
+                .map_err(|error| {
+                    format!("Saved resource limits are outside the worker bounds: {error}")
+                })?;
             host.resources = self.resources;
         }
         Ok(())

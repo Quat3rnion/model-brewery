@@ -1,3 +1,4 @@
+use crate::release_activation::MutationLease;
 use crate::{
     App,
     conversion::{Conversion, NewConversion, StartError},
@@ -463,36 +464,46 @@ async fn put_settings(
     Ok(Json(json!(view)))
 }
 
+const HF_STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 async fn get_hf_tokens(State(app): State<Shared>, headers: HeaderMap) -> Result<Json<Value>> {
     let hosts = app.effective_hosts().map_err(ApiError::storage)?;
-    let mut statuses = Vec::new();
-    for host in &hosts {
-        if app.hf_tokens.uses_worker_settings(&host.id) {
-            if crate::hf_publish::authenticate(&app, &headers).is_ok()
+    let operator = crate::hf_publish::authenticate(&app, &headers).is_ok();
+    let app = &app;
+    // Ask all workers at once: one slow SSH worker must not delay the others.
+    let statuses = futures_util::future::join_all(hosts.iter().map(|host| async move {
+        let configured = if app.hf_tokens.uses_worker_settings(&host.id) {
+            if !(operator
                 && hf_token_enabled(host)
-                && app.hf_tokens.worker_slot_allowed(&host.id, false)
-                && hf_shared_slot(&app, host).await.is_ok()
-                && let Ok(configured) = app
-                    .dispatcher
+                && app.hf_tokens.worker_slot_allowed(&host.id, false))
+            {
+                return None;
+            }
+            tokio::time::timeout(HF_STATUS_TIMEOUT, async {
+                hf_shared_slot(app, host).await.ok()?;
+                app.dispatcher
                     .hf_token(&host.id, brewery_worker::hf_download::TokenRequest::Status)
                     .await
-            {
-                statuses.push(hf_tokens::Status {
-                    id: &host.id,
-                    configured,
-                });
-            }
-        } else if host.capabilities["hf_download"]
-            && let Some(path) = app.hf_tokens.file(&host.id, false)
-            && let Ok(configured) =
-                hf_tokens::PrivateFile::open(path).and_then(|file| file.configured())
-        {
-            statuses.push(hf_tokens::Status {
-                id: &host.id,
-                configured,
-            });
-        }
-    }
+                    .ok()
+            })
+            .await
+            .ok()??
+        } else if host.capabilities["hf_download"] {
+            hf_tokens::PrivateFile::open(app.hf_tokens.file(&host.id, false)?)
+                .and_then(|file| file.configured())
+                .ok()?
+        } else {
+            return None;
+        };
+        Some(hf_tokens::Status {
+            id: &host.id,
+            configured,
+        })
+    }))
+    .await
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
     Ok(Json(json!({"hosts":statuses})))
 }
 
@@ -500,6 +511,7 @@ async fn set_hf_token(
     State(app): State<Shared>,
     Path(id): Path<String>,
     headers: HeaderMap,
+    lease: Option<axum::Extension<MutationLease>>,
     payload: std::result::Result<Json<Box<RawValue>>, JsonRejection>,
 ) -> Result<Json<Value>> {
     let set: hf_tokens::Set = read_hf_token_request(payload)?;
@@ -507,7 +519,7 @@ async fn set_hf_token(
         return Err(ApiError::bad("invalid Hugging Face token format"));
     }
     if app.hf_tokens.uses_worker_settings(&id) {
-        return worker_hf_token(app, &id, &headers, Some(set.token)).await;
+        return worker_hf_token(app, &id, &headers, Some(set.token), lease).await;
     }
     change_hf_token(&app, &id, Some(&set.token))
 }
@@ -516,11 +528,12 @@ async fn remove_hf_token(
     State(app): State<Shared>,
     Path(id): Path<String>,
     headers: HeaderMap,
+    lease: Option<axum::Extension<MutationLease>>,
     payload: std::result::Result<Json<Box<RawValue>>, JsonRejection>,
 ) -> Result<Json<Value>> {
     let _: hf_tokens::Remove = read_hf_token_request(payload)?;
     if app.hf_tokens.uses_worker_settings(&id) {
-        return worker_hf_token(app, &id, &headers, None).await;
+        return worker_hf_token(app, &id, &headers, None, lease).await;
     }
     change_hf_token(&app, &id, None)
 }
@@ -560,6 +573,7 @@ async fn worker_hf_token(
     id: &str,
     headers: &HeaderMap,
     token: Option<String>,
+    lease: Option<axum::Extension<MutationLease>>,
 ) -> Result<Json<Value>> {
     crate::hf_publish::authenticate(&app, headers)?;
     let host = app
@@ -577,6 +591,7 @@ async fn worker_hf_token(
     // A disconnected HTTP client must not release the reservation while the
     // dispatcher is still performing the token change.
     let configured = tokio::spawn(async move {
+        let _lease = lease;
         let _reservation = {
             let store = app.store.lock().map_err(ApiError::storage)?;
             if store.host_has_jobs(&worker).map_err(ApiError::storage)? {
@@ -623,7 +638,13 @@ pub(crate) fn read_hf_token_request<T: serde::de::DeserializeOwned>(
 
 fn change_hf_token(app: &App, id: &str, token: Option<&str>) -> Result<Json<Value>> {
     let store = app.store.lock().map_err(ApiError::storage)?;
-    if !app.hosts.iter().any(|host| host.id == id) {
+    if !app
+        .hosts
+        .read()
+        .expect("host list lock")
+        .iter()
+        .any(|host| host.id == id)
+    {
         return Err(ApiError::not_found("host"));
     }
     let effective = app.effective_hosts().map_err(ApiError::storage)?;
@@ -705,7 +726,8 @@ async fn events(
                 "event stream capacity reached".into(),
             )
         })?;
-    Ok(Sse::new(feed::subscribe(app, permit, after))
+    let changes = feed::bounded(feed::subscribe(app, permit, after), 2 * feed::HEARTBEAT);
+    Ok(Sse::new(changes)
         .keep_alive(KeepAlive::new().interval(feed::HEARTBEAT).text("heartbeat")))
 }
 
@@ -834,12 +856,18 @@ pub(crate) async fn add_job(
     payload: std::result::Result<Json<NewJob>, JsonRejection>,
 ) -> Result<Response> {
     let (request, submission) = read_submission(&headers, "jobs", payload)?;
-    let fingerprint = dedupe::Request::new("jobs", &request).map_err(ApiError::storage)?;
-    let (job, mut envelope, intervention) = {
+    let (job, mut envelope, intervention, fingerprint) = {
         let store = app.store.lock().map_err(ApiError::storage)?;
         if let Some(response) = replay(&store, submission.as_ref())? {
             return Ok(response);
         }
+        let fingerprint = content_fingerprint(
+            &store,
+            "jobs",
+            &request,
+            request.prompt_id.as_deref(),
+            &request.input_ids,
+        )?;
         let tx = store.submission_transaction().map_err(ApiError::storage)?;
         if let Some(id) = find_duplicate(&headers, &tx, &fingerprint, submission.as_ref())? {
             tx.commit().map_err(ApiError::storage)?;
@@ -867,7 +895,7 @@ pub(crate) async fn add_job(
                 submission.as_ref(),
             );
         };
-        (job, envelope, intervention)
+        (job, envelope, intervention, fingerprint)
     };
     // A patch read can wait on a remote worker. Release the transaction and lock.
     let resolved = intervention.resolve(&app, &mut envelope).await;
@@ -938,8 +966,7 @@ fn prepare_job(app: &App, store: &Store, request: NewJob) -> Result<(Job, Envelo
                 scratch_pins.insert(model.path.clone(), pin.to_owned());
                 model
             } else if offline && request.input_ids.len() == 1 {
-                let pin = request.options["model_sha256"]
-                    .as_str()
+                let pin = request.options.get("model_sha256").and_then(Value::as_str)
                     .ok_or_else(|| ApiError::bad("expected an indexed scratch SHA-256"))?;
                 let (model, editor) = crate::scratch::indexed::gguf_source(store, id, pin)?;
                 scratch_pins.insert(model.path.clone(), pin.to_owned());
@@ -1244,6 +1271,29 @@ fn admit_job(app: &App, store: &Store, mut job: Job, envelope: &mut Envelope) ->
     Ok(job)
 }
 
+/// A duplicate has the same content, not only the same IDs: an edit can change
+/// a saved prompt or a scratch revision while the first job is still active.
+fn content_fingerprint(
+    store: &Store,
+    scope: &'static str,
+    request: &impl serde::Serialize,
+    prompt_id: Option<&str>,
+    input_ids: &[String],
+) -> Result<dedupe::Request> {
+    let prompt = prompt_id
+        .map(|id| store.prompt(id))
+        .transpose()
+        .map_err(ApiError::storage)?
+        .flatten()
+        .map(|prompt| prompt.text);
+    let scratch = input_ids
+        .iter()
+        .map(|id| Ok(store.scratch(id)?.map(|revision| revision.sha256)))
+        .collect::<std::result::Result<Vec<_>, crate::Error>>()
+        .map_err(ApiError::storage)?;
+    dedupe::Request::new(scope, &(request, prompt, scratch)).map_err(ApiError::storage)
+}
+
 fn find_duplicate(
     headers: &HeaderMap,
     tx: &rusqlite::Transaction<'_>,
@@ -1494,7 +1544,8 @@ async fn add_conversion(
             }
         }
     }
-    let fingerprint = dedupe::Request::new("conversions", &request).map_err(ApiError::storage)?;
+    let fingerprint =
+        content_fingerprint(&store, "conversions", &request, None, &request.input_ids)?;
     let tx = store.submission_transaction().map_err(ApiError::storage)?;
     if let Some(id) = find_duplicate(&headers, &tx, &fingerprint, submission.as_ref())? {
         let row = store

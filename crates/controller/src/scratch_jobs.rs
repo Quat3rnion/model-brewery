@@ -233,7 +233,7 @@ fn verify_file(path: &FsPath, sha: &str, bytes: u64) -> std::result::Result<Veri
 
 /// Hash the converter output without the store lock. `finish` checks the rest.
 pub(super) fn verify_output(
-    store: &std::sync::Mutex<Store>,
+    store: &crate::store::StoreLock,
     job: &Job,
     result: &Value,
 ) -> std::result::Result<Option<Verified>, crate::Error> {

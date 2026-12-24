@@ -88,7 +88,7 @@
       "get": {
         "operationId": "getReleaseActivation",
         "summary": "Read the release activation status",
-        "description": "Read the current or most recent activation. A local operator registers releases outside HTTP and MCP. During a drain, mutation requests return 503. A ready state means there are no queued or running jobs or conversions and earlier mutations have finished.",
+        "description": "Read the current or most recent activation. A local operator registers releases outside HTTP and MCP. During a drain, mutation requests return 503. A ready state means there are no queued or running jobs, conversions, agent sessions or finding replays and earlier mutations have finished. A drain whose activator no longer holds release-activation.lock reads as aborted and no longer rejects mutations.",
         "responses": {
           "200": {
             "description": "Activation status. ID, release, and message are present after registration. Busy is present during the drain and cutover.",
@@ -197,7 +197,7 @@
       "get": {
         "operationId": "streamEvents",
         "summary": "Follow controller changes with Server-Sent Events",
-        "description": "Open this stream with after set to a getState snapshot's event_cursor, or reconnect with Last-Event-ID set to the last change ID processed. An explicit Last-Event-ID takes precedence over after. The cursor is exclusive: first replay retained changes with ID greater than the cursor, then stream new changes. If neither parameter is supplied, start live at the current cursor. The controller retains up to 1024 changes. A stale or ahead cursor gets a resync event with no ID and then the stream closes; fetch getState again and reconnect with its cursor. Treat change events as invalidation notices and use the normal read endpoints for data. Comment heartbeats every 15 seconds carry no event ID or data.",
+        "description": "Open this stream with after set to a getState snapshot's event_cursor, or reconnect with Last-Event-ID set to the last change ID processed. An explicit Last-Event-ID takes precedence over after. The cursor is exclusive: first replay retained changes with ID greater than the cursor, then stream new changes. If neither parameter is supplied, start live at the current cursor. The controller retains up to 1024 changes. A stale or ahead cursor gets a resync event with no ID and then the stream closes; fetch getState again and reconnect with its cursor. Treat change events as invalidation notices and use the normal read endpoints for data. Comment heartbeats every 15 seconds carry no event ID or data. The controller closes a stream whose client does not take a change for 30 seconds.",
         "parameters": [
           {"name": "after", "in": "query", "description": "Exclusive cursor as nonnegative decimal digits, within the signed 64-bit range.", "schema": {"$ref": "#/components/schemas/EventCursor"}, "example": 12},
           {"name": "Last-Event-ID", "in": "header", "description": "Single exclusive cursor. Decimal digits only; must fit in a nonnegative signed 64-bit integer. Takes precedence over after.", "schema": {"type": "string", "pattern": "^[0-9]+$"}, "example": "12"}
@@ -272,7 +272,7 @@
       "post": {
         "operationId": "registerWeightCalibration",
         "summary": "Upload one calibration or held-out matrix batch for backend-hf tuning",
-        "description": "Provide numeric matrices, not a server file path. Both must be rectangular, contain finite values and have equal row counts. Register distinct batches for calibration and held-out evaluation. Creating a Library entry does not start tuning.",
+        "description": "Provide numeric matrices, not a server file path. Both must be rectangular, contain finite values and have equal row counts. Register distinct batches for calibration and held-out evaluation. Creating a Library entry does not start tuning. At most 128 batches can be registered; removing one from the Library frees its place.",
         "requestBody": {
           "required": true, "x-brewery-max-body-bytes": 262144,
           "content": {"application/json": {"schema": {
@@ -3410,6 +3410,7 @@
           "benchmarks": {"type": "array", "items": {"$ref": "#/components/schemas/BenchmarkChoice"}},
           "quantization_pool": {"type": "boolean"},
           "scheduling_paused": {"type": "boolean"},
+          "excluded_reason": {"type": "string", "description": "Present when this worker's configuration or saved policy is unusable. The worker receives no work."},
           "resource_bounds": {"$ref": "#/components/schemas/AdminResourceBounds"},
           "resources": {"$ref": "#/components/schemas/AdminResourceLimits"},
           "quantization_backends": {
@@ -3453,6 +3454,8 @@
           "requested_host": {"const": "auto", "description": "Present if auto conversion routing was requested."},
           "pool_slot": {"type": "boolean"}, "state": {"$ref": "#/components/schemas/JobState"}, "progress": {"type": "string"},
           "progress_detail": {"$ref": "#/components/schemas/ProgressDetail"},
+          "started_at": {"type": ["integer", "null"], "minimum": 0, "description": "Unix time in milliseconds of the first dispatch. Null if the job did not start or was stored before this field existed."},
+          "finished_at": {"type": ["integer", "null"], "minimum": 0, "description": "Unix time in milliseconds of the terminal state. Null while the job is active or if it was stored before this field existed."},
           "input_ids": {"type": "array", "maxItems": 32, "items": {"$ref": "#/components/schemas/Id"}},
           "options": {
             "description": "Enqueued options; see the request schema for the corresponding kind.",
@@ -4513,6 +4516,7 @@
         "type": "object", "required": ["id", "name", "revision", "paused", "draining", "disabled_jobs", "installed_jobs", "allowed_jobs", "resources", "effective_resources", "resource_bounds", "weight_editor"],
         "properties": {"id": {"$ref": "#/components/schemas/HostId"}, "name": {"$ref": "#/components/schemas/Name"},
           "model_directories": {"$ref": "#/components/schemas/AdminModelDirectories"},
+          "excluded_reason": {"type": "string", "description": "Why the controller excludes this worker."},
           "revision": {"type": "integer", "minimum": 0}, "paused": {"type": "boolean"}, "draining": {"type": "boolean"},
           "weight_editor": {"type": "object", "required": ["available", "enabled", "capabilities"], "properties": {
             "available": {"type": "boolean", "description": "A verified editor is available for this control."},

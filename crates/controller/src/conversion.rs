@@ -139,7 +139,7 @@ impl Conversion {
             .ok_or_else(|| {
                 StartError::Blocked(blocked.unwrap_or_else(|| {
                     Reason::link(
-                        "Activate a worker in Settings > Hosts.",
+                        "Approve a worker in Settings > Infrastructure > Runtime enrollment.",
                         "#/settings/infrastructure",
                     )
                 }))
@@ -485,8 +485,7 @@ impl Conversion {
                 job.remote_editor = Some(editor);
                 envelope.scratch_pins.insert(
                     envelope.inputs[0].path.clone(),
-                    self.options["scratch_sha256"]
-                        .as_str()
+                    self.options.get("scratch_sha256").and_then(Value::as_str)
                         .ok_or("missing scratch pin")?
                         .into(),
                 );
@@ -583,7 +582,9 @@ impl Conversion {
             .and_then(Value::as_str)
             .ok_or("stored GGUF preset missing")?;
         let overrides: BTreeMap<String, String> =
-            serde_json::from_value(inspect.options["tensor_types"].clone())
+            serde_json::from_value(
+                inspect.options.get("tensor_types").cloned().unwrap_or_default(),
+            )
                 .map_err(|_| "invalid stored GGUF overrides")?;
         let selection = if let Some(profile) = profile {
             let selection = profile.gguf().ok_or("stored GGUF profile missing")?;
@@ -880,6 +881,16 @@ pub fn strata_verification(result: &Value, convert: &Value, host: &str) -> Resul
             "STRATA verification did not independently match the written pack and writer receipt"
                 .into(),
         );
+    }
+    Ok(())
+}
+
+/// Every STRATA stage receipt identifies the source tree it read as its first
+/// input. A source that changes after inspection must not be written or verified.
+pub fn same_strata_source(inspect: &Value, current: &Value) -> Result<(), String> {
+    let source = &inspect["inputs"][0]["sha256"];
+    if !digest(source) || current["inputs"][0]["sha256"] != *source {
+        return Err("source checkpoint changed after inspection".into());
     }
     Ok(())
 }

@@ -315,6 +315,7 @@ fn hgn_apply_registers_only_a_verified_reviewed_native_revision() {
         "wrong-weight-output-kind",
         "wrong-weight-output-leaf",
         "wrong-weight-source-format",
+        "wrong-approved-weight-digest",
     ] {
         app.touch(fault);
         let id = app.enqueue(apply(true));

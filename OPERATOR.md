@@ -435,7 +435,11 @@ can then remove the build directory. An installed release is never changed.
 5. Read `GET /api/releases/activation` or MCP `get_release_activation`.
    `draining` means the controller is finishing admitted work. New mutations
    return `503`. You can still cancel a job, conversion, or agent session
-   during the drain. `ready` means there is no queued or running work.
+   during the drain. `ready` means there is no queued or running work,
+   finding replays included. A read does not wait for admitted mutations; it
+   reports `busy` while one is in progress. The activator holds
+   `release-activation.lock` in the data directory. If it stops during the
+   drain, the lock is free, the status is `aborted` and writes resume.
    `activating` means the command is switching the controller. Expect a
    short HTTP and MCP outage. On `succeeded`, retry a rejected submission
    with its original idempotency key.
@@ -528,6 +532,11 @@ A death during `activating`, or `rollback_failed`, needs a repair:
 6. Check jobs, models, settings, and MCP against the `*.before.json` files.
    Then move `release-activation.json` out of the data directory to admit
    writes.
+
+The controller records a schema version in `controller.db`. A release refuses
+to open a database from a newer schema version. A stored row that does not
+decode is left out of lists and reported in the controller log. An active job
+like that is marked failed at startup.
 
 ## Set up workers
 
@@ -1560,7 +1569,10 @@ JSON's top-level `qsa_ssh_hosts` array, beside `hosts`. For example, set
 Settings toggle. If `qsa_ssh_hosts` is omitted or empty, the controller does
 not probe enrolled workers for QSA.
 
-At startup, the controller probes only opted-in hosts. Each startup probe
+At startup, the controller probes only opted-in hosts. The listener waits at
+most two seconds for the probes. A slower probe continues after the listener is
+up, QSA stays unavailable until it succeeds, and queued work starts when the
+probes end. Each startup probe
 reserves the shared GPU through the configured `gpu_queue`. If startup
 reservation or the probe fails, the controller leaves QSA unavailable for that
 run. Correct the cause. Restart the controller to retry the startup probe.
@@ -3153,6 +3165,8 @@ disabled or removed worker, reports `available: false`. If the ordinary
 worker cannot check access on a separate weight editor, the controller
 reports `available: null`. Pending, failed, and unsupported checks also
 report `null`. Update older dispatchers and workers to get file state.
+A result older than 30 seconds stays visible while a new check runs, and
+`reason` then ends with its age.
 The check does not hash or read model data. A reported `sha256` comes from
 a verified output receipt, not from the file check.
 
@@ -3189,7 +3203,8 @@ with the current workflow. A different body for the same key returns `409`.
 
 For `/api/jobs` and `/api/conversions`, the controller checks the
 `Idempotency-Key` first. Then it compares a SHA-256 fingerprint of the
-canonical request body on the same route. It does this with or without a
+canonical request body, the saved prompt text and the scratch revision
+digests on the same route. It does this with or without a
 key. If matching work is queued, running, or cancelling, or if the
 controller accepted it less than 10 seconds ago, the controller does not
 queue new work. It returns `200`, the existing ID, `duplicate_of: true`,
@@ -4225,6 +4240,9 @@ apply the delta in place. The HTTP API returns the summary, not the file.
   record.
 - If the SSH link fails, the controller keeps the job in `running`. Poll
   the state until the link returns.
+- A job fails when the controller cannot send its launch, or when the worker
+  refuses it (dispatcher exit code 2). It also fails after 20 launches that do
+  not reach a running worker job and show no staging progress.
 - If the controller restarts while a job runs, it logs the interruption and
   checks the same job ID on its assigned worker. It does not send the job to
   another host. An unreachable worker is not evidence that its job stopped.
@@ -4801,9 +4819,17 @@ The worker enforces the resource limits it receives.
 | `set_host_resources` | Replaces the resource overrides for a defined host. Use `{}` to inherit all worker settings. |
 
 The controller rejects new work when its destination or any input host is
-paused. It does not cancel work that already runs. Existing work can finish.
+paused. It does not cancel work that already runs. Existing work can finish,
+including the later stages of a conversion that is under way.
 A restricted job type must be a configured capability. Removing a restriction
 does not add a capability.
+
+If a saved policy no longer fits the dispatch file or the administration
+catalog, the controller excludes only that worker. The worker gets no work and
+its row in `/api/state` and `/api/admin/state` has `excluded_reason`. The
+controller keeps running and also prints the reason at startup. To repair
+resource limits, send `set_host_resources` with `{}`. For a changed SSH alias,
+restore the alias in the catalog and the dispatch file.
 
 The `hosts` rows in `/api/admin/state` report `installed_jobs`, `allowed_jobs`,
 `resources`, `resource_bounds` and `effective_resources`. `installed_jobs`

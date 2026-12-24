@@ -269,6 +269,12 @@ pub struct Job {
     pub error: Option<String>,
     pub created_at: u64,
     pub updated_at: u64,
+    /// Time of the first dispatch. Null for a job that did not start, and for
+    /// a job stored before the controller recorded it.
+    #[serde(default)]
+    pub started_at: Option<u64>,
+    #[serde(default)]
+    pub finished_at: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -313,6 +319,11 @@ pub struct ProgressDetail {
 }
 
 impl ProgressDetail {
+    /// Ordered staging position. A later value shows that staging advanced.
+    pub(crate) fn position(&self) -> (Option<u64>, Option<u64>, u64) {
+        (self.input_index, self.files_completed, self.completed)
+    }
+
     pub fn from_worker(raw: &serde_json::value::RawValue) -> Option<Self> {
         if raw.get().len() > 4096 {
             return None;
@@ -484,6 +495,22 @@ pub struct Host {
     pub resource_bounds: Option<brewery_worker::resources::Bounds>,
     #[serde(default)]
     pub resources: brewery_worker::resources::Limits,
+    /// Set when this worker's configuration or saved policy is unusable.
+    /// An excluded worker receives no work; every other worker continues.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excluded_reason: Option<String>,
+}
+
+impl Host {
+    pub(crate) fn exclude(&mut self, reason: String) {
+        for (kind, enabled) in &mut self.capabilities {
+            *enabled = false;
+            self.reasons.insert(kind.clone(), reason.clone());
+        }
+        self.pending_capabilities.clear();
+        self.runtime_engine_versions.clear();
+        self.excluded_reason = Some(reason);
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -500,21 +527,42 @@ impl Reason {
         }
     }
 
+    /// Name a control that exists. `section` is a key that the Settings page
+    /// opens: "evaluation", "policy", "directories", "weights" or "runtimes".
     pub fn settings(host: &Host, section: &str, action: &str) -> Self {
-        let (page, label) = match section {
-            "evaluation" => ("evaluation", "Evaluation"),
-            "directories" => ("infrastructure", "Model directories"),
-            _ => ("infrastructure", "Admission and resource limits"),
-        };
-        let suffix = if page == "infrastructure" {
-            format!("&section={section}")
-        } else {
-            String::new()
+        if section == "evaluation" {
+            return Self {
+                text: format!(
+                    "{action} in Settings > Evaluation configuration for {}.",
+                    host.name
+                ),
+                fix_anchor: format!("#/settings/evaluation?host={}", host.id),
+            };
+        }
+        let control = |label| format!("Host controls > {} > {label}", host.name);
+        let label = match section {
+            "runtimes" => "Runtime enrollment".into(),
+            "directories" => control("Model directories"),
+            "weights" => control("Weight editing"),
+            _ => control("Admission and resource limits"),
         };
         Self {
-            text: format!("{action} in Settings > Hosts > {} > {label}.", host.name),
-            fix_anchor: format!("#/settings/{page}?host={}{suffix}", host.id),
+            text: format!("{action} in Settings > Infrastructure > {label}."),
+            fix_anchor: Self::host_anchor(host, section),
         }
+    }
+
+    /// For a blocker that the workbench cannot repair: `text` states what is
+    /// missing, and the link shows the host's controls.
+    pub fn host_link(host: &Host, text: &str) -> Self {
+        Self::link(text, &Self::host_anchor(host, "policy"))
+    }
+
+    fn host_anchor(host: &Host, section: &str) -> String {
+        format!(
+            "#/settings/infrastructure?host={}&section={section}",
+            host.id
+        )
     }
 }
 
@@ -569,31 +617,50 @@ impl Host {
         {
             return reason.clone();
         }
-        let action = match detail.map(String::as_str) {
-            Some(
-                "Disabled by the controller configuration"
-                | "Disabled by infrastructure job policy"
-                | "Disabled by infrastructure administration",
-            ) => format!("Enable {kind} jobs in the worker policy"),
-            _ if kind == "benchmark" && self.benchmark_targets.is_empty() => {
-                "Configure a benchmark target and enable benchmark jobs".into()
+        let detail = detail.map(|detail| detail.trim_end_matches('.'));
+        let prefixed = |mut reason: Reason| {
+            if let Some(detail) = detail {
+                reason.text = format!("{detail}. {}", reason.text);
             }
-            _ if kind == "benchmark" && self.benchmarks.is_empty() => {
-                "Configure a benchmark suite and enable benchmark jobs".into()
-            }
-            _ if matches!(kind, "generate" | "evaluate") => {
-                "Configure the Halogen runtime and enable evaluation jobs".into()
-            }
-            _ if kind == "baseline" => {
-                "Configure the baseline runtime and enable baseline jobs".into()
-            }
-            _ => format!("Check the {kind} runtime and worker policy"),
+            reason
         };
-        let mut reason = Reason::settings(self, "policy", &action);
-        if let Some(detail) = detail {
-            reason.text = format!("{}. {}", detail.trim_end_matches('.'), reason.text);
+        match detail {
+            Some("Disabled by infrastructure job policy") => prefixed(Reason::settings(
+                self,
+                "policy",
+                &format!("Allow {kind} jobs"),
+            )),
+            Some("Disabled by infrastructure administration") => prefixed(Reason::settings(
+                self,
+                "runtimes",
+                &format!("Enable the {kind} runtime"),
+            )),
+            // The worker type cannot do this job. There is nothing to set.
+            Some(detail) if detail.starts_with("Dedicated") => {
+                Reason::host_link(self, &format!("{detail}."))
+            }
+            _ if kind.starts_with("weight_") => prefixed(Reason::settings(
+                self,
+                "weights",
+                "Set up the weight editor",
+            )),
+            _ => {
+                let missing = match kind {
+                    "benchmark" if self.benchmark_targets.is_empty() => "a benchmark target".into(),
+                    "benchmark" if self.benchmarks.is_empty() => "a benchmark suite".into(),
+                    "generate" | "evaluate" => "the Halogen runtime".into(),
+                    "baseline" => "the baseline runtime".into(),
+                    _ => format!("the {kind} runtime"),
+                };
+                prefixed(Reason::host_link(
+                    self,
+                    &format!(
+                        "{} needs {missing} on the worker and in the controller configuration. This page cannot add it.",
+                        self.name
+                    ),
+                ))
+            }
         }
-        reason
     }
 
     pub fn refresh_capability_reasons(&mut self) {
@@ -987,6 +1054,7 @@ impl Host {
             scheduling_paused: false,
             resource_bounds,
             resources: Default::default(),
+            excluded_reason: None,
         })
     }
 
@@ -1035,12 +1103,12 @@ impl Host {
                     .any(|allowed| Some(allowed.as_str()) == backend))
                 .then(|| {
                     let backend = backend.unwrap_or("requested");
-                    Reason::settings(
-                        self,
-                        "policy",
+                    Reason::link(
                         &format!(
-                            "Allow the {backend} backend for {encoder}, or select another backend"
+                            "Select another backend for {encoder}. The controller configuration does not allow {backend} on {}.",
+                            self.name
                         ),
+                        "#/convert",
                     )
                 })
             })
@@ -1067,11 +1135,7 @@ pub fn input_blocker(job: &Job, envelope: &Envelope, hosts: &[Host]) -> Option<R
             && job.remote_editor.is_some()
             && host.remote_editor == job.remote_editor;
         if (hy4_encode && (source || host.id == job.host)) || (source && hy4_plan && !remote_edit) {
-            return Some(Reason::settings(
-                host,
-                "policy",
-                "Use a worker that is not dedicated to Hy4",
-            ));
+            return Some(Reason::host_link(host, "Use a worker that is not dedicated to Hy4."));
         }
         None
     })
@@ -1090,8 +1154,8 @@ pub fn conversion_candidate_blocker(
             if !host.quantization_pool {
                 return Some(Reason::settings(
                     host,
-                    "policy",
-                    "Add this worker to the conversion pool",
+                    "runtimes",
+                    "Add this worker to the conversion pool (dispatch file, or pool membership)",
                 ));
             }
         } else if source.is_none_or(|source| source.host != host.id) {
@@ -1101,12 +1165,11 @@ pub fn conversion_candidate_blocker(
             ));
         }
         if host.capabilities.get(brewery_worker::hy4::ENCODE) == Some(&true) {
-            return Some(Reason::settings(
-                host,
-                "policy",
-                "Use a worker that is not dedicated to Hy4",
-            ));
+            return Some(Reason::host_link(host, "Use a worker that is not dedicated to Hy4."));
         }
+    }
+    if let Some(reason) = &host.excluded_reason {
+        return Some(Reason::link(reason, "#/settings/infrastructure"));
     }
     if host.scheduling_paused {
         return Some(Reason::settings(host, "policy", "Resume job scheduling"));
@@ -1230,11 +1293,7 @@ pub fn standard_job_host_blocker(host: &Host, kind: &str) -> Option<Reason> {
     } else if host.capabilities.get(brewery_worker::hy4::CAPABILITY) == Some(&true)
         || host.capabilities.get(brewery_worker::hy4::ENCODE) == Some(&true)
     {
-        Some(Reason::settings(
-            host,
-            "policy",
-            "Use a worker that is not dedicated to Hy4",
-        ))
+        Some(Reason::host_link(host, "Use a worker that is not dedicated to Hy4."))
     } else {
         None
     }
@@ -1264,6 +1323,12 @@ pub fn manual_registration_blocker(host: &str, kind: &str) -> Option<Reason> {
 // Prefer the source host if eligible, avoiding a transfer. Selection of an
 // *idle* host occurs in the scheduler, not during POST.
 pub fn candidates<'a>(job: &Job, envelope: &Envelope, hosts: &'a [Host]) -> Vec<&'a Host> {
+    let mut eligible = eligible_hosts(job, envelope, hosts);
+    eligible.retain(|host| host.excluded_reason.is_none());
+    eligible
+}
+
+fn eligible_hosts<'a>(job: &Job, envelope: &Envelope, hosts: &'a [Host]) -> Vec<&'a Host> {
     if matches!(envelope.inputs.as_slice(), [input] if brewery_worker::qwen4_direction::job(&job.kind, &input.kind)) {
         return hosts.iter().filter(|host| {
             host.id == job.host && envelope.inputs[0].host == host.id
@@ -1840,6 +1905,8 @@ impl NewJob {
             error: None,
             created_at: at,
             updated_at: at,
+            started_at: None,
+            finished_at: None,
         };
         (job, envelope)
     }
@@ -1997,4 +2064,35 @@ pub fn now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod reason_tests {
+    use super::*;
+
+    #[test]
+    fn each_setup_reason_names_a_section_with_the_control_or_what_is_missing() {
+        let mut host = Host::from_config("alpha", &serde_json::json!({"local":true})).unwrap();
+        let mut reason = |kind: &str, detail: Option<&str>| {
+            match detail {
+                Some(detail) => host.reasons.insert(kind.into(), detail.into()),
+                None => host.reasons.remove(kind),
+            };
+            host.capability_reason(kind)
+        };
+        let missing = reason("generate", None);
+        assert!(missing.text.contains("controller configuration"), "{}", missing.text);
+        assert!(missing.text.contains("cannot add"), "{}", missing.text);
+        let restricted = reason("inspect", Some("Disabled by infrastructure job policy"));
+        assert!(restricted.fix_anchor.ends_with("&section=policy"));
+        assert!(restricted.text.contains("Infrastructure > Host controls"), "{}", restricted.text);
+        let disabled = reason("evaluate", Some("Disabled by infrastructure administration"));
+        assert!(disabled.fix_anchor.ends_with("&section=runtimes"), "{}", disabled.fix_anchor);
+        assert!(disabled.text.contains("Runtime enrollment"), "{}", disabled.text);
+        let editor = reason("weight_apply", None);
+        assert!(editor.fix_anchor.ends_with("&section=weights"), "{}", editor.fix_anchor);
+        for text in [missing.text, restricted.text, disabled.text, editor.text] {
+            assert!(!text.contains("Settings > Hosts"), "{text}");
+        }
+    }
 }

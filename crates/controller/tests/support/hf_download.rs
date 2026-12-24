@@ -5,30 +5,7 @@ const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 #[test]
 fn backend_downloads_without_a_configured_worker() {
     let mut app = Fixture::new();
-    fs::write(app.path("dispatch.json"), r#"{"hosts":{}}"#).unwrap();
-    let companion = app.path("dispatch");
-    let edit = app.path("weight-edit");
-    let tune = app.path("weight-tune");
-    for (path, jobs) in [
-        (
-            &edit,
-            json!(["weight_inspect", "weight_propose", "weight_apply"]),
-        ),
-        (&tune, json!(["weight_tune"])),
-    ] {
-        let receipt = json!({"schema":"brewery.weight-runtime.v1","jobs":jobs,
-            "formats":["hf","safetensors","gguf"],"visual":true,"packed":true});
-        fs::write(path, format!("#!/bin/sh\nprintf '%s\\n' '{receipt}'\n")).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    app.launch_with(&[
-        ("BREWERY_HF_WORKER", companion.clone()),
-        ("BREWERY_HF_ENGINE", companion.clone()),
-        ("BREWERY_HF_HFR", companion.clone()),
-        ("BREWERY_HF_WEIGHT_EDIT", edit),
-        ("BREWERY_HF_WEIGHT_TUNE", tune),
-        ("BREWERY_HF_DISPATCH", companion),
-    ]);
+    launch_backend(&mut app);
     let job = app.enqueue(json!({"kind":"hf_download","options":{"repo_id":"example/model"}}));
     let job = terminal(&app, &job);
     assert_eq!(job["host"], "backend-hf");
@@ -977,4 +954,47 @@ fn hf_download_recovered_missing_job_is_not_relaunched_or_registered() {
     assert!(detail.get("result").is_none());
     assert_eq!(library(&app), json!([]));
     assert_eq!(launches(&app), 1);
+}
+
+fn launch_backend(app: &mut Fixture) {
+    fs::write(app.path("dispatch.json"), r#"{"hosts":{}}"#).unwrap();
+    let companion = app.path("dispatch");
+    let edit = app.path("weight-edit");
+    let tune = app.path("weight-tune");
+    for (path, jobs) in [
+        (
+            &edit,
+            json!(["weight_inspect", "weight_propose", "weight_apply"]),
+        ),
+        (&tune, json!(["weight_tune"])),
+    ] {
+        let receipt = json!({"schema":"brewery.weight-runtime.v1","jobs":jobs,
+            "formats":["hf","safetensors","gguf"],"visual":true,"packed":true});
+        fs::write(path, format!("#!/bin/sh\nprintf '%s\\n' '{receipt}'\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    app.launch_with(&[
+        ("BREWERY_HF_WORKER", companion.clone()),
+        ("BREWERY_HF_ENGINE", companion.clone()),
+        ("BREWERY_HF_HFR", companion.clone()),
+        ("BREWERY_HF_WEIGHT_EDIT", edit),
+        ("BREWERY_HF_WEIGHT_TUNE", tune),
+        ("BREWERY_HF_DISPATCH", companion),
+    ]);
+}
+
+#[test]
+fn a_removed_calibration_batch_frees_its_place_under_the_limit() {
+    let mut app = Fixture::new();
+    launch_backend(&mut app);
+    let batch = |n: usize| json!({"name":format!("b{n}"),"activations":[[n]],"targets":[[1]]});
+    let route = "/api/models/weight-calibration";
+    let first = app.json("POST", route, Some(batch(0)), 201);
+    for n in 1..128 {
+        app.json("POST", route, Some(batch(n)), 201);
+    }
+    app.json("POST", route, Some(batch(128)), 409);
+    let (status, _) = app.request("DELETE", &format!("/api/models/{}", id(&first)), None, "");
+    assert_eq!(status, 204);
+    app.json("POST", route, Some(batch(128)), 201);
 }
