@@ -937,8 +937,7 @@ fn prepare_job(app: &App, store: &Store, request: NewJob) -> Result<(Job, Envelo
                 scratch_pins.insert(model.path.clone(), pin.to_owned());
                 model
             } else if offline && request.input_ids.len() == 1 {
-                let pin = request.options["model_sha256"]
-                    .as_str()
+                let pin = request.options.get("model_sha256").and_then(Value::as_str)
                     .ok_or_else(|| ApiError::bad("expected an indexed scratch SHA-256"))?;
                 let (model, editor) = crate::scratch::indexed::gguf_source(store, id, pin)?;
                 scratch_pins.insert(model.path.clone(), pin.to_owned());

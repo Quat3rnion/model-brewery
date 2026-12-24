@@ -238,8 +238,8 @@ pub fn check_source_receipt(job: &Job, result: &Value) -> Result<(), &'static st
         }
         let valid = match report["mode"].as_str() {
             Some("inventory") => {
-                let offset = job.options["offset"].as_u64().unwrap_or_default();
-                let limit = job.options["limit"].as_u64().unwrap_or_default();
+                let offset = job.options.get("offset").and_then(Value::as_u64).unwrap_or_default();
+                let limit = job.options.get("limit").and_then(Value::as_u64).unwrap_or_default();
                 report["offset"] == offset
                     && report["total"].as_u64().is_some_and(|total| {
                         report["tensors"].as_array().is_some_and(|page| {
@@ -254,8 +254,10 @@ pub fn check_source_receipt(job: &Job, result: &Value) -> Result<(), &'static st
                     })
             }
             Some("tile") => {
-                let shape = job.options["shape"]
-                    .as_array()
+                let shape = job
+                    .options
+                    .get("shape")
+                    .and_then(Value::as_array)
                     .map_or(&[][..], Vec::as_slice);
                 let rows = shape
                     .iter()
@@ -264,9 +266,9 @@ pub fn check_source_receipt(job: &Job, result: &Value) -> Result<(), &'static st
                     .and_then(Value::as_u64)
                     .unwrap_or(1);
                 let cols = shape.last().and_then(Value::as_u64).unwrap_or_default();
-                report["tensor"] == job.options["tensor"]
-                    && report["origin"] == job.options["origin"]
-                    && report["tile_shape"] == job.options["shape"]
+                report.get("tensor") == job.options.get("tensor")
+                    && report.get("origin") == job.options.get("origin")
+                    && report.get("tile_shape") == job.options.get("shape")
                     && report["values"].as_array().is_some_and(|grid| {
                         grid.len() as u64 == rows
                             && grid.iter().all(|row| {

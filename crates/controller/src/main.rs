@@ -50,7 +50,7 @@ use std::{
     env, fs,
     net::SocketAddr,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Duration,
 };
 use store::Store;
@@ -59,7 +59,7 @@ use tokio::net::TcpListener;
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
 struct App {
-    store: Mutex<Store>,
+    store: store::StoreLock,
     hosts: Vec<Host>,
     configured_offline_hosts: BTreeSet<String>,
     qsa_managed_hosts: BTreeMap<String, String>,
@@ -216,7 +216,7 @@ async fn main() -> Result<(), Error> {
             .await?;
     }
     let app = Arc::new(App {
-        store: Mutex::new(store),
+        store: store::StoreLock::new(store),
         hosts,
         configured_offline_hosts,
         qsa_managed_hosts,

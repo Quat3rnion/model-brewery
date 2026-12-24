@@ -120,8 +120,9 @@ async fn report(app: &App, id: &str, q: Selection) -> Result<Value> {
                 Ok(if q.prompt == 0 && env.prompt.is_some() {
                     env.prompt
                 } else {
-                    env.options["prompts"]
-                        .get(q.prompt)
+                    env.options
+                        .get("prompts")
+                        .and_then(|prompts| prompts.get(q.prompt))
                         .and_then(Value::as_str)
                         .map(str::to_owned)
                 })

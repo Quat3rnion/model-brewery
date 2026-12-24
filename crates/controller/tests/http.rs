@@ -1678,3 +1678,17 @@ fn conversion_auto_falls_back_to_serial_on_a_single_source_without_pool() {
         job["progress"] == "worker progress" && job["host"] == "alpha"
     });
 }
+
+#[test]
+fn a_job_with_an_unknown_input_and_an_evaluation_set_is_rejected() {
+    let mut app = Fixture::new();
+    app.launch();
+    app.json(
+        "POST",
+        "/api/jobs",
+        Some(json!({"kind":"evaluate","input_ids":["no-such-model"],
+            "options":{"evaluation_set":"x"}})),
+        400,
+    );
+    app.json("GET", "/api/state", None, 200);
+}

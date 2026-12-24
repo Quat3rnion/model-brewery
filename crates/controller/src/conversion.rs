@@ -485,8 +485,7 @@ impl Conversion {
                 job.remote_editor = Some(editor);
                 envelope.scratch_pins.insert(
                     envelope.inputs[0].path.clone(),
-                    self.options["scratch_sha256"]
-                        .as_str()
+                    self.options.get("scratch_sha256").and_then(Value::as_str)
                         .ok_or("missing scratch pin")?
                         .into(),
                 );
@@ -583,7 +582,9 @@ impl Conversion {
             .and_then(Value::as_str)
             .ok_or("stored GGUF preset missing")?;
         let overrides: BTreeMap<String, String> =
-            serde_json::from_value(inspect.options["tensor_types"].clone())
+            serde_json::from_value(
+                inspect.options.get("tensor_types").cloned().unwrap_or_default(),
+            )
                 .map_err(|_| "invalid stored GGUF overrides")?;
         let selection = if let Some(profile) = profile {
             let selection = profile.gguf().ok_or("stored GGUF profile missing")?;

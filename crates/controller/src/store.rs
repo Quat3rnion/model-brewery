@@ -10,7 +10,9 @@ use serde_json::{Value, json};
 use std::{
     fs::{File, OpenOptions},
     os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _},
+    convert::Infallible,
     path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard},
 };
 
 pub(crate) mod agent;
@@ -26,6 +28,24 @@ pub struct Store {
     conn: Connection,
     _lock: File,
     scratch: PathBuf,
+}
+
+/// The controller's one store. A handler that panics while it holds the lock
+/// must not stop dispatch: SQLite rolls the open transaction back while the
+/// panic unwinds, so the next caller can use the connection.
+pub struct StoreLock(Mutex<Store>);
+
+impl StoreLock {
+    pub fn new(store: Store) -> Self {
+        Self(Mutex::new(store))
+    }
+
+    pub fn lock(&self) -> std::result::Result<MutexGuard<'_, Store>, Infallible> {
+        Ok(self.0.lock().unwrap_or_else(|poisoned| {
+            self.0.clear_poison();
+            poisoned.into_inner()
+        }))
+    }
 }
 
 pub enum PromptDeletion {
@@ -745,7 +765,7 @@ impl Store {
                 "{:x}",
                 Sha256::digest(serde_json::to_vec(plan).map_err(|_| "invalid native HGN plan")?)
             );
-            let policy = &inspect.options["layer_recipe"];
+            let policy = inspect.options.get("layer_recipe").unwrap_or(&Value::Null);
             let inputs = result["inputs"]
                 .as_array()
                 .ok_or("missing native HGN input receipts")?;
@@ -1753,6 +1773,20 @@ fn save_conversion(tx: &Transaction<'_>, row: &Conversion) -> Result<()> {
 mod runtime_evidence_tests {
     use super::*;
 
+    #[test]
+    fn a_panic_under_the_store_lock_does_not_poison_the_store() {
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let store = super::StoreLock::new(Store::open(dir.path()).unwrap());
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = store.lock().unwrap();
+            panic!("handler bug");
+        }));
+        assert!(store.lock().unwrap().models().unwrap().is_empty());
+        assert!(!store.0.is_poisoned());
+    }
     #[test]
     fn indexed_gguf_runtime_evidence_requires_exact_output_identity() {
         let dir = tempfile::Builder::new()

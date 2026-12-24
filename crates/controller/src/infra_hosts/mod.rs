@@ -533,7 +533,7 @@ mod tests {
             hf_probes: Default::default(),
         };
         let app = Arc::new(App {
-            store: Mutex::new(store),
+            store: crate::store::StoreLock::new(store),
             hosts: vec![],
             configured_offline_hosts: Default::default(),
             qsa_managed_hosts: Default::default(),
