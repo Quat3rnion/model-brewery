@@ -156,6 +156,15 @@ fn run(job: Job) -> Result<Value> {
                 .as_ref()
                 .map(|r| r.score(&test, synthetic_fixture, &progress, "baseline_scoring"))
                 .transpose()?;
+            // Keep the endpoint reference even if the candidate fails later.
+            let baseline_artifact = if baseline_source.is_some() {
+                reference
+                    .as_ref()
+                    .map(|r| artifact("gsm8k-baseline", r, &progress))
+                    .transpose()?
+            } else {
+                None
+            };
             let run = if let Some(bundle) = bundle.as_ref() {
                 let prompts: Vec<_> = test.iter().map(|q| q.prompt.clone()).collect();
                 let (identity, texts) = generate_bundle(
@@ -193,14 +202,6 @@ fn run(job: Job) -> Result<Value> {
             let comparison = reference_score
                 .as_ref()
                 .map(|reference| gsm8k::compare(&scored, reference));
-            let baseline_artifact = if baseline_source.is_some() {
-                reference
-                    .as_ref()
-                    .map(|r| artifact("gsm8k-baseline", r, &progress))
-                    .transpose()?
-            } else {
-                None
-            };
             let artifact = artifact("gsm8k-evaluation", &run, &progress)?;
             Ok(
                 json!({"kind":"evaluate","dataset":dataset,"protocol_id":PROTOCOL,"score":scored.0,

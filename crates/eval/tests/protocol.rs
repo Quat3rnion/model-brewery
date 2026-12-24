@@ -368,3 +368,103 @@ fn local_endpoint_fixture_checks_every_protocol_request_and_fails_on_identity_dr
         }
     }
 }
+
+#[test]
+fn two_degenerate_runs_are_not_within_two_points() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("none.json");
+    std::fs::write(&path, fixture(1319, 1319).to_string().replace("-999999", "no answer")).unwrap();
+    let out = job(
+        dir.path(),
+        json!({"kind":"evaluate","inputs":[{"kind":"gsm8k-predictions","path":path},
+            {"kind":"gsm8k-predictions","path":path}],"options":{"synthetic_fixture":true}}),
+    );
+    assert!(out.status.success(), "{out:?}");
+    let out: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out["comparison"]["delta_correct"], 0);
+    assert_eq!(out["comparison"]["within_two_percentage_points"], false);
+    assert!(out["comparison"]["degenerate"].as_str().unwrap().contains("unparsed"));
+}
+
+/// Serve `rows` completions; the given connection numbers fail first.
+fn flaky_endpoint(listener: TcpListener, rows: usize, dropped: usize, unavailable: usize) {
+    let mut served = 0;
+    listener.set_nonblocking(true).unwrap();
+    for connection in 0.. {
+        if served == rows {
+            return;
+        }
+        // A client that gave up must fail the test, not hang it.
+        let idle = std::time::Instant::now();
+        let mut conn = loop {
+            match listener.accept() {
+                Ok((conn, _)) => break conn,
+                Err(_) if idle.elapsed() < Duration::from_secs(20) => {
+                    std::thread::sleep(Duration::from_millis(1))
+                }
+                Err(_) => return,
+            }
+        };
+        conn.set_nonblocking(false).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut message = BufReader::new(&mut conn);
+        let mut len = 0;
+        loop {
+            let mut line = String::new();
+            message.read_line(&mut line).unwrap();
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                len = value.trim().parse().unwrap();
+            }
+        }
+        message.read_exact(&mut vec![0; len]).unwrap();
+        if connection == dropped {
+            continue;
+        }
+        if connection == unavailable {
+            write!(conn, "HTTP/1.1 503 Busy\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+            continue;
+        }
+        let reply = json!({"model":"m","choices":[{"text":"#### 1","finish_reason":"stop"}]})
+            .to_string();
+        write!(conn, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\nX-Brewery-Source-Sha256: {SOURCE}\r\nX-Brewery-Runtime-Id: r\r\n\r\n{reply}", reply.len()).unwrap();
+        served += 1;
+    }
+}
+
+#[test]
+fn transient_endpoint_failures_are_retried_and_the_reference_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1/completions", listener.local_addr().unwrap());
+    let config = dir.path().join("endpoint.json");
+    std::fs::write(
+        &config,
+        json!({"flaky":{"url":url,"model":"m","source_sha256":SOURCE,"runtime_id":"r",
+            "synthetic":true,"timeout_seconds":600}})
+        .to_string(),
+    )
+    .unwrap();
+    let server = std::thread::spawn(move || flaky_endpoint(listener, 1319, 1, 3));
+    // The candidate fails after the reference is scored.
+    let candidate = dir.path().join("candidate.json");
+    std::fs::write(&candidate, "not predictions").unwrap();
+    let out = configured_job(
+        dir.path(),
+        json!({"kind":"evaluate","inputs":[{"kind":"gsm8k-predictions","path":candidate}],
+            "options":{"baseline_source":"flaky","synthetic_fixture":true}}),
+        Some(&config),
+    );
+    server.join().unwrap();
+    assert!(!out.status.success());
+    assert!(std::fs::read_dir(dir.path()).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("gsm8k-baseline")
+    }));
+}

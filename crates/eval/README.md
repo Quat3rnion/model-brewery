@@ -76,7 +76,9 @@ With a reference, `comparison` reports `changed_answers`,
 Changed answer IDs are one-based. Two unparsed answers count as unchanged.
 The flag is true when
 `100 * (candidate_correct - reference_correct) >= -2 * total`. It is
-diagnostic for ordinary references, not a release verdict.
+diagnostic for ordinary references, not a release verdict. The flag is false,
+and `degenerate` gives the reason, when more than half of the answers of a run
+are unparsed or the reference accuracy is below 10 percent.
 
 Prediction artifacts use `brewery-gsm8k-predictions-v1` with
 `source_sha256`, `dataset_sha256`, `protocol_id`, `synthetic`, `provenance`,
@@ -198,6 +200,11 @@ The URL path must be exactly `/v1/completions`. The endpoint must return
 `X-Brewery-Runtime-Id` that match its configuration on every response.
 The response `model` must also match. These values identify the reference
 endpoint, not the candidate. The evaluator checks them on all 1,319 rows.
+
+A request that fails in transport, or with HTTP 429 or 5xx, is sent up to four
+times. An identity mismatch fails at once. Set `timeout_seconds` (1 to 3600,
+default 120) in an entry for a slow endpoint. An `evaluate` job writes the
+endpoint reference artifact before it runs the candidate.
 Use `https`, except for `http` on `127.0.0.1` or `[::1]`. The client follows
 no redirects and uses no proxy. Job data cannot set a URL. URLs and
 authorization values are not recorded.
