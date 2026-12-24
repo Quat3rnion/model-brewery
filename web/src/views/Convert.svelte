@@ -315,7 +315,7 @@
   <section class="panel" aria-labelledby="wf-h">
     <header>
       <h2 id="wf-h" tabindex="-1">Convert a checkpoint</h2>
-      <div class="fmt" role="radiogroup" aria-label="Conversion mode">
+      <div class="segmented" role="radiogroup" aria-label="Conversion mode">
         {#each MODES as item (item.id)}
           <label class:on={mode === item.id}>
             <input type="radio" name="convert-format" checked={mode === item.id} onchange={() => setMode(item.id)} aria-describedby="convert-mode-help" />
@@ -680,42 +680,6 @@
     border-radius: 50%;
     border: 1px solid currentColor;
     font-size: var(--fs-xs);
-  }
-  .fmt {
-    display: inline-flex;
-    flex-wrap: wrap;
-    padding: 2px;
-    border: 1px solid var(--line);
-    border-radius: var(--r-md);
-    background: var(--surface);
-  }
-  .fmt label {
-    position: relative;
-    display: inline-flex;
-    align-items: center;
-    min-height: 28px;
-    padding: 0 10px;
-    border-radius: var(--r-sm);
-    font-size: var(--fs-sm);
-    color: var(--text-2);
-    cursor: pointer;
-    white-space: nowrap;
-  }
-  .fmt label.on {
-    background: var(--accent);
-    color: var(--accent-text);
-    font-weight: 600;
-  }
-  .fmt input {
-    position: absolute;
-    inset: 0;
-    opacity: 0;
-    margin: 0;
-    cursor: pointer;
-  }
-  .fmt label:has(input:focus-visible) {
-    outline: 2px solid var(--focus);
-    outline-offset: 1px;
   }
   .manual > summary .t {
     font-weight: 500;
