@@ -9,6 +9,7 @@ import {
   matches,
   niceRanges,
   plan,
+  readIndex,
   readInventory,
   readTile,
   roleOf,
@@ -181,6 +182,16 @@ describe('job reuse', () => {
     const jobs = [j('a', 'failed', o, 3), j('b', 'succeeded', o, 1), j('c', 'running', o, 2), j('d', 'succeeded', { ...o, origin: [0, 32] }, 4)];
     expect(findRead(jobs, 'm', o)?.id).toBe('b');
     expect(findRead(jobs, 'other', o)).toBeNull();
+  });
+  it('an index gives the same answers for every request', () => {
+    const o = { mode: 'tile', tensor: 't', origin: [0, 0], shape: [2, 2], source_sha256: SHA };
+    const jobs = [j('a', 'failed', o, 3), j('b', 'succeeded', o, 1), j('c', 'running', { ...o, origin: [0, 32] }, 2), j('d', 'succeeded', { ...o, packed: true }, 4)];
+    const find = readIndex(jobs, 'm');
+    for (const options of [o, Object.fromEntries(Object.entries(o).reverse()), { ...o, origin: [0, 32] }, { ...o, packed: true }, { ...o, tensor: 'x' }]) {
+      expect(find(options)).toBe(findRead(jobs, 'm', options));
+    }
+    expect(find(o)?.id).toBe('b');
+    expect(readIndex(jobs, 'other')(o)).toBeNull();
   });
 });
 

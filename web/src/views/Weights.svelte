@@ -20,7 +20,7 @@
   import { fieldError, visibleBlockers, type Blocker } from '../lib/blockers';
   import { WEIGHT_SOURCES, isSafeSource, formatTime, hostName, isActive, isTerminal, kindTitle, modelLabel, newestFirst, shortHash } from '../lib/format';
   import { canInspectVisually, weightAccess, weightCapability, weightFormat } from '../lib/weight-access';
-  import { addDraftEdits, editKey, type DraftEdit } from '../lib/weight-draft';
+  import { addDraftEdits, editKey, requestedEdit, restoreDraftEdits, type DraftEdit } from '../lib/weight-draft';
   import { captureResultFocus, focusAfterRemoval } from '../lib/focus';
   import { unsavedChanges } from '../lib/unsaved-changes.svelte';
   import {
@@ -50,6 +50,7 @@
     type EditRow,
     type Op,
   } from '../lib/weights';
+  import { keyed } from '../lib/keyed.svelte';
   import { JobReader } from '../lib/job-reader.svelte';
   import LoadError from '../components/LoadError.svelte';
   import type { JobSummary, Model } from '../lib/types';
@@ -171,7 +172,7 @@
   ]);
   const proposeRequest = $derived.by(() => {
     if (!source) return null;
-    const request = proposeJob(source.id, source.host, draft);
+    const request = proposeJob(source.id, source.host, draft.map(requestedEdit));
     if (draftPin) request.options = { ...request.options, source_sha256: draftPin, ...(draftPacked ? { packed: true } : {}) };
     return request;
   });
@@ -181,6 +182,8 @@
     const submitted = draft;
     const job = await proposeSub.submit(proposeRequest, event);
     if (job && !proposeSub.replayed && visit.canPresent()) {
+      sent = { id: job.id, edits: submitted };
+      restored = '';
       for (const edit of submitted) {
         const key = editKey(edit);
         if (pending.get(key) === edit) pending.delete(key);
@@ -188,6 +191,17 @@
       openReview(job.id);
     }
   }
+  // The edits stay here until the proposal job ends well. A failed job gives them back.
+  let sent = $state.raw<{ id: string; edits: DraftEdit[] } | null>(null);
+  let restored = $state('');
+  keyed(() => (sent && jobs.find((j) => j.id === sent?.id)?.state) ?? '', (state) => {
+    if (!sent || !isTerminal(state)) return;
+    const { edits } = sent;
+    sent = null;
+    if (state === 'succeeded') return;
+    const n = restoreDraftEdits(pending, edits);
+    restored = `The proposal job did not succeed. ${n} of ${edits.length} ${edits.length === 1 ? 'edit is' : 'edits are'} back in this draft.`;
+  });
   function openReview(id: string) {
     const visit = route.capture();
     reviewId = id;
@@ -344,6 +358,8 @@
     bulkText = '';
     bulkError = null;
     textError = null;
+    sent = null;
+    restored = '';
     autoEntry = 'visual';
     mode = 'manual';
     inspectTensor = '';
@@ -563,6 +579,7 @@
                 }}>Discard all</button>
               {/if}
             </div>
+            {#if restored && draft.length}<p class="note warn small" role="status">{restored}</p>{/if}
             {#if draft.length}
               <div class="table-wrap">
                 <table class="data stackable">
@@ -574,7 +591,7 @@
                         <td class="mono xs break" data-label="Tensor">{edit.tensor}</td>
                         <td class="mono num" data-label="Coordinate">{coord(edit.index)}</td>
                         <td class="mono num" data-label="Stored">{edit.observed ? exact(edit.observed.before) : 'Not read'}</td>
-                        <td class="mono num" data-label="Edit">{edit.op === 'set' ? 'Set to' : 'Add'} {exact(edit.value)}</td>
+                        <td class="mono num" data-label="Edit">{edit.op === 'set' ? 'Set to' : 'Add'} {exact(edit.requested ?? edit.value)}{#if edit.requested !== undefined}<span class="xs muted stored">Stored as {exact(edit.value)}</span>{/if}</td>
                         <td><button type="button" class="btn ghost small" disabled={proposeSub.busy} aria-label="Remove edit for {edit.tensor} at {coord(edit.index)}" onclick={() => {
                           void focusAfterRemoval(() => { pending.delete(editKey(edit)); }, () => document.getElementById('w-draft-h'));
                         }}>Remove</button></td>
@@ -743,6 +760,9 @@
   .kv dd {
     margin: 0;
     min-width: 0;
+  }
+  .stored {
+    display: block;
   }
   .kv .format {
     padding-block: var(--s-1);
