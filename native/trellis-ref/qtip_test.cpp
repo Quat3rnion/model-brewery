@@ -9,6 +9,7 @@
 
 #ifdef QTIP_GPU
 #include "trellis_gpu.h"
+#include "../gpu_test_buffer.h"
 #if defined(__HIPCC__)
 #define TR_RUNTIME(name) hip##name
 using DeviceProperties = hipDeviceProp_t;
@@ -88,21 +89,29 @@ template<typename T> struct Device {
 bool device_linear(Packed w, const float* x, float* y, trellis_ref::Stream stream) {
     Device<uint8_t> pack;
     Device<uint16_t> su, sv, lut;
-    Device<float> input, output, work;
+    Device<float> input;
     const size_t n = w.shape.in_features, m = w.shape.out_features;
+    gpu_test::Buffer output(m), work(n + m);
     if (!pack.init(w.trellis_bytes, w.trellis) || !su.init(n, w.su) || !sv.init(m, w.sv) ||
-        !lut.init(w.tlut_elements, w.tlut) || !input.init(n, x) ||
-        !output.init(m) || !work.init(n + m)) return false;
+        !lut.init(w.tlut_elements, w.tlut) || !input.init(n, x)) return false;
     w.trellis = pack.ptr; w.su = su.ptr; w.sv = sv.ptr; w.tlut = lut.ptr;
-    if (linear_gpu(w, input.ptr, output.ptr, work.ptr, n + m - 1, stream) != Status::invalid)
+    output.poison(stream);
+    work.poison(stream);
+    if (linear_gpu(w, input.ptr, output.data(), work.data(), n + m - 1, stream) != Status::invalid)
         return false;
-    if (linear_gpu(w, input.ptr, output.ptr, work.ptr, n + m, stream) != Status::ok) {
+    if (!ok(TR_RUNTIME(StreamSynchronize)(stream), "reject short workspace")) return false;
+    output.verify(true);
+    work.verify(true);
+    output.poison(stream);
+    work.poison(stream);
+    if (linear_gpu(w, input.ptr, output.data(), work.data(), n + m, stream) != Status::ok) {
         std::fputs("GPU launch failed\n", stderr);
         return false;
     }
-    return ok(TR_RUNTIME(StreamSynchronize)(stream), "execute") &&
-           ok(TR_RUNTIME(Memcpy)(y, output.ptr, m * sizeof(float),
-                                 TR_RUNTIME(MemcpyDeviceToHost)), "download");
+    if (!ok(TR_RUNTIME(StreamSynchronize)(stream), "execute")) return false;
+    output.verify(false, y);
+    work.verify(false);
+    return true;
 }
 
 struct TestStream {

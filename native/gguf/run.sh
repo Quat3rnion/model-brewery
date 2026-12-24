@@ -24,8 +24,11 @@ jq -e '
             (.type_id | type == "number") and (.block_size > 0) and (.block_bytes > 0) and
             (.requires_imatrix | type == "boolean") and
             ((.encoder_family // "stock") | IN("stock", "rocmfpx"))))
-' "$catalog" >/dev/null
-rows=$(jq -er --arg family "$family" '
+' "$catalog" >/dev/null || {
+    echo "invalid GGUF catalog: expected schema 1 and 32 distinct, valid tensor types" >&2
+    exit 1
+}
+rows=$(jq -r --arg family "$family" '
     .tensor_types[] | select(
         if $family == "stock" then (.encoder_family // "stock") == "stock"
         else .rocmfpx_supported != false end) |
@@ -37,7 +40,12 @@ if [[ $family == rocmfpx ]]; then
     revision_key=rocmfpx_encoder_revision
     expected_count=31
 fi
-[[ $(wc -l <<< "$rows") == "$expected_count" ]]
+actual_count=0
+if [[ -n $rows ]]; then actual_count=$(wc -l <<< "$rows"); fi
+if [[ $actual_count != "$expected_count" ]]; then
+    echo "$family: expected $expected_count tensor types, got $actual_count" >&2
+    exit 1
+fi
 expected_pin=$(jq -er --arg key "$revision_key" '.[$key]' "$catalog")
 bin=".build/$family-$backend"
 missing=''
