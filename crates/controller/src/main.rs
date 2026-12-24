@@ -90,15 +90,30 @@ struct App {
     activation: release_activation::Activation,
 }
 
+/// Run blocking store or file work without holding up the async worker: Tokio
+/// moves the other tasks of this thread elsewhere first.
+pub(crate) fn blocking<T>(work: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current().map(|handle| handle.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
+        _ => work(),
+    }
+}
+
 impl App {
+    /// `work` off the async worker, under the one writer lock.
+    fn with_store<T>(&self, work: impl FnOnce(&mut Store) -> T) -> T {
+        blocking(|| work(&mut self.store.lock().expect("store lock")))
+    }
+
+    /// `work` off the async worker, on the read-only connection.
+    fn read_store<T>(&self, work: impl FnOnce(&Store) -> T) -> T {
+        blocking(|| work(&self.store.read()))
+    }
+
     /// Report a change of one worker, or of several (`*`), on the state feed.
     fn hosts_changed(&self, host: &str) {
-        if let Err(error) = self
-            .store
-            .lock()
-            .expect("store lock")
-            .record_hosts_changed(host)
-        {
+        if let Err(error) = self.with_store(|store| store.record_hosts_changed(host)) {
             eprintln!("Could not record a worker change: {error}");
         }
     }
@@ -242,7 +257,7 @@ async fn main() -> Result<(), Error> {
     }
     let dispatcher = Arc::new(dispatcher);
     let app = Arc::new(App {
-        store: store::StoreLock::new(store),
+        store: store::StoreLock::new(store)?,
         hosts: RwLock::new(hosts),
         configured_offline_hosts,
         qsa_managed_hosts: Default::default(),
@@ -302,16 +317,19 @@ async fn main() -> Result<(), Error> {
     let addr = listener.local_addr()?;
     let router = web::router(app.clone(), addr, dist);
     println!("brewery listening on http://{addr}");
+    // The dispatcher is its own task: its blocking store work must not hold up
+    // the accept loop.
+    let dispatch = tokio::spawn(async move {
+        // Queued work is checked against probed hosts, so dispatch waits.
+        if !probed {
+            probes.await??;
+        }
+        dispatch::run(app, dispatcher).await
+    });
     // A persistence/queue failure must be visible, not an HTTP server that silently stops dispatching.
     tokio::select! {
         result = axum::serve(listener, router) => result?,
-        // Queued work is checked against probed hosts, so dispatch waits.
-        result = async {
-            if !probed {
-                probes.await??;
-            }
-            dispatch::run(app, dispatcher).await
-        } => result?,
+        result = dispatch => result??,
     }
     Ok(())
 }
@@ -340,7 +358,7 @@ async fn startup_probes(
     }
     // A client can hold a cursor from before a restart, or from a listener
     // that did not wait for slow probes.
-    let followed = app.store.lock().expect("store lock").feed_cursor()? > 0;
+    let followed = app.read_store(|store| store.feed_cursor())? > 0;
     if followed || started.elapsed() >= PROBE_GRACE {
         app.hosts_changed("*");
     }

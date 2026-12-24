@@ -36,6 +36,10 @@ impl Rig {
     }
 
     fn start(&mut self) {
+        self.start_with(&[]);
+    }
+
+    fn start_with(&mut self, env: &[(&str, &str)]) {
         self.stop();
         let log = self.root.path().join("start.log");
         let child = Command::new(env!("CARGO_BIN_EXE_brewery"))
@@ -47,6 +51,7 @@ impl Rig {
             )
             .env("BREWERY_DISPATCH", self.root.path().join("dispatcher"))
             .env("BREWERY_POLL_MS", "25")
+            .envs(env.iter().copied())
             .stdout(Stdio::from(fs::File::create(&log).unwrap()))
             .spawn()
             .unwrap();
@@ -490,6 +495,32 @@ fn idle_subscription_emits_a_comment_heartbeat() {
     assert!(heartbeat.comment);
     assert!(heartbeat.id.is_none());
     assert!(heartbeat.event.is_none());
+}
+
+#[test]
+fn a_slow_write_does_not_stop_heartbeats_or_reads() {
+    let mut app = Rig::new();
+    // One async worker: a blocking call on it would stop the whole server.
+    app.start_with(&[("TOKIO_WORKER_THREADS", "1")]);
+    let started = Instant::now();
+    let mut stream = app.request("GET", "/api/events", "", None);
+    let db = rusqlite::Connection::open(app.root.path().join("state/controller.db")).unwrap();
+    thread::sleep(Duration::from_secs(13));
+    // Another writer holds the database, so the next write waits inside SQLite
+    // while it holds the store lock.
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    thread::scope(|scope| {
+        let write = scope.spawn(|| (app.prompt(), Instant::now()));
+        thread::sleep(Duration::from_millis(100));
+        app.json("GET", "/api/state", None, 200);
+        let heartbeat = stream.frame().unwrap();
+        assert!(heartbeat.comment);
+        let beat = Instant::now();
+        assert!(!write.is_finished(), "{:?}", started.elapsed());
+        db.execute_batch("ROLLBACK").unwrap();
+        let (_, written) = write.join().unwrap();
+        assert!(beat < written);
+    });
 }
 
 #[test]

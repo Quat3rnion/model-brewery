@@ -21,8 +21,11 @@ use std::{collections::BTreeMap, sync::Arc};
 /// The worker capabilities of the snapshot, without the job, model and prompt
 /// lists. Those grow with use, so this route does not read them.
 pub(crate) async fn capabilities(State(app): State<Arc<App>>) -> Result<Json<Value>, ApiError> {
-    let store = app.store.lock().map_err(ApiError::storage)?;
-    let mut hosts = app.effective_hosts().map_err(ApiError::storage)?;
+    // The cursor first, as for the state snapshot.
+    let event_cursor = app
+        .read_store(|store| store.feed_cursor())
+        .map_err(ApiError::storage)?;
+    let mut hosts = crate::blocking(|| app.effective_hosts()).map_err(ApiError::storage)?;
     for host in &mut hosts {
         host.refresh_capability_reasons();
     }
@@ -39,7 +42,7 @@ pub(crate) async fn capabilities(State(app): State<Arc<App>>) -> Result<Json<Val
     Ok(Json(json!({
         "hosts": hosts,
         "capabilities": capabilities,
-        "event_cursor": store.feed_cursor().map_err(ApiError::storage)?,
+        "event_cursor": event_cursor,
     })))
 }
 

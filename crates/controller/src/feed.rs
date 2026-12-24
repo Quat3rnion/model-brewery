@@ -183,10 +183,10 @@ pub fn subscribe(
                     change,
                 );
             }
-            let batch = match state.app.store.lock() {
-                Ok(store) => store.feed_batch(state.after).map_err(io::Error::other),
-                Err(_) => Err(io::Error::other("controller store lock poisoned")),
-            };
+            let batch = state
+                .app
+                .read_store(|store| store.feed_batch(state.after))
+                .map_err(io::Error::other);
             match batch {
                 Ok(Batch::Changes(changes)) if changes.is_empty() => sleep(POLL).await,
                 Ok(Batch::Changes(changes)) => state.pending = changes.into_iter(),

@@ -208,6 +208,16 @@ impl Drop for ProcessGroup {
 }
 
 pub(crate) fn private_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    // Each commit writes the files of all installed hosts, often while the
+    // store lock is held. An unchanged private file needs no new fsyncs.
+    if fs::symlink_metadata(path).is_ok_and(|meta| {
+        meta.is_file()
+            && meta.mode() & 0o7777 == 0o600
+            && meta.len() == bytes.len() as u64
+    }) && fs::read(path).is_ok_and(|old| old == bytes)
+    {
+        return Ok(());
+    }
     let scratch = path.with_file_name(format!(".write-{}", uuid::Uuid::new_v4()));
     let mut file = OpenOptions::new()
         .create_new(true)
@@ -263,4 +273,24 @@ pub(super) fn ssh_config(
     private_write(&known, format!("{} {key}\n", row.id).as_bytes())?;
     private_write(&file, config.as_bytes())?;
     Ok(file)
+}
+
+#[cfg(test)]
+mod write_tests {
+    use super::*;
+
+    #[test]
+    fn an_unchanged_private_file_is_not_written_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        private_write(&path, b"one").unwrap();
+        let first = fs::metadata(&path).unwrap().ino();
+        // The second name keeps the inode number from being used again.
+        fs::hard_link(&path, dir.path().join("first")).unwrap();
+        private_write(&path, b"one").unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().ino(), first);
+        private_write(&path, b"two").unwrap();
+        assert_ne!(fs::metadata(&path).unwrap().ino(), first);
+        assert_eq!(fs::read(&path).unwrap(), b"two");
+    }
 }

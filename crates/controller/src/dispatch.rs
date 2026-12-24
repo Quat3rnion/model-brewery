@@ -1,5 +1,5 @@
 use crate::{
-    App, Error, backend_hf,
+    App, Error, backend_hf, blocking,
     domain::{
         Envelope, GGUF_QUALITY_READY, Host, INDEXED_GGUF_GENERATE, INDEXED_GGUF_QUALITY_READY,
         INDEXED_HF_GENERATE, Job, ProgressDetail, State, candidates,
@@ -803,8 +803,7 @@ pub(crate) async fn read_limited(
 pub async fn run(app: Arc<App>, dispatch: Arc<Dispatcher>) -> Result<(), Error> {
     let mut jobs = JoinSet::new();
     let mut searches = JoinSet::new();
-    let recovered = {
-        let mut store = app.store.lock().expect("store lock");
+    let recovered = app.with_store(|store| -> Result<_, Error> {
         let mut running = store.by_state(State::Running)?;
         for job in &mut running {
             if job.kind == brewery_worker::ablation_search::JOB {
@@ -816,7 +815,13 @@ pub async fn run(app: Arc<App>, dispatch: Arc<Dispatcher>) -> Result<(), Error> 
                     .as_ref()
                     .and_then(|lane| lane.config_for(&job.kind))
                     .is_none())
-                || (job.local_edit && dispatch.local_edit.get(&job.host).is_none())
+                || (job.local_edit
+                    && !dispatch.local_edit.get(&job.host).is_some_and(|lane| {
+                        // Without its grant config the job cannot have started.
+                        job.scratch_job
+                            || job.directory_revision.is_none()
+                            || lane.job_config(&job.id).is_file()
+                    }))
             {
                 job.state = if job.cancel_requested {
                     State::Cancelled
@@ -837,8 +842,8 @@ pub async fn run(app: Arc<App>, dispatch: Arc<Dispatcher>) -> Result<(), Error> 
         running.retain(|job| {
             job.state == State::Running && job.kind != brewery_worker::ablation_search::JOB
         });
-        running
-    };
+        Ok(running)
+    })?;
     for job in recovered {
         let (app, dispatch) = (app.clone(), dispatch.clone());
         jobs.spawn(async move { run_job(&app, &dispatch, job, true).await });
@@ -851,12 +856,12 @@ pub async fn run(app: Arc<App>, dispatch: Arc<Dispatcher>) -> Result<(), Error> 
             app.hosts_changed("*");
         }
         if searches.is_empty()
-            && let Some(job) = crate::scratch::ablation_search::allocate(&app)?
+            && let Some(job) = blocking(|| crate::scratch::ablation_search::allocate(&app))?
         {
             let app = app.clone();
             searches.spawn(async move { crate::scratch::ablation_search::drive(app, job).await });
         }
-        for job in allocate(&app)? {
+        for job in blocking(|| allocate(&app))? {
             let (app, dispatch) = (app.clone(), dispatch.clone());
             jobs.spawn(async move { run_job(&app, &dispatch, job, false).await });
         }
@@ -908,7 +913,39 @@ fn resumed(hosts: &[Host]) -> Vec<Host> {
     hosts
 }
 
+/// The source grants that a new local edit must find in its own config.
+type Snapshot = (String, Vec<brewery_worker::source_grants::SourceGrant>);
+
 fn allocate(app: &App) -> Result<Vec<Job>, Error> {
+    let (mut launch, snapshots) = allocate_locked(app)?;
+    // The config files need fsyncs, so write them without the store lock. The
+    // job is already `running`, and nothing launches it before this returns.
+    for (id, grants) in snapshots {
+        let Some(index) = launch.iter().position(|job| job.id == id) else {
+            continue;
+        };
+        let job = &launch[index];
+        let written = app.local_edit.get(&job.host).is_some_and(|lane| {
+            lane.snapshot(&job.host, &job.id, &grants, &app.local_edit.protected)
+                .is_ok()
+        });
+        if !written {
+            let job = launch.remove(index);
+            update(
+                app,
+                &job,
+                State::Failed,
+                "Cannot pin model directory access for this job",
+                None,
+                None,
+            )?;
+        }
+    }
+    Ok(launch)
+}
+
+fn allocate_locked(app: &App) -> Result<(Vec<Job>, Vec<Snapshot>), Error> {
+    let mut snapshots = Vec::new();
     let mut store = app.store.lock().expect("store lock");
     let hosts = app.effective_hosts()?;
     store.advance_conversions()?;
@@ -928,7 +965,7 @@ fn allocate(app: &App) -> Result<Vec<Job>, Error> {
                 .iter()
                 .any(|host| host.id == job.host && host.quantization_pool)
     }) {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), snapshots));
     }
     let mut launch = Vec::new();
     for mut job in store.by_state(State::Queued)? {
@@ -1030,6 +1067,7 @@ fn allocate(app: &App) -> Result<Vec<Job>, Error> {
             continue;
         };
         job.host = host.id.clone();
+        let mut grants = None;
         if job.local_edit && !job.scratch_job {
             let access = match app.editor_grants(&job, &envelope) {
                 Ok(access) => access,
@@ -1049,24 +1087,11 @@ fn allocate(app: &App) -> Result<Vec<Job>, Error> {
                 continue;
             };
             if access.revision.is_some() {
-                let Some(lane) = app.local_edit.get(&job.host) else {
+                if app.local_edit.get(&job.host).is_none() {
                     fail_queued(&mut store, &mut job, "Local editor is unavailable", "local editor unavailable")?;
                     continue;
-                };
-                if lane
-                    .snapshot(
-                        &job.host,
-                        &job.id,
-                        &access.grants,
-                        &app.local_edit.protected,
-                    )
-                    .is_err()
-                {
-                    job.state = State::Failed;
-                    job.progress = "Cannot pin model directory access for this job".into();
-                    store.update(&mut job, None)?;
-                    continue;
                 }
+                grants = Some(access.grants);
             }
         }
         job.pool_slot = pool_slot;
@@ -1083,12 +1108,15 @@ fn allocate(app: &App) -> Result<Vec<Job>, Error> {
         job.progress = "Dispatching to worker".into();
         store.update(&mut job, None)?;
         busy.entry(job.host.clone()).or_default().insert(slot);
+        if let Some(grants) = grants {
+            snapshots.push((job.id.clone(), grants));
+        }
         launch.push(job);
         if !pool_slot {
             break;
         }
     }
-    Ok(launch)
+    Ok((launch, snapshots))
 }
 
 async fn drive(
@@ -1097,14 +1125,14 @@ async fn drive(
     job: &Job,
     recovered: bool,
 ) -> Result<(), Error> {
-    let envelope = app.store.lock().expect("store lock").envelope(&job.id)?;
+    let envelope = app.with_store(|store| store.envelope(&job.id))?;
     if job.kind == brewery_worker::weight_spectra::JOB {
         let result = if recovered {
             Err("Controller interrupted the spectral job; submit a new job".into())
         } else {
             crate::spectra::run(app, &job, envelope).await
         };
-        let mut store = app.store.lock().expect("store lock");
+        return app.with_store(|store| -> Result<(), Error> {
         let mut current = store.job(&job.id)?.ok_or("active job disappeared")?;
         let report = match result {
             _ if current.cancel_requested => {
@@ -1126,7 +1154,8 @@ async fn drive(
         };
         current.has_result = report.is_some();
         store.update(&mut current, report)?;
-        return Ok(());
+        Ok(())
+        });
     }
     let action = match job.kind.as_str() {
         "transfer" => "transfer",
@@ -1143,10 +1172,7 @@ async fn drive(
     let mut next_sample = Instant::now();
     loop {
         let current = app
-            .store
-            .lock()
-            .expect("store lock")
-            .job(&job.id)?
+            .with_store(|store| store.job(&job.id))?
             .ok_or("active job disappeared")?;
         if launch && !current.cancel_requested && !interrupt {
             let mut hosts = app.effective_hosts_for_allocated()?;
@@ -1168,12 +1194,7 @@ async fn drive(
                 }
                 dispatch.describe_hf_probe(host, Some(generation));
             }
-            if app
-                .store
-                .lock()
-                .expect("store lock")
-                .is_conversion_stage(&job.id)?
-            {
+            if app.with_store(|store| store.is_conversion_stage(&job.id))? {
                 hosts = resumed(&hosts);
             }
             let allowed = candidates(&job, &envelope, &hosts)
@@ -1424,19 +1445,13 @@ fn record_sample(
 ) -> Result<(), Error> {
     let detail = raw.as_deref().and_then(ProgressDetail::from_worker);
     let progress = progress.map(|text| bounded(text, 2048));
-    app.store
-        .lock()
-        .expect("store lock")
-        .sample_progress(&job.id, progress.as_deref(), detail)
+    app.with_store(|store| store.sample_progress(&job.id, progress.as_deref(), detail))
 }
 
 async fn wait_for_cancel(app: &App, id: &str, poll: Duration) -> Result<(), Error> {
     loop {
         if app
-            .store
-            .lock()
-            .expect("store lock")
-            .job(id)?
+            .read_store(|store| store.job(id))?
             .is_some_and(|job| job.cancel_requested)
         {
             return Ok(());
@@ -1465,7 +1480,7 @@ fn update_prepared(
     result: Option<Value>,
     prepared: Option<crate::scratch::Prepared>,
 ) -> Result<(), Error> {
-    let mut store = app.store.lock().expect("store lock");
+    app.with_store(|store| {
     let mut current = store.job(&job.id)?.ok_or("active job disappeared")?;
     let progress = if state == State::Running && current.cancel_requested {
         "Cancellation requested; waiting for the worker"
@@ -1487,6 +1502,7 @@ fn update_prepared(
         store.update_prepared(&mut current, result, prepared)?;
     }
     Ok(())
+    })
 }
 
 fn bounded(s: &str, max: usize) -> String {
