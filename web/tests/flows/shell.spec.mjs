@@ -20,6 +20,7 @@ function history(controller, count = 60) {
   controller.respond('GET', '/api/state', () => ({ json: data }));
   for (const row of data.jobs) controller.respond('GET', `/api/jobs/${row.id}`, { json: row });
   return data;
+  return data;
 }
 
 test('Each section is in the window at each width, and the current one is marked', async ({ page, controller }, info) => {
@@ -100,14 +101,12 @@ test('Jobs filters by failure, host and text, and an empty result offers all job
 });
 
 test('Back returns to the filters, the scroll position and the job that was open', async ({ page, controller }) => {
-  history(controller);
+  const data = history(controller);
   await controller.open(page, 'queue');
   await page.getByRole('combobox', { name: 'Job kind' }).selectOption('verify');
   const link = page.locator('#queue-job-old-15');
   await link.scrollIntoViewIfNeeded();
-  // The click itself can scroll, so read the positions when it lands. Compare
-  // the link on the screen: rows get lower when the web font arrives, and the
-  // browser then moves the scroll position with them.
+  // The click itself can scroll, so read the positions when it lands.
   await link.evaluate((el) => el.addEventListener('click', () => {
     window.leftAt = { y: window.scrollY, top: el.getBoundingClientRect().top };
   }, { capture: true, once: true }));
@@ -118,7 +117,14 @@ test('Back returns to the filters, the scroll position and the job that was open
   expect(await page.evaluate(() => window.scrollY)).toBe(0);
   await expect(page).toHaveTitle(/Bundle verify old-15/);
   await expect(page.getByRole('link', { name: /All jobs/ })).toHaveAttribute('href', '#/queue?kind=verify');
+  // A job that arrives in the meantime moves the rows. The link stays in its place.
+  data.jobs.push(detail(job('new-one', 'verify', { state: 'succeeded', input_ids: ['gguf-a'], created_at: Date.now(), updated_at: Date.now(), finished_at: Date.now() })));
+  const read = page.waitForResponse(/\/api\/state$/);
+  await poll(page);
+  await (await read).finished();
+  await page.waitForTimeout(100);
   await page.goBack();
+  await expect(page.locator('#queue-job-new-one')).toBeVisible();
   await expect(link).toBeFocused();
   await expect(page.getByRole('combobox', { name: 'Job kind' })).toHaveValue('verify');
   expect(Math.abs(await link.evaluate(el => el.getBoundingClientRect().top) - before.top)).toBeLessThan(12);

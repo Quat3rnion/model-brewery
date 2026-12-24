@@ -66,7 +66,7 @@ class Route {
   jobId = $state<string | null>(null);
   #guards = new Set<() => boolean>();
   #activity = new RouteActivity();
-  #left = new Map<string, { y: number; link: string | null }>();
+  #left = new Map<string, { y: number; link: string | null; top: number }>();
 
   /** Scroll position and followed link of a history entry when the operator left it. Null on a first visit. */
   left(entry: string) { return this.#left.get(entry) ?? null; }
@@ -104,8 +104,10 @@ class Route {
     history.scrollRestoration = 'manual';
     const apply = () => {
       if (this.entry) {
-        const link = document.activeElement?.closest('main a[href]')?.getAttribute('href') ?? null;
-        this.#left.set(this.entry, { y: window.scrollY, link });
+        const link = document.activeElement?.closest('main a[href]');
+        this.#left.set(this.entry, {
+          y: window.scrollY, link: link?.getAttribute('href') ?? null, top: link?.getBoundingClientRect().top ?? 0,
+        });
       }
       this.#activity.visit();
       this.entry = setEntry(index, window.location.hash === '#/admin' ? '#/settings/infrastructure' : undefined);

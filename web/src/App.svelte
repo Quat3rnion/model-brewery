@@ -63,11 +63,12 @@
     if (moved && ownsFocus()) return;
     queueMicrotask(() => {
       const heading = main?.querySelector<HTMLElement>('h1');
-      if (moved && left) {
-        const link = left.link && main?.querySelector<HTMLElement>(`a[href="${CSS.escape(left.link)}"]`);
-        (link || heading)?.focus({ preventScroll: true });
-      } else if (moved) heading?.focus({ preventScroll: true });
+      const link = moved && left?.link
+        ? main?.querySelector<HTMLElement>(`a[href="${CSS.escape(left.link)}"]`) : null;
+      if (moved) (link || heading)?.focus({ preventScroll: true });
       if (moved || left) window.scrollTo(0, left?.y ?? 0);
+      // The rows above can have changed. Keep the followed link in its place.
+      if (link && left) window.scrollBy(0, link.getBoundingClientRect().top - left.top);
     });
   });
 
