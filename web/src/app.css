@@ -171,14 +171,15 @@ textarea {
   touch-action: manipulation;
   white-space: nowrap;
 }
-.btn:hover:not(:disabled) {
+.btn:hover:not(:disabled, [aria-disabled='true']) {
   background: var(--accent-soft);
   border-color: var(--accent);
 }
-.btn:active:not(:disabled) {
+.btn:active:not(:disabled, [aria-disabled='true']) {
   transform: translateY(1px);
 }
-.btn:disabled {
+.btn:disabled,
+.btn[aria-disabled='true'] {
   opacity: 0.5;
   cursor: not-allowed;
 }
@@ -187,7 +188,7 @@ textarea {
   border-color: var(--accent);
   color: var(--accent-text);
 }
-.btn.primary:hover:not(:disabled) {
+.btn.primary:hover:not(:disabled, [aria-disabled='true']) {
   background: var(--accent);
   filter: brightness(1.08);
 }
@@ -196,7 +197,7 @@ textarea {
   border-color: var(--crit-line);
   background: transparent;
 }
-.btn.danger:hover:not(:disabled) {
+.btn.danger:hover:not(:disabled, [aria-disabled='true']) {
   background: var(--crit-bg);
   border-color: var(--bad);
 }
@@ -204,7 +205,7 @@ textarea {
   background: transparent;
   border-color: transparent;
 }
-.btn.ghost:hover:not(:disabled) {
+.btn.ghost:hover:not(:disabled, [aria-disabled='true']) {
   border-color: var(--line);
 }
 .btn.small {
