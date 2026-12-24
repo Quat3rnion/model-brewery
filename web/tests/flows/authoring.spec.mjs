@@ -205,7 +205,7 @@ test('a large embedding has no list with thousands of rows', async ({ page, cont
   await button(page, 'Go').click();
   await expect(page.locator('#vw-tr')).toHaveText('151904–151935 of 151,936');
   await button(page, 'Read tile').click();
-  expect(posts(controller).at(-1).options).toMatchObject({ origin: [151904, 5088], shape: [32, 32] });
+  await expect.poll(() => posts(controller).at(-1)?.options).toMatchObject({ origin: [151904, 5088], shape: [32, 32] });
   await expect(page.getByRole('gridcell').last()).toBeVisible();
   expect(await pageOverflow(page)).toBe(0);
 });

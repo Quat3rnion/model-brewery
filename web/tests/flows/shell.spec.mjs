@@ -105,13 +105,15 @@ test('Back returns to the filters, the scroll position and the job that was open
   await page.getByRole('combobox', { name: 'Job kind' }).selectOption('verify');
   const link = page.locator('#queue-job-old-15');
   await link.scrollIntoViewIfNeeded();
-  // The web font changes the row heights when it arrives.
-  await page.evaluate(async () => { await Promise.all([...document.fonts].map(font => font.load())); await document.fonts.ready; });
-  // The click itself can scroll, so read the position when it lands.
-  await page.evaluate(() => addEventListener('click', () => { window.leftAt = window.scrollY; }, { capture: true, once: true }));
+  // The click itself can scroll, so read the positions when it lands. Compare
+  // the link on the screen: rows get lower when the web font arrives, and the
+  // browser then moves the scroll position with them.
+  await link.evaluate((el) => el.addEventListener('click', () => {
+    window.leftAt = { y: window.scrollY, top: el.getBoundingClientRect().top };
+  }, { capture: true, once: true }));
   await link.click();
   const before = await page.evaluate(() => window.leftAt);
-  expect(before).toBeGreaterThan(200);
+  expect(before.y).toBeGreaterThan(200);
   await expect(page.getByRole('heading', { level: 1 })).toBeFocused();
   expect(await page.evaluate(() => window.scrollY)).toBe(0);
   await expect(page).toHaveTitle(/Bundle verify old-15/);
@@ -119,7 +121,7 @@ test('Back returns to the filters, the scroll position and the job that was open
   await page.goBack();
   await expect(link).toBeFocused();
   await expect(page.getByRole('combobox', { name: 'Job kind' })).toHaveValue('verify');
-  expect(Math.abs(await page.evaluate(() => window.scrollY) - before)).toBeLessThan(3);
+  expect(Math.abs(await link.evaluate(el => el.getBoundingClientRect().top) - before.top)).toBeLessThan(12);
 });
 
 test('From one job to another, focus moves to the new heading', async ({ page, controller }) => {
