@@ -15,13 +15,14 @@
   import FieldError from '../components/FieldError.svelte';
   import Submit from '../components/Submit.svelte';
   import SubmitStatus from '../components/SubmitStatus.svelte';
+  import { JobHistory } from '../lib/job-history.svelte';
+  import OlderJobs from '../components/OlderJobs.svelte';
   import RecentJobs from '../components/RecentJobs.svelte';
   import Badge from '../components/Badge.svelte';
   import type { Host, NewJob, Workflow } from '../lib/types';
 
   const hosts = $derived(brewery.state?.hosts ?? []);
   const models = $derived(brewery.state?.models ?? []);
-  const jobs = $derived(brewery.state?.jobs ?? []);
   const prompts = $derived(brewery.state?.prompts ?? []);
   const bundles = $derived(models.filter((m) => BUNDLE_KINDS.has(m.kind)));
 
@@ -49,9 +50,15 @@
   const refResults = ['gsm8k-predictions', 'gsm8k-baseline', 'gsm8k-evaluation'];
 
   // ---- Report status per bundle (three separate lines) ----
+  const REPORT_KINDS = ['verify', 'generate', 'evaluate'];
+  // The last report of a bundle can be older than the snapshot. Without it, "Not run" would be wrong.
+  const history = new JobHistory(() => bundles.flatMap((b) => REPORT_KINDS.map((kind) => ({ kind, input_id: b.id }))), {
+    limit: 20, skip: ({ kind, input_id }, known) => !!latestVerdictJob(known, kind!, input_id!),
+  });
+  const jobs = $derived(history.jobs);
   // Load terminal detail records for the latest verify/generate/evaluate job of each bundle.
   $effect(() => {
-    for (const b of bundles) for (const kind of ['verify', 'generate', 'evaluate']) {
+    for (const b of bundles) for (const kind of REPORT_KINDS) {
       const j = latestVerdictJob(jobs, kind, b.id);
       if (j) brewery.ensureJob(j.id);
     }
@@ -148,6 +155,8 @@
     {#if bundles.length === 0}
       <p class="empty">No bundles in the <a href="#/library">Library</a>. Convert a checkpoint, or register a bundle directory.</p>
     {:else}
+      {#if history.error}<div style="margin:12px 16px"><OlderJobs {history} what="reports" /></div>
+      {:else if history.busy}<p class="xs muted" style="margin:12px 16px 0" role="status">Reading older jobs. A bundle can have an older report.</p>{/if}
       <div class="table-wrap">
         <table class="data status stackable">
           <caption class="sr-only">Latest file verification, generation and GSM8K score for each bundle</caption>

@@ -31,7 +31,7 @@
   const models = $derived(brewery.state?.models ?? []);
   const prompts = $derived(brewery.state?.prompts ?? []);
   const hosts = $derived(brewery.state?.hosts ?? []);
-  const jobs = $derived(brewery.state?.jobs ?? []);
+  const jobs = $derived(brewery.jobs);
   let inspecting = $state('');
   const inspected = $derived(models.find(m => m.id === inspecting));
   let inspector = $state<PortableInspector>();
@@ -388,6 +388,8 @@
                           Upload the calibration batch again in Weights.
                         {:else if jobs.some((j) => j.id === m.job_id && j.kind === 'weight_apply')}
                           You cannot restore this revision. A new Apply needs the input files and creates a new entry.
+                        {:else if m.job_id && brewery.hasOlder && !brewery.missing.has(m.job_id) && !jobs.some((j) => j.id === m.job_id)}
+                          The page could not read the job that made this entry. Open that job first.
                         {:else}
                           Download the source again to add the entry.
                         {/if}

@@ -136,7 +136,7 @@
                   {#each job.input_ids as mid, i (i)}
                     {@const m = models.find((x) => x.id === mid)}
                     <li>
-                      <span>{entryLabel(m, brewery.state?.jobs ?? [])}</span>
+                      <span>{entryLabel(m, brewery.jobs)}</span>
                       {#if m}<span class="xs muted"> · {kindLabel(m.kind)} · {hostName(hosts, m.host)}</span>{:else}<span class="xs muted mono"> {mid}</span>{/if}
                     </li>
                   {/each}

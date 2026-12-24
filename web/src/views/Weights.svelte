@@ -52,13 +52,14 @@
     type Op,
   } from '../lib/weights';
   import { keyed } from '../lib/keyed.svelte';
+  import { JobHistory } from '../lib/job-history.svelte';
+  import OlderJobs from '../components/OlderJobs.svelte';
   import { JobReader } from '../lib/job-reader.svelte';
   import LoadError from '../components/LoadError.svelte';
   import type { JobSummary, Model } from '../lib/types';
 
   const models = $derived(brewery.state?.models ?? []);
   const hosts = $derived(brewery.state?.hosts ?? []);
-  const jobs = $derived(brewery.state?.jobs ?? []);
   const visualReadAttempts = new PlainAttempt();
   const visualReads = new SvelteMap<string, JobSummary>();
   const visualRestarts = new SvelteMap<string, Set<string>>();
@@ -71,6 +72,11 @@
     if (id) params.set('source', id);
     route.replaceQuery(params.size ? `#/weights?${params}` : '#/weights');
   }
+
+  // Saved reads, proposals and applies of this source, also those that are older than the snapshot.
+  const jobHistory = new JobHistory(() => sourceId
+    ? ['weight_inspect', 'weight_apply', ...PROPOSAL_KINDS].map((kind) => ({ kind, input_id: sourceId })) : [], { all: true });
+  const jobs = $derived(jobHistory.jobs);
 
   const source = $derived(models.find((m) => m.id === sourceId && WEIGHT_SOURCES.includes(m.kind)));
   const sourceHost = $derived(source ? hosts.find((h) => h.id === source.host) : undefined);
@@ -343,6 +349,7 @@
     if (reviewed.state !== 'succeeded') out.push('The proposal job has not succeeded.');
     else if (!proposal) out.push('The proposal cannot be read.');
     if (activeApply) out.push('An apply job for this proposal is already running.');
+    if (jobHistory.busy || jobHistory.error || jobHistory.hasMore) out.push(jobHistory.busy ? 'Reading the older apply jobs of this source.' : 'Read the older jobs of this source first. One of them can be an apply of this proposal.');
     if (doneApply) out.push('This proposal is already applied.');
     if (!confirmed) out.push('Confirm that you reviewed the values.');
     return out;
@@ -485,7 +492,7 @@
         {/if}
         {#if showVisual}
         {#key source.id}
-        <VisualEditor
+        <VisualEditor stateJobs={jobs}
           {source}
           {canVisual}
           {canChange}
@@ -664,7 +671,7 @@
     {#if !source}
       <p class="empty">Select a source to see its proposals.</p>
     {:else if proposals.length === 0}
-      <p class="empty">No proposals for this source yet. Create one above.</p>
+      {#if !jobHistory.error}<p class="empty">{jobHistory.busy ? 'Reading older proposals…' : 'No proposals for this source yet. Create one above.'}</p>{/if}
     {:else}
       <div class="review">
         <fieldset class="plist">
@@ -741,6 +748,7 @@
         </div>
       </div>
     {/if}
+    {#if source}<div class="older"><OlderJobs history={jobHistory} what="jobs of this source" next={() => reviewHeading} /></div>{/if}
   </section>
 </div>
 
@@ -980,6 +988,9 @@
     gap: var(--s-3);
     padding-top: var(--s-3);
     border-top: 1px solid var(--line-soft);
+  }
+  .older {
+    padding-inline: var(--s-4);
   }
   .confirm {
     display: flex;

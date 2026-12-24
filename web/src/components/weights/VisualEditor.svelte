@@ -48,6 +48,7 @@
 
   let {
     source,
+    stateJobs,
     canVisual,
     canChange,
     canTune,
@@ -64,6 +65,8 @@
     restarts,
   }: {
     source: Model;
+    /** Jobs of the source, also those that are older than the snapshot. */
+    stateJobs: JobSummary[];
     canVisual: boolean;
     canChange: boolean;
     canTune: boolean;
@@ -80,7 +83,6 @@
     restarts: SvelteMap<string, Set<string>>;
   } = $props();
 
-  const stateJobs = $derived(brewery.state?.jobs ?? []);
   const submitted = $derived([...acceptedReads.values()]
     .filter(job => job.host === source.host && job.input_ids[0] === source.id).reverse());
   const readVisit = new ReadVisit();

@@ -30,8 +30,11 @@
   import SaeLibrary from '../components/trace/SaeLibrary.svelte';
   import TraceResults from '../components/trace/TraceResults.svelte';
   import LoadError from '../components/LoadError.svelte';
+  import { JobHistory } from '../lib/job-history.svelte';
+  import OlderJobs from '../components/OlderJobs.svelte';
   import { JobReader } from '../lib/job-reader.svelte';
   import { keyed } from '../lib/keyed.svelte';
+  import { focusWhenRemoved } from '../lib/focus';
 
   const HGN_KINDS = ['hgn', 'hgn-v2'];
   const TRACE_KINDS = ['gguf', ...HGN_KINDS];
@@ -39,7 +42,18 @@
   const MIB = 1 << 20;
   const models = $derived(brewery.state?.models ?? []);
   const hosts = $derived(brewery.state?.hosts ?? []);
-  const traces = $derived(newestFirst((brewery.state?.jobs ?? []).filter((j) => j.kind === 'trace')));
+  const history = new JobHistory(() => [{ kind: 'trace' }]);
+  const traces = $derived(newestFirst(history.jobs.filter((j) => j.kind === 'trace')));
+  const RUNS = 20;
+  let runLimit = $state(RUNS);
+  const shownRuns = $derived(traces.slice(0, runLimit));
+  let runCount = 0;
+  const firstNewRun = () => document.getElementById(`${uid}-run-${Math.min(runCount, shownRuns.length - 1)}`);
+  function olderRuns() {
+    runCount = shownRuns.length;
+    runLimit += RUNS;
+    if (traces.length < runLimit && history.hasMore) void history.more();
+  }
 
   // ---- Byte cap from Settings (GET only) ----
   let caps = $state({ default_byte_cap: 2 * MIB, max_byte_cap: 16 * MIB });
@@ -97,7 +111,8 @@
   $effect(() => {
     if (artifact && (artifactVersion < 1 || artifactVersion > artifact.latest_version)) artifactVersion = artifact.latest_version;
   });
-  const patchSources = $derived(traces.filter((j) => j.state === 'succeeded' && j.input_ids[0] === model));
+  const patchHistory = new JobHistory(() => model ? [{ kind: 'trace', input_id: model, state: 'succeeded' }] : []);
+  const patchSources = $derived(newestFirst(patchHistory.jobs.filter((j) => j.kind === 'trace' && j.state === 'succeeded' && j.input_ids[0] === model)));
 
   const parsedLayers = $derived(parseIndexList(layers, 4096, true));
   const parsedPositions = $derived(parseIndexList(positions, 4096));
@@ -179,7 +194,11 @@
   keyed(() => (selectedId === null ? traces[0]?.id ?? null : null), (id) => {
     if (id && route.view === 'trace') route.replaceQuery(`#/trace?job=${encodeURIComponent(id)}`);
   });
-  const selected = $derived(traces.find((j) => j.id === selectedId) ?? null);
+  $effect(() => brewery.want([selectedId]));
+  const selected = $derived(brewery.jobs.find((j) => j.id === selectedId && j.kind === 'trace') ?? null);
+  const lookup = $derived(!selectedId || !brewery.hasOlder || brewery.missing.has(selectedId) ? null
+    : brewery.lookupErrors[selectedId] ? `Trace ${selectedId} could not be read: ${brewery.lookupErrors[selectedId]} The page tries again.`
+    : brewery.jobs.some((j) => j.id === selectedId) ? null : `Reading trace ${selectedId}…`);
   const reader = new JobReader(() => selected?.state === 'succeeded' ? selected : null);
   const detail = $derived(reader.finished);
   /** Prompt texts of the selected run, in the order of the prompt numbers. */
@@ -365,6 +384,7 @@
                 <button type="button" class="btn small" disabled={patches.length >= MAX_PATCHES || !patchSources.length} onclick={addPatch}>Add activation patch</button>
                 <span class="xs muted">{patchSources.length ? 'A patch replaces rows with the rows of a finished trace of the same model.' : 'Patches need a finished trace of this model.'}</span>
               </div>
+              <OlderJobs history={patchHistory} what="traces of this model" />
             {/if}
           </fieldset>
         </div>
@@ -376,17 +396,18 @@
   </section>
 
   <section class="panel" aria-labelledby="tr-runs-h">
-    <header><h2 id="tr-runs-h">Trace runs</h2><span class="xs muted">{traces.length} on the controller</span></header>
+    <header><h2 id="tr-runs-h">Trace runs</h2><span class="xs muted">{traces.length}{history.hasMore ? ' newest' : ''}</span></header>
     {#if !traces.length}
-      <p class="empty">No traces yet. Queue one above.</p>
+      {#if history.error}<LoadError text="Older traces could not be read: {history.error}" retry={history.more} />
+      {:else}<p class="empty">{history.busy ? 'Reading older traces…' : 'No traces yet. Queue one above.'}</p>{/if}
     {:else}
       <div class="table-wrap runs">
         <table class="data stackable">
           <thead><tr><th scope="col">Run</th><th scope="col">Model</th><th scope="col">State</th><th scope="col">Queued</th></tr></thead>
           <tbody>
-            {#each traces.slice(0, 20) as j (j.id)}
+            {#each shownRuns as j, i (j.id)}
               <tr class:current={j.id === selected?.id}>
-                <td data-label="Run"><a class="mono" href="#/trace?job={encodeURIComponent(j.id)}" aria-current={j.id === selected?.id ? 'true' : undefined}>{j.id.slice(0, 8)}</a></td>
+                <td data-label="Run"><a class="mono" id="{uid}-run-{i}" href="#/trace?job={encodeURIComponent(j.id)}" aria-current={j.id === selected?.id ? 'true' : undefined}>{j.id.slice(0, 8)}</a></td>
                 <td data-label="Model" class="break">{modelLabel(models.find((m) => m.id === j.input_ids[0])) || j.input_ids[0]}</td>
                 <td data-label="State"><JobState job={j} /></td>
                 <td data-label="Queued" class="num">{formatTime(j.created_at)}</td>
@@ -395,10 +416,17 @@
           </tbody>
         </table>
       </div>
+      {#if history.error}<LoadError text="Older traces could not be read: {history.error}" retry={history.more} />
+      {:else if traces.length > runLimit || history.hasMore}
+        <div class="more"><button type="button" class="btn small" aria-disabled={history.busy} aria-busy={history.busy}
+          onclick={() => { if (!history.busy) olderRuns(); }} {@attach focusWhenRemoved(firstNewRun)}>{history.busy ? 'Reading older traces…' : 'Show older traces'}</button></div>
+      {/if}
     {/if}
   </section>
 
-  {#if selectedId && brewery.state && !selected}
+  {#if lookup}
+    <p class="note small break" role="status">{lookup}</p>
+  {:else if selectedId && brewery.state && !selected}
     <p class="note small">Trace <span class="mono break">{selectedId}</span> is not in the list of runs. <JobLink id={selectedId} label="Open the job" /></p>
   {/if}
   {#if selected}
@@ -509,6 +537,9 @@
   }
   .runs {
     max-height: 320px;
+  }
+  .more {
+    padding: var(--s-2) var(--s-4);
   }
   /* A bar, not a tint: status badges keep their contrast on the plain surface. */
   tr.current > td:first-child {

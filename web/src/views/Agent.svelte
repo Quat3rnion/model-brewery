@@ -160,7 +160,8 @@
     }
   }
 
-  const jobs = $derived(new Map((brewery.state?.jobs ?? []).map((j) => [j.id, j])));
+  const jobs = $derived(new Map(brewery.jobs.map((j) => [j.id, j])));
+  $effect(() => brewery.want(detail?.job_ids ?? []));
   const activeJobs = $derived((detail?.job_ids ?? []).filter((id) => isActive(jobs.get(id)?.state ?? '')).length);
   /** Older records mix revisions that the session made with those that it only read. */
   const recorded = $derived(!!detail?.provider);

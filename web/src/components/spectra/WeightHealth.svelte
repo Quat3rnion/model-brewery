@@ -21,6 +21,8 @@
     type SpectraForm,
     type SpectraTensor,
   } from '../../lib/spectra';
+  import { JobHistory } from '../../lib/job-history.svelte';
+  import OlderJobs from '../OlderJobs.svelte';
   import { JobReader } from '../../lib/job-reader.svelte';
   import { keyed } from '../../lib/keyed.svelte';
   import Advanced from '../Advanced.svelte';
@@ -50,11 +52,15 @@
   keyed(() => rev.id, (id) => {
     form = { compare: '', representation: 'safetensors', compareRepresentation: 'safetensors', layer: '', tensor: '' };
     submission.error = null;
-    const prior = newestFirst((brewery.state?.jobs ?? []).filter((j) => j.kind === 'weight_spectra' && j.input_ids[0] === id))[0];
-    jobId = prior?.id ?? null;
+    void id;
+    jobId = null;
   });
+  // The earlier job can be older than the snapshot. A job that starts later does not replace it.
+  const history = new JobHistory(() => [{ kind: 'weight_spectra', input_id: rev.id }], { limit: 5 });
+  const priorId = $derived(newestFirst(history.jobs.filter((j) => j.kind === 'weight_spectra' && j.input_ids[0] === rev.id))[0]?.id);
+  keyed(() => !jobId && !history.busy && priorId ? priorId : '', (id) => { if (id) jobId = id; });
 
-  const reader = new JobReader(() => jobId ? { id: jobId, state: brewery.state?.jobs.find((j) => j.id === jobId)?.state } : null, { follow: POLL_MS });
+  const reader = new JobReader(() => jobId ? { id: jobId, state: brewery.jobs.find((j) => j.id === jobId)?.state } : null, { follow: POLL_MS });
   const job = $derived(reader.detail);
   const readError = $derived(reader.error);
 
@@ -166,6 +172,7 @@
         <span class="xs muted job">Job <JobLink id={jobId} label={jobId.length > 12 ? jobId.slice(0, 8) : jobId} />{#if job}{' '}<JobState {job} />{/if}</span>
       {/if}
     </div>
+    {#if history.error}<OlderJobs {history} what="spectra jobs" />{/if}
     {#if submission.error}<p class="note bad small" role="alert">{submission.error}</p>{/if}
     <div aria-live="polite" class="xs muted">
       {#if readError}<span class="err">Could not read the job: {readError}</span>

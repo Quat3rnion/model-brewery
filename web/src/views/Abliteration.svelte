@@ -6,6 +6,8 @@
   import HereticResult from '../components/abliteration/HereticResult.svelte';
   import SearchResult from '../components/abliteration/SearchResult.svelte';
   import { abliterationKinds as kinds, behaviorNames, parseDirection, parseSearch, type DirectionArtifact } from '../lib/abliteration';
+  import { JobHistory } from '../lib/job-history.svelte';
+  import OlderJobs from '../components/OlderJobs.svelte';
   import { api, ApiError, errorText } from '../lib/api';
   import { isActive, newestFirst, stateLabel, stateTone } from '../lib/format';
   import { obj } from '../lib/reports';
@@ -15,9 +17,11 @@
   import type { JobDetail, JobSummary } from '../lib/types';
   import type { ScratchRevision } from '../lib/weightspace';
 
-  const jobs = $derived(newestFirst((brewery.state?.jobs ?? []).filter(j => Object.hasOwn(kinds, j.kind))));
+  const history = new JobHistory(() => Object.keys(kinds).map(kind => ({ kind })), { limit: 20 });
+  const jobs = $derived(newestFirst(history.jobs.filter(j => Object.hasOwn(kinds, j.kind))));
   const selected = $derived(hashParam(route.hash, 'job'));
-  const selectedState = $derived(jobs.find(j => j.id === selected)?.state);
+  // An ended job in the older pages does not change, so its arrival is not a reason to read again.
+  const selectedState = $derived(brewery.state?.jobs.find(j => j.id === selected)?.state);
   const isDirection = (job: JobSummary | undefined) =>
     job?.state === 'succeeded' && (job.kind === 'behavior_direction' || job.kind === 'imported_direction');
   const label = (job: JobSummary) => {
@@ -97,7 +101,7 @@
   </div>
   <div class="workbench">
     <section class="panel" aria-labelledby="abliteration-runs">
-      <header><h2 id="abliteration-runs">Runs</h2><span class="small muted">{jobs.length}</span></header>
+      <header><h2 id="abliteration-runs">Runs</h2><span class="small muted">{jobs.length}{history.hasMore ? ' newest' : ''}</span></header>
       <div class="body">
         {#if jobs.length}
           <ul class="run-list">
@@ -111,8 +115,9 @@
             {/each}
           </ul>
         {:else}
-          <p class="muted">No direction, search, or Heretic jobs.</p>
+          <p class="muted">{history.busy ? 'Reading older runs…' : 'No direction, search, or Heretic jobs.'}</p>
         {/if}
+        <OlderJobs {history} what="runs" />
       </div>
     </section>
 
