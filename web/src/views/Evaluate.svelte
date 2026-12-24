@@ -1,8 +1,8 @@
 <script lang="ts">
   import { brewery } from '../lib/store.svelte';
   import { Submitter } from '../lib/submit.svelte';
-  import { BUNDLE_KINDS, capability, hostName, isTerminal, modelLabel } from '../lib/format';
-  import { benchmarkLine, generationLine, latestJobFor, lineTone, verificationLine, type ReportLine } from '../lib/reports';
+  import { BUNDLE_KINDS, capability, hostName, modelLabel } from '../lib/format';
+  import { benchmarkLine, bundleLine, generationLine, latestVerdictJob, lineTone, verificationLine, type ReportLine } from '../lib/reports';
   import { fieldError, visibleBlockers, type Blocker } from '../lib/blockers';
   import { hostWorkflowEligibility } from '../lib/eligibility';
   import { unsavedChanges } from '../lib/unsaved-changes.svelte';
@@ -16,7 +16,7 @@
   import SubmitStatus from '../components/SubmitStatus.svelte';
   import RecentJobs from '../components/RecentJobs.svelte';
   import Badge from '../components/Badge.svelte';
-  import type { Host, JobSummary, NewJob, Workflow } from '../lib/types';
+  import type { Host, NewJob, Workflow } from '../lib/types';
 
   const hosts = $derived(brewery.state?.hosts ?? []);
   const models = $derived(brewery.state?.models ?? []);
@@ -50,22 +50,16 @@
   // ---- Report status per bundle (three separate lines) ----
   // Load terminal detail records for the latest verify/generate/evaluate job of each bundle.
   $effect(() => {
-    for (const b of bundles) {
-      for (const kind of ['verify', 'generate', 'evaluate']) {
-        const j = latestJobFor(jobs, kind, b.id);
-        if (j && isTerminal(j.state) && !brewery.details[j.id]) void brewery.loadJob(j.id).catch(() => {});
-      }
+    for (const b of bundles) for (const kind of ['verify', 'generate', 'evaluate']) {
+      const j = latestVerdictJob(jobs, kind, b.id);
+      if (j) brewery.ensureJob(j.id);
     }
   });
   function lines(id: string): { name: string; line: ReportLine }[] {
-    const pick = (kind: string) => {
-      const j: JobSummary | null = latestJobFor(jobs, kind, id);
-      return [j, j ? brewery.details[j.id] : undefined] as const;
-    };
     return [
-      { name: 'File verification', line: verificationLine(...pick('verify')) },
-      { name: 'Generation', line: generationLine(...pick('generate')) },
-      { name: 'GSM8K score', line: benchmarkLine(...pick('evaluate')) },
+      { name: 'File verification', line: bundleLine(jobs, brewery.details, 'verify', id, verificationLine) },
+      { name: 'Generation', line: bundleLine(jobs, brewery.details, 'generate', id, generationLine) },
+      { name: 'GSM8K score', line: bundleLine(jobs, brewery.details, 'evaluate', id, benchmarkLine) },
     ];
   }
 
@@ -174,8 +168,15 @@
                 {#each lines(b.id) as { name, line } (name)}
                   <td data-label={name}>
                     <Badge tone={lineTone(line.status)} label={line.label} />
+                    {#if line.at}<span class="xs muted num">{line.at}</span>{/if}
                     <div class="xs muted break" style="margin-top:4px">{line.detail}</div>
                     {#if line.jobId}<a class="xs" href="#/jobs/{encodeURIComponent(line.jobId)}" aria-label="{name} job for {modelLabel(b)}">Job</a>{/if}
+                    {#if line.previous}
+                      <div class="xs muted break previous">
+                        Previous: <strong>{line.previous.label}</strong>{#if line.previous.at}, {line.previous.at}{/if}. {line.previous.detail}
+                        {#if line.previous.jobId}<a href="#/jobs/{encodeURIComponent(line.previous.jobId)}" aria-label="Previous {name} job for {modelLabel(b)}">Job</a>{/if}
+                      </div>
+                    {/if}
                   </td>
                 {/each}
               </tr>
@@ -337,6 +338,11 @@
   }
   .status td {
     min-width: 170px;
+  }
+  .previous {
+    margin-top: var(--s-1);
+    padding-top: var(--s-1);
+    border-top: 1px solid var(--line-soft);
   }
   .seg {
     display: flex;

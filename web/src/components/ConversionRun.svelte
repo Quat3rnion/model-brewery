@@ -41,7 +41,7 @@
     for (const st of ['inspect', 'plan', 'convert', 'verify'] as const) {
       const id = c.jobIds[st];
       const j = id ? jobs.find((x) => x.id === id) : undefined;
-      if (id && j && j.state === 'succeeded' && !brewery.details[id]) void brewery.loadJob(id).catch(() => {});
+      if (id && j && j.state === 'succeeded') brewery.ensureJob(id);
     }
   });
   const overall = $derived(c.state === 'succeeded' && c.format === 'strata' ? ['ok', 'Verified STRATA pack ready'] as [Tone, string]

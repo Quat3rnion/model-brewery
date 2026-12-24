@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   METRICS,
   changed,
+  largestChange,
   layerSeries,
   linePath,
   parseSpectra,
@@ -79,6 +80,24 @@ describe('layerSeries', () => {
       reference: { ...side(4, 2, 2), shape: [3, 4] }, status: 'shape_mismatch', delta: null,
     }] })!;
     expect(layerSeries(r, 'effective_rank')[0]).toMatchObject({ source: 5, reference: 4, delta: null });
+  });
+  it('a layer mean does not hide tensors that changed in opposite directions', () => {
+    const r = parseSpectra({ ...raw, tensors: [
+      { name: 'blk.0.a.weight', layer: 0, source: side(12, 2, 2), reference: side(10, 2, 2), delta: { effective_rank: 2, stable_rank: 0, alpha: 0 } },
+      { name: 'blk.0.b.weight', layer: 0, source: side(8, 2, 2), reference: side(10, 2, 2), delta: { effective_rank: -2, stable_rank: 0, alpha: 0 } },
+      { name: 'blk.1.a.weight', layer: 1, source: side(10, 2, 2), reference: side(10, 2, 2), delta: { effective_rank: 0.01, stable_rank: 0, alpha: 0 } },
+    ] })!;
+    const s = layerSeries(r, 'effective_rank');
+    expect(s[0]).toMatchObject({ delta: 0, compared: 2, changedTensors: 2 });
+    expect(Math.abs(s[0].peak!)).toBeCloseTo(0.2);
+    expect(s[1]).toMatchObject({ compared: 1, changedTensors: 0, peak: null });
+    expect(largestChange(s)?.layer).toBe(0);
+  });
+  it('keeps the captured energy and the alpha fit quality', () => {
+    const r = parseSpectra({ ...raw, tensors: [{ name: 'blk.0.a.weight', layer: 0,
+      source: { ...side(12, 2, 2), method: 'randomized', captured_energy_fraction: 0.41, alpha_tail_count: 9, alpha_xmin: 0.2, alpha_ks: 0.3 } }] })!;
+    expect(r.tensors[0].source).toMatchObject({ captured_energy_fraction: 0.41, alpha_tail_count: 9, alpha_xmin: 0.2, alpha_ks: 0.3 });
+    expect(layerSeries(r, 'alpha')[0].randomized).toBe(1);
   });
   it('lists the three metrics with labels', () => {
     expect(METRICS.map((m) => m.key)).toEqual(['effective_rank', 'stable_rank', 'alpha']);

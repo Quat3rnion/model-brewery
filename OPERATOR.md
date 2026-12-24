@@ -3273,7 +3273,7 @@ its ancestors do not count. A queued or running job that will add a revision
 counts. When the limit is reached, discard revisions that you do not need.
 
 The files of an approved revision and its ancestors stay on disk until you
-remove them with `discard-files`. The record stays readable, with state
+remove them with `discard-files`, or with **Remove files** in **Edits**. The record stays readable, with state
 `discarded` and `files_discarded_at_ms`. You cannot edit or check it again.
 The Library entry of an approved revision uses the same file. It stays in the
 Library without its file; delete the entry if you do not need it. The call
@@ -3854,6 +3854,10 @@ child value), `max_increase` and `max_decrease` (bounds on the change from the
 parent). The controller applies the limits. It needs both private GGUF files.
 HGN and compiled-program checks do not accept limits. Bundles made before
 limits existed read back as `measured`.
+
+In **Edits**, open **Run checks** on the revision to start checks and to set
+limits. The revision page and the approval dialog show the parent and child
+values beside each limit.
 
 If smoke or behavior is `failed` or `not_run`, put the current bundle `id` in
 `acknowledge_bundle` of the publish request. If one is `failed`, the operator

@@ -2,6 +2,23 @@ import { MAX_EDITS, type Edit } from './weights';
 
 export interface DraftEdit extends Edit {
   observed?: { before: number; sha: string; packed: boolean };
+  /** The number that the operator typed, when the tensor type cannot store it. `value` is the stored form. */
+  requested?: number;
+}
+
+/** The edit that a proposal sends. The worker rounds the typed number and reports both values. */
+export const requestedEdit = ({ tensor, index, op, value, requested }: DraftEdit): Edit => ({ tensor, index, op, value: requested ?? value });
+
+/** Put the edits of a failed proposal back. Newer edits of the same cells stay. Returns the number restored. */
+export function restoreDraftEdits(draft: Map<string, DraftEdit>, edits: readonly DraftEdit[]): number {
+  let restored = 0;
+  for (const edit of edits) {
+    if (draft.size >= MAX_EDITS) break;
+    if (draft.has(editKey(edit))) continue;
+    draft.set(editKey(edit), edit);
+    restored += 1;
+  }
+  return restored;
 }
 
 export const editKey = ({ tensor, index }: Pick<Edit, 'tensor' | 'index'>) => `${tensor}|${index.join(',')}`;

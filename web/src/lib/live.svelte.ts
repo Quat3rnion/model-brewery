@@ -9,7 +9,8 @@
 
 import { untrack } from 'svelte';
 import { brewery } from './store.svelte';
-import { feedRates, LIVE_POLL_IDLE_MS, LIVE_POLL_MS, LIVE_URL, parseLive, pollPlan, type LiveSample, type ProgressDetail } from './progress';
+import { feedRates, LIVE_POLL_IDLE_MS, LIVE_POLL_MS, LIVE_URL, parseLive, pollPlan, Received, type LiveSample, type ProgressDetail } from './progress';
+import { Poller } from './poller';
 import { RateTracker, type RateSource, type RateView } from './rate';
 import { StepTracker, type Step } from './steps';
 
@@ -18,8 +19,8 @@ const TICK_MS = 1_000;
 
 const MAX_BYTES = 64 * 1024;
 
-class Live {
-  sample = $state<LiveSample | null>(null);
+export class Live {
+  sample = $state.raw<LiveSample | null>(null);
   /** Clock for freshness checks, updated on every poll tick. */
   now = $state(Date.now());
   /** True after the file answered 404 at least once: the deployment has no live file. */
@@ -28,22 +29,48 @@ class Live {
   #rateVersion = $state(0);
   #rates = new RateTracker();
   #steps = new StepTracker();
-  #timer: ReturnType<typeof setTimeout> | null = null;
+  #received = new Received();
   #clock: ReturnType<typeof setInterval> | null = null;
   #started = false;
+  #poll = new Poller<LiveSample | null | undefined>({
+    load: (signal) => this.#read(signal),
+    every: () => {
+      if (!this.#plan().fetch) return null; // the effect restarts polling when needed again
+      return this.absent ? LIVE_POLL_IDLE_MS : LIVE_POLL_MS;
+    },
+    done: (sample) => {
+      this.now = Date.now();
+      this.absent = sample === undefined;
+      if (!sample) return;
+      // The observer's clock can differ from this browser's, so keep the arrival time.
+      this.sample = { ...sample, receivedAt: sample.jobId === this.sample?.jobId && sample.observedAt === this.sample.observedAt
+        ? this.sample.receivedAt : this.now };
+      this.#feed();
+    },
+    failed: () => { this.now = Date.now(); }, // keep the last sample
+  });
 
   start() {
     if (this.#started) return;
     this.#started = true;
     $effect.root(() => {
       $effect(() => {
-        // Re-evaluate when the job list changes.
-        const plan = this.#plan();
-        // One shared tracker, fed once per job list: every view of a job shows the same rate.
-        this.#feed();
-        if (plan.tick && !this.#clock) this.#clock = setInterval(() => this.#onClock(), TICK_MS);
-        if (plan.fetch && !this.#timer) this.#schedule(0);
+        // Feed the tracker on each state poll, also when no job changed: it
+        // must know that the page is awake. Every view of a job shows the same rate.
+        void brewery.lastUpdated;
+        this.sync();
       });
+    });
+  }
+
+  /** Record the measurements of the current job list and run or stop the loop. */
+  sync() {
+    const plan = this.#plan();
+    this.#feed();
+    untrack(() => {
+      if (plan.tick && !this.#clock) this.#clock = setInterval(() => this.#onClock(), TICK_MS);
+      if (plan.fetch) this.#poll.start();
+      else this.#poll.stop();
     });
   }
 
@@ -54,7 +81,15 @@ class Live {
   #feed() {
     const jobs = brewery.state?.jobs ?? [];
     const sample = untrack(() => this.sample);
-    if (feedRates(this.#rates, jobs, sample, Date.now(), this.#steps)) untrack(() => (this.#rateVersion += 1));
+    const now = Date.now();
+    const arrived = this.#received.observe(jobs, now);
+    if (feedRates(this.#rates, jobs, sample, now, this.#steps) || arrived) untrack(() => (this.#rateVersion += 1));
+  }
+
+  /** Browser time when the newest measurement of this job arrived. */
+  receivedAt(jobId: string): number {
+    void this.#rateVersion;
+    return this.#received.at(jobId) ?? this.now;
   }
 
   /** Phases this page saw for one job, oldest first, and how many were dropped before them. */
@@ -77,37 +112,14 @@ class Live {
     }
   }
 
-  #schedule(ms: number) {
-    this.#timer = setTimeout(() => void this.#tick(), ms);
-  }
-
-  async #tick() {
-    this.#timer = null;
-    this.now = Date.now();
-    if (!this.#plan().fetch) return; // the effect restarts polling when needed again
-    try {
-      const res = await fetch(LIVE_URL, { cache: 'no-store', credentials: 'same-origin', headers: { Accept: 'application/json' } });
-      if (res.status === 404) this.absent = true;
-      else if (res.ok) {
-        this.absent = false;
-        const len = Number(res.headers.get('content-length') ?? '0');
-        if (len <= MAX_BYTES) {
-          const text = await res.text();
-          if (text.length <= MAX_BYTES) {
-            const parsed = parseLive(JSON.parse(text));
-            if (parsed) {
-              this.sample = parsed;
-              this.#feed();
-            }
-          }
-        }
-      }
-    } catch {
-      /* network or JSON error: keep the last sample */
-    }
-    this.now = Date.now();
-    const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
-    this.#schedule(this.absent || hidden ? LIVE_POLL_IDLE_MS : LIVE_POLL_MS);
+  /** The sample, null for a file that cannot be used, or undefined when the deployment has no file. */
+  async #read(signal: AbortSignal): Promise<LiveSample | null | undefined> {
+    const res = await fetch(LIVE_URL, { signal, cache: 'no-store', credentials: 'same-origin', headers: { Accept: 'application/json' } });
+    if (res.status === 404) return undefined;
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (Number(res.headers.get('content-length') ?? '0') > MAX_BYTES) return null;
+    const text = await res.text();
+    return text.length <= MAX_BYTES ? parseLive(JSON.parse(text)) : null;
   }
 }
 

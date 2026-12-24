@@ -6,56 +6,49 @@ import { api, errorText } from './api';
 import { isActiveConversion, newerConversion, parseConversion, parseConversions, type Conversion, type ConversionBody } from './conversion';
 import { Submission } from './submit.svelte';
 import { captureResultFocus } from './focus';
+import { Poller } from './poller';
+import { reuse } from './reuse';
 
 const ACTIVE_MS = 2_000;
 const IDLE_MS = 10_000;
 
-class Conversions {
-  list = $state<Conversion[]>([]);
+export class Conversions {
+  list = $state.raw<Conversion[]>([]);
   loaded = $state(false);
   /** 'unavailable' when the controller has no conversion API (404/405). */
   status = $state<'ok' | 'error' | 'unavailable'>('ok');
   error = $state<string | null>(null);
-  #timer: ReturnType<typeof setTimeout> | null = null;
   #users = 0;
-  #inflight: Promise<void> | null = null;
+  #poll = new Poller<unknown>({
+    load: (signal) => api.conversions(signal),
+    done: (raw) => {
+      this.list = reuse(this.list, parseConversions(raw).sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0)));
+      this.status = 'ok';
+      this.error = null;
+      this.loaded = true;
+    },
+    failed: (e) => {
+      const st = (e as { status?: number }).status;
+      this.status = st === 404 || st === 405 ? 'unavailable' : 'error';
+      this.error = errorText(e);
+      this.loaded = true;
+    },
+    every: () => this.#users === 0 ? null : this.status === 'unavailable' ? 60_000
+      : this.list.some(isActiveConversion) ? ACTIVE_MS : IDLE_MS,
+  });
 
   /** Start polling while a view is mounted; returns the stop function. */
   watch(): () => void {
     this.#users += 1;
-    if (this.#users === 1) void this.refresh();
+    this.#poll.start();
     return () => {
       this.#users -= 1;
-      if (this.#users === 0 && this.#timer) {
-        clearTimeout(this.#timer);
-        this.#timer = null;
-      }
+      if (this.#users === 0) this.#poll.stop();
     };
   }
 
-  refresh(): Promise<void> {
-    this.#inflight ??= this.#load().finally(() => { this.#inflight = null; });
-    return this.#inflight;
-  }
-
-  async #load() {
-    if (this.#timer) clearTimeout(this.#timer);
-    this.#timer = null;
-    try {
-      this.list = parseConversions(await api.conversions()).sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
-      this.status = 'ok';
-      this.error = null;
-    } catch (e) {
-      const st = (e as { status?: number }).status;
-      this.status = st === 404 || st === 405 ? 'unavailable' : 'error';
-      this.error = errorText(e);
-    }
-    this.loaded = true;
-    if (this.#users > 0) {
-      const delay = this.status === 'unavailable' ? 60_000 : this.list.some(isActiveConversion) ? ACTIVE_MS : IDLE_MS;
-      this.#timer = setTimeout(() => void this.refresh(), delay);
-    }
-  }
+  /** Read the list now. A read that started before a POST cannot replace the new record. */
+  refresh(): Promise<void> { return this.#poll.refresh(); }
 
   /** Merge a record returned by POST or cancel without waiting for the next poll. */
   upsert(c: Conversion) {

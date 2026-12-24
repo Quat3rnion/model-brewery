@@ -136,8 +136,9 @@ export interface JobSummary {
   /** Unix milliseconds. */
   created_at?: number;
   updated_at?: number;
-  started_at?: number;
-  finished_at?: number;
+  /** Unix milliseconds or ISO text. Null or absent: not reached, or an older controller. */
+  started_at?: number | string | null;
+  finished_at?: number | string | null;
   [extra: string]: unknown;
 }
 

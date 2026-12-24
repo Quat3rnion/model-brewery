@@ -14,14 +14,13 @@
   import FieldError from '../components/FieldError.svelte';
   import Blockers from '../components/Blockers.svelte';
   import { brewery } from '../lib/store.svelte';
-  import { errorText } from '../lib/api';
   import { acceptedJobSummary, Submitter } from '../lib/submit.svelte';
   import { PlainAttempt } from '../lib/submission-key';
   import { hashParam, route } from '../lib/route.svelte';
   import { fieldError, visibleBlockers, type Blocker } from '../lib/blockers';
   import { WEIGHT_SOURCES, isSafeSource, formatTime, hostName, isActive, isTerminal, kindTitle, modelLabel, newestFirst, shortHash } from '../lib/format';
   import { canInspectVisually, weightAccess, weightCapability, weightFormat } from '../lib/weight-access';
-  import { addDraftEdits, editKey, type DraftEdit } from '../lib/weight-draft';
+  import { addDraftEdits, editKey, requestedEdit, restoreDraftEdits, type DraftEdit } from '../lib/weight-draft';
   import { captureResultFocus, focusAfterRemoval } from '../lib/focus';
   import { unsavedChanges } from '../lib/unsaved-changes.svelte';
   import {
@@ -51,7 +50,10 @@
     type EditRow,
     type Op,
   } from '../lib/weights';
-  import type { JobDetail, JobSummary, Model } from '../lib/types';
+  import { keyed } from '../lib/keyed.svelte';
+  import { JobReader } from '../lib/job-reader.svelte';
+  import LoadError from '../components/LoadError.svelte';
+  import type { JobSummary, Model } from '../lib/types';
 
   const models = $derived(brewery.state?.models ?? []);
   const hosts = $derived(brewery.state?.hosts ?? []);
@@ -170,7 +172,7 @@
   ]);
   const proposeRequest = $derived.by(() => {
     if (!source) return null;
-    const request = proposeJob(source.id, source.host, draft);
+    const request = proposeJob(source.id, source.host, draft.map(requestedEdit));
     if (draftPin) request.options = { ...request.options, source_sha256: draftPin, ...(draftPacked ? { packed: true } : {}) };
     return request;
   });
@@ -180,6 +182,8 @@
     const submitted = draft;
     const job = await proposeSub.submit(proposeRequest, event);
     if (job && !proposeSub.replayed && visit.canPresent()) {
+      sent = { id: job.id, edits: submitted };
+      restored = '';
       for (const edit of submitted) {
         const key = editKey(edit);
         if (pending.get(key) === edit) pending.delete(key);
@@ -187,6 +191,17 @@
       openReview(job.id);
     }
   }
+  // The edits stay here until the proposal job ends well. A failed job gives them back.
+  let sent = $state.raw<{ id: string; edits: DraftEdit[] } | null>(null);
+  let restored = $state('');
+  keyed(() => (sent && jobs.find((j) => j.id === sent?.id)?.state) ?? '', (state) => {
+    if (!sent || !isTerminal(state)) return;
+    const { edits } = sent;
+    sent = null;
+    if (state === 'succeeded') return;
+    const n = restoreDraftEdits(pending, edits);
+    restored = `The proposal job did not succeed. ${n} of ${edits.length} ${edits.length === 1 ? 'edit is' : 'edits are'} back in this draft.`;
+  });
   function openReview(id: string) {
     const visit = route.capture();
     reviewId = id;
@@ -210,16 +225,8 @@
     await inspectSub.submit(inspectRequest, event);
   }
   const lastInspect = $derived(newestFirst(jobsFor(jobs, sourceId, new Set(['weight_inspect'])))[0]);
-  let inspectDetail = $state<JobDetail | null>(null);
-  $effect(() => {
-    const j = lastInspect;
-    inspectDetail = null;
-    if (!j || j.state !== 'succeeded') return;
-    const id = j.id;
-    brewery.loadJob(id).then((d) => {
-      if (lastInspect?.id === id) inspectDetail = d;
-    }, () => {});
-  });
+  const inspectReader = new JobReader(() => lastInspect?.state === 'succeeded' ? lastInspect : null);
+  const inspectDetail = $derived(inspectReader.finished);
   const inspected = $derived(inspectDetail ? readInspect(inspectDetail.result, 'value') : null);
   function useInspected() {
     if (!inspected) return;
@@ -282,31 +289,10 @@
       void focusAfterRemoval(() => {}, () => reviewHeading);
     }
   });
-  let detail = $state<JobDetail | null>(null);
-  let detailError = $state<string | null>(null);
-  $effect(() => {
-    // State refreshes replace summary objects. Keep the same proposal and
-    // its Apply result mounted while the selected terminal job is unchanged.
-    const j = reviewed;
-    if (j && isTerminal(j.state) && untrack(() => detail?.id === j.id && detail.state === j.state)) return;
-    detail = null;
-    detailError = null;
-    if (!j || !isTerminal(j.state)) return;
-    const id = j.id;
-    let current = true;
-    brewery.loadJob(id).then(
-      (d) => {
-        if (current && reviewId === id && d.id === id && d.state === j.state) {
-          detailError = null;
-          detail = d;
-        }
-      },
-      (e) => {
-        if (current && reviewId === id) detailError = errorText(e);
-      },
-    );
-    return () => { current = false; };
-  });
+  // Keyed on the job ID and state: the proposal and its Apply result stay
+  // mounted while polls replace the job summaries.
+  const reviewReader = new JobReader(() => reviewed);
+  const detail = $derived(reviewReader.finished);
   const proposal = $derived(detail ? readProposal(detail.result) : null);
   const tuneRegress = $derived(detail ? (readTuneReport(detail.result)?.held_out.regression ?? false) : false);
   const acceptedApplies = new SvelteMap<string, JobSummary>();
@@ -359,16 +345,8 @@
       if (!jobs.some(job => job.id === accepted.id)) void brewery.loadJob(accepted.id).catch(() => {});
     }
   }
-  let appliedDetail = $state<JobDetail | null>(null);
-  $effect(() => {
-    const j = doneApply;
-    appliedDetail = null;
-    if (!j) return;
-    const id = j.id;
-    brewery.loadJob(id).then((d) => {
-      if (doneApply?.id === id) appliedDetail = d;
-    }, () => {});
-  });
+  const appliedReader = new JobReader(() => doneApply);
+  const appliedDetail = $derived(appliedReader.finished);
   const applied = $derived(appliedDetail ? readApplied(appliedDetail.result) : null);
   const appliedModel = $derived(applied?.library_model_id ? models.find((m) => m.id === applied.library_model_id) : undefined);
 
@@ -380,6 +358,8 @@
     bulkText = '';
     bulkError = null;
     textError = null;
+    sent = null;
+    restored = '';
     autoEntry = 'visual';
     mode = 'manual';
     inspectTensor = '';
@@ -599,6 +579,7 @@
                 }}>Discard all</button>
               {/if}
             </div>
+            {#if restored && draft.length}<p class="note warn small" role="status">{restored}</p>{/if}
             {#if draft.length}
               <div class="table-wrap">
                 <table class="data stackable">
@@ -610,7 +591,7 @@
                         <td class="mono xs break" data-label="Tensor">{edit.tensor}</td>
                         <td class="mono num" data-label="Coordinate">{coord(edit.index)}</td>
                         <td class="mono num" data-label="Stored">{edit.observed ? exact(edit.observed.before) : 'Not read'}</td>
-                        <td class="mono num" data-label="Edit">{edit.op === 'set' ? 'Set to' : 'Add'} {exact(edit.value)}</td>
+                        <td class="mono num" data-label="Edit">{edit.op === 'set' ? 'Set to' : 'Add'} {exact(edit.requested ?? edit.value)}{#if edit.requested !== undefined}<span class="xs muted stored">Stored as {exact(edit.value)}</span>{/if}</td>
                         <td><button type="button" class="btn ghost small" disabled={proposeSub.busy} aria-label="Remove edit for {edit.tensor} at {coord(edit.index)}" onclick={() => {
                           void focusAfterRemoval(() => { pending.delete(editKey(edit)); }, () => document.getElementById('w-draft-h'));
                         }}>Remove</button></td>
@@ -678,10 +659,9 @@
               <p class="xs muted">The proposal shows here when the job finishes. You can leave this page; the controller keeps the job.</p>
             {:else if reviewed.state !== 'succeeded'}
               <p class="note bad" role="alert">{reviewed.error ?? 'The job did not succeed. Nothing can be applied.'}</p>
-            {:else if detailError}
-              <p class="note bad" role="alert">{detailError}</p>
             {:else if !detail}
-              <p class="xs muted">Loading proposal…</p>
+              {#if reviewReader.error}<LoadError text="The proposal could not be loaded: {reviewReader.error}" retry={reviewReader.retry} />
+              {:else}<p class="xs muted">Loading proposal…</p>{/if}
             {:else}
               <WeightReport job={detail} />
               <p class="xs muted">Effects on quantized blocks are not measured here. If you quantize the new file, neighbouring weights in the same block can change too.</p>
@@ -747,6 +727,7 @@
             {#if lastInspect.created_at}<span class="xs muted">{formatTime(lastInspect.created_at)}</span>{/if}
           </div>
           {#if lastInspect.error}<p class="xs err break">{lastInspect.error}</p>{/if}
+          {#if inspectReader.error && !inspectDetail}<LoadError text="The value could not be loaded: {inspectReader.error}" retry={inspectReader.retry} />{/if}
           {#if inspectDetail}
             <WeightReport job={inspectDetail} />
             {#if canAddEdit && inspected}<button type="button" class="btn small" onclick={useInspected} disabled={rows.length >= MAX_EDITS}>Add as edit row</button>{/if}
@@ -779,6 +760,9 @@
   .kv dd {
     margin: 0;
     min-width: 0;
+  }
+  .stored {
+    display: block;
   }
   .kv .format {
     padding-block: var(--s-1);
