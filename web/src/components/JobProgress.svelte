@@ -4,7 +4,7 @@
   // The rate comes from the shared tracker in lib/live.svelte.ts, so every
   // view of the same job shows the same measured value.
   import Progress from './Progress.svelte';
-  import { STALE_MS, detailFraction, detailLines, legacyDetail, phaseEtaFor, shownDetail, threadsFor, unitLabel } from '../lib/progress';
+  import { detailFraction, detailLines, isStale, legacyDetail, phaseEtaFor, shownDetail, threadsFor, unitLabel } from '../lib/progress';
   import { etaText, rateText } from '../lib/rate';
   import { describeStep } from '../lib/steps';
   import { live } from '../lib/live.svelte';
@@ -12,7 +12,7 @@
 
   // compact: bar, main line, then rate and age on one line. No input or file lines.
   let { job, label, compact = false }: { job: JobSummary; label: string; compact?: boolean } = $props();
-  const shown = $derived(shownDetail(job, live.sample, live.now));
+  const shown = $derived(shownDetail(job, live.sample, live.now, live.receivedAt(job.id)));
   const detail = $derived(shown?.detail ?? null);
   const sample = $derived(shown?.observed ?? false);
   const lines = $derived(detail ? detailLines(detail, live.now) : null);
@@ -37,7 +37,7 @@
     const m = shown ? { source: shown.source, detail: shown.detail } : legacyCounter ? { source: 'legacy' as const, detail: legacyCounter } : null;
     if (!m) return null;
     const view = live.rate(job.id, m.source, m.detail);
-    const stale = m.detail.updated_at_ms !== null && live.now - m.detail.updated_at_ms >= STALE_MS;
+    const stale = isStale(m.detail, live.now);
     const eta = etaText(phaseEtaFor(job, view, m.detail, live.now), compact);
     const waiting = m.detail.total !== null && !m.detail.estimated && m.detail.completed < m.detail.total && (!view || view.kind === 'warming' || (view.kind === 'rate' && view.perSecond > 0));
     return {

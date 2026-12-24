@@ -17,6 +17,9 @@ export class ApiError extends Error {
   }
 }
 
+/** Length of the response text for a parsed body, so a cache can limit its size. */
+export const bodyChars = new WeakMap<object, number>();
+
 export type JobReceipt = JobSummary | { id: string; duplicate_of?: true };
 
 const submitHeaders = (key: string, allowDuplicate: boolean) => ({
@@ -26,6 +29,7 @@ const submitHeaders = (key: string, allowDuplicate: boolean) => ({
 
 async function requestWithStatus<T>(method: string, path: string, body?: unknown, signal?: AbortSignal, extra?: Record<string, string>): Promise<{ data: T; status: number }> {
   let response: Response;
+  let text: string;
   const headers: Record<string, string> = { Accept: 'application/json' };
   // The controller requires JSON content type on POST as CSRF protection.
   if (body !== undefined) headers['Content-Type'] = 'application/json';
@@ -38,11 +42,12 @@ async function requestWithStatus<T>(method: string, path: string, body?: unknown
       credentials: 'same-origin',
       body: body === undefined ? undefined : JSON.stringify(body),
     });
+    text = await response.text();
   } catch (cause) {
     if (cause instanceof DOMException && cause.name === 'AbortError') throw cause;
+    if (cause instanceof DOMException && cause.name === 'TimeoutError') throw new ApiError('The controller did not answer in time.', 0);
     throw new ApiError('The controller is not reachable.', 0);
   }
-  const text = await response.text();
   let data: unknown = undefined;
   if (text) {
     try {
@@ -61,6 +66,7 @@ async function requestWithStatus<T>(method: string, path: string, body?: unknown
     const message = typeof error === 'string' ? error : `Request failed with HTTP ${response.status}.`;
     throw new ApiError(message, response.status, controllerError);
   }
+  if (data && typeof data === 'object') bodyChars.set(data, text.length);
   return { data: data as T, status: response.status };
 }
 

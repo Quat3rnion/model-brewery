@@ -17,8 +17,11 @@
   import { profileStore } from '../lib/profiles.svelte';
   import { BASE_LABEL, shortRev } from '../lib/profiles';
   import { DEFAULT_PROFILE, REV_PREFIX } from '../lib/conversion';
-  import GgufConvert, { type GgufDraft } from '../components/GgufConvert.svelte';
-  import LayerRecipe, { type RecipeDraft } from '../components/LayerRecipe.svelte';
+  import GgufConvert from '../components/GgufConvert.svelte';
+  import LayerRecipe from '../components/LayerRecipe.svelte';
+  import { convertDraft, emptyForm, emptyRecipe } from '../lib/convert-draft.svelte';
+  import { keyed } from '../lib/keyed.svelte';
+  import LoadError from '../components/LoadError.svelte';
   import Hy4Plan from '../components/Hy4Plan.svelte';
   import { conversions, ConversionStarter } from '../lib/conversions.svelte';
   import { buildConversion, conversionRunHref, isActiveConversion, STAGES } from '../lib/conversion';
@@ -45,22 +48,8 @@
   const seedHint = `Enter a whole number from 0 to ${Number.MAX_SAFE_INTEGER.toLocaleString('en-US')}.`;
 
   let step = $state<ConvertStep>('inspect');
-  const emptyForm = (): ConvertForm => ({
-    source: '',
-    bundle: '',
-    extras: { assets: '', ngram: '', vision: '', mtp: '' },
-    host: '',
-    anyHost: false,
-    profile: '',
-    ht_backend: '',
-    i4r_backend: '',
-    q4cp_backend: '',
-    decode_backend: '',
-    seed: null,
-    threads: null,
-    ht_beam: null
-  });
-  let form = $state(emptyForm());
+  const draft = convertDraft;
+  const form = $derived(draft.form);
   let diagnostic = $state(emptyForm());
 
   const STEPS: { id: ConvertStep; label: string; text: string }[] = [
@@ -86,9 +75,7 @@
   const eligible = $derived(poolHosts(hosts));
 
   // ---- Full workflow (default): one durable controller record ----
-  let wfHost = $state('');
-  let wfAny = $state(false);
-  const wfForm = $derived<ConvertForm>({ ...form, host: wfHost, anyHost: wfAny });
+  const wfForm = $derived<ConvertForm>({ ...form, host: draft.host, anyHost: draft.anyHost });
   const wfBuilt = $derived(buildConversion(wfForm, models));
   const wfSource = $derived(models.find((m) => m.id === form.source));
   const MODES = [
@@ -104,16 +91,14 @@
     if (value === mode) return;
     location.hash = value === 'hgn' ? '#/convert' : `#/convert?format=${value}`;
   }
-  let ggufSource = $state('');
-  const emptyGguf = (): GgufDraft => ({ choice: '', assets: '', imatrix: '', threads: null });
-  let ggufDraft = $state(emptyGguf());
-  let layerSource = $state('');
-  const emptyRecipe = (): RecipeDraft => ({ defaultType: 'BF16', overrides: {}, assetId: '' });
-  let recipeDraft = $state(emptyRecipe());
   let hy4Source = $state('');
   let hy4Encode = $state(false);
   const recipeFormat = $derived(hashParam(route.hash, 'output') === 'gguf' ? 'gguf' : 'hgn');
   let diagnosticsOpen = $state(false);
+  untrack(() => {
+    const linked = hashParam(route.hash, 'model');
+    if (linked && !hashParam(route.hash, 'step')) draft.link(linked, formatParam === 'gguf');
+  });
   $effect(() => {
     const hash = route.hash;
     const source = hashParam(hash, 'model');
@@ -127,16 +112,16 @@
           step = requestedStep;
           diagnosticsOpen = true;
         }
-        const draft = requestedStep ? diagnostic : form;
+        const target = requestedStep ? diagnostic : form;
         const model = models.find((m) => m.id === source);
         if (model && !requestedStep && formatParam === 'gguf') {
-          if (['hf', 'gguf', 'safetensors'].includes(model.kind)) ggufSource = model.id;
-        } else if (model && CONVERT_SOURCE_KINDS.has(model.kind)) draft.source = model.id;
+          if (['hf', 'gguf', 'safetensors'].includes(model.kind)) draft.ggufSource = model.id;
+        } else if (model && CONVERT_SOURCE_KINDS.has(model.kind)) target.source = model.id;
         if (host && hosts.some((h) => h.id === host)) {
           if (requestedStep) diagnostic.host = host;
-          else wfHost = host;
+          else draft.host = host;
         }
-        if (profile === 'v2' || profile === 'ht43') draft.profile = profile;
+        if (profile === 'v2' || profile === 'ht43') target.profile = profile;
       });
     }
   });
@@ -145,28 +130,26 @@
   const recipeReads = new SvelteMap<string, JobSummary>();
   const recipeRestarts = new SvelteMap<string, Set<string>>();
   function selectRecipeSource(id: string) {
-    if (id === layerSource) return;
-    layerSource = id;
-    recipeDraft = emptyRecipe();
+    if (id === draft.layerSource) return;
+    draft.layerSource = id;
+    draft.recipe = emptyRecipe();
   }
-  const recipeSource = $derived(models.find((m) => m.id === layerSource && isSafeSource(m.kind)));
+  const recipeSource = $derived(models.find((m) => m.id === draft.layerSource && isSafeSource(m.kind)));
   const recipeKey = $derived(recipeSource && JSON.stringify([
     recipeSource.id, recipeSource.kind, recipeSource.host, recipeSource.path, recipeSource.sha256, recipeSource.bundle_sha256,
   ]));
   $effect(() => {
     if (!stateReady) return;
     if (form.source && !wfSource) form.source = '';
-    if (layerSource && !recipeSource) layerSource = '';
-    if (ggufSource && !models.some((m) => m.id === ggufSource)) ggufSource = '';
+    if (draft.layerSource && !recipeSource) draft.layerSource = '';
+    if (draft.ggufSource && !models.some((m) => m.id === draft.ggufSource)) draft.ggufSource = '';
     if (diagnostic.source && !models.some((m) => m.id === diagnostic.source)) diagnostic.source = '';
   });
   $effect(() => {
     if (profileStore.pendingUse?.startsWith('gguf:') && mode !== 'gguf') setMode('gguf');
   });
   // Saved custom profiles (read-only GET). A revision is chosen as 'rev:<hex>'.
-  $effect(() => {
-    void profileStore.load();
-  });
+  $effect(() => { void profileStore.load(); });
   const savedProfiles = $derived(profileStore.saved.filter((p) => p.compatible));
   const chosenRev = $derived(form.profile.startsWith(REV_PREFIX) ? profileStore.saved.find((p) => p.revision === form.profile.slice(REV_PREFIX.length)) : undefined);
   $effect(() => {
@@ -183,10 +166,10 @@
   const workflow = $derived<Workflow>(hasRevision ? 'custom_profile_conversion' : hasComponents ? 'component_conversion' : 'managed_conversion');
   const poolWorkflow = $derived<Workflow>(hasRevision ? 'pool_custom_profile_conversion' : hasComponents ? 'pool_component_conversion' : 'pool_conversion');
   const snapshot = $derived(brewery.state?.eligibility);
-  const targetId = $derived((wfAny ? '' : wfHost) || wfSource?.host);
+  const targetId = $derived((draft.anyHost ? '' : draft.host) || wfSource?.host);
   const hostChecks = $derived.by(() => {
-    if (wfAny && eligible.length) return eligible.map((host) => checkHost(host.id, poolWorkflow));
-    return targetId ? [checkHost(targetId, wfAny ? poolWorkflow : workflow)] : [];
+    if (draft.anyHost && eligible.length) return eligible.map((host) => checkHost(host.id, poolWorkflow));
+    return targetId ? [checkHost(targetId, draft.anyHost ? poolWorkflow : workflow)] : [];
   });
   function legacyHostCheck(host: Host): EligibilityEntry {
     const fix_anchor = `#/settings/infrastructure?host=${encodeURIComponent(host.id)}&section=policy`;
@@ -222,8 +205,7 @@
     if (hostChecks.length && hostChecks.every((reasons) => reasons.length)) out.push(...hostChecks.flat());
     return out;
   });
-  let strataId = $state('');
-  const strataSource = $derived(models.find(m => m.id === strataId && m.kind === 'hf'));
+  const strataSource = $derived(models.find(m => m.id === draft.strataSource && m.kind === 'hf'));
   const strataBlock = $derived(!strataSource ? 'Choose an edited BF16 checkpoint.'
     : strataSource.available === false ? strataSource.reason || 'The checkpoint is unavailable.'
     : weightCapability(hosts.find(h => h.id === strataSource.host), 'strata_writer', strataSource.host).reason);
@@ -235,27 +217,28 @@
   // Compare by value: polling an unchanged snapshot must not repeat the check.
   const checkState = $derived(checkBody ? JSON.stringify([hosts, snapshot,
     models.filter((model) => candidate?.input_ids.includes(model.id))]) : '');
-  let checked = $state<{ key: string; decision?: EligibilityEntry; error?: string }>();
+  // The last answer for this request stays in use while the page checks it
+  // again, so a refresh of the host or model snapshot does not turn off Start.
+  // The controller checks each conversion again when it receives it.
+  let checked = $state.raw<{ body: string; decision?: EligibilityEntry; error?: string }>();
   const checkKey = $derived(checkBody && JSON.stringify([checkBody, checkState]));
   let retryCheck = $state(0);
-  $effect(() => {
+  keyed(() => `${retryCheck}\u0000${checkKey ?? ''}`, () => {
     const body = checkBody;
-    const key = checkKey;
-    void retryCheck;
-    checked = undefined;
-    if (!body || !key) return;
+    if (checked?.body !== body) checked = undefined;
+    if (!body) return;
     const abort = new AbortController();
     const timer = window.setTimeout(async () => {
       try {
         const decision = await api.conversionEligibility(JSON.parse(body), abort.signal);
-        if (!abort.signal.aborted) checked = { key, decision };
+        if (!abort.signal.aborted) checked = { body, decision };
       } catch (error) {
-        if (!abort.signal.aborted) checked = { key, error: errorText(error) };
+        if (!abort.signal.aborted) checked = { body, error: errorText(error) };
       }
     }, 250);
     return () => { window.clearTimeout(timer); abort.abort(); };
   });
-  const checking = $derived(checkKey !== null && checked?.key !== checkKey);
+  const checking = $derived(checkBody !== null && checked?.body !== checkBody);
   const wfBlockers = $derived.by((): Blocker[] => {
     if (conversions.status === 'unavailable') return [{ text: 'This controller does not provide managed conversions. Use the individual steps below.' }];
     if (!checkBody || checking) return localBlockers;
@@ -269,14 +252,14 @@
   const strata = new ConversionStarter('convert.strata');
   let strataLink: HTMLAnchorElement | undefined = $state();
   function startStrata(event: MouseEvent) {
-    if (mode !== 'strata' || !strataBody || !checkKey || checked?.key !== checkKey || !checked.decision?.eligible) return;
+    if (mode !== 'strata' || !strataBody || checked?.body !== checkBody || !checked?.decision?.eligible) return;
     void strata.start(strataBody, event, () => strataLink);
   }
   let runLink: HTMLAnchorElement | undefined = $state();
   function startConversion(event: MouseEvent) {
     // Submit only on a click, never from an effect.
     attempted = true;
-    if (!wfBuilt.body || !checkKey || checked?.key !== checkKey || !checked.decision?.eligible) return;
+    if (!wfBuilt.body || checked?.body !== checkBody || !checked?.decision?.eligible) return;
     void starter.start(wfBuilt.body, event, () => runLink);
   }
   $effect(() => conversions.watch());
@@ -344,7 +327,7 @@
     <p id="convert-mode-help" class="body small muted">{MODES.find((item) => item.id === mode)?.help}</p>
     {#if mode === 'strata'}
       <div class="body stack">
-        <ModelSelect bind:value={strataId} kinds={['hf']} label="BF16 HF source" hint="The writer runs on the source host." />
+        <ModelSelect bind:value={draft.strataSource} kinds={['hf']} label="BF16 HF source" hint="The writer runs on the source host." />
         <Submit busy={strata.busy} disabled={checking || !checked?.decision?.eligible}
           blockers={strataBlock ? [strataBlock] : checking ? [] : wfBlockers.map(b => b.text)} onclick={startStrata}>Start STRATA conversion</Submit>
         {#if checking}<p class="hint" role="status">Checking this conversion.</p>{/if}
@@ -359,7 +342,7 @@
     {:else if mode === 'recipe'}
       <div class="body stack">
         <div class="grid-2">
-          <ModelSelect bind:value={() => layerSource, selectRecipeSource} kinds={['hf', 'safetensors']} label="Source checkpoint" hint="Choose a SafeTensors file or an indexed HF directory." id="recipe-source" />
+          <ModelSelect bind:value={() => draft.layerSource, selectRecipeSource} kinds={['hf', 'safetensors']} label="Source checkpoint" hint="Choose a SafeTensors file or an indexed HF directory." id="recipe-source" />
           <div class="field">
             <label for="recipe-format">Recipe output</label>
             <select class="input" id="recipe-format" value={recipeFormat} onchange={(event) => {
@@ -374,7 +357,7 @@
         {#if recipeSource}
           {#key recipeKey}
             <LayerRecipe source={recipeSource} format={recipeFormat} starter={recipeStarter}
-              readAttempts={recipeReadAttempts} acceptedReads={recipeReads} restarts={recipeRestarts} bind:draft={recipeDraft} />
+              readAttempts={recipeReadAttempts} acceptedReads={recipeReads} restarts={recipeRestarts} bind:draft={draft.recipe} />
           {/key}
         {:else}
           <p class="hint">Select a source to see if it supports a layer recipe.</p>
@@ -383,10 +366,11 @@
     {:else if mode === 'gguf'}
     <WorkflowGate workflow="gguf_output">
     <div class="body">
-      {#if profileStore.gguf}<GgufConvert catalog={profileStore.gguf} bind:source={ggufSource} bind:draft={ggufDraft} />
+      {#if profileStore.gguf}<GgufConvert catalog={profileStore.gguf} bind:source={draft.ggufSource} bind:draft={draft.gguf} />
       {:else if profileStore.ggufStatus === 'unavailable'}<p class="note warn">This controller does not offer GGUF output.</p>
-      {:else if profileStore.status === 'loading' || profileStore.status === 'idle'}<p class="muted">Loading GGUF types…</p>
-      {:else}<p class="note bad" role="alert">The GGUF catalog could not be loaded.</p>{/if}
+      {:else if profileStore.ggufStatus === 'loading' || profileStore.ggufStatus === 'idle'}<p class="muted">Loading GGUF types…</p>
+      {:else}<LoadError text="The GGUF catalog could not be loaded: {profileStore.ggufError}" retry={() => profileStore.load(true)} />{/if}
+      {#if profileStore.gguf && profileStore.ggufSavedError}<LoadError text="Saved GGUF profiles could not be loaded: {profileStore.ggufSavedError}" retry={() => profileStore.load(true)} />{/if}
     </div>
     </WorkflowGate>
     {:else}
@@ -399,10 +383,10 @@
     <WorkflowGate workflow="managed_conversion">
     <div class="body stack">
       <div class="grid-2">
-        <ModelSelect bind:value={form.source} kinds={CONVERT_SOURCE_KINDS} label="Source checkpoint" hint="Hugging Face BF16 directory, GGUF or HGN." id="wf-source" error={fieldError(visible, 'source')} onblur={() => (touched.source = true)} />
+        <ModelSelect bind:value={draft.form.source} kinds={CONVERT_SOURCE_KINDS} label="Source checkpoint" hint="Hugging Face BF16 directory, GGUF or HGN." id="wf-source" error={fieldError(visible, 'source')} onblur={() => (touched.source = true)} />
         <div class="field">
           <label for="wf-profile">Output profile</label>
-          <select id="wf-profile" class="input" bind:value={form.profile} onblur={() => (touched.profile = true)}
+          <select id="wf-profile" class="input" bind:value={draft.form.profile} onblur={() => (touched.profile = true)}
             aria-invalid={!!fieldError(visible, 'profile')} aria-describedby={fieldError(visible, 'profile') ? 'wf-profile-error wf-profile-hint' : 'wf-profile-hint'} aria-required="true">
             <option value="" disabled>Choose a profile</option>
             <option value={DEFAULT_PROFILE}>Converter default profile</option>
@@ -425,26 +409,27 @@
       </div>
       <div class="grid-2">
         <div class="field">
-          {#if wfAny}
+          {#if draft.anyHost}
             <span class="flabel">Run on</span>
             <p class="hint">
               The controller assigns the conversion to an idle pool worker and keeps all four stages on it.
               {eligible.length ? `Pool: ${eligible.map((h) => h.name ?? h.id).join(', ')}.` : 'No pool is configured, so it runs on the source host.'}
             </p>
           {:else}
-            <HostSelect bind:value={wfHost} {workflow} fallbackEligibility={legacyHostCheck} label="Run on" optional optionalLabel="Host of the source" id="wf-host" error={fieldError(visible, 'host')} onblur={() => (touched.host = true)} />
+            <HostSelect bind:value={draft.host} {workflow} fallbackEligibility={legacyHostCheck} label="Run on" optional optionalLabel="Host of the source" id="wf-host" error={fieldError(visible, 'host')} onblur={() => (touched.host = true)} />
           {/if}
-          <label class="inline"><input type="checkbox" bind:checked={wfAny} /> Any eligible pool worker</label>
+          <label class="inline"><input type="checkbox" bind:checked={draft.anyHost} /> Any eligible pool worker</label>
         </div>
       </div>
 
-      {#if wfSource}<ComponentPicker bind:value={form.extras} source={wfSource} idPrefix="wf-comp" linkedIndexer={hashParam(route.hash, 'indexer')} />{/if}
+      {#if profileStore.status === 'error'}<LoadError text="Saved custom profiles could not be loaded: {profileStore.error}" retry={() => profileStore.load(true)} />{/if}
+      {#if wfSource}<ComponentPicker bind:value={draft.form.extras} source={wfSource} idPrefix="wf-comp" linkedIndexer={hashParam(route.hash, 'indexer')} />{/if}
       <Advanced changed={optsChangedWf}>
         <div class="grid-3">
           {#each ['ht_backend', 'i4r_backend', 'q4cp_backend'] as const as key (key)}
             <div class="field">
               <label for="wf-{key}">{key.replace('_backend', '').toUpperCase()} encoder backend</label>
-              <select id="wf-{key}" class="input" bind:value={form[key]} aria-describedby="wf-{key}-hint">
+              <select id="wf-{key}" class="input" bind:value={draft.form[key]} aria-describedby="wf-{key}-hint">
                 <option value="">Converter default</option>
                 {#each CONVERT_ENUMS.backend as b (b)}<option value={b}>{b}</option>{/each}
               </select>
@@ -453,22 +438,22 @@
           {/each}
           <div class="field">
             <label for="wf-seed">Seed <span class="muted">(optional)</span></label>
-            <input id="wf-seed" class="input num" type="number" min="0" max={Number.MAX_SAFE_INTEGER} step="1" bind:value={form.seed} inputmode="numeric" aria-describedby="wf-seed-hint" />
+            <input id="wf-seed" class="input num" type="number" min="0" max={Number.MAX_SAFE_INTEGER} step="1" bind:value={draft.form.seed} inputmode="numeric" aria-describedby="wf-seed-hint" />
             <span class="hint" id="wf-seed-hint">{seedHint}</span>
           </div>
           <div class="field">
             <label for="wf-threads">Threads <span class="muted">(optional)</span></label>
-            <input id="wf-threads" class="input num" type="number" min="1" max="64" step="1" bind:value={form.threads} inputmode="numeric" />
+            <input id="wf-threads" class="input num" type="number" min="1" max="64" step="1" bind:value={draft.form.threads} inputmode="numeric" />
             <span class="hint">1 to 64.</span>
           </div>
           <div class="field">
             <label for="wf-beam">HT beam <span class="muted">(optional)</span></label>
-            <input id="wf-beam" class="input num" type="number" min="1" max="256" step="1" bind:value={form.ht_beam} inputmode="numeric" />
+            <input id="wf-beam" class="input num" type="number" min="1" max="256" step="1" bind:value={draft.form.ht_beam} inputmode="numeric" />
             <span class="hint">1 to 256.</span>
           </div>
           <div class="field">
             <label for="wf-dec">Verify decode backend</label>
-            <select id="wf-dec" class="input" bind:value={form.decode_backend}>
+            <select id="wf-dec" class="input" bind:value={draft.form.decode_backend}>
               <option value="">Converter default</option>
               {#each CONVERT_ENUMS.backend as b (b)}<option value={b}>{b}</option>{/each}
             </select>
@@ -481,7 +466,7 @@
       <div class="row">
         <button type="button" class="btn primary" disabled={!checked?.decision?.eligible || !checkBody || checking || !!wfBlockers.length || starter.busy} onclick={startConversion}>Start conversion</button>
         {#if checking && conversions.status !== 'unavailable'}<span class="hint" role="status">Checking this conversion.</span>{/if}
-        {#if checkKey && checked?.key === checkKey && checked.error}
+        {#if checkBody && checked?.body === checkBody && checked.error}
           <button type="button" class="btn small" onclick={() => { checked = undefined; retryCheck++; }}>Check again</button>
         {/if}
       </div>
