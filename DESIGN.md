@@ -13,7 +13,7 @@ inputs again. A failed `hf_download` on a named remote worker can use the
 same `host` only through the controller API (`POST /api/jobs`). The Library
 form uses the controller's download service.
 
-Show the connection state with text, not only a dot. The header reports Connecting, Connected, or Retrying. Keep running-job progress and cancellation available in the shared shell. On small screens, let the operator hide the job details without hiding the counts.
+Show the connection state with text, not only a dot. The header reports Connecting, Connected, or Retrying with the time of the last update. While the page retries, a pinned bar states how old the page is. A polite live region in `App.svelte` states when a job ends. Keep running-job progress and cancellation available in the shared shell. On small screens, let the operator hide the job details without hiding the counts. With more than two running jobs, the details start hidden there.
 
 ## Visual tokens
 
@@ -37,13 +37,15 @@ Use `--line-strong` for control borders and `--focus` for focus indicators. In d
 
 ## Controls and operator actions
 
-Use `web/src/components/Submit.svelte` for gated job actions. It disables the button while busy or blocked. It shows the blocking reasons beside the action.
+Use `web/src/components/Submit.svelte` for gated job actions. It disables the button while busy or blocked. It shows the blocking reasons beside the action. Do not disable a main button without a visible reason.
 
 Keep a review step before destructive actions. Use `web/src/components/Confirm.svelte` for each inline confirmation. It focuses the safe choice and returns focus. It does not put the dangerous choice under the pointer, and a double click does not confirm. Put one line on the consequence in its body. `web/src/components/CancelButton.svelte` uses it to confirm cancellation. `web/src/views/Library.svelte` confirms removal of an entry and states that the source files stay on the host. Entries on Backend downloads cannot be registered again by hand.
 
 Show unsaved changes and their available actions. `web/src/views/Settings.svelte` provides Save and Discard changes. `web/src/views/Profiles.svelte` saves a new immutable revision. `web/src/views/Weights.svelte` puts visual and typed GGUF edits in one manual proposal. It shows the proposed values and requires confirmation before it applies a separate revision.
 
 Keep optional settings in disclosures. `web/src/components/Advanced.svelte` and the Convert view use `details.disclosure` for advanced or diagnostic controls.
+
+Jobs lists running jobs, then waiting jobs in start order with their position, then ended jobs with the newest first. A waiting job shows text, not a progress bar. The group, kind, host and text filters are in the address. `App.svelte` restores the scroll position and the focused link on Back and Forward.
 
 Keep job status truthful. Jobs stay on the controller when an operator leaves the page. Show queued, running, failed, cancelled, and finished states with their text labels. Keep errors beside the action or field that needs attention.
 
@@ -91,7 +93,7 @@ Convert uses the four-stage host decisions from `/api/state`. A complete managed
 
 Pair status color with words and shapes. `web/src/components/Badge.svelte` gives each status a text label and a shape. Do not use color as the only state signal.
 
-At 760 px, the header stops being sticky and the section links wrap. Shared two- and three-column grids become one column. At 640 px, `stackable` tables use a block layout. Cells with `data-label` show their labels. Put wide tables in `.table-wrap`.
+All section links are always visible. Do not hide them in a sideways scroll. From 1561 px, the header is one row. From 1121 to 1560 px, the sections have their own row, which stays in view when the first row scrolls away. At 1120 px and below, the links wrap and the header is not sticky. `--pinned` in `app.css` is the height of the pinned part; use it for each sticky element at the top. At 760 px, shared two- and three-column grids become one column. At 640 px, `stackable` tables use a block layout. Cells with `data-label` show their labels. Put wide tables in `.table-wrap`.
 
 Keep wide data views inside local scroll areas. `web/src/components/weights/HeatGrid.svelte` and `web/src/components/trace/MatrixHeat.svelte` use a scroll wrapper and keyboard grid semantics. `MatrixHeat.svelte` also gives the values as a table. Above 4,096 cells it draws a canvas and shows the table in pages. Use `.break` for long paths, hashes, and IDs so they do not widen the page.
 
@@ -103,6 +105,7 @@ In Jobs, the tensor sensitivity result uses a layer-by-tensor table as its heatm
 - `web/src/lib/store.svelte.ts` keeps the objects that did not change between polls. Do not change the objects in `brewery.state` or `brewery.details`.
 - Do not read a job, host or revision object in an effect: a poll can replace it. Use `keyed(() => id, …)` from `web/src/lib/keyed.svelte.ts` with IDs and states. A component prop such as `id={job.id}` also reads the object, so derive the value in the component first.
 - Use `JobReader` for the full record of one job. Its `finished` value is null until the record has the state that the job list shows. Show `LoadError` with Retry when a read fails.
+- Show a GGUF entry with `entryLabel(model, jobs)`, so that its preset is visible. Show a large record with `RawJson.svelte`: it puts the text in the page only while the disclosure is open.
 
 ## Workbench flow tests
 
