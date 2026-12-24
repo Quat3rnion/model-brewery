@@ -2711,8 +2711,9 @@ The HGN screen compares the positive and negative sides of the reviewed
 held-out pairs. It reports the stock marker, matched random-direction
 scores, control-set shifts, KL, and the Pareto front. For `response_length`,
 the marker is first-token non-EOS probability. It is a continuation proxy,
-not a measure of generated length. The HGN screen generates no text and
-creates no scratch children. Read the receipt with `get_job`.
+not a measure of generated length. The HGN screen accepts only a direction
+from a built-in behavior. It refuses a registered contrast. The HGN screen
+generates no text and creates no scratch children. Read the receipt with `get_job`.
 
 #### GGUF search
 
@@ -3291,8 +3292,13 @@ and sizes. Pass `"registered":{"name":"<set-name>"}` (name only) to
 `compute_direction` or `search_ablation` to fit or screen with that set on
 the tune partition. The controller fills the digest from its own store, so
 the `final_gate` digest never reaches a fitting request. A registered
-`search_ablation` also takes the configured first-token `marker` and optional
-`marker_tokens`. For a GGUF pair, add
+`search_ablation` also needs the configured first-token `marker` and its
+`marker_tokens`. This works for GGUF only. The HGN screen refuses a
+registered contrast, because its runtime scores only the built-in behaviors.
+The GGUF screen scores the sum of the first-token probabilities of
+`marker_tokens`. A lower value is better. A prompt counts as a hit at 5% or
+more. The `marker` text must tokenize to one of those IDs after the assistant
+header, or the job fails. The receipt lists the scored IDs. For a GGUF pair, add
 `"registered_marker":{"name":"<set-name>","partition":"tune"}` to `run_checks`.
 Use `final_gate` only once you select the candidate. Compiled-program and HGN
 checks do not accept this option.

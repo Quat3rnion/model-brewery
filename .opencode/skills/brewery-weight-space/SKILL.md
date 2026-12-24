@@ -54,8 +54,9 @@ REST. Keep secrets out of goals, tool arguments, and outputs.
    Call `list_evaluation_sets` to find operator-registered sets. Pass
    `registered: {"name":"<set-name>"}` (name only) to `compute_direction` or
    `search_ablation` to fit or screen on the tune partition; the controller
-   pins the digest. A registered `search_ablation` also takes the configured
-   first-token `marker` and optional `marker_tokens`. Pass
+   pins the digest. A registered `search_ablation` works on GGUF only and also
+   needs the first-token `marker` and `marker_tokens`; the screen scores those
+   tokens. HGN screens refuse a registered contrast. Pass
    `registered_marker: {"name":"<set-name>","partition":"tune"}` to `run_checks`.
    Reserve `final_gate` for the final check after you fix the candidate.
    `final_gate` never applies to fitting.
