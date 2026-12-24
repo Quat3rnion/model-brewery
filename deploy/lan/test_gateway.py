@@ -67,7 +67,7 @@ class GatewayTest(unittest.TestCase):
         resources = contextlib.ExitStack()
         cls.addClassCleanup(resources.close)
         state = Path(resources.enter_context(tempfile.TemporaryDirectory(
-            prefix="brewery-gateway-", dir="/arboretum",
+            prefix="brewery-gateway-",
         )))
         (state / "tls").mkdir(mode=0o700)
         proxy_socket = state / "upstream.sock"

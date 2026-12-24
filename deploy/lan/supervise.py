@@ -21,11 +21,10 @@ import tempfile
 import time
 
 
-RUN = Path("/mnt/games/model-brewery/local-sm120")
 PROC = Path("/proc")
 UID = os.getuid()
 LOOPBACK = "127.0.0.1"
-EXE = RUN / "bin/brewery"
+IDLE_SECONDS = 900  # Longer than the slowest silent admin request.
 
 
 def identify(proc, exes, data):
@@ -157,8 +156,9 @@ async def dial(target, exes, data, trace):
     raise ConnectionError("Brewery process exited")
 
 
-async def copy(reader, writer, trace, counter):
+async def copy(reader, writer, trace, counter, touch):
     while data := await reader.read(65536):
+        touch()
         writer.write(data)
         await writer.drain()
         trace[counter] += len(data)
@@ -177,7 +177,7 @@ def publish_port(path, port):
             pending.unlink(missing_ok=True)
 
 
-async def serve(path, exes, data):
+async def serve(path, exes, data, idle=IDLE_SECONDS):
     target = None
     active = 0
     sequence = 0
@@ -210,11 +210,16 @@ async def serve(path, exes, data):
         try:
             incoming, upstream = await dial(target, exes, data, trace)
             trace["phase"] = "relay"
-            tasks = [asyncio.create_task(copy(reader, upstream, trace, "to_upstream_bytes"),
-                                         name="relay_to_upstream"),
-                     asyncio.create_task(copy(incoming, writer, trace, "from_upstream_bytes"),
-                                         name="relay_from_upstream")]
-            await asyncio.gather(*tasks)
+            # A connection with no bytes in either direction gives its slot back.
+            async with asyncio.timeout(idle) as quiet:
+                def touch():
+                    quiet.reschedule(asyncio.get_running_loop().time() + idle)
+
+                tasks = [asyncio.create_task(copy(reader, upstream, trace, "to_upstream_bytes", touch),
+                                             name="relay_to_upstream"),
+                         asyncio.create_task(copy(incoming, writer, trace, "from_upstream_bytes", touch),
+                                             name="relay_from_upstream")]
+                await asyncio.gather(*tasks)
             if trace["to_upstream_bytes"] and not trace["from_upstream_bytes"]:
                 failure("upstream_eof_without_response")
         except OSError as exc:
@@ -250,7 +255,7 @@ async def serve(path, exes, data):
         publish_port(port_file, 0)
 
 
-def serve_locked(path, exes, data):
+def serve_locked(path, exes, data, idle=IDLE_SECONDS):
     if path.resolve() != path or not private_dir(path.parent):
         raise ValueError("the socket must be in a canonical 0700 directory owned by the current UID")
     os.umask(0o077)
@@ -264,7 +269,7 @@ def serve_locked(path, exes, data):
                 raise ValueError("refusing to replace non-socket path")
             # Only a cooperating shim is expected in this private directory.
             path.unlink()
-        asyncio.run(serve(path, exes, data))
+        asyncio.run(serve(path, exes, data, idle))
 
 
 def private_dir(path):
@@ -276,21 +281,26 @@ def private_dir(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["serve", "status"])
-    parser.add_argument("--exe", type=Path, action="append", default=[],
-                        help="Also trust this exact canonical controller executable (repeatable).")
-    parser.add_argument("--data-dir", type=Path, default=RUN / "controller")
+    parser.add_argument("--exe", type=Path, action="append", required=True,
+                        help="Trust this exact canonical controller executable (repeatable).")
+    parser.add_argument("--data-dir", type=Path,
+                        default=os.environ.get("BREWERY_DATA")
+                        or Path.home() / ".local/share/model-brewery/state",
+                        help="Controller data directory. Default: BREWERY_DATA.")
+    parser.add_argument("--idle-timeout", type=float, default=IDLE_SECONDS,
+                        help="Seconds without traffic before the relay closes a connection.")
     parser.add_argument("--socket", type=Path, help="Private Unix socket path for the Caddy upstream.")
     args = parser.parse_args()
     if any(not exe.is_absolute() for exe in args.exe):
         parser.error("--exe must be an absolute canonical path")
     if (args.command == "serve") != (args.socket is not None):
         parser.error("--socket is required only with serve")
-    exes = (EXE, *args.exe)
+    exes = tuple(args.exe)
     try:
         if not private_dir(args.data_dir):
             parser.error("--data-dir must be a canonical 0700 directory owned by the current UID")
         if args.command == "serve":
-            serve_locked(args.socket, exes, args.data_dir)
+            serve_locked(args.socket, exes, args.data_dir, args.idle_timeout)
             return 0
         target = discover(exes, args.data_dir)
     except (OSError, ValueError, RuntimeError) as exc:

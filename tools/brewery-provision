@@ -215,28 +215,45 @@ with tempfile.TemporaryDirectory(prefix=".install-", dir=parent_fd) as stage:
     stagedir = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     os.fsync(stagedir)
     os.close(stagedir)
+    def intact(published):
+        if set(os.listdir(published)) != set(names) | {"worker.json"}:
+            return False
+        for name in (*names, "worker.json"):
+            try:
+                readfd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=published)
+            except OSError:
+                return False
+            with os.fdopen(readfd, "rb") as existing:
+                md = os.fstat(existing.fileno())
+                if not stat.S_ISREG(md.st_mode) or md.st_uid != uid or md.st_nlink != 1:
+                    return False
+                if name == "worker.json":
+                    if md.st_mode & 0o777 != 0o600 or existing.read(len(config) + 1) != config:
+                        return False
+                    continue
+                if md.st_size != files[name]["size"] or md.st_mode & 0o777 != 0o700:
+                    return False
+                with open(os.path.join(stage, name), "rb") as expected:
+                    while data := expected.read(1 << 20):
+                        if existing.read(len(data)) != data:
+                            return False
+        return True
+
     try:
         published = os.open(bundle, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=rootfd)
     except FileNotFoundError:
-        os.rename(os.path.basename(stage), bundle, src_dir_fd=rootfd, dst_dir_fd=rootfd)
-        os.fsync(rootfd)
+        keep = False
     else:
         md = os.fstat(published)
         assert md.st_uid == uid and md.st_mode & 0o777 == 0o700
-        assert set(os.listdir(published)) == set(names) | {"worker.json"}
-        for name in (*names, "worker.json"):
-            readfd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=published)
-            with os.fdopen(readfd, "rb") as existing:
-                md = os.fstat(existing.fileno())
-                assert stat.S_ISREG(md.st_mode) and md.st_uid == uid and md.st_nlink == 1
-                if name == "worker.json":
-                    assert md.st_mode & 0o777 == 0o600 and existing.read(len(config) + 1) == config
-                else:
-                    assert md.st_size == files[name]["size"] and md.st_mode & 0o777 == 0o700
-                    with open(os.path.join(stage, name), "rb") as expected:
-                        while data := expected.read(1 << 20):
-                            assert existing.read(len(data)) == data
+        keep = intact(published)
         os.close(published)
+        if not keep:
+            # A damaged bundle is moved aside, not removed: a process can still use it.
+            os.rename(bundle, f".damaged-{os.urandom(8).hex()}", src_dir_fd=rootfd, dst_dir_fd=rootfd)
+    if not keep:
+        os.rename(os.path.basename(stage), bundle, src_dir_fd=rootfd, dst_dir_fd=rootfd)
+        os.fsync(rootfd)
 print(json.dumps({"installed": bundle}), flush=True)
 """
 

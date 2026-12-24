@@ -21,11 +21,17 @@ capture = PROVISION["capture"]
 need = PROVISION["need"]
 MAX_PACKAGE = 512 << 20
 REMOTE = r"""
-import hashlib, json, os, pathlib, pwd, re, shutil, stat, subprocess, sys, tarfile, tempfile
+import hashlib, json, os, pathlib, pwd, re, shutil, signal, stat, subprocess, sys, tarfile, tempfile
 os.umask(0o077)
 uid = os.geteuid()
 home = pathlib.Path(pwd.getpwuid(uid).pw_dir)
 request = json.loads(sys.stdin.buffer.readline(8193))
+def expired(*_):
+    raise TimeoutError("editor setup deadline")
+# The controller side stops waiting after 115 s and this program continues
+# without it. Stop first, so that no editor appears after a reported failure.
+signal.signal(signal.SIGALRM, expired)
+signal.alarm(request.get("deadline", 105))
 model = pathlib.Path(request["model_directory"])
 assert uid != 0 and sys.platform == "linux"
 assert re.fullmatch(r"/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", str(home)) and home.resolve() == home
@@ -105,27 +111,36 @@ with tempfile.TemporaryDirectory(prefix=".install-", dir=parent) as stage_name:
                BREWERY_WEIGHT_EDIT=str(dest / "brewery-weight-edit"), BREWERY_WEIGHT_TUNE=str(dest / "brewery-weight-tune"))
     config = {"root":str(dest / "state"), "engine":str(dest / "brewery-engine"), "source_roots":[str(model)],
               "engine_env":env, "weight_editor_host":request["worker"]}
-    if model.stat().st_dev != parent.stat().st_dev and os.access(model.parent, os.W_OK | os.X_OK):
-        # The editor package lives in HOME, but scratch must share the model's
-        # filesystem. Use a private sibling outside the approved source root.
-        scratch_parent = model.parent / "brewery-private-hf-scratch"
-        scratch_parent.mkdir(mode=0o700, exist_ok=True)
-        check_dir(scratch_parent)
-        assert stat.S_IMODE(scratch_parent.lstat().st_mode) == 0o700
-        scratch = scratch_parent / request["generation"]
-        scratch.mkdir(mode=0o700)
-        config["indexed_scratch_root"] = str(scratch)
-    with (stage / "worker.json").open("x") as out:
-        json.dump(config, out)
-        out.flush()
-        os.fchmod(out.fileno(), 0o600)
-        os.fsync(out.fileno())
-    (stage / "state").mkdir(mode=0o700)
-    assert not dest.exists() and not dest.is_symlink()
-    stage.rename(dest)
-    fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    os.fsync(fd)
-    os.close(fd)
+    made = None
+    try:
+        if model.stat().st_dev != parent.stat().st_dev and os.access(model.parent, os.W_OK | os.X_OK):
+            # The editor package lives in HOME, but scratch must share the model's
+            # filesystem. Use a private sibling outside the approved source root.
+            scratch_parent = model.parent / "brewery-private-hf-scratch"
+            scratch_parent.mkdir(mode=0o700, exist_ok=True)
+            check_dir(scratch_parent)
+            assert stat.S_IMODE(scratch_parent.lstat().st_mode) == 0o700
+            scratch = scratch_parent / request["generation"]
+            scratch.mkdir(mode=0o700)
+            made = scratch
+            config["indexed_scratch_root"] = str(scratch)
+        with (stage / "worker.json").open("x") as out:
+            json.dump(config, out)
+            out.flush()
+            os.fchmod(out.fileno(), 0o600)
+            os.fsync(out.fileno())
+        (stage / "state").mkdir(mode=0o700)
+        assert not dest.exists() and not dest.is_symlink()
+        signal.alarm(0)
+        stage.rename(dest)
+        fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        os.fsync(fd)
+        os.close(fd)
+    except BaseException:
+        if made is not None:
+            # Nothing has written to it: the editor was not published.
+            made.rmdir()
+        raise
 print(json.dumps({"root":str(dest)}))
 """
 

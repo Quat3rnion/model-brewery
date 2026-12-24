@@ -125,6 +125,12 @@ async fn main() -> Result<(), Error> {
         println!("brewery-release-activation-v1");
         return Ok(());
     }
+    // `flock --no-fork` passes the workflow lock to this process. A detached
+    // worker that inherits it keeps the lock after the controller stops.
+    // SAFETY: this only sets close-on-exec; it closes no descriptor.
+    unsafe {
+        libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, libc::CLOSE_RANGE_CLOEXEC);
+    }
     let listen: SocketAddr = env::var("BREWERY_LISTEN")
         .unwrap_or_else(|_| "127.0.0.1:4141".into())
         .parse()?;
