@@ -85,7 +85,7 @@ export class Poller<T> {
       this.stop();
       return;
     }
-    const delay = this.#failures ? Math.max(period, Math.min(MAX_BACKOFF_MS, Math.max(period, RETRY_MS) * 2 ** this.#failures)) : period;
+    const delay = this.#failures ? Math.max(period, Math.min(MAX_BACKOFF_MS, RETRY_MS * 2 ** this.#failures)) : period;
     const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
     this.#timer = setTimeout(() => void this.refresh(), hidden ? Math.max(delay, HIDDEN_MS) : delay);
   }

@@ -25,12 +25,17 @@ export class JobReader {
    */
   constructor(private job: () => Target | null | undefined, { follow }: { follow?: number } = {}) {
     let settled = false;
+    let waiting: string | null = null;
     this.#poll = new Poller<JobDetail>({
       // loadJob has its own time limit, and other views can share the request.
       timeoutMs: 65_000,
       load: async () => {
         const { id, state } = this.#target!;
-        const detail = await brewery.loadJob(id, this.#retry || !isTerminal(state));
+        // The poller asks again before an answer only after a wake-up or Retry.
+        const replace = waiting === id;
+        waiting = id;
+        const read = brewery.loadJob(id, this.#retry || !isTerminal(state), replace);
+        const detail = await read.finally(() => { waiting = null; });
         if (detail.id !== id) throw new Error('The controller returned a different job.');
         return detail;
       },

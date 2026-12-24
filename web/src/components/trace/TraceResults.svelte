@@ -21,7 +21,12 @@
   import MatrixHeat from './MatrixHeat.svelte';
   import RoutingAtlas from './RoutingAtlas.svelte';
 
-  let { jobId, result, hasSae = false }: { jobId: string; result: unknown; hasSae?: boolean } = $props();
+  let props: { jobId: string; result: unknown; hasSae?: boolean } = $props();
+  // Derived: the parent reads these from job objects that polls replace. The
+  // effects below must run only when the values change.
+  const jobId = $derived(props.jobId);
+  const result = $derived(props.result);
+  const hasSae = $derived(props.hasSae ?? false);
 
   const promptCount = $derived(Math.max(1, (obj(result)?.prompts as unknown[] | undefined)?.length ?? 1));
   let prompt = $state(0);

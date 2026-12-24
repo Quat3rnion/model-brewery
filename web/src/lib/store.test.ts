@@ -64,13 +64,13 @@ describe('loadJob', () => {
     await store.loadJob('a');
     expect(read).toHaveBeenCalledTimes(1);
   });
-  it('remembers a failure until the retry time', async () => {
+  it('tries once more after a failure, then waits for the retry time', async () => {
     const store = await loaded([job('a', 'succeeded')]);
     read.mockRejectedValue(new ApiError('down', 500));
-    for (let i = 0; i < 3; i++) await expect(store.loadJob('a')).rejects.toThrow('down');
-    expect(read).toHaveBeenCalledTimes(1);
-    await expect(store.loadJob('a', true)).rejects.toThrow('down');
+    for (let i = 0; i < 5; i++) await expect(store.loadJob('a')).rejects.toThrow('down');
     expect(read).toHaveBeenCalledTimes(2);
+    await expect(store.loadJob('a', true)).rejects.toThrow('down');
+    expect(read).toHaveBeenCalledTimes(3);
     await vi.advanceTimersByTimeAsync(60_000);
     read.mockResolvedValue(detail('a', 'succeeded', 1));
     await store.loadJob('a');

@@ -65,16 +65,18 @@ export class Brewery {
 
   /**
    * Full job record with result and event log. Terminal results are immutable,
-   * so they are cached. Callers share one request per job and state. After a
-   * failure, a call without `force` gets the same error until the retry time.
+   * so they are cached. Callers share one request per job and state. The next
+   * poll can try once more after a failure. After that, a call without `force`
+   * gets the same error until the retry time. `replace` does not wait for a
+   * request in flight, for example one that a computer sleep left without an answer.
    */
-  loadJob(id: string, force = false): Promise<JobDetail> {
+  loadJob(id: string, force = false, replace = false): Promise<JobDetail> {
     return untrack(() => {
       const cached = this.details[id];
       if (cached && !force && isTerminal(cached.state)) return Promise.resolve(cached);
       const state = this.state?.jobs.find((job) => job.id === id)?.state;
       const active = this.#reads.get(id);
-      if (active && active.state === state) return active.read;
+      if (active && active.state === state && !replace) return active.read;
       const failure = this.#failed.get(id);
       if (failure && !force && Date.now() < failure.until) return Promise.reject(failure.error);
       const read = api.job(id, AbortSignal.timeout(JOB_TIMEOUT_MS)).then((detail) => {
@@ -87,7 +89,7 @@ export class Brewery {
       }, (error) => {
         if (this.#reads.get(id)?.read === read) {
           const count = (failure?.count ?? 0) + 1;
-          this.#failed.set(id, { error, count, until: Date.now() + Math.min(MAX_RETRY_MS, RETRY_MS * 2 ** (count - 1)) });
+          this.#failed.set(id, { error, count, until: Date.now() + (count === 1 ? 0 : Math.min(MAX_RETRY_MS, RETRY_MS * 2 ** (count - 1))) });
         }
         throw error;
       }).finally(() => {
