@@ -23,11 +23,13 @@
 <section aria-labelledby="{uid}-h" class="stack">
   <h3 id="{uid}-h">Stored files</h3>
   <p class="small muted">This revision is published, or a published revision comes from it. Its files stay on the controller until you remove them. They do not count against the revision limit.</p>
+  <div>
   <Confirm trigger="Remove files…" name="Confirm file removal" keep="Keep files" confirm="Remove files" busyLabel="Removing…" boxed action={discard} {next}>
     Remove the files of revision <span class="mono">{rev.id.slice(0, 8)}</span>? You cannot get them back, and you cannot edit, check or compare this revision again.
     {#if rev.library_model_id}The Library entry uses the same file. The entry stays, but its file is gone.{/if}
     {#if rev.gguf}This also removes the private GGUF file ({formatBytes(rev.gguf.bytes)}).{/if}
   </Confirm>
+  </div>
 </section>
 
 <style>

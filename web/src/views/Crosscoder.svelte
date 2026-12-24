@@ -128,9 +128,11 @@
           </a>
           {#if r.weights_sha256}<span class="xs muted">SHA-256 <span class="mono" title={r.weights_sha256}>{shortHash(r.weights_sha256)}</span></span>{/if}
         </div>
+        <div>
         <Confirm trigger="Remove report…" name="Confirm report removal" keep="Keep report" confirm="Remove report" busyLabel="Removing…" boxed action={remove} next={() => removedElement}>
           Remove this report and its weight file? You cannot get them back. Findings keep the values that they recorded.
         </Confirm>
+        </div>
       </div>
     </section>
 

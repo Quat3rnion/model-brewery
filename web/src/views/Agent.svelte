@@ -280,10 +280,12 @@
             </dl>
             {#if detail.status === 'running'}
               {#key detail.id}
+                <div>
                 <Confirm trigger="Cancel session" name="Confirm cancel" keep="Keep running" confirm="Confirm cancel" busyLabel="Cancelling…"
                   small={false} boxed action={cancel} next={() => heading}>
                   The agent sends no more requests. A tool that already started can finish, and queued jobs continue. Cancel those jobs separately.
                 </Confirm>
+                </div>
               {/key}
             {:else if activeJobs}
               <p class="note warn small">{activeJobs === 1 ? '1 job of this session is' : `${activeJobs} jobs of this session are`} still active. The end of a session does not stop its jobs. Open a job below to cancel it.</p>

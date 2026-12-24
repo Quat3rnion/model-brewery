@@ -209,7 +209,7 @@
     <p class="muted small" aria-live="polite">Loading trace summary…</p>
   {:else}
     <dl class="facts small">
-      <div><dt>Model</dt><dd class="break">{#if props.modelName}{props.modelName} {/if}<span class="mono" class:muted={!!props.modelName}>{summary.model_id}</span></dd></div>
+      <div><dt>Model</dt><dd class="break">{#if props.modelName}{props.modelName}{' '}{/if}<span class="mono" class:muted={!!props.modelName}>{summary.model_id}</span></dd></div>
       <div><dt>Model SHA-256</dt><dd class="mono" title={summary.model_sha256}>{shortHash(summary.model_sha256)}</dd></div>
       {#if summary.runtime === 'hgn_cpu'}
         <div><dt>HGN CPU</dt><dd class="mono" title={summary.runtime_sha256}>{shortHash(summary.runtime_sha256 ?? '')}</dd></div>

@@ -111,7 +111,7 @@
       </label>
     {/if}
     {#if submission.error}<p class="note bad" role="alert">{submission.error}</p>{/if}
-    <div role="status">
+    <div role="status" class="moved">
       {#if !pending && !submission.busy}<p class="note warn small">{live ? `The state is now ${scratchState(live).label}.` : 'This revision was discarded.'} Another client changed it while this dialog was open. You cannot approve it here.</p>{/if}
     </div>
     <div class="actions">
@@ -195,6 +195,9 @@
   .ack input {
     flex: none;
     margin-top: 2px;
+  }
+  .moved:not(:has(p)) {
+    margin-bottom: calc(-1 * var(--s-3));
   }
   .actions {
     display: flex;

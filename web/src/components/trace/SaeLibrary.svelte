@@ -8,7 +8,6 @@
   import LoadError from '../LoadError.svelte';
 
   let { modelName }: { modelName: (id: string) => string } = $props();
-  let open = $state(false);
   let rows = $state.raw<SaeVersion[] | null>(null);
   let error = $state<string | null>(null);
   let request: AbortController | undefined;
@@ -40,7 +39,7 @@
 <section class="panel" aria-labelledby="sae-h">
   <header><h2 id="sae-h">Saved SAEs</h2></header>
   <div class="body">
-    <details class="disclosure" bind:open ontoggle={() => { if (open && !rows) void load(); }}>
+    <details class="disclosure" ontoggle={(event) => { if (event.currentTarget.open && !rows) void load(); }}>
       <summary><span class="small">Versions and weights</span></summary>
       <div class="list">
         <p class="small muted">A trace can name the sparse autoencoder (SAE) features of its activations. Add an SAE through the API. Removed weights do not come back, and their version number is not used again.</p>
