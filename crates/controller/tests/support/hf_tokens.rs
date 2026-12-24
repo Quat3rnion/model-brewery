@@ -654,9 +654,10 @@ sys.exit(subprocess.run([{worker:?}, 'rpc'], input=raw).returncode)
             fs::write(app.path(&format!("staged-{suffix}")), bytes).unwrap();
         }
         let splitter = app.path("splitter");
-        fs::write(&splitter, r#"#!/bin/sh
+        // The engine runs a private verified copy, so the script cannot use $0.
+        let script = r#"#!/bin/sh
 set -eu
-root="${0%/*}"
+root="@ROOT@"
 touch "$root/staging-ready"
 for i in $(seq 1 500); do
     if [ -f "$root/resume-staging" ]; then
@@ -667,9 +668,13 @@ for i in $(seq 1 500); do
     sleep .02
 done
 exit 1
-"#).unwrap();
+"#
+        .replace("@ROOT@", app.path("").to_str().unwrap().trim_end_matches('/'));
+        fs::write(&splitter, &script).unwrap();
         fs::set_permissions(&splitter, fs::Permissions::from_mode(0o700)).unwrap();
         config["hf_publish"]["gguf_split"] = json!(splitter);
+        config["hf_publish"]["gguf_split_sha256"] =
+            json!(format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(script.as_bytes())));
         config["hf_publish"]["fixture_split_bytes"] = json!(128);
         config["hf_publish"]["max_bytes"] = json!(4096);
     }
@@ -835,6 +840,8 @@ if sys.argv[1:]==['serve']:
     with HTTPServer(('127.0.0.1',0),Hub) as hub:
         (root/'hub-port').write_text(str(hub.server_port))
         hub.serve_forever()
+elif sys.argv[4].startswith('import '):
+    pass  # The engine's import probe.
 else:
     j=json.load(sys.stdin)
     assert j['parent']==head

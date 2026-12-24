@@ -64,7 +64,7 @@ score = {
 }
 metrics = dict(status="passed", steps=args.steps, seq_len=args.seq_len,
                seed=args.seed, lr=args.lr, indexer_update_l2=1.0,
-               train_loss=0.04, heldout_loss=0.05, before=score, after=score,
+               train_loss=0.04, heldout_loss=0.04, before=score, after=dict(score, kl=0.04),
                full_attention_layers=layers, budget=2048, source_config_sha256=teacher,
                train_data_sha256=digest(args.train_data), eval_data_sha256=digest(args.eval_data))
 args.output_dir.mkdir(mode=0o700)

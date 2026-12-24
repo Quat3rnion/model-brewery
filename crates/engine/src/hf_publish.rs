@@ -375,7 +375,6 @@ pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
     let threshold = cfg.fixture_split_bytes.unwrap_or(SPLIT_THRESHOLD);
     let home = tempfile::tempdir_in(cwd)?;
     // The cheap checks come first: hashing a large tree takes hours.
-    probe_client(&cfg, home.path())?;
     let endpoint = cfg.endpoint();
     ensure!(
         unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } == 0,
@@ -386,6 +385,7 @@ pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
         .context("Hugging Face credential storage unavailable")?
         .filter(|token| brewery_worker::hf_download::valid_token(token))
         .context("configure the worker Hugging Face token in Settings")?;
+    probe_client(&cfg, home.path())?;
     let client = metadata_client();
     destination(&client, &endpoint, &spec.repo_id, &token)?;
     let stage = home.path().join("upload");
