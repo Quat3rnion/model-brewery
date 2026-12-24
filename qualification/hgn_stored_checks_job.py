@@ -15,6 +15,8 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from hgn_trace_fixture import fixture
 
+from acceptance_common import clean_env, require
+
 
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -56,7 +58,7 @@ def exercise(bins, root, evidence):
         dispatch = home / "dispatch.json"
         dispatch.write_text(json.dumps({"hosts": {host: {
             "local": True, "worker": str(bins / "brewery-worker"), "config": str(config)}}}))
-        env = dict(os.environ, BREWERY_DISPATCH_CONFIG=str(dispatch))
+        env = clean_env(home, BREWERY_DISPATCH_CONFIG=dispatch)
         inp = dict(id="fixture-stock", host=host, kind="hgn-v2", path=str(model))
 
         def call(action, jid, body=None):
@@ -65,9 +67,9 @@ def exercise(bins, root, evidence):
                 input=json.dumps(body) if body is not None else None, capture_output=True, timeout=15,
             )
             reply = json.loads(proc.stdout)
-            assert proc.returncode == 0 or (
+            require(proc.returncode == 0 or (
                 proc.returncode == 2 and reply["state"] == "failed"
-            ), (proc.stdout, proc.stderr)
+            ), (proc.stdout, proc.stderr))
             return reply
 
         def run(jid, kind, grant_key, domain, req, *, corrupt=False):
@@ -92,9 +94,9 @@ def exercise(bins, root, evidence):
         edit = run("h5-edit", "scratch_hgn_ablation", "hgn_edit_grant", b"brewery.hgn-edit.v1",
                    dict(parent_sha256=pin, producer=None, first_layer=0, last_layer=0,
                         direction=[1.] + [0.] * 127))
-        assert edit["state"] == "succeeded", (
-            edit, (worker / "jobs/h5-edit/engine-stderr.log").read_text()
-        )
+        edit_log = worker / "jobs/h5-edit/engine-stderr.log"
+        require(edit["state"] == "succeeded",
+                (edit, edit_log.read_text() if edit_log.exists() else ""))
         output = worker / "jobs/h5-edit/work/brewery-private-hgn-scratch"
         child = output / "model.hgn"
         feedback = output / "hgn-feedback.json"
@@ -109,35 +111,35 @@ def exercise(bins, root, evidence):
 
         good = check("h5-check")
         log = worker / "jobs/h5-check/engine-stderr.log"
-        assert good["state"] == "succeeded", (good, log.read_text() if log.exists() else "")
+        require(good["state"] == "succeeded", (good, log.read_text() if log.exists() else ""))
         result = good["result"]
-        assert result["revision_sha256"] == child_sha == sha(child)
-        assert result["parent_sha256"] == pin == sha(model)
-        assert len(result["tensors"]) == 3
+        require(result["revision_sha256"] == child_sha == sha(child))
+        require(result["parent_sha256"] == pin == sha(model))
+        require(len(result["tensors"]) == 3)
         for row in result["tensors"].values():
-            assert row["status"] == "passed" and row["parent_mean_abs_component"] >= 1e-6, row
-            assert row["rel_error"] <= 0.10, row
-        assert any("max_expert_leftover" in row for row in result["tensors"].values())
-        assert all(row["kl_parent_child"] > 0.0 and row["max_abs_logit_delta"] > 0.0
-                   for row in result["prompts"]), result["prompts"]
-        assert len(result["prompts"]) == 2 and str(home) not in repr(result)
-        assert not {"parent_generation", "child_generation"} & result.keys()
+            require(row["status"] == "passed" and row["parent_mean_abs_component"] >= 1e-6, row)
+            require(row["rel_error"] <= 0.10, row)
+        require(any("max_expert_leftover" in row for row in result["tensors"].values()))
+        require(all(row["kl_parent_child"] > 0.0 and row["max_abs_logit_delta"] > 0.0
+                   for row in result["prompts"]), result["prompts"])
+        require(len(result["prompts"]) == 2 and str(home) not in repr(result))
+        require(not {"parent_generation", "child_generation"} & result.keys())
         bad_grant = check("bad-grant", corrupt=True)
-        assert bad_grant["state"] == "failed" and "invalid controller HGN grant" in bad_grant["error"]
+        require(bad_grant["state"] == "failed" and "invalid controller HGN grant" in bad_grant["error"])
 
         content = child.read_bytes()
         child.write_bytes(content[:-1] + bytes([content[-1] ^ 1]))
         bad_model = check("bad-model")
-        assert bad_model["state"] == "failed" and str(home) not in repr(bad_model)
-        assert "stored HGN SHA-256 mismatch" in (
-            worker / "jobs/bad-model/engine-stderr.log").read_text()
+        require(bad_model["state"] == "failed" and str(home) not in repr(bad_model))
+        require("stored HGN SHA-256 mismatch" in (
+            worker / "jobs/bad-model/engine-stderr.log").read_text())
         child.write_bytes(content)
         broken = json.loads(feedback.read_bytes())
         broken["tensors"].pop(next(iter(broken["tensors"])))
         feedback.write_text(json.dumps(broken))
         bad_feedback = check("bad-feedback")
-        assert bad_feedback["state"] == "failed" and str(home) not in repr(bad_feedback)
-        assert "HGN feedback receipt changed" in bad_feedback["error"]
+        require(bad_feedback["state"] == "failed" and str(home) not in repr(bad_feedback))
+        require("HGN feedback receipt changed" in bad_feedback["error"])
         evidence.write_text(json.dumps(dict(result=result, min_parent_component=1e-6,
                                             max_relative_error=0.10, bad_model_rejected=True,
                                             bad_feedback_rejected=True, bad_grant_rejected=True,

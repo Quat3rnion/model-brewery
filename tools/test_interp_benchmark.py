@@ -109,6 +109,37 @@ class ReferenceTraceTest(unittest.TestCase):
                              [(layer, "ffn_out") for layer in range(7)])
             self.assertEqual(call("trace", model, "[1,0,1,0]", model / "trace")["output"], [1, 1, 0, 0])
 
+    def test_saved_circuit_rows_match_this_runner(self):
+        """The controller serves the saved file as fact, so tie it to its runner."""
+        saved = json.loads((Path(__file__).resolve().parents[1]
+                            / "qualification/interp_benchmark.v1.json").read_text())
+        hashes = {row["program"]: row["model_sha256"] for row in saved["models"]}
+        for program in ("sort", "histogram", "alta_parity_relative", "histogram_padded"):
+            with self.subTest(program), tempfile.TemporaryDirectory() as tmp:
+                fresh = circuit(program, Path(tmp))
+                rows = {row["method"]: row for row in saved["methods"]["x5"]
+                        if row["program"] == program}
+                self.assertEqual(set(rows), set(fresh))
+                self.assertEqual(hashlib.sha256((Path(tmp) / "model.safetensors").read_bytes()).hexdigest(),
+                                 hashes[program])
+                for method, row in rows.items():
+                    self.assert_close({k: v for k, v in row.items() if k != "trace_sha256"},
+                                      {k: v for k, v in fresh[method].items() if k != "trace_sha256"})
+
+    def assert_close(self, saved, fresh):
+        if isinstance(saved, dict):
+            self.assertEqual(set(saved), set(fresh))
+            for key in saved:
+                self.assert_close(saved[key], fresh[key])
+        elif isinstance(saved, list):
+            self.assertEqual(len(saved), len(fresh))
+            for pair in zip(saved, fresh):
+                self.assert_close(*pair)
+        elif isinstance(saved, float):
+            self.assertAlmostEqual(saved, fresh, delta=1e-5 * max(1, abs(saved)))
+        else:
+            self.assertEqual(saved, fresh)
+
 
 if __name__ == "__main__":
     unittest.main()

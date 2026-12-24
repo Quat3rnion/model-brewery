@@ -17,6 +17,7 @@ import struct
 import subprocess
 import tempfile
 import time
+from acceptance_common import binary_hashes, new_evidence
 
 
 ARB = Path("/arboretum")
@@ -465,16 +466,15 @@ def main():
     inputs.update({str(HF / name): sha(HF / name) for name in ASSETS})
     manifest = "".join(f"{inputs[str(HF / name)]}  {name}\n" for name in sorted((*ASSETS, SAFE.name)))
     require(hashlib.sha256(manifest.encode()).hexdigest() == SNAPSHOT_PIN, "HF snapshot pin mismatch")
-    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO, text=True).strip()
+    build = binary_hashes(args.bins)
     args.evidence = args.root / "evidence"
-    args.evidence.mkdir(parents=True, exist_ok=True)
-    require(not (args.evidence / "mcp-session.json").exists(), "use a fresh --root for a new run")
+    new_evidence(args.evidence)
     run = Path(tempfile.mkdtemp(prefix="isolated-", dir=args.root))
     (args.evidence / "hf-snapshot.sha256").write_text(manifest)
-    save(args.evidence, "input-pins", {"brewery_commit": commit, "hf_upstream_revision": None, "files": inputs})
+    save(args.evidence, "input-pins", {"binary_sha256": build, "hf_upstream_revision": None, "files": inputs})
     report = asyncio.run(run_acceptance(args, run))
     report["input_pins"] = inputs
-    report["brewery_commit"] = commit
+    report["binary_sha256"] = build
     report["hf_upstream_revision"] = None
     report["hf_snapshot_manifest_sha256"] = SNAPSHOT_PIN
     save(args.evidence, "report", report)

@@ -5,7 +5,6 @@ pinned llama.cpp checkout or gguf-py. Run with TMPDIR under /arboretum.
 """
 
 import math
-import os
 from pathlib import Path
 import struct
 import subprocess

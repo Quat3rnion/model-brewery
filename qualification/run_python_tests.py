@@ -23,6 +23,7 @@ DIRECTORIES = ("qualification", "tools", "tools/heretic", "deploy/lan")
 TOKENIZED_GGUF = ("numpy", "gguf")  # gguf-py from the pinned llama.cpp commit
 NEEDS = {
     "deploy/lan/test_gateway.py": ("program:caddy", "program:openssl"),
+    "qualification/test_acceptance_gates.py": ("numpy",),
     "qualification/test_agention_gyro_ref.py": ("pytest",),
     "qualification/test_ggml_in_hgn.py": TOKENIZED_GGUF,
     "qualification/test_hgn_in_gguf.py": ("env:BREWERY_HGN_IN_GGUF_BIN",),

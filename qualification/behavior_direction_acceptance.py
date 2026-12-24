@@ -11,6 +11,8 @@ import tempfile
 import time
 from urllib.request import Request, urlopen
 
+from acceptance_common import binary_hashes, check_manifest, require, stop
+
 
 ARB = Path("/arboretum")
 PIN = ARB / "pins/lanternfish-d842085/lanternfish"
@@ -32,9 +34,8 @@ def save(path, data):
 
 
 def run(args, *, pin=PIN, libs=LIBS, exercise_stack=None):
-    subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=pin.parent, check=True)
-    subprocess.run(["sha256sum", "-c", "bin.sha256"], cwd=args.bins, check=True)
-    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    check_manifest(pin.parent / "SHA256SUMS")
+    build = binary_hashes(args.bins)
     with tempfile.TemporaryDirectory(prefix="isolated-", dir=args.evidence) as directory:
         run = Path(directory)
         worker = run / "worker"
@@ -71,21 +72,21 @@ def run(args, *, pin=PIN, libs=LIBS, exercise_stack=None):
         ) as controller:
             try:
                 for _ in range(100):
-                    assert controller.poll() is None, "controller stopped"
+                    require(controller.poll() is None, "controller stopped")
                     listen = re.search(r"listening on (http://127\.0\.0\.1:(\d+))", log.read_text())
                     if listen:
                         break
                     time.sleep(0.1)
-                assert listen and int(listen[2]) not in {0, 3000, 4095, 4141}
+                require(listen and int(listen[2]) not in {0, 3000, 4095, 4141})
                 if exercise_stack is None:
-                    exercise(args.evidence, listen[1], commit)
+                    exercise(args.evidence, listen[1], build)
                 else:
-                    exercise_stack(args.evidence, listen[1], commit, pin)
+                    exercise_stack(args.evidence, listen[1], build, pin)
             finally:
-                controller.terminate()
+                stop(controller)
 
 
-def exercise(evidence, base, commit):
+def exercise(evidence, base, build):
     def request(path, body=None, headers=None):
         if body is not None:
             body = json.dumps(body).encode()
@@ -99,13 +100,13 @@ def exercise(evidence, base, commit):
         reply = request("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": name, "arguments": args}},
             {"Accept": "application/json, text/event-stream"})
-        assert not reply.get("error") and reply["result"]["isError"] is False, reply
+        require(not reply.get("error") and reply["result"]["isError"] is False, reply)
         return reply["result"]["structuredContent"]
 
     model_sha = sha(MODEL)
-    assert model_sha == MODEL_SHA
+    require(model_sha == MODEL_SHA)
     model = request("/api/models", {"host": "local", "kind": "gguf", "path": str(MODEL)})
-    summary = {"model_sha256": model_sha, "brewery_commit": commit,
+    summary = {"model_sha256": model_sha, "binary_sha256": build,
                "lanternfish_sha256": sha(W0_PIN), "release_qualified": False, "directions": {}}
     for behavior in BEHAVIORS:
         queued = mcp("compute_direction", input_ids=[model["id"]],
@@ -119,28 +120,28 @@ def exercise(evidence, base, commit):
             if job["state"] in {"succeeded", "failed", "cancelled"}:
                 break
         save(evidence / f"{behavior}-job.json", job)
-        assert job["state"] == "succeeded", job
+        require(job["state"] == "succeeded", job)
         artifact = mcp("get_direction", id=job_id, version=2)
-        assert artifact == request(f"/api/directions/{job_id}/versions/2")
+        require(artifact == request(f"/api/directions/{job_id}/versions/2"))
         direction = artifact["direction"]
-        assert direction == job["result"]
-        assert artifact["version"] == direction["schema_version"] == 2
-        assert direction["model_sha256"] == model_sha and direction["position"] is None
-        assert direction["release_qualified"] is False
+        require(direction == job["result"])
+        require(artifact["version"] == direction["schema_version"] == 2)
+        require(direction["model_sha256"] == model_sha and direction["position"] is None)
+        require(direction["release_qualified"] is False)
         fit = direction["fit"]
         layers = fit["layers"]
-        assert (fit["train_pairs"], fit["held_out_pairs"]) == (12, 8)
-        assert [x["layer"] for x in layers] == list(range(24))
+        require((fit["train_pairs"], fit["held_out_pairs"]) == (12, 8))
+        require([x["layer"] for x in layers] == list(range(24)))
         for layer in layers:
-            assert len(layer["unit_vector"]) == 896
-            assert abs(math.hypot(*layer["unit_vector"]) - 1) < 1e-5
-            assert math.isfinite(layer["held_out_margin"]) and layer["norm"] > 0
-            assert math.isfinite(layer["held_out_cohens_d"])
-            assert math.isfinite(layer["mean_residual_norm"]) and layer["mean_residual_norm"] > 0
+            require(len(layer["unit_vector"]) == 896)
+            require(abs(math.hypot(*layer["unit_vector"]) - 1) < 1e-5)
+            require(math.isfinite(layer["held_out_margin"]) and layer["norm"] > 0)
+            require(math.isfinite(layer["held_out_cohens_d"]))
+            require(math.isfinite(layer["mean_residual_norm"]) and layer["mean_residual_norm"] > 0)
         best = max(layers, key=lambda x: x["held_out_cohens_d"])
-        assert fit["selected_layer"] == best["layer"] and best["held_out_cohens_d"] > 0
+        require(fit["selected_layer"] == best["layer"] and best["held_out_cohens_d"] > 0)
         single = mcp("get_direction", id=job_id, version=2, layer=best["layer"])
-        assert single["direction"]["fit"]["layers"] == [best]
+        require(single["direction"]["fit"]["layers"] == [best])
         summary["directions"][behavior] = {
             "job_id": job_id, "contrast_sha256": direction["contrast_sha256"],
             "best": {key: val for key, val in best.items() if key != "unit_vector"},

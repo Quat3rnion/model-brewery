@@ -9,6 +9,8 @@ import time
 
 from local_sm120 import controller, request, save
 
+from acceptance_common import require
+
 
 def checksum(p):
     with p.open("rb") as f:
@@ -16,7 +18,7 @@ def checksum(p):
 
 
 def run(bins, quantizer, source, preset, matrix, fork=None, fork_sha=None):
-    assert source.stat().st_size < (64 << 20), "smoke accepts only a bounded fixture"
+    require(source.stat().st_size < (64 << 20), "smoke accepts only a bounded fixture")
     if fork and checksum(fork) != fork_sha:
         raise ValueError("ROCmFPX quantizer digest mismatch")
     before = checksum(source)
@@ -38,7 +40,7 @@ def run(bins, quantizer, source, preset, matrix, fork=None, fork_sha=None):
                                    **({"gguf_rocmfpx_output":True} if fork else {})}}}})
         with controller(r, 0) as url:
             catalog, _ = request(url, "profiles/gguf-catalog")
-            assert preset in [v["id"] for v in catalog["presets"]]
+            require(preset in [v["id"] for v in catalog["presets"]])
             inputs = []
             for kind, path in [("gguf",source),("imatrix",matrix)]:
                 if path:
@@ -53,19 +55,19 @@ def run(bins, quantizer, source, preset, matrix, fork=None, fork_sha=None):
             if flow["state"] != "succeeded":
                 job, _ = request(url,"jobs/"+flow["job_ids"][flow["stage"]])
                 raise RuntimeError((flow,job.get("error"),job.get("result",{}).get("report")))
-            assert set(flow["job_ids"]) == {"inspect","plan","convert","verify"}
+            require(set(flow["job_ids"]) == {"inspect","plan","convert","verify"})
             final, _ = request(url,"jobs/"+flow["job_ids"]["verify"])
             state, _ = request(url,"state")
             artifact = next(m for m in state["models"] if m["id"]==flow["artifact_model_id"])
-            assert artifact["kind"] == "gguf" and final["state"]=="succeeded"
+            require(artifact["kind"] == "gguf" and final["state"]=="succeeded")
             with Path(artifact["path"]).open("rb") as f:
-                assert f.read(4)==b"GGUF"
-            assert before==checksum(source)
+                require(f.read(4)==b"GGUF")
+            require(before==checksum(source))
             if fork:
                 result = final["result"]
-                assert result["backend_receipt"]["executable_sha256"] == fork_sha
-                assert any("ROCMFP" in row["current_type"].upper() for row in result["report"]["gguf_tensors"]), \
-                    "fork workflow did not verify any ROCmFPX-family tensor"
+                require(result["backend_receipt"]["executable_sha256"] == fork_sha)
+                require(any("ROCMFP" in row["current_type"].upper() for row in result["report"]["gguf_tensors"]), \
+                    "fork workflow did not verify any ROCmFPX-family tensor")
             print(json.dumps({"preset":preset,"format":artifact["kind"],"bytes":Path(artifact["path"]).stat().st_size,
                               "stages":list(flow["job_ids"]),"source_unchanged":True}))
 
