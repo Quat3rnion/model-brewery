@@ -481,7 +481,10 @@ fn mcp_conversion_lists_reads_and_cancels_one_workflow() {
         assert_eq!(reply["result"]["isError"], false, "{name}: {reply}");
         reply["result"]["structuredContent"].clone()
     };
-    assert_eq!(ok("list_conversions", json!({})), json!({"conversions":[]}));
+    assert_eq!(
+        ok("list_conversions", json!({})),
+        json!({"conversions":[],"next_cursor":null,"ended_conversions_total":0})
+    );
     let source = t.register("alpha", "gguf", "/models/source.gguf");
     let created = t.json(
         "POST",
