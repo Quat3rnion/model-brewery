@@ -18,7 +18,8 @@ export const historicalPrompt = {
   prompt_text: 'The original saved prompt.',
 };
 export const cancelling = detail(job('explicit-cancelling', 'transfer', {
-  state: 'cancelling', host: 'worker-b', input_ids: ['gguf-a'], progress: 0.5,
+  state: 'running', cancel_requested: true, host: 'worker-b', input_ids: ['gguf-a'], progress: 'Cancelling',
+  progress_detail: { phase: 'copying', completed: 50, total: 100, unit: 'bytes', updated_at_ms: Date.UTC(2026, 0, 1) },
 }));
 export const interruptedTransfer = detail(job('interrupted-transfer', 'transfer', {
   state: 'interrupted', host: 'worker-b', input_ids: ['gguf-a'],

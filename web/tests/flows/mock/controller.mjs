@@ -1,12 +1,14 @@
 import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { check } from './validate.mjs';
 import { catalog, ggufCatalog, conversion, conversionEligibility, detail, job, scenario, weightRead } from './scenarios.mjs';
 
 const hgnCatalog = JSON.parse(readFileSync(catalog, 'utf8'));
 const gguf = JSON.parse(readFileSync(ggufCatalog, 'utf8'));
 const json = (body, status = 200) => ({ status, json: body });
-const error = (status, message) => json({ error: message }, status);
+const codes = { 403: 'forbidden', 404: 'not_found', 409: 'conflict', 500: 'internal_error', 503: 'unavailable' };
+const error = (status, message) => json({ error: message, code: codes[status] ?? 'invalid_request' }, status);
 const summary = ({ result, events, prompt_text, ...rest }) => rest;
 const canonical = body => JSON.stringify(body, (_, value) =>
   value && typeof value === 'object' && !Array.isArray(value)
@@ -16,6 +18,7 @@ const canonical = body => JSON.stringify(body, (_, value) =>
 // Tests can set a response for additional endpoints without changing defaults.
 export async function startController(assets) {
   const log = [];
+  const violations = [];
   const responses = new Map();
   const submissions = new Map();
   const fingerprints = new Map();
@@ -56,21 +59,23 @@ export async function startController(assets) {
     switch (key(method, path)) {
       case 'GET /api/state':
         return json({ hosts: data.hosts, models: data.models, prompts: data.prompts,
-          jobs: data.jobs.map(summary), capabilities: data.capabilities, eligibility: data.eligibility, event_cursor: data.eventCursor });
+          jobs: data.jobs.map(summary), ended_jobs_total: data.jobs.filter((row) => !['queued', 'running'].includes(row.state)).length, capabilities: data.capabilities, eligibility: data.eligibility, event_cursor: data.eventCursor });
       case 'GET /api/conversions': return json(data.conversions);
       case 'GET /api/profiles': return json(data.profiles);
       case 'GET /api/profiles/catalog': return json(hgnCatalog);
       case 'GET /api/profiles/gguf-catalog': return json(gguf);
-      case 'GET /api/settings': return json({ hosts: data.settings });
+      case 'GET /api/settings': return json({ hosts: data.settings, trace: { default_byte_cap: 2097152, max_byte_cap: 16777216, retain_jobs: 8 } });
       case 'GET /api/settings/hf-tokens': return json({ hosts: [] });
       case 'GET /api/settings/agent-provider': return json({ provider: null, key_configured: false });
       case 'GET /api/agent/sessions': return json([]);
+      case 'GET /api/interventions': return json([]);
+      case 'GET /api/scratch': return json([]);
       case 'GET /api/admin/state':
         return json({ workers: [], audit: [], unavailable: {}, hosts: data.hosts.map((host) => {
-          const jobs = Object.keys(host.capabilities).filter((kind) => host.capabilities[kind]);
+          const jobs = Object.keys(data.capabilities).filter((kind) => host.capabilities[kind]);
           return {
             id: host.id, name: host.name, revision: 1, paused: false, draining: false,
-            installed_jobs: jobs, allowed_jobs: jobs, disabled_jobs: [], resources: {},
+            installed_jobs: jobs, allowed_jobs: jobs, disabled_jobs: [], resources: {}, effective_resources: {}, resource_bounds: null,
             weight_editor: { available: host.capabilities.weight_inspect, enabled: false, capabilities: host.capabilities },
             model_directories: { available: true, configured: ['/fixtures'], granted: ['/fixtures'] },
           };
@@ -114,6 +119,9 @@ export async function startController(assets) {
       });
       case 'POST /api/profiles': {
         const profile = { ...body, revision: (++seq).toString(16).padStart(64, '0'), created_at: Date.now() };
+        Object.assign(profile, body.format === 'gguf'
+          ? { overrides: body.overrides ?? {}, encoder_revision: 'fixture-encoder', requires_imatrix: false }
+          : { overrides: body.overrides ?? {}, size: { base_bytes: 2048, predicted_bytes: 2048, delta_bytes: 0 }, architecture: 'qwen4' });
         data.profiles.push(profile);
         return json(profile, 201);
       }
@@ -169,6 +177,12 @@ export async function startController(assets) {
           : data.down ? { down: true }
           : data.status ? error(data.status, `Fixture HTTP ${data.status}`)
           : await api(method, path, body, request.headers);
+        // The mock's own replies must fit the contract. A reply that a test
+        // sets, or an injected fault, is that test's partial or broken fake.
+        if (!override && !data.down && !data.status) {
+          const sent = answer.json === undefined ? undefined : JSON.parse(JSON.stringify(answer.json));
+          violations.push(...check(method, path, answer.status ?? 200, sent));
+        }
         if (answer.down) req.socket.destroy();
         else if (answer.status === 204) res.writeHead(204).end();
         else res.writeHead(answer.status ?? 200, {
@@ -187,6 +201,7 @@ export async function startController(assets) {
   const origin = `http://127.0.0.1:${server.address().port}`;
   return {
     origin,
+    violations,
     open: (page, route = 'library') => page.goto(`${origin}/#/${route}`),
     load(name) {
       data = scenario(name, hgnCatalog.catalog_sha256);
