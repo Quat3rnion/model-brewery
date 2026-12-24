@@ -7,7 +7,8 @@
 
 <details bind:open>
   <summary class="xs" class:muted>{label}</summary>
-  {#if open}<pre class="block">{JSON.stringify(data, null, 2)}</pre>{/if}
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard users must be able to scroll a long record.) -->
+  {#if open}<pre class="block" role="region" aria-label={label} tabindex="0">{JSON.stringify(data, null, 2)}</pre>{/if}
 </details>
 
 <style>

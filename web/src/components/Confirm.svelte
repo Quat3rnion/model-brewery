@@ -48,6 +48,7 @@
 
   const REPEAT_MS = 500;
   const SLOP_PX = 12;
+  const NEAR_PX = 4;
   const uid = $props.id();
   let triggerButton: HTMLButtonElement | undefined = $state();
   let keepButton: HTMLButtonElement | undefined = $state();
@@ -68,12 +69,15 @@
     from = { rect: (event.currentTarget as HTMLElement).getBoundingClientRect(), time: performance.now() };
     error = null;
     open = true;
-    const a = from.rect;
-    // Use the first layout that keeps the dangerous choice out of the place of the trigger.
-    for (layout of LAYOUTS) {
+    const { detail, clientX: x, clientY: y } = event;
+    // Use the first layout that keeps the dangerous choice away from the pointer.
+    for (const choice of LAYOUTS) {
+      layout = choice;
       await tick();
+      // Scroll now. Focus would scroll after the check, and could move the choice under the pointer.
+      confirmButton?.scrollIntoView({ block: 'nearest' });
       const b = confirmButton?.getBoundingClientRect();
-      if (!b || b.left >= a.right || b.right <= a.left || b.top >= a.bottom || b.bottom <= a.top) return;
+      if (!b || !detail || x < b.left - NEAR_PX || x > b.right + NEAR_PX || y < b.top - NEAR_PX || y > b.bottom + NEAR_PX) return;
     }
   }
 
