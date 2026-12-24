@@ -2,7 +2,7 @@ pub(crate) mod inventory;
 mod layer_recipe;
 
 use crate::{
-    child_budget, child_threads, converter, integrity, progress::Progress, supervise, write_json,
+    child_budget, child_threads, converter, finalise, integrity, progress::Progress, supervise, write_json,
     Job,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -571,6 +571,7 @@ fn run_inner(job: &Job, cwd: &Path, progress: &Progress, probe: bool) -> Result<
         report["component"] = json!(if mmproj { "mmproj" } else { "text" });
     }
     let mut file_verification = json!({"status":"not_performed"});
+    let mut pending = None;
     let artifact;
     let mut disk;
     if estimate_only {
@@ -870,11 +871,8 @@ fn run_inner(job: &Job, cwd: &Path, progress: &Progress, probe: bool) -> Result<
             if let Some(output) = output {
                 let destination = cwd.join("converted.gguf");
                 output.check()?;
-                let mut publish = progress.start("publish_output", "items", Some(1));
-                converter::publish_directory(&temp_output, &destination)?;
-                publish.advance(1);
-                publish.finish();
                 artifact = output.artifact(&destination, "gguf");
+                pending = Some(destination);
             } else {
                 artifact = report_artifact(cwd, progress, &report, kind)?;
             }
@@ -894,6 +892,13 @@ fn run_inner(job: &Job, cwd: &Path, progress: &Progress, probe: bool) -> Result<
         backend_receipt["encoder_family"] = json!("rocmfpx");
         backend_receipt["encoder_revision"] = json!(ROCMFPX_REVISION);
         backend_receipt["stock_runtime_compatible"] = json!(false);
+    }
+    if let Some(destination) = pending {
+        // Last, so that a failed job leaves no output.
+        let mut publish = progress.start("publish_output", "items", Some(1));
+        finalise::publish(&temp_output, &destination)?;
+        publish.advance(1);
+        publish.finish();
     }
     Ok(
         json!({"kind":kind,"host":source.host,"output_format":"gguf","gguf_type":options.gguf_type,

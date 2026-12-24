@@ -1,5 +1,5 @@
 use crate::{
-    bounded, child_budget, child_threads, converter, integrity, progress::Progress, supervise, Job,
+    bounded, child_budget, child_threads, finalise, integrity, progress::Progress, supervise, Job,
 };
 use anyhow::{bail, ensure, Context, Result};
 use brewery_worker::weight_source;
@@ -890,7 +890,7 @@ fn publish(
     validate(&id)?;
     id.check()?;
     let mut phase = progress.start("publish_output", "items", Some(1));
-    converter::publish_directory(path, target)?;
+    finalise::publish(path, target)?;
     phase.advance(1);
     phase.finish();
     Ok(id.artifact(target, kind))

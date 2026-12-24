@@ -1,5 +1,5 @@
 use crate::{
-    Job, child_threads, converter, gguf_conversion::Tool, integrity, progress::Progress, write_json,
+    Job, child_threads, converter, finalise, gguf_conversion::Tool, integrity, progress::Progress, write_json,
 };
 use anyhow::{Context, Result, ensure};
 use brewery_worker::hgn_recipe as contract;
@@ -91,6 +91,9 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         let (out, _) = python.capture(&mut cmd, work)?;
         serde_json::from_slice(&out).context("invalid native HGN exporter response")
     };
+    // The exporter writes here. The engine publishes after its own checks.
+    let staged = work.join("publish").join(contract::OUTPUT);
+    fs::create_dir(work.join("publish"))?;
     let output = cwd.join(contract::OUTPUT);
     let compiled = run("compile", &output)?;
     ensure!(
@@ -168,9 +171,9 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
             disk["fits"] == true,
             "insufficient disk for native HGN layer recipe"
         );
-        let output = if verify { &job.inputs[1].path } else { &output };
+        let target = if verify { &job.inputs[1].path } else { &staged };
         let op = if verify { "verify" } else { "convert" };
-        let receipt = run(op, output)?;
+        let receipt = run(op, target)?;
         ensure!(
             receipt["structural_reader_verified"] == true
                 && receipt["runtime_load_verified"] == false
@@ -188,17 +191,20 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
                 "archive_sha256":ids[1].sha256,"model_sha256":receipt["model"]["sha256"]});
             result["report"]["passed"] = true.into();
         } else {
-            let published = integrity::identify_output(output, progress)?;
+            let published = integrity::identify_output(&staged, progress)?;
             ensure!(
                 published.bytes <= archive_max_bytes,
                 "native HGN archive exceeds planned size"
             );
-            result["artifact"] = published.artifact(output, contract::ARCHIVE);
+            result["artifact"] = published.artifact(&output, contract::ARCHIVE);
         }
         result["layer_recipe_receipt"] = receipt;
     }
     for id in &ids {
         id.check()?;
+    }
+    if job.kind == "convert" {
+        finalise::publish(&staged, &output)?;
     }
     Ok(result)
 }

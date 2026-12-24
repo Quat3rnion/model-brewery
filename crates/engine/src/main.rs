@@ -5,6 +5,7 @@ mod compare;
 mod converter;
 mod damage;
 mod exl3_layer;
+mod finalise;
 mod gguf;
 mod gguf_conversion;
 mod gguf_quality;
@@ -110,6 +111,7 @@ fn write_json(path: &Path, value: &Value) -> Result<()> {
     let mut file = create_file(path)?;
     serde_json::to_writer(&mut file, value)?;
     file.write_all(b"\n")?;
+    file.sync_all()?;
     Ok(())
 }
 
