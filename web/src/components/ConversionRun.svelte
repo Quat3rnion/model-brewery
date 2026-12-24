@@ -4,17 +4,22 @@
   import JobProgress from './JobProgress.svelte';
   import ComponentEvidence from './ComponentEvidence.svelte';
   import { selectionFrom } from '../lib/components';
-  import { api, errorText } from '../lib/api';
+  import Confirm from './Confirm.svelte';
+  import { api } from '../lib/api';
   import { brewery } from '../lib/store.svelte';
   import { conversions } from '../lib/conversions.svelte';
-  import { focusAfterRemoval } from '../lib/focus';
   import { formatTime, hostName, modelLabel } from '../lib/format';
   import { parseConversion, stageRows, STAGE_LABEL, type Conversion, type StageStatus } from '../lib/conversion';
   import type { Tone } from '../lib/format';
 
   let { c }: { c: Conversion } = $props();
   const uid = $props.id();
-  const jobs = $derived(brewery.state?.jobs ?? []);
+  // Stage jobs that are older than the snapshot are read only when the operator opens the components.
+  let opened = $state(false);
+  const stageIds = $derived((['inspect', 'plan', 'convert', 'verify'] as const).map((st) => c.jobIds[st]).filter((id): id is string => !!id));
+  const jobs = $derived(opened ? brewery.jobs : brewery.recent);
+  const unread = $derived(brewery.hasOlder ? stageIds.filter((id) => !jobs.some((j) => j.id === id) && !brewery.missing.has(id)) : []);
+  $effect(() => { if (opened) brewery.want(stageIds); });
   const hosts = $derived(brewery.state?.hosts ?? []);
   const models = $derived(brewery.state?.models ?? []);
   const states = $derived(Object.fromEntries(jobs.map((j) => [j.id, String(j.state)])));
@@ -38,38 +43,18 @@
   );
   $effect(() => {
     // Load finished stage details once so their component evidence can be shown.
-    for (const st of ['inspect', 'plan', 'convert', 'verify'] as const) {
-      const id = c.jobIds[st];
-      const j = id ? jobs.find((x) => x.id === id) : undefined;
-      if (id && j && j.state === 'succeeded') brewery.ensureJob(id);
-    }
+    for (const id of stageIds) if (jobs.find((x) => x.id === id)?.state === 'succeeded') brewery.ensureJob(id);
   });
   const overall = $derived(c.state === 'succeeded' && c.format === 'strata' ? ['ok', 'Verified STRATA pack ready'] as [Tone, string]
     : c.state === 'succeeded' && nativeRecipe ? ['ok', 'Structural HGN archive ready'] as [Tone, string]
     : c.state === 'succeeded' && c.format === 'gguf' ? ['ok', 'Verified GGUF ready'] as [Tone, string]
     : OVERALL[c.state] ?? (['muted', c.state] as [Tone, string]));
 
-  let confirming = $state(false);
-  let busy = $state(false);
-  let error = $state<string | null>(null);
-  let cancelButton: HTMLButtonElement | undefined = $state();
-  let keepButton: HTMLButtonElement | undefined = $state();
   let title: HTMLHeadingElement | undefined = $state();
   async function cancel() {
-    busy = true;
-    error = null;
-    try {
-      const r = parseConversion(await api.cancelConversion(c.id));
-      await focusAfterRemoval(() => {
-        if (r) conversions.upsert(r);
-        confirming = false;
-      }, () => cancelButton ?? title);
-      void conversions.refresh();
-    } catch (e) {
-      error = errorText(e);
-    } finally {
-      busy = false;
-    }
+    const r = parseConversion(await api.cancelConversion(c.id));
+    if (r) conversions.upsert(r);
+    void conversions.refresh();
   }
 </script>
 
@@ -86,19 +71,13 @@
       {#if c.state === 'running'}
         {#if c.cancelRequested}
           <span class="xs muted">Cancel requested</span>
-        {:else if confirming}
-          <button type="button" class="btn danger small" disabled={busy} onclick={cancel}>{busy ? 'Cancelling…' : 'Confirm cancel'}</button>
-          <button type="button" class="btn ghost small" bind:this={keepButton} disabled={busy}
-            onclick={() => focusAfterRemoval(() => { confirming = false; }, () => cancelButton)}>Keep running</button>
         {:else}
-          <button type="button" class="btn danger small" bind:this={cancelButton}
-            onclick={() => focusAfterRemoval(() => { confirming = true; }, () => keepButton)} aria-label="Cancel conversion {c.id}">Cancel</button>
+          <Confirm trigger="Cancel" triggerLabel="Cancel conversion {c.id}" name="Confirm cancellation" keep="Keep running"
+            confirm="Confirm cancel" busyLabel="Cancelling…" action={cancel} next={() => title}>The current stage stops. Later stages do not start.</Confirm>
         {/if}
       {/if}
     </div>
   </header>
-  {#if error}<p class="note bad" role="alert">{error}</p>{/if}
-
   <ol class="stages" aria-label="Stages">
     {#each rows as r (r.stage)}
       <li class:now={r.status === 'running'}>
@@ -112,10 +91,14 @@
   {#if current}
     <JobProgress job={current} compact label="Progress of {current.kind} stage" />
   {/if}
-  {#if replaced || evidenceJob}
-    <details class="disclosure">
-      <summary><span class="xs"><strong>Components</strong></span><span class="xs muted">{replaced ? 'Replacements requested' : 'Defaults'}{evidenceJob ? ' · reported' : ''}</span></summary>
+  {#if replaced || evidenceJob || unread.length || opened}
+    <details class="disclosure" bind:open={opened}>
+      <summary><span class="xs"><strong>Components</strong></span><span class="xs muted">{replaced ? 'Replacements requested' : 'Defaults'}{evidenceJob ? ' · reported' : unread.length ? ' · open to read the older stage jobs' : ''}</span></summary>
       <ComponentEvidence {requested} result={evidenceJob?.result} title="Per component" />
+      {#if unread.length}
+        {@const failed = unread.map((id) => brewery.lookupErrors[id]).find(Boolean)}
+        <p class="xs muted" role="status">{failed ? `The stage jobs could not be read: ${failed} The page tries again.` : 'Reading the stage jobs…'}</p>
+      {/if}
     </details>
   {/if}
   {#if c.error}<p class="note bad">{c.error}</p>{/if}

@@ -21,6 +21,7 @@
   import LayerRecipe from '../components/LayerRecipe.svelte';
   import { convertDraft, emptyForm, emptyRecipe } from '../lib/convert-draft.svelte';
   import { keyed } from '../lib/keyed.svelte';
+  import { focusWhenRemoved } from '../lib/focus';
   import LoadError from '../components/LoadError.svelte';
   import Hy4Plan from '../components/Hy4Plan.svelte';
   import { conversions, ConversionStarter } from '../lib/conversions.svelte';
@@ -270,6 +271,21 @@
   const linkedRun = $derived(hashParam(route.hash, 'run'));
   const visibleFinished = $derived(showOlder ? finishedRuns : finishedRuns.filter((c, i) => i < 5 || c.id === linkedRun));
   const hasLinkedRun = $derived(!!linkedRun && runs.some((c) => c.id === linkedRun));
+  const endedCount = $derived(Math.max(conversions.endedTotal ?? 0, finishedRuns.length));
+  // A link can name a run that is older than the list.
+  let linkProblem = $state<{ text: string; retry: boolean } | null>(null);
+  let linkAttempt = $state(0);
+  keyed(() => linkedRun && conversions.loaded && conversions.status === 'ok' && !hasLinkedRun ? `${linkedRun}\u0000${linkAttempt}` : '', (key) => {
+    linkProblem = null;
+    if (!key) return;
+    const id = linkedRun!;
+    let current = true;
+    conversions.find(id).then((found) => {
+      if (current && !found) linkProblem = { text: `Conversion ${id} does not exist.`, retry: false };
+    }, (e) => { if (current) linkProblem = { text: `Conversion ${id} could not be read: ${errorText(e)}`, retry: true }; });
+    return () => { current = false; };
+  });
+  const lastRun = () => document.querySelector<HTMLElement>('#conversion-runs .runs > :last-child');
   const linkedVisit = $derived(route.capture());
   $effect(() => {
     const id = linkedRun;
@@ -305,6 +321,11 @@
     ].filter(Boolean),
   );
 </script>
+
+{#snippet problem()}
+  {#if linkProblem?.retry}<div class="more"><LoadError text={linkProblem.text} retry={() => { linkAttempt += 1; }} /></div>
+  {:else if linkProblem}<p class="note warn small break" role="status" style="margin:12px 16px">{linkProblem.text}</p>{/if}
+{/snippet}
 
 <div class="stack">
   <div class="head">
@@ -483,7 +504,7 @@
   </section>
 
   <section class="panel" id="conversion-runs" aria-labelledby="runs-h">
-    <header><h2 id="runs-h">Conversions <span class="muted num small">({runs.length})</span></h2></header>
+    <header><h2 id="runs-h">Conversions <span class="muted num small">({(activeRuns.length + endedCount).toLocaleString()})</span></h2></header>
     {#if !conversions.loaded}
       <p class="empty">Loading…</p>
     {:else if conversions.status === 'unavailable'}
@@ -491,16 +512,24 @@
     {:else if conversions.status === 'error' && runs.length === 0}
       <p class="note bad" role="alert" style="margin:12px 16px">Conversions could not be loaded: {conversions.error}</p>
     {:else if runs.length === 0}
-      <p class="empty">No conversions yet.</p>
+      {#if linkProblem}{@render problem()}{:else}<p class="empty">No conversions yet.</p>{/if}
     {:else}
+      {@render problem()}
       {#if conversions.status === 'error'}<p class="xs muted" style="margin:8px 16px 0">Showing the last loaded list ({conversions.error}).</p>{/if}
-      <div>
+      <div class="runs">
         {#each activeRuns as c (c.id)}<div id="run-{c.id}" tabindex="-1"><ConversionRun {c} /></div>{/each}
         {#each visibleFinished as c (c.id)}<div id="run-{c.id}" tabindex="-1"><ConversionRun {c} /></div>{/each}
       </div>
       {#if finishedRuns.length > 5}
-        <div class="more"><button type="button" class="btn small ghost" aria-expanded={showOlder} onclick={() => (showOlder = !showOlder)}>{showOlder ? 'Show fewer' : `Show ${finishedRuns.length - 5} older`}</button></div>
+        <div class="more"><button type="button" class="btn small ghost" aria-expanded={showOlder} onclick={() => (showOlder = !showOlder)}>{showOlder ? 'Show fewer' : `Show ${(endedCount - 5).toLocaleString()} older`}</button>
+          {#if showOlder && conversions.hasOlder && !conversions.olderError}
+            <button type="button" class="btn small" aria-disabled={conversions.olderBusy} aria-busy={conversions.olderBusy}
+              onclick={() => conversions.more()} {@attach focusWhenRemoved(lastRun)}>{conversions.olderBusy ? 'Reading older conversions…' : 'Read older conversions'}</button>
+            <span class="xs muted">{finishedRuns.length.toLocaleString()} of {endedCount.toLocaleString()} ended conversions shown.</span>
+          {/if}
+        </div>
       {/if}
+      {#if conversions.olderError}<div class="more"><LoadError text="Older conversions could not be read: {conversions.olderError}" retry={conversions.more} /></div>{/if}
     {/if}
   </section>
 
