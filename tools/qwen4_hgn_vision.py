@@ -343,6 +343,12 @@ class HttpSource:
                 delay *= 4
 
 
+def check_reference(raw):
+    need(len(raw) == HEADER_RANGE[1] - HEADER_RANGE[0] + 1
+         and hashlib.sha256(raw).hexdigest() == REFERENCE_SHA256,
+         "reference file must be the pinned header range bytes 0-53439")
+
+
 def fetch_reference_header():
     """Fetch reference bytes 0-53439 only; the rest of the file stays remote."""
     lo, hi = HEADER_RANGE
@@ -441,13 +447,8 @@ def main(argv=None):
             inventory = read_evidence(EVIDENCE)
             need(len(inventory.tensors) == COUNT,
                  "tracked evidence does not hold the pinned 333 tensors")
-            if args.reference:
-                raw = args.reference.read_bytes()
-                need(len(raw) == HEADER_RANGE[1] - HEADER_RANGE[0] + 1
-                     and hashlib.sha256(raw).hexdigest() == REFERENCE_SHA256,
-                     "reference file must be the pinned header range bytes 0-53439")
-            else:
-                raw = fetch_reference_header()
+            raw = args.reference.read_bytes() if args.reference else fetch_reference_header()
+            check_reference(raw)
             rows = parse_reference(raw)
             cross_check(inventory, rows)
             receipt = {"format": "reference-plan", "tensors": len(rows),
@@ -456,9 +457,7 @@ def main(argv=None):
         else:
             # No implicit downloads: both the source and the reference are local.
             raw = args.reference.read_bytes()
-            need(len(raw) == HEADER_RANGE[1] - HEADER_RANGE[0] + 1
-                 and hashlib.sha256(raw).hexdigest() == REFERENCE_SHA256,
-                 "reference file must be the pinned header range bytes 0-53439")
+            check_reference(raw)
             inventory = read_source(args.source_dir)
             receipt = build(inventory, LocalSource(args.source_dir), raw, args.out,
                             reference_label=str(args.reference))

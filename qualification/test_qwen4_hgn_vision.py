@@ -4,8 +4,10 @@ No network and no full downloads: the inventory tests read only the tracked
 native/strata/evidence headers, and the build tests run on tiny local fixtures.
 """
 
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import math
 from pathlib import Path
@@ -15,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / "tools/qwen4_hgn_vision.py"
@@ -401,6 +404,16 @@ class HttpSourceChunkingTests(unittest.TestCase):
         self.assertEqual([hi - lo for lo, hi in calls], [hgn.CHUNK - 1, hgn.CHUNK - 1, 4095])
         self.assertEqual([lo for lo, _ in calls[1:]], [hi + 1 for _, hi in calls[:-1]])
         self.assertEqual(calls[-1][1], len(payload) - 1)
+
+
+class PlanPin(unittest.TestCase):
+    def test_a_fetched_reference_header_must_match_the_pin(self):
+        size = hgn.HEADER_RANGE[1] - hgn.HEADER_RANGE[0] + 1
+        errors = io.StringIO()
+        with mock.patch.object(hgn, "fetch_reference_header", lambda: bytes(size)), \
+                contextlib.redirect_stderr(errors):
+            self.assertEqual(hgn.main(["plan"]), 1)
+        self.assertIn("pinned header", errors.getvalue())
 
 
 if __name__ == "__main__":
