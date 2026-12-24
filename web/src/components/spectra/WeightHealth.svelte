@@ -3,7 +3,6 @@
   // weight_spectra job with POST /api/weight-spectra (shared Submission helper,
   // with an idempotency key). By default the controller compares with the
   // parent. The panel then reads the job (GET only) until it is terminal.
-  import { untrack } from 'svelte';
   import { api } from '../../lib/api';
   import { brewery } from '../../lib/store.svelte';
   import { Submission } from '../../lib/submit.svelte';
@@ -20,7 +19,8 @@
     type SpectraForm,
     type SpectraTensor,
   } from '../../lib/spectra';
-  import type { JobDetail } from '../../lib/types';
+  import { JobReader } from '../../lib/job-reader.svelte';
+  import { keyed } from '../../lib/keyed.svelte';
   import Advanced from '../Advanced.svelte';
   import Badge from '../Badge.svelte';
   import JobLink from '../JobLink.svelte';
@@ -42,55 +42,24 @@
   const blocker = $derived(spectraBlocker(form));
   const submission = new Submission();
   let jobId = $state<string | null>(null);
-  let job = $state<JobDetail | null>(null);
-  let readError = $state<string | null>(null);
 
   // A new revision starts clean, and shows its newest earlier spectra job if any.
   // Key on the ID: the list poll replaces the revision object every few seconds.
-  const revId = $derived(rev.id);
-  $effect(() => {
-    const id = revId;
-    untrack(() => {
-      form = { compare: '', representation: 'safetensors', compareRepresentation: 'safetensors', layer: '', tensor: '' };
-      submission.error = null;
-      job = null;
-      readError = null;
-      const prior = newestFirst((brewery.state?.jobs ?? []).filter((j) => j.kind === 'weight_spectra' && j.input_ids[0] === id))[0];
-      jobId = prior?.id ?? null;
-    });
+  keyed(() => rev.id, (id) => {
+    form = { compare: '', representation: 'safetensors', compareRepresentation: 'safetensors', layer: '', tensor: '' };
+    submission.error = null;
+    const prior = newestFirst((brewery.state?.jobs ?? []).filter((j) => j.kind === 'weight_spectra' && j.input_ids[0] === id))[0];
+    jobId = prior?.id ?? null;
   });
 
-  $effect(() => {
-    const id = jobId;
-    if (!id) return;
-    let stop = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const tick = async () => {
-      try {
-        // untrack: loadJob reads and writes brewery.details, which would restart this effect.
-        const d = await untrack(() => brewery.loadJob(id, true));
-        if (stop) return;
-        job = d;
-        readError = null;
-        if (isTerminal(d.state)) return;
-      } catch (e) {
-        if (stop) return;
-        readError = e instanceof Error ? e.message : String(e);
-      }
-      timer = setTimeout(tick, document.visibilityState === 'hidden' ? 10000 : POLL_MS);
-    };
-    void tick();
-    return () => {
-      stop = true;
-      if (timer) clearTimeout(timer);
-    };
-  });
+  const reader = new JobReader(() => jobId ? { id: jobId, state: brewery.state?.jobs.find((j) => j.id === jobId)?.state } : null, { follow: POLL_MS });
+  const job = $derived(reader.detail);
+  const readError = $derived(reader.error);
 
   async function measure(event: MouseEvent) {
     const body = spectraRequest(rev.id, form);
     const r = await submission.send('edits.spectra', body, (b, key) => api.weightSpectra(b, key), event);
     if (r && typeof r.id === 'string') {
-      job = null;
       jobId = r.id;
       void brewery.refresh();
     }

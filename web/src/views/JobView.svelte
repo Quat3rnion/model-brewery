@@ -1,10 +1,8 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
   import { abliterationKinds } from '../lib/abliteration';
   import JobProgress from '../components/JobProgress.svelte';
   import { detailLines, readDetail, summarizeHistory } from '../lib/progress';
   import { brewery } from '../lib/store.svelte';
-  import { ApiError, errorText } from '../lib/api';
   import { formatTime, hostName, isActive, isCancelling, isTerminal, kindLabel, kindTitle, modelLabel, progressText, stateLabel } from '../lib/format';
   import JobState from '../components/JobState.svelte';
   import CancelButton from '../components/CancelButton.svelte';
@@ -12,7 +10,9 @@
   import JobResult from '../components/results/JobResult.svelte';
   import { obj } from '../lib/reports';
   import { jobFixHint } from '../lib/job-hint';
-  import type { JobDetail, JobEvent } from '../lib/types';
+  import { JobReader } from '../lib/job-reader.svelte';
+  import LoadError from '../components/LoadError.svelte';
+  import type { JobEvent } from '../lib/types';
 
   let { id }: { id: string } = $props();
 
@@ -21,44 +21,11 @@
   const models = $derived(brewery.state?.models ?? []);
   const prompts = $derived(brewery.state?.prompts ?? []);
 
-  let record = $state<{ id: string; detail?: JobDetail; error?: string; notFound?: boolean }>();
-  const detail = $derived(record?.id === id && record.detail?.id === id ? record.detail : null);
-  const error = $derived(record?.id === id ? record.error : undefined);
-  const notFound = $derived(record?.id === id && record.notFound);
-
-  // Reload the full record when the job changes state; poll while it is active.
-  $effect(() => {
-    const state = summary?.state;
-    const jobId = id;
-    const previous = untrack(() => record);
-    if (previous?.id !== jobId) record = { id: jobId };
-    else if (previous.notFound) return;
-    let stop = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const load = async () => {
-      try {
-        // untrack: loadJob reads and writes brewery.details; tracking it here re-ran this effect in a loop.
-        const d = await untrack(() => brewery.loadJob(jobId, !isTerminal(state)));
-        if (stop) return;
-        if (d.id !== jobId) throw new Error('The controller returned a different job.');
-        record = { id: jobId, detail: d };
-        if (isTerminal(d.state)) return;
-      } catch (e) {
-        if (stop) return;
-        if (e instanceof ApiError && e.status === 404) {
-          record = { id: jobId, notFound: true, error: 'This job does not exist or was removed.' };
-          return;
-        }
-        record = { id: jobId, detail: record?.detail, error: errorText(e) };
-      }
-      if (!stop && !isTerminal(state)) timer = setTimeout(load, 3000);
-    };
-    void load();
-    return () => {
-      stop = true;
-      if (timer) clearTimeout(timer);
-    };
-  });
+  // The record is read again when the job changes state, and while it is active.
+  const reader = new JobReader(() => ({ id, state: summary?.state }), { follow: 3000 });
+  const detail = $derived(reader.detail);
+  const error = $derived(reader.error);
+  const notFound = $derived(reader.notFound);
 
   const history = $derived(summarizeHistory(detail?.events ?? []));
   const job = $derived(detail && summary ? { ...detail, ...summary, result: detail.result, events: detail.events } : (detail ?? summary));
@@ -91,7 +58,9 @@
     {/if}
   </div>
   {#if notFound || !job}
-    {#if error}<p class="note bad" role="alert">{error}</p>{:else}<p class="muted">Loading…</p>{/if}
+    {#if notFound}<p class="note bad" role="alert">{error}</p>
+    {:else if error}<LoadError text={error} retry={reader.retry} />
+    {:else}<p class="muted">Loading…</p>{/if}
   {:else}
     {#if isActive(job.state)}
       <section class="panel">
@@ -126,10 +95,11 @@
             <p class="note info">Verified download: <a href="#/library?entry={encodeURIComponent(download.id)}">View {modelLabel(download)} in Library</a></p>
           {/if}
           {#if job.state === 'succeeded' || job.has_result || (detail && detail.result !== undefined && detail.result !== null)}
-            {#if detail}
-              <JobResult job={detail} />
+            <!-- A record from before the job ended has no result. It does not show that the job has none. -->
+            {#if reader.finished}
+              <JobResult job={reader.finished} />
             {:else if error}
-              <p class="note bad" role="alert">{error}</p>
+              <LoadError text="The result could not be loaded: {error}" retry={reader.retry} />
             {:else}
               <p class="muted small">Loading result…</p>
             {/if}

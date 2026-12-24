@@ -8,6 +8,9 @@
   import { Submission } from '../lib/submit.svelte';
   import { captureResultFocus } from '../lib/focus';
   import { modelLabel } from '../lib/format';
+  import { keyed } from '../lib/keyed.svelte';
+  import { Poller } from '../lib/poller';
+  import { reuse } from '../lib/reuse';
   import { visibleBlockers, type Blocker } from '../lib/blockers';
   import {
     PROVIDER_KINDS, SESSION_STATUS, entryText, goalProblem, parseProviderSettings, parseSession, parseSessions,
@@ -33,56 +36,41 @@
   const ready = $derived(!!provider?.provider && provider.keyConfigured);
 
   // ---- Session list ----
-  let sessions = $state<SessionSummary[] | null>(null);
+  let sessions = $state.raw<SessionSummary[] | null>(null);
   let listError = $state<string | null>(null);
-  async function loadList(signal?: AbortSignal) {
-    try {
-      sessions = parseSessions(await api.agentSessions(signal));
-      listError = null;
-    } catch (e) {
-      if (!signal?.aborted) listError = errorText(e);
-    }
-  }
+  const listPoll = new Poller<unknown>({
+    load: (signal) => api.agentSessions(signal),
+    done: (raw) => { sessions = reuse(sessions, parseSessions(raw)); listError = null; },
+    failed: (e) => { listError = errorText(e); },
+    every: () => LIST_MS,
+  });
   $effect(() => {
-    const ac = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const tick = async () => {
-      await loadList(ac.signal);
-      if (!ac.signal.aborted) timer = setTimeout(tick, document.visibilityState === 'hidden' ? 15000 : LIST_MS);
-    };
-    void tick();
-    return () => { ac.abort(); if (timer) clearTimeout(timer); };
+    listPoll.start();
+    return () => listPoll.stop();
   });
 
   // ---- Selected session, polled while it runs ----
   const selectedId = $derived(hashParam(route.hash, 'session'));
-  let detail = $state<SessionDetail | null>(null);
+  let detail = $state.raw<SessionDetail | null>(null);
   let detailError = $state<string | null>(null);
-  $effect(() => {
-    const id = selectedId;
+  const detailPoll = new Poller<unknown>({
+    load: (signal) => api.agentSession(selectedId!, signal),
+    done: (raw) => {
+      const next = parseSession(raw);
+      if (next) detail = reuse(detail, next);
+      detailError = next ? null : 'The controller sent a session in an unknown format.';
+    },
+    failed: (e) => { detailError = errorText(e); },
+    every: () => detail && detail.status !== 'running' && !detailError ? null : DETAIL_MS,
+  });
+  keyed(() => selectedId, (id) => {
     detail = null;
     detailError = null;
     confirming = false;
     cancelError = null;
     if (!id) return;
-    const ac = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const tick = async () => {
-      try {
-        const next = parseSession(await api.agentSession(id, ac.signal));
-        if (ac.signal.aborted) return;
-        if (!next) throw new Error('The controller sent a session in an unknown format.');
-        detail = next;
-        detailError = null;
-        if (next.status !== 'running') return;
-      } catch (e) {
-        if (ac.signal.aborted) return;
-        detailError = errorText(e);
-      }
-      timer = setTimeout(tick, document.visibilityState === 'hidden' ? 15000 : DETAIL_MS);
-    };
-    void tick();
-    return () => { ac.abort(); if (timer) clearTimeout(timer); };
+    void detailPoll.refresh();
+    return () => detailPoll.stop();
   });
 
   // ---- Start ----
@@ -116,7 +104,7 @@
       goal = '';
       touched = {};
       attempted = false;
-      void loadList();
+      void listPoll.refresh();
       location.hash = `#/agent?session=${encodeURIComponent(created.id)}`;
     } else if (start.error) {
       void focus?.(() => startStatus?.querySelector<HTMLElement>('[role="alert"]'));
@@ -128,16 +116,19 @@
   let cancelling = $state(false);
   let cancelError = $state<string | null>(null);
   async function cancel() {
-    if (!detail) return;
+    const id = detail?.id;
+    if (!id) return;
     cancelling = true;
     cancelError = null;
     try {
-      const row = parseSession(await api.cancelAgentSession(detail.id));
+      const row = parseSession(await api.cancelAgentSession(id));
+      void listPoll.refresh();
+      // The operator can open another session while this request is sent.
+      if (id !== selectedId) return;
       if (row) detail = row;
       confirming = false;
-      void loadList();
     } catch (e) {
-      cancelError = errorText(e);
+      if (id === selectedId) cancelError = errorText(e);
     } finally { cancelling = false; }
   }
 
