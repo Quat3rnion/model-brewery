@@ -1661,10 +1661,18 @@ impl Store {
             }
         } else if job.kind == "weight_apply" && job.state == State::Succeeded {
             let envelope = self.envelope(&job.id)?;
+            let proposal = job
+                .options
+                .get("proposal_job_id")
+                .and_then(Value::as_str)
+                .map(|id| self.job_result(id))
+                .transpose()?
+                .flatten();
             match crate::weights::verified_artifact(
                 job,
                 &envelope,
                 result.as_ref().unwrap_or(&Value::Null),
+                proposal.as_ref(),
             ) {
                 Ok(model) if !job.cancel_requested => {
                     result.as_mut().expect("validated receipt")["library_model_id"] =

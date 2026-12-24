@@ -374,7 +374,14 @@ pub fn apply_inputs(
     Ok((input, checks))
 }
 
-pub fn verified_artifact(job: &Job, envelope: &Envelope, result: &Value) -> Result<Model, String> {
+/// `proposal` is the stored result of the proposal job that the operator
+/// reviewed. The receipt must bind that proposal and apply all of its edits.
+pub fn verified_artifact(
+    job: &Job,
+    envelope: &Envelope,
+    result: &Value,
+    proposal: Option<&Value>,
+) -> Result<Model, String> {
     let invalid =
         || "worker did not verify the weight edit output for the reviewed source".to_string();
     // The durable input, not the worker receipt, determines the only acceptable output.
@@ -406,18 +413,22 @@ pub fn verified_artifact(job: &Job, envelope: &Envelope, result: &Value) -> Resu
     {
         return Err(invalid());
     }
+    let approved = envelope
+        .options
+        .get("proposal_sha256")
+        .ok_or_else(invalid)?;
+    let proposed = proposal
+        .and_then(|value| value["report"]["proposal"]["edits"].as_array())
+        .map(|edits| edits.len() as u64);
+    if !approved.as_str().is_some_and(valid_revision)
+        || result["proposal_sha256"] != *approved
+        || report["edit_count"].as_u64() != proposed
+    {
+        return Err(invalid());
+    }
     let path = artifact_path(job, artifact, &source.kind, leaf).ok_or_else(invalid)?;
-    if is_safetensors(&source.kind) {
-        let approved = envelope
-            .options
-            .get("proposal_sha256")
-            .ok_or_else(invalid)?;
-        if !approved.as_str().is_some_and(valid_revision)
-            || result["proposal_sha256"] != *approved
-            || !verified_safetensors_output(source, result)
-        {
-            return Err(invalid());
-        }
+    if is_safetensors(&source.kind) && !verified_safetensors_output(source, result) {
+        return Err(invalid());
     }
     NewModel {
         host: job.host.clone(),

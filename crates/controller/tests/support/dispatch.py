@@ -549,8 +549,7 @@ else:
             expected = {"source_sha256": source_sha, "proposal_sha256": "b" * 64}
             if packed:
                 expected["packed"] = True
-            if packed or source_format in ("safetensors", "hf"):
-                result["proposal_sha256"] = ("d" if (root / "wrong-approved-weight-digest").exists() else "b") * 64
+            result["proposal_sha256"] = ("d" if (root / "wrong-approved-weight-digest").exists() else "b") * 64
             assert options == expected
             assert envelope["inputs"][1]["kind"] == "weight-edit-proposal"
             verified = not (root / "bad-weight-verify").exists()

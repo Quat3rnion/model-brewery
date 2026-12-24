@@ -650,9 +650,8 @@ pub(crate) fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
                     Ok(())
                 })?;
             result["verified"] = json!(true);
-            if packed || native_safe {
-                result["proposal_sha256"] = json!(ids[1].sha256);
-            }
+            // The controller binds each apply receipt to the reviewed proposal.
+            result["proposal_sha256"] = json!(ids[1].sha256);
             report["verified"] = json!(true);
         }
     }
