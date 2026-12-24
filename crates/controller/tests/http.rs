@@ -911,6 +911,31 @@ fn status_polls_of_a_running_job_back_off_and_a_cancel_stays_prompt() {
 }
 
 #[test]
+fn the_launch_limit_ends_only_a_launch_that_stops_advancing() {
+    let mut app = Fixture::new();
+    app.launch_with(&[("BREWERY_DISPATCH_TIMEOUT_SECS", "2".into())]);
+    let source = app.register("alpha", "gguf", "/registered/source.gguf");
+    let transfer = json!({"kind":"transfer","host":"beta","input_ids":[source]});
+
+    fs::write(app.path("slow-staging"), "advance").unwrap();
+    let advancing = app.enqueue(transfer.clone());
+    wait_for(|| (!app.launches().is_empty()).then_some(()));
+    sleep(Duration::from_millis(3500));
+    assert_eq!(app.launches(), [format!("{advancing} transfer beta")]);
+    app.touch(&format!("{advancing}.release"));
+    app.await_job(&advancing, |job| job["state"] == "succeeded");
+
+    fs::write(app.path("slow-staging"), "stalled").unwrap();
+    let stalled = app.enqueue(transfer);
+    // Killed at the limit and launched again, which resumes staging.
+    wait_for(|| {
+        let launches = app.launches();
+        (launches.iter().filter(|line| line.starts_with(&stalled)).count() == 2).then_some(())
+    });
+    app.cancel(&stalled);
+}
+
+#[test]
 fn in_flight_staging_progress_is_advisory_and_cancellable() {
     let mut app = Fixture::new();
     app.launch();

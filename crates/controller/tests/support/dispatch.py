@@ -221,7 +221,11 @@ elif action == "status":
     with (root / f"{job_id}.status-calls").open("a") as calls:
         print(time.time(), file=calls)
     sampling = root / f"{job_id}.sampling"
-    if sampling.exists() and prior and prior["state"] == "queued":
+    staging = root / "slow-staging"
+    if staging.exists() and prior and prior["state"] == "queued":
+        step = time.time_ns() if staging.read_text() == "advance" else 0
+        out(state("queued", f"Copying: step {step}"))
+    elif sampling.exists() and prior and prior["state"] == "queued":
         polls = root / f"{job_id}.polls"
         number = int(polls.read_text()) + 1 if polls.exists() else 1
         polls.write_text(str(number))
@@ -700,7 +704,7 @@ else:
             time.sleep(20)
         out(write(state("running", "worker progress", result=partial, payload=result)))
     elif action in ("transfer", "preview_transfer"):
-        if (root / "sample_launch").exists():
+        if (root / "sample_launch").exists() or (root / "slow-staging").exists():
             (root / f"{job_id}.sampling").write_text(str(os.getpid()))
             write(state("queued", "resolving inputs"))
             for _ in range(3000):

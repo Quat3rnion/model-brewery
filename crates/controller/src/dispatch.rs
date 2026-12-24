@@ -456,7 +456,13 @@ impl Dispatcher {
             });
         }
         let duration = if envelope.is_some() {
-            self.launch_timeout
+            // `drive` ends a launch that stops making progress. Cleanup has no
+            // progress samples, so it keeps a total limit.
+            if action == "cleanup" {
+                self.launch_timeout
+            } else {
+                Duration::MAX
+            }
         } else {
             SHORT_RPC
         };
@@ -632,9 +638,11 @@ impl Dispatcher {
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .process_group(0)
             .kill_on_drop(true)
             .spawn()
             .map_err(not_sent)?;
+        let mut group = Group(child.id().unwrap_or(0));
         let mut stdin = child.stdin.take();
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
@@ -655,13 +663,15 @@ impl Dispatcher {
             tokio::try_join!(
                 write,
                 read_limited(stdout, limit),
-                read_limited(stderr, 1024 * 1024),
+                read_tail(stderr, 64 * 1024),
                 child.wait()
             )
         };
         let (_, stdout, stderr, status) = timeout(duration, io)
             .await
             .map_err(|_| format!("{action} timed out"))??;
+        // Reaped: the group ID can now belong to another process.
+        group.0 = 0;
         if !status.success() {
             let refused = status.code() == Some(2);
             let fail = |text: String| -> Error {
@@ -709,10 +719,13 @@ async fn offline_probe(
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .process_group(0)
             .kill_on_drop(true)
             .spawn()?;
+        let mut group = Group(child.id().unwrap_or(0));
         let stdout = child.stdout.take().expect("piped stdout");
         let (bytes, status) = tokio::try_join!(read_limited(stdout, 4096), child.wait())?;
+        group.0 = 0;
         Ok::<_, std::io::Error>(
             status
                 .success()
@@ -789,6 +802,33 @@ fn validate_offline_receipt(reply: &Value, kind: &str) -> Readiness {
         })
         .ok_or("Offline runtime probe receipt has no valid engine version")?;
     Ok(version.to_owned())
+}
+
+/// The process group of a dispatcher child. A drop before the child is reaped
+/// (a timeout, a cancel or an output limit) also kills what it started, such as
+/// `ssh`. A local worker starts its own session and is not a member.
+struct Group(u32);
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        brewery_worker::supervised::signal_group(self.0, libc::SIGKILL);
+    }
+}
+
+/// Read a pipe to its end and keep its last `max` bytes.
+async fn read_tail(mut pipe: impl AsyncRead + Unpin, max: usize) -> std::io::Result<Vec<u8>> {
+    let mut tail = Vec::new();
+    let mut chunk = [0; 8192];
+    loop {
+        let read = pipe.read(&mut chunk).await?;
+        if read == 0 {
+            return Ok(tail);
+        }
+        tail.extend_from_slice(&chunk[..read]);
+        if tail.len() > max {
+            tail.drain(..tail.len() - max);
+        }
+    }
 }
 
 pub(crate) async fn read_limited(
@@ -1239,7 +1279,11 @@ async fn drive(
                     launch = false;
                     continue;
                 },
-                result = sample_launch_progress(app, dispatch, &job), if action != "cleanup" => return result,
+                stalled = sample_launch_progress(app, dispatch, &job), if action != "cleanup" => {
+                    stalled?;
+                    let limit = dispatch.launch_timeout.as_secs();
+                    (action, Err(format!("{action} made no progress for {limit} s").into()))
+                },
             }
         } else {
             ("status", dispatch.call("status", &job, None).await)
@@ -1447,18 +1491,35 @@ async fn abandon(
     update(app, job, State::Failed, progress, Some(error), None)
 }
 
+/// Sample a launch in progress. Returns when the worker showed no advance for
+/// the launch limit.
 async fn sample_launch_progress(app: &App, dispatch: &Dispatcher, job: &Job) -> Result<(), Error> {
     let cadence = dispatch
         .poll
         .saturating_mul(5)
         .max(Duration::from_millis(250));
+    let mut advanced = Instant::now();
+    let mut seen = None;
     loop {
+        let idle = dispatch.launch_timeout.saturating_sub(advanced.elapsed());
+        if idle.is_zero() {
+            return Ok(());
+        }
         // At most one sample in flight per job. Slow RPCs don't produce bursts.
-        sleep(cadence).await;
+        sleep(cadence.min(idle)).await;
         // A sample cannot publish results, release a slot, or trigger a
         // retry. Missing, terminal, and offline replies only clear stale detail.
         match dispatch.call("status", job, None).await {
             Ok(reply) if matches!(reply.state, WorkerState::Queued | WorkerState::Running) => {
+                let position = reply
+                    .progress_detail
+                    .as_deref()
+                    .and_then(ProgressDetail::from_worker)
+                    .map(|detail| detail.position());
+                let now = (reply.progress.clone(), position);
+                if seen.replace(now.clone()) != Some(now) {
+                    advanced = Instant::now();
+                }
                 record_sample(app, job, Some(&reply.progress), reply.progress_detail);
             }
             _ => record_sample(app, job, None, None),
@@ -1549,4 +1610,81 @@ fn update_prepared(
 
 fn bounded(s: &str, max: usize) -> String {
     s[..s.floor_char_boundary(max)].to_owned()
+}
+
+#[cfg(test)]
+mod child_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fn dispatcher(dir: &std::path::Path, script: &str) -> (Dispatcher, Job) {
+        let command = dir.join("dispatch");
+        std::fs::write(&command, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let dispatcher = Dispatcher {
+            command,
+            backend: None,
+            local_edit: Default::default(),
+            ssh_hosts: Arc::new(crate::infra_hosts::Registry::open(dir, None).unwrap()),
+            remote_edit: Arc::new(crate::remote_edit::Installer::open(dir).unwrap()),
+            launch_timeout: Duration::from_secs(1),
+            poll: Duration::from_millis(25),
+            hf_probe_timeout: Duration::from_secs(1),
+            hf_probes: Default::default(),
+        };
+        let job = serde_json::from_value(serde_json::json!({
+            "id":"j", "kind":"inspect", "host":"a", "state":"running", "progress":"",
+            "input_ids":[], "options":{}, "cancel_requested":false, "has_result":false,
+            "created_at":0, "updated_at":0,
+        }))
+        .unwrap();
+        (dispatcher, job)
+    }
+
+    #[tokio::test]
+    async fn a_dispatcher_timeout_kills_its_whole_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = dir.path().join("pid");
+        let (dispatch, job) = dispatcher(
+            dir.path(),
+            &format!("sleep 30 >/dev/null 2>&1 &\necho $! > {}\nwait", pid.display()),
+        );
+        let reply: Result<Value, _> = dispatch
+            .invoke("status", &job, None, None, Duration::from_millis(500), 1024)
+            .await;
+        assert!(reply.unwrap_err().to_string().contains("timed out"));
+        let pid: u32 = std::fs::read_to_string(pid).unwrap().trim().parse().unwrap();
+        // The orphan is a zombie until its new parent reaps it.
+        let alive = || {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .is_ok_and(|stat| !stat.contains(") Z "))
+        };
+        for _ in 0..100 {
+            if !alive() {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!alive(), "the dispatcher's child survived");
+    }
+
+    #[tokio::test]
+    async fn much_dispatcher_stderr_is_truncated_and_does_not_end_the_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let (dispatch, job) = dispatcher(
+            dir.path(),
+            "head -c 3000000 /dev/zero >&2\necho '{\"ok\":true}'",
+        );
+        let reply: Value = dispatch
+            .invoke("status", &job, None, None, Duration::from_secs(20), 1024)
+            .await
+            .unwrap();
+        assert_eq!(reply["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn stderr_keeps_its_last_bytes() {
+        let tail = read_tail(&b"0123456789"[..], 4).await.unwrap();
+        assert_eq!(tail, b"6789");
+    }
 }
