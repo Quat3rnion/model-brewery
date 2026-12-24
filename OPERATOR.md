@@ -805,6 +805,11 @@ By default it measures all quantized tensors. To reduce run time, set
 both traces and swaps. With an admitted GPU, set `backend` to `cuda` or `rocm`
 to run only the gradients on that backend.
 
+The `target_logit` objective runs one gradient process for each tensor and
+prompt. The job refuses more than 512 such calls, or an inventory with more
+than 256 quantized tensors, before it starts the runtime. An unset GPU
+visibility variable does not hide the GPUs.
+
 Read `GET /api/jobs/{id}/quantization-damage` after success. With MCP, use
 `quantization_damage_map` and `read_quantization_damage`. The artifact includes
 W5 top-100 logit diffs. Each target is the highest-logit reference token at
