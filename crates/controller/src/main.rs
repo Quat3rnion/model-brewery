@@ -159,7 +159,10 @@ async fn main() -> Result<(), Error> {
     let dist = std::path::absolute(env_path("BREWERY_WEB_DIST", "web/dist"))?;
     let dist = dist.canonicalize().unwrap_or(dist);
     let store = Store::open(&data)?;
-    scratch::reconcile(&store)?;
+    // Cleanup only. A row that does not decode must not stop the controller.
+    if let Err(error) = scratch::reconcile(&store) {
+        eprintln!("Scratch cleanup stopped: {error}");
+    }
     let activation = release_activation::Activation::new(&data)?;
     let local_edit = Arc::new(
         local_edit::Lanes::prepare(&data, &dist, config_value.as_ref())
