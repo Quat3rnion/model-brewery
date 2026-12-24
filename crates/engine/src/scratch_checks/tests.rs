@@ -43,6 +43,11 @@ fn scratch_checks_run_offline_and_bind_the_native_report() {
             job.inputs[3].sha256.as_deref()
         );
         assert_eq!(report["metrics"][0]["child"], 2.0);
+        let digest = |path: &Path| format!("{:x}", Sha256::digest(fs::read(path).unwrap()));
+        let script = env::var_os("BREWERY_SCRATCH_CHECKS_SCRIPT").unwrap();
+        assert_eq!(report["script_sha256"], digest(Path::new(&script)));
+        let interpreter = Path::new("/usr/bin/python3").canonicalize().unwrap();
+        assert_eq!(report["interpreter_sha256"], digest(&interpreter));
         return;
     }
 
