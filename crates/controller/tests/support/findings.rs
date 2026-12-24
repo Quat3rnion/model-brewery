@@ -66,7 +66,7 @@ fn findings_record_and_replay_mock_circuit_without_rewriting_history() {
     }
     let add = json!({
         "idempotency_key":"finding-evidence","id":root_id,"client_id":"finding-test",
-        "evidence":{"kind":"job","job_id":job_id,"paths":["/sites/0/patched_delta","/pearson_r"]},
+        "evidence":{"kind":"job","job_id":job_id,"paths":["/sites/0/patched_delta","/sites/0/attribution"]},
         "verdict":{"status":"supported","reasoning":"The strongest patch changed the margin."}
     });
     let original = tool(&t, "add_evidence", add.clone());
