@@ -262,6 +262,13 @@ else:
         out({k: v for k, v in prior.items() if k != "payload"})
         sys.exit(0)
     envelope = json.load(sys.stdin)
+    refused = root / "refuse-start"
+    if refused.exists() and envelope["kind"] == refused.read_text():
+        print(json.dumps({"error": "STRATA inputs are not supported"}))
+        sys.exit(2)
+    if (root / "lost-launch").exists():
+        print("test transport failure", file=sys.stderr)
+        sys.exit(1)
     if (root / "failstart").exists():
         (root / "failstart").unlink()
         print("test interrupted launch", file=sys.stderr)

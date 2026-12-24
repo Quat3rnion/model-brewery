@@ -313,6 +313,11 @@ pub struct ProgressDetail {
 }
 
 impl ProgressDetail {
+    /// Ordered staging position. A later value shows that staging advanced.
+    pub(crate) fn position(&self) -> (Option<u64>, Option<u64>, u64) {
+        (self.input_index, self.files_completed, self.completed)
+    }
+
     pub fn from_worker(raw: &serde_json::value::RawValue) -> Option<Self> {
         if raw.get().len() > 4096 {
             return None;

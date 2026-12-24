@@ -1692,3 +1692,29 @@ fn a_job_with_an_unknown_input_and_an_evaluation_set_is_rejected() {
     );
     app.json("GET", "/api/state", None, 200);
 }
+
+#[test]
+fn a_launch_the_worker_refuses_fails_the_job_after_one_attempt() {
+    let mut app = Fixture::new();
+    app.launch();
+    fs::write(app.path("refuse-start"), "inspect").unwrap();
+    let source = app.register("alpha", "gguf", "/models/refused.gguf");
+    let id = app.enqueue(json!({"kind":"inspect","input_ids":[source],"options":{}}));
+    let failed = app.await_job(&id, |job| job["state"] != "queued" && job["state"] != "running");
+    assert_eq!(failed["state"], "failed", "{failed}");
+    assert!(failed["error"].as_str().unwrap().contains("STRATA inputs"), "{failed}");
+    assert_eq!(app.launches().iter().filter(|line| line.starts_with(&id)).count(), 1);
+}
+
+#[test]
+fn a_launch_that_never_starts_is_relaunched_a_bounded_number_of_times() {
+    let mut app = Fixture::new();
+    app.launch();
+    app.touch("lost-launch");
+    let source = app.register("alpha", "gguf", "/models/lost.gguf");
+    let id = app.enqueue(json!({"kind":"inspect","input_ids":[source],"options":{}}));
+    let failed = app.await_job(&id, |job| job["state"] == "failed");
+    assert_eq!(failed["progress"], "The worker did not start this job", "{failed}");
+    let launches = app.launches().iter().filter(|line| line.starts_with(&id)).count();
+    assert!((2..=21).contains(&launches), "{launches}");
+}

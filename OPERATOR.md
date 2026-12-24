@@ -3912,6 +3912,9 @@ apply the delta in place. The HTTP API returns the summary, not the file.
   record.
 - If the SSH link fails, the controller keeps the job in `running`. Poll
   the state until the link returns.
+- A job fails when the controller cannot send its launch, or when the worker
+  refuses it (dispatcher exit code 2). It also fails after 20 launches that do
+  not reach a running worker job and show no staging progress.
 - If the controller restarts while a job runs, it logs the interruption and
   checks the same job ID on its assigned worker. It does not send the job to
   another host. An unreachable worker is not evidence that its job stopped.

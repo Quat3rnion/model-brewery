@@ -22,6 +22,9 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 
+// Each relaunch resumes staging. Without any staging advance, this many
+// launches that never reach a running worker job show that none will.
+const MAX_RELAUNCHES: u32 = 20;
 const RESULT_LIMIT: usize = 32 * 1024 * 1024;
 const SHORT_RPC: Duration = Duration::from_secs(30);
 const OFFLINE_PROBE_FAILED: &str =
@@ -30,6 +33,30 @@ pub(crate) const HF_PROBE_PENDING: &str = "HF runtime pending probe";
 pub(crate) const HF_OPT_IN_REQUIRED: &str =
     "HF generation is not enabled on this host; opt in with hf_generate.";
 pub(crate) const HF_PROBE_TIMEOUT_SETTING: &str = "BREWERY_HF_PROBE_TIMEOUT_SECS";
+
+/// A launch failure that a retry cannot change: nothing was sent, or the
+/// worker refused the request (dispatcher exit code 2). Every other dispatch
+/// error can be a transport fault, so the job stays `running`.
+#[derive(Debug)]
+struct LaunchError {
+    sent: bool,
+    text: String,
+}
+
+impl std::fmt::Display for LaunchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for LaunchError {}
+
+fn not_sent(error: impl std::fmt::Display) -> Error {
+    Box::new(LaunchError {
+        sent: false,
+        text: error.to_string(),
+    })
+}
 
 type Readiness = Result<String, String>;
 enum ProbeState {
@@ -493,7 +520,8 @@ impl Dispatcher {
                     Ok(serde_json::to_vec(&wire)?)
                 }
             })
-            .transpose()?;
+            .transpose()
+            .map_err(not_sent)?;
         self.invoke(action, job, envelope, payload, duration, RESULT_LIMIT)
             .await
     }
@@ -527,7 +555,7 @@ impl Dispatcher {
             Some(
                 self.backend
                     .as_ref()
-                    .ok_or("Backend downloader is unavailable")?,
+                    .ok_or_else(|| not_sent("Backend downloader is unavailable"))?,
             )
         } else {
             None
@@ -536,7 +564,7 @@ impl Dispatcher {
             Some(
                 self.local_edit
                     .get(&job.host)
-                    .ok_or("Local CPU editor is unavailable")?,
+                    .ok_or_else(|| not_sent("Local CPU editor is unavailable"))?,
             )
         } else {
             None
@@ -564,14 +592,14 @@ impl Dispatcher {
             command.env_clear().env(
                 "BREWERY_DISPATCH_CONFIG",
                 lane.config_for(&job.kind)
-                    .ok_or("Backend executor unavailable for this operation")?,
+                    .ok_or_else(|| not_sent("Backend executor unavailable for this operation"))?,
             );
         } else {
             let mut ids = vec![job.host.as_str()];
             if let Some(envelope) = envelope {
                 ids.extend(envelope.inputs.iter().map(|model| model.host.as_str()));
             }
-            if let Some(config) = self.ssh_hosts.config_for(&ids)? {
+            if let Some(config) = self.ssh_hosts.config_for(&ids).map_err(not_sent)? {
                 command.env("BREWERY_DISPATCH_CONFIG", config);
             }
         }
@@ -585,7 +613,8 @@ impl Dispatcher {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
-            .spawn()?;
+            .spawn()
+            .map_err(not_sent)?;
         let mut stdin = child.stdin.take();
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
@@ -614,8 +643,16 @@ impl Dispatcher {
             .await
             .map_err(|_| format!("{action} timed out"))??;
         if !status.success() {
+            let refused = status.code() == Some(2);
+            let fail = |text: String| -> Error {
+                if refused {
+                    Box::new(LaunchError { sent: true, text })
+                } else {
+                    text.into()
+                }
+            };
             if backend.is_some() || local.is_some() {
-                return Err(format!("Independent executor {action} failed ({status})").into());
+                return Err(fail(format!("Independent executor {action} failed ({status})")));
             }
             let text = serde_json::from_slice::<Value>(&stdout)
                 .ok()
@@ -626,7 +663,7 @@ impl Dispatcher {
                         .map(str::to_owned)
                 })
                 .unwrap_or_else(|| String::from_utf8_lossy(&stderr).trim().to_owned());
-            return Err(format!("{action} exited {status}: {}", bounded(&text, 2048)).into());
+            return Err(fail(format!("{action} exited {status}: {}", bounded(&text, 2048))));
         }
         Ok(serde_json::from_slice(&stdout)?)
     }
@@ -1059,6 +1096,8 @@ async fn drive(
     let mut launch = !recovered;
     let mut established = false;
     let mut interrupt = false;
+    let mut relaunches = 0;
+    let mut staged = None;
     let cadence = dispatch.poll.max(Duration::from_millis(250));
     let mut next_sample = Instant::now();
     loop {
@@ -1118,9 +1157,18 @@ async fn drive(
         } else {
             ("status", dispatch.call("status", &job, None).await)
         };
+        let launching = launch && op == action;
         launch = false;
         match reply {
             Err(err) => {
+                if launching && let Some(refusal) = err.downcast_ref::<LaunchError>() {
+                    let progress = if refusal.sent {
+                        "The worker refused this job"
+                    } else {
+                        "The job could not be sent to the worker"
+                    };
+                    return abandon(app, dispatch, job, progress, refusal.text.clone()).await;
+                }
                 update(
                     app,
                     &job,
@@ -1189,7 +1237,9 @@ async fn drive(
                         } else {
                             State::Failed
                         };
-                        let error = if was_interrupted {
+                        // A recorded failure explains itself, also for a
+                        // job that never ran.
+                        let error = if was_interrupted && matches!(reply.state, Cancelled) {
                             Some("Interrupted job was not running on its worker; not restarted automatically".into())
                         } else {
                             reply.error
@@ -1233,6 +1283,31 @@ async fn drive(
                             // Live reconnect only. Status=queued means resumable
                             // staging until the worker has reported running.
                             launch = op == "status" && !established;
+                            if launch {
+                                let position = reply
+                                    .progress_detail
+                                    .as_deref()
+                                    .and_then(ProgressDetail::from_worker)
+                                    .map(|detail| detail.position());
+                                if position > staged {
+                                    staged = position;
+                                    relaunches = 0;
+                                }
+                                relaunches += 1;
+                                if relaunches > MAX_RELAUNCHES {
+                                    return abandon(
+                                        app,
+                                        dispatch,
+                                        job,
+                                        "The worker did not start this job",
+                                        format!(
+                                            "No running state after {MAX_RELAUNCHES} launches. Last worker progress: {}",
+                                            reply.progress
+                                        ),
+                                    )
+                                    .await;
+                                }
+                            }
                             if Instant::now() >= next_sample {
                                 let detail = if matches!(reply.state, Queued) {
                                     reply.progress_detail
@@ -1249,6 +1324,19 @@ async fn drive(
         }
         sleep(dispatch.poll).await;
     }
+}
+
+/// Fail a job that will not start. The cancel is best effort: it leaves a
+/// worker tombstone so that a delayed request cannot start the job later.
+async fn abandon(
+    app: &App,
+    dispatch: &Dispatcher,
+    job: &Job,
+    progress: &str,
+    error: String,
+) -> Result<(), Error> {
+    let _ = dispatch.call("cancel", job, None).await;
+    update(app, job, State::Failed, progress, Some(error), None)
 }
 
 async fn sample_launch_progress(app: &App, dispatch: &Dispatcher, job: &Job) -> Result<(), Error> {
