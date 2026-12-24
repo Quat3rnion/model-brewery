@@ -3525,8 +3525,10 @@ and nonlinear depthwise convolution after `value_proj`. The edit removes
 the direction from the input to these stages, not from the final PLE output.
 The hashed n-gram tables are not changed.
 
-The worker reflinks or hardlinks unchanged files. The source and worker
-storage must support this. Keep the Library source immutable. Scratch
+The worker reflinks unchanged files. Without reflink support, it copies
+them from a Library source, so the worker needs free space for the full
+tree. It hardlinks weight shards only from private scratch. It never links a
+Library file. Keep the Library source immutable. Scratch
 provenance gives the parent and child file manifests. To restore the
 immediate parent, send `POST /api/scratch/{id}/revert_indexed` with the child's
 `sha256`. Poll for the new revision and compare its tree SHA-256 with the

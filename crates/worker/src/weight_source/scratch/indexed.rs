@@ -253,31 +253,7 @@ pub fn import_export(
             let output = dest.join(&entry.path);
             fs::create_dir_all(output.parent().unwrap())?;
             let (src, old) = &mut parent.files[index];
-            // Copy small assets to keep them independent of any same-owner
-            // changes to the original directory. Share unchanged weight shards.
-            let mut target = new_file(&output)?;
-            if !reflink(src, &target) {
-                if entry.path.ends_with(".safetensors") {
-                    drop(target);
-                    fs::remove_file(&output)?;
-                    link(src, &output)?;
-                    let meta = super::super::open_regular_linked(&output)?.metadata()?;
-                    ensure!(
-                        (meta.dev(), meta.ino()) == (old.dev(), old.ino()),
-                        "shard link changed source"
-                    );
-                } else {
-                    src.rewind()?;
-                    std::io::copy(src, &mut target)?;
-                    ensure!(
-                        digest(&mut target, &mut check)? == entry.sha256,
-                        "HF asset changed"
-                    );
-                    target.sync_all()?;
-                }
-            } else {
-                target.sync_all()?;
-            }
+            keep(source, src, old, &output, entry, &mut check)?;
         }
     }
     for (file, before) in &parent.files {
@@ -547,21 +523,14 @@ pub fn build(
             }
             targets.insert(index, next);
         } else {
-            let next = new_file(&output)?;
-            if !reflink(file, &next) {
-                drop(next);
-                fs::remove_file(&output)?;
-                // Link the inspected inode, not a path that a concurrent rename
-                // could replace. Cross-filesystem use requires reflink support.
-                link(file, &output)?;
-                let linked = super::super::open_regular_linked(&output)?.metadata()?;
-                ensure!(
-                    (old.dev(), old.ino()) == (linked.dev(), linked.ino()),
-                    "shard link changed source"
-                );
-            } else {
-                next.sync_all()?;
-            }
+            crate::resources::disk_check(
+                work,
+                reserve
+                    .saturating_add(bytes_left)
+                    .saturating_add(entry.bytes)
+                    .saturating_add(changed_bytes),
+            )?;
+            keep(source, file, old, &output, entry, &mut check)?;
         }
     }
     let mut delta = new_file(&work.join(DELTA))?;
@@ -656,6 +625,40 @@ pub fn build(
     sync_dirs(&dest)?;
     File::open(work)?.sync_all()?;
     Ok(report)
+}
+
+/// Put one unchanged file of the tree rooted at `source` into the child.
+/// Without reflink support only a weight shard of private scratch is linked: a
+/// link raises the Library inode's link count, which other readers reject.
+fn keep(
+    source: &Path,
+    src: &mut File,
+    old: &fs::Metadata,
+    output: &Path,
+    entry: &Entry,
+    check: &mut impl FnMut() -> Result<()>,
+) -> Result<()> {
+    let mut target = new_file(output)?;
+    if reflink(src, &target) {
+        target.sync_all()?;
+    } else if private_path(source) && entry.path.ends_with(".safetensors") {
+        drop(target);
+        fs::remove_file(output)?;
+        // Link the inspected inode, not a path that a concurrent rename
+        // could replace.
+        link(src, output)?;
+        let meta = super::super::open_regular_linked(output)?.metadata()?;
+        ensure!(
+            (meta.dev(), meta.ino()) == (old.dev(), old.ino()),
+            "shard link changed source"
+        );
+    } else {
+        src.rewind()?;
+        copy_exact(src, &mut target, entry.bytes, check)?;
+        ensure!(digest(&mut target, check)? == entry.sha256, "HF file changed");
+        target.sync_all()?;
+    }
+    Ok(())
 }
 
 fn new_file(path: &Path) -> Result<File> {
