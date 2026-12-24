@@ -9,6 +9,8 @@ def fresh(path, window):
     try:
         with open(path, encoding="ascii") as lease:
             return 0 <= time.monotonic_ns() - int(lease.read(32)) < window * 10**9
+    except PermissionError:
+        raise SystemExit(f"worker lease is not readable by user {os.getuid()}") from None
     except (OSError, ValueError):
         return False
 

@@ -5,7 +5,7 @@ use std::{
     collections::BTreeSet,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -136,18 +136,19 @@ pub fn qualify_generation_observed(
             return Err("unlisted or non-regular tokenizer asset".into());
         }
     }
-    let stage = tempfile::tempdir()?;
+    let stage = crate::runtime::shared_dir()?;
     for asset in &assets {
         let bytes = read_asset(&directory.join(&asset.path), 64 * 1024 * 1024)?;
         if format!("{:x}", Sha256::digest(&bytes)) != asset.sha256 {
             return Err("tokenizer asset SHA-256 mismatch".into());
         }
-        File::create(
+        let mut file = File::create(
             stage
                 .path()
                 .join(asset.path.file_name().ok_or("missing asset filename")?),
-        )?
-        .write_all(&bytes)?;
+        )?;
+        file.write_all(&bytes)?;
+        file.set_permissions(fs::Permissions::from_mode(0o644))?;
     }
     Ok(GenerationBundle {
         qualification: qualify_members(&directory, manifest, observe)?,

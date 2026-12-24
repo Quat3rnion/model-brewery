@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::{Read, Seek, SeekFrom, Write},
-    os::unix::fs::FileExt,
+    os::unix::fs::{FileExt, PermissionsExt},
     path::Path,
     process::{Command, Stdio},
     thread,
@@ -186,7 +186,7 @@ pub(crate) fn run<'a>(
     } else {
         create.args(["--env", "HALOGEN_MAX_TOK=256"]);
     }
-    let lease = tempfile::tempdir()?;
+    let lease = shared_dir()?;
     let lease_path = lease.path().canonicalize()?;
     let lease_source = lease_path
         .to_str()
@@ -427,9 +427,16 @@ fn docker_capture_observed(
     if !status.success() {
         return Err(format!(
             "Docker {verb} failed ({status}): {}",
-            read_capture(&mut err, 65536)?.trim()
+            tail(&mut err)?.trim()
         )
         .into());
+    }
+    fn tail(file: &mut fs::File) -> Result<String> {
+        let start = file.metadata()?.len().saturating_sub(4096);
+        file.seek(SeekFrom::Start(start))?;
+        let mut bytes = Vec::new();
+        file.take(4096).read_to_end(&mut bytes)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
     let mut stdout = read_capture(&mut out, limit)?;
     if verb == "logs" {
@@ -448,11 +455,15 @@ fn consume_counts(
     let mut bytes = [0u8; 4096];
     // pread does not change the child writer's offset. Counters are strict
     // sequential ordinals, and only the bundled helper emits them.
-    while *offset < 65536 {
-        let cap = bytes.len().min((65536 - *offset) as usize);
-        let n = file.read_at(&mut bytes[..cap], *offset)?;
+    loop {
+        let n = file.read_at(&mut bytes, *offset)?;
         let Some(end) = bytes[..n].iter().rposition(|&b| b == b'\n') else {
-            break;
+            if n < bytes.len() {
+                break;
+            }
+            // Skip a line longer than the buffer; no counter is that long.
+            *offset += n as u64;
+            continue;
         };
         *offset += end as u64 + 1;
         for line in bytes[..end].split(|&b| b == b'\n') {
@@ -467,7 +478,7 @@ fn consume_counts(
                 }
             }
         }
-        if n < cap {
+        if n < bytes.len() {
             break;
         }
     }
@@ -499,6 +510,14 @@ impl Container<'_> {
     }
 }
 
+/// A directory that is mounted read-only into the container. It holds no
+/// secret, and the container user can differ from the worker user.
+pub(crate) fn shared_dir() -> std::io::Result<tempfile::TempDir> {
+    let dir = tempfile::tempdir()?;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755))?;
+    Ok(dir)
+}
+
 fn renew(root: &Path) -> Result<()> {
     let mut time = libc::timespec {
         tv_sec: 0,
@@ -510,6 +529,9 @@ fn renew(root: &Path) -> Result<()> {
     let timestamp = i128::from(time.tv_sec) * 1_000_000_000 + i128::from(time.tv_nsec);
     let mut lease = tempfile::NamedTempFile::new_in(root)?;
     write!(lease, "{timestamp}")?;
+    lease
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(0o644))?;
     lease.persist(root.join("current"))?;
     Ok(())
 }
@@ -562,7 +584,33 @@ impl Drop for Container<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::container_create;
+    use super::{consume_counts, container_create, renew, shared_dir};
+    use std::{io::Write, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn a_long_line_or_a_long_log_does_not_stop_progress() {
+        let mut file = tempfile::tempfile().unwrap();
+        let (mut offset, mut previous) = (0, 0);
+        let mut count = |file: &std::fs::File| {
+            consume_counts(file, &mut offset, &mut previous, 3).unwrap()
+        };
+        writeln!(file, "brewery-completed:1\n{}\nbrewery-completed:2", "x".repeat(9000)).unwrap();
+        assert_eq!(count(&file), Some(2));
+        for _ in 0..2000 {
+            writeln!(file, "{}", "noise ".repeat(10)).unwrap();
+        }
+        writeln!(file, "brewery-completed:3").unwrap();
+        assert_eq!(count(&file), Some(3));
+    }
+
+    #[test]
+    fn the_mounted_lease_is_readable_by_another_user() {
+        let lease = shared_dir().unwrap();
+        renew(lease.path()).unwrap();
+        let mode = |path: &std::path::Path| path.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(lease.path()), 0o755);
+        assert_eq!(mode(&lease.path().join("current")), 0o644);
+    }
 
     #[test]
     fn forwards_budget_to_the_container_not_the_docker_client() {
