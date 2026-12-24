@@ -2924,6 +2924,8 @@ disabled or removed worker, reports `available: false`. If the ordinary
 worker cannot check access on a separate weight editor, the controller
 reports `available: null`. Pending, failed, and unsupported checks also
 report `null`. Update older dispatchers and workers to get file state.
+A result older than 30 seconds stays visible while a new check runs, and
+`reason` then ends with its age.
 The check does not hash or read model data. A reported `sha256` comes from
 a verified output receipt, not from the file check.
 
@@ -2960,7 +2962,8 @@ with the current workflow. A different body for the same key returns `409`.
 
 For `/api/jobs` and `/api/conversions`, the controller checks the
 `Idempotency-Key` first. Then it compares a SHA-256 fingerprint of the
-canonical request body on the same route. It does this with or without a
+canonical request body, the saved prompt text and the scratch revision
+digests on the same route. It does this with or without a
 key. If matching work is queued, running, or cancelling, or if the
 controller accepted it less than 10 seconds ago, the controller does not
 queue new work. It returns `200`, the existing ID, `duplicate_of: true`,

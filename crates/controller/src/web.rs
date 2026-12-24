@@ -833,12 +833,18 @@ pub(crate) async fn add_job(
     payload: std::result::Result<Json<NewJob>, JsonRejection>,
 ) -> Result<Response> {
     let (request, submission) = read_submission(&headers, "jobs", payload)?;
-    let fingerprint = dedupe::Request::new("jobs", &request).map_err(ApiError::storage)?;
-    let (job, mut envelope, intervention) = {
+    let (job, mut envelope, intervention, fingerprint) = {
         let store = app.store.lock().map_err(ApiError::storage)?;
         if let Some(response) = replay(&store, submission.as_ref())? {
             return Ok(response);
         }
+        let fingerprint = content_fingerprint(
+            &store,
+            "jobs",
+            &request,
+            request.prompt_id.as_deref(),
+            &request.input_ids,
+        )?;
         let tx = store.submission_transaction().map_err(ApiError::storage)?;
         if let Some(id) = find_duplicate(&headers, &tx, &fingerprint, submission.as_ref())? {
             tx.commit().map_err(ApiError::storage)?;
@@ -866,7 +872,7 @@ pub(crate) async fn add_job(
                 submission.as_ref(),
             );
         };
-        (job, envelope, intervention)
+        (job, envelope, intervention, fingerprint)
     };
     // A patch read can wait on a remote worker. Release the transaction and lock.
     let resolved = intervention.resolve(&app, &mut envelope).await;
@@ -1242,6 +1248,29 @@ fn admit_job(app: &App, store: &Store, mut job: Job, envelope: &mut Envelope) ->
     Ok(job)
 }
 
+/// A duplicate has the same content, not only the same IDs: an edit can change
+/// a saved prompt or a scratch revision while the first job is still active.
+fn content_fingerprint(
+    store: &Store,
+    scope: &'static str,
+    request: &impl serde::Serialize,
+    prompt_id: Option<&str>,
+    input_ids: &[String],
+) -> Result<dedupe::Request> {
+    let prompt = prompt_id
+        .map(|id| store.prompt(id))
+        .transpose()
+        .map_err(ApiError::storage)?
+        .flatten()
+        .map(|prompt| prompt.text);
+    let scratch = input_ids
+        .iter()
+        .map(|id| Ok(store.scratch(id)?.map(|revision| revision.sha256)))
+        .collect::<std::result::Result<Vec<_>, crate::Error>>()
+        .map_err(ApiError::storage)?;
+    dedupe::Request::new(scope, &(request, prompt, scratch)).map_err(ApiError::storage)
+}
+
 fn find_duplicate(
     headers: &HeaderMap,
     tx: &rusqlite::Transaction<'_>,
@@ -1492,7 +1521,8 @@ async fn add_conversion(
             }
         }
     }
-    let fingerprint = dedupe::Request::new("conversions", &request).map_err(ApiError::storage)?;
+    let fingerprint =
+        content_fingerprint(&store, "conversions", &request, None, &request.input_ids)?;
     let tx = store.submission_transaction().map_err(ApiError::storage)?;
     if let Some(id) = find_duplicate(&headers, &tx, &fingerprint, submission.as_ref())? {
         let row = store
