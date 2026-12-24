@@ -24,6 +24,9 @@ trap 'rm -f -- "$tmp"' EXIT
 link=()
 if [[ -f $lib/libggml.so ]]; then
     link=(-L"$lib" -Wl,-rpath,"$lib" -lggml -lggml-base)
+elif [[ $backend != cpu ]]; then
+    echo "cannot build $backend probe with static ggml: use a shared ggml build with $backend support" >&2
+    exit 2
 else
     link=(-Wl,--start-group "$lib/libggml.a" "$lib/libggml-base.a" "$lib/libggml-cpu.a" -Wl,--end-group)
 fi
