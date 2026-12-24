@@ -19,6 +19,16 @@ class PolicyTest(unittest.TestCase):
             self.assertEqual(effective["seed"], 9)
             self.assertEqual(effective["export_strategy"], "merge")
 
+    def test_the_runtime_budget_ignores_run_directories(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            (root / "venv").mkdir()
+            (root / "venv" / "lib").write_bytes(b"x" * 8192)
+            installed = run.used_bytes(root)
+            (root / "runs" / "brewery-abc123").mkdir(parents=True)
+            (root / "runs" / "brewery-abc123" / "export").write_bytes(b"x" * 65536)
+            self.assertEqual(run.used_bytes(root), installed)
+
     def test_requires_locally_pinned_datasets(self):
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)

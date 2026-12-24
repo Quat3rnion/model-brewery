@@ -1341,7 +1341,12 @@ impl Store {
         }
         let mut scratch = None;
         let mut scratch_guard = None;
-        let mut heretic_output = None;
+        let heretic_output = brewery_worker::heretic::job(&job.kind)
+            .then(|| {
+                let result = result.as_ref().unwrap_or(&Value::Null);
+                crate::scratch::heretic::run_directory(self, job, result)
+            })
+            .flatten();
         if job.scratch_job && job.state == State::Succeeded {
             let verified = if job.cancel_requested {
                 job.state = State::Cancelled;
@@ -1370,10 +1375,6 @@ impl Store {
                 crate::scratch::heretic::finish(self, job, result.as_ref().unwrap_or(&Value::Null))
                     .map(|(revision, safe_result, guard)| {
                         scratch_guard = Some(guard);
-                        heretic_output = result
-                            .as_ref()
-                            .and_then(|r| r["run_directory"].as_str())
-                            .map(str::to_owned);
                         Some((revision, safe_result))
                     })
             } else {
