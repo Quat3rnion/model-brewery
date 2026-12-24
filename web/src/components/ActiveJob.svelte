@@ -9,14 +9,16 @@
 
   let { jobs, queued }: { jobs: JobSummary[]; queued: number } = $props();
   const hosts = $derived(brewery.state?.hosts ?? []);
-  let expanded = $state(true);
+  // On a phone, more than two jobs would push the page below the fold.
+  let choice = $state<boolean | null>(null);
+  const expanded = $derived(choice ?? jobs.length <= 2);
   const detailsId = $props.id();
 </script>
 
 <section class="active" aria-label="Running jobs">
   <div class="mobile-controls row">
     <span class="num small">{jobs.length} running, {queued} queued</span>
-    <button type="button" class="btn small" aria-controls={detailsId} aria-expanded={expanded} onclick={() => { expanded = !expanded; }}>Job details</button>
+    <button type="button" class="btn small" aria-controls={detailsId} aria-expanded={expanded} onclick={() => { choice = !expanded; }}>Job details</button>
   </div>
   <div id={detailsId} class="job-lines" class:collapsed={!expanded}>
   {#each jobs as job (job.id)}

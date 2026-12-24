@@ -4,7 +4,8 @@
   import { onMount } from 'svelte';
   import { brewery } from './lib/store.svelte';
   import { hashParam, route, VIEWS } from './lib/route.svelte';
-  import { isActive } from './lib/format';
+  import { isActive, kindTitle, shortHash } from './lib/format';
+  import { Outcomes, outcomeText } from './lib/outcomes';
   import { theme, type ThemePref } from './lib/theme.svelte';
   import ActiveJob from './components/ActiveJob.svelte';
   import Library from './views/Library.svelte';
@@ -38,18 +39,36 @@
   const activeCount = $derived(jobs.filter((j) => isActive(j.state)).length);
 
   let main: HTMLElement | undefined = $state();
-  let previous = route.view;
+  // Say when a job ends, on each view.
+  const outcomes = new Outcomes();
+  let outcome = $state('');
   $effect(() => {
-    // Move focus to the new view heading for keyboard and screen reader users.
-    const v = route.view;
-    if (v !== previous) {
-      previous = v;
-      // Settings setup links manage focus for their specific destination.
-      if (v === 'library' && hashParam(route.hash, 'entry')) return;
-      if (v !== 'settings' || !['#/settings/infrastructure', '#/settings/evaluation'].includes(route.hash.split('?')[0])) {
-        queueMicrotask(() => main?.querySelector<HTMLElement>('h1')?.focus());
-      }
-    }
+    if (!brewery.state) return;
+    const text = outcomeText(outcomes.observe(jobs));
+    if (text) outcome = text;
+  });
+
+  // Links with their own focus target in the view: settings sections and one Library entry.
+  const ownsFocus = () => (route.view === 'library' && !!hashParam(route.hash, 'entry'))
+    || (route.view === 'settings' && ['#/settings/infrastructure', '#/settings/evaluation'].includes(route.hash.split('?')[0]));
+  let seen = { entry: route.entry, place: `${route.view} ${route.jobId}` };
+  $effect(() => {
+    // Move focus to the new view for keyboard and screen reader users. Back
+    // and Forward return to the scroll position and the link that was followed.
+    const next = { entry: route.entry, place: `${route.view} ${route.jobId}` };
+    if (next.entry === seen.entry) return;
+    const moved = next.place !== seen.place;
+    seen = next;
+    const left = route.left(next.entry);
+    if (moved && ownsFocus()) return;
+    queueMicrotask(() => {
+      const heading = main?.querySelector<HTMLElement>('h1');
+      if (moved && left) {
+        const link = left.link && main?.querySelector<HTMLElement>(`a[href="${CSS.escape(left.link)}"]`);
+        (link || heading)?.focus({ preventScroll: true });
+      } else if (moved) heading?.focus({ preventScroll: true });
+      if (moved || left) window.scrollTo(0, left?.y ?? 0);
+    });
   });
 
   const themes: { id: ThemePref; label: string }[] = [
@@ -58,8 +77,13 @@
     { id: 'light', label: 'Light theme' },
   ];
 
+  // The kind and the short ID tell several open job tabs apart.
+  const jobTitle = $derived.by(() => {
+    const job = jobs.find((j) => j.id === route.jobId);
+    return `${job ? kindTitle(job.kind) : 'Job'} ${shortHash(route.jobId)}`;
+  });
   $effect(() => {
-    const label = VIEWS.find((v) => v.id === route.view)?.label ?? (route.view === 'profiles' ? 'Profiles' : route.view === 'weights' ? 'Weight edits' : route.view === 'crosscoder' ? 'Crosscoder diff' : route.view === 'not-found' ? 'Not found' : 'Job');
+    const label = VIEWS.find((v) => v.id === route.view)?.label ?? (route.view === 'profiles' ? 'Profiles' : route.view === 'weights' ? 'Weight edits' : route.view === 'crosscoder' ? 'Crosscoder diff' : route.view === 'not-found' ? 'Not found' : jobTitle);
     document.title = `${running ? '▶ ' : ''}${label} · Model Brewery`;
   });
 </script>
@@ -89,6 +113,7 @@
       <span class="cdot" aria-hidden="true"></span>
       {#if brewery.connection === 'live'}<span aria-label="Controller connected">Connected</span>
       {:else if brewery.lastError}<span aria-label="Controller disconnected. Retrying.">Retrying</span>
+        {#if brewery.lastUpdated}<span class="xs num">Last update {brewery.lastUpdated.toLocaleTimeString()}</span>{/if}
       {:else}<span aria-label="Connecting to controller">Connecting</span>{/if}
     </div>
     <fieldset class="seg theme">
@@ -112,6 +137,15 @@
     </fieldset>
   </div>
 </header>
+<p class="sr-only" role="status">{outcome}</p>
+
+{#if brewery.state && brewery.connection === 'retrying'}
+  <!-- Pinned, so old values never look current on a scrolled page. -->
+  <div class="stale" role="alert">
+    <p><strong>The controller disconnected.</strong> This page shows the state from {brewery.lastUpdated?.toLocaleTimeString()} and tries to connect again. Jobs continue on the controller.</p>
+    {#if brewery.lastError}<p class="xs break">{brewery.lastError}</p>{/if}
+  </div>
+{/if}
 
 {#if release.current}
   {@const r = release.current}
@@ -141,12 +175,6 @@
       {/if}
     </div>
   {:else}
-    {#if brewery.connection === 'retrying'}
-      <div class="note warn stale" role="alert">
-        <p>The controller disconnected. This page shows the state from {brewery.lastUpdated?.toLocaleTimeString()} and tries to connect again. Jobs continue on the controller.</p>
-        {#if brewery.lastError}<p class="small break">{brewery.lastError}</p>{/if}
-      </div>
-    {/if}
     {#if route.view === 'library'}<Library />
     {:else if route.view === 'queue'}<Queue />
     {:else if route.view === 'job' && route.jobId}<JobView id={route.jobId} />
@@ -239,8 +267,12 @@
   nav {
     flex: 1;
     min-width: 0;
-    overflow-x: auto;
-    scrollbar-width: none;
+  }
+  /* Sections wrap when they do not fit. None is ever hidden. */
+  nav .seg {
+    display: flex;
+    flex-wrap: wrap;
+    width: fit-content;
   }
   .seg {
     display: inline-flex;
@@ -386,33 +418,57 @@
     gap: var(--s-3);
   }
   .stale {
-    margin-bottom: var(--s-4);
+    position: sticky;
+    top: var(--pinned);
+    z-index: 9;
+    padding: var(--s-2) var(--s-5);
+    background: linear-gradient(var(--warn-bg), var(--warn-bg)), var(--surface);
+    border-bottom: 1px solid var(--warn-line);
+    font-size: var(--fs-sm);
   }
-  .stale p + p {
-    margin-top: var(--s-1);
+  /* 14 sections need a row of their own below this width. The first row
+     scrolls away and the sections stay. */
+  @media (max-width: 1560px) {
+    .top {
+      flex-wrap: wrap;
+      gap: var(--s-2) var(--s-5);
+      top: calc(-1 * (var(--brand-row) + 10px));
+    }
+    .brand,
+    .controls {
+      height: var(--brand-row);
+    }
+    nav {
+      order: 3;
+      flex: 1 0 100%;
+    }
+  }
+  /* The sections need two rows: a sticky header would take too much height. */
+  @media (max-width: 1120px) {
+    .top {
+      position: static;
+    }
   }
   @media (max-width: 760px) {
     /* On phones the header scrolls away, as in Halogen Dashboard: a sticky
        two-row header would take a sixth of the screen and cover focused fields. */
     .top {
-      position: static;
-      flex-wrap: wrap;
       gap: var(--s-2) var(--s-3);
       padding: var(--s-2) var(--s-3);
+    }
+    .stale {
+      padding-inline: var(--s-3);
+    }
+    .brand,
+    .controls {
+      height: auto;
     }
     .brand {
       flex: 1;
       min-height: 32px;
     }
-    /* All sections stay visible: the nav wraps instead of scrolling sideways (reflow). */
-    nav {
-      order: 3;
-      flex-basis: 100%;
-      overflow: visible;
-    }
     nav .seg {
-      display: flex;
-      flex-wrap: wrap;
+      width: auto;
     }
     nav li {
       flex: 1 1 auto;

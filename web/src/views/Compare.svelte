@@ -1,3 +1,25 @@
+<script module lang="ts">
+  import type { BuildParsed } from '../lib/buildreports';
+
+  // Keep the selection and the open reports in this tab when the router
+  // unmounts this view. A typed prompt has its own warning before it is lost.
+  let a = $state('');
+  let b = $state('');
+  let promptMode = $state<'saved' | 'text'>('saved');
+  let promptId = $state('');
+  let host = $state('');
+
+  let n = $state<number | undefined>(16);
+  let threads = $state<number | undefined>();
+  let think = $state(false);
+  let raw = $state(false);
+  let useGpu = $state(false);
+  let gpuDevice = $state('');
+  let gpuLayers = $state<number | undefined>();
+  let reports = $state.raw<{ key: string; name: string; parsed: BuildParsed }[]>([]);
+  let rseq = 0;
+</script>
+
 <script lang="ts">
   import Combobox from '../components/Combobox.svelte';
   import { promptOptions } from '../lib/pickers';
@@ -18,7 +40,7 @@
   import Advanced from '../components/Advanced.svelte';
   import BuildDiffReport from '../components/results/BuildDiffReport.svelte';
   import PairedQualityReport from '../components/results/PairedQualityReport.svelte';
-  import { readBuildFileBounded, MAX_BUILD_FILE_BYTES, BUILD_DIFF_SCHEMA, PAIRED_QUALITY_SCHEMA, type BuildParsed } from '../lib/buildreports';
+  import { readBuildFileBounded, MAX_BUILD_FILE_BYTES, BUILD_DIFF_SCHEMA, PAIRED_QUALITY_SCHEMA } from '../lib/buildreports';
 
   const GGUF = ['gguf'];
   const prompts = $derived(brewery.state?.prompts ?? []);
@@ -26,20 +48,7 @@
   const models = $derived(brewery.state?.models ?? []);
   const setup = $derived(globalJobEligibility(brewery.state, 'compare'));
 
-  let a = $state('');
-  let b = $state('');
-  let promptMode = $state<'saved' | 'text'>('saved');
-  let promptId = $state('');
   let promptText = $state('');
-  let host = $state('');
-
-  let n = $state<number | undefined>(16);
-  let threads = $state<number | undefined>();
-  let think = $state(false);
-  let raw = $state(false);
-  let useGpu = $state(false);
-  let gpuDevice = $state('');
-  let gpuLayers = $state<number | undefined>();
 
   const selectedPrompt = $derived(prompts.find((p) => p.id === promptId));
   const effectiveHost = $derived(host || models.find((m) => m.id === a)?.host || '');
@@ -81,9 +90,7 @@
   const touch = (field: string) => () => { touched[field] = true; };
 
   // ---- Offline build analysis reports (browser-local, never uploaded) ----
-  let reports = $state<{ key: string; name: string; parsed: BuildParsed }[]>([]);
   let reading = $state(false);
-  let rseq = 0;
   let fileInput: HTMLInputElement | undefined = $state();
   async function openReports(files: FileList | null) {
     if (!files?.length) return;

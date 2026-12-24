@@ -1,7 +1,7 @@
 <script lang="ts">
   import { brewery } from '../lib/store.svelte';
   import { Submitter } from '../lib/submit.svelte';
-  import { fieldError, visibleBlockers } from '../lib/blockers';
+  import { blockerText, fieldError, visibleBlockers } from '../lib/blockers';
   import { hostWorkflowEligibility } from '../lib/eligibility';
   import { formatTime, hostName, isTerminal, modelLabel, newestFirst, stateLabel } from '../lib/format';
   import { benchmarkLine, lineTone, accuracyText, readScore, obj } from '../lib/reports';
@@ -30,6 +30,7 @@
   import WorkflowGate from '../components/WorkflowGate.svelte';
   import Blockers from '../components/Blockers.svelte';
   import FieldError from '../components/FieldError.svelte';
+  import Submit from '../components/Submit.svelte';
   import SubmitStatus from '../components/SubmitStatus.svelte';
   import RecentJobs from '../components/RecentJobs.svelte';
   import Badge from '../components/Badge.svelte';
@@ -212,7 +213,8 @@
       <SelectionReview {missing} acknowledge={(shown) => selection.remove(shown)}
         focusRestored={() => checklist?.querySelector('legend')}
         focusRemaining={() => checklist?.querySelector<HTMLElement>('input:checked') ?? checklist?.querySelector('legend')} />
-      <div><button type="button" class="btn primary" disabled={!built.job || run.busy || missing.length > 0} aria-busy={run.busy} onclick={queueBenchmark}>{run.busy ? 'Submitting…' : 'Queue benchmark run'}</button></div>
+      <Submit blockers={[...built.blockers.map(blockerText), ...(missing.length ? ['Review the change to the selection.'] : [])]}
+        busy={run.busy} disabled={!built.job} onclick={queueBenchmark}>Queue benchmark run</Submit>
       <SubmitStatus s={run} />
     </div>
     </WorkflowGate>
@@ -342,8 +344,8 @@
             <dt>Source SHA-256</dt><dd class="mono break">{typeof id?.source_sha256 === 'string' ? id.source_sha256 : 'Not stated'}</dd>
             <dt>Data</dt><dd>{id?.synthetic === false ? 'Real (not synthetic)' : id?.synthetic === true ? 'Synthetic fixture' : 'Not stated'}</dd>
           </dl>
-          <Ids title="Provenance" items={provenanceRows(id?.provenance)} compact={false} />
-          {#if r?.baseline_identity}<Ids title="Reference identity" items={provenanceRows(r.baseline_identity)} compact={false} />{/if}
+          <Ids title="Provenance" items={provenanceRows(id?.provenance)} />
+          {#if r?.baseline_identity}<Ids title="Reference identity" items={provenanceRows(r.baseline_identity)} />{/if}
         {/if}
         <p class="xs muted">Separate evaluation of library input {j.input_ids.map((id) => modelLabel(models.find((m) => m.id === id))).join(' · ') || '—'}. It is not matched to any benchmark job's endpoint or model.</p>
       </div>

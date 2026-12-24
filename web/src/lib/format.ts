@@ -250,6 +250,22 @@ const KIND_TITLES: Record<string, string> = {
   trace: 'Activation trace',
   sensitivity: 'Tensor sensitivity',
   circuit: 'Activation attribution',
+  quantization_damage: 'Quantization damage',
+  behavior_direction: 'Behavior direction',
+  imported_direction: 'Imported direction',
+  hf_register: 'Register Hugging Face download',
+  publish_hf: 'Publish to Hugging Face',
+  exl3_layer: 'EXL3 layer',
+  imatrix: 'Importance matrix',
+  gguf_quality: 'GGUF runtime check',
+  strata_inspect: 'STRATA inspect',
+  strata_verify: 'STRATA verify',
+  search_ablation: 'Ablation search',
+  screen_hgn_ablation: 'HGN ablation screen',
+  scratch_indexed_hf: 'Scratch edit (indexed HF)',
+  scratch_hgn_ablation: 'Scratch HGN ablation',
+  scratch_hgn_checks: 'Scratch HGN checks',
+  scratch_locate_edit: 'Locate edit',
 };
 
 export function kindTitle(kind: string): string {

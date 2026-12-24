@@ -1,9 +1,9 @@
 <script lang="ts">
   import { brewery } from '../lib/store.svelte';
   import { Submitter } from '../lib/submit.svelte';
-  import { BUNDLE_KINDS, capability, hostName, modelLabel } from '../lib/format';
+  import { BUNDLE_KINDS, capability, hostName, kindLabel, modelLabel } from '../lib/format';
   import { benchmarkLine, bundleLine, generationLine, latestVerdictJob, lineTone, verificationLine, type ReportLine } from '../lib/reports';
-  import { fieldError, visibleBlockers, type Blocker } from '../lib/blockers';
+  import { blockerText, fieldError, visibleBlockers, type Blocker } from '../lib/blockers';
   import { hostWorkflowEligibility } from '../lib/eligibility';
   import { unsavedChanges } from '../lib/unsaved-changes.svelte';
   import HostSelect from '../components/HostSelect.svelte';
@@ -13,6 +13,7 @@
   import WorkflowGate from '../components/WorkflowGate.svelte';
   import Blockers from '../components/Blockers.svelte';
   import FieldError from '../components/FieldError.svelte';
+  import Submit from '../components/Submit.svelte';
   import SubmitStatus from '../components/SubmitStatus.svelte';
   import RecentJobs from '../components/RecentJobs.svelte';
   import Badge from '../components/Badge.svelte';
@@ -163,7 +164,7 @@
               <tr>
                 <th scope="row">
                   <div class="break">{modelLabel(b)}</div>
-                  <div class="xs muted">{b.kind} · {hostName(hosts, b.host)}</div>
+                  <div class="xs muted">{kindLabel(b.kind)} · {hostName(hosts, b.host)}</div>
                 </th>
                 {#each lines(b.id) as { name, line } (name)}
                   <td data-label={name}>
@@ -309,9 +310,7 @@
 </div>
 
 {#snippet queue(label: string, fields: Blocker[], hosts: Blocker[], s: Submitter, submit: (event: MouseEvent) => Promise<unknown>)}
-  <div>
-    <button type="button" class="btn primary" disabled={s.busy || fields.length > 0 || hosts.length > 0} aria-busy={s.busy} onclick={submit}>{s.busy ? 'Submitting…' : label}</button>
-  </div>
+  <Submit blockers={[...fields, ...hosts].map(blockerText)} busy={s.busy} onclick={submit}>{label}</Submit>
   <SubmitStatus {s} />
 {/snippet}
 

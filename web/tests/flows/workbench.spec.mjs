@@ -58,7 +58,7 @@ test('Jobs shows running, queued and cancelling work and confirms cancellation',
   await main.getByRole('button', { name: 'Confirm cancel' }).click();
   await expect(main.getByText('queued-job', { exact: true })).toHaveCount(0);
   expect(controller.requests('POST', cancelPath)).toHaveLength(1);
-  await main.getByRole('button', { name: /^Finished / }).click();
+  await main.getByRole('button', { name: /^Ended / }).click();
   await expect(main.getByText('Cancelled', { exact: true })).toBeVisible();
 });
 

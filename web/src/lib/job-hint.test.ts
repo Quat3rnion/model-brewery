@@ -12,3 +12,11 @@ it('gives specific guidance and direct view links only for known errors', () => 
   });
   expect(jobFixHint('Unknown error')).toBeNull();
 });
+
+it('names the host and the file of the private engine log', () => {
+  const error = 'Native engine failed; inspect the private worker log (exit status: 2; engine-stderr.log)';
+  const hint = jobFixHint(error, 'worker-b', 'job-1');
+  expect(hint?.text).toContain('worker-b');
+  expect(hint?.path).toBe('<root>/jobs/job-1/engine-stderr.log');
+  expect(jobFixHint(`No space left on device. ${error}`, 'worker-b', 'job-1')?.path).toBeUndefined();
+});

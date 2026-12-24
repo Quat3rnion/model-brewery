@@ -1,4 +1,5 @@
 <script lang="ts">
+  import RawJson from './RawJson.svelte';
   let { data, skip = [] }: { data: unknown; skip?: string[] } = $props();
   const entries = $derived(
     data && typeof data === 'object' && !Array.isArray(data)
@@ -21,7 +22,7 @@
         {#if scalar(v)}
           <span class={typeof v === 'string' && v.length > 24 && !v.includes(' ') ? 'mono' : ''}>{v === null ? '—' : String(v)}</span>
         {:else}
-          <details><summary class="xs">{Array.isArray(v) ? `${v.length} items` : 'object'}</summary><pre class="block">{JSON.stringify(v, null, 2)}</pre></details>
+          <RawJson data={v} label={Array.isArray(v) ? `${v.length} items` : 'object'} />
         {/if}
       </dd>
     {/each}
@@ -45,5 +46,4 @@
     margin: 0;
     min-width: 0;
   }
-  summary { min-height: 24px; min-width: 24px; }
 </style>

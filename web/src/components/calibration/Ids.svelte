@@ -1,6 +1,5 @@
 <script lang="ts">
-  import { shortHash } from '../../lib/format';
-  let { title, items, compact = true }: { title: string; items: [string, string][]; compact?: boolean } = $props();
+  let { title, items }: { title: string; items: [string, string][] } = $props();
   const isHash = (v: string) => /^[0-9a-f]{40,}$/i.test(v);
 </script>
 
@@ -12,7 +11,7 @@
     <dl class="xs">
       {#each items as [k, v]}
         <dt class="break">{k.replace(/_/g, ' ')}</dt>
-        <dd class:mono={isHash(v)} class="break" title={compact && isHash(v) ? v : undefined}>{compact && isHash(v) ? shortHash(v) : v}</dd>
+        <dd class:mono={isHash(v)} class="break">{v}</dd>
       {/each}
     </dl>
   {/if}

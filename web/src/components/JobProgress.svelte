@@ -114,18 +114,6 @@
     background: var(--accent);
     transition: width 0.3s ease;
   }
-  .indeterminate .fill {
-    width: 30%;
-    animation: slide 1.4s ease-in-out infinite;
-  }
-  @keyframes slide {
-    from {
-      transform: translateX(-100%);
-    }
-    to {
-      transform: translateX(340%);
-    }
-  }
   .main {
     color: var(--text);
   }

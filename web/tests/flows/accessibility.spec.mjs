@@ -67,6 +67,30 @@ const supplementary = [
     await page.getByRole('button', { name: 'Remove Verified GGUF from library' }).click();
     await expect(page.getByRole('group', { name: 'Confirm removal' })).toBeVisible();
   }],
+  ['Jobs: Confirm cancellation', async (page, c) => {
+    c.load('active-jobs'); await c.open(page, 'queue');
+    await page.getByRole('main').getByRole('button', { name: 'Cancel job running-job' }).click();
+    await expect(page.getByRole('group', { name: 'Confirm cancellation' })).toBeVisible();
+  }],
+  ['Jobs: no match', async (page, c) => { await c.open(page, 'queue?q=nothing'); await expect(page.getByText('No job matches these filters.')).toBeVisible(); }],
+  ['Library: one entry and lineage', async (page, c) => {
+    await c.open(page, 'library?entry=gguf-a');
+    await page.getByRole('region', { name: 'Model lineage' }).getByText('Model lineage', { exact: true }).click();
+    await expect(page.getByLabel('Target model')).toBeVisible();
+  }],
+  ['Library: prompt errors', async (page, c) => { await c.open(page); await page.getByRole('button', { name: 'Save prompt' }).click(); await expect(page.getByText('Enter a name.')).toBeVisible(); }],
+  ['Transfers: Confirm cleanup', async (page, c) => {
+    await c.open(page, 'transfers');
+    await page.locator('#cl-host').click();
+    await page.getByRole('option', { name: /^Worker A/ }).click();
+    await page.getByRole('button', { name: 'Clean cache…' }).click();
+    await expect(page.getByRole('group', { name: 'Confirm cleanup' })).toBeVisible();
+  }],
+  ['Shell: disconnected', async (page, c) => {
+    await c.open(page); await expect(page.getByRole('table')).toBeVisible();
+    c.load('controller-down'); await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    await expect(page.getByText('The controller disconnected.')).toBeVisible();
+  }],
   ['Jobs: active', async (page, c) => { c.load('active-jobs'); await c.open(page, 'queue'); await expect(page.getByRole('main').getByText('running-job')).toBeVisible(); }],
   scanJob(tile.id, 'Tile shape', tile),
   scanJob(inventory.id, 'blk.0.ffn_down.weight', inventory),
