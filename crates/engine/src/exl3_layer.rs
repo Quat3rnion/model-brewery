@@ -188,6 +188,32 @@ fn codebook(state: u32, book: Codebook) -> f64 {
     (value / scale).round_ties_even() * scale
 }
 
+/// Relative L2 and maximum absolute error. An encoding that is no closer to
+/// the source than all zeros (error 1) is not verified.
+fn encoding_error(reconstructed: &[f64], original: &[f64]) -> Result<(f64, f64)> {
+    let (mut energy, mut squared_error, mut max_abs) = (0., 0., 0_f64);
+    for (&actual, &expected) in reconstructed.iter().zip(original) {
+        let delta = (actual - expected).abs();
+        energy += expected * expected;
+        squared_error += delta * delta;
+        max_abs = max_abs.max(delta);
+    }
+    ensure!(
+        energy != 0. || squared_error == 0.,
+        "zero weights reconstructed as nonzero"
+    );
+    let relative = if energy == 0. {
+        0.
+    } else {
+        (squared_error / energy).sqrt()
+    };
+    ensure!(
+        relative.is_finite() && relative < 1.,
+        "EXL3 relative L2 error is not below 1"
+    );
+    Ok((relative, max_abs))
+}
+
 fn reconstruct(path: &Path, spec: &Spec) -> Result<Vec<f64>> {
     let mut bytes = Vec::new();
     weight_source::open_regular(path)?
@@ -335,26 +361,7 @@ pub(crate) fn run(job: &Job, work: &Path, progress: &Progress) -> Result<Value> 
     );
     let (artifact, packed_stamp) = integrity::file_digest(&scratch_output, wire::FILE.into())?;
     let reconstructed = reconstruct(&scratch_output, &spec)?;
-    let (mut energy, mut squared_error, mut max_abs) = (0., 0., 0_f64);
-    for (&actual, &expected) in reconstructed.iter().zip(&original) {
-        let delta = (actual - expected).abs();
-        energy += expected * expected;
-        squared_error += delta * delta;
-        max_abs = max_abs.max(delta);
-    }
-    ensure!(
-        energy != 0. || squared_error == 0.,
-        "zero weights reconstructed as nonzero"
-    );
-    let relative = if energy == 0. {
-        0.
-    } else {
-        (squared_error / energy).sqrt()
-    };
-    ensure!(
-        relative.is_finite() && relative <= 1.,
-        "EXL3 relative L2 error exceeds 1"
-    );
+    let (relative, max_abs) = encoding_error(&reconstructed, &original)?;
     let mut backend_max = 0_f64;
     // Probe three fixed, distinct vectors on the requested device against
     // dense products of the independently reconstructed full layer.
@@ -443,6 +450,15 @@ mod tests {
         bytes.extend(header.as_bytes());
         bytes.extend(std::iter::repeat_n(value.to_le_bytes(), DIM * DIM).flatten());
         bytes
+    }
+
+    #[test]
+    fn an_all_zero_reconstruction_is_not_verified() {
+        let source = [1., -2., 3.];
+        assert!(encoding_error(&[0.; 3], &source).is_err());
+        let (relative, max_abs) = encoding_error(&[1., -2., 2.], &source).unwrap();
+        assert!(relative < 0.3 && max_abs == 1.);
+        encoding_error(&[0.; 3], &[0.; 3]).unwrap();
     }
 
     #[test]

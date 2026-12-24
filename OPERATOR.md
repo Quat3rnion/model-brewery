@@ -4068,11 +4068,15 @@ and cleanup.
 Compare one CPU trace and one GPU trace:
 
 ```sh
-trace-parity [--require-moe] [--require-shared-gate] CPU.json GPU.json
+trace-parity [--require-moe] [--require-shared-gate] [--require-full-offload] CPU.json GPU.json
 ```
 
 The exit code is 0 for a pass, 1 for invalid or divergent evidence, and 2 for
-a usage error. A pairwise pass does not identify the device. Record the
+a usage error. The result shows the requested GPU layers and the matmul node
+counts of the GPU trace. A mixed placement can pass; use
+`--require-full-offload` for release evidence. A logit row, residual, RMS or
+routing weight row that is all zero fails. A pairwise pass does not identify
+the device. Record the
 device, driver, and build identity separately.
 
 The model pins are in `qualification/replay-inputs.json`. Run the replay on

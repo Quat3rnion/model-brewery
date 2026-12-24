@@ -1,3 +1,4 @@
+use sha2::Digest as _;
 use serde_json::json;
 use std::{
     fs,
@@ -504,6 +505,16 @@ printf '{"tokens":132,"path":"%s/viz.json"}\n' "$d"
         .unwrap()
         .iter()
         .all(|file| !file["path"].as_str().unwrap().contains("progress.json")));
+    // Nothing to compare the bytes with: identified, not verified.
+    assert_eq!(result["file_verification"]["status"], "identified");
+    let mut pinned = input.clone();
+    pinned["sha256"] = json!(format!("{:x}", sha2::Sha256::digest(fs::read(&model).unwrap())));
+    let request =
+        json!({"kind":"compare","inputs":[pinned,pinned],"options":{"n":2},"prompt":"prompt"});
+    fs::remove_dir_all(root.join("comparison")).unwrap();
+    let out = run(root, &request.to_string(), "BREWERY_LANTERNFISH", &native);
+    let verified: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(verified["file_verification"]["status"], "passed");
     for trace in result["traces"].as_array().unwrap() {
         assert_eq!(trace["output_text"], " Hello!");
         let signals = &trace["signals"];

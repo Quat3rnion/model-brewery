@@ -324,3 +324,56 @@ fn malformed_and_nonfinite_values_are_rejected() {
         "expected GPU logit overflow; got {stderr}"
     );
 }
+
+#[test]
+fn the_result_line_shows_placement_and_full_offload_can_be_required() {
+    let cpu = fixture(false);
+    let gpu = fixture(true);
+    let out = compare(Some(&cpu), Some(&gpu), &["--require-full-offload"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        stdout.contains("requested_gpu_layers=-1, gpu_matmul_nodes=4, cpu_matmul_nodes=0"),
+        "{stdout}"
+    );
+    let mut mixed = gpu.clone();
+    mixed["execution"]["steps"][1]["cpu_matmul_nodes"] = json!(5);
+    let out = compare(Some(&cpu), Some(&mixed), &[]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("cpu_matmul_nodes=5"));
+    assert_rejected(
+        compare(Some(&cpu), Some(&mixed), &["--require-full-offload"]),
+        "full offload",
+    );
+    let mut layered = cpu.clone();
+    layered["model"]["n_layers"] = json!(1);
+    let mut partial = gpu.clone();
+    partial["execution"]["requested_gpu_layers"] = json!(1);
+    // One offloaded layer of one is not enough: the output layer stays on the CPU.
+    assert_rejected(
+        compare(Some(&layered), Some(&partial), &["--require-full-offload"]),
+        "full offload",
+    );
+}
+
+#[test]
+fn a_zero_signal_is_not_evidence() {
+    for (path, expected) in [
+        ("/positions/0/logits", "logits"),
+        ("/positions/1/layers/0/residual", "residual"),
+        ("/positions/2/layers/0/attn_rms", "attn_rms"),
+        ("/positions/2/layers/0/ffn_rms", "ffn_rms"),
+        ("/positions/3/layers/0/expert_weights", "expert_weights"),
+    ] {
+        let mut traces = [fixture(false), fixture(true)];
+        for trace in &mut traces {
+            let value = trace.pointer_mut(path).unwrap();
+            *value = match value.as_array() {
+                Some(row) => json!(vec![0.0; row.len()]),
+                None => json!(0.0),
+            };
+        }
+        let out = compare(Some(&traces[0]), Some(&traces[1]), &[]);
+        let stderr = rejected_stderr(out);
+        assert!(stderr.contains(expected) && stderr.contains("zero"), "{stderr}");
+    }
+}
