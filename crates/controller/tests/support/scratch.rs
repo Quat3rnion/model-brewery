@@ -2221,9 +2221,9 @@ fn published_lineage_frees_its_slots_and_the_operator_can_discard_its_files() {
     let chains: Vec<_> = (0..32).map(|_| publish_chain(&t, &parent, &hash)).collect();
     let create = json!({"parent_id":parent["id"],"parent_sha256":hash});
     // 64 rows are published lineage; all 64 places stay free.
-    for _ in 0..64 {
-        ok(&t, "/api/scratch", create.clone(), 201);
-    }
+    let copies: Vec<_> = (0..64)
+        .map(|_| ok(&t, "/api/scratch", create.clone(), 201))
+        .collect();
     ok(&t, "/api/scratch", create.clone(), 409);
 
     let (root, approved) = &chains[0];
@@ -2258,14 +2258,20 @@ fn published_lineage_frees_its_slots_and_the_operator_can_discard_its_files() {
     let (_, record) = t.request(&format!("/api/scratch/{}", id(approved)), "", None);
     assert_eq!(record["library_model_id"], approved["library_model_id"]);
     assert_eq!(record["provenance"]["parent_id"], root["id"]);
-    // A removed revision is not a source for new work, and frees no extra place.
+    // Removed files free no extra place, and the record is not a source.
+    ok(&t, "/api/scratch", create, 409);
+    ok(
+        &t,
+        &format!("/api/scratch/{}/discard", id(&copies[0])),
+        json!({}),
+        200,
+    );
     ok(
         &t,
         &format!("/api/scratch/{}/edits", id(approved)),
         json!({"operations":[{"op":"add","tensor":"w","origin":[0,0],"shape":[1,1],"values":[1.]}]}),
         404,
     );
-    ok(&t, "/api/scratch", create, 409);
 }
 
 #[test]
