@@ -791,6 +791,7 @@ impl Store {
         Ok((|| {
             if job.kind != "inspect" {
                 conversion::same_strata_source(&inspected, result)?;
+                conversion::same_strata_writer(&inspected, result)?;
             }
             let (stage, artifact) = match job.kind.as_str() {
                 "inspect" => {

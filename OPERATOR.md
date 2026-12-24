@@ -2392,7 +2392,8 @@ The four stages run on the source worker:
   pack, reads every section back, and publishes the file only after the
   readback matches. The stage result records the writer receipt: the
   whole-file SHA-256, the per-section SHA-256 values, and the writer script
-  hash.
+  hash. `inspect` and `plan` report the same hash, and the controller stops
+  the conversion when it changes between stages.
 - `verify` re-hashes the pack independently. The whole-file SHA-256 must match
   the convert artifact, and the recomputed per-section values must match the
   writer receipt. The workflow registers the pack as a Library `strata` entry

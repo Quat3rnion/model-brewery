@@ -124,6 +124,8 @@ fn strata_conversion_runs_the_balanced_workflow_and_registers_its_artifact() {
         ("bad-strata-path", "convert"),
         ("no-fit-inspect", "inspect"),
         ("no-fit-plan", "plan"),
+        ("changed-writer-plan", "plan"),
+        ("changed-writer-convert", "convert"),
     ] {
         app.touch(marker);
         let other = app.register("alpha", "hf", "/models/qwen4-bf16-{marker}");

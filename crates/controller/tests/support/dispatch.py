@@ -640,6 +640,8 @@ else:
             result.update(output_format="strata", tier="balanced", release_qualified=False)
             if kind in ("inspect", "plan"):
                 result["disk_preflight"] = {"fits": not (root / f"no-fit-{kind}").exists()}
+                changed = (root / f"changed-writer-{kind}").exists()
+                result["writer"] = {"script_sha256": ("e" if changed else "c") * 64}
                 if kind == "inspect":
                     result["coverage"] = "inputs_verified"
                     result["writer_receipt"] = {
@@ -660,7 +662,7 @@ else:
                              "sha256": "b" * 64} for sid in range(6)]
                 result["sections"] = sections
                 result["writer"] = {
-                    "script_sha256": "c" * 64,
+                    "script_sha256": ("e" if (root / "changed-writer-convert").exists() else "c") * 64,
                     "receipt": {"bytes": 22636199936, "sha256": "b" * 64,
                                 "sections": {str(sid): [16384 * (sid + 1), 16384, "b" * 64]
                                              for sid in range(6)}},

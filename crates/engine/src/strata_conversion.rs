@@ -234,6 +234,11 @@ fn preflight(cwd: &Path, layout: &Path) -> Result<Value> {
     Ok(disk)
 }
 
+/// The writer that every stage runs: the one this engine was built with.
+fn writer_digest() -> String {
+    format!("{:x}", Sha256::digest(WRITER_SOURCE))
+}
+
 fn source_input(job: &Job) -> Result<&crate::Input> {
     let [source] = job.inputs.as_slice() else {
         bail!("STRATA conversion needs one edited BF16 HF source");
@@ -408,6 +413,7 @@ fn inspect(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     ids.iter().try_for_each(integrity::Identity::check)?;
     let mut result = header("inspect", &source.host);
     result["inputs"] = json!(ids.iter().zip(&job.inputs).map(|(id, input)| id.input(input)).collect::<Vec<_>>());
+    result["writer"] = json!({"script_sha256": writer_digest()});
     result["coverage"] = json!("inputs_verified");
     result["disk_preflight"] = disk;
     result["writer_receipt"] = receipt;
@@ -432,6 +438,7 @@ fn plan(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     ids.iter().try_for_each(integrity::Identity::check)?;
     let mut result = header("plan", &source.host);
     result["inputs"] = json!(ids.iter().zip(&job.inputs).map(|(id, input)| id.input(input)).collect::<Vec<_>>());
+    result["writer"] = json!({"script_sha256": writer_digest()});
     result["coverage"] = json!("layout_plan");
     result["disk_preflight"] = disk;
     result["plan"] = receipt;
@@ -450,7 +457,6 @@ fn convert(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     let disk = preflight(cwd, &layout)?;
     let python = python_path()?;
     let writer = runtime_path(wire::WRITER, false)?;
-    let script_sha256 = format!("{:x}", Sha256::digest(WRITER_SOURCE));
     let mut args = vec![
         "write".to_string(),
         output.to_string_lossy().into_owned(),
@@ -485,7 +491,7 @@ fn convert(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     result["disk_preflight"] = disk;
     result["artifact"] = identity.artifact(&output, wire::KIND);
     result["sections"] = json!(normalize_sections(&receipt)?);
-    result["writer"] = json!({"script_sha256": script_sha256, "receipt": receipt});
+    result["writer"] = json!({"script_sha256": writer_digest(), "receipt": receipt});
     Ok(result)
 }
 

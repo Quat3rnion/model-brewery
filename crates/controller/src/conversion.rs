@@ -895,6 +895,16 @@ pub fn same_strata_source(inspect: &Value, current: &Value) -> Result<(), String
     Ok(())
 }
 
+/// Each writer stage names the script it ran. A worker that changes its
+/// writer after inspection must not convert.
+pub fn same_strata_writer(inspect: &Value, current: &Value) -> Result<(), String> {
+    let writer = &inspect["writer"]["script_sha256"];
+    if !digest(writer) || current["writer"]["script_sha256"] != *writer {
+        return Err("STRATA writer changed or was not reported after inspection".into());
+    }
+    Ok(())
+}
+
 fn positive(value: &Value) -> bool {
     value.as_u64().is_some_and(|n| n > 0)
 }
