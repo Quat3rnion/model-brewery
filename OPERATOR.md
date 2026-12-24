@@ -432,6 +432,9 @@ can then remove the build directory. An installed release is never changed.
    from the controller unit. On a host without a gateway, give `--no-bridge`
    in place of `--bridge-unit` and `--front-url`. `--drain-timeout` and
    `--startup-timeout` set time limits in seconds.
+   The first start of a release that moves SAE and crosscoder weights out of
+   the database copies each of them before it listens. With many large ones,
+   use a `--startup-timeout` above the default of 90.
 5. Read `GET /api/releases/activation` or MCP `get_release_activation`.
    `draining` means the controller is finishing admitted work. New mutations
    return `503`. You can still cancel a job, conversion, or agent session

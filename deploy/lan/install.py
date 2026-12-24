@@ -8,7 +8,9 @@ import argparse
 import os
 from pathlib import Path
 import shutil
+import shlex
 import stat
+import subprocess
 import sys
 import time
 
@@ -33,6 +35,38 @@ def required_units(args):
     return names
 
 
+def bridge_problems(bridge, controller):
+    """Compare the settings of the two units. The bridge refuses a controller
+    with another data directory or an executable that it does not trust."""
+    def data(unit):
+        return dict(entry.split("=", 1) for entry in shlex.split(unit["Environment"])
+                    if "=" in entry).get("BREWERY_DATA")
+
+    def argv(unit):
+        return shlex.split(unit["ExecStart"].partition("argv[]=")[2].partition(" ; ")[0])
+
+    command, executable = argv(bridge), argv(controller)[-1:]
+    trusted = [command[i + 1] for i, part in enumerate(command[:-1]) if part == "--exe"]
+    given = [command[i + 1] for i, part in enumerate(command[:-1]) if part == "--data-dir"]
+    if (given or [data(bridge)])[-1] != data(controller):
+        yield "the bridge and the controller use different data directories"
+    if executable and executable[0] not in trusted:
+        yield "the bridge does not trust the controller executable"
+
+
+def show(config, name):
+    """The loaded settings of a unit of this configuration, or None."""
+    try:
+        out = subprocess.run(["systemctl", "--user", "show", name, "-p", "FragmentPath",
+                              "-p", "Environment", "-p", "ExecStart"],
+                             capture_output=True, text=True, timeout=10, check=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    unit = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    path = unit.get("FragmentPath") or ""
+    return unit if path == str(config / "systemd/user" / name) and "ExecStart" in unit else None
+
+
 def check(home, config, args):
     """Return the number of problems."""
     problems = 0
@@ -49,6 +83,11 @@ def check(home, config, args):
         print(f"{state:8} {target}")
         for drop_in in sorted(target.with_name(target.name + ".d").glob("*.conf")):
             print(f"         drop-in {drop_in.name}")
+    bridge = show(config, "model-brewery-lan-bridge.service")
+    controller = show(config, args.controller)
+    for problem in bridge_problems(bridge, controller) if bridge and controller else ():
+        problems += 1
+        print(f"BRIDGE   {problem}: activate the release with --bridge-unit")
     caddy = home / ".local/lib/model-brewery/caddy"
     if not os.access(caddy, os.X_OK):
         problems += 1
@@ -93,6 +132,8 @@ def install(home, config, args):
         temporary.chmod(0o600)
         temporary.replace(target)
         print(f"wrote    {target}")
+    print("If the bridge has no activation drop-in yet, activate a release with --bridge-unit "
+          "before you restart it.")
     print("Run `systemctl --user daemon-reload`. Enable and restart the units yourself.")
     return 0
 
@@ -102,6 +143,8 @@ def main():
     parser.add_argument("command", choices=["check", "install"])
     parser.add_argument("--standby", action="store_true", help="Include the standby controller unit")
     parser.add_argument("--tailnet", action="store_true", help="Include the Tailscale gateway unit")
+    parser.add_argument("--controller", default="model-brewery-lan-standby.service",
+                        help="check: the controller unit behind the bridge")
     parser.add_argument("--force", action="store_true", help="install: replace files that differ")
     args = parser.parse_args()
     home = Path.home()

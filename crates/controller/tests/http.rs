@@ -1778,6 +1778,21 @@ fn a_launch_that_never_starts_is_relaunched_a_bounded_number_of_times() {
 }
 
 #[test]
+fn an_older_worker_can_hold_a_queued_job_for_longer_than_the_relaunch_limit() {
+    let mut app = Fixture::new();
+    app.launch();
+    app.touch("old-worker");
+    app.touch("lost-launch");
+    let source = app.register("alpha", "gguf", "/models/held.gguf");
+    let id = app.enqueue(json!({"kind":"inspect","input_ids":[source],"options":{}}));
+    let launches = |app: &Fixture| app.launches().iter().filter(|line| line.starts_with(&id)).count();
+    wait_for_timeout(Duration::from_secs(60), || (launches(&app) > 25).then_some(()));
+    app.remove("lost-launch");
+    let done = app.await_job(&id, |job| job["state"] != "running" && job["state"] != "queued");
+    assert_eq!(done["state"], "succeeded", "{done}");
+}
+
+#[test]
 fn a_host_pause_lets_a_running_conversion_finish_its_later_stages() {
     let mut app = Fixture::new();
     app.launch();

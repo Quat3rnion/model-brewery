@@ -1495,6 +1495,13 @@ async fn drive(
                                     relaunches = 0;
                                 }
                                 relaunches += 1;
+                                // An older worker also answers `queued` while the job
+                                // waits for a conversion slot, so its count proves nothing.
+                                if relaunches > MAX_RELAUNCHES
+                                    && dispatch.worker_protocol(job).await == Some(0)
+                                {
+                                    relaunches = 0;
+                                }
                                 if relaunches > MAX_RELAUNCHES {
                                     return abandon(
                                         app,

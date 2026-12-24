@@ -7,6 +7,8 @@ import sys
 import tempfile
 import unittest
 
+from install import bridge_problems
+
 SCRIPT = Path(__file__).with_name("install.py")
 
 
@@ -43,6 +45,18 @@ class Install(unittest.TestCase):
         self.assertEqual(run("check").returncode, 0)
         self.assertEqual([p.read_text() for p in gateway.parent.glob("Caddyfile.before-*")],
                          ["local change"])
+
+    def test_check_names_a_bridge_that_will_refuse_the_controller(self):
+        def unit(argv, environment=""):
+            return {"Environment": environment,
+                    "ExecStart": f"{{ path=/x ; argv[]={argv} ; ignore_errors=no ; pid=1 }}"}
+
+        controller = unit("/usr/bin/flock --no-fork /l /r/new/bin/brewery", "A=1 BREWERY_DATA=/data")
+        good = unit("/usr/bin/python3 s.py serve --exe /r/new/bin/brewery --exe /r/old/bin/brewery --data-dir /data",
+                    "BREWERY_DATA=/default")
+        self.assertEqual(list(bridge_problems(good, controller)), [])
+        bare = unit("/usr/bin/python3 s.py serve --exe /r/old/bin/brewery", "BREWERY_DATA=/default")
+        self.assertEqual(len(list(bridge_problems(bare, controller))), 2)
 
 
 if __name__ == "__main__":
