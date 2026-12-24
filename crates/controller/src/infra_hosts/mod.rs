@@ -560,6 +560,7 @@ mod tests {
             feed_subscribers: Arc::new(Semaphore::new(crate::feed::SUBSCRIBERS)),
             dispatcher: Arc::new(dispatcher),
             scratch_slots: Arc::new(Semaphore::new(1)),
+            samples: Default::default(),
             diffs: Default::default(),
             activation: Default::default(),
         });

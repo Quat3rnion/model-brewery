@@ -1410,6 +1410,17 @@ impl Store {
         }
         Ok(Some(job))
     }
+    /// Write one progress sample for each job in one transaction, so that many
+    /// running jobs cost one fsync.
+    pub fn sample_all(&self, samples: crate::dispatch::Batch) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for (id, (progress, detail)) in samples {
+            self.sample_progress(&id, progress.as_deref(), detail)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn sample_progress(
         &self,
         id: &str,

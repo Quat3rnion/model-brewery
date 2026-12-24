@@ -86,6 +86,7 @@ struct App {
     model_availability: Arc<model_availability::ModelAvailability>,
     feed_subscribers: Arc<tokio::sync::Semaphore>,
     scratch_slots: Arc<tokio::sync::Semaphore>,
+    samples: dispatch::Samples,
     diffs: diff::Service,
     activation: release_activation::Activation,
 }
@@ -293,6 +294,7 @@ async fn main() -> Result<(), Error> {
         model_availability: Arc::new(model_availability::ModelAvailability::new(&dispatcher)),
         feed_subscribers: Arc::new(tokio::sync::Semaphore::new(feed::SUBSCRIBERS)),
         scratch_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+        samples: Default::default(),
         diffs: diff::Service::default(),
         activation,
     });

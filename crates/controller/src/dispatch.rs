@@ -22,6 +22,11 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 
+/// The latest progress and detail of each job that has a sample to write.
+pub(crate) type Batch = BTreeMap<String, (Option<String>, Option<ProgressDetail>)>;
+/// Samples wait here for the next turn of the dispatcher loop.
+pub(crate) type Samples = Mutex<Batch>;
+
 // Each relaunch resumes staging. Without any staging advance, this many
 // launches that never reach a running worker job show that none will.
 const MAX_RELAUNCHES: u32 = 20;
@@ -861,6 +866,7 @@ pub async fn run(app: Arc<App>, dispatch: Arc<Dispatcher>) -> Result<(), Error> 
             let app = app.clone();
             searches.spawn(async move { crate::scratch::ablation_search::drive(app, job).await });
         }
+        flush_samples(&app)?;
         for job in blocking(|| allocate(&app))? {
             let (app, dispatch) = (app.clone(), dispatch.clone());
             jobs.spawn(async move { run_job(&app, &dispatch, job, false).await });
@@ -1341,7 +1347,7 @@ async fn drive(
                         }
                         established = true;
                         if !cancelling && Instant::now() >= next_sample {
-                            record_sample(app, &job, Some(&reply.progress), reply.progress_detail)?;
+                            record_sample(app, &job, Some(&reply.progress), reply.progress_detail);
                             next_sample = Instant::now() + cadence;
                         }
                     }
@@ -1404,7 +1410,7 @@ async fn drive(
                                 } else {
                                     None
                                 };
-                                record_sample(app, &job, Some(&reply.progress), detail)?;
+                                record_sample(app, &job, Some(&reply.progress), detail);
                                 next_sample = Instant::now() + cadence;
                             }
                         }
@@ -1449,22 +1455,33 @@ async fn sample_launch_progress(app: &App, dispatch: &Dispatcher, job: &Job) -> 
         // retry. Missing, terminal, and offline replies only clear stale detail.
         match dispatch.call("status", job, None).await {
             Ok(reply) if matches!(reply.state, WorkerState::Queued | WorkerState::Running) => {
-                record_sample(app, job, Some(&reply.progress), reply.progress_detail)?;
+                record_sample(app, job, Some(&reply.progress), reply.progress_detail);
             }
-            _ => record_sample(app, job, None, None)?,
+            _ => record_sample(app, job, None, None),
         }
     }
 }
 
-fn record_sample(
-    app: &App,
-    job: &Job,
-    progress: Option<&str>,
-    raw: Option<Box<RawValue>>,
-) -> Result<(), Error> {
+fn record_sample(app: &App, job: &Job, progress: Option<&str>, raw: Option<Box<RawValue>>) {
     let detail = raw.as_deref().and_then(ProgressDetail::from_worker);
     let progress = progress.map(|text| bounded(text, 2048));
-    app.with_store(|store| store.sample_progress(&job.id, progress.as_deref(), detail))
+    let mut samples = app.samples.lock().expect("sample lock");
+    let pending = samples.entry(job.id.clone()).or_default();
+    // A sample without text only replaces the detail.
+    pending.0 = progress.or(pending.0.take());
+    pending.1 = detail;
+}
+
+fn flush_samples(app: &App) -> Result<(), Error> {
+    if app.samples.lock().expect("sample lock").is_empty() {
+        return Ok(());
+    }
+    // Drain under the store lock: an update of a job under the same lock then
+    // cannot be overwritten by an older sample.
+    app.with_store(|store| {
+        let samples = std::mem::take(&mut *app.samples.lock().expect("sample lock"));
+        store.sample_all(samples)
+    })
 }
 
 async fn wait_for_cancel(app: &App, id: &str, poll: Duration) -> Result<(), Error> {
@@ -1500,6 +1517,8 @@ fn update_prepared(
     prepared: Option<crate::scratch::Prepared>,
 ) -> Result<(), Error> {
     app.with_store(|store| {
+    // This update is newer than a sample that still waits.
+    app.samples.lock().expect("sample lock").remove(&job.id);
     let mut current = store.job(&job.id)?.ok_or("active job disappeared")?;
     let progress = if state == State::Running && current.cancel_requested {
         "Cancellation requested; waiting for the worker"
