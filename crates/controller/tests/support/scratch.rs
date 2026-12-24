@@ -89,6 +89,17 @@ fn heretic_accepts_the_tree_pin_of_a_local_indexed_hf_parent() {
             bytes: snapshot.join(name).metadata().unwrap().len(),
             sha256: sha(&fs::read(snapshot.join(name)).unwrap()),
         });
+    // The local editor lane: hold each job until the test writes its result.
+    fs::write(
+        root.join("editor-DISPATCH"),
+        r#"#!/bin/sh
+case "$1" in
+  status) cat "${0%/*}/$3.result" 2>/dev/null || printf '%s\n' '{"state":"running","progress":"mock"}' ;;
+  *) cat >/dev/null; printf '%s\n' '{"state":"running","progress":"mock"}' ;;
+esac
+"#,
+    )
+    .unwrap();
     let runtime = root.join("runtime");
     fs::create_dir_all(runtime.join("venv/bin")).unwrap();
     fs::create_dir(runtime.join("runs")).unwrap();
@@ -130,6 +141,47 @@ fn heretic_accepts_the_tree_pin_of_a_local_indexed_hf_parent() {
         })),
     );
     assert_eq!(status, 202, "{reply}");
+
+    // The import of this export is rejected. Its run directory must still go.
+    let run = runtime.join("runs/brewery-abc123");
+    fs::create_dir(&run).unwrap();
+    fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).unwrap();
+    let pin = brewery_worker::tree_digest(&files);
+    let journal = json!({
+        "kind":"heretic", "schema":"brewery.heretic-journal.v1", "base_sha256":pin,
+        "base_hf_commit":null,
+        "invocation":{"profile":"indexed-fixture","trials":1,"trial_index":0,"seed":0},
+        "export_sha256":pin, "seed":0, "trial_index":0, "source_config":"",
+        "source_format":"indexed_hf", "effective_config":"",
+        "runtime":{"heretic":"2.1.0","commit":brewery_worker::heretic::COMMIT,
+            "licence":"AGPL-3.0-or-later","torch":"t","transformers":"t",
+            "transformers_commit":brewery_worker::heretic::TRANSFORMERS_COMMIT,
+            "lock_sha256":pin,"environment_sha256":pin,"launcher_sha256":pin,"bridge_sha256":pin}
+    });
+    let done = json!({"state":"succeeded","progress":"mock done","result":{
+        "kind":"heretic","run_directory":run,"export_sha256":pin,"journal":journal}});
+    fs::write(
+        t.root
+            .path()
+            .join(format!("{}.result", reply["id"].as_str().unwrap())),
+        done.to_string(),
+    )
+    .unwrap();
+    for _ in 0..200 {
+        if !run.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let state = t.request("/api/state", "", None).1;
+    let job = state["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["id"] == reply["id"])
+        .unwrap();
+    assert_eq!(job["state"], "failed", "{job}");
+    assert!(!run.exists(), "rejected run directory stayed");
 }
 
 #[test]
@@ -1317,6 +1369,91 @@ fn private_gguf_is_bound_to_scratch_and_removed_on_discard() {
         sleep(Duration::from_millis(25));
     }
     assert_eq!(t.request(&checks, "", None), (200, bundle));
+
+    // A replay that fails leaves no scratch child of its own.
+    fs::remove_file(t.root.path().join("reject-check-receipt")).unwrap();
+    let finish = |job: &Value| {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let (_, job) = t.request(&format!("/api/jobs/{}", job["id"].as_str().unwrap()), "", None);
+            if !matches!(job["state"].as_str(), Some("queued" | "running")) {
+                assert_eq!(job["state"], "succeeded", "{job}");
+                return;
+            }
+            assert!(Instant::now() < until, "{job}");
+            sleep(Duration::from_millis(25));
+        }
+    };
+    let converted = |revision: &Value| {
+        let (status, job) = t.request(
+            &format!("/api/scratch/{}/gguf", revision["id"].as_str().unwrap()),
+            "",
+            Some(json!({"sha256":revision["sha256"],"assets_id":assets["id"]})),
+        );
+        assert_eq!(status, 202, "{job}");
+        finish(&job);
+    };
+    let (status, child) = t.request(
+        &format!("{path}/edits"),
+        "",
+        Some(json!({"operations":[{"op":"add","tensor":"w","origin":[0,1],"shape":[1,1],"values":[6.]}]})),
+    );
+    assert_eq!(status, 201, "{child}");
+    converted(&child);
+    let (status, check) = t.request(
+        &format!("/api/scratch/{}/checks", child["id"].as_str().unwrap()),
+        "",
+        Some(json!({"sha256":child["sha256"]})),
+    );
+    assert_eq!(status, 202, "{check}");
+    finish(&check);
+    let (201, root) = t.request(
+        "/api/findings",
+        "Idempotency-Key: replay-root\r\n",
+        Some(json!({"hypothesis":"The edit repeats.","client_id":"mock REST",
+            "model_id":id,"model_sha256":scratch["sha256"]})),
+    ) else {
+        panic!("finding creation")
+    };
+    let (status, measured) = t.request(
+        &format!("/api/findings/{}/evidence", root["id"].as_str().unwrap()),
+        "Idempotency-Key: replay-evidence\r\n",
+        Some(json!({"client_id":"mock REST","evidence":{"kind":"token_loss","a":id,
+            "b":child["id"],"paths":["/total_logprob_gain"]}})),
+    );
+    assert_eq!(status, 201, "{measured}");
+    let (status, target) = t.request(
+        "/api/scratch",
+        "",
+        Some(json!({"parent_id":parent["id"],"parent_sha256":digest})),
+    );
+    assert_eq!(status, 201, "{target}");
+    converted(&target);
+    let revisions = || t.request("/api/scratch", "", None).1;
+    let before = revisions();
+    fs::write(t.root.path().join("reject-check-receipt"), "").unwrap();
+    let (status, replay) = t.request(
+        &format!("/api/findings/{}/replay", measured["id"].as_str().unwrap()),
+        "Idempotency-Key: replay-fails\r\n",
+        Some(json!({"client_id":"mock REST","model_id":target["id"],"model_sha256":target["sha256"]})),
+    );
+    assert_eq!(status, 202, "{replay}");
+    let until = Instant::now() + Duration::from_secs(20);
+    let failed = loop {
+        let (_, finding) = t.request(&format!("/api/findings/{}", replay["id"].as_str().unwrap()), "", None);
+        if finding["state"] != "running" {
+            break finding;
+        }
+        assert!(Instant::now() < until, "{finding}");
+        sleep(Duration::from_millis(25));
+    };
+    assert_eq!(failed["state"], "failed", "{failed}");
+    assert!(failed["error"].as_str().unwrap().contains("Discarded replay scratch"), "{failed}");
+    assert_eq!(revisions(), before);
+    for revision in [&target, &child] {
+        let route = format!("/api/scratch/{}/discard", revision["id"].as_str().unwrap());
+        assert_eq!(t.request(&route, "", Some(json!({}))).0, 200);
+    }
     assert_eq!(
         t.request(&format!("{path}/discard"), "", Some(json!({}))).0,
         200

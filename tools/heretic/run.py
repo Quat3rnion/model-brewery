@@ -65,9 +65,13 @@ def sha(path):
 
 def used_bytes(root):
     # uv may hard-link installed files to its cache; count each inode once.
+    # runs/ holds job scratch, not the installed runtime; the engine checks
+    # free space for it.
     seen = set()
     total = 0
     for path in root.rglob("*"):
+        if path.relative_to(root).parts[0] == "runs":
+            continue
         st = path.lstat()
         key = (st.st_dev, st.st_ino)
         if key not in seen:

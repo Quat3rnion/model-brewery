@@ -25,9 +25,11 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     env,
+    ffi::OsString,
     fs::{self, File},
     io::{BufReader, Read},
     path::{Path, PathBuf},
+    process::Command,
     time::{Duration, Instant},
 };
 
@@ -35,6 +37,8 @@ const PROMPTS: &str = include_str!("../../eval/data/edit-checks/heldout.txt");
 const TOOL_TIMEOUT: Duration = Duration::from_secs(150);
 const JOB_TIMEOUT: Duration = Duration::from_secs(3600);
 const TOP_K: usize = 100;
+// One process per tensor and prompt: about 7 s each within JOB_TIMEOUT.
+const MAX_GRADIENT_CALLS: usize = 512;
 
 struct Runtime {
     tool: Tool,
@@ -60,18 +64,7 @@ impl Runtime {
                 "--threads",
                 &self.threads.to_string(),
             ]);
-            for &key in self.backend.visibility_vars() {
-                if let Some(v) = env::var_os(key) {
-                    command.env(key, v);
-                }
-            }
-            if self.backend == Backend::Cuda {
-                command
-                    .env("NVIDIA_TF32_OVERRIDE", "0")
-                    .env("GGML_CUDA_CUBLAS_COMPUTE_TYPE", "f32");
-            } else if self.backend == Backend::Rocm {
-                command.env_remove(brewery_worker::locate_edit::CUDA_DEVICES);
-            }
+            gradient_environment(&mut command, self.backend, |key| env::var_os(key));
         }
         let timeout = JOB_TIMEOUT
             .checked_sub(self.started.elapsed())
@@ -131,6 +124,29 @@ impl Runtime {
             "quantization damage traces must tokenize identically"
         );
         Ok(value)
+    }
+}
+
+/// `Tool::command` sets the visibility variables to "", which hides all GPUs.
+/// Restore each one from the engine environment, or remove it.
+fn gradient_environment(
+    command: &mut Command,
+    backend: Backend,
+    var: impl Fn(&str) -> Option<OsString>,
+) {
+    for &key in backend.visibility_vars() {
+        match var(key) {
+            Some(value) => command.env(key, value),
+            None => command.env_remove(key),
+        };
+    }
+    if backend == Backend::Cuda {
+        command
+            .env("NVIDIA_TF32_OVERRIDE", "0")
+            .env("GGML_CUDA_CUBLAS_COMPUTE_TYPE", "f32");
+    } else if backend == Backend::Rocm {
+        // HIP also recognizes this CUDA alias.
+        command.env_remove(brewery_worker::locate_edit::CUDA_DEVICES);
     }
 }
 
@@ -278,6 +294,24 @@ fn dot_payload(
     Ok(sum)
 }
 
+/// State each observed quantized type, not just the changes. Re-running a
+/// preset without these options can trigger rejected GGML row-width fallbacks.
+fn baseline<'a>(reference: &Model, quant: &'a Model) -> Result<BTreeMap<&'a str, &'static str>> {
+    let baseline = quant
+        .tensors
+        .iter()
+        .filter(|(n, t)| {
+            matches!(t.ty, 2 | 6 | 8 | 12 | 13 | 14) && reference.tensors.contains_key(*n)
+        })
+        .map(|(n, t)| (n.as_str(), gguf::name(t.ty)))
+        .collect::<BTreeMap<_, _>>();
+    ensure!(
+        baseline.len() <= 256,
+        "damage map recipe exceeds GGUF override limit"
+    );
+    Ok(baseline)
+}
+
 fn proposal(
     scores: &[Score<'_>],
     reference: &Model,
@@ -323,20 +357,7 @@ fn proposal(
             break;
         }
     }
-    // State each observed quantized type, not just the changes. Re-running a
-    // preset without these options can trigger rejected GGML row-width fallbacks.
-    let baseline = quant
-        .tensors
-        .iter()
-        .filter(|(n, t)| {
-            matches!(t.ty, 2 | 6 | 8 | 12 | 13 | 14) && reference.tensors.contains_key(*n)
-        })
-        .map(|(n, t)| (n.as_str(), gguf::name(t.ty)))
-        .collect::<BTreeMap<_, _>>();
-    ensure!(
-        baseline.len() <= 256,
-        "damage map recipe exceeds GGUF override limit"
-    );
+    let baseline = baseline(reference, quant)?;
     let mut proposed = baseline.clone();
     proposed.extend(types);
     let profile = json!({"format":"gguf","name":"Quantization damage proposal",
@@ -410,6 +431,8 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
                 && gguf::supported(t.ty)),
         "damage map tensor inventory, shape, or dtype mismatch"
     );
+    // Both limits fail here, before any runtime work, not after it.
+    baseline(&reference, &quantized)?;
     let work = tempfile::tempdir_in(cwd)?;
     let work = work.path();
     let mut files = [open_regular(&a.path)?, open_regular(&b.path)?];
@@ -434,6 +457,11 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         (1..=wire::MAX_TENSORS).contains(&names.len())
             && (req.tensors.is_empty() || req.tensors.len() == names.len()),
         "invalid damage map tensor selection"
+    );
+    ensure!(
+        req.objective == Objective::CorpusNll
+            || names.len() * req.observations <= MAX_GRADIENT_CALLS,
+        "damage map exceeds its {MAX_GRADIENT_CALLS} gradient call budget; select tensors or fewer observations"
     );
     let entries = quantized
         .tensors
@@ -737,4 +765,34 @@ fn rank(scores: &mut [Score<'_>]) {
             .total_cmp(&a.mean_absolute_damage)
             .then_with(|| a.name.cmp(b.name))
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unset_gpu_visibility_variable_is_removed_from_the_gradient_process() {
+        for backend in [Backend::Cuda, Backend::Rocm] {
+            let mut command = Command::new("lanternfish");
+            for &key in backend.visibility_vars() {
+                command.env(key, ""); // Tool::command hides every GPU.
+            }
+            gradient_environment(&mut command, backend, |_| None);
+            assert!(
+                command
+                    .get_envs()
+                    .all(|(_, value)| value != Some("".as_ref())),
+                "{:?} stays hidden",
+                backend.key()
+            );
+        }
+        let mut command = Command::new("lanternfish");
+        gradient_environment(&mut command, Backend::Cuda, |_| Some("1".into()));
+        assert!(
+            command
+                .get_envs()
+                .any(|(key, value)| key == "CUDA_VISIBLE_DEVICES" && value == Some("1".as_ref()))
+        );
+    }
 }

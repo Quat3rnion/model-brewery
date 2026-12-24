@@ -5,6 +5,7 @@
 | `getOpenApi` | Excluded: HTTP contract discovery; MCP uses `tools/list`. |
 | `getInterpBenchmark` | `interp_benchmark` |
 | `getState` | `get_state` |
+| `getStateCapabilities` | `get_state` |
 | `listEvaluationSets` | `list_evaluation_sets` |
 | `registerEvaluationSet` | Excluded: Operator registers reviewed evaluation sets. |
 | `listFindings` | `list_findings` |
@@ -80,9 +81,11 @@
 | `createSae` | `create_sae` |
 | `createSaeVersion` | `create_sae_version` |
 | `getSaeVersion` | `get_sae_version` |
+| `removeSaeWeights` | Excluded: The operator removes stored weights. |
 | `exportSaeWeights` | `export_sae_weights` |
 | `importCrosscoder` | `import_crosscoder` |
 | `getCrosscoderDiff` | `crosscoder_diff` |
+| `removeCrosscoder` | Excluded: The operator removes stored weights. |
 | `exportCrosscoderWeights` | `export_crosscoder_weights` |
 | `cancelJob` | `cancel_job` |
 | `getSettings` | Excluded: Operator worker settings. |

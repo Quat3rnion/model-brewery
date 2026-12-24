@@ -40,6 +40,7 @@ mod spectra;
 mod store;
 mod suggestions;
 mod web;
+mod weight_files;
 mod weights;
 
 use dispatch::Dispatcher;

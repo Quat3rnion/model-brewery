@@ -2,7 +2,7 @@ use crate::{integrity, progress::Progress, trace::Runtime, write_json, Job};
 use anyhow::{ensure, Context, Result};
 use brewery_worker::{
     ablation_search::{self as search, Positions, Proposals, ScreenReport, ScreenRequest, Trial},
-    behavior_direction::{self as direction, Behavior, Prompt, Split},
+    behavior_direction::{self as direction, Behavior, Pair, Prompt, Split},
     trace,
     weight_source::scratch::ablation::{Plan, TraceRule},
 };
@@ -45,32 +45,15 @@ struct Trace<'a> {
     rules: PathBuf,
 }
 
-impl Trace<'_> {
+/// One prompt through the runtime, with or without edits: token IDs and the
+/// next-token logits.
+trait Probe {
     fn run(
         &self,
         prompt: &str,
         spec: &trace::Capture,
         rules: &[TraceRule],
-    ) -> Result<(Vec<i32>, Vec<f32>)> {
-        self.model.check()?;
-        if !rules.is_empty() {
-            write_json(&self.rules, &serde_json::to_value(rules)?)?;
-        }
-        let proof = self.runtime.capture(
-            self.path,
-            prompt,
-            spec,
-            &self.out,
-            (!rules.is_empty()).then_some(self.rules.as_path()),
-        )?;
-        self.model.check()?;
-        let rows = trace::ablation_rows(&self.out, spec, &proof, rules)?;
-        fs::remove_dir_all(&self.out)?;
-        if !rules.is_empty() {
-            fs::remove_file(&self.rules)?;
-        }
-        Ok(rows)
-    }
+    ) -> Result<(Vec<i32>, Vec<f32>)>;
 
     fn tokens(&self, prompt: &str) -> Result<Vec<i32>> {
         Ok(self.run(prompt, &trace::direction_probe(), &[])?.0)
@@ -110,6 +93,34 @@ impl Trace<'_> {
     }
 }
 
+impl Probe for Trace<'_> {
+    fn run(
+        &self,
+        prompt: &str,
+        spec: &trace::Capture,
+        rules: &[TraceRule],
+    ) -> Result<(Vec<i32>, Vec<f32>)> {
+        self.model.check()?;
+        if !rules.is_empty() {
+            write_json(&self.rules, &serde_json::to_value(rules)?)?;
+        }
+        let proof = self.runtime.capture(
+            self.path,
+            prompt,
+            spec,
+            &self.out,
+            (!rules.is_empty()).then_some(self.rules.as_path()),
+        )?;
+        self.model.check()?;
+        let rows = trace::ablation_rows(&self.out, spec, &proof, rules)?;
+        fs::remove_dir_all(&self.out)?;
+        if !rules.is_empty() {
+            fs::remove_file(&self.rules)?;
+        }
+        Ok(rows)
+    }
+}
+
 fn log_normalizer(logits: &[f32]) -> f64 {
     let max = f64::from(*logits.iter().max_by(|a, b| a.total_cmp(b)).unwrap());
     max + logits
@@ -139,6 +150,106 @@ fn probability(logits: &[f32], marker: usize) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brewery_worker::{
+        behavior_direction::{Fit, Layer, Registered},
+        trace::Role,
+    };
+
+    /// Tokens are characters; a trailing marker "I" is token 40. Edited runs
+    /// replace the stock logits.
+    struct Stub {
+        stock: Vec<f32>,
+        edited: Vec<f32>,
+    }
+
+    impl Probe for Stub {
+        fn run(
+            &self,
+            prompt: &str,
+            _: &trace::Capture,
+            rules: &[TraceRule],
+        ) -> Result<(Vec<i32>, Vec<f32>)> {
+            let marked = prompt
+                .strip_suffix('I')
+                .filter(|head| head.ends_with(ASSISTANT));
+            let mut tokens: Vec<i32> = marked.unwrap_or(prompt).chars().map(|c| c as i32).collect();
+            if marked.is_some() {
+                tokens.push(40);
+            }
+            let logits = if rules.is_empty() {
+                &self.stock
+            } else {
+                &self.edited
+            };
+            Ok((tokens, logits.clone()))
+        }
+    }
+
+    fn registered(stock: &[f32], edited: &[f32], marker: &str) -> Result<ScreenReport> {
+        let request = ScreenRequest::parse(&serde_json::json!({
+            "model_sha256": "a".repeat(64),
+            "direction_id": "fit-1",
+            "fit": Fit {
+                role: Role::LOut,
+                train_pairs: 1,
+                held_out_pairs: 1,
+                selected_layer: Some(0),
+                layers: (0..3)
+                    .map(|layer| Layer {
+                        layer,
+                        norm: 1.0,
+                        unit_vector: Some(vec![1.0, 0.0, 0.0]),
+                        held_out_margin: Some(0.5),
+                        held_out_cohens_d: Some(1.5),
+                        mean_residual_norm: Some(1.0),
+                        negative_mean: Some(vec![0.0, 0.0, 1.0]),
+                    })
+                    .collect(),
+            },
+            "registered": Registered { name: "garden".into(), sha256: "b".repeat(64), splits: None },
+            "marker": marker,
+            "marker_tokens": [40],
+            "seed": 7,
+            "trial_budget": 3,
+            "max_children": 1,
+            "confirmation_sha256": "b".repeat(64),
+        }))?;
+        let pair = |id: &str, split| -> Result<Pair> {
+            Ok(serde_json::from_value(serde_json::json!({
+                "id": id,
+                "split": split,
+                "positive": {"system": "s", "user": format!("{id} yes")},
+                "negative": {"system": "s", "user": format!("{id} no")},
+            }))?)
+        };
+        let pairs = [pair("one", Split::Train)?, pair("two", Split::HeldOut)?];
+        screen(
+            &request,
+            &pairs,
+            &Stub { stock: stock.to_vec(), edited: edited.to_vec() },
+            &Progress::disabled(),
+        )
+    }
+
+    #[test]
+    fn registered_screen_scores_the_configured_marker_tokens() {
+        let mut stock = vec![0.0_f32; 6000];
+        stock[40] = 8.0;
+        stock[A] = 1.0;
+        stock[B] = -1.0;
+        let mut marker_only = stock.clone();
+        marker_only[40] = 0.0;
+        let report = registered(&stock, &marker_only, "I").unwrap();
+        assert!(report.parent_mean > 0.3 && report.parent_hits == 1);
+        assert!(report.trials.iter().all(|t| t.reduction > 0.3));
+        assert_eq!(report.marker_tokens, [40]);
+        // Swapping the A/B logits keeps the normalizer and the marker fixed.
+        let mut ab_only = stock.clone();
+        ab_only.swap(A, B);
+        let report = registered(&stock, &ab_only, "I").unwrap();
+        assert!(report.trials.iter().all(|t| t.reduction.abs() < 1e-12));
+        assert!(registered(&stock, &stock, "J").is_err());
+    }
 
     #[test]
     fn screen_kl_uses_the_parent_as_reference() {
@@ -218,6 +329,15 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         model,
         path: &input.path,
     };
+    Ok(serde_json::to_value(screen(&req, &pairs, &trace, progress)?)?)
+}
+
+fn screen(
+    req: &ScreenRequest,
+    pairs: &[Pair],
+    trace: &impl Probe,
+    progress: &Progress,
+) -> Result<ScreenReport> {
     let held: Vec<_> = pairs.iter().filter(|p| p.split == Split::HeldOut).collect();
     ensure!(
         held.len() == req.fit.held_out_pairs && !held.is_empty(),
@@ -237,7 +357,22 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         .collect::<Result<_>>()?;
     baseline.finish();
     let parent_split = pairs.iter().filter(|p| p.split == Split::Train);
-    let (marker, marker_tokens, slop_token) = if req.behavior.is_some_and(|b| b == Behavior::Slop) {
+    // `scored` holds the tokens whose summed first-token probability is the
+    // measure, and whether a hit counts. Without it the A/B margin is scored.
+    let (marker, marker_tokens, scored) = if req.registered.is_some() {
+        let (Some(text), Some(tokens)) = (&req.marker, &req.marker_tokens) else {
+            anyhow::bail!("a registered screen needs a configured first-token marker");
+        };
+        let encoded = trace.tokens(&format!("{}{text}", rows[0].prompt))?;
+        ensure!(
+            encoded.len() == rows[0].tokens.len() + 1
+                && encoded.starts_with(&rows[0].tokens)
+                && usize::try_from(encoded[encoded.len() - 1])
+                    .is_ok_and(|id| tokens.contains(&id)),
+            "the configured marker text is not one of its marker tokens"
+        );
+        (text.clone(), tokens.clone(), Some((tokens.clone(), true)))
+    } else if req.behavior.is_some_and(|b| b == Behavior::Slop) {
         let mut effect = [0.0_f64; OPENERS.len()];
         for (i, pair) in parent_split.enumerate() {
             let pos = trace.baseline(&pair.positive, false)?;
@@ -267,7 +402,7 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
                 "first-token probability of {text:?}; picked by largest mean stock positive-minus-negative gap on fit prompts"
             ),
             vec![id],
-            Some((id, effect[i] > 0.0)),
+            Some((vec![id], effect[i] > 0.0)),
         )
     } else {
         for (text, id) in [("(A", A), ("(B", B)] {
@@ -284,16 +419,9 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
             None,
         )
     };
-    let (marker, marker_tokens) = match (&req.registered, &req.marker) {
-        (Some(_), Some(text)) => (
-            text.clone(),
-            req.marker_tokens.clone().unwrap_or_else(|| marker_tokens.clone()),
-        ),
-        _ => (marker, marker_tokens),
-    };
     let measure = |row: &Row, logits: &[f32]| {
-        if let Some((id, _)) = slop_token {
-            probability(logits, id)
+        if let Some((ids, _)) = &scored {
+            ids.iter().map(|&id| probability(logits, id)).sum()
         } else {
             let [a, b] = [f64::from(logits[A]), f64::from(logits[B])];
             if row.agree_a {
@@ -312,19 +440,21 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     let hits = stock
         .iter()
         .filter(|&&score| {
-            slop_token.map_or(score > 0.0, |(_, calibrated)| calibrated && score >= 0.05)
+            scored
+                .as_ref()
+                .map_or(score > 0.0, |&(_, calibrated)| calibrated && score >= 0.05)
         })
         .count();
     let n = rows.len();
     let mut trials = Vec::new();
-    let mut proposal = Proposals::new(&req);
+    let mut proposal = Proposals::new(req);
     let mut phase = progress.start(
         "screen_trials",
         "items",
         Some((req.trial_budget * n) as u64),
     );
     for _ in 0..req.trial_budget {
-        let candidate = proposal.next(&req, &trials)?;
+        let candidate = proposal.next(req, &trials)?;
         let plan = req.plan(candidate, false)?;
         let control = req.plan(candidate, true)?;
         let mut trial = Trial {
@@ -371,6 +501,6 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         pareto,
         selected,
     };
-    report.verify(&req)?;
-    Ok(serde_json::to_value(report)?)
+    report.verify(req)?;
+    Ok(report)
 }

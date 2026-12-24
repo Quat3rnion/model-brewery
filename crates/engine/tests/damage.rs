@@ -141,3 +141,86 @@ fn corpus_loss_rejects_corrupt_or_unexpected_gradient_entries() {
         );
     }
 }
+
+/// A GGUF with `n` Q8_0 or BF16 tensors of 32 values.
+fn inventory(n: usize, ty: u32, payload: &[u8]) -> Vec<u8> {
+    fn string(out: &mut Vec<u8>, s: &str) {
+        out.extend((s.len() as u64).to_le_bytes());
+        out.extend(s.bytes());
+    }
+    let step = payload.len().next_multiple_of(32);
+    let mut out = b"GGUF".to_vec();
+    out.extend(3u32.to_le_bytes());
+    out.extend((n as u64).to_le_bytes());
+    out.extend(1u64.to_le_bytes());
+    string(&mut out, "general.architecture");
+    out.extend(8u32.to_le_bytes());
+    string(&mut out, "qwen2");
+    for i in 0..n {
+        string(&mut out, &format!("blk.{i}.attn_q.weight"));
+        out.extend(2u32.to_le_bytes());
+        out.extend(32u64.to_le_bytes());
+        out.extend(1u64.to_le_bytes());
+        out.extend(ty.to_le_bytes());
+        out.extend(((i * step) as u64).to_le_bytes());
+    }
+    out.resize(out.len().next_multiple_of(32), 0);
+    for _ in 0..n {
+        let start = out.len();
+        out.extend(payload);
+        out.resize(start + step, 0);
+    }
+    out
+}
+
+#[test]
+fn limits_are_checked_before_any_runtime_work() {
+    let refused = |tensors: usize, options: Value| {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let input = |name: &str, data: Vec<u8>| {
+            fs::write(dir.join(name), &data).unwrap();
+            let digest = sha(&data);
+            let bundle = sha(format!("{name}\0{}\0{digest}\n", data.len()));
+            json!({"id":name,"path":dir.join(name),"kind":"gguf","host":"local","sha256":digest,
+                   "bundle_sha256":bundle,
+                   "files":[{"path":name,"sha256":digest,"bytes":data.len()}]})
+        };
+        let reference = input(
+            "reference.gguf",
+            inventory(tensors, 30, &[0x00, 0x40].repeat(32)),
+        );
+        let quant = input(
+            "quant.gguf",
+            inventory(tensors, 8, &[vec![0, 0x38], vec![2; 32]].concat()),
+        );
+        let mut job_options = json!({"reference_sha256":reference["sha256"],
+            "quantized_sha256":quant["sha256"],"swaps":1,"gguf_type":"Q4_K_M"});
+        job_options
+            .as_object_mut()
+            .unwrap()
+            .extend(options.as_object().unwrap().clone());
+        // No runtime is configured: reaching it gives a different error.
+        let mut child = Command::new(env!("CARGO_BIN_EXE_brewery-engine"))
+            .current_dir(dir)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(
+            child.stdin.take().unwrap(),
+            "{}",
+            json!({"kind":"quantization_damage","inputs":[reference,quant],"options":job_options})
+        )
+        .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(!out.status.success());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let error = refused(257, json!({"tensors":["blk.0.attn_q.weight"]}));
+    assert!(error.contains("override limit"), "{error}");
+    let error = refused(129, json!({"observations":4}));
+    assert!(error.contains("gradient call budget"), "{error}");
+}

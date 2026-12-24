@@ -951,7 +951,7 @@ replaces only that corrupt activation with the clean activation. A positive
 measured change increases the objective from the unpatched corrupt value.
 Pearson `r` and Spearman `rho` compare the signed attribution and measured
 change for the patched sites only. Spearman uses mean ranks for ties.
-A null value means that there were fewer than two measurements or that one
+A null value means that there were fewer than four measurements or that one
 variable was constant. These correlations do not measure effects at
 unpatched sites or interactions between sites.
 
@@ -981,6 +981,11 @@ By default it measures all quantized tensors. To reduce run time, set
 `tensors` to exact GGUF names. Set `swaps` to 1 to 5 (default 3). CPU runs
 both traces and swaps. With an admitted GPU, set `backend` to `cuda` or `rocm`
 to run only the gradients on that backend.
+
+The `target_logit` objective runs one gradient process for each tensor and
+prompt. The job refuses more than 512 such calls, or an inventory with more
+than 256 quantized tensors, before it starts the runtime. An unset GPU
+visibility variable does not hide the GPUs.
 
 Read `GET /api/jobs/{id}/quantization-damage` after success. With MCP, use
 `quantization_damage_map` and `read_quantization_damage`. The artifact includes
@@ -1180,7 +1185,12 @@ Save an SAE with `POST /api/saes`. Send `multipart/form-data` with one
 `metadata` JSON part and one `weights` SafeTensors part. A CLI client must
 send `Origin` equal to the controller URL. Use an `Idempotency-Key` for
 retries. The controller accepts at most 32 KiB of metadata and 128 MiB of
-weights per version. It stores both in the controller database.
+weights per version. It stores the metadata in the controller database.
+It stores the weights as a file in the `weights` directory beside the
+database, and checks the file's SHA-256 before each read. Back up that
+directory with the database. The first start of this release moves weights
+that an earlier release stored in the database. An earlier release cannot
+read the moved weights.
 
 Bind the metadata to the Library GGUF or scratch `model_id`, the GGUF
 SHA-256, a zero-based `layer`, and one vector `role`. The trace worker
@@ -1188,6 +1198,11 @@ checks the GGUF hash. Use `GET /api/saes` to list the latest versions.
 Use `POST /api/saes/{id}/versions` to save a new version at the same binding.
 Read metadata at `GET /api/saes/{id}/versions/{version}`. Append
 `/safetensors` to download the weights. On HTTP 503, wait and retry.
+Use `DELETE /api/saes/{id}/versions/{version}` to delete the weights of a
+version. The metadata stays, the version number is not used again, and
+later weight reads return HTTP 410. The controller does not delete weights
+by age or count. It reuses freed database pages but does not shrink the
+database file.
 
 Schema version 1 uses F32 tensors `W_enc[d_in,d_sae]`,
 `W_dec[d_sae,d_in]`, `b_enc[d_sae]`, and `b_dec[d_in]`. For `jump_relu`,
@@ -1270,7 +1285,8 @@ the scratch weight hash, if present, and the trace manifest hashes in
 pair and prompt order. An exact retry returns the
 same immutable version 1 artifact. Read it at `GET /api/crosscoders/{id}`,
 with MCP `crosscoder_diff`, or in **Crosscoder** in the workbench. Append
-`/safetensors` to the REST path to download the weights.
+`/safetensors` to the REST path to download the weights. Use
+`DELETE /api/crosscoders/{id}` to remove the report and its weights.
 
 The encoder flattens parent then child and uses `W_enc[2*width,features]`
 and `b_enc[features]`. It multiplies rows by `scale`, subtracts
@@ -2888,8 +2904,9 @@ The HGN screen compares the positive and negative sides of the reviewed
 held-out pairs. It reports the stock marker, matched random-direction
 scores, control-set shifts, KL, and the Pareto front. For `response_length`,
 the marker is first-token non-EOS probability. It is a continuation proxy,
-not a measure of generated length. The HGN screen generates no text and
-creates no scratch children. Read the receipt with `get_job`.
+not a measure of generated length. The HGN screen accepts only a direction
+from a built-in behavior. It refuses a registered contrast. The HGN screen
+generates no text and creates no scratch children. Read the receipt with `get_job`.
 
 #### GGUF search
 
@@ -2973,6 +2990,17 @@ to 4 MiB from the controller and 8 MiB for the whole MCP response. Use a
 smaller trace slice or read the [controller API](api/openapi.json) directly
 if a result is too large.
 
+`list_models`, `list_conversions`, `list_profiles`, `list_saes`,
+`list_scratch` and `list_interventions` take `offset` and `limit` (1 to 200,
+default 50). A page is at most about 48 KiB. When more items remain, the
+result has `total` and `next_offset`. Reads such as `get_job`, `get_state`
+and `get_conversion` take `pointer`, a JSON Pointer to one part of the
+result, with `offset` and `limit` for an array. When such a result is too
+large for a hosted agent turn, the agent receives the size and the pointer
+of each part that was left out.
+`get_state` with `capabilities_only` reads `GET /api/state/capabilities`,
+which does not read the job, model or prompt lists.
+
 ### Hosted workbench agent
 
 1. In Settings, select Anthropic or an OpenAI-compatible provider. Set the
@@ -2994,9 +3022,20 @@ if a result is too large.
    publication, but only an operator can approve it in Edits. Results are
    not release-qualified.
 
+The first request of a session declares only `load_tools`, `get_state`,
+`list_models` and `get_job`. The agent calls `load_tools` to declare other
+tools. All MCP tools stay available. The schemas that the provider receives
+have no `oneOf`, `anyOf`, `allOf`, `enum` or `not` at the root. The
+controller still checks the full rules. If the provider rejects a request,
+the session message shows the provider's error text, at most 500
+characters. It does not show the text of an authentication error, or a
+text that contains part of the key.
+
 Only one session can run at a time. Settings limits the number of hosted
 requests, tool calls, and output tokens per request. The session token
-limit uses the input and output counts that the provider reports. A
+limit uses the input and output counts that the provider reports. Input
+that the provider reports as read from its prompt cache counts as one
+tenth. A
 request can exceed the remaining budget because input token use is known
 only after the reply. If this occurs, the controller does not execute
 tools from that reply. The request timeout and the session time limit
@@ -3004,8 +3043,15 @@ also stop the loop. Cancel stops new requests and tool calls. A tool
 already admitted can finish, and queued jobs continue. Cancel those jobs
 separately when necessary.
 
-The controller keeps the session transcript and tool results in its
-database. Agent shows the most recent 100 sessions. A restart does not
+Each session records its provider, model and limits, the jobs that it
+queued, and the revisions that it or those jobs made. Each tool call in
+the transcript says if it changes state, and each result says if it failed.
+
+The controller keeps all session transcripts and tool results in its
+database. `GET /api/agent/sessions` and `GET /api/findings` return 100
+entries, newest first. `limit` sets 1 to 200. When older entries exist, the
+`Brewery-Next-Cursor` response header has the `cursor` for the next page.
+Agent and Findings show the first page. A restart does not
 resume an interrupted session. The provider key is in a separate
 owner-only file, not the database. Do not serve the controller data
 directory or include private credential files in exports. Provider
@@ -3226,13 +3272,19 @@ are already in Library. The check accepts F32, F16, and BF16 in standalone
 or sharded SafeTensors and in floating-point GGUF. Compare the same format
 and storage dtype. Matching tensor names, shapes, and types serve as the
 architecture check. This does not compare tokenizers or model configs.
-Each checkpoint can be up to 8 GiB. Only one read can run at a time.
+Each checkpoint can be up to 8 GiB. Only one read can run at a time. A
+read has 90 seconds, plus one second for each 50 MiB of weights.
 
 Use `most_likely` for the suggested base and relation. Read `candidates`
 for input hashes, changed fractions, zeroing evidence, and bounding boxes.
 Bounds start at zero and exclude the end. The check uses the X2 spectrum
 of the delta for up to three changed tensors with the most delta energy.
-It does not calculate spectra for unchanged or oversized tensors. A
+It does not calculate spectra for unchanged or oversized tensors. The
+rank-one and low-rank fractions describe only the measured tensors.
+`rank_energy_coverage` is their share of the delta energy. Below 0.9, the
+check does not name a rank-one or low-rank edit. It returns the kind
+`unclassified` when the measured tensors look like such an edit, or when
+it measured none. A
 merge fit reports parent IDs, weights, agreement of parent directions,
 and the relative residual of the fit. It does not prove which merge tool
 produced the weights.
@@ -3491,12 +3543,18 @@ Call `list_evaluation_sets` or `GET /api/evaluation-sets` to read set names
 and sizes. Pass `"registered":{"name":"<set-name>"}` (name only) to
 `compute_direction` or `search_ablation` to fit or screen with that set on
 the tune partition. The controller fills the digest from its own store, so
-the `final_gate` digest never reaches a fitting request. A registered
-`search_ablation` also takes the configured first-token `marker` and optional
-`marker_tokens`. A registered GGUF search needs both, needs a marker set (a
-contrast-only set cannot confirm a child), and must name the set of the fitted
-direction. HGN search does not support registered contrasts yet: the pinned
-HGN runtime cannot score them, so the submit returns `400`. For a GGUF pair, add
+the `final_gate` digest never reaches a fitting request. Fitting refuses a tune
+file that has the same prompt, without case or spacing differences, in both
+the train and the held-out split. A registered `search_ablation` works for GGUF
+only. It needs the configured first-token `marker` and its `marker_tokens`,
+needs a marker set (a contrast-only set cannot confirm a child), and must name
+the set of the fitted direction. HGN search does not support registered
+contrasts yet: the pinned HGN runtime scores only the built-in behaviors, so the
+submit returns `400`. The GGUF screen scores the sum of the first-token
+probabilities of `marker_tokens`. A lower value is better. A prompt counts as a
+hit at 5% or more. The `marker` text must tokenize to one of those IDs after the
+assistant header, or the job fails. The receipt lists the scored IDs. For a GGUF
+pair, add
 `"registered_marker":{"name":"<set-name>","partition":"tune"}` to `run_checks`.
 Use `final_gate` only once you select the candidate. Compiled-program and HGN
 checks do not accept this option.
@@ -3723,8 +3781,10 @@ and nonlinear depthwise convolution after `value_proj`. The edit removes
 the direction from the input to these stages, not from the final PLE output.
 The hashed n-gram tables are not changed.
 
-The worker reflinks or hardlinks unchanged files. The source and worker
-storage must support this. Keep the Library source immutable. Scratch
+The worker reflinks unchanged files. Without reflink support, it copies
+them from a Library source, so the worker needs free space for the full
+tree. It hardlinks weight shards only from private scratch. It never links a
+Library file. Keep the Library source immutable. Scratch
 provenance gives the parent and child file manifests. To restore the
 immediate parent, send `POST /api/scratch/{id}/revert_indexed` with the child's
 `sha256`. Poll for the new revision and compare its tree SHA-256 with the
@@ -3916,7 +3976,9 @@ version does not change. The list shows the 100 newest versions.
 
 1. Use `create_finding` (`POST /api/findings`) before the experiments.
    Enter `hypothesis`, `model_id`, and `model_sha256`. For a scratch
-   model, enter its revision hash, not its private GGUF hash.
+   model, enter its revision hash, not its private GGUF hash. A Library
+   model with no recorded SHA-256 needs a successful job receipt or a
+   scratch copy at that hash first. If not, the controller returns HTTP 409.
 2. After a job succeeds, use `add_evidence`
    (`POST /api/findings/{id}/evidence`). For circuit, trace, or sensitivity,
    set `evidence` to `{"kind":"job","job_id":"…","paths":["/clean_metric"]}`
@@ -3929,7 +3991,8 @@ version does not change. The list shows the 100 newest versions.
 3. Use `add_evidence` with `verdict` to record `supported`, `refuted`, or
    `inconclusive` and give the reasoning. You can send `evidence` and
    `verdict` in the same call. A new experiment without a verdict resets
-   the verdict to inconclusive.
+   the verdict to inconclusive. Each version has one newer version for the
+   same model. A second write to an older version ID returns HTTP 409.
 4. Use `replay_finding` (`POST /api/findings/{id}/replay`) with the ID and
    SHA-256 of a different model. For a scratch target, convert it first.
    Use `get_finding` (`GET /api/findings/{id}`) to poll the new version.
@@ -3944,7 +4007,9 @@ The built-in agent records its session ID automatically.
 
 Token-loss replay repeats a direct edit or a prune without a calibration
 trace. It uses the same conversion assets and runs measured checks on the
-new child. Use **Edits** to inspect or discard that child. Imported
+new child. Use **Edits** to inspect or discard that child. If a replay
+fails, the controller cancels its pending jobs, discards its scratch child
+and names the child in the error. Imported
 crosscoders and traces with model-bound dependencies can be evidence
 but cannot be replayed by the controller. Only one replay runs at a time.
 Findings and replays are not release-qualified.

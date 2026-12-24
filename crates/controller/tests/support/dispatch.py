@@ -293,8 +293,9 @@ else:
                           dict(layer=0, position=0, role="l_out", attribution=2, patched_delta=2),
                       ],
                       top_k=options["top_k"], sample_lower=options.get("sample_lower", 0),
-                      pearson_r=-1 if (root / "circuit-wrong-correlation").exists() else 1,
-                      spearman_rho=1,
+                      # Two measured pairs give no correlation; claiming one is wrong.
+                      pearson_r=1 if (root / "circuit-wrong-correlation").exists() else None,
+                      spearman_rho=None,
                       executable_sha256="a" * 64, manifest_sha256="a" * 64)
     if envelope["kind"] == "trace" and (root / "crosscoder-trace").exists():
         model = envelope["inputs"][0]

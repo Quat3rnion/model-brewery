@@ -48,6 +48,21 @@
         }
       }
     },
+    "/api/state/capabilities": {
+      "get": {
+        "operationId": "getStateCapabilities",
+        "summary": "Read the worker capabilities without the job, model and prompt lists",
+        "responses": {
+          "200": {"description": "Workers with their capabilities and reasons, the aggregate capabilities and the event cursor.", "content": {"application/json": {"schema": {"type": "object", "required": ["hosts", "capabilities", "event_cursor"], "properties": {
+            "hosts": {"type": "array", "items": {"type": "object"}},
+            "capabilities": {"type": "object", "additionalProperties": {"type": "boolean"}},
+            "event_cursor": {"type": "integer", "minimum": 0}
+          }}}}},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "500": {"$ref": "#/components/responses/StorageError"}
+        }
+      }
+    },
     "/api/state": {
       "get": {
         "operationId": "getState",
@@ -126,8 +141,12 @@
     "/api/findings": {
       "get": {
         "operationId": "listFindings",
-        "summary": "List the 100 newest finding versions",
-        "responses": {"200":{"description":"Finding version summaries","content":{"application/json":{"schema":{"type":"array","items":{"$ref":"#/components/schemas/FindingSummary"}}}}}}
+        "summary": "List finding versions, newest first, one page at a time",
+        "parameters": [
+          {"name":"cursor","in":"query","schema":{"type":"string","format":"uuid"},"description":"Return entries older than this finding ID. Use the Brewery-Next-Cursor header of the previous page."},
+          {"name":"limit","in":"query","schema":{"type":"integer","minimum":1,"maximum":200,"default":100},"description":"Page size."}
+        ],
+        "responses": {"200":{"description":"Finding version summaries","headers":{"Brewery-Next-Cursor":{"description":"Cursor of the older page. Absent on the last page.","schema":{"type":"string","format":"uuid"}}},"content":{"application/json":{"schema":{"type":"array","items":{"$ref":"#/components/schemas/FindingSummary"}}}}}}
       },
       "post": {
         "operationId": "createFinding",
@@ -394,14 +413,14 @@
                 "target":{"type":"object","required":["id","sha256","format"]},
                 "most_likely":{"type":["object","null"],"required":["base_id","kind","confidence"],"properties":{
                   "base_id":{"$ref":"#/components/schemas/Id"},
-                  "kind":{"enum":["merge","pruning","rank_one_edit","low_rank_edit","sparse_edit","fine_tune"]},
+                  "kind":{"enum":["merge","pruning","rank_one_edit","low_rank_edit","sparse_edit","fine_tune","unclassified"]},
                   "confidence":{"type":"number","minimum":0,"maximum":1}
                 }},
                 "candidates":{"type":"array","maxItems":3,"items":{"type":"object","required":["id","status"],"properties":{
                   "id":{"$ref":"#/components/schemas/Id"},
                   "status":{"enum":["related","no_match","identical_weights","incompatible_inventory","unreadable_checkpoint"]},
                   "checkpoint":{"type":"object"},"kind":{"type":["string","null"]},
-                  "confidence":{"type":"number"},"evidence":{"type":"object"}
+                  "confidence":{"type":"number"},"evidence":{"type":"object","description":"rank_one_energy_fraction and low_rank_energy_fraction describe only the tensors with measured spectra. rank_energy_coverage is their share of the delta energy."}
                 }}}
               }
             }}}
@@ -1556,6 +1575,12 @@
         "operationId":"getSaeVersion","summary":"Read one immutable SAE version",
         "parameters":[{"$ref":"#/components/parameters/ResourceId"},{"$ref":"#/components/parameters/InterventionVersion"}],
         "responses":{"200":{"$ref":"#/components/responses/SaeVersion"},"404":{"$ref":"#/components/responses/NotFound"}}
+      },
+      "delete":{
+        "operationId":"removeSaeWeights","summary":"Remove the weights of one SAE version",
+        "description":"Delete the weight file. The metadata record stays with removed_at_ms, and the version number is not used again. Later weight reads return 410. A repeated request returns the same record.",
+        "parameters":[{"$ref":"#/components/parameters/ResourceId"},{"$ref":"#/components/parameters/InterventionVersion"}],
+        "responses":{"200":{"$ref":"#/components/responses/SaeVersion"},"404":{"$ref":"#/components/responses/NotFound"}}
       }
     },
     "/api/saes/{id}/versions/{version}/safetensors": {
@@ -1564,7 +1589,7 @@
         "parameters":[{"$ref":"#/components/parameters/ResourceId"},{"$ref":"#/components/parameters/InterventionVersion"}],
         "responses":{
           "200":{"description":"Original F32 SafeTensors file.","content":{"application/octet-stream":{"schema":{"type":"string","format":"binary"}}}},
-          "404":{"$ref":"#/components/responses/NotFound"}, "503":{"description":"Another SAE request is active. Retry later."}
+          "404":{"$ref":"#/components/responses/NotFound"}, "410":{"description":"The weights were removed."}, "503":{"description":"Another SAE request is active. Retry later."}
         }
       }
     },
@@ -1594,6 +1619,15 @@
         "parameters":[{"$ref":"#/components/parameters/CrosscoderId"}],
         "responses":{
           "200":{"$ref":"#/components/responses/CrosscoderReport"},"400":{"$ref":"#/components/responses/InvalidPath"},
+          "404":{"$ref":"#/components/responses/NotFound"}
+        }
+      },
+      "delete": {
+        "operationId":"removeCrosscoder","summary":"Remove a crosscoder report and its weights",
+        "description":"Delete the report and its weight file. Findings keep the values that they recorded.",
+        "parameters":[{"$ref":"#/components/parameters/CrosscoderId"}],
+        "responses":{
+          "204":{"description":"Removed."},"400":{"$ref":"#/components/responses/InvalidPath"},
           "404":{"$ref":"#/components/responses/NotFound"}
         }
       }
@@ -1734,8 +1768,12 @@
     "/api/agent/sessions": {
       "get": {
         "operationId": "listAgentSessions",
-        "summary": "Read summaries of the most recent 100 agent sessions",
-        "responses": {"200": {"description": "Session summaries, most recent first.", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/AgentSessionSummary"}}}}}}
+        "summary": "Read agent session summaries, most recent first, one page at a time",
+        "parameters": [
+          {"name":"cursor","in":"query","schema":{"type":"string","format":"uuid"},"description":"Return entries older than this session ID. Use the Brewery-Next-Cursor header of the previous page."},
+          {"name":"limit","in":"query","schema":{"type":"integer","minimum":1,"maximum":200,"default":100},"description":"Page size."}
+        ],
+        "responses": {"200": {"description": "Session summaries, most recent first.", "headers":{"Brewery-Next-Cursor":{"description":"Cursor of the older page. Absent on the last page.","schema":{"type":"string","format":"uuid"}}}, "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/AgentSessionSummary"}}}}}}
       },
       "post": {
         "operationId": "startAgentSession",
@@ -2773,8 +2811,8 @@
           "behavior_direction": {"$ref": "#/components/schemas/BehaviorDirectionConfig"},
           "thresholds": {"$ref": "#/components/schemas/ScratchThresholds", "description": "GGUF search only. Limits for the checks of each child. A child passes W4, and can be confirmed, only when smoke and behavior both pass a limit."},
           "registered": {"$ref": "#/components/schemas/RegisteredContrast", "description": "Required when the direction was fitted on a registered set, and must name that set. It must be a marker set, and marker and marker_tokens are required. HGN search does not support registered contrasts yet."},
-          "marker": {"type":"string","minLength":1,"maxLength":128,"description":"Configured first-token marker text. Requires a registered direction; omit for reviewed behavior directions."},
-          "marker_tokens": {"type":"array","minItems":1,"maxItems":16,"uniqueItems":true,"items":{"type":"integer","minimum":0,"maximum":262143},"description":"Configured first-token marker token IDs. Requires a registered direction."},
+          "marker": {"type":"string","minLength":1,"maxLength":128,"description":"Configured first-token marker text. GGUF screen with a registered direction only; omit for reviewed behavior directions. HGN screens refuse registered directions."},
+          "marker_tokens": {"type":"array","minItems":1,"maxItems":16,"uniqueItems":true,"items":{"type":"integer","minimum":0,"maximum":262143},"description":"Configured first-token marker token IDs. The GGUF screen scores the sum of their first-token probabilities. Requires a registered direction."},
           "alphas":{"type":"array","minItems":1,"maxItems":4,"uniqueItems":true,
             "items":{"$ref":"#/components/schemas/ProjectionAlpha"},"description":"HGN tests every scale; default [1,2]. GGUF tests each specified fit and scale combination at least once; trial_budget must cover them."},
           "last_k_direction_id":{"$ref":"#/components/schemas/Id","description":"Optional matching fit with last_k between 2 and 16. The primary fit must use the single default position."},
@@ -3802,8 +3840,8 @@
           "target_id":{"$ref":"#/components/schemas/CircuitToken"},
           "contrast_id":{"anyOf":[{"$ref":"#/components/schemas/CircuitToken"},{"type":"null"}]},
           "clean_metric":{"type":"number"},"corrupt_metric":{"type":"number"},
-          "pearson_r":{"type":["number","null"],"minimum":-1,"maximum":1,"description":"Signed Pearson r across measured sites only. Null if fewer than two measurements or either variable is constant."},
-          "spearman_rho":{"type":["number","null"],"minimum":-1,"maximum":1,"description":"Signed Spearman rank correlation across measured sites only. Ties use mean ranks. Null if fewer than two measurements or either variable is constant."},
+          "pearson_r":{"type":["number","null"],"minimum":-1,"maximum":1,"description":"Signed Pearson r across measured sites only. Null if fewer than four measurements or either variable is constant."},
+          "spearman_rho":{"type":["number","null"],"minimum":-1,"maximum":1,"description":"Signed Spearman rank correlation across measured sites only. Ties use mean ranks. Null if fewer than four measurements or either variable is constant."},
           "top_k":{"type":"integer","minimum":1,"maximum":32},
           "sample_lower":{"type":"integer","minimum":0,"maximum":31},
           "manifest_sha256":{"$ref":"#/components/schemas/Sha256"},"executable_sha256":{"$ref":"#/components/schemas/Sha256"},
@@ -3929,7 +3967,8 @@
           "properties":{
             "id":{"$ref":"#/components/schemas/Id"},"version":{"type":"integer","minimum":1},
             "created_at_ms":{"type":"integer","minimum":0},
-            "weights_sha256":{"$ref":"#/components/schemas/ScratchHash"},"weights_bytes":{"type":"integer","minimum":1,"maximum":134217728}
+            "weights_sha256":{"$ref":"#/components/schemas/ScratchHash"},"weights_bytes":{"type":"integer","minimum":1,"maximum":134217728},
+            "removed_at_ms":{"type":"integer","minimum":0,"description":"Present after the weights of this version were removed."}
           }
         }],
         "unevaluatedProperties":false
@@ -4064,13 +4103,14 @@
       "TraceSummary": {
         "type":"object",
         "allOf":[{"$ref":"#/components/schemas/TraceExport"}],
-        "required":["schema_version","prompt","model","model_id","model_sha256","spec","tokens","tensor_count","missing_count","intervention_count","logit_lens_count","model_logits_count"],
+        "required":["schema_version","prompt","model","model_id","model_sha256","executable_sha256","spec","tokens","tensor_count","missing_count","intervention_count","logit_lens_count","model_logits_count"],
         "oneOf":[{"required":["lanternfish_commit"]},{"required":["runtime","runtime_sha256"]}],
         "properties":{
           "schema_version":{"const":1},"prompt":{"type":"integer"},"model":{"type":"object"},
           "model_id":{"$ref":"#/components/schemas/Id"},"model_sha256":{"$ref":"#/components/schemas/Sha256"},
           "lanternfish_commit":{"type":"string"},"runtime":{"const":"hgn_cpu"},
           "runtime_sha256":{"$ref":"#/components/schemas/Sha256"},"spec":{"$ref":"#/components/schemas/TraceCapture"},
+          "executable_sha256":{"$ref":"#/components/schemas/Sha256","description":"Digest of the executable that ran this trace."},
           "tokens":{"type":"array","items":{"type":"object","required":["position","token_id"],"properties":{"position":{"$ref":"#/components/schemas/TracePosition"},"token_id":{"type":"integer"}}}},
           "tensor_count":{"type":"integer"},"missing_count":{"type":"integer"},"intervention_count":{"type":"integer"},
           "hgn_projection":{"type":"object","additionalProperties":false,
@@ -4285,7 +4325,7 @@
           "model": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Provider model ID, at most 200 UTF-8 bytes."},
           "max_tokens": {"type": "integer", "minimum": 1, "maximum": 16384, "description": "Maximum output tokens per request. Cannot exceed max_session_tokens."},
           "max_steps": {"type": "integer", "minimum": 1, "maximum": 32, "description": "Maximum provider requests and maximum tool calls in one session."},
-          "max_session_tokens": {"type": "integer", "minimum": 1, "maximum": 250000, "description": "Total provider-reported input and output token limit. Input use is known only after a request finishes."},
+          "max_session_tokens": {"type": "integer", "minimum": 1, "maximum": 250000, "description": "Total provider-reported input and output token limit. Cached input counts as one tenth. Input use is known only after a request finishes."},
           "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 900},
           "request_timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 120}
         }
@@ -4300,7 +4340,10 @@
           "id": {"$ref": "#/components/schemas/Id"}, "goal": {"type": "string"}, "model_id": {"$ref": "#/components/schemas/Id"},
           "status": {"enum": ["running", "completed", "cancelled", "failed", "budget_exhausted"]},
           "steps": {"type": "integer", "minimum": 0}, "tokens": {"type": "integer", "minimum": 0},
-          "scratch_ids": {"type": "array", "items": {"$ref": "#/components/schemas/Id"}},
+          "scratch_ids": {"type": "array", "items": {"$ref": "#/components/schemas/Id"}, "description": "Revisions that the session or its queued jobs made. A revision that the session only read is not listed."},
+          "job_ids": {"type": "array", "items": {"$ref": "#/components/schemas/Id"}, "description": "Jobs that the session queued, with the jobs of its conversions. They continue after a cancel. Jobs of a finding replay are not listed."},
+          "conversion_ids": {"type": "array", "items": {"$ref": "#/components/schemas/Id"}},
+          "provider": {"$ref": "#/components/schemas/AgentProvider", "description": "Provider, model and limits of this session. Absent for sessions that an earlier release recorded."},
           "message": {"type": ["string", "null"]}
         }
       },
@@ -4308,8 +4351,8 @@
         "allOf": [{"$ref": "#/components/schemas/AgentSessionSummary"}, {"type": "object", "required": ["entries"], "properties": {
           "entries": {"type": "array", "items": {"oneOf": [
             {"type": "object", "required": ["kind", "text"], "properties": {"kind": {"const": "assistant"}, "text": {"type": "string"}}},
-            {"type": "object", "required": ["kind", "name", "arguments"], "properties": {"kind": {"const": "tool_call"}, "name": {"type": "string"}, "arguments": {"type": "object"}}},
-            {"type": "object", "required": ["kind", "name", "result"], "properties": {"kind": {"const": "tool_result"}, "name": {"type": "string"}, "result": {}}}
+            {"type": "object", "required": ["kind", "name", "arguments"], "properties": {"kind": {"const": "tool_call"}, "name": {"type": "string"}, "arguments": {"type": "object"}, "changes_state": {"type": "boolean", "description": "The tool writes to the workbench."}}},
+            {"type": "object", "required": ["kind", "name", "result"], "properties": {"kind": {"const": "tool_result"}, "name": {"type": "string"}, "result": {}, "failed": {"type": "boolean", "description": "The result is an error."}}}
           ]}}
         }}]
       },
