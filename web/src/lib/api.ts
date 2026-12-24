@@ -33,7 +33,7 @@ const submitHeaders = (key: string, allowDuplicate: boolean) => ({
   ...(allowDuplicate ? { 'Brewery-Allow-Duplicate': '1' } : {}),
 });
 
-async function requestWithStatus<T>(method: string, path: string, body?: unknown, signal?: AbortSignal, extra?: Record<string, string>): Promise<{ data: T; status: number }> {
+async function requestWithStatus<T>(method: string, path: string, body?: unknown, signal?: AbortSignal, extra?: Record<string, string>): Promise<{ data: T; status: number; next: string | null }> {
   let response: Response;
   let text: string;
   const headers: Record<string, string> = { Accept: 'application/json' };
@@ -77,11 +77,19 @@ async function requestWithStatus<T>(method: string, path: string, body?: unknown
     throw new ApiError(message, response.status, controllerError);
   }
   if (data && typeof data === 'object') bodyChars.set(data, text.length);
-  return { data: data as T, status: response.status };
+  return { data: data as T, status: response.status, next: response.headers.get('brewery-next-cursor') };
 }
 
 async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal, extra?: Record<string, string>): Promise<T> {
   return (await requestWithStatus<T>(method, path, body, signal, extra)).data;
+}
+
+/** One page of a list, newest first. `next` is the cursor of the older page, or null on the last page. */
+export interface Page { rows: unknown; next: string | null }
+async function page(path: string, { cursor, limit }: { cursor?: string; limit?: number } = {}, signal?: AbortSignal): Promise<Page> {
+  const query = new URLSearchParams({ ...(cursor ? { cursor } : {}), ...(limit ? { limit: String(limit) } : {}) }).toString();
+  const { data, next } = await requestWithStatus<unknown>('GET', query ? `${path}?${query}` : path, undefined, signal);
+  return { rows: data, next };
 }
 
 export const api = {
@@ -122,7 +130,7 @@ export const api = {
   interventions: (signal?: AbortSignal) => request<unknown>('GET', '/api/interventions', undefined, signal),
   scratch: (signal?: AbortSignal) => request<unknown>('GET', '/api/scratch', undefined, signal),
   // Findings (X10): read only.
-  findings: (signal?: AbortSignal) => request<unknown>('GET', '/api/findings', undefined, signal),
+  findings: (signal?: AbortSignal, at?: { cursor?: string; limit?: number }) => page('/api/findings', at, signal),
   finding: (id: string, signal?: AbortSignal) => request<unknown>('GET', `/api/findings/${encodeURIComponent(id)}`, undefined, signal),
   crosscoder: (id: string, signal?: AbortSignal) => request<unknown>('GET', `/api/crosscoders/${encodeURIComponent(id)}`, undefined, signal),
   diff: (kind: 'tensors' | 'traces' | 'behavior' | 'token-loss', query: string, signal?: AbortSignal) => request<unknown>('GET', `/api/diff/${kind}?${query}`, undefined, signal),
@@ -136,7 +144,7 @@ export const api = {
   // Built-in agent (W15). The provider API key has its own write-only calls in AgentProviderSettings.
   agentProvider: (signal?: AbortSignal) => request<unknown>('GET', '/api/settings/agent-provider', undefined, signal),
   saveAgentProvider: (body: unknown) => request<unknown>('PUT', '/api/settings/agent-provider', body),
-  agentSessions: (signal?: AbortSignal) => request<unknown>('GET', '/api/agent/sessions', undefined, signal),
+  agentSessions: (signal?: AbortSignal, cursor?: string) => page('/api/agent/sessions', { cursor }, signal),
   agentSession: (id: string, signal?: AbortSignal) => request<unknown>('GET', `/api/agent/sessions/${encodeURIComponent(id)}`, undefined, signal),
   startAgentSession: (body: { goal: string; model_id: string }, key: string) =>
     request<unknown>('POST', '/api/agent/sessions', body, undefined, { 'Idempotency-Key': key }),
@@ -144,6 +152,9 @@ export const api = {
   // Operator only. The agent MCP interface has no route to this action.
   approveScratch: (id: string, body: { sha256: string; acknowledge_bundle?: string }, key: string) =>
     request<unknown>('POST', `/api/admin/scratch/${encodeURIComponent(id)}/approve`, body, undefined, { 'Idempotency-Key': key }),
+  /** Remove a revision that was not published and has no children. This is also the way to decline a publish request. */
+  discardScratch: (id: string, key: string) =>
+    request<unknown>('POST', `/api/scratch/${encodeURIComponent(id)}/discard`, {}, undefined, { 'Idempotency-Key': key }),
   // Operator only: remove the files of published lineage. The record stays.
   discardScratchFiles: (id: string, body: { sha256: string }, key: string) =>
     request<unknown>('POST', `/api/admin/scratch/${encodeURIComponent(id)}/discard-files`, body, undefined, { 'Idempotency-Key': key }),
