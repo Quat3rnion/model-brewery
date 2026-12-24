@@ -174,6 +174,35 @@ def layer_changes(data, tensors, layer, order, top_k):
     return changes
 
 
+def check_prune(layers, tensors):
+    """A prune changes the expert count, so every router takes one new count."""
+    routers = {match[1]: tensors[match[0]] for name in tensors
+               if (match := re.fullmatch(r"layers\.([0-9]+)\.mlp\.gate\.weight", name))}
+    if all(layer in routers and len(order) >= routers[layer].shape[0] for layer, order in layers.items()):
+        return
+    require(not any(name.startswith("mtp.") and ".mlp.experts." in name for name in tensors),
+            "cannot prune: the MTP expert block is not a supported prune target")
+    routed = set(routers) | {match[1] for name in tensors
+                             if (match := re.match(r"layers\.([0-9]+)\.mlp\.experts\.", name))}
+    require(set(layers) >= routed, "pruning requires a map for every routed layer")
+    require(len({len(order) for order in layers.values()}) == 1,
+            "pruning requires one retained expert count across layers")
+
+
+def read_back(path, data, tensors, changes):
+    """Compare each written tensor with the intended bytes; return the file digest."""
+    written = read_file(path)
+    actual = {t.name: t for t in inventory(written)}
+    require(actual.keys() == {t.name for t in tensors}, "written HGN tensor inventory differs")
+    for t in tensors:
+        shape, payload = changes.get(t.name) or (t.shape, data[t.offset:t.offset + t.size])
+        out = actual[t.name]
+        require(out.shape == shape and out.dtype == t.dtype
+                and written[out.offset:out.offset + out.size] == payload,
+                f"written HGN tensor differs: {t.name}")
+    return hashlib.sha256(written).hexdigest()
+
+
 def write_new(destination, data, header, tensors, changes):
     magic, version, count, table, base, _, identity = header
     entries, payloads = [], []
@@ -202,10 +231,12 @@ def write_new(destination, data, header, tensors, changes):
                 f.write(payload)
             f.flush()
             os.fsync(f.fileno())
+        digest = read_back(Path(tmp), data, tensors, changes)
         # Atomic no-clobber, even if an existing path is a symlink/hard link.
         os.link(tmp, destination)
     finally:
         os.unlink(tmp)
+    return digest
 
 
 def apply(source, map_path, destination, reviewed):
@@ -222,10 +253,12 @@ def apply(source, map_path, destination, reviewed):
     by_name = {t.name: t for t in tensors}
     for name in by_name:
         require(MLP_PREFIX.match(name) or not ROUTING.search(name), f"unproven routing sidecar: {name}")
+    check_prune(layers, by_name)
     changes = {}
     for layer, order in layers.items():
         changes.update(layer_changes(data, by_name, layer, order, top_k))
-    write_new(destination, data, header, tensors, changes)
+    output = write_new(destination, data, header, tensors, changes)
+    return {"source_sha256": digest, "output_sha256": output}
 
 
 def main():
@@ -236,7 +269,7 @@ def main():
     parser.add_argument("--reviewed-sha256", required=True, help="SHA-256 of the exact reviewed map bytes")
     args = parser.parse_args()
     try:
-        apply(args.source, args.map, args.output, args.reviewed_sha256)
+        print(json.dumps(apply(args.source, args.map, args.output, args.reviewed_sha256)))
     except (OSError, ValueError, RecursionError) as exc:
         parser.exit(1, f"expert-hgn: {exc}\n")
 

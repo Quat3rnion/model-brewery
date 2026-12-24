@@ -4820,14 +4820,19 @@ Combined index and shard-header metadata is limited to 16 MiB. Expert tensors
 must use BF16, F16, or F32. A reorder can map selected layers. A prune must map
 every trunk layer and the MTP layer, with one retained expert count across
 those layers. The writer copies the source to the new directory. A prune also
-updates the config and, for an indexed source, the index size.
+updates the config and, for an indexed source, the index size. It reads each
+rewritten shard back, and prints `source_sha256` and `output_sha256`. The
+output digest uses the `source-digest` convention.
 
 **HGN.** The writer accepts one native HGN v2 file, not a model bundle. It
 supports canonical fused `layers.N.mlp` expert tensors, including I4R and
 Q4CP planes and Q8G64 or Q6G64 rows. The source limit is 32 MiB, with at most
 4,096 tensors and 8,388,608 elements per tensor. Pruning requires a top-level
-`top_k` in the map. The writer does not change config or load the output in a
-runtime.
+`top_k` in the map. A prune must map every routed layer with one retained
+expert count. The writer refuses to prune a file with an MTP expert block,
+because it cannot prune that block. It reads the new file back before it
+publishes it, and prints `source_sha256` and `output_sha256`. The writer does
+not change config or load the output in a runtime.
 
 ```sh
 python3 tools/expert_hgn.py "$SOURCE" expert-map.json "$NEW_HGN" \

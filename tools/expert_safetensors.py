@@ -20,7 +20,7 @@ import tempfile
 
 from weight_safetensors import (
     CHUNK, HEADER, INDEX, MAX_BYTES, OPEN_DIR, OPEN_FILE, WIDTHS, Files,
-    hash_fd, need, open_path, parse_json, read_at, rename_noreplace, stamp,
+    hash_fd, need, open_path, parse_json, read_at, rename_noreplace, stamp, tree_digest,
 )
 
 
@@ -268,6 +268,51 @@ def write_member(source, member, dest, edits, rewrite=None, data=None):
         os.fsync(out.fileno())
 
 
+def read_tensor(fd, start, count):
+    for pos in range(start, start + count, CHUNK):
+        yield read_at(fd, pos, min(CHUNK, start + count - pos))
+
+
+def read_back(source, member, output, edits, rewrite):
+    """Compare a rewritten shard, tensor by tensor, with its intended source slices."""
+    header, tensors, payload = rewrite
+    with source.open_member(member) as src, open_path(output, OPEN_FILE) as out:
+        need(os.fstat(out).st_size == len(header) + payload, f"written shard size differs: {member}")
+        length, = struct.unpack("<Q", read_at(out, 0, 8))
+        need(read_at(out, 0, 8 + length) == header, f"written shard header differs: {member}")
+        written = parse_json(read_at(out, 8, length))
+        for t in tensors:
+            indices = edits.get(t.name)
+            size = tensor_bytes(t)
+            lo, hi = written[t.name]["data_offsets"]
+            stride = size // t.shape[0] if indices is not None else size
+            starts = [t.start] if indices is None else [t.start + old * stride for old in indices]
+            need(hi - lo == stride * len(starts), f"written tensor size differs: {t.name}")
+            at = len(header) + lo
+            for start in starts:
+                for block in read_tensor(src, start, stride):
+                    need(read_at(out, at, len(block)) == block, f"written tensor differs: {t.name}")
+                    at += len(block)
+
+
+def output_digest(source, work, members, replacements, rewrites):
+    """Check the copied members, then digest the output with the source convention."""
+    hashes, sizes = {}, {}
+    for name, member in members.items():
+        with open_path(work / name, OPEN_FILE) as fd:
+            sizes[name] = os.fstat(fd).st_size
+            hashes[name] = hash_fd(fd, sizes[name])
+        if name in replacements:
+            expected = hashlib.sha256(replacements[name]).hexdigest()
+        elif member not in rewrites:
+            with source.open_member(member) as fd:
+                expected = hash_fd(fd, source.stat[member].st_size)
+        else:
+            continue
+        need(hashes[name] == expected, f"written member differs: {name}")
+    return tree_digest((name, sizes[name], hashes[name]) for name in sorted(members))
+
+
 def publish(source, dest, config_raw, config_check, groups, edits, pruning):
     need(not os.path.lexists(dest), "destination already exists")
     need(not source.directory or not Path(os.path.abspath(dest)).is_relative_to(
@@ -309,6 +354,9 @@ def publish(source, dest, config_raw, config_check, groups, edits, pruning):
         for name, member in members.items():
             write_member(source, member, work / name, edits, rewrites.get(member), replacements.get(name))
             need((work / name).stat().st_size == lengths[name], "expert revision output size differs")
+            if name not in replacements and member in rewrites:
+                read_back(source, member, work / name, edits, rewrites[member])
+        digest = output_digest(source, work, members, replacements, rewrites)
         for name in sorted({"", *source.dirs}, reverse=True):
             with open_path(work / name, OPEN_DIR) as fd:
                 os.fsync(fd)
@@ -316,6 +364,7 @@ def publish(source, dest, config_raw, config_check, groups, edits, pruning):
         if config_check is not None:
             config_check()
         rename_noreplace(work, dest)
+    return digest
 
 
 def main(argv=None):
@@ -370,8 +419,8 @@ def main(argv=None):
                 if "num_experts" in obj:
                     obj["num_experts"] = remaining
             config_raw = json_bytes(config)
-        publish(source, args.output, config_raw, config_check, groups, edits, remaining != experts)
-        print(args.output)
+        digest = publish(source, args.output, config_raw, config_check, groups, edits, remaining != experts)
+        print(json.dumps({"output": str(args.output), "source_sha256": expected, "output_sha256": digest}))
         return 0
     except (OSError, ValueError, RecursionError, struct.error) as exc:
         print(f"expert-safetensors: {exc}", file=sys.stderr)
