@@ -126,7 +126,7 @@ async function openTile(page, controller, shape, options = {}) {
   largeWeights(controller, { tensors: [matrix('blk.0.a.weight', shape), matrix('blk.0.b.weight'), { ...matrix('blk.1.locked.weight'), editable: false, reason: 'Fixture lock.' }], ...options });
   await controller.open(page, 'weights?source=gguf-a');
   await button(page, 'Read tensor list').click();
-  await page.getByRole('region', { name: 'Tensor table, scroll area' }).getByRole('button', { name: 'blk.0.a.weight' }).press('Enter');
+  await page.getByRole('option', { name: /^blk\.0\.a\.weight,/ }).click();
   await expect(page.getByRole('heading', { name: /^2\. Values/ })).toBeVisible();
 }
 
@@ -160,6 +160,15 @@ test('a full tile stays within the proposal limit, and Undo gives edits back', a
   await expect(page.getByText('Undone: discard all. The proposal has 256 edits.')).toBeVisible();
   await page.getByRole('grid').press('Control+z');
   await expect(page.getByRole('heading', { name: 'Proposal (0 of 256 edits)' })).toBeVisible();
+  expect(await focused(page)).not.toBe('BODY');
+});
+
+test('the tensor table opens a tensor by name and gives the reason for a locked one', async ({ page, controller }) => {
+  await openTile(page, controller, [64, 64]);
+  const table = page.getByRole('region', { name: 'Tensor table, scroll area' });
+  await expect(table.getByRole('row').filter({ hasText: 'blk.1.locked.weight' })).toContainText('Fixture lock.');
+  await table.getByRole('button', { name: 'blk.0.b.weight' }).press('Enter');
+  await expect(page.getByRole('heading', { name: /^2\. Values/ })).toContainText('blk.0.b.weight');
   expect(await focused(page)).not.toBe('BODY');
 });
 
