@@ -154,4 +154,18 @@ fn findings_record_and_replay_mock_circuit_without_rewriting_history() {
     assert_eq!(tool(&t, "get_finding", json!({"id":original_id})), original);
     let list = tool(&t, "list_findings", json!({}));
     assert_eq!(list["findings"].as_array().unwrap().len(), 3);
+
+    // Each page names the cursor of the older one, over REST and MCP.
+    let first = tool(&t, "list_findings", json!({"limit":2}));
+    assert_eq!(
+        first["findings"],
+        json!(list["findings"].as_array().unwrap()[..2])
+    );
+    let cursor = first["next_cursor"].as_str().unwrap();
+    let older = tool(&t, "list_findings", json!({"limit":2,"cursor":cursor}));
+    assert_eq!(older["findings"], json!([list["findings"][2]]));
+    assert!(older.get("next_cursor").is_none(), "{older}");
+    let rest = t.json("GET", &format!("/api/findings?cursor={cursor}"), None, 200);
+    assert_eq!(rest, older["findings"]);
+    t.json("GET", "/api/findings?limit=201", None, 400);
 }
