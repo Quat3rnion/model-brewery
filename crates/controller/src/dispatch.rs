@@ -1170,6 +1170,13 @@ async fn drive(
     let mut staged = None;
     let cadence = dispatch.poll.max(Duration::from_millis(250));
     let mut next_sample = Instant::now();
+    // Each status call is a dispatcher process, and an SSH handshake for a
+    // remote worker. Ask an established job less often.
+    let slowest = dispatch
+        .poll
+        .saturating_mul(5)
+        .min(dispatch.poll.max(Duration::from_secs(10)));
+    let mut interval = dispatch.poll;
     loop {
         let current = app
             .with_store(|store| store.job(&job.id))?
@@ -1229,6 +1236,7 @@ async fn drive(
         };
         let launching = launch && op == action;
         launch = false;
+        let previous = std::mem::replace(&mut interval, dispatch.poll);
         match reply {
             Err(err) => {
                 if launching && let Some(refusal) = err.downcast_ref::<LaunchError>() {
@@ -1328,6 +1336,9 @@ async fn drive(
                         return Ok(());
                     }
                     Running => {
+                        if established && !cancelling {
+                            interval = previous.saturating_mul(2).min(slowest);
+                        }
                         established = true;
                         if !cancelling && Instant::now() >= next_sample {
                             record_sample(app, &job, Some(&reply.progress), reply.progress_detail)?;
@@ -1401,7 +1412,15 @@ async fn drive(
                 }
             }
         }
-        sleep(dispatch.poll).await;
+        if interval > dispatch.poll {
+            // A cancel request must not wait out the backoff.
+            tokio::select! {
+                () = sleep(interval) => {},
+                result = wait_for_cancel(app, &job.id, dispatch.poll) => result?,
+            }
+        } else {
+            sleep(dispatch.poll).await;
+        }
     }
 }
 

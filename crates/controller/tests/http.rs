@@ -886,6 +886,31 @@ fn malformed_benchmark_allowlists_prevent_controller_startup() {
 }
 
 #[test]
+fn status_polls_of_a_running_job_back_off_and_a_cancel_stays_prompt() {
+    let mut app = Fixture::new();
+    app.launch_with(&[("BREWERY_POLL_MS", "200".into())]);
+    app.touch("hold");
+    let source = app.register("alpha", "gguf", "/registered/source.gguf");
+    let job = app.enqueue(json!({"kind":"inspect","host":"alpha","input_ids":[source]}));
+    let calls = || {
+        fs::read_to_string(app.path(&format!("{job}.status-calls")))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    wait_for(|| (calls() >= 3).then_some(()));
+    let before = calls();
+    sleep(Duration::from_secs(3));
+    // One call per second at most; without backoff there are about ten.
+    let during = calls() - before;
+    assert!((1..=4).contains(&during), "{during} status calls in 3 s");
+    let started = Instant::now();
+    app.cancel(&job);
+    app.await_job(&job, |job| job["state"] == "cancelled");
+    assert!(started.elapsed() < Duration::from_millis(900), "{:?}", started.elapsed());
+}
+
+#[test]
 fn in_flight_staging_progress_is_advisory_and_cancellable() {
     let mut app = Fixture::new();
     app.launch();

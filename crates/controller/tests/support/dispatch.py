@@ -218,6 +218,8 @@ if action == "trace-read":
                          "role": "l_out", "start": 0, "end": 1}
         out({"status": "ok", "data": {"rows": [{"data_base64": "AACAPw=="}]}})
 elif action == "status":
+    with (root / f"{job_id}.status-calls").open("a") as calls:
+        print(time.time(), file=calls)
     sampling = root / f"{job_id}.sampling"
     if sampling.exists() and prior and prior["state"] == "queued":
         polls = root / f"{job_id}.polls"
