@@ -14,6 +14,8 @@ const TILE: usize = 1 << 16;
 const MAX_TENSORS_SHOWN: usize = 8;
 const MAX_SPECTRA: usize = 3;
 const RELATIVE_DELTA_LIMIT: f64 = 0.20;
+// Below this share of the delta energy, the measured spectra cannot name a kind.
+const MIN_COVERAGE: f64 = 0.9;
 
 pub fn lineage(
     target: Input<'_>,
@@ -146,7 +148,7 @@ pub fn lineage(
     for (i, (id, mut base, pair)) in sources.into_iter().enumerate() {
         let relative = relative_delta(pair.energy, target_energy);
         let close = relative < RELATIVE_DELTA_LIMIT && pair.energy > 0.;
-        let (mut evidence, rank_one_energy, low_rank_energy) = pair.evidence(
+        let (mut evidence, rank_one_energy, low_rank_energy, coverage) = pair.evidence(
             &mut target,
             &mut base,
             total_count,
@@ -164,12 +166,17 @@ pub fn lineage(
             && pair.zero_count as f64 >= 0.98 * pair.changed as f64
         {
             Some("pruning")
-        } else if rank_one_energy >= 0.98 {
+        } else if coverage >= MIN_COVERAGE && rank_one_energy >= 0.98 {
             Some("rank_one_edit")
-        } else if low_rank_energy >= 0.95 {
+        } else if coverage >= MIN_COVERAGE && low_rank_energy >= 0.95 {
             Some("low_rank_edit")
         } else if pair.changed as f64 / total_count as f64 <= 0.001 {
             Some("sparse_edit")
+        } else if coverage == 0.
+            || (coverage < MIN_COVERAGE && (rank_one_energy >= 0.98 || low_rank_energy >= 0.95))
+        {
+            // The unmeasured part decides between an edit and a fine-tune.
+            Some("unclassified")
         } else {
             Some("fine_tune")
         };
@@ -392,7 +399,8 @@ impl Pair {
         relative: f64,
         close: bool,
         check: &mut impl FnMut() -> Result<()>,
-    ) -> Result<(Value, f64, f64)> {
+    ) -> Result<(Value, f64, f64, f64)> {
+        let mut measured = 0.;
         let mut rank_one = 0.;
         let mut low_rank = 0.;
         let mut rows = Vec::new();
@@ -407,6 +415,7 @@ impl Pair {
                 && let Some(spectrum) = &spectrum
                 && spectrum.stable_rank > 0.
             {
+                measured += row.energy;
                 rank_one += row.energy / spectrum.stable_rank;
                 // Use fewer than half the possible singular modes; small or
                 // narrow matrices are not automatically "low-rank".
@@ -425,26 +434,30 @@ impl Pair {
                 "delta_spectrum":spectrum,
             }));
         }
-        let rank_one = if self.energy > 0. {
-            (rank_one / self.energy).min(1.)
-        } else {
-            0.
+        let fraction = |part: f64, whole: f64| {
+            if whole > 0. {
+                (part / whole).min(1.)
+            } else {
+                0.
+            }
         };
-        let low_rank = if self.energy > 0. {
-            (low_rank / self.energy).min(1.)
-        } else {
-            0.
-        };
+        // Fractions describe the measured tensors; coverage says how much of
+        // the delta those are.
+        let coverage = fraction(measured, self.energy);
+        let rank_one = fraction(rank_one, measured);
+        let low_rank = fraction(low_rank, measured);
         Ok((
             json!({
                 "checked_count":total_count, "changed_count":self.changed,
                 "changed_fraction":self.changed as f64 / total_count as f64,
                 "changed_tensors":self.changed_tensors, "relative_delta":relative,
                 "changed_to_zero_fraction":if self.changed > 0 {self.zero_count as f64 / self.changed as f64} else {0.},
-                "rank_one_energy_fraction":rank_one, "low_rank_energy_fraction":low_rank, "tensors":rows,
+                "rank_one_energy_fraction":rank_one, "low_rank_energy_fraction":low_rank,
+                "rank_energy_coverage":coverage, "tensors":rows,
             }),
             rank_one,
             low_rank,
+            coverage,
         ))
     }
 }

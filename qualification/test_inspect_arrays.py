@@ -166,7 +166,7 @@ class _Plain:
 
 class InspectWeights(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(dir="/arboretum", prefix="inspect-arrays-")
+        tmp = tempfile.TemporaryDirectory(prefix="inspect-arrays-")
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
 
@@ -358,6 +358,24 @@ class InspectWeights(unittest.TestCase):
         write_pt_raw(path, pickle.dumps(_Plain(), protocol=2), {})
         with self.assertRaisesRegex(ValueError, "unsupported pickle opcode"):
             inspect_arrays.inspect_weights(path)
+
+    def test_build_is_refused_outside_a_safe_container(self):
+        path = self.root / "build.pt"
+        for pickled in (
+            b"\x80\x02}}b.",                        # BUILD on a plain dict
+            b"\x80\x02cos\nsystem\n}b.",             # BUILD on a global
+            b"\x80\x02ccollections\nOrderedDict\n)R]b.",  # state is not a dict
+        ):
+            with self.subTest(pickled):
+                write_pt_raw(path, pickled, {})
+                with self.assertRaisesRegex(ValueError, "pickle BUILD"):
+                    inspect_arrays.inspect_weights(path)
+
+    def test_suffix_is_matched_without_case(self):
+        path = self.root / "UPPER.NPY"
+        with path.open("wb") as stream:
+            np.save(stream, np.zeros(2, dtype=np.float32))
+        self.assertEqual(inspect_arrays.inspect_weights(path)[0]["name"], "UPPER")
 
     def test_pickle_globals_are_never_imported(self):
         mod = types.ModuleType("no_such_module_xyz")

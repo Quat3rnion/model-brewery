@@ -10,8 +10,13 @@ from pathlib import Path
 
 root = Path(__file__).parent
 if sys.argv[1] == "hf-token":
-    assert json.load(sys.stdin) == {"action": "slot"}
-    print(json.dumps("a" * 64))
+    if json.load(sys.stdin)["action"] == "slot":
+        print(json.dumps("a" * 64))
+        sys.exit(0)
+    (root / "token-started").touch()
+    while (root / "token-hold").exists():
+        time.sleep(.01)
+    print("true")
     sys.exit(0)
 if sys.argv[1] == "stat":
     if not (root / "model-stat-fixture").exists():
@@ -35,6 +40,8 @@ if sys.argv[1] == "stat":
     sys.exit(0)
 
 if sys.argv[1] == "qsa-probe":
+    while (root / "qsa-probe-delay").exists():
+        time.sleep(.01)
     with (root / "qsa-probe-calls").open("a") as f:
         print(sys.argv[2], file=f)
     if (root / "qsa-runtime-ready").exists():
@@ -262,6 +269,13 @@ else:
         out({k: v for k, v in prior.items() if k != "payload"})
         sys.exit(0)
     envelope = json.load(sys.stdin)
+    refused = root / "refuse-start"
+    if refused.exists() and envelope["kind"] == refused.read_text():
+        print(json.dumps({"error": "STRATA inputs are not supported"}))
+        sys.exit(2)
+    if (root / "lost-launch").exists():
+        print("test transport failure", file=sys.stderr)
+        sys.exit(1)
     if (root / "failstart").exists():
         (root / "failstart").unlink()
         print("test interrupted launch", file=sys.stderr)
@@ -293,8 +307,9 @@ else:
                           dict(layer=0, position=0, role="l_out", attribution=2, patched_delta=2),
                       ],
                       top_k=options["top_k"], sample_lower=options.get("sample_lower", 0),
-                      pearson_r=-1 if (root / "circuit-wrong-correlation").exists() else 1,
-                      spearman_rho=1,
+                      # Two measured pairs give no correlation; claiming one is wrong.
+                      pearson_r=1 if (root / "circuit-wrong-correlation").exists() else None,
+                      spearman_rho=None,
                       executable_sha256="a" * 64, manifest_sha256="a" * 64)
     if envelope["kind"] == "trace" and (root / "crosscoder-trace").exists():
         model = envelope["inputs"][0]
@@ -542,8 +557,7 @@ else:
             expected = {"source_sha256": source_sha, "proposal_sha256": "b" * 64}
             if packed:
                 expected["packed"] = True
-            if packed or source_format in ("safetensors", "hf"):
-                result["proposal_sha256"] = ("d" if (root / "wrong-approved-weight-digest").exists() else "b") * 64
+            result["proposal_sha256"] = ("d" if (root / "wrong-approved-weight-digest").exists() else "b") * 64
             assert options == expected
             assert envelope["inputs"][1]["kind"] == "weight-edit-proposal"
             verified = not (root / "bad-weight-verify").exists()
@@ -567,7 +581,8 @@ else:
     if (action == "start" and envelope["kind"] in {"inspect", "plan", "convert", "verify", "runtime"}
             and (root / "conversion-fixture").exists()):
         kind = envelope["kind"]
-        result.update(kind=kind, source_sha256="a" * 64)
+        source = ("f" if (root / f"changed-source-{kind}").exists() else "a") * 64
+        result.update(kind=kind, source_sha256=source)
         if kind == "runtime":
             gate = envelope["options"]
             ratio = 24.0 if (root / "quality-collapse").exists() else 1.2
@@ -661,8 +676,11 @@ else:
                 if (root / "bad-strata-path").exists():
                     result["artifact"]["path"] = result["artifact"]["path"].replace(
                         "converted.strata", "converted")
-            elif kind == "verify":
+            if kind != "verify":
+                result["inputs"] = [dict(envelope["inputs"][0], bytes=17, sha256=source)]
+            else:
                 result["inputs"] = list(envelope["inputs"])
+                result["inputs"][0] = dict(result["inputs"][0], bytes=17, sha256=source)
                 result["inputs"][1].update(bytes=22636199936, sha256="b" * 64)
                 sections = [{"id": sid, "offset": 16384 * (sid + 1), "bytes": 16384,
                              "sha256": "b" * 64} for sid in range(6)]

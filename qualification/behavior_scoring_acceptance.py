@@ -15,6 +15,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 from weight_space_acceptance import ARB, ASSETS, HF, PINS, REPO, RUNNER, SAFE, SNAPSHOT_PIN
 from weight_space_acceptance import require, save, setup, sha
+from acceptance_common import check_manifest
 
 
 def exercise(base, run, pins, runner, job_timeout):
@@ -136,7 +137,7 @@ def main():
     require(all(sha(path) == pin for path, pin in PINS.items() if path != RUNNER), "input pin mismatch")
     manifest = "".join(f"{sha(HF / name)}  {name}\n" for name in sorted((*ASSETS, SAFE.name)))
     require(hashlib.sha256(manifest.encode()).hexdigest() == SNAPSHOT_PIN, "HF snapshot pin mismatch")
-    subprocess.run(["sha256sum", "-c", ARB / "pins/lanternfish-0ea30b3.libs.sha256"], check=True)
+    check_manifest(ARB / "pins/lanternfish-0ea30b3.libs.sha256")
     with tempfile.TemporaryDirectory(prefix="isolated-", dir=args.root) as tmp:
         run = Path(tmp)
         env = setup(args, run)

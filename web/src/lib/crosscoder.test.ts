@@ -6,6 +6,7 @@ import {
   filterFeatures,
   isCrosscoderId,
   parseCrosscoder,
+  MAX_POINTS,
   scatterPoints,
   weightsUrl,
   type CrosscoderFeature,
@@ -138,6 +139,14 @@ describe('parseCrosscoder optional fields', () => {
 });
 
 describe('scatterPoints', () => {
+  it('limits the points and keeps the rarer classes', () => {
+    const many = Array.from({ length: 50_000 }, (_, i) => feat(i, i % 1000 === 0 ? 'changed' : 'shared', 1, 1, 0.5));
+    const s = scatterPoints(many);
+    expect(s.points.length).toBe(MAX_POINTS);
+    expect(s.total).toBe(50_000);
+    expect(s.points.filter((p) => p.cls === 'changed')).toHaveLength(50);
+    expect(new Set(s.points.map((p) => p.feature)).size).toBe(MAX_POINTS);
+  });
   it('plots the stored child share against cosine and omits null values', () => {
     const s = scatterPoints(features);
     expect(s.omitted).toBe(2);
@@ -145,5 +154,16 @@ describe('scatterPoints', () => {
     const p3 = s.points.find((p) => p.feature === 3)!;
     expect(p3.x).toBe(0.5);
     expect(p3.y).toBe(0.99);
+  });
+});
+
+describe('class limits and rows', () => {
+  it('reads the limits and the row counts of the report', () => {
+    const r = parseCrosscoder(report({ unique_norm_ratio: 0.1, changed_cosine_below: 0.995, training: { train_rows: 300, heldout_rows: 40 } }));
+    expect(r.ok && r.value).toMatchObject({ unique_norm_ratio: 0.1, changed_cosine_below: 0.995, rows: { train: 300, heldout: 40 } });
+  });
+  it('does not fill in values that the report does not have', () => {
+    const r = parseCrosscoder(report());
+    expect(r.ok && [r.value.unique_norm_ratio, r.value.changed_cosine_below, r.value.rows]).toEqual([undefined, undefined, undefined]);
   });
 });

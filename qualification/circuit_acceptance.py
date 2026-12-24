@@ -10,6 +10,7 @@ import tempfile
 from urllib.request import Request, urlopen
 
 from sensitivity_acceptance import ARB, MODEL, MODEL_SHA, require, save, sha, wait
+from acceptance_common import check_manifest, new_evidence, stop
 
 
 MANIFEST_SHA = "a6b0816755e6030d22fdce0a140911a3e0d64b407bac6043289a5f090ae85eb6"
@@ -114,8 +115,7 @@ def run(args, directory):
                 "measured_sites": [{"rank": rank, **site} for rank, site in measured],
                 "qualification": receipt["qualification"]}
     finally:
-        controller.terminate()
-        controller.wait(timeout=10)
+        stop(controller, 10)
 
 
 def main():
@@ -124,9 +124,9 @@ def main():
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--scratch", type=Path, default=ARB / "xa-scratch/x5")
     args = parser.parse_args()
-    args.evidence.mkdir(parents=True, exist_ok=True)
+    new_evidence(args.evidence)
     require(sha(MODEL) == MODEL_SHA and sha(args.pin / "SHA256SUMS") == MANIFEST_SHA, "Input pin mismatch")
-    subprocess.run(["sha256sum", "--check", "--quiet", "SHA256SUMS"], cwd=args.pin, check=True)
+    check_manifest(args.pin / "SHA256SUMS", MANIFEST_SHA)
     args.scratch.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="x5-", dir=args.scratch.resolve()) as directory:
         report = run(args, Path(directory))

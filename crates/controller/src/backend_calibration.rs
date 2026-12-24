@@ -20,7 +20,7 @@ use std::{
 };
 
 const MAX_BYTES: usize = 256 << 10;
-const MAX_FILES: usize = 128;
+const MAX_BATCHES: usize = 128;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -108,9 +108,8 @@ pub async fn register(
     }
     .validate()
     .map_err(ApiError::bad)?;
-    if store
-        .models()
-        .map_err(ApiError::storage)?
+    let models = store.models().map_err(ApiError::storage)?;
+    if models
         .iter()
         .any(|m| m.host == backend_hf::ID && m.path == model.path)
     {
@@ -119,17 +118,24 @@ pub async fn register(
             "this calibration batch is already registered".into(),
         ));
     }
-    if !publish(root, &path, &bytes).map_err(ApiError::storage)? {
+    // The limit counts registered batches. A removed batch frees its place.
+    if models
+        .iter()
+        .filter(|model| is_managed(Some(root), model))
+        .count()
+        >= MAX_BATCHES
+    {
         return Err(ApiError(
             StatusCode::CONFLICT,
             "backend calibration storage limit reached".into(),
         ));
     }
+    publish(root, &path, &bytes).map_err(ApiError::storage)?;
     store.add_model(&model, None).map_err(ApiError::storage)?;
     Ok((StatusCode::CREATED, Json(model)))
 }
 
-fn publish(root: &Path, path: &Path, bytes: &[u8]) -> Result<bool, crate::Error> {
+fn publish(root: &Path, path: &Path, bytes: &[u8]) -> Result<(), crate::Error> {
     brewery_worker::operational::private_root(root)?;
     match OpenOptions::new()
         .read(true)
@@ -151,13 +157,10 @@ fn publish(root: &Path, path: &Path, bytes: &[u8]) -> Result<bool, crate::Error>
             {
                 return Err("existing calibration object is not the verified upload".into());
             }
-            return Ok(true);
+            return Ok(());
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err.into()),
-    }
-    if fs::read_dir(root)?.take(MAX_FILES).count() >= MAX_FILES {
-        return Ok(false);
     }
     let staged: PathBuf = root.join(format!(".{}", uuid::Uuid::new_v4()));
     let mut file = OpenOptions::new()
@@ -177,5 +180,5 @@ fn publish(root: &Path, path: &Path, bytes: &[u8]) -> Result<bool, crate::Error>
         let _ = fs::remove_file(&staged);
     }
     result?;
-    Ok(true)
+    Ok(())
 }

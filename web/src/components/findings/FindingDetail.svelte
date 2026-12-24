@@ -10,12 +10,27 @@
     apiHref,
     compareRows,
     findingHref,
+    newestVersion,
+    replaysOf,
     viewHref,
     type Finding,
+    type FindingSummary,
   } from '../../lib/findings';
   import Badge from '../Badge.svelte';
 
-  let { id, finding, error }: { id: string; finding: Finding | null; error: string | null } = $props();
+  let { id, finding, error, ended, related, pollSeconds }: {
+    id: string;
+    finding: Finding | null;
+    error: string | null;
+    /** The experiments ended while the page was open. */
+    ended: boolean;
+    /** Findings from the newest one down to this one. Not complete when the list could not be read that far. */
+    related: { rows: FindingSummary[]; complete: boolean } | null;
+    pollSeconds: number;
+  } = $props();
+  const newer = $derived(related ? newestVersion(related.rows, id) : null);
+  const replays = $derived(related ? replaysOf(related.rows, id) : []);
+  const outcome = (f: FindingSummary) => (f.verdict ? VERDICT_INFO[f.verdict.status].label : f.state === 'ready' ? 'No verdict' : STATE_INFO[f.state].label);
 
   const models = $derived(brewery.state?.models ?? []);
   const modelName = (mid: string) => {
@@ -35,10 +50,21 @@
 
 {#if error}
   <p class="note bad small" role="alert">Could not read finding <span class="mono break">{id}</span>: {error}</p>
-{:else if !finding}
-  <p class="muted small" role="status">Reading the finding…</p>
+{/if}
+{#if !finding}
+  {#if !error}<p class="muted small" role="status">Reading the finding…</p>{/if}
 {:else}
   {@const f = finding}
+  {#if newer}
+    <p class="note warn small">A newer version of this finding exists: <a href={findingHref(newer.id)}>version {newer.version}</a> ({outcome(newer)}). This page shows version {f.version}.</p>
+  {/if}
+  {#if replays.length}
+    <p class="note info small">
+      {replays.length === 1 ? 'A replay of this version exists' : `${replays.length} replays of this version exist`}:
+      {#each replays as r, i (r.id)}{i ? ', ' : ''}<a href={findingHref(r.id)}>version {r.version}</a> on {modelName(r.model.id)} ({outcome(r)}){/each}.
+    </p>
+  {/if}
+  {#if related && !related.complete}<p class="xs muted">This page could not check all newer findings. See the <a href="#/findings">list</a>.</p>{/if}
   <section class="panel" aria-labelledby="fd-sum-h">
     <header>
       <h2 id="fd-sum-h">Version <span class="num">{f.version}</span></h2>
@@ -50,9 +76,11 @@
     <div class="body stack">
       {#if f.state === 'failed'}
         <p class="note bad small" role="alert">The finding failed{f.error ? `: ${f.error}` : '. The controller did not report a reason.'}</p>
-      {:else if f.state === 'running'}
-        <p class="note info small" role="status">The experiments are running. Reload the page to see new evidence.</p>
       {/if}
+      <div role="status">
+        {#if f.state === 'running'}<p class="note info small">The experiments are running. This page updates every {pollSeconds} seconds.</p>
+        {:else if ended}<p class="note info small">The experiments ended. The page shows the new evidence.</p>{/if}
+      </div>
       <dl class="kv small">
         <dt>Finding ID</dt><dd class="mono break">{f.id}</dd>
         <dt>Model</dt><dd class="break">{modelName(f.model.id)} <span class="mono xs muted" title={f.model.sha256}>{shortHash(f.model.sha256)}</span></dd>
@@ -112,7 +140,7 @@
                 <div class="row between">
                   <h3 class="mono"><span class="sr-only">Experiment {i + 1}: </span>{e.spec.kind}</h3>
                   <div class="row">
-                    {#if view}<a class="btn" href={view}>Open {e.artifact.id}</a>{:else}<span class="xs muted">No view for {e.artifact.id}</span>{/if}
+                    {#if view}<a class="btn" href={view}>Open artifact<span class="sr-only"> {e.artifact.id}</span></a>{:else}<span class="xs muted">No view for this artifact</span>{/if}
                     {#if json}<a class="small" href={json}>JSON<span class="sr-only"> for {e.artifact.id}</span></a>{/if}
                   </div>
                 </div>

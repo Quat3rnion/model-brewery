@@ -162,7 +162,7 @@ fn managed_settings_persist_and_gate_job_admission() {
     assert_eq!(
         alpha["readiness"]["benchmark"]["reason"],
         json!({
-            "text":"Add a benchmark target in Settings > Hosts > alpha > Evaluation.",
+            "text":"Add a benchmark target in Settings > Evaluation configuration for alpha.",
             "fix_anchor":"#/settings/evaluation?host=alpha"
         })
     );

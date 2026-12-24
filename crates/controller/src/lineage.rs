@@ -25,6 +25,8 @@ use tokio::sync::Semaphore;
 // Do not queue an unbounded amount of I/O on the controller.
 static SLOT: Semaphore = Semaphore::const_new(1);
 const DEADLINE: Duration = Duration::from_secs(90);
+// A read hashes each file and then decodes it. Allow this slow a rate on top.
+const MIN_BYTES_PER_SECOND: u64 = 50 << 20;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,11 +66,16 @@ async fn read(
     })?;
     let stopped = Arc::new(AtomicBool::new(false));
     let _cancel = CancelOnDrop(Arc::clone(&stopped));
-    let deadline = Instant::now() + DEADLINE;
+    let started = Instant::now();
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let (target, candidates) = collect(&app, &id, &ids)?;
         let inputs = candidates.iter().map(input).collect::<Vec<_>>();
+        let bytes = std::iter::once(&target)
+            .chain(&candidates)
+            .map(|model| weight_bytes(FsPath::new(&model.path)))
+            .sum();
+        let deadline = started + time_budget(bytes);
         lineage(input(&target), &inputs, || {
             if stopped.load(Ordering::Relaxed) || Instant::now() >= deadline {
                 Err(std::io::Error::other("Lineage read exceeded its time budget").into())
@@ -81,6 +88,28 @@ async fn read(
     .await
     .map_err(ApiError::storage)??;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response())
+}
+
+fn time_budget(bytes: u64) -> Duration {
+    DEADLINE + Duration::from_secs(bytes / MIN_BYTES_PER_SECOND)
+}
+
+/// Size of a weight file, or of the shards of a directory. The read itself
+/// enforces the checkpoint limit and reports unreadable files.
+fn weight_bytes(path: &FsPath) -> u64 {
+    let size = |path: &FsPath| std::fs::metadata(path).map_or(0, |m| m.len());
+    match std::fs::read_dir(path) {
+        Ok(entries) => entries
+            .take(4096)
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "safetensors"))
+            .map(|p| size(&p))
+            .sum::<u64>(),
+        Err(_) => size(path),
+    }
+    // A checkpoint above 8 GiB is refused, so it needs no more time.
+    .min(8 << 30)
 }
 
 fn input(model: &Model) -> Input<'_> {
@@ -157,5 +186,22 @@ struct CancelOnDrop(Arc<AtomicBool>);
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_time_budget_grows_with_the_checkpoint_bytes() {
+        assert_eq!(time_budget(0), Duration::from_secs(90));
+        // Four 8 GiB checkpoints at 100 MiB/s take over five minutes.
+        assert!(time_budget(4 * (8 << 30)) > Duration::from_secs(600));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.safetensors"), [0; 10]).unwrap();
+        std::fs::write(dir.path().join("config.json"), [0; 3]).unwrap();
+        assert_eq!(weight_bytes(dir.path()), 10);
+        assert_eq!(weight_bytes(&dir.path().join("config.json")), 3);
     }
 }

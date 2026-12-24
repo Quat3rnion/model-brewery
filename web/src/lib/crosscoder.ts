@@ -53,6 +53,12 @@ export interface CrosscoderReport {
   pairs?: CrosscoderPair[];
   weights_sha256?: string;
   weights_bytes?: number;
+  /** A side with this share of the decoder norm or less does not use the feature. */
+  unique_norm_ratio?: number;
+  /** A shared feature with a decoder cosine below this value is Changed. */
+  changed_cosine_below?: number;
+  /** Activation rows that the trainer reports for each split. */
+  rows?: { train: number; heldout: number };
 }
 
 const ID_RE = /^[0-9a-f]{64}$/;
@@ -118,6 +124,7 @@ export function parseCrosscoder(raw: unknown): Parsed<CrosscoderReport> {
     if (!p) return { ok: false, error: 'The crosscoder report has a feature that is not valid.' };
     features.push(p);
   }
+  const training = rec(r.training);
   const opt = <T>(v: unknown, ok: (v: unknown) => boolean) => (ok(v) ? (v as T) : undefined);
   return {
     ok: true,
@@ -137,6 +144,9 @@ export function parseCrosscoder(raw: unknown): Parsed<CrosscoderReport> {
       pairs: Array.isArray(r.pairs) && r.pairs.every(isPair) ? (r.pairs as CrosscoderPair[]) : undefined,
       weights_sha256: opt<string>(r.weights_sha256, (v) => typeof v === 'string'),
       weights_bytes: opt<number>(r.weights_bytes, num),
+      unique_norm_ratio: opt<number>(r.unique_norm_ratio, num),
+      changed_cosine_below: opt<number>(r.changed_cosine_below, num),
+      rows: num(training?.train_rows) && num(training.heldout_rows) ? { train: training.train_rows, heldout: training.heldout_rows } : undefined,
     },
   };
 }
@@ -171,6 +181,11 @@ export function filterFeatures(features: readonly CrosscoderFeature[], cls: Feat
   return rows.sort((a, b) => by[sort](a, b) || a.feature - b.feature);
 }
 
+function sample<T>(rows: readonly T[], n: number): T[] {
+  if (rows.length <= n) return [...rows];
+  return Array.from({ length: Math.max(0, n) }, (_, i) => rows[Math.floor((i * rows.length) / n)]);
+}
+
 export interface ScatterPoint {
   feature: number;
   cls: FeatureClass;
@@ -178,13 +193,20 @@ export interface ScatterPoint {
   x: number;
   y: number;
 }
-/** Points for features with both a child share and a cosine. */
-export function scatterPoints(features: readonly CrosscoderFeature[]): { points: ScatterPoint[]; omitted: number } {
+export const MAX_POINTS = 5_000;
+/**
+ * Points for features with both a child share and a cosine, at most `max`.
+ * Classes other than Shared keep their points first. The rest is an even sample.
+ */
+export function scatterPoints(features: readonly CrosscoderFeature[], max = MAX_POINTS): { points: ScatterPoint[]; omitted: number; total: number } {
   const points: ScatterPoint[] = [];
   let omitted = 0;
   for (const f of features) {
     if (f.child_norm_ratio === null || f.decoder_cosine === null) omitted++;
     else points.push({ feature: f.feature, cls: f.classification, x: f.child_norm_ratio, y: f.decoder_cosine });
   }
-  return { points, omitted };
+  const total = points.length;
+  if (total <= max) return { points, omitted, total };
+  const rare = sample(points.filter((p) => p.cls !== 'shared'), max);
+  return { points: [...rare, ...sample(points.filter((p) => p.cls === 'shared'), max - rare.length)], omitted, total };
 }

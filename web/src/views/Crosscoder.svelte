@@ -19,6 +19,7 @@
     type FeatureClass,
   } from '../lib/crosscoder';
   import Badge from '../components/Badge.svelte';
+  import Confirm from '../components/Confirm.svelte';
   import FeatureScatter from '../components/crosscoder/FeatureScatter.svelte';
   import FeatureTable from '../components/crosscoder/FeatureTable.svelte';
 
@@ -26,9 +27,17 @@
   const rev = $derived(hashParam(route.hash, 'rev'));
   const valid = $derived(isCrosscoderId(id));
 
-  let report = $state<CrosscoderReport | null>(null);
+  let report = $state.raw<CrosscoderReport | null>(null);
   let error = $state<string | null>(null);
   let loading = $state(false);
+  /** ID of the report that the operator removed here. */
+  let removedId = $state<string | null>(null);
+  let removedElement: HTMLElement | undefined = $state();
+  async function remove() {
+    const target = id;
+    await api.removeCrosscoder(target);
+    removedId = target;
+  }
   $effect(() => {
     const target = id;
     report = null;
@@ -54,7 +63,7 @@
   });
 
   const counts = $derived(report ? classCounts(report.features) : null);
-  const scatter = $derived(report ? scatterPoints(report.features) : { points: [], omitted: 0 });
+  const scatter = $derived(report ? scatterPoints(report.features) : { points: [], omitted: 0, total: 0 });
   const pairs = $derived(pairSplit(report?.pairs));
   const backRev = $derived(rev ?? report?.child.id ?? null);
   const models = $derived(brewery.state?.models ?? []);
@@ -70,9 +79,9 @@
     { key: 'dead_features', label: 'Dead features', hint: 'Never active on this side.', show: (v) => String(v) },
   ];
   const TABLES: { cls: FeatureClass; caption: string; text: string; sort: 'strength' | 'cosine' }[] = [
-    { cls: 'parent_unique', caption: 'Features unique to the parent', text: 'Near-zero child decoder norm. The child lost these directions.', sort: 'strength' },
-    { cls: 'child_unique', caption: 'Features unique to the child', text: 'Near-zero parent decoder norm. The child gained these directions.', sort: 'strength' },
-    { cls: 'changed', caption: 'Shared features that changed', text: 'Both decoder norms are not near zero, but the decoder directions differ. Lowest cosine is first.', sort: 'cosine' },
+    { cls: 'parent_unique', caption: 'Features unique to the parent', text: 'The child holds little or none of the decoder norm. The dictionary uses these features for the parent.', sort: 'strength' },
+    { cls: 'child_unique', caption: 'Features unique to the child', text: 'The parent holds little or none of the decoder norm. The dictionary uses these features for the child.', sort: 'strength' },
+    { cls: 'changed', caption: 'Shared features that changed', text: 'Both sides use these features, but the decoder cosine is below the limit. A cosine near the limit is a small difference. Lowest cosine is first.', sort: 'cosine' },
   ];
 </script>
 
@@ -80,11 +89,13 @@
   <div class="head">
     {#if backRev}<a class="small" href="#/edits?rev={encodeURIComponent(backRev)}">← Back to the revision</a>{:else}<a class="small" href="#/edits">← Edit sessions</a>{/if}
     <h1 tabindex="-1">Crosscoder diff</h1>
-    <p class="muted small">A crosscoder learns one sparse feature dictionary over the parent and child activations at one layer. Each feature has a decoder for each side. A feature with a near-zero decoder norm on one side is unique to the other side. A shared feature with a different decoder direction changed.</p>
+    <p class="muted small">A crosscoder learns one sparse feature dictionary over the parent and child activations at one layer. Each feature has a decoder for each side. The classes compare these decoders with fixed limits. They describe the dictionary. They do not prove that a feature caused a model change.</p>
   </div>
 
   {#if !valid}
     <p class="note bad small" role="alert">The report ID is not valid. Open a report from a revision in <a href="#/edits">Edits</a> with its 64-character hexadecimal ID.</p>
+  {:else if removedId === id}
+    <p class="note info small" role="status" tabindex="-1" bind:this={removedElement}>You removed crosscoder report <span class="mono">{id.slice(0, 12)}</span> and its weights. Findings keep the values that they recorded.</p>
   {:else if error}
     <p class="note bad small" role="alert">Could not read crosscoder report <span class="mono">{id.slice(0, 12)}</span>: {error}</p>
   {:else if loading || !report}
@@ -108,21 +119,28 @@
           {#if r.width !== undefined}<dt>Activation size</dt><dd class="num">{r.width}</dd>{/if}
           <dt>Dictionary</dt><dd>{[r.method, `${r.features.length} features`, r.k !== undefined ? `k = ${r.k}` : ''].filter(Boolean).join(', ')}</dd>
           {#if pairs}<dt>Trace pairs</dt><dd class="num">{pairs.total} ({pairs.train} train, {pairs.heldout} held out)</dd>{/if}
+          {#if r.rows}<dt>Activation rows</dt><dd class="num">{r.rows.train.toLocaleString('en')} train, {r.rows.heldout.toLocaleString('en')} held out</dd>{/if}
           <dt>Qualification</dt><dd>Not release-qualified</dd>
         </dl>
         <div class="row">
-          <a class="btn" href={weightsUrl(r.id)} download="crosscoder-{r.id.slice(0, 12)}.safetensors">
+          <a class="btn download" href={weightsUrl(r.id)} download="crosscoder-{r.id.slice(0, 12)}.safetensors">
             Download crosscoder weights<span class="muted"> (SafeTensors{r.weights_bytes !== undefined ? `, ${formatBytes(r.weights_bytes)}` : ''})</span>
           </a>
           {#if r.weights_sha256}<span class="xs muted">SHA-256 <span class="mono" title={r.weights_sha256}>{shortHash(r.weights_sha256)}</span></span>{/if}
+        </div>
+        <div>
+        <Confirm trigger="Remove report…" name="Confirm report removal" keep="Keep report" confirm="Remove report" busyLabel="Removing…" boxed action={remove} next={() => removedElement}>
+          Remove this report and its weight file? You cannot get them back. Findings keep the values that they recorded.
+        </Confirm>
         </div>
       </div>
     </section>
 
     <div class="grid-2 top">
       <section class="panel" aria-labelledby="xc-m-h">
-        <header><h2 id="xc-m-h">Reconstruction</h2></header>
-        <div class="body">
+        <header><h2 id="xc-m-h">Reconstruction</h2><span class="xs muted">Held-out rows</span></header>
+        <div class="body stack">
+          <p class="xs muted">The trainer reports these values for the held-out rows. The controller does not compute them again.</p>
           <div class="table-wrap">
             <table class="data num">
               <caption class="sr-only">Reconstruction metrics</caption>
@@ -143,7 +161,7 @@
 
       <section class="panel" aria-labelledby="xc-c-h">
         <header><h2 id="xc-c-h">Features</h2><span class="xs muted num">{r.features.length} total</span></header>
-        <div class="body">
+        <div class="body stack">
           <ul class="counts" aria-label="Features per class">
             {#each CLASSES as c (c)}
               <li>
@@ -152,6 +170,11 @@
               </li>
             {/each}
           </ul>
+          {#if r.unique_norm_ratio !== undefined && r.changed_cosine_below !== undefined}
+            <p class="xs muted">Unique: the other side has {pct(r.unique_norm_ratio)} or less of the decoder norm. Changed: the decoder cosine is below {r.changed_cosine_below}. Dead: never active in training, or no decoder norm. These limits are fixed.</p>
+          {:else}
+            <p class="xs muted">The report does not give the limits of these classes.</p>
+          {/if}
         </div>
       </section>
     </div>
@@ -162,6 +185,7 @@
         <p class="xs muted" id="xc-s-d">
           Child share is child / (parent + child) decoder norm. 0.5: equal norms. Near 0: near-zero child decoder norm. Near 1: near-zero parent decoder norm. Low cosine: the direction changed.
           {#if scatter.omitted}{scatter.omitted} features have no child share or cosine and are not plotted.{/if}
+          {#if scatter.points.length < scatter.total}The plot shows {scatter.points.length} of {scatter.total} features. The classes other than Shared come first. The tables have all features.{/if}
         </p>
         {#if scatter.points.length}
           <FeatureScatter
@@ -210,6 +234,14 @@
   .kv dd {
     margin: 0;
     min-width: 0;
+  }
+  .download {
+    max-width: 100%;
+    padding-block: 6px;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    gap: 0 var(--s-1);
+    white-space: normal;
   }
   .top {
     align-items: start;

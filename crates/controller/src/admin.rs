@@ -381,7 +381,10 @@ impl Admin {
         {
             let db = self.db.lock().map_err(|_| "admin storage unavailable")?;
             for host in hosts {
-                let policy = infra_policy::Policy::load(&db, &host.id)?;
+                // An unreadable policy excludes its host; it does not stop startup.
+                let Ok(policy) = infra_policy::Policy::load(&db, &host.id) else {
+                    continue;
+                };
                 if let Some(generation) = verified_editor(dispatcher, &host.id, &policy) {
                     let dispatcher = dispatcher.clone();
                     let id = host.id.clone();
@@ -454,24 +457,43 @@ impl Admin {
         let mut effective = Vec::new();
         for host in hosts {
             let mut host = host.clone();
-            let policy = app
-                .map(|app| {
-                    let policy = infra_policy::Policy::load(&db, &host.id)?;
-                    apply_editor(&mut host, &policy, &app.local_edit);
+            let policy = app.map(|app| {
+                let policy = infra_policy::Policy::load(&db, &host.id);
+                if let Ok(policy) = &policy {
+                    apply_editor(&mut host, policy, &app.local_edit);
                     if policy.weight_editor == Some(true) {
-                        advertise_remote(app, &mut host, &policy);
+                        advertise_remote(app, &mut host, policy);
                     }
-                    Ok::<_, Error>(policy)
-                })
-                .transpose()?;
-            if let Some(mut host) = self.legacy_host(&db, host)? {
-                if let Some(policy) = policy {
-                    policy.restrict(&mut host)?;
                 }
-                effective.push(host);
+                policy
+            });
+            match self.admit(&db, host.clone(), policy) {
+                Ok(admitted) => effective.extend(admitted),
+                Err(error) if crate::store::store_fatal(&*error) => return Err(error),
+                Err(error) => {
+                    host.exclude(error.to_string());
+                    effective.push(host);
+                }
             }
         }
         Ok(effective)
+    }
+
+    // A per-host error here excludes that host; it never stops the controller.
+    fn admit(
+        &self,
+        db: &Connection,
+        host: Host,
+        policy: Option<Result<infra_policy::Policy, Error>>,
+    ) -> Result<Option<Host>, Error> {
+        let policy = policy.transpose()?;
+        let Some(mut host) = self.legacy_host(db, host)? else {
+            return Ok(None);
+        };
+        if let Some(policy) = policy {
+            policy.restrict(&mut host)?;
+        }
+        Ok(Some(host))
     }
 
     async fn view(&self, app: &App) -> Result<Value, Error> {
@@ -513,7 +535,14 @@ impl Admin {
         let mut host_rows = Vec::new();
         let mut workers = Vec::new();
         for host in &hosts {
-            let host_policy = infra_policy::Policy::load(&db, &host.id)?;
+            let mut excluded = None;
+            let host_policy = infra_policy::Policy::load(&db, &host.id).or_else(|error| {
+                if crate::store::store_fatal(&*error) {
+                    return Err(error);
+                }
+                excluded = Some(error.to_string());
+                Ok(Default::default())
+            })?;
             let mut installed = host.clone();
             if let Some(lane) = app.local_edit.get(&host.id) {
                 lane.advertise(&mut installed);
@@ -524,9 +553,21 @@ impl Admin {
             if host_policy.weight_editor == Some(true) && remote_available {
                 advertise_remote(app, &mut configured, &host_policy);
             }
-            let mut effective = self.legacy_host(&db, configured.clone())?;
+            let mut effective = match self.admit(&db, configured.clone(), None) {
+                Ok(effective) => effective,
+                Err(error) if crate::store::store_fatal(&*error) => return Err(error),
+                Err(error) => {
+                    excluded = Some(error.to_string());
+                    Some(configured.clone())
+                }
+            };
             if let Some(effective) = &mut effective {
-                host_policy.restrict(effective)?;
+                if let Err(error) = host_policy.restrict(effective) {
+                    excluded = Some(error.to_string());
+                }
+                if let Some(reason) = &excluded {
+                    effective.exclude(reason.clone());
+                }
             }
             let mut editor = editor_view(
                 host,
@@ -587,10 +628,17 @@ impl Admin {
                 "resources":host_policy.resources,"resource_bounds":host.resource_bounds,
                 "effective_resources":effective.as_ref().unwrap_or(host).effective_resources(),
                 "allowed_jobs":effective.as_ref().map_or_else(Vec::new, infra_policy::job_kinds)}));
+            if let Some(reason) = &excluded {
+                host_rows.last_mut().expect("host row")["excluded_reason"] = json!(reason);
+            }
             let Some(entry) = self.catalog.workers.get(&host.id) else {
                 continue;
             };
-            let policy = policy(&db, host, entry)?;
+            let policy = match policy(&db, host, entry) {
+                Ok(policy) => policy,
+                Err(error) if crate::store::store_fatal(&*error) => return Err(error),
+                Err(_) => continue,
+            };
             let mut runtimes = Vec::new();
             for (id, runtime) in &entry.runtimes {
                 let available = self.runtime_helper.is_some() && runtime.sha256.is_some();
@@ -1070,12 +1118,15 @@ async fn apply(app: Arc<App>, action: Action) -> ApiResult<Json<Value>> {
         .ok_or(ApiError(StatusCode::NOT_FOUND, "Unknown catalog worker"))?;
     let host = app
         .hosts
+        .read()
+        .expect("host list lock")
         .iter()
         .find(|h| h.id == id)
+        .cloned()
         .ok_or(ApiError(StatusCode::NOT_FOUND, "Unknown catalog worker"))?;
     let mut p = {
         let db = admin.db.lock().map_err(ApiError::storage)?;
-        policy(&db, host, entry).map_err(ApiError::storage)?
+        policy(&db, &host, entry).map_err(ApiError::storage)?
     };
     match &action {
         Action::Enroll { .. } if p.status == Lifecycle::Unregistered => {

@@ -214,7 +214,7 @@ class ReleaseCheck(unittest.TestCase):
         return self.run_check("--artifacts", root, "--baseline-job-id", ident(500), *rows, *exports)
 
     def test_agreeing_development_manifest_and_export_do_not_prove_upstream_identity(self):
-        with tempfile.TemporaryDirectory(dir="/arboretum", prefix="release-source-") as d:
+        with tempfile.TemporaryDirectory(prefix="release-source-") as d:
             root = Path(d)
             rows, jobs = fixture(root)
             row = self.check_fixture(root, rows[:2], [jobs[0]])["paths"][0]
@@ -222,7 +222,7 @@ class ReleaseCheck(unittest.TestCase):
             self.assertEqual(row["upstream_source"]["status"], "invalid")
 
     def test_verify_rejects_contradictory_native_report_and_accepts_omission(self):
-        with tempfile.TemporaryDirectory(dir="/arboretum", prefix="release-check-verify-") as d:
+        with tempfile.TemporaryDirectory(prefix="release-check-verify-") as d:
             root = Path(d)
             rows, jobs = fixture(root)
             convert, verify = jobs[:2]
@@ -255,7 +255,7 @@ class ReleaseCheck(unittest.TestCase):
                              ["paths"][0]["verification"]["status"], "missing")
 
     def test_cuda_receipt_cross_checks_bounded_raw_capture_and_binary_hashes(self):
-        with tempfile.TemporaryDirectory(dir="/arboretum", prefix="release-check-cuda-") as d:
+        with tempfile.TemporaryDirectory(prefix="release-check-cuda-") as d:
             root = Path(d)
             _, jobs = fixture(root)
             j = jobs[8]  # sm_120/v2
@@ -320,7 +320,7 @@ class ReleaseCheck(unittest.TestCase):
             self.assertEqual(self.check_fixture(root, rows, [j])["paths"][4]["native_execution"]["status"], "missing")
 
     def test_six_paths_reuse_byte_identical_bundle_but_not_release_attestation(self):
-        with tempfile.TemporaryDirectory(dir="/arboretum", prefix="release-check-test-") as d:
+        with tempfile.TemporaryDirectory(prefix="release-check-test-") as d:
             root = Path(d)
             rows, jobs = fixture(root)
             out = self.check_fixture(root, rows, jobs)
@@ -335,7 +335,7 @@ class ReleaseCheck(unittest.TestCase):
             self.assertFalse(out["release_qualified"])
 
     def test_missing_index_and_wrong_baseline_hash_are_not_promoted(self):
-        with tempfile.TemporaryDirectory(dir="/arboretum", prefix="release-check-test-") as d:
+        with tempfile.TemporaryDirectory(prefix="release-check-test-") as d:
             root = Path(d)
             rows, jobs = fixture(root)
             (root / ident(1) / "model.safetensors.index.json").unlink()
@@ -351,7 +351,7 @@ class ReleaseCheck(unittest.TestCase):
             self.assertTrue(any("different baseline" in e.get("reason", "") for e in v2["evidence_errors"]), v2)
 
     def test_gain_above_two_points_and_changed_answer_ids(self):
-        with tempfile.TemporaryDirectory(dir="/arboretum", prefix="release-check-test-") as d:
+        with tempfile.TemporaryDirectory(prefix="release-check-test-") as d:
             root = Path(d)
             rows, jobs = fixture(root, baseline_correct=1250, deltas=(27, -27))
             out = self.check_fixture(root, rows, jobs)
@@ -366,7 +366,7 @@ class ReleaseCheck(unittest.TestCase):
                                 for e in out["bundles"][0]["evidence_errors"]))
 
     def test_remote_generation_needs_a_real_transfer_of_the_exact_tree(self):
-        with tempfile.TemporaryDirectory(dir="/arboretum", prefix="release-check-test-") as d:
+        with tempfile.TemporaryDirectory(prefix="release-check-test-") as d:
             root = Path(d)
             rows, jobs = fixture(root)
             generate = next(j for j in jobs if j["id"] == ident(600))

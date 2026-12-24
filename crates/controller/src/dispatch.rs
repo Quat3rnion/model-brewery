@@ -4,6 +4,7 @@ use crate::{
         Envelope, GGUF_QUALITY_READY, Host, INDEXED_GGUF_GENERATE, INDEXED_GGUF_QUALITY_READY,
         INDEXED_HF_GENERATE, Job, ProgressDetail, State, candidates,
     },
+    store::{Store, store_fatal},
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, value::RawValue};
@@ -21,6 +22,9 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 
+// Each relaunch resumes staging. Without any staging advance, this many
+// launches that never reach a running worker job show that none will.
+const MAX_RELAUNCHES: u32 = 20;
 const RESULT_LIMIT: usize = 32 * 1024 * 1024;
 const SHORT_RPC: Duration = Duration::from_secs(30);
 const OFFLINE_PROBE_FAILED: &str =
@@ -29,6 +33,30 @@ pub(crate) const HF_PROBE_PENDING: &str = "HF runtime pending probe";
 pub(crate) const HF_OPT_IN_REQUIRED: &str =
     "HF generation is not enabled on this host; opt in with hf_generate.";
 pub(crate) const HF_PROBE_TIMEOUT_SETTING: &str = "BREWERY_HF_PROBE_TIMEOUT_SECS";
+
+/// A launch failure that a retry cannot change: nothing was sent, or the
+/// worker refused the request (dispatcher exit code 2). Every other dispatch
+/// error can be a transport fault, so the job stays `running`.
+#[derive(Debug)]
+struct LaunchError {
+    sent: bool,
+    text: String,
+}
+
+impl std::fmt::Display for LaunchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for LaunchError {}
+
+fn not_sent(error: impl std::fmt::Display) -> Error {
+    Box::new(LaunchError {
+        sent: false,
+        text: error.to_string(),
+    })
+}
 
 type Readiness = Result<String, String>;
 enum ProbeState {
@@ -255,14 +283,23 @@ impl Dispatcher {
             });
         }
         let mut verified = BTreeMap::new();
-        while let Some(Ok((index, ready))) = probes.join_next().await {
+        // A host stays disabled unless its own probe succeeds, also when a
+        // probe task fails.
+        for host in hosts.iter_mut() {
+            if host.capabilities.get(JOB) == Some(&true) {
+                host.capabilities.insert(JOB.into(), false);
+                host.reasons.insert(
+                    JOB.into(),
+                    "QSA GPU runtime probe failed; check the worker configuration, GPU availability, and Python dependencies".into(),
+                );
+            }
+        }
+        while let Some(result) = probes.join_next().await {
+            let Ok((index, ready)) = result else { continue };
             if let Some(host) = hosts.get_mut(index) {
-                if !ready {
-                    host.capabilities.insert(JOB.into(), false);
-                    host.reasons.insert(
-                        JOB.into(),
-                        "QSA GPU runtime probe failed; check the worker configuration, GPU availability, and Python dependencies".into(),
-                    );
+                if ready {
+                    host.capabilities.insert(JOB.into(), true);
+                    host.reasons.remove(JOB);
                 }
             } else if ready {
                 let host = &enrolled[index - hosts.len()];
@@ -308,12 +345,12 @@ impl Dispatcher {
         while let Some(Ok((index, capability, result))) = probes.join_next().await {
             describe_readiness(&mut hosts[index], capability, &result);
         }
-        for host in hosts {
-            if host.hf_generate_enabled {
-                let config = self.ssh_hosts.config_for(&[&host.id]);
-                self.start_hf_probe(host.id.clone(), None, config.map_err(|_| ()));
-                self.describe_hf_probe(host, None);
-            }
+    }
+
+    pub(crate) fn start_hf_probes(&self, hosts: &[Host]) {
+        for host in hosts.iter().filter(|host| host.hf_generate_enabled) {
+            let config = self.ssh_hosts.config_for(&[&host.id]);
+            self.start_hf_probe(host.id.clone(), None, config.map_err(|_| ()));
         }
     }
 
@@ -492,7 +529,8 @@ impl Dispatcher {
                     Ok(serde_json::to_vec(&wire)?)
                 }
             })
-            .transpose()?;
+            .transpose()
+            .map_err(not_sent)?;
         self.invoke(action, job, envelope, payload, duration, RESULT_LIMIT)
             .await
     }
@@ -526,7 +564,7 @@ impl Dispatcher {
             Some(
                 self.backend
                     .as_ref()
-                    .ok_or("Backend downloader is unavailable")?,
+                    .ok_or_else(|| not_sent("Backend downloader is unavailable"))?,
             )
         } else {
             None
@@ -535,7 +573,7 @@ impl Dispatcher {
             Some(
                 self.local_edit
                     .get(&job.host)
-                    .ok_or("Local CPU editor is unavailable")?,
+                    .ok_or_else(|| not_sent("Local CPU editor is unavailable"))?,
             )
         } else {
             None
@@ -563,14 +601,14 @@ impl Dispatcher {
             command.env_clear().env(
                 "BREWERY_DISPATCH_CONFIG",
                 lane.config_for(&job.kind)
-                    .ok_or("Backend executor unavailable for this operation")?,
+                    .ok_or_else(|| not_sent("Backend executor unavailable for this operation"))?,
             );
         } else {
             let mut ids = vec![job.host.as_str()];
             if let Some(envelope) = envelope {
                 ids.extend(envelope.inputs.iter().map(|model| model.host.as_str()));
             }
-            if let Some(config) = self.ssh_hosts.config_for(&ids)? {
+            if let Some(config) = self.ssh_hosts.config_for(&ids).map_err(not_sent)? {
                 command.env("BREWERY_DISPATCH_CONFIG", config);
             }
         }
@@ -584,7 +622,8 @@ impl Dispatcher {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
-            .spawn()?;
+            .spawn()
+            .map_err(not_sent)?;
         let mut stdin = child.stdin.take();
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
@@ -613,8 +652,16 @@ impl Dispatcher {
             .await
             .map_err(|_| format!("{action} timed out"))??;
         if !status.success() {
+            let refused = status.code() == Some(2);
+            let fail = |text: String| -> Error {
+                if refused {
+                    Box::new(LaunchError { sent: true, text })
+                } else {
+                    text.into()
+                }
+            };
             if backend.is_some() || local.is_some() {
-                return Err(format!("Independent executor {action} failed ({status})").into());
+                return Err(fail(format!("Independent executor {action} failed ({status})")));
             }
             let text = serde_json::from_slice::<Value>(&stdout)
                 .ok()
@@ -625,7 +672,7 @@ impl Dispatcher {
                         .map(str::to_owned)
                 })
                 .unwrap_or_else(|| String::from_utf8_lossy(&stderr).trim().to_owned());
-            return Err(format!("{action} exited {status}: {}", bounded(&text, 2048)).into());
+            return Err(fail(format!("{action} exited {status}: {}", bounded(&text, 2048))));
         }
         Ok(serde_json::from_slice(&stdout)?)
     }
@@ -788,7 +835,7 @@ pub async fn run(app: Arc<App>, dispatch: Arc<Dispatcher>) -> Result<(), Error> 
     };
     for job in recovered {
         let (app, dispatch) = (app.clone(), dispatch.clone());
-        jobs.spawn(async move { drive(&app, &dispatch, job, true).await });
+        jobs.spawn(async move { run_job(&app, &dispatch, job, true).await });
     }
     loop {
         if searches.is_empty()
@@ -799,7 +846,7 @@ pub async fn run(app: Arc<App>, dispatch: Arc<Dispatcher>) -> Result<(), Error> 
         }
         for job in allocate(&app)? {
             let (app, dispatch) = (app.clone(), dispatch.clone());
-            jobs.spawn(async move { drive(&app, &dispatch, job, false).await });
+            jobs.spawn(async move { run_job(&app, &dispatch, job, false).await });
         }
         tokio::select! {
             Some(completed) = jobs.join_next() => completed??,
@@ -807,6 +854,46 @@ pub async fn run(app: Arc<App>, dispatch: Arc<Dispatcher>) -> Result<(), Error> 
             () = sleep(dispatch.poll) => {},
         }
     }
+}
+
+/// An error that is not store-fatal ends only the job that raised it.
+async fn run_job(
+    app: &Arc<App>,
+    dispatch: &Dispatcher,
+    job: Job,
+    recovered: bool,
+) -> Result<(), Error> {
+    match drive(app, dispatch, &job, recovered).await {
+        Err(error) if !store_fatal(&*error) => update(
+            app,
+            &job,
+            State::Failed,
+            "The controller could not run this job",
+            Some(error.to_string()),
+            None,
+        ),
+        done => done,
+    }
+}
+
+fn fail_queued(
+    store: &mut Store,
+    job: &mut Job,
+    progress: &str,
+    error: impl Into<String>,
+) -> Result<(), Error> {
+    job.state = State::Failed;
+    job.progress = progress.into();
+    job.error = Some(bounded(&error.into(), 4096));
+    store.update(job, None)
+}
+
+fn resumed(hosts: &[Host]) -> Vec<Host> {
+    let mut hosts = hosts.to_vec();
+    for host in &mut hosts {
+        host.scheduling_paused = false;
+    }
+    hosts
 }
 
 fn allocate(app: &App) -> Result<Vec<Job>, Error> {
@@ -836,8 +923,22 @@ fn allocate(app: &App) -> Result<Vec<Job>, Error> {
         if job.kind == brewery_worker::ablation_search::JOB {
             continue;
         }
-        let envelope = store.envelope(&job.id)?;
-        let eligible = candidates(&job, &envelope, &hosts);
+        let envelope = match store.envelope(&job.id) {
+            Ok(envelope) => envelope,
+            Err(error) if !store_fatal(&*error) => {
+                fail_queued(&mut store, &mut job, "Stored job request is unreadable", error.to_string())?;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let unpaused;
+        let hosts = if store.is_conversion_stage(&job.id)? {
+            unpaused = resumed(&hosts);
+            &unpaused
+        } else {
+            &hosts
+        };
+        let eligible = candidates(&job, &envelope, hosts);
         let readiness_reason = if eligible.is_empty()
             && envelope
                 .inputs
@@ -864,23 +965,26 @@ fn allocate(app: &App) -> Result<Vec<Job>, Error> {
             // Offline inference is a global task; preserve its place in the queue.
             break;
         }
-        if eligible.is_empty()
-            || !envelope
-                .inputs
+        let usable = |id: &str| {
+            hosts
                 .iter()
-                .all(|input| hosts.iter().any(|host| host.id == input.host))
-        {
-            job.state = State::Failed;
-            job.progress = if readiness_reason.is_some() {
-                "HF runtime is not ready".into()
+                .any(|host| host.id == id && host.excluded_reason.is_none())
+        };
+        if eligible.is_empty() || !envelope.inputs.iter().all(|input| usable(&input.host)) {
+            let progress = if readiness_reason.is_some() {
+                "HF runtime is not ready"
             } else {
-                "Worker configuration changed before dispatch".into()
+                "Worker configuration changed before dispatch"
             };
-            job.error = Some(readiness_reason.map_or_else(
-                || "No eligible destination or input host remains".into(),
-                |(_, reason)| reason,
-            ));
-            store.update(&mut job, None)?;
+            let excluded = hosts.iter().find_map(|host| {
+                (host.id == job.host || envelope.inputs.iter().any(|i| i.host == host.id))
+                    .then(|| host.excluded_reason.clone())
+                    .flatten()
+            });
+            let error = excluded
+                .or(readiness_reason.map(|(_, reason)| reason))
+                .unwrap_or_else(|| "No eligible destination or input host remains".into());
+            fail_queued(&mut store, &mut job, progress, error)?;
             continue;
         }
         let pool_slot = job.kind == "convert" && eligible.iter().all(|host| host.quantization_pool);
@@ -905,14 +1009,25 @@ fn allocate(app: &App) -> Result<Vec<Job>, Error> {
                 .find(|slot| occupied.is_none_or(|slots| !slots.contains(slot)))
                 .map(|slot| (host, slot))
         }) else {
+            // A global task is a barrier, also when a token change holds its
+            // only worker.
+            if !pool_slot {
+                break;
+            }
             // A pinned, busy pool worker need not block another idle worker.
             continue;
         };
         job.host = host.id.clone();
         if job.local_edit && !job.scratch_job {
-            let Some(access) = app
-                .editor_grants(&job, &envelope)?
-                .filter(|access| access.revision == job.directory_revision)
+            let access = match app.editor_grants(&job, &envelope) {
+                Ok(access) => access,
+                Err(error) if !store_fatal(&*error) => {
+                    fail_queued(&mut store, &mut job, "Local editor is unavailable", error.to_string())?;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let Some(access) = access.filter(|access| access.revision == job.directory_revision)
             else {
                 job.state = State::Failed;
                 job.progress = "Model directory access changed before dispatch".into();
@@ -922,10 +1037,10 @@ fn allocate(app: &App) -> Result<Vec<Job>, Error> {
                 continue;
             };
             if access.revision.is_some() {
-                let lane = app
-                    .local_edit
-                    .get(&job.host)
-                    .ok_or("local editor unavailable")?;
+                let Some(lane) = app.local_edit.get(&job.host) else {
+                    fail_queued(&mut store, &mut job, "Local editor is unavailable", "local editor unavailable")?;
+                    continue;
+                };
                 if lane
                     .snapshot(
                         &job.host,
@@ -967,7 +1082,7 @@ fn allocate(app: &App) -> Result<Vec<Job>, Error> {
 async fn drive(
     app: &Arc<App>,
     dispatch: &Dispatcher,
-    job: Job,
+    job: &Job,
     recovered: bool,
 ) -> Result<(), Error> {
     let envelope = app.store.lock().expect("store lock").envelope(&job.id)?;
@@ -1010,6 +1125,8 @@ async fn drive(
     let mut launch = !recovered;
     let mut established = false;
     let mut interrupt = false;
+    let mut relaunches = 0;
+    let mut staged = None;
     let cadence = dispatch.poll.max(Duration::from_millis(250));
     let mut next_sample = Instant::now();
     loop {
@@ -1038,6 +1155,14 @@ async fn drive(
                     admin.describe_offline_editor(host, generation);
                 }
                 dispatch.describe_hf_probe(host, Some(generation));
+            }
+            if app
+                .store
+                .lock()
+                .expect("store lock")
+                .is_conversion_stage(&job.id)?
+            {
+                hosts = resumed(&hosts);
             }
             let allowed = candidates(&job, &envelope, &hosts)
                 .iter()
@@ -1069,9 +1194,18 @@ async fn drive(
         } else {
             ("status", dispatch.call("status", &job, None).await)
         };
+        let launching = launch && op == action;
         launch = false;
         match reply {
             Err(err) => {
+                if launching && let Some(refusal) = err.downcast_ref::<LaunchError>() {
+                    let progress = if refusal.sent {
+                        "The worker refused this job"
+                    } else {
+                        "The job could not be sent to the worker"
+                    };
+                    return abandon(app, dispatch, job, progress, refusal.text.clone()).await;
+                }
                 update(
                     app,
                     &job,
@@ -1123,13 +1257,22 @@ async fn drive(
                             )?;
                             return Ok(());
                         }
-                        update(
+                        let result = reply.result.map(Value::Object);
+                        // Large file work must not run under the store lock.
+                        let prepared = match &result {
+                            Some(result) if !current.cancel_requested => {
+                                crate::scratch::prepare(app, &job, result.clone()).await
+                            }
+                            _ => None,
+                        };
+                        update_prepared(
                             app,
                             &job,
                             State::Succeeded,
                             &reply.progress,
                             None,
-                            reply.result.map(Value::Object),
+                            result,
+                            prepared,
                         )?;
                         return Ok(());
                     }
@@ -1140,7 +1283,9 @@ async fn drive(
                         } else {
                             State::Failed
                         };
-                        let error = if was_interrupted {
+                        // A recorded failure explains itself, also for a
+                        // job that never ran.
+                        let error = if was_interrupted && matches!(reply.state, Cancelled) {
                             Some("Interrupted job was not running on its worker; not restarted automatically".into())
                         } else {
                             reply.error
@@ -1184,6 +1329,31 @@ async fn drive(
                             // Live reconnect only. Status=queued means resumable
                             // staging until the worker has reported running.
                             launch = op == "status" && !established;
+                            if launch {
+                                let position = reply
+                                    .progress_detail
+                                    .as_deref()
+                                    .and_then(ProgressDetail::from_worker)
+                                    .map(|detail| detail.position());
+                                if position > staged {
+                                    staged = position;
+                                    relaunches = 0;
+                                }
+                                relaunches += 1;
+                                if relaunches > MAX_RELAUNCHES {
+                                    return abandon(
+                                        app,
+                                        dispatch,
+                                        job,
+                                        "The worker did not start this job",
+                                        format!(
+                                            "No running state after {MAX_RELAUNCHES} launches. Last worker progress: {}",
+                                            reply.progress
+                                        ),
+                                    )
+                                    .await;
+                                }
+                            }
                             if Instant::now() >= next_sample {
                                 let detail = if matches!(reply.state, Queued) {
                                     reply.progress_detail
@@ -1200,6 +1370,19 @@ async fn drive(
         }
         sleep(dispatch.poll).await;
     }
+}
+
+/// Fail a job that will not start. The cancel is best effort: it leaves a
+/// worker tombstone so that a delayed request cannot start the job later.
+async fn abandon(
+    app: &App,
+    dispatch: &Dispatcher,
+    job: &Job,
+    progress: &str,
+    error: String,
+) -> Result<(), Error> {
+    let _ = dispatch.call("cancel", job, None).await;
+    update(app, job, State::Failed, progress, Some(error), None)
 }
 
 async fn sample_launch_progress(app: &App, dispatch: &Dispatcher, job: &Job) -> Result<(), Error> {
@@ -1258,6 +1441,18 @@ fn update(
     error: Option<String>,
     result: Option<Value>,
 ) -> Result<(), Error> {
+    update_prepared(app, job, state, progress, error, result, None)
+}
+
+fn update_prepared(
+    app: &App,
+    job: &Job,
+    state: State,
+    progress: &str,
+    error: Option<String>,
+    result: Option<Value>,
+    prepared: Option<crate::scratch::Prepared>,
+) -> Result<(), Error> {
     let mut store = app.store.lock().expect("store lock");
     let mut current = store.job(&job.id)?.ok_or("active job disappeared")?;
     let progress = if state == State::Running && current.cancel_requested {
@@ -1277,7 +1472,7 @@ fn update(
         current.error = error;
         current.progress_detail = None;
         current.has_result = result.is_some();
-        store.update(&mut current, result)?;
+        store.update_prepared(&mut current, result, prepared)?;
     }
     Ok(())
 }

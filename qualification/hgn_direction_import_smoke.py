@@ -21,6 +21,8 @@ from hgn_trace_job import digest, save, stop_job
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from hgn_trace_fixture import fixture
 
+from acceptance_common import require, stop
+
 
 def exercise(args, root):
     bins, source = args.bins.resolve(), root / "source"
@@ -87,13 +89,13 @@ def exercise(args, root):
         try:
             base = None
             for _ in range(100):
-                assert proc.poll() is None, log_path.read_text()
+                require(proc.poll() is None, log_path.read_text())
                 base = next((line.split()[-1] for line in log_path.read_text().splitlines()
                              if line.startswith("brewery listening on http://127.0.0.1:")), None)
                 if base:
                     break
                 time.sleep(0.1)
-            assert base and int(base.rsplit(":", 1)[1]) not in {0, 3000, 4095, 4141}
+            require(base and int(base.rsplit(":", 1)[1]) not in {0, 3000, 4095, 4141})
             opener = build_opener(ProxyHandler({}))
 
             def send(path, data, headers, expected=200):
@@ -103,7 +105,7 @@ def exercise(args, root):
                     response = err
                 with response:
                     reply = json.load(response)
-                    assert response.code == expected, (path, expected, response.code, reply)
+                    require(response.code == expected, (path, expected, response.code, reply))
                     return reply
 
             def call(name, **arguments):
@@ -113,7 +115,7 @@ def exercise(args, root):
                     "jsonrpc": "2.0", "id": 1, "method": "tools/call",
                     "params": {"name": name, "arguments": arguments},
                 }).encode(), {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
-                assert "error" not in reply and not reply["result"]["isError"], (name, reply)
+                require("error" not in reply and not reply["result"]["isError"], (name, reply))
                 return reply["result"]["structuredContent"]
 
             def wait(job):
@@ -125,8 +127,8 @@ def exercise(args, root):
                     if result["state"] in {"failed", "cancelled", "succeeded"}:
                         active = None
                         worker_log = root / f"worker/jobs/{job}/engine-stderr.log"
-                        assert result["state"] == "succeeded", (
-                            result, worker_log.read_text() if worker_log.exists() else log_path.read_text())
+                        require(result["state"] == "succeeded", (
+                            result, worker_log.read_text() if worker_log.exists() else log_path.read_text()))
                         return result["result"]
                 raise TimeoutError(job)
 
@@ -159,27 +161,27 @@ def exercise(args, root):
             imported = upload(manifest, 201)
             direction = imported["id"]
             receipt = imported["direction"]["import"]
-            assert receipt["operator"] == "fixture-operator" and receipt["manifest"] == manifest
+            require(receipt["operator"] == "fixture-operator" and receipt["manifest"] == manifest)
             listed = call("list_directions")["directions"][0]
-            assert listed["id"] == direction and listed["origin"] == "imported"
+            require(listed["id"] == direction and listed["origin"] == "imported")
             result = call("get_direction", id=direction, version=2, layer=0,
                           reference_id=direction, reference_layer=0)
-            assert result["direction"]["import"] == receipt
-            assert result["reference"]["cosine_by_layer"] == [{"layer": 0, "cosine": 1}]
+            require(result["direction"]["import"] == receipt)
+            require(result["reference"]["cosine_by_layer"] == [{"layer": 0, "cosine": 1}])
             child = wait(call("ablate_direction", id=model_id, sha256=pin,
                               direction={"id": direction, "version": 2, "layer": 0},
                               first_layer=0, last_layer=0, variant="plain",
                               kernel={"shape": "flat", "peak": 0, "width": 1, "min_weight": 0})["id"])
             revision = call("get_scratch", id=child["scratch_id"])
-            assert revision["provenance"]["ablation"]["direction_import"] == receipt
+            require(revision["provenance"]["ablation"]["direction_import"] == receipt)
             wait(call("run_checks", id=revision["id"], sha256=revision["sha256"])["id"])
             bundle = call("get_checks", id=revision["id"])
-            assert bundle["direction_import"] == receipt
-            assert bundle["integrity"]["status"] == bundle["smoke"]["status"] == "passed"
-            assert bundle["qualification"] == "not release-qualified"
+            require(bundle["direction_import"] == receipt)
+            require(bundle["integrity"]["status"] == bundle["smoke"]["status"] == "passed")
+            require(bundle["qualification"] == "not release-qualified")
             stored = bundle["hgn_stored"]
-            assert len(stored["tensors"]) == 3 and len(stored["prompts"]) == 2
-            assert all(row["kl_parent_child"] > 0 for row in stored["prompts"])
+            require(len(stored["tensors"]) == 3 and len(stored["prompts"]) == 2)
+            require(all(row["kl_parent_child"] > 0 for row in stored["prompts"]))
             args.evidence.write_text(json.dumps({
                 "import": receipt, "direction_id": direction, "cosine": 1,
                 "revision_id": revision["id"], "check_bundle": bundle,
@@ -192,8 +194,7 @@ def exercise(args, root):
         finally:
             if active:
                 stop_job(bins, dict(env, BREWERY_DISPATCH_CONFIG=str(root / "local-dispatch.json")), host, active)
-            proc.terminate()
-            proc.wait(timeout=5)
+            stop(proc, 5)
 
 
 if __name__ == "__main__":

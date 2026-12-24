@@ -78,3 +78,5 @@ on the five-case batch. This sample does not establish a locality advantage.
 Evidence: `/arboretum/w9-accept/verified/report.json` and the ten job
 receipts in that directory. The harness removed the temporary model files.
 Results are **not release-qualified**.
+
+Report digests: [`weight_space_stage2.evidence.sha256`](weight_space_stage2.evidence.sha256).

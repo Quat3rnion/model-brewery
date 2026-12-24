@@ -139,7 +139,8 @@ zeroed weights per edited matrix and no other changed tensor payloads.
 The repeat reproduced the 4.07% decrease in perplexity. One sentence
 contributed about 53% of the net increase in log probability. This small
 corpus does not show that quality improved on other workloads. See
-`magnitude-30-repeat.json` in the evidence directory.
+`magnitude-30-repeat.json` in the evidence directory. No committed script produces
+that file or the zero count. The pruning script now checks the zero count itself.
 
 The masks keep tensor shapes and configuration unchanged. Physical dense
 pruning needs a scratch artifact format that can pin the updated
@@ -173,3 +174,5 @@ report has no replies from that set. It writes `evidence/report.json` only
 when two distinct CPU worker jobs return the same scores and W5 diff. The
 evidence omits all completion text. The result is not release-qualified.
 Set `--job-timeout` in seconds if the CPU checks need more time.
+
+Report digests: [`weight_space_acceptance.evidence.sha256`](weight_space_acceptance.evidence.sha256).

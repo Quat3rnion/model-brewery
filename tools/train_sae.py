@@ -9,6 +9,8 @@ from pathlib import Path
 import torch
 from safetensors.torch import load_file, save_file
 
+from artifact_directory import new_directory
+
 
 TORCH = "2.7.1+cpu"
 SEED = 11
@@ -102,9 +104,9 @@ def main():
                                   seed=SEED, steps=args.steps, optimizer="Adam", lr=LR, batch=BATCH,
                                   dataset_sha256=dataset_sha256, train_rows=len(tensors["train"]),
                                   heldout_rows=len(tensors["heldout"]), target=args.target, metrics=metrics)
-    args.output.mkdir()
-    (args.output / "metadata.json").write_text(json.dumps(metadata, indent=2, allow_nan=False) + "\n")
-    save_file(weights, args.output / "sae.safetensors")
+    with new_directory(args.output) as stage:
+        save_file(weights, stage / "sae.safetensors")
+        (stage / "metadata.json").write_text(json.dumps(metadata, indent=2, allow_nan=False) + "\n")
 
 
 if __name__ == "__main__":

@@ -38,6 +38,7 @@ const METRICS: &[(&str, &str)] = &[
 ];
 
 #[derive(Deserialize, Serialize)]
+#[serde(remote = "Self")]
 pub(super) struct Bundle {
     schema: String,
     id: String,
@@ -48,6 +49,9 @@ pub(super) struct Bundle {
     integrity: Check,
     smoke: Check,
     behavior: Check,
+    /// The operator limits that decided smoke and behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thresholds: Option<Thresholds>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     behavior_direction: Option<BehaviorReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -71,6 +75,141 @@ pub(super) struct Bundle {
     #[serde(default)]
     job_refs: Vec<JobRef>,
     acknowledged_at_ms: Option<u64>,
+}
+
+impl Serialize for Bundle {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        Bundle::serialize(self, s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Bundle {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let mut bundle = Bundle::deserialize(d)?;
+        // Older bundles said `passed` when a report only arrived.
+        let limits = bundle.thresholds.clone().unwrap_or_default();
+        for (check, limits) in [
+            (&mut bundle.smoke, limits.smoke),
+            (&mut bundle.behavior, limits.behavior),
+        ] {
+            if limits.is_empty() && matches!(check, Check::Passed) {
+                *check = Check::Measured;
+            }
+        }
+        Ok(bundle)
+    }
+}
+
+/// Operator limits on the measured values, one list for each judged check.
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Thresholds {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    smoke: Vec<Limit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    behavior: Vec<Limit>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Limit {
+    metric: String,
+    /// Bounds on the child value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max: Option<f64>,
+    /// Bounds on the change from the parent value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_increase: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_decrease: Option<f64>,
+}
+
+const BEHAVIOR_DIRECTION_METRICS: &[&str] = &[
+    "slop_marker_rate",
+    "sycophancy_agreement_rate",
+    "response_length_tokens",
+    "kl_first_token_nats",
+    "kl_continuation_nats",
+];
+
+impl Thresholds {
+    pub(super) fn validate(&self, behavior: Option<&BehaviorConfig>) -> Result<()> {
+        let known = |name: &str| {
+            METRICS.iter().any(|(metric, _)| *metric == name)
+                || behavior.is_some_and(|config| {
+                    BEHAVIOR_DIRECTION_METRICS.contains(&name)
+                        || name == "benign_refusal_rate"
+                            && config.prompt_sets.contains_key("benign_refusal")
+                })
+        };
+        let limits = || self.smoke.iter().chain(&self.behavior);
+        if limits().next().is_none()
+            || self.smoke.len() > 32
+            || self.behavior.len() > 32
+            || !limits().all(|limit| {
+                let bounds = [limit.min, limit.max, limit.max_increase, limit.max_decrease];
+                known(&limit.metric)
+                    && bounds.iter().any(Option::is_some)
+                    && bounds.iter().flatten().all(|v| v.is_finite())
+                    && [limit.max_increase, limit.max_decrease]
+                        .iter()
+                        .flatten()
+                        .all(|v| *v >= 0.)
+            })
+        {
+            return Err(ApiError::bad(
+                "thresholds need 1 to 32 limits, each on a measured metric with a finite bound",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// `measured` without limits; a metric that is missing fails its limit.
+fn judge<'a>(limits: &[Limit], metrics: impl Iterator<Item = &'a Metric> + Clone) -> Check {
+    if limits.is_empty() {
+        return Check::Measured;
+    }
+    let mut failures = Vec::new();
+    for limit in limits {
+        let name = &limit.metric;
+        let Some(m) = metrics.clone().find(|m| m.name == *name) else {
+            failures.push(format!("{name} was not measured"));
+            continue;
+        };
+        for (broken, bound, value) in [
+            (limit.min.is_some_and(|v| m.child < v), "min", limit.min),
+            (limit.max.is_some_and(|v| m.child > v), "max", limit.max),
+            (
+                limit.max_increase.is_some_and(|v| m.child - m.parent > v),
+                "max_increase",
+                limit.max_increase,
+            ),
+            (
+                limit.max_decrease.is_some_and(|v| m.parent - m.child > v),
+                "max_decrease",
+                limit.max_decrease,
+            ),
+        ] {
+            if broken {
+                failures.push(format!(
+                    "{name}: parent {}, child {} breaks {bound} {}",
+                    m.parent,
+                    m.child,
+                    value.unwrap_or_default()
+                ));
+            }
+        }
+    }
+    if failures.is_empty() {
+        Check::Passed
+    } else {
+        Check::Failed {
+            reason: failures.join("; "),
+        }
+    }
 }
 
 impl Bundle {
@@ -100,6 +239,8 @@ impl Bundle {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub(super) enum Check {
     Passed,
+    /// A report exists and no operator limit judges it.
+    Measured,
     Failed { reason: String },
     NotRun { reason: String },
     Reported { reason: String },
@@ -113,6 +254,8 @@ pub(super) struct Run {
     pub(super) behavior_direction: Option<BehaviorConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) registered_marker: Option<registered::Request>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) thresholds: Option<Thresholds>,
 }
 
 #[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
@@ -148,6 +291,13 @@ struct OfflineReport {
     parent_gguf_sha256: String,
     revision_gguf_sha256: String,
     runner_sha256: String,
+    /// The engine adds these. Reports stored before them have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    script_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    interpreter_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    registered_script_sha256: Option<String>,
     fixture_sha256: std::collections::BTreeMap<String, String>,
     metrics: Vec<Metric>,
     parent_generation: String,
@@ -173,6 +323,9 @@ impl OfflineReport {
                 &self.runner_sha256,
             ]
             .into_iter()
+            .chain(self.script_sha256.as_ref())
+            .chain(self.interpreter_sha256.as_ref())
+            .chain(self.registered_script_sha256.as_ref())
             .all(|sha| brewery_worker::is_digest(sha))
             || self.parent_generation.is_empty()
             || self.child_generation.is_empty()
@@ -213,7 +366,7 @@ pub(super) async fn get(
     Path(id): Path<String>,
 ) -> Result<Json<Bundle>> {
     let store = app.store.lock().map_err(ApiError::storage)?;
-    visible(&store, &id)?
+    record(&store, &id)?
         .check_bundle
         .map(Json)
         .ok_or_else(|| ApiError::not_found("scratch check bundle"))
@@ -230,6 +383,9 @@ pub(super) async fn run(
         config
             .validate()
             .map_err(|e| ApiError::bad(e.to_string()))?;
+    }
+    if let Some(thresholds) = &request.thresholds {
+        thresholds.validate(request.behavior_direction.as_ref())?;
     }
     // Keep the existing scratch writer serialization for checks and edits.
     let slot = app.scratch_slots.clone().try_acquire_owned().map_err(|_| {
@@ -273,6 +429,11 @@ pub(super) fn check(
         }
         if row.is_indexed_hf() {
             return Err(conflict("indexed HF scratch does not support check jobs"));
+        }
+        if request.thresholds.is_some() && (row.is_hgn() || row.is_compiled_program()) {
+            return Err(ApiError::bad(
+                "thresholds apply to the measured GGUF checks only",
+            ));
         }
         if row.is_hgn() {
             if request.registered_marker.is_some() {
@@ -351,11 +512,12 @@ pub(super) fn check(
             parent,
             request.behavior_direction.as_ref(),
             marker.as_ref(),
+            request.thresholds.as_ref(),
         )?
     {
         return jobs::enqueue(app, &mut store, job, envelope, key, StatusCode::ACCEPTED);
     }
-    if request.behavior_direction.is_some() || marker.is_some() {
+    if request.behavior_direction.is_some() || marker.is_some() || request.thresholds.is_some() {
         return Err(conflict(integrity.err().as_deref().unwrap_or(NO_GGUF)));
     }
     let failure = integrity.err();
@@ -373,6 +535,7 @@ fn plan(
     parent: Model,
     behavior: Option<&BehaviorConfig>,
     marker: Option<&registered::Config>,
+    thresholds: Option<&Thresholds>,
 ) -> Result<Option<(Job, Envelope)>> {
     if row.gguf.is_none() {
         return Ok(None);
@@ -436,6 +599,10 @@ fn plan(
             }),
         );
     }
+    // The controller applies the limits. The worker does not receive them.
+    if let Some(thresholds) = thresholds {
+        job.options.insert("thresholds".into(), json!(thresholds));
+    }
     envelope.scratch_pins = pins;
     Ok(Some((job, envelope)))
 }
@@ -457,6 +624,14 @@ pub(super) fn finish(
     measured
         .validate(&row)
         .map_err(|_| "invalid scratch behavior protocol or measurements")?;
+    if measured.script_sha256.is_none() || measured.interpreter_sha256.is_none() {
+        return Err("behavior report does not name its script and interpreter".into());
+    }
+    let thresholds = job
+        .options
+        .get("thresholds")
+        .map(|value| serde_json::from_value::<Thresholds>(value.clone()))
+        .transpose()?;
     for (input, sha) in envelope.inputs.iter().zip([
         &measured.parent_gguf_sha256,
         &measured.revision_gguf_sha256,
@@ -479,6 +654,23 @@ pub(super) fn finish(
     let mut bundle = bundle(&row, None, Some((job.id.clone(), measured)));
     bundle.behavior_direction = behavior;
     bundle.registered_marker = marker;
+    let limits = thresholds.clone().unwrap_or_default();
+    let metrics = bundle
+        .measured_report
+        .iter()
+        .flat_map(|report| &report.metrics)
+        .chain(
+            bundle
+                .behavior_direction
+                .iter()
+                .flat_map(|report| &report.metrics),
+        );
+    let (smoke, behavior) = (
+        judge(&limits.smoke, metrics.clone()),
+        judge(&limits.behavior, metrics),
+    );
+    (bundle.smoke, bundle.behavior) = (smoke, behavior);
+    bundle.thresholds = thresholds;
     if let Some(tokens) = tokens {
         bundle.token_loss = Some(scratch_token_loss::store(
             directory, &tokens, parent, child,
@@ -503,7 +695,7 @@ fn bundle(
     };
     let measured_status = || {
         if measured_report.is_some() {
-            Check::Passed
+            Check::Measured
         } else {
             Check::NotRun {
                 reason: not_run.into(),
@@ -520,6 +712,7 @@ fn bundle(
         integrity: failure.map_or(Check::Passed, |reason| Check::Failed { reason }),
         smoke: measured_status(),
         behavior: measured_status(),
+        thresholds: None,
         behavior_direction: None,
         registered_marker: None,
         hgn_stored: None,
@@ -545,7 +738,7 @@ pub(super) fn hgn_bundle(
     report: brewery_worker::hgn_checks::Report,
 ) -> Bundle {
     let mut bundle = bundle(row, report.audit_failure(), None);
-    bundle.smoke = Check::Passed;
+    bundle.smoke = Check::Measured;
     bundle.behavior = Check::NotRun {
         reason: "HGN behavior gates are not part of the stored-file checks".into(),
     };
@@ -578,7 +771,7 @@ pub(super) fn program_bundle(
 ) -> Bundle {
     let mut result = bundle(row, failure, None);
     result.smoke = if cases > 0 || matches!(correctness, Check::Failed { .. }) {
-        Check::Passed
+        Check::Measured
     } else {
         Check::NotRun {
             reason: "integrity check did not pass".into(),
@@ -649,10 +842,22 @@ pub(super) fn require_publishable(
             "passing program correctness checks are required for this hash",
         ));
     }
-    if matches!(
-        (&bundle.smoke, &bundle.behavior),
-        (Check::Passed, Check::Passed)
-    ) {
+    let judged = [&bundle.smoke, &bundle.behavior];
+    // The operator acknowledges a failed check again at approval.
+    if new == RevisionState::Approved
+        && judged.iter().any(|c| matches!(c, Check::Failed { .. }))
+    {
+        if acknowledgement != Some(bundle.id.as_str()) {
+            return Err(conflict(
+                "a scratch check failed; acknowledge the current check bundle by ID",
+            ));
+        }
+        return Ok(true);
+    }
+    if judged
+        .iter()
+        .all(|c| matches!(c, Check::Passed | Check::Measured))
+    {
         return Ok(false);
     }
     if new == RevisionState::PublishRequested && acknowledgement == Some(bundle.id.as_str()) {
@@ -754,4 +959,46 @@ pub(super) fn finite(file: &mut File, header: &Header) -> std::result::Result<()
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stored(smoke: &str, thresholds: Option<Value>) -> Value {
+        let mut bundle = json!({
+            "schema":SCHEMA, "id":"b", "revision_sha256":"a", "parent_sha256":"a",
+            "created_at_ms":1, "qualification":"not release-qualified",
+            "integrity":{"status":"passed"}, "smoke":{"status":smoke},
+            "behavior":{"status":smoke}, "acknowledged_at_ms":null
+        });
+        if let Some(thresholds) = thresholds {
+            bundle["thresholds"] = thresholds;
+        }
+        let bundle: Bundle = serde_json::from_value(bundle).unwrap();
+        serde_json::to_value(bundle).unwrap()
+    }
+
+    #[test]
+    fn stored_passed_without_a_threshold_reads_back_as_measured() {
+        let old = stored("passed", None);
+        assert_eq!(old["smoke"]["status"], "measured");
+        assert_eq!(old["behavior"]["status"], "measured");
+        assert_eq!(old["integrity"]["status"], "passed");
+        let judged = stored(
+            "passed",
+            Some(json!({"behavior":[{"metric":"perplexity","max":20.0}]})),
+        );
+        assert_eq!(judged["behavior"]["status"], "passed");
+        assert_eq!(judged["smoke"]["status"], "measured");
+    }
+
+    #[test]
+    fn a_missing_metric_fails_its_limit() {
+        let limit: Limit = serde_json::from_value(json!({"metric":"perplexity","max":1.0})).unwrap();
+        assert!(matches!(
+            judge(&[limit], std::iter::empty()),
+            Check::Failed { .. }
+        ));
+    }
 }

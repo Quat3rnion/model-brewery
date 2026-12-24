@@ -150,7 +150,7 @@ pub(super) fn submit(
         native,
         direction_import: crate::directions::import::Provenance::from_artifact(&result)?,
     };
-    if store.scratch_count().map_err(ApiError::storage)? >= LIMIT {
+    if store.scratch_reserved().map_err(ApiError::storage)? >= LIMIT {
         return Err(conflict("scratch revision limit reached"));
     }
     let (mut job, envelope) = jobs::private_job(native::JOB, vec![model], json!(bound));
@@ -273,6 +273,7 @@ pub(crate) fn finish(
             delta_bytes: 0,
             delta_sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
         },
+        files_discarded_at_ms: None,
         check_bundle: None,
         gguf: None,
     };

@@ -19,13 +19,41 @@ pub fn install(conn: &Connection) -> Result<()> {
 }
 
 impl Store {
-    pub fn findings(&self) -> Result<Vec<Summary>> {
+    /// Summaries older than the `cursor` finding, newest first.
+    pub fn findings(&self, cursor: Option<&str>, limit: usize) -> Result<Vec<Summary>> {
         read_list(
             &self.conn,
-            "SELECT json_remove(body, '$.experiments', '$.comparison', '$.provenance') \
-                              FROM findings ORDER BY rowid DESC LIMIT 100",
-            [],
+            "SELECT json_remove(body, '$.experiments', '$.comparison', '$.provenance')
+             FROM findings
+             WHERE ?1 IS NULL OR rowid < (SELECT rowid FROM findings WHERE id=?1)
+             ORDER BY rowid DESC LIMIT ?2",
+            params![cursor, limit as i64],
         )
+    }
+
+    /// A version that already follows `parent` for this model. A failed
+    /// replay does not count, so it can be repeated.
+    pub fn finding_follows(&self, parent: &str, model: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM findings WHERE json_extract(body,'$.parent_id')=?1
+                 AND json_extract(body,'$.model.id')=?2 AND json_extract(body,'$.state')<>'failed')",
+            [parent, model],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Whether the controller itself saw this model at this hash: a worker
+    /// receipt, or a scratch copy that it made from it.
+    pub fn recorded_model_hash(&self, model: &str, sha256: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE state='succeeded'
+                   AND json_extract(result,'$.model_id')=?1
+                   AND json_extract(result,'$.model_sha256')=?2)
+                 OR EXISTS(SELECT 1 FROM scratch_revisions WHERE parent_id=?1
+                   AND json_extract(body,'$.provenance.parent_sha256')=?2)",
+            [model, sha256],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn finding(&self, id: &str) -> Result<Option<Finding>> {

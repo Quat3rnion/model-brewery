@@ -44,8 +44,11 @@ per codec, total observed record counts, at most 128 diagnostic lines,
 the command and executable/collector hashes, device inventory, and status.
 It captures the converter output rather than forwarding unmodified JSON.
 
-Exit 0 means the converter succeeded and at least one known encoder
-kernel was observed. Exit 3 means success without such a record; other
+Exit 0 means the converter succeeded and each expected codec was observed:
+HT4 always, HT3 with `--profile ht43`, I4R with `--i4r-backend cuda` and Q4C-P
+with `--q4cp-backend cuda`. Converter stderr goes to `converter.stderr` and is
+not parsed. The converter shares stdout with the collector, so this parser
+still trusts the converter. Exit 3 means success without each expected record; other
 converter failures are passed through, even if some kernels ran.
 Read `status.txt` to distinguish these cases. Counts need not be exhaustive
 and are never proof that every tensor used a GPU. Keep the conversion

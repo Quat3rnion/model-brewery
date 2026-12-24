@@ -11,6 +11,8 @@ from tempfile import mkdtemp
 
 from managed_weight_smoke import TENSOR, checksum, matrix, save
 
+from acceptance_common import require
+
 REPO = Path(__file__).resolve().parents[1]
 PACKAGER = ["/usr/bin/python3", "-IB", REPO / "tools/brewery-weight-runtime.py"]
 ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
@@ -19,8 +21,8 @@ ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
 def command(args, *, cwd=None, env=ENV, ok=True, pass_fds=(), error=None):
     p = subprocess.run(args, cwd=cwd, env=env, text=True, capture_output=True,
                        timeout=25, pass_fds=pass_fds)
-    assert (p.returncode == 0) == ok, (args, p.returncode, p.stderr)
-    assert error is None or error in p.stderr, (args, p.stderr)
+    require((p.returncode == 0) == ok, (args, p.returncode, p.stderr))
+    require(error is None or error in p.stderr, (args, p.stderr))
     return p.stdout.strip()
 
 
@@ -42,17 +44,17 @@ def editor_archive_smoke(runtime, binaries, manifest, evidence):
     first = evidence / "editor-first.tar"
     second = evidence / "editor-second.tar"
     pin = archive(first)
-    assert archive(second) == pin and first.read_bytes() == second.read_bytes()
+    require(archive(second) == pin and first.read_bytes() == second.read_bytes())
     with tarfile.open(first, "r:") as package:
         members = package.getmembers()
-        assert all(m.isfile() and m.mtime == m.uid == m.gid == 0 for m in members)
+        require(all(m.isfile() and m.mtime == m.uid == m.gid == 0 for m in members))
         expected = {worker, engine, "brewery-weight-edit", "brewery-weight-tune"}
-        assert {m.name for m in members if "/" not in m.name} == expected
+        require({m.name for m in members if "/" not in m.name} == expected)
     forbidden = evidence / "editor-rejected.tar"
     archive(forbidden, "0" * 64, ok=False)
-    assert not forbidden.exists()
+    require(not forbidden.exists())
     archive(first, ok=False)
-    assert first.read_bytes() == second.read_bytes()
+    require(first.read_bytes() == second.read_bytes())
     print("Editor archive: repeatable, allowlisted members, rejects bad digest and overwrite")
 
 
@@ -84,7 +86,7 @@ def pinned_source_smoke(edit, root):
             return command([edit, "--pinned-safetensors", "1", str(member_fd), leaf, "--", *rest],
                            cwd=work, pass_fds=(member_fd,), **kwargs)
 
-        assert json.loads(run(args))["value"] == 7
+        require(json.loads(run(args))["value"] == 7)
         run(args, leaf="../original.safetensors", ok=False)
         run(args, leaf="not-in-manifest.safetensors", ok=False)
         writable = os.open(saved, os.O_RDWR)
@@ -102,10 +104,10 @@ def pinned_source_smoke(edit, root):
         out = work / "edited.safetensors"
         run([*apply, out, *proof])
         expected = original[:-4] + struct.pack("<f", 8)
-        assert out.read_bytes() == expected
+        require(out.read_bytes() == expected)
         run([*apply, out, *proof], ok=False)
-        assert out.read_bytes() == expected
-        assert saved.read_bytes() == original
+        require(out.read_bytes() == expected)
+        require(saved.read_bytes() == original)
     finally:
         os.close(fd)
 
@@ -145,17 +147,17 @@ def confined_source_smoke(release, changed_release, root):
         return command([*sandbox, edit, *args], **kwargs)
 
     status = json.loads(run(["--capabilities"]))
-    assert status == {"schema": "brewery.weight-runtime.v1",
+    require(status == {"schema": "brewery.weight-runtime.v1",
                       "jobs": ["weight_inspect", "weight_propose", "weight_apply"],
                       "formats": ["safetensors", "hf"], "visual": True,
-                      "packed": False, "proof_source_fds": False}
+                      "packed": False, "proof_source_fds": False})
     command([edit, "--capabilities"], ok=False, error="requires the restricted worker sandbox")
     command([*sandbox, changed_release / name, "--capabilities"], ok=False,
             error="weight runtime file does not match manifest: weight_edit.py")
     pin = ["--source-sha256", digest]
     proof = ["--source-manifest", manifest]
     inspect = [*pin, "--tensor=layer.weight", "--index=[0]", *proof]
-    assert json.loads(run(["inspect", source.name, *inspect]))["value"] == 7
+    require(json.loads(run(["inspect", source.name, *inspect]))["value"] == 7)
     run(["inspect", original, *inspect], ok=False)
     source.unlink()
     source.symlink_to(original)
@@ -169,9 +171,9 @@ def confined_source_smoke(release, changed_release, root):
     output = work / "output.safetensors"
     run(["apply", source.name, "proposal.json", original, *proof], ok=False)
     run(["apply", source.name, "proposal.json", output, *proof])
-    assert output.read_bytes() == sample[:-4] + struct.pack("<f", 8)
+    require(output.read_bytes() == sample[:-4] + struct.pack("<f", 8))
     run(["apply", source.name, "proposal.json", output, *proof], ok=False)
-    assert source.read_bytes() == original.read_bytes() == sample
+    require(source.read_bytes() == original.read_bytes() == sample)
 
 
 def main():
@@ -193,21 +195,21 @@ def main():
     for path in (a, b):
         path.mkdir()
     install(a, "0" * 64, ok=False)
-    assert not list(a.iterdir()), "unapproved dependencies published files"
+    require(not list(a.iterdir()), "unapproved dependencies published files")
     manifest = install(a, pin)
-    assert install(b, pin) == manifest
+    require(install(b, pin) == manifest)
     if args.editor_bin_dir:
         editor_archive_smoke(a, args.editor_bin_dir.resolve(strict=True), manifest, root)
     for name in ("brewery-weight-edit", "brewery-weight-tune", "brewery-weight-edit-confined.py"):
-        assert (a / name).read_bytes() == (b / name).read_bytes()
+        require((a / name).read_bytes() == (b / name).read_bytes())
 
     edit, tune = a / "brewery-weight-edit", a / "brewery-weight-tune"
     expectations = {edit: ["weight_inspect", "weight_propose", "weight_apply"], tune: ["weight_tune"]}
     for path, jobs in expectations.items():
         status = json.loads(command([path, "--capabilities"]))
-        assert status == {"schema": "brewery.weight-runtime.v1", "jobs": jobs,
+        require(status == {"schema": "brewery.weight-runtime.v1", "jobs": jobs,
                           "formats": ["gguf", "hgn", "safetensors", "hf"], "visual": True,
-                          "packed": True, "proof_source_fds": True}
+                          "packed": True, "proof_source_fds": True})
 
     work = root / ".weight-gguf-smoke"
     work.mkdir()
@@ -217,7 +219,7 @@ def main():
     digest = checksum(source)
     tile = ["tile", source.name, "--source-sha256", digest, f"--tensor={TENSOR}",
             "--origin=[0,0]", "--shape=[2,2]"]
-    assert json.loads(command([edit, *tile], cwd=work))["values"] == [[1, 2], [3, 4]]
+    require(json.loads(command([edit, *tile], cwd=work))["values"] == [[1, 2], [3, 4]])
     command([edit, *tile], cwd=root, ok=False)
 
     save(work / "calibration.json", {"activations": [[1, 0], [0, 1]], "targets": [[2, 3], [2, 3]]})
@@ -236,8 +238,8 @@ def main():
     held.unlink()
     save(held, heldout)
     proposal = json.loads(command(tune_args, cwd=work, env=env))
-    assert [(e["index"], e["after"]) for e in proposal["edits"]] == [([0, 0], 2), ([1, 1], 3)]
-    assert source.read_bytes() == original
+    require([(e["index"], e["after"]) for e in proposal["edits"]] == [([0, 0], 2), ([1, 1], 3)])
+    require(source.read_bytes() == original)
     pinned_source_smoke(edit, root)
 
     tampered = b / "brewery-weight-runtime/weight_edit.py"

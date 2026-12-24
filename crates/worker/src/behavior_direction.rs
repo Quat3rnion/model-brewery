@@ -746,7 +746,32 @@ fn read_registered(cache: &Path, pin: &str, allow_user_only: bool) -> Result<(St
             }),
         "invalid registered contrast rows"
     );
+    // A prompt in both splits inflates the held-out score that selects a layer.
+    let trained: BTreeSet<_> = file
+        .rows
+        .iter()
+        .filter(|r| r.split == Split::Train)
+        .flat_map(|r| [group(&r.positive), group(&r.negative)])
+        .collect();
+    ensure!(
+        file.rows
+            .iter()
+            .filter(|r| r.split == Split::HeldOut)
+            .all(|r| !trained.contains(&group(&r.positive))
+                && !trained.contains(&group(&r.negative))),
+        "registered contrast rows share a prompt between the train and held-out splits"
+    );
     Ok((file.name, file.rows))
+}
+
+/// Prompts that differ only in case or spacing are the same prompt.
+fn group(prompt: &Prompt) -> String {
+    prompt
+        .user
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 pub fn load_registered(cache: &Path, name: &str, pin: &str) -> Result<Vec<Pair>> {
@@ -766,7 +791,7 @@ impl Registered {
                 counts.train >= 2 && counts.held_out >= 2
                     && train == counts.train && rows.len() - train == counts.held_out
                     && rows.iter().all(|r| [&r.positive, &r.negative].into_iter().all(|p| {
-                        groups.insert(p.user.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase())
+                        groups.insert(group(p))
                     })),
                 "local contrast has overlapping groups or does not match its registered split counts"
             );
@@ -919,5 +944,24 @@ mod tests {
             assert!(request.registered.is_none());
             assert!(!request.pin().is_empty());
         }
+    }
+
+    #[test]
+    fn a_registered_contrast_rejects_a_prompt_in_both_splits() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = |held_out_user: &str| {
+            let mut rows = rows(4);
+            rows[3].positive.user = held_out_user.into();
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "schema": REGISTERED_SCHEMA, "name": "garden", "partition": "tune", "rows": rows,
+            }))
+            .unwrap();
+            let pin = format!("{:x}", Sha256::digest(&bytes));
+            fs::write(dir.path().join(format!("{pin}.json")), bytes).unwrap();
+            load_registered(dir.path(), "garden", &pin)
+        };
+        load("Name plant 4.").unwrap();
+        let error = load("  name PLANT 1. ").err().unwrap().to_string();
+        assert!(error.contains("between the train and held-out"), "{error}");
     }
 }

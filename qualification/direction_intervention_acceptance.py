@@ -12,8 +12,10 @@ from urllib.request import Request, urlopen
 
 from behavior_direction_acceptance import ARB, MODEL, MODEL_SHA, W0_PIN, run, save, sha
 
+from acceptance_common import require
 
-def exercise(evidence, base, commit, pin):
+
+def exercise(evidence, base, build, pin):
     def request(path, body=None, binary=False):
         payload = None if body is None else json.dumps(body).encode()
         headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
@@ -23,7 +25,7 @@ def exercise(evidence, base, commit, pin):
     def mcp(tool, **args):
         reply = request("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                                 "params": {"name": tool, "arguments": args}})
-        assert not reply.get("error") and reply["result"]["isError"] is False, reply
+        require(not reply.get("error") and reply["result"]["isError"] is False, reply)
         return reply["result"]["structuredContent"]
 
     def submit(tool, key, **args):
@@ -34,21 +36,21 @@ def exercise(evidence, base, commit, pin):
         while time.monotonic() < stop:
             job = mcp("get_job", id=queued["id"], wait_ms=5000)
             if job["state"] not in {"queued", "running"}:
-                assert job["state"] == "succeeded", job
+                require(job["state"] == "succeeded", job)
                 return job
         raise TimeoutError(queued["id"])
 
-    assert sha(MODEL) == MODEL_SHA
+    require(sha(MODEL) == MODEL_SHA)
     model = request("/api/models", {"host": "local", "kind": "gguf", "path": str(MODEL)})["id"]
     job = await_job(submit("compute_direction", "fit-slop", input_ids=[model],
                            options={"behavior": "slop", "model_sha256": MODEL_SHA,
                                     "layers": list(range(24))}))
     fit = job["result"]["fit"]
     layer = fit["selected_layer"]
-    assert layer is not None and layer > 0, fit
+    require(layer is not None and layer > 0, fit)
     source = mcp("get_direction", id=job["id"], version=2, layer=layer)["direction"]
     vector = source["fit"]["layers"][0]["unit_vector"]
-    assert len(vector) == 896
+    require(len(vector) == 896)
     save(evidence / "selected-direction.json", source)
     prompt = "The capital of France is"
     capture = {"layers": [layer], "roles": ["l_out"], "positions": [4], "top_k": 20}
@@ -62,44 +64,44 @@ def exercise(evidence, base, commit, pin):
 
     url = mcp("export_control_vector", id=subtracted["id"], version=1)["url"]
     gguf = request(url, binary=True)
-    assert gguf.startswith(b"GGUF\x03\x00\x00\x00")
-    assert f"direction.{layer}".encode() in gguf
-    assert gguf[-4 * len(vector):] == struct.pack("<896f", *(-0.5 * x for x in vector))
+    require(gguf.startswith(b"GGUF\x03\x00\x00\x00"))
+    require(f"direction.{layer}".encode() in gguf)
+    require(gguf[-4 * len(vector):] == struct.pack("<896f", *(-0.5 * x for x in vector)))
     try:
         request(f"/api/interventions/{projected['id']}/versions/1/gguf", binary=True)
         raise AssertionError("projection exported as a control vector")
     except HTTPError as error:
-        assert error.code == 400 and "cannot express a projection" in json.load(error)["error"]
+        require(error.code == 400 and "cannot express a projection" in json.load(error)["error"])
 
     def trace(key, saved=None):
         options = capture if saved is None else {
             **capture, "intervention_artifact": {"id": saved["id"], "version": 1},
         }
         trace_job = await_job(submit("start_trace", key, input_ids=[model], prompt=prompt, options=options))
-        assert trace_job["result"]["model_sha256"] == MODEL_SHA
-        assert trace_job["result"]["executable_sha256"] == sha(pin if saved else W0_PIN)
+        require(trace_job["result"]["model_sha256"] == MODEL_SHA)
+        require(trace_job["result"]["executable_sha256"] == sha(pin if saved else W0_PIN))
         return trace_job["id"]
 
     a, b = trace("baseline"), trace("projected", projected)
 
     def component(trace_id, edits):
         manifest = mcp("read_trace", id=trace_id, view="manifest")
-        assert manifest["intervention_count"] == edits
+        require(manifest["intervention_count"] == edits)
         view = mcp("read_trace", id=trace_id, view="tensor", layer=layer, role="l_out", start=4, end=5)
         row, = view["rows"]
         data = base64.b64decode(row["data_base64"], validate=True)
-        assert row["position"] == 4 and hashlib.sha256(data).hexdigest() == row["sha256"]
+        require(row["position"] == 4 and hashlib.sha256(data).hexdigest() == row["sha256"])
         activation = struct.unpack("<896f", data)
         return math.fsum(x * d for x, d in zip(activation, vector)) / math.hypot(*vector)
 
     before, after = component(a, 0), component(b, 1)
-    assert abs(before) > 1e-3 and abs(after) < 1e-6, (before, after)
+    require(abs(before) > 1e-3 and abs(after) < 1e-6, (before, after))
     diff = mcp("diff_traces", a=a, b=b)
     logit_shift = max(row["linf"] or 0 for row in diff["model_logits"])
-    assert logit_shift > 1e-3, diff["model_logits"]
+    require(logit_shift > 1e-3, diff["model_logits"])
     save(evidence / "trace-diff.json", diff)
     report = {
-        "release_qualified": False, "brewery_commit": commit,
+        "release_qualified": False, "binary_sha256": build,
         "model": MODEL.name, "model_sha256": MODEL_SHA, "lanternfish_sha256": sha(pin),
         "baseline_lanternfish_sha256": sha(W0_PIN),
         "behavior": "slop", "direction_id": job["id"], "direction_version": 2,

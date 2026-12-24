@@ -7,7 +7,7 @@ use crate::{
 use axum::response::Response;
 use brewery_worker::locate_edit::{self, Edit, Factors, Method, Request};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::PathBuf};
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct EditBody {
@@ -80,7 +80,7 @@ fn run(
             backend.label()
         )));
     }
-    if store.scratch_count().map_err(ApiError::storage)? >= LIMIT {
+    if store.scratch_reserved().map_err(ApiError::storage)? >= LIMIT {
         return Err(conflict("scratch revision limit reached"));
     }
     let parent_len = open_regular(FsPath::new(&safe.path))
@@ -116,11 +116,28 @@ fn run(
     )
 }
 
-pub(crate) fn finish(
+/// A verified receipt and the pinned inputs of the child that it describes.
+pub(super) struct Plan {
+    request: Request,
+    pin: locate_edit::Pin,
+    gguf_sha256: String,
+    safe: PathBuf,
+    row: Revision,
+    factors: Factors,
+}
+
+/// The child files. The store lock is not held while they are written.
+pub(crate) struct Built {
+    guard: Uncommitted,
+    output: scratch::Output,
+    parent_sha256: String,
+}
+
+pub(super) fn plan(
     store: &Store,
     job: &Job,
     result: &Value,
-) -> std::result::Result<(Revision, Value, Uncommitted), crate::Error> {
+) -> std::result::Result<Plan, crate::Error> {
     let envelope = store.envelope(&job.id)?;
     let request = Request::parse(&Value::Object(envelope.options))?;
     let backend = request.edit.backend;
@@ -158,21 +175,67 @@ pub(crate) fn finish(
     if store.scratch_count()? >= LIMIT {
         return Err("scratch revision limit reached".into());
     }
-    let root = store.scratch_root();
-    // The job ID is unique and private. Recover only its own uncommitted
-    // directory if the controller exited before the SQLite commit.
     if store.scratch(&job.id)?.is_some() {
         return Err("scratch edit already committed".into());
     }
-    remove(root, &job.id).map_err(|e| e.1)?;
-    let guard = Uncommitted::new(root.join(&job.id)).map_err(|e| e.1)?;
-    let operations = factors.operations();
+    Ok(Plan {
+        request,
+        pin,
+        gguf_sha256: gguf_pin.clone(),
+        safe: PathBuf::from(&safe.path),
+        row,
+        factors,
+    })
+}
+
+pub(super) fn build(root: &FsPath, id: &str, plan: &Plan) -> std::result::Result<Built, crate::Error> {
+    // The job ID is unique and private. Recover only its own uncommitted
+    // directory if the controller exited before the SQLite commit.
+    remove(root, id).map_err(|e| e.1)?;
+    let guard = Uncommitted::new(root.join(id)).map_err(|e| e.1)?;
     let output = scratch::build(
-        FsPath::new(&safe.path),
-        &row.sha256,
+        &plan.safe,
+        &plan.row.sha256,
         &guard.path,
-        &operations,
+        &plan.factors.operations(),
     )?;
+    Ok(Built {
+        guard,
+        output,
+        parent_sha256: plan.row.sha256.clone(),
+    })
+}
+
+pub(crate) fn finish(
+    store: &Store,
+    job: &Job,
+    result: &Value,
+    built: Option<Built>,
+) -> std::result::Result<(Revision, Value, Uncommitted), crate::Error> {
+    // Check the rows again: the state can change while the files are written.
+    let plan = plan(store, job, result)?;
+    let root = store.scratch_root();
+    let Built {
+        guard,
+        output,
+        parent_sha256,
+    } = match built {
+        Some(built) => built,
+        None => build(root, &job.id, &plan)?,
+    };
+    let Plan {
+        request,
+        pin,
+        gguf_sha256: gguf_pin,
+        row,
+        factors,
+        ..
+    } = plan;
+    if parent_sha256 != row.sha256 {
+        return Err("private edit parent changed before receipt commit".into());
+    }
+    let backend = request.edit.backend;
+    let operations = factors.operations();
     let mut locate = json!({
         "request":request,"parent_gguf_sha256":gguf_pin,"covariance_sha256":factors.covariance_sha256,
         "gguf_weight_dtype":factors.source_dtype,"gradient_dtype":factors.gradient_dtype,
@@ -219,6 +282,7 @@ pub(crate) fn finish(
         library_model_id: None,
         provenance,
         delta: output.delta,
+        files_discarded_at_ms: None,
         check_bundle: None,
         gguf: None,
     };

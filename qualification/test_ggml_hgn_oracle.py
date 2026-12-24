@@ -15,7 +15,7 @@ ORACLE = os.getenv("BREWERY_TEST_GGML_ORACLE")
 @unittest.skipUnless(SOURCE and ORACLE, "set BREWERY_TEST_IQ1_S_GGUF and BREWERY_TEST_GGML_ORACLE")
 class NativeOracle(unittest.TestCase):
     def test_all_fixture_values_and_refusal(self):
-        with tempfile.TemporaryDirectory(prefix="ggml-hgn-oracle-", dir="/arboretum") as name:
+        with tempfile.TemporaryDirectory(prefix="ggml-hgn-oracle-") as name:
             dest = Path(name) / "slice.hgn"
             subprocess.run([sys.executable, "-B", ROOT / "tools/cross_container/ggml_in_hgn.py",
                             "pack", SOURCE, dest], check=True, capture_output=True, timeout=15)

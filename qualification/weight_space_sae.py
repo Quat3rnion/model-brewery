@@ -21,6 +21,7 @@ import torch
 from safetensors.torch import load_file, save_file
 
 from weight_space_acceptance import ARB, BASE, LANTERN, PINS, QUALIFICATION, REPO, TRACE_LIBS, require, save, sha
+from acceptance_common import binary_hashes
 
 
 LAYER, ROLE = 16, "l_out"
@@ -78,7 +79,8 @@ class Controller:
             options["feature_steering"] = steering
         job = self.mcp("steer_feature" if steering else "start_trace", input_ids=[model],
                        options=options, idempotency_key=name)["id"]
-        for _ in range(900):
+        deadline = time.monotonic() + 900
+        while time.monotonic() < deadline:
             status = self.mcp("get_job", id=job, wait_ms=500)
             if status["state"] in ("queued", "running"):
                 continue
@@ -203,7 +205,7 @@ def exercise(c, args, run):
     weights = load_file(local / "sae.safetensors")
     save(args.evidence, "steering-diff", diff)
     save(args.evidence, "report", {"qualification":QUALIFICATION, "model_sha256":PINS[BASE],
-        "lanternfish_sha256":LANTERN_SHA, "trained":trained, "imported":imported, "baseline_job_id":baseline,
+        "lanternfish_sha256":LANTERN_SHA, "binary_sha256":binary_hashes(args.bins), "trained":trained, "imported":imported, "baseline_job_id":baseline,
         "steered_job_id":steered, "steering":steering, "max_shared_model_logit_shift":shift,
         "decoder_direction_l2":float(weights["W_dec"][feature].norm()),
         "w4":"Not run: steering changes activations, not model weights."})

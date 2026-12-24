@@ -28,7 +28,10 @@ export interface ProgressDetail {
   /** 1-based */
   input_index: number | null;
   input_count: number | null;
+  /** Producer clock. Compare it only with other times from the same producer. */
   updated_at_ms: number | null;
+  /** Browser time when this measurement arrived. Judge its age by this time. */
+  received_at_ms?: number;
   estimated: boolean;
   /**
    * Activity snapshot by logical worker slot (not a CPU core ID), sorted by
@@ -63,13 +66,46 @@ export function readThreads(v: unknown): ThreadActivity[] | null {
 }
 
 /**
+ * True if the newest measurement is too old to describe current work. Worker
+ * and browser clocks can differ, so this uses the arrival time when it is known.
+ */
+export function isStale(d: ProgressDetail, now: number): boolean {
+  const at = d.received_at_ms ?? d.updated_at_ms;
+  return at !== null && now - at >= STALE_MS;
+}
+
+/** Browser time when the newest measurement of each running job arrived. */
+export class Received {
+  #jobs = new Map<string, { stamp: string; at: number }>();
+
+  /** Returns true when a job has a new measurement. */
+  observe(jobs: readonly JobSummary[], now: number): boolean {
+    const seen = new Set<string>();
+    let changed = false;
+    for (const job of jobs) {
+      const d = job.state === 'running' ? readDetail(job.progress_detail) : null;
+      if (!d) continue;
+      seen.add(job.id);
+      const stamp = d.updated_at_ms === null ? JSON.stringify(job.progress_detail) : String(d.updated_at_ms);
+      if (this.#jobs.get(job.id)?.stamp === stamp) continue;
+      this.#jobs.set(job.id, { stamp, at: now });
+      changed = true;
+    }
+    for (const id of [...this.#jobs.keys()]) if (!seen.has(id)) this.#jobs.delete(id);
+    return changed;
+  }
+
+  at(jobId: string): number | undefined { return this.#jobs.get(jobId)?.at; }
+}
+
+/**
  * Threads to show for a job, or null. Only while the job runs without a
  * cancel request and the detail is fresh; a stale snapshot is not current
  * activity.
  */
 export function threadsFor(job: JobSummary, d: ProgressDetail, now: number): ThreadActivity[] | null {
   if (!d.threads || job.state !== 'running' || job.cancel_requested) return null;
-  if (d.updated_at_ms === null || now - d.updated_at_ms >= STALE_MS) return null;
+  if (d.updated_at_ms === null || isStale(d, now)) return null;
   return d.threads;
 }
 
@@ -193,7 +229,8 @@ export function detailLines(d: ProgressDetail, now: number): { main: string; ext
   else if (d.files_total !== null) extra.push(`${counted(d.files_total, 'files')} in this phase`);
   else if (d.files_completed !== null) extra.push(`${counted(d.files_completed, 'files')} complete`);
   if (d.current_file) extra.push(`${fileVerb(d.phase)}: ${d.current_file}`);
-  return { main: `${phaseLabel(d.phase)}: ${amt}${pct}`, extra, age: d.updated_at_ms !== null ? `Updated ${ageText(now - d.updated_at_ms)}` : null };
+  return { main: `${phaseLabel(d.phase)}: ${amt}${pct}`, extra, age: d.updated_at_ms === null ? null
+    : d.received_at_ms !== undefined ? `Measurement received ${ageText(now - d.received_at_ms)}` : `Updated ${ageText(now - d.updated_at_ms)}` };
 }
 
 /**
@@ -228,7 +265,10 @@ export function legacyDetail(p: Progress): ProgressDetail | null {
 
 export interface LiveSample {
   jobId: string;
+  /** Observer clock. */
   observedAt: number;
+  /** Browser time when this observation first arrived. */
+  receivedAt?: number;
   source: string | null;
   detail: ProgressDetail;
 }
@@ -250,8 +290,8 @@ export function parseLive(v: unknown): LiveSample | null {
 export function liveFor(job: JobSummary, live: LiveSample | null, now: number): LiveSample | null {
   if (!live || job.state !== 'running' || isTerminal(job.state) || job.cancel_requested || live.jobId !== job.id) return null;
   if (readDetail(job.progress_detail)) return null;
-  // Freshness is the observation time only; a later detail timestamp inside the sample does not refresh it.
-  const age = now - live.observedAt;
+  // Freshness is the arrival of the observation only; a later detail timestamp inside the sample does not refresh it.
+  const age = now - (live.receivedAt ?? live.observedAt);
   return age >= -5_000 && age < STALE_MS ? live : null;
 }
 
@@ -300,16 +340,16 @@ export function feedRates(tracker: RateTracker, jobs: JobSummary[], sample: Live
  */
 export function phaseEtaFor(job: JobSummary, view: RateView | null, d: ProgressDetail, now: number): number | null {
   if (job.state !== 'running' || job.cancel_requested) return null;
-  if (d.updated_at_ms !== null && now - d.updated_at_ms >= STALE_MS) return null;
+  if (isStale(d, now)) return null;
   return phaseEta(view, d);
 }
 
 /** The detail a job shows and the rate source that measures it, in display order. */
-export function shownDetail(job: JobSummary, sample: LiveSample | null, now: number): { detail: ProgressDetail; source: RateSource; observed: boolean } | null {
+export function shownDetail(job: JobSummary, sample: LiveSample | null, now: number, receivedAt?: number): { detail: ProgressDetail; source: RateSource; observed: boolean } | null {
   const own = readDetail(job.progress_detail);
-  if (own) return { detail: own, source: 'controller', observed: false };
+  if (own) return { detail: receivedAt === undefined ? own : { ...own, received_at_ms: receivedAt }, source: 'controller', observed: false };
   const l = liveFor(job, sample, now);
-  if (l) return { detail: l.detail, source: 'live', observed: true };
+  if (l) return { detail: l.receivedAt === undefined ? l.detail : { ...l.detail, received_at_ms: l.receivedAt }, source: 'live', observed: true };
   return null;
 }
 
@@ -320,12 +360,14 @@ function phaseOf(e: JobEvent): string | null {
   if (d) return d.phase;
   const p = e.progress;
   if (p && typeof p === 'object' && typeof (p as { phase?: unknown }).phase === 'string') return (p as { phase: string }).phase;
-  return typeof p === 'string' ? '' : null;
+  // The controller sends plain text here. Different text is a different step.
+  return typeof p === 'string' ? p : null;
 }
 
 /**
  * Event log rows. A run of progress-only events with the same state and
- * phase keeps only its last event; `collapsed` counts the hidden ones.
+ * phase, or the same progress text, keeps only its last event; `collapsed`
+ * counts the hidden ones.
  * State changes, phase changes and events with an error are always kept.
  */
 export function summarizeHistory(events: JobEvent[]): { event: JobEvent; collapsed: number }[] {

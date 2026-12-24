@@ -6,7 +6,7 @@ use crate::{
 use axum::response::{IntoResponse, Response};
 use brewery_worker::locate_edit;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, os::unix::fs::MetadataExt};
 
 pub(crate) use brewery_worker::scratch_eval::{CHECKS as CHECK, GGUF as CONVERT};
 pub(super) const GGUF: &str = "model.gguf";
@@ -195,10 +195,70 @@ pub(crate) fn prepare_enqueue(app: &App, mut job: Job, envelope: &Envelope) -> R
     Ok(job)
 }
 
+/// Identity of a private GGUF whose content matched its receipt.
+#[derive(PartialEq)]
+pub(crate) struct Verified {
+    sha256: String,
+    device: u64,
+    inode: u64,
+    bytes: u64,
+    modified: (i64, i64),
+}
+
+impl Verified {
+    fn stat(path: &FsPath, sha256: &str) -> std::result::Result<Self, crate::Error> {
+        let meta = open_regular(path)?.metadata()?;
+        Ok(Self {
+            sha256: sha256.into(),
+            device: meta.dev(),
+            inode: meta.ino(),
+            bytes: meta.len(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+        })
+    }
+}
+
+fn verify_file(path: &FsPath, sha: &str, bytes: u64) -> std::result::Result<Verified, crate::Error> {
+    use std::io::Read as _;
+    let identity = Verified::stat(path, sha)?;
+    let mut file = open_regular(path)?;
+    let mut magic = [0; 4];
+    file.read_exact(&mut magic)?;
+    if &magic != b"GGUF" || identity.bytes != bytes || scratch::file_sha256(&mut file)? != sha {
+        return Err("private GGUF file does not match its conversion result".into());
+    }
+    file.sync_all()?;
+    Ok(identity)
+}
+
+/// Hash the converter output without the store lock. `finish` checks the rest.
+pub(super) fn verify_output(
+    store: &crate::store::StoreLock,
+    job: &Job,
+    result: &Value,
+) -> std::result::Result<Option<Verified>, crate::Error> {
+    let (staged, destination) = {
+        let store = store.lock().map_err(|_| "store lock")?;
+        let envelope = store.envelope(&job.id)?;
+        let id = &envelope.inputs.first().ok_or("missing conversion input")?.id;
+        (
+            output_path(&store, job),
+            store.scratch_root().join(id).join(GGUF),
+        )
+    };
+    let artifact = &result["artifact"];
+    let (Some(sha), Some(bytes)) = (artifact["sha256"].as_str(), artifact["bytes"].as_u64()) else {
+        return Ok(None);
+    };
+    let path = if staged.exists() { staged } else { destination };
+    verify_file(&path, sha, bytes).map(Some)
+}
+
 pub(crate) fn finish(
     store: &Store,
     job: &Job,
     result: &Value,
+    verified: Option<Verified>,
 ) -> std::result::Result<Option<(Revision, Value)>, crate::Error> {
     let envelope = store.envelope(&job.id)?;
     let id = &envelope.inputs[if job.kind == CHECK { 3 } else { 0 }].id;
@@ -284,18 +344,16 @@ pub(crate) fn finish(
     let destination = directory.join(GGUF);
     // A retry after a controller exit may find the verified rename already done.
     let moved = !staged.exists();
-    let mut file = open_regular(if moved { &destination } else { &staged })?;
-    let mut magic = [0; 4];
-    use std::io::Read as _;
-    file.read_exact(&mut magic)?;
-    if &magic != b"GGUF"
-        || file.metadata()?.len() != bytes
-        || scratch::file_sha256(&mut file)? != sha
-    {
-        return Err("private GGUF file does not match its conversion result".into());
+    let path = if moved { &destination } else { &staged };
+    // The full hash ran outside the store lock. Accept only the same file.
+    match verified {
+        Some(verified) if verified == Verified::stat(path, sha)? => {}
+        Some(_) => return Err("private GGUF file changed after its hash".into()),
+        None => {
+            verify_file(path, sha, bytes)?;
+        }
     }
     if !moved {
-        file.sync_all()?;
         fs::rename(&staged, &destination)?;
         File::open(directory)?.sync_all()?;
         File::open(staged.parent().unwrap())?.sync_all()?;

@@ -12,6 +12,18 @@ shift 3
 umask 077
 mkdir -- "$out"
 export LC_ALL=C
+# The codecs that the converter arguments ask a GPU for, as release_check.py
+# derives them. Every profile encodes HT4.
+expected=(ht4)
+previous=
+for argument in "$@"; do
+    case "$previous $argument" in
+        "--profile ht43") expected+=(ht3) ;;
+        "--i4r-backend cuda") expected+=(i4r) ;;
+        "--q4cp-backend cuda") expected+=(q4cp) ;;
+    esac
+    previous=$argument
+done
 {
     printf 'started_utc=%s\nhost=%s\ncwd=%q\n' "$(date -uIs)" "$(hostname)" "$PWD"
     printf 'CUDA_VISIBLE_DEVICES=%q\nCUDA_DISABLE_PTX_JIT=%q\nCUDA_FORCE_PTX_JIT=%q\n' \
@@ -28,7 +40,9 @@ touch -- "$out/encoder-samples.txt" "$out/diagnostics.txt"
 # Runtime/API calls, launches without a measured duration, and decode are not
 # encoder evidence. The following deviceId line is part of the stock record.
 set +e
-env CUDA_INJECTION64_PATH="$collector" "$@" 2>&1 |
+# The collector prints to stdout. Keep the converter's stderr out of the parser,
+# so that a log line shaped like a record cannot count as kernel activity.
+env CUDA_INJECTION64_PATH="$collector" "$@" 2> "$out/converter.stderr" |
     TRACE_OUT="$out" awk '
         function save(line) { print substr(line,1,4096) >> sample }
         BEGIN {
@@ -62,12 +76,19 @@ env CUDA_INJECTION64_PATH="$collector" "$@" 2>&1 |
     '
 status=("${PIPESTATUS[@]}")
 set -e
+truncate -s '<1M' "$out/converter.stderr"
+missing=()
+for codec in "${expected[@]}"; do
+    awk -v codec="$codec" '$1 == codec && $2 > 0 {found=1} END {exit !found}' \
+        "$out/encoder-counts.tsv" || missing+=("$codec")
+done
 observed=not-observed
-if (( status[1] == 0 )) && awk 'NR>1 && $2>0 {found=1} END {exit !found}' "$out/encoder-counts.tsv"; then
+if (( status[1] == 0 && ${#missing[@]} == 0 )); then
     observed=observed
 fi
 {
     printf 'encoder_activity=%s\nrun_finished=yes\n' "$observed"
+    printf 'expected_codecs=%s\nmissing_codecs=%s\n' "${expected[*]}" "${missing[*]-}"
     printf 'command_exit=%s\ncollector_parse_exit=%s\nfinished_utc=%s\n' "${status[@]}" "$(date -uIs)"
 } > "$out/status.new"
 mv -- "$out/status.new" "$out/status.txt"

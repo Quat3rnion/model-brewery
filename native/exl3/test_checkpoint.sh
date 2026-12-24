@@ -4,7 +4,7 @@ export LC_ALL=C
 cli=${1:?usage: test_checkpoint.sh CHECKPOINT_CLI [cpu|cuda|rocm]}
 backend=${2:-cpu}
 case "$backend" in cpu|cuda|rocm) ;; *) exit 2 ;; esac
-work=$(mktemp -d "${TMPDIR:-/arboretum}/exl3-checkpoint-test.XXXXXXXX")
+work=$(mktemp -d "${TMPDIR:-/tmp}/exl3-checkpoint-test.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 
 fail() {

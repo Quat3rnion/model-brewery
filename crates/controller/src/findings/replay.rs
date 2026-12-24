@@ -43,6 +43,8 @@ pub(super) async fn start(
             ));
         }
         input_hash(&store, &target)?;
+        row.summary.model = target.clone();
+        require_latest(&store, &row)?;
         for experiment in &original.experiments {
             match &experiment.spec {
                 Spec::Job { request } if request["kind"] == "trace" => {
@@ -108,11 +110,14 @@ pub(super) async fn start(
     let mut row = draft.clone();
     tokio::spawn(async move {
         let _slot = slot;
-        match run(&app, &original, &mut row).await {
+        let mut made = Made::default();
+        match run(&app, &original, &mut row, &mut made).await {
             Ok(()) => row.summary.state = Status::Ready,
             Err(err) => {
+                let mut error = err.1;
+                error.push_str(&made.remove(&app, &row.summary.id).await);
                 row.summary.state = Status::Failed;
-                row.summary.error = Some(err.1);
+                row.summary.error = Some(error);
                 row.summary.verdict = inconclusive("Replay did not complete.");
                 row.comparison.clear();
             }
@@ -132,7 +137,57 @@ pub(super) async fn start(
     Ok((StatusCode::ACCEPTED, Json(draft)))
 }
 
-async fn run(app: &Arc<App>, source: &Finding, row: &mut Finding) -> Result<()> {
+/// What one replay queued and created, for removal after a failure.
+#[derive(Default)]
+struct Made {
+    jobs: Vec<String>,
+    scratch: Vec<String>,
+}
+
+impl Made {
+    /// Cancel pending jobs and discard the scratch children. Returns the text
+    /// that records each child in the failed finding.
+    async fn remove(self, app: &Arc<App>, finding: &str) -> String {
+        for id in &self.jobs {
+            let cancelled = app
+                .store
+                .lock()
+                .map_err(|e| e.to_string())
+                .and_then(|mut store| store.cancel(id).map_err(|e| e.to_string()));
+            if let Err(err) = cancelled {
+                eprintln!("Could not cancel replay job {id}: {err}");
+            }
+        }
+        let api = crate::scratch::router().with_state(app.clone());
+        let mut report = String::new();
+        for id in self.scratch.iter().rev() {
+            // A running job holds its scratch input until the worker stops.
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let outcome = loop {
+                let outcome = post(
+                    &api,
+                    &format!("/scratch/{id}/discard"),
+                    &format!("finding-{finding}-discard-{id}"),
+                    json!({}),
+                )
+                .await;
+                match outcome {
+                    Err(ApiError(StatusCode::CONFLICT, _)) if Instant::now() < deadline => {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    outcome => break outcome,
+                }
+            };
+            report.push_str(&match outcome {
+                Ok(_) => format!(". Discarded replay scratch {id}"),
+                Err(err) => format!(". Replay scratch {id} was not discarded: {}", err.1),
+            });
+        }
+        report
+    }
+}
+
+async fn run(app: &Arc<App>, source: &Finding, row: &mut Finding, made: &mut Made) -> Result<()> {
     let model = &row.summary.model;
     let mut pin_difference = false;
     for (i, experiment) in source.experiments.iter().enumerate() {
@@ -143,12 +198,12 @@ async fn run(app: &Arc<App>, source: &Finding, row: &mut Finding) -> Result<()> 
             .map(|metric| metric.path.clone())
             .collect();
         let replayed = match &experiment.spec {
-            Spec::Job { request } => run_job(app, model, request, &key, &paths).await?,
+            Spec::Job { request } => run_job(app, model, request, &key, &paths, made).await?,
             Spec::TokenLoss {
                 arguments,
                 preparation,
                 ..
-            } => run_loss(app, model, arguments, preparation, &key, &paths).await?,
+            } => run_loss(app, model, arguments, preparation, &key, &paths, made).await?,
             Spec::Crosscoder { .. } => unreachable!("checked before replay"),
         };
         pin_difference |= [
@@ -193,6 +248,7 @@ async fn run_job(
     request: &Value,
     key: &str,
     paths: &[String],
+    made: &mut Made,
 ) -> Result<Experiment> {
     let mut spec: NewJob = serde_json::from_value(request.clone()).map_err(ApiError::storage)?;
     let sha = {
@@ -210,6 +266,7 @@ async fn run_job(
     let job =
         reply(crate::web::add_job(State(app.clone()), headers, Ok(Json(spec))).await?).await?;
     let job_id = identifier(&job)?;
+    made.jobs.push(job_id.into());
     wait(app, job_id).await?;
     job_evidence(
         &*app.store.lock().map_err(ApiError::storage)?,
@@ -226,6 +283,7 @@ async fn run_loss(
     preparation: &TokenPrep,
     key: &str,
     paths: &[String],
+    made: &mut Made,
 ) -> Result<Experiment> {
     let mut edit = preparation.arguments.clone();
     if preparation.edit == "prune" {
@@ -240,6 +298,11 @@ async fn run_loss(
     )
     .await?;
     let id = identifier(&child)?;
+    // A queued edit has a job ID, and its child has the same ID.
+    if child["provenance"].is_null() {
+        made.jobs.push(id.into());
+    }
+    made.scratch.push(id.into());
     let convert = post(
         &api,
         &format!("/scratch/{id}/gguf"),
@@ -247,6 +310,7 @@ async fn run_loss(
         json!({"sha256":child["sha256"], "assets_id":preparation.assets_id}),
     )
     .await?;
+    made.jobs.push(identifier(&convert)?.into());
     wait(app, identifier(&convert)?).await?;
     let check = post(
         &api,
@@ -255,6 +319,7 @@ async fn run_loss(
         json!({"sha256":child["sha256"]}),
     )
     .await?;
+    made.jobs.push(identifier(&check)?.into());
     wait(app, identifier(&check)?).await?;
     let mut query: crate::diff::LossSlice =
         serde_json::from_value(arguments.clone()).map_err(ApiError::storage)?;

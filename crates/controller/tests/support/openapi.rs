@@ -106,6 +106,7 @@ fn contract_covers_the_controller_operations_and_resolves_local_refs() {
         ("post", "/api/findings/{id}/evidence", "addFindingEvidence"),
         ("post", "/api/findings/{id}/replay", "replayFinding"),
         ("get", "/api/state", "getState"),
+        ("get", "/api/state/capabilities", "getStateCapabilities"),
         ("get", "/api/releases/activation", "getReleaseActivation"),
         ("get", "/api/evaluation-sets", "listEvaluationSets"),
         ("get", "/api/directions", "listDirections"),
@@ -210,6 +211,11 @@ fn contract_covers_the_controller_operations_and_resolves_local_refs() {
             "requestScratchPublish",
         ),
         ("post", "/api/admin/scratch/{id}/approve", "approveScratch"),
+        (
+            "post",
+            "/api/admin/scratch/{id}/discard-files",
+            "discardScratchFiles",
+        ),
         ("post", "/api/prompts", "createPrompt"),
         ("put", "/api/prompts/{id}", "updatePrompt"),
         ("delete", "/api/prompts/{id}", "deletePrompt"),
@@ -245,6 +251,7 @@ fn contract_covers_the_controller_operations_and_resolves_local_refs() {
         ("post", "/api/saes", "createSae"),
         ("post", "/api/crosscoders", "importCrosscoder"),
         ("get", "/api/crosscoders/{id}", "getCrosscoderDiff"),
+        ("delete", "/api/crosscoders/{id}", "removeCrosscoder"),
         (
             "get",
             "/api/crosscoders/{id}/safetensors",
@@ -252,6 +259,7 @@ fn contract_covers_the_controller_operations_and_resolves_local_refs() {
         ),
         ("post", "/api/saes/{id}/versions", "createSaeVersion"),
         ("get", "/api/saes/{id}/versions/{version}", "getSaeVersion"),
+        ("delete", "/api/saes/{id}/versions/{version}", "removeSaeWeights"),
         (
             "get",
             "/api/saes/{id}/versions/{version}/safetensors",

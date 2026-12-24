@@ -15,6 +15,8 @@ import time
 from weight_space_acceptance import (
     ARB, REPO, FIXTURES, PINS, RUNNER, SAFE, require, save, setup, sha,
 )
+from acceptance_effects import require_efficacy
+from acceptance_common import binary_hashes
 
 RUNTIME = ARB / "w9-runtime"
 LIBRARIES = ARB / "llama-w9/build/bin"
@@ -137,6 +139,7 @@ async def exercise(base, run, args):
         report = {"qualification": "not release-qualified", "parent_safetensors": parent_sha,
                   "parent_gguf": parent_gguf["gguf"]["sha256"],
                   "backend": args.backend, "lanternfish_sha256": sha(runtime / "lanternfish"),
+                  "binary_sha256": binary_hashes(args.bins),
                   "library_sha256": {n: sha(libraries / n) for n in names},
                   "methods": {}}
 
@@ -180,6 +183,7 @@ async def exercise(base, run, args):
                     and len(measured["metrics"]) == 17, "W4 checks incomplete")
             child_path = root / child_id / "model.gguf"
             exact = exact_scores(parent_path, child_path, ids)
+            require_efficacy(method, exact)
             summary = {
                 "case_ids": list(ids), "layers": layers, "steps": args.steps,
                 "optimization_nll": result["optimization_nll"],

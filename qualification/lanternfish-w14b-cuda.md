@@ -100,3 +100,5 @@ All 13 CLI tests and nine harness and placement tests passed.
   This is not the end-to-end edit speed. The original kernel did not support
   this input layout. The run used 10 warm-ups and nine batches of 80 calls;
   see `/arboretum/w14b/acc-check.cpp` and `acc-check.log`.
+
+Report digests: [`lanternfish-w14b-cuda.evidence.sha256`](lanternfish-w14b-cuda.evidence.sha256).

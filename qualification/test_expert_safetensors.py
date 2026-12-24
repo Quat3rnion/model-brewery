@@ -96,7 +96,7 @@ def layer_forward(weights, prefix, token):
 
 class ExpertSafeTensorsTests(unittest.TestCase):
     def setUp(self):
-        scratch = tempfile.TemporaryDirectory(prefix="expert-safetensors-test.", dir="/arboretum")
+        scratch = tempfile.TemporaryDirectory(prefix="expert-safetensors-test.")
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name)
 

@@ -34,7 +34,7 @@ def pin_dir(path):
 
 class SafeTensors(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(dir="/arboretum", prefix="weight-safetensors-")
+        tmp = tempfile.TemporaryDirectory(prefix="weight-safetensors-")
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
 

@@ -947,3 +947,27 @@ fn mcp_routes_trace_and_intervention_tools_without_allowing_route_selection() {
     assert_eq!(diff["qualification"], "not release-qualified");
     assert_eq!(t.launches().len(), 2);
 }
+
+#[test]
+fn mcp_capabilities_do_not_read_the_job_history() {
+    let mut app = Fixture::new();
+    app.launch();
+    let before = call(&app, "get_state", json!({"capabilities_only":true}));
+    // A body that is not text fails each read of the job list. (A list skips a
+    // text body that only fails to decode.)
+    rusqlite::Connection::open(app.path("state/controller.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO jobs(id,state,body,envelope) VALUES ('unreadable','succeeded',X'00','x')",
+            [],
+        )
+        .unwrap();
+    let after = call(&app, "get_state", json!({"capabilities_only":true}));
+    assert_eq!(after["result"]["isError"], false, "{after}");
+    assert_eq!(
+        after["result"]["structuredContent"]["capabilities"],
+        before["result"]["structuredContent"]["capabilities"]
+    );
+    let full = call(&app, "get_state", json!({}));
+    assert_eq!(full["result"]["isError"], true, "{full}");
+}

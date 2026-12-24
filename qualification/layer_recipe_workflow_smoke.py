@@ -10,6 +10,8 @@ from urllib.request import ProxyHandler, Request, build_opener
 from local_sm120 import NoRedirect, controller, request, save
 from test_layer_recipe_gguf import GgufLayerRecipe, read_gguf, sha256 as file_sha256, tree_sha256
 
+from acceptance_common import require
+
 
 def submit(url, body, key):
     req = Request(url + "/api/conversions", json.dumps(body).encode(), {
@@ -52,31 +54,31 @@ def run(args, indexed):
                                  "gguf_hf_output": True, "gguf_safetensors_output": True},
             }}})
             with controller(root, 0) as url:
-                assert request(url, "state")[0]["hosts"][0]["capabilities"]["gguf_layer_recipe"]
+                require(request(url, "state")[0]["hosts"][0]["capabilities"]["gguf_layer_recipe"])
                 models = [(source_kind, source)] + ([("assets", assets)] if assets else [])
                 ids = [request(url, "models", {"host": "tiny", "path": str(path), "kind": kind})[0]["id"]
                        for kind, path in models]
                 body = {"format": "gguf", "input_ids": ids, "options": {"layer_recipe": recipe}}
                 status, flow = submit(url, body, "layer-smoke.v1")
-                assert status == 201
+                require(status == 201)
                 status, replay = submit(url, body, "layer-smoke.v1")
-                assert status == 200 and replay["id"] == flow["id"]
+                require(status == 200 and replay["id"] == flow["id"])
                 until = time.monotonic() + 60
                 while flow["state"] == "running" and time.monotonic() < until:
-                    assert "artifact_model_id" not in flow
+                    require("artifact_model_id" not in flow)
                     time.sleep(.15)
                     flow, _ = request(url, "conversions/" + flow["id"])
                 results = {stage: request(url, "jobs/" + ident)[0]
                            for stage, ident in flow["job_ids"].items()}
-                assert flow["state"] == "succeeded", (flow, results[flow["stage"]])
-                assert set(results) == {"inspect", "plan", "convert", "verify"}
-                assert all(r["state"] == "succeeded" for r in results.values())
+                require(flow["state"] == "succeeded", (flow, results[flow["stage"]]))
+                require(set(results) == {"inspect", "plan", "convert", "verify"})
+                require(all(r["state"] == "succeeded" for r in results.values()))
                 results = {stage: detail["result"] for stage, detail in results.items()}
                 plan = results["inspect"]["layer_recipe_plan"]
                 plan_sha = sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-                assert all(r["layer_plan_sha256"] == plan_sha and r["layer_recipe_plan"] == plan
-                           for r in results.values())
-                assert plan["recipe"] == recipe and plan["assets_sha256"] == assets_sha
+                require(all(r["layer_plan_sha256"] == plan_sha and r["layer_recipe_plan"] == plan
+                           for r in results.values()))
+                require(plan["recipe"] == recipe and plan["assets_sha256"] == assets_sha)
                 source_bundle = (original_sha if indexed else sha256(
                     f"{source.name}\0{source.stat().st_size}\0{original_sha}\n".encode()
                 ).hexdigest())
@@ -84,23 +86,23 @@ def run(args, indexed):
                 if assets:
                     role_manifest += f"assets\0assets\0{assets_sha}\n"
                 source_sha = sha256(("brewery-canonical-source-v1\n" + role_manifest).encode()).hexdigest()
-                assert plan["source_bundle_sha256"] == source_sha
-                assert all(r["source_sha256"] == source_sha and r["inputs"][0]["sha256"] == original_sha
-                           for r in results.values())
+                require(plan["source_bundle_sha256"] == source_sha)
+                require(all(r["source_sha256"] == source_sha and r["inputs"][0]["sha256"] == original_sha
+                           for r in results.values()))
                 state = request(url, "state")[0]
-                assert len(state["models"]) == len(ids) + 1 and len(state["jobs"]) == 4
+                require(len(state["models"]) == len(ids) + 1 and len(state["jobs"]) == 4)
                 artifact = next(m for m in state["models"] if m["id"] == flow["artifact_model_id"])
                 path = Path(artifact["path"])
-                assert artifact["kind"] == "gguf" and path.stat().st_size < 64 << 20
-                assert (file_sha256(path) == results["convert"]["artifact"]["sha256"]
+                require(artifact["kind"] == "gguf" and path.stat().st_size < 64 << 20)
+                require(file_sha256(path) == results["convert"]["artifact"]["sha256"]
                         == results["verify"]["inputs"][1]["sha256"])
                 stored = read_gguf(path)
                 fixture.assert_types({name: ty for name, (_, ty, _) in stored.items()}, (8, 1))
-                assert {name: {"shape": list(shape), "ggml_type": ty} for name, (shape, ty, _) in stored.items()
-                        } == results["verify"]["report"]["stored_tensors"] == plan["tensors"]
-                assert all(stored[name][2] == data for name, data in fixture.vectors.items())
-                assert (tree_sha256(source) if indexed else file_sha256(source)) == original_sha
-                assert assets is None or tree_sha256(assets) == assets_sha
+                require({name: {"shape": list(shape), "ggml_type": ty} for name, (shape, ty, _) in stored.items()
+                        } == results["verify"]["report"]["stored_tensors"] == plan["tensors"])
+                require(all(stored[name][2] == data for name, data in fixture.vectors.items()))
+                require((tree_sha256(source) if indexed else file_sha256(source)) == original_sha)
+                require(assets is None or tree_sha256(assets) == assets_sha)
                 print(json.dumps({"source": source_kind, "original_sha256": original_sha,
                                   "source_sha256": source_sha, "layer_plan_sha256": plan_sha,
                                   "artifact_sha256": file_sha256(path), "stored_ggml_types": [0, 1, 8, 30],

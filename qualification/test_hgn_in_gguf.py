@@ -65,7 +65,7 @@ class HgnInGguf(unittest.TestCase):
                 self.assertEqual(report["schema"], "brewery.cross-container.v1")
                 self.assertEqual(report["scope"], "complete_inventory")
                 self.assertTrue(report["native_decode_bitwise_equal"])
-                self.assertTrue(report["cpu_matvec_bitwise_equal"])
+                self.assertNotIn("cpu_matvec_bitwise_equal", report)
                 self.assertEqual(dst.read_bytes()[:8], b"GGUF\x03\x00\x00\x00")
                 original = dst.read_bytes()
                 dst.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))

@@ -359,7 +359,7 @@ pub fn check_report(
                     .as_str()
                     .is_some_and(|s| !s.trim().is_empty() && s.len() <= 4096)
             })
-            && report["metrics"].is_array()
+            && report["metrics"].as_array().is_some_and(|m| !m.is_empty())
             && report.get("artifact").is_none(),
         "scratch checks report does not match verified inputs or protocol"
     );

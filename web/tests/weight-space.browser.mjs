@@ -47,7 +47,9 @@ const modelLogits = { prompt: 0, rows: [0, 1, 2].map((position) => ({ position, 
 
 const bundle = (sha) => ({
   schema: 'brewery.scratch-checks.v1', id: uuid(40), revision_sha256: sha, parent_sha256: SHA_P, created_at_ms: T0, qualification: 'not release-qualified',
-  integrity: { status: 'passed' }, smoke: { status: 'passed' }, behavior: { status: 'failed', reason: 'locality dropped by 0.04' }, job_refs: [{ job_id: uuid(1), role: 'child', kind: 'evaluate', verified_revision: false }], acknowledged_at_ms: T0 + 5,
+  integrity: { status: 'passed' }, smoke: { status: 'measured' }, behavior: { status: 'failed', reason: 'counterfact_locality_probability: parent 0.95, child 0.91 breaks max_decrease 0.02' },
+  thresholds: { behavior: [{ metric: 'counterfact_locality_probability', max_decrease: 0.02 }] },
+  measured_report: { metrics: [{ name: 'counterfact_locality_probability', parent: 0.95, child: 0.91, better: 'neither' }, { name: 'perplexity', parent: 13.4, child: 13.6, better: 'lower' }], parent_generation: 'Paris.', child_generation: 'Rome.' }, job_refs: [{ job_id: uuid(1), role: 'child', kind: 'evaluate', verified_revision: false }], acknowledged_at_ms: T0 + 5,
 });
 const prov = (id, parent, method, at, operations = []) => ({
   schema: 'brewery.scratch-provenance.v1', parent_id: parent, parent_sha256: SHA_P, revision_id: id, revision_sha256: SHA, worker: 'frame', method, operations,
@@ -242,7 +244,7 @@ try {
       await detail.getByRole('button', { name: 'Tensor diff' }).click();
       await detail.getByRole('rowheader', { name: /blk\.3\.ffn_down\.weight/ }).waitFor();
       await detail.getByRole('button', { name: 'Behavior diff' }).click();
-      await detail.getByText('Regressed').waitFor();
+      await detail.getByText('Regressed', { exact: true }).waitFor();
       // Live: a later poll returns a new child revision.
       await tree.getByText('New').waitFor({ timeout: 12000 });
       await shot('edits');
@@ -265,7 +267,7 @@ try {
       await page.evaluate((id) => (location.hash = `#/edits?rev=${id}`), HGN);
       const detail = main.getByRole('region', { name: /Revision/ });
       await detail.getByText('Decoded-store audit: Passed', { exact: true }).waitFor();
-      await detail.getByText('CPU forward: Passed', { exact: true }).waitFor();
+      await detail.getByText('CPU forward: Measured', { exact: true }).waitFor();
       await detail.getByText('Decoded writers (1)', { exact: true }).click();
       await detail.getByText(/worst expert 3\.2% left/).waitFor();
       await detail.getByText('CPU forward scores (1)', { exact: true }).click();
@@ -281,15 +283,17 @@ try {
       const dialog = page.getByRole('dialog', { name: 'Approve publication' });
       await dialog.getByText(SHA).waitFor();
       await dialog.getByText('Behavior: Failed').waitFor();
-      await dialog.getByText(/1 check did not pass/).waitFor();
+      await dialog.getByRole('row', { name: /^CounterFact locality probability .*0\.95.*0\.91/ }).waitFor();
+      assert.ok(await dialog.getByRole('button', { name: 'Approve this hash' }).isDisabled(), 'a failed check needs an acknowledgement');
       await shot('approve-dialog');
       await dialog.getByRole('button', { name: 'Keep pending' }).click();
       assert.equal(posts.filter((x) => x.path.includes('/approve')).length, 0, 'Keep pending sends nothing');
       await detail.getByRole('button', { name: 'Approve publication…' }).click();
+      await dialog.getByRole('checkbox', { name: /Behavior failed/ }).check();
       await dialog.getByRole('button', { name: 'Approve this hash' }).click();
       await detail.getByText(new RegExp(`Approved\\. Library entry ${uuid(30)}`)).waitFor();
       const post = posts.find((x) => x.path === `/api/admin/scratch/${CHILD}/approve`);
-      assert.deepEqual(post?.body, { sha256: SHA });
+      assert.deepEqual(post?.body, { sha256: SHA, acknowledge_bundle: uuid(40) });
       assert.match(post?.key ?? '', /^approve-[0-9a-f]{32}$/);
     });
 

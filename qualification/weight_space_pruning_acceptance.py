@@ -14,10 +14,12 @@ import time
 from urllib.request import ProxyHandler, Request, build_opener
 
 from weight_space_acceptance import (
-    ARB, ASSETS, HF, LANTERN, PINS, REPO, RUNNER, SAFE, SNAPSHOT_PIN,
+    ARB, ASSETS, HF, LANTERN, PINS, REPO, RUNNER, SAFE, SNAPSHOT_PIN, TRACE_LIBS,
     require, save, setup, sha,
 )
 from test_expert_gguf import fixture, fixture_bytes
+from acceptance_effects import check_pruning
+from acceptance_common import MANIFESTS, binary_hashes
 
 
 LAYER = 8
@@ -124,6 +126,9 @@ def dense(agent, run):
         tensor = agent.call("diff_tensors", a=root["id"], b=child["id"])
         require(len(tensor["tensors"]) == (3 if label.startswith("magnitude-") else 1), "wrong tensor count")
         save(agent.evidence, f"{label}-diff-tensors", tensor)
+        scratch = run / "state" / "scratch"
+        zeroed = check_pruning(scratch / root["id"] / "model.safetensors",
+                               scratch / child["id"] / "model.safetensors", plan)
         child_gguf = agent.convert(child, assets["id"], label)
         child_trace = agent.trace(child, child_gguf, label)
         traces = agent.call("diff_traces", a=parent_trace, b=child_trace, layer=LAYER)
@@ -145,7 +150,8 @@ def dense(agent, run):
         perplexity, = [v for v in behavior["metrics"] if v["name"] == "perplexity"]
         require(all(math.isfinite(perplexity[k]) for k in ("parent", "child")), "invalid perplexity")
         cases.append({"label": label, "plan": plan, "id": child["id"], "sha256": child["sha256"],
-                      "check_status": statuses, "perplexity": perplexity, "delta": child["delta"]})
+                      "check_status": statuses, "perplexity": perplexity, "delta": child["delta"],
+                      "zero_weights": zeroed})
         agent.write("discard_scratch", f"{label}-discard", id=child["id"])
     require({m["id"] for m in agent.call("list_models")["models"]}
             == {m["id"] for m in (*before_models, model, assets)} and sha(SAFE) == PINS[SAFE],
@@ -225,11 +231,14 @@ def main():
             require(sha(actual) == pin, f"input pin mismatch: {actual}")
     runtime_pins = {}
     if not args.expert_only:
+        require(sha(args.runtime_manifest) == MANIFESTS["lanternfish-0ea30b3.libs.sha256"],
+                "runtime manifest pin mismatch")
         for line in args.runtime_manifest.read_text().splitlines():
             digest, path = line.split(maxsplit=1)
             require(sha(Path(path)) == digest, f"runtime library pin mismatch: {path}")
             runtime_pins[path] = digest
-        require(len(runtime_pins) == 4, "expected four pinned CPU runtime libraries")
+        require(len(runtime_pins) == 4 and {Path(p).parent for p in runtime_pins} == {TRACE_LIBS},
+                "expected the four pinned CPU runtime libraries that the trace loads")
     inputs = PINS | {HF / name: sha(HF / name) for name in ASSETS}
     assets_manifest = "".join(f"{inputs[HF / name]}  {name}\n" for name in sorted((*ASSETS, SAFE.name)))
     require(sha256(assets_manifest.encode()).hexdigest() == SNAPSHOT_PIN, "HF snapshot pin mismatch")
@@ -258,7 +267,7 @@ def main():
                         break
                     time.sleep(0.1)
                 require(match and int(match[2]) not in {0, 3000, 4095, 4141}, "no safe loopback port")
-                report = {"qualification": "not release-qualified"}
+                report = {"qualification": "not release-qualified", "binary_sha256": binary_hashes(args.bins)}
                 agent = Agent(match[1], args.root)
                 agent.post("/api/admin/actions", {"action": "set_weight_editor", "worker": "local",
                                                  "enabled": True, "revision": 0})

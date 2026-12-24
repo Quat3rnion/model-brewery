@@ -10,7 +10,7 @@ import stage_local_gguf as stages
 
 class Admission(unittest.TestCase):
     def test_stock_and_weight_prepare_ignore_unavailable_optional_paths(self):
-        with tempfile.TemporaryDirectory(dir="/arboretum") as name:
+        with tempfile.TemporaryDirectory() as name:
             root = Path(name)
             imports, state = root / "imports", root / "state"
             imports.mkdir()
@@ -48,7 +48,7 @@ class Admission(unittest.TestCase):
                                     .isdisjoint(env))
 
     def test_standalone_execution_refuses_changed_runtime_before_engine(self):
-        with tempfile.TemporaryDirectory(dir="/arboretum") as name:
+        with tempfile.TemporaryDirectory() as name:
             root = Path(name)
             state, imports = root / "state", root / "imports"
             work = state / "jobs/test/work"
@@ -86,7 +86,7 @@ class Admission(unittest.TestCase):
                 launch.assert_not_called()
 
     def test_standalone_accepts_only_explicit_direct_assets(self):
-        with tempfile.TemporaryDirectory(dir="/arboretum") as name:
+        with tempfile.TemporaryDirectory() as name:
             root = Path(name)
             source = root / "source.safetensors"
             source.write_bytes(b"weights")
@@ -112,7 +112,7 @@ class Admission(unittest.TestCase):
                     ops.job_inputs(job, standalone=True)
 
     def test_failed_runtime_probe_never_proposes_or_edits_dispatch(self):
-        with tempfile.TemporaryDirectory(dir="/arboretum") as name:
+        with tempfile.TemporaryDirectory() as name:
             root = Path(name)
             release, runtime, llama = (root / n for n in ("release", "runtime", "llama"))
             for path in (release, runtime / "bin", llama):
@@ -137,7 +137,7 @@ class Admission(unittest.TestCase):
             self.assertEqual(dispatch.read_bytes(), original)
 
     def test_only_a_pinned_fork_that_passes_convert_and_verify_is_proposed(self):
-        with tempfile.TemporaryDirectory(dir="/arboretum") as name:
+        with tempfile.TemporaryDirectory() as name:
             root = Path(name)
             release = root / "release"
             release.mkdir()
@@ -188,7 +188,7 @@ class Admission(unittest.TestCase):
                                                "BREWERY_GGUF_ROCMFPX_SHA256": pin})
 
     def test_upgrade_keeps_existing_roots_and_workers_but_drops_stale_fork(self):
-        with tempfile.TemporaryDirectory(dir="/arboretum") as name:
+        with tempfile.TemporaryDirectory() as name:
             root = Path(name)
             old = root / "old"
             release, runtime, llama = (root / n for n in ("release", "runtime", "llama"))
@@ -243,7 +243,7 @@ class Admission(unittest.TestCase):
             self.assertNotIn("BREWERY_GGUF_ROCMFPX_SHA256", cfg["engine_env"])
 
     def test_packed_hgn_reaches_unchanged_memory_gate_only_for_local_file(self):
-        with tempfile.TemporaryDirectory(dir="/arboretum") as name:
+        with tempfile.TemporaryDirectory() as name:
             imports = Path(name)
             source = imports / "native.hgn"
             source.write_bytes(b"HGN1")
@@ -259,7 +259,7 @@ class Admission(unittest.TestCase):
                     ops.precheck(req)
 
     def test_stock_only_upgrade_preserves_admission_roots_without_standalone(self):
-        with tempfile.TemporaryDirectory(dir="/arboretum") as name:
+        with tempfile.TemporaryDirectory() as name:
             root = Path(name)
             old, release = root / "old", root / "release"
             for path in (release, old / "imports", old / "worker", old / "bin/weight-runtime-packed"):
@@ -297,7 +297,7 @@ class Admission(unittest.TestCase):
                     ops.precheck({"op": "prepare", "action": "start", "job": job})
 
     def test_visual_and_reviewed_apply_paths_stay_inside_worker(self):
-        with tempfile.TemporaryDirectory(dir="/arboretum") as name:
+        with tempfile.TemporaryDirectory() as name:
             root = Path(name)
             imports = root / "imports"
             imports.mkdir()
@@ -327,7 +327,7 @@ class Admission(unittest.TestCase):
                     ops.precheck(req)
 
     def test_only_local_allowlisted_inputs_and_bounded_options(self):
-        with tempfile.TemporaryDirectory(dir="/arboretum") as name:
+        with tempfile.TemporaryDirectory() as name:
             root = Path(name)
             source = root / "model.gguf"
             source.write_bytes(b"GGUF")
@@ -390,7 +390,7 @@ class Admission(unittest.TestCase):
                 ops.headroom("convert", 1024)
 
     def test_fork_options_are_separate_and_need_the_staged_binary(self):
-        with tempfile.TemporaryDirectory(dir="/arboretum") as name:
+        with tempfile.TemporaryDirectory() as name:
             root = Path(name)
             inp, fork, pin = (root / n for n in ("source.gguf", "llama-quantize-rocmfpx", "rocmfpx.sha256"))
             inp.write_bytes(b"GGUF")

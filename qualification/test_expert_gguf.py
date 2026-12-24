@@ -188,7 +188,7 @@ def fixture_bytes(fields, tensors):
 
 class ExpertGGUFTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR", "/arboretum"))
+        self.temp = tempfile.TemporaryDirectory(dir=tempfile.gettempdir())
         self.addCleanup(self.temp.cleanup)
         root = Path(self.temp.name)
         self.source, self.plan, self.output = [root / name for name in ("source.gguf", "plan.json", "result.gguf")]
