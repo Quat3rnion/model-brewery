@@ -73,7 +73,7 @@
         {/if}
         <span class="hint" id="{idPrefix}-{r.kind}-hint">
           {loading && fact.status==='unknown' ? 'Reading saved job evidence…' : fact.summary}
-          {#if fact.jobId}<a href="#/jobs/{encodeURIComponent(fact.jobId)}" aria-label="{r.label} evidence job">Job evidence</a>{/if}
+          {#if fact.jobId}<a href="#/jobs/{encodeURIComponent(fact.jobId)}" aria-label="Job evidence: {r.label}">Job evidence</a>{/if}
         </span>
       </div>
     {/each}

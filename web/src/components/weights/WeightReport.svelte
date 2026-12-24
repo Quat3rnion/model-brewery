@@ -107,7 +107,8 @@
           <h3 class="h" id="{uid}-p">Proposed values ({proposal.edits.length})</h3>
           <span class="xs muted">{#if oneTensor}Tensor <span class="mono break">{oneTensor}</span>{" · "}{/if}Source SHA-256 <span class="mono" title={proposal.source_sha256}>{shortHash(proposal.source_sha256)}</span></span>
         </div>
-        <div class="table-wrap scroll">
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard users must be able to scroll this table.) -->
+        <div class="table-wrap scroll" role="region" aria-label="Proposed values scroll area" tabindex="0">
           <table class="data stackable">
             <thead>
               <tr>{#if !oneTensor}<th scope="col">Tensor</th>{/if}<th scope="col">Coordinate</th><th scope="col">Type</th><th scope="col">Requested</th><th scope="col">Stored before</th><th scope="col">Stored after</th><th scope="col">Change</th></tr>

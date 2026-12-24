@@ -30,7 +30,8 @@
   const colors = $derived(COLORS[theme.resolved === 'light' ? 'light' : 'dark']);
 
   const GOLDEN = Math.PI * (3 - Math.sqrt(5));
-  const SPACING = 11;
+  // Neighbours stay at least 24 px apart, so each dot has a 24 px target.
+  const SPACING = 16;
   function radius(t: TensorInfo) {
     return 3 + 6 * (Math.log2(t.elements + 1) / maxLog);
   }
@@ -42,6 +43,12 @@
     const ext = Math.max(18, ...pts.map((p) => Math.hypot(p.x, p.y) + p.r)) + 3;
     return { pts, size: ext * 2, ext };
   }
+
+  const PAGE = 50;
+  let page = $state(0);
+  const pages = $derived(Math.max(1, Math.ceil(flat.length / PAGE)));
+  const at = $derived(Math.min(page, pages - 1));
+  $effect(() => { void [query, roles]; page = 0; });
 
   const optId = (t: TensorInfo) => `${uid}-t${t.order}`;
   const activeT = $derived(flat.find((t) => t.name === active) ?? null);
@@ -173,9 +180,37 @@
         <span class="mono break">{activeT.name}</span>
         <span class="muted">· {activeT.shape.join(' × ')} · {activeT.dtype} · {activeT.elements.toLocaleString()} values{#if blockedReason(activeT)} · {blockedReason(activeT)}{/if}</span>
       {:else}
-        <span class="muted">Click a dot, or focus the map and use the arrow keys. Enter opens the tensor.</span>
+        <span class="muted">Click a dot, or focus the map and use the arrow keys. Enter opens the tensor. The table has the same tensors by name.</span>
       {/if}
     </p>
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard users must be able to scroll this table.) -->
+    <div class="table-wrap names" role="region" aria-label="Tensor table, scroll area" tabindex="0">
+      <table class="data stackable">
+        <caption class="sr-only">Tensors by name</caption>
+        <thead><tr><th scope="col">Tensor</th><th scope="col">Role</th><th scope="col">Shape</th><th scope="col">Type</th></tr></thead>
+        <tbody>
+          {#each flat.slice(at * PAGE, (at + 1) * PAGE) as t (t.name)}
+            {@const why = blockedReason(t)}
+            <tr class:cur={selected === t.name}>
+              <td class="name">
+                {#if why}<span class="mono xs break">{t.name}</span><span class="xs muted">{why}</span>
+                {:else}<button type="button" class="open mono xs" aria-current={selected === t.name ? 'true' : undefined} onclick={() => open(t)}>{t.name}</button>{/if}
+              </td>
+              <td class="xs" data-label="Role">{t.layer === null ? '' : `L${t.layer} · `}{ROLES.find((r) => r.id === t.role)?.label}</td>
+              <td class="mono xs num" data-label="Shape">{t.shape.join(' × ')}</td>
+              <td class="mono xs" data-label="Type">{t.dtype}</td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+    </div>
+    {#if pages > 1}
+      <nav class="row" aria-label="Tensor table pages">
+        <button type="button" class="btn small" aria-disabled={at === 0} onclick={() => { if (at > 0) page = at - 1; }}>Previous</button>
+        <span class="xs muted num">{(at * PAGE + 1).toLocaleString()}–{Math.min(flat.length, (at + 1) * PAGE).toLocaleString()} of {flat.length.toLocaleString()}</span>
+        <button type="button" class="btn small" aria-disabled={at === pages - 1} onclick={() => { if (at < pages - 1) page = at + 1; }}>Next</button>
+      </nav>
+    {/if}
   {/if}
 </div>
 
@@ -263,6 +298,12 @@
     cursor: pointer;
     box-shadow: 0 0 0 1px var(--surface);
   }
+  .dot::before {
+    content: '';
+    position: absolute;
+    inset: calc((100% - 24px) / 2);
+    border-radius: 50%;
+  }
   .dot:hover {
     box-shadow: 0 0 0 2px var(--text-2);
     z-index: 1;
@@ -278,6 +319,36 @@
   .dot.sel {
     box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--accent);
     z-index: 3;
+  }
+  .names {
+    max-height: 260px;
+    overflow: auto;
+    border: 1px solid var(--line-soft);
+    border-radius: var(--r-tile);
+  }
+  .names tr.cur {
+    background: var(--accent-soft);
+  }
+  .name {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    min-width: 12rem;
+  }
+  .open {
+    min-height: 24px;
+    padding: 0;
+    border: none;
+    background: none;
+    color: var(--accent);
+    text-align: left;
+    text-decoration: underline;
+    overflow-wrap: anywhere;
+    cursor: pointer;
+  }
+  .btn[aria-disabled='true'] {
+    opacity: 0.5;
+    cursor: not-allowed;
   }
   .now {
     margin: 0;

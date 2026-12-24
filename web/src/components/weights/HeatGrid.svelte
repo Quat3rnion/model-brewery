@@ -4,7 +4,7 @@
   // or drag selects a rectangle; a tap on a touch screen toggles one cell. Keys: arrows move and select, Shift+arrows
   // extend, Ctrl+arrows move only, Space toggles, Ctrl/Cmd+A selects the tile,
   // Escape clears; + and - nudge by one stored step (PageUp/PageDown by ten),
-  // Delete resets the selected cells.
+  // Delete resets the selected cells; Ctrl/Cmd+Z undoes the last change.
   import { theme } from '../../lib/theme.svelte';
   import { cellIndex, divergent, keyOf, short, type Tile } from '../../lib/weightmap';
 
@@ -16,6 +16,7 @@
     selectable = () => true,
     onnudge,
     onreset,
+    onundo,
     label,
   }: {
     tile: Tile;
@@ -25,6 +26,7 @@
     selectable?: (index: number[]) => boolean;
     onnudge?: (steps: number) => void;
     onreset?: () => void;
+    onundo?: () => void;
     label: string;
   } = $props();
 
@@ -160,6 +162,9 @@
       const s = outside();
       for (const x of cells) if (selectable(x.index)) s.add(x.key);
       selected = s;
+    } else if (mod && !e.shiftKey && e.key.toLowerCase() === 'z') {
+      e.preventDefault();
+      onundo?.();
     } else if (e.key === 'Escape' && selected.size) {
       e.preventDefault();
       selected = new Set();
@@ -192,7 +197,7 @@
     aria-rowcount={rows}
     aria-colcount={cols}
     aria-activedescendant={focused ? cellId(focused) : undefined}
-    style:grid-template-columns="auto repeat({cols}, minmax(14px, 22px))"
+    style:grid-template-columns="auto repeat({cols}, 24px)"
     onkeydown={key}
     onpointermove={moveDrag}
       onmousedown={(e) => e.preventDefault()}
@@ -295,12 +300,15 @@
     cursor: not-allowed;
   }
   .cell.sel {
-    box-shadow: inset 0 0 0 2px var(--accent);
+    /* Two tones: one of them always stands out from the cell colour. */
+    --ring: inset 0 0 0 2px var(--text), inset 0 0 0 4px var(--bg);
+    box-shadow: var(--ring);
     z-index: 1;
   }
   .cell.foc {
     outline: 2px solid var(--focus);
     outline-offset: 1px;
+    box-shadow: var(--ring, 0 0 transparent), 0 0 0 4px var(--bg);
     z-index: 2;
   }
   .grid:not(:focus-visible) .cell.foc {
@@ -312,8 +320,8 @@
     position: absolute;
     right: 0;
     top: 0;
-    border-style: solid;
-    border-width: 0 7px 7px 0;
-    border-color: transparent var(--text) transparent transparent;
+    width: 11px;
+    height: 11px;
+    background: linear-gradient(to top right, transparent 50%, var(--bg) 50% 64%, var(--text) 64%);
   }
 </style>
