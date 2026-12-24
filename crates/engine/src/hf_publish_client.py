@@ -5,8 +5,12 @@ import sys
 import time
 from pathlib import Path
 
-from huggingface_hub import CommitOperationAdd, HfApi
-from huggingface_hub.errors import HfHubHTTPError
+# Exit codes: 3 import, 4 refused, 5 the branch moved, 6 transport.
+try:
+    from huggingface_hub import CommitOperationAdd, HfApi
+    from huggingface_hub.errors import HfHubHTTPError
+except ImportError:
+    sys.exit(3)
 
 if ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) != 0:  # PR_SET_DUMPABLE
     sys.exit(1)
@@ -29,8 +33,12 @@ for attempt in range(3):
         break
     except HfHubHTTPError as error:
         code = error.response.status_code
+        if code in (401, 403):
+            sys.exit(4)
+        if code in (409, 412):
+            sys.exit(5)
         if attempt == 2 or code not in (400, 408, 429, 500, 502, 503, 504):
-            sys.exit(1)
+            sys.exit(6)
     except RuntimeError as error:
         # hf_xet reports transient HTTP 400 as a RuntimeError, not an
         # HfHubHTTPError. Never print its message or storage ticket.
@@ -38,5 +46,5 @@ for attempt in range(3):
             "HTTP status client error (400", "HTTP status server error (5",
             "status: 400", "status code: 400",
         )):
-            sys.exit(1)
+            sys.exit(6)
     time.sleep(2 ** attempt)

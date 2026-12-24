@@ -120,6 +120,8 @@ enum Case {
     FlippedPayloadByte,
     ChangedTensorType,
     UnpinnedSplitter,
+    MissingToken,
+    TransientVerification,
 }
 
 #[test]
@@ -252,6 +254,16 @@ fn a_splitter_that_differs_from_its_pin_does_not_run() {
 }
 
 #[test]
+fn a_missing_token_fails_before_anything_is_staged() {
+    publish(Case::MissingToken);
+}
+
+#[test]
+fn one_failed_verification_request_does_not_fail_a_committed_upload() {
+    publish(Case::TransientVerification);
+}
+
+#[test]
 fn accepts_real_llama_split_with_a_metadata_only_first_shard() {
     publish(Case::MetadataOnly);
 }
@@ -315,6 +327,9 @@ fn publish(case: Case) {
     let key = key.join("hub-token");
     fs::write(&key, TOKEN).unwrap();
     fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    if matches!(case, Case::MissingToken) {
+        fs::remove_file(&key).unwrap();
+    }
     let (mut a, mut b) = if matches!(case, Case::MetadataOnly) {
         real_split_fixture()
     } else {
@@ -463,6 +478,7 @@ exec(sys.argv[4])
             | Case::FlippedPayloadByte
             | Case::ChangedTensorType
             | Case::UnpinnedSplitter
+            | Case::MissingToken
     );
     let hub = Server::http("127.0.0.1:0").unwrap();
     let port = hub.server_addr().to_ip().unwrap().port();
@@ -470,12 +486,13 @@ exec(sys.argv[4])
     let server = thread::spawn(move || {
         let mut uploaded = BTreeMap::<String, Vec<u8>>::new();
         let mut uploads = 0;
+        let mut failed_verification = false;
         for _ in 0..(if matches!(case, Case::ManyRemotePages) {
             40
-        } else if matches!(case, Case::Retry) {
-            5
+        } else if matches!(case, Case::Retry | Case::TransientVerification) {
+            6
         } else {
-            4
+            5
         }) {
             let Some(mut request) = hub.recv_timeout(Duration::from_secs(3)).unwrap() else {
                 break;
@@ -520,6 +537,13 @@ exec(sys.argv[4])
                     || url == format!("/api/models/org/published/paths-info/{COMMIT}") =>
                 {
                     let scoped = url.contains("/paths-info/");
+                    if scoped && matches!(case, Case::TransientVerification) && !failed_verification {
+                        failed_verification = true;
+                        request
+                            .respond(Response::empty(StatusCode(503)))
+                            .unwrap();
+                        continue;
+                    }
                     let page: u32 = url
                         .split("cursor=")
                         .nth(1)
@@ -621,6 +645,13 @@ exec(sys.argv[4])
         )
         .unwrap();
     let out = cmd.wait_with_output().unwrap();
+    if matches!(case, Case::MissingToken) {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && stderr.contains("token"), "{stderr}");
+        let progress = fs::read_to_string(dir.join("work/progress.json")).unwrap_or_default();
+        assert!(!progress.contains("hf_publish_stage"), "{progress}");
+        return;
+    }
     if invalid || matches!(case, Case::RemoteMismatch) {
         server.join().unwrap();
         assert!(

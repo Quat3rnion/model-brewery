@@ -581,6 +581,10 @@ fn convert_publishes_bundle_with_distinct_encoder_and_executable_digests() {
         r#"#!/bin/sh
 set -eu
 kind="$1"
+if [ "$kind" = 'inspect' ]; then
+  printf '%s\n' '{"source_format":"hf","tensor_payloads_read":false,"outputs":[],"output_hgn_bytes":321}'
+  exit 0
+fi
 while [ "$1" != '--output' ]; do shift; done
 root=$(dirname "$0")
 if [ "$kind" = 'convert' ]; then
@@ -712,4 +716,38 @@ fn delegate_keeps_original_json_bytes_and_workdir() {
     let out = run(tmp.path(), message, "BREWERY_EVAL", &backend);
     assert!(out.status.success());
     assert_eq!(out.stdout, message.as_bytes());
+}
+
+#[test]
+fn convert_checks_disk_space_before_the_converter_starts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let source = root.join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("payload"), "input fixture").unwrap();
+    let marker = root.join("converted-started");
+    let native = executable(
+        root,
+        "converter",
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = convert ]; then : > '{}'; exit 1; fi\nprintf '%s\\n' '{{\"source_format\":\"hf\",\"tensor_payloads_read\":false,\"outputs\":[],\"output_hgn_bytes\":1152921504606846976}}'\n",
+            marker.display()
+        ),
+    );
+    let request = json!({"kind":"convert","inputs":[{"path":source,"kind":"hf","host":"test"}]});
+    let out = run(root, &request.to_string(), "BREWERY_CONVERTER", &native);
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && error.contains("does not fit"), "{error}");
+    assert!(!marker.exists());
+}
+
+#[test]
+fn unknown_arguments_are_refused_before_a_job_is_read() {
+    let out = Command::new(env!("CARGO_BIN_EXE_brewery-engine"))
+        .arg("--qsa-probed")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unknown argument"));
 }

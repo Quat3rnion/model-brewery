@@ -134,7 +134,7 @@ fn members(group: u32) -> Vec<(u32, u64)> {
 }
 
 /// CPU ticks and I/O bytes of the helper's processes.
-fn activity(group: u32) -> u64 {
+pub(crate) fn activity(group: u32) -> u64 {
     let mut total = 0u64;
     for (pid, ticks) in members(group) {
         total = total.wrapping_add(ticks);

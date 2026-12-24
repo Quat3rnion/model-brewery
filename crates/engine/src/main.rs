@@ -533,7 +533,8 @@ fn main() {
             println!("{result}");
             Ok(0)
         })(),
-        _ => run(),
+        [] => run(),
+        _ => Err(anyhow::anyhow!("unknown argument or argument list")),
     };
     let code = match result {
         Ok(code) => code,

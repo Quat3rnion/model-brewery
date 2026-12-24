@@ -4999,7 +4999,12 @@ Set `hf_download` in the worker config. Give it the absolute `hfr` path
 and `max_bytes`. Set `allow_other_jobs: true` on a shared worker. The
 download stage must have room for partial files and the worker's disk
 reserve. A failed Xet file can restart twice. No retry changes the commit
-or switches to HTTP ranges.
+or switches to HTTP ranges. A resumed download needs space only for the files
+that are not complete. A transfer with no progress for 30 minutes stops.
+
+A snapshot download skips a file whose name is outside the path rule (for
+example `figure (1).png`), unless it is a weight file. The engine log names
+each skip.
 
 In MCP, use `create_job`. In REST, use `POST /api/jobs`. To start a download
 on a named worker, send `kind: "hf_download"`, `host`, and
@@ -5044,7 +5049,9 @@ not a Hugging Face token.
    The engine refuses to split without it, and it runs a private copy, so
    do not use a build that loads libraries relative to its own directory.
    The engine compares the type, shape and payload hash of each tensor in
-   the parts with the original before it uploads them. On an indexed scratch editor, set `hf_publish` in
+   the parts with the original before it uploads them.
+   Before it stages a file, the job checks that the Python imports the client,
+   that the token exists and that it can read the repository. On an indexed scratch editor, set `hf_publish` in
    the editor generation's worker config. The editor and its normal worker
    must use the same credential file. For local scratch on the same
    machine, set `hf_publish.scratch_root` to the private controller scratch

@@ -94,6 +94,9 @@ enum Mode {
     Apply(Apply),
 }
 
+// The SafeTensors helper's own inventory limit (tools/weight_safetensors.py).
+const MAX_TENSORS: u64 = 100_000;
+
 fn rank_ok(index: &[u64]) -> bool {
     (1..=4).contains(&index.len())
 }
@@ -116,7 +119,7 @@ impl Mode {
                     Some("inventory") => {
                         let v: Inventory = serde_json::from_value(options)?;
                         ensure!(
-                            v.offset <= 16384 && (1..=128).contains(&v.limit),
+                            v.offset <= MAX_TENSORS && (1..=128).contains(&v.limit),
                             "invalid inventory page"
                         );
                         Self::Inventory(v)
@@ -700,7 +703,7 @@ fn dimensions(value: &Value) -> Option<Vec<u64>> {
 fn check_inventory(report: &Value, request: &Inventory, policy: CodecPolicy) -> Result<()> {
     let total = report["total"]
         .as_u64()
-        .filter(|n| (1..=16384).contains(n))
+        .filter(|n| (1..=MAX_TENSORS).contains(n))
         .context("invalid weight inventory total")?;
     let tensors = report["tensors"]
         .as_array()

@@ -15,7 +15,8 @@ kind, *args = sys.argv[1:]
 arg = lambda key: args[args.index('--' + key) + 1]
 recipe_file = pathlib.Path(arg('recipe'))
 assert stat.S_IMODE(recipe_file.stat().st_mode) == 0o600
-assert recipe_file.parent == pathlib.Path(arg('source')).parent / kind
+# A convert stage runs one inspect first, in its own work directory.
+assert recipe_file.parent in (pathlib.Path.cwd(), pathlib.Path.cwd().parent)
 recipe = json.loads(recipe_file.read_bytes())
 assert recipe == dict(schema='bf16-hgn-tensor-recipe-v1', base_profile='v2',
                      alternate_tensors=['layers.0.mlp.experts.down_proj.weight'])
