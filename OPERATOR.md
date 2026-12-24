@@ -609,6 +609,9 @@ the model can run or that its payload checksums are valid.
 | `exl3_gpu_queue` | Optional. Absolute path of the host's `resource-queue` executable. Required for managed CUDA and ROCm EXL3 layer jobs. |
 | `hf_gguf_build_queue` | Optional. Absolute path of the host's `resource-queue` executable. Runs the HF GGUF engine under the shared `build` gate. See [GGUF output](#gguf-output). |
 | `qsa_training` | Optional. Object with absolute `python`, `trainer` and `gpu_queue` paths. See [QSA indexer training](#qsa-indexer-training). |
+| `engine_deadline_secs` | Optional. The longest time one engine job can run. The default is 604800 (7 days). |
+| `engine_stall_secs` | Optional. The longest time an engine can do no work before the worker stops it. Work is CPU time, read or written bytes, a new process or new output. Time in an admission queue does not count. The default is 21600 (6 hours). |
+| `engine_log_cap_bytes` | Optional. The size limit of `engine-stderr.log`. The worker keeps the newest part. The default is 67108864 (64 MiB). |
 
 The `resource-queue` executable is provided by
 [agent-resource-queue](https://github.com/Quat3rnion/agent-resource-queue).
@@ -627,6 +630,19 @@ generic `admission` wrapper; CPU EXL3 does not use either GPU gate.
 
 The worker owns its cache. The workbench never changes or deletes an original
 model file. Unregistering a library entry removes only the entry.
+
+### Worker jobs
+
+One supervisor process runs each job and holds a lock while it lives. If the
+supervisor ends before the job ends, for example after a kill or a reboot, the
+job fails and does not start again. A stop signal (`SIGTERM`) stops the engine
+and records the job as failed. A conversion that waits for a free slot shows
+`running` with the progress `waiting for a conversion slot`.
+
+A failed or cancelled job keeps its logs and receipts, but not its `work`
+directory. Cache cleanup without `bundle_sha256` also removes `work`
+directories that older failed or cancelled jobs left. The result lists those
+jobs in `swept`. It never removes the output of a successful job.
 
 ## CPU trace jobs
 
