@@ -5750,7 +5750,8 @@
         "type": "object", "required": ["removed", "skipped"], "not": {"required": ["kind"]},
         "properties": {
           "removed": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/components/schemas/Sha256"}},
-          "skipped": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/components/schemas/Sha256"}}
+          "skipped": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/components/schemas/Sha256"}},
+          "swept": {"type": "array", "uniqueItems": true, "description": "Failed or cancelled jobs whose work directory was removed.", "items": {"$ref": "#/components/schemas/Id"}}
         }
       }
     }

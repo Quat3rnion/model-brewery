@@ -265,7 +265,13 @@ pub(crate) fn split_gguf(name: &str) -> Option<(&str, usize, usize)> {
     Some((stem, n.parse().ok()?, right.parse().ok()?))
 }
 
-pub fn read(root: &Path, roots: &[PathBuf], entry: &Entry, offset: u64) -> Result<String> {
+pub fn read(
+    root: &Path,
+    roots: &[PathBuf],
+    entry: &Entry,
+    offset: u64,
+    max: Option<usize>,
+) -> Result<String> {
     relative(&entry.path)?;
     let p = authorized(&root.join(&entry.path), roots)?;
     let mut f = regular(&p)?;
@@ -274,7 +280,8 @@ pub fn read(root: &Path, roots: &[PathBuf], entry: &Entry, offset: u64) -> Resul
         "source changed or invalid offset"
     );
     f.seek(SeekFrom::Start(offset))?;
-    let mut b = vec![0; (entry.bytes - offset).min(CHUNK as u64) as usize];
+    let chunk = max.unwrap_or(CHUNK).clamp(CHUNK, MAX_CHUNK);
+    let mut b = vec![0; (entry.bytes - offset).min(chunk as u64) as usize];
     f.read_exact(&mut b)?;
     Ok(STANDARD.encode(b))
 }
@@ -307,7 +314,10 @@ impl Cache {
         if cached {
             let existing: Bundle = load(&ready.join("manifest.json"))?;
             ensure!(existing.files == b.files, "cached manifest mismatch");
-            verify(&ready.join("data"), b, progress)?;
+            // A preview only reports sizes. A transfer verifies the content.
+            if !preview {
+                verify(&ready.join("data"), b, progress)?;
+            }
             offsets.extend(b.files.iter().map(|f| f.bytes));
         } else {
             for (i, f) in b.files.iter().enumerate() {
@@ -345,6 +355,7 @@ impl Cache {
             available_bytes: free,
             offsets,
             cached,
+            max_chunk: Some(MAX_CHUNK),
         })
     }
 
@@ -370,7 +381,10 @@ impl Cache {
             .context("file not in manifest")?;
         let bytes = STANDARD.decode(data)?;
         ensure!(
-            offset < entry.bytes && bytes.len() as u64 == (entry.bytes - offset).min(CHUNK as u64),
+            offset < entry.bytes
+                && [CHUNK, MAX_CHUNK]
+                    .iter()
+                    .any(|chunk| bytes.len() as u64 == (entry.bytes - offset).min(*chunk as u64)),
             "invalid chunk length"
         );
         let p = staged.join(i.to_string());

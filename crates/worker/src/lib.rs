@@ -19,6 +19,7 @@ pub mod resources;
 pub mod scratch_eval;
 pub mod sensitivity;
 pub mod source_grants;
+pub mod supervised;
 pub mod trace;
 pub mod weight_source;
 pub mod weight_spectra;
@@ -31,8 +32,15 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+/// The transfer chunk that every worker accepts.
 pub const CHUNK: usize = 8 * 1024 * 1024;
+/// The larger chunk that a newer source and target can agree on.
+pub const MAX_CHUNK: usize = 32 * 1024 * 1024;
+/// The limit of a message that carries one chunk as base64.
+pub const CHUNK_LIMIT: u64 = 48 * 1024 * 1024;
 pub const LIMIT: u64 = 16 * 1024 * 1024;
+/// The version of the worker protocol that the probe reply reports.
+pub const PROTOCOL: u32 = 2;
 pub const SUGGEST_PREFIX_BYTES: usize = 4096;
 pub const SUGGEST_ITEMS: usize = 32;
 pub const SUGGEST_PATH_BYTES: usize = 16 * 1024;
@@ -375,6 +383,9 @@ pub enum Rpc {
         root: PathBuf,
         entry: Entry,
         offset: u64,
+        /// The largest chunk that the target accepts. Older workers ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max: Option<usize>,
     },
     Plan {
         id: String,
@@ -406,6 +417,9 @@ pub struct Plan {
     pub cached: bool,
     pub available_bytes: u64,
     pub offsets: Vec<u64>,
+    /// The largest chunk this target accepts. Older workers do not send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_chunk: Option<usize>,
 }
 
 impl Bundle {
@@ -501,7 +515,9 @@ pub fn staging_error(detail: &str) -> &'static str {
         "Pinned publication manifest unavailable; check the configured receipt and source inventory"
     } else if detail.contains("QSA training and held-out corpus must have different content") {
         "QSA training and held-out corpus must have different content"
-    } else if detail.contains("QSA training requires an HF directory and bounded regular corpus files") {
+    } else if detail
+        .contains("QSA training requires an HF directory and bounded regular corpus files")
+    {
         "QSA training requires an HF directory and nonempty regular corpus files, at most 64 MiB each"
     } else if detail.contains("QSA source changed while resolving") {
         "QSA source changed while resolving; submit a new job with a stable checkpoint"
