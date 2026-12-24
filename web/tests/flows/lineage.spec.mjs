@@ -23,6 +23,7 @@ test('Library reports lineage without changing records', async ({ page, controll
 
   await controller.open(page, 'library');
   const panel = page.getByRole('region', { name: 'Model lineage' });
+  await panel.getByText('Model lineage', { exact: true }).click();
   await panel.getByLabel('Target model').selectOption('gguf-a');
   await panel.getByLabel('Candidate 1').selectOption('gguf-b');
   await panel.getByRole('button', { name: 'Check lineage' }).press('Enter');

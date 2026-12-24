@@ -38,7 +38,7 @@
   </p>
   <p class="muted small">
     Rows are layers. Columns show positions and clean to corrupt token IDs.
-    Orange shows negative attribution. Blue shows positive attribution.
+    Amber shows negative attribution. Blue shows positive attribution.
     The color scale is the same for all roles.
   </p>
   <label class="field role"><span>Node role</span>
@@ -56,7 +56,7 @@
       </thead>
       <tbody>
         {#each layers as layer (layer)}
-          <tr><th scope="row">{layer}</th>
+          <tr><th scope="row" class="num">{layer}</th>
             {#each positions as p (p)}
               {@const value = displayed.get(`${layer}:${p}`)}
               {#if value === undefined}
@@ -117,5 +117,12 @@
   }
   table th[scope='row'] {
     white-space: nowrap;
+  }
+  /* The layer stays in view while the positions scroll. */
+  tr > th:first-child {
+    position: sticky;
+    left: 0;
+    z-index: 1;
+    background: var(--surface);
   }
 </style>

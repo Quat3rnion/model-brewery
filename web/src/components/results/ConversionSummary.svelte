@@ -1,5 +1,6 @@
 <script lang="ts">
   import Badge from '../Badge.svelte';
+  import { focusWhenRemoved, pageHeading } from '../../lib/focus';
   import { api, errorText } from '../../lib/api';
   import { basename, formatBytes, MODEL_KINDS } from '../../lib/format';
   import { fileVerificationStatus, NOT_RELEASE_QUALIFIED, obj } from '../../lib/reports';
@@ -33,6 +34,7 @@
     ['Bytes shared with the source', result.reflink_bytes],
   ] as const);
 
+  let link: HTMLElement | undefined = $state();
   let busy = $state(false);
   let error = $state('');
   async function register() {
@@ -72,9 +74,9 @@
   {/if}
   {#if job.state === 'succeeded' && !plan}
     {#if entry}
-      <div class="row"><a class="btn small" href="#/library?entry={encodeURIComponent(entry.id)}">View in Library</a></div>
+      <div class="row"><a class="btn small" bind:this={link} href="#/library?entry={encodeURIComponent(entry.id)}">View in Library</a></div>
     {:else if candidate && registration?.eligible !== false}
-      <div class="row"><button class="btn small" type="button" disabled={busy} onclick={register}>{busy ? 'Registering…' : 'Register in Library'}</button></div>
+      <div class="row"><button class="btn small" type="button" aria-disabled={busy} onclick={register} {@attach focusWhenRemoved(() => link ?? pageHeading())}>{busy ? 'Registering…' : 'Register in Library'}</button></div>
       <p class="xs muted">Registration adds a Library entry. It does not show that the model can run or is release-qualified.</p>
     {:else if candidate && registration?.eligible === false}
       {#each registration.reasons as reason}<p class="xs"><a href={reason.fix_anchor}>{reason.text}</a></p>{/each}

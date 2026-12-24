@@ -74,3 +74,21 @@ test('Focus goes to the page heading when the job ends under an open choice', as
   await expect(main.getByRole('group', { name: 'Confirm cancellation' })).toHaveCount(0);
   await expect(main.getByRole('heading', { level: 1 })).toBeFocused();
 });
+
+test('The dangerous choice stays away from the pointer in a narrow row at the end of the page', async ({ page, controller }) => {
+  await controller.open(page, 'library');
+  await page.getByRole('button', { name: /^Fixture prompt/ }).click();
+  const trigger = page.getByRole('button', { name: 'Delete prompt' });
+  const group = page.getByRole('group', { name: 'Confirm prompt deletion' });
+  for (const part of [0.05, 0.5, 0.95]) {
+    await trigger.scrollIntoViewIfNeeded();
+    const box = await trigger.boundingBox();
+    const point = [box.x + box.width * part, box.y + box.height / 2];
+    await page.mouse.dblclick(...point);
+    await expect(group.getByRole('button', { name: 'Keep prompt' })).toBeFocused();
+    expect(inside(await group.getByRole('button', { name: 'Delete prompt' }).boundingBox(), ...point)).toBe(false);
+    await page.keyboard.press('Escape');
+    await expect(trigger).toBeFocused();
+  }
+  expect(controller.requests('DELETE', '/api/prompts/prompt-a')).toHaveLength(0);
+});

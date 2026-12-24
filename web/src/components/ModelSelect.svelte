@@ -24,7 +24,7 @@
   const id = $derived(givenId ?? `${uid}-model`);
   const allowed = $derived(new Set(kinds));
   const models = $derived(brewery.state?.models ?? []);
-  const options = $derived(modelOptions(models, brewery.state?.hosts ?? [], allowed, exclude, unavailable));
+  const options = $derived(modelOptions(models, brewery.state?.hosts ?? [], allowed, exclude, unavailable, brewery.state?.jobs));
   const kindNames = $derived([...allowed].map(kindLabel).join(', '));
 </script>
 

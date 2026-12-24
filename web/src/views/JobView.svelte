@@ -3,7 +3,7 @@
   import JobProgress from '../components/JobProgress.svelte';
   import { detailLines, readDetail, summarizeHistory } from '../lib/progress';
   import { brewery } from '../lib/store.svelte';
-  import { formatElapsed, formatTime, hostName, isActive, isCancelling, isTerminal, kindLabel, kindTitle, modelLabel, progressText, stateLabel } from '../lib/format';
+  import { formatElapsed, formatTime, hostName, isActive, isCancelling, isTerminal, kindLabel, kindTitle, entryLabel, modelLabel, progressText, stateLabel } from '../lib/format';
   import JobState from '../components/JobState.svelte';
   import CancelButton from '../components/CancelButton.svelte';
   import KeyValues from '../components/KeyValues.svelte';
@@ -12,6 +12,7 @@
   import { jobFixHint } from '../lib/job-hint';
   import { JobReader } from '../lib/job-reader.svelte';
   import LoadError from '../components/LoadError.svelte';
+  import { lastQueue, placeText, queuePlaces } from '../lib/queue';
   import type { JobEvent } from '../lib/types';
 
   let { id }: { id: string } = $props();
@@ -30,7 +31,9 @@
   const history = $derived(summarizeHistory(detail?.events ?? []));
   const job = $derived(detail && summary ? { ...detail, ...summary, result: detail.result, events: detail.events } : (detail ?? summary));
   const elapsed = $derived(job ? formatElapsed(job.started_at, job.finished_at) : '');
-  const hint = $derived(isTerminal(job?.state) && job?.state !== 'succeeded' ? jobFixHint(job?.error, job?.host) : null);
+  const hint = $derived(isTerminal(job?.state) && job?.state !== 'succeeded' ? jobFixHint(job?.error, job?.host, id) : null);
+  const hasResult = $derived(!!job?.has_result || (detail?.result !== undefined && detail?.result !== null));
+  const place = $derived(queuePlaces(brewery.state?.jobs ?? []).get(id));
   const prompt = $derived(job?.prompt_id ? prompts.find((p) => p.id === job.prompt_id) : null);
   const downloadId = $derived(job?.kind === 'hf_download' && job.state === 'succeeded' ? obj(job.result)?.library_model_id : null);
   const download = $derived(typeof downloadId === 'string' ? models.find((m) => m.id === downloadId) : null);
@@ -44,7 +47,7 @@
 </script>
 
 <div class="stack">
-  <p class="small"><a href="#/queue">← All jobs</a></p>
+  <p class="small"><a href={lastQueue.hash}>← All jobs</a></p>
   <div class="head">
     <div class="row">
       <!-- Keep the focus target mounted when the loading title changes. -->
@@ -67,7 +70,7 @@
       <section class="panel">
         <div class="body stack">
           {#if job.state === 'queued' && !isCancelling(job)}
-            <p class="small">Waiting in the queue. It starts when the jobs before it end.</p>
+            <p class="small">{placeText(place)}. It starts when the jobs before it end.</p>
           {:else}
             <JobProgress {job} label="Job progress" />
           {/if}
@@ -77,7 +80,7 @@
       </section>
     {/if}
 
-    {#if job.error}<p class="note bad" role="alert">{job.error}</p>{/if}
+    {#if job.error}<p class="note bad break" role="alert">{job.error}</p>{/if}
     {#if job.state === 'interrupted' || job.state === 'missing'}
       <p class="note warn">The controller lost this job (restart or worker loss). Partial outputs are excluded.</p>
     {/if}
@@ -85,17 +88,19 @@
       <p class="note warn">This job was cancelled. Partial outputs are excluded.</p>
     {/if}
     {#if hint}
-      <p class="small muted">{hint.text} <a href={hint.href}>{hint.label}</a></p>
+      <p class="small muted break">{hint.text}{#if hint.path}{' '}<code>{hint.path}</code>{/if}{#if hint.href}{' '}<a href={hint.href}>{hint.label}</a>{/if}</p>
     {/if}
 
-    <div class="layout">
+    <div class="layout" class:single={!isActive(job.state) && job.state !== 'succeeded' && !hasResult && !download}>
+      <!-- A job that ended without a result says so above. An empty panel adds nothing. -->
+      {#if isActive(job.state) || job.state === 'succeeded' || hasResult || download}
       <section class="panel" aria-labelledby="res-h">
         <header><h2 id="res-h">Result</h2></header>
         <div class="body">
           {#if download}
             <p class="note info">Verified download: <a href="#/library?entry={encodeURIComponent(download.id)}">View {modelLabel(download)} in Library</a></p>
           {/if}
-          {#if job.state === 'succeeded' || job.has_result || (detail && detail.result !== undefined && detail.result !== null)}
+          {#if job.state === 'succeeded' || hasResult}
             <!-- A record from before the job ended has no result. It does not show that the job has none. -->
             {#if reader.finished}
               <JobResult job={reader.finished} />
@@ -105,10 +110,11 @@
               <p class="muted small">Loading result…</p>
             {/if}
           {:else}
-            <p class="muted small">No result{isTerminal(job.state) ? '.' : ' yet.'}</p>
+            <p class="muted small">No result yet.</p>
           {/if}
         </div>
       </section>
+      {/if}
 
       <aside class="stack">
         <section class="panel" aria-labelledby="req-h">
@@ -130,7 +136,7 @@
                   {#each job.input_ids as mid, i (i)}
                     {@const m = models.find((x) => x.id === mid)}
                     <li>
-                      <span>{modelLabel(m)}</span>
+                      <span>{entryLabel(m, brewery.state?.jobs ?? [])}</span>
                       {#if m}<span class="xs muted"> · {kindLabel(m.kind)} · {hostName(hosts, m.host)}</span>{:else}<span class="xs muted mono"> {mid}</span>{/if}
                     </li>
                   {/each}
@@ -191,6 +197,9 @@
     grid-template-columns: minmax(0, 1fr) minmax(260px, 340px);
     gap: var(--s-4);
     align-items: start;
+  }
+  .layout.single {
+    grid-template-columns: minmax(0, 720px);
   }
   @media (max-width: 1000px) {
     .layout {

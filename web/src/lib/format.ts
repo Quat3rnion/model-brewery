@@ -125,6 +125,24 @@ export function modelLabel(m: Model | undefined): string {
   return m.name || basename(m.path);
 }
 
+const byId = new WeakMap<readonly JobSummary[], Map<string, JobSummary>>();
+
+/** GGUF preset from the job that made an entry. Null if the job is not in the list. */
+export function modelPreset(m: Model, jobs: readonly JobSummary[]): string | null {
+  if (m.kind !== 'gguf' || !m.job_id) return null;
+  let index = byId.get(jobs);
+  if (!index) byId.set(jobs, index = new Map(jobs.map((job) => [job.id, job])));
+  const preset = index.get(m.job_id)?.options?.preset;
+  return typeof preset === 'string' && preset ? preset : null;
+}
+
+/** Entry name with its GGUF preset, if the name does not already show it. */
+export function entryLabel(m: Model | undefined, jobs: readonly JobSummary[]): string {
+  const label = modelLabel(m);
+  const preset = m && modelPreset(m, jobs);
+  return preset && !label.toLowerCase().includes(preset.toLowerCase()) ? `${label} · ${preset}` : label;
+}
+
 export function basename(path: string): string {
   const trimmed = path.replace(/\/+$/, '');
   const i = trimmed.lastIndexOf('/');
@@ -205,6 +223,7 @@ export function kindLabel(kind: string): string {
   if (kind === 'qsa-indexer') return 'Trained QSA indexer';
   if (kind === 'hgn-archive') return 'Structural HGN archive';
   if (kind === 'strata') return 'STRATA pack';
+  if (kind === 'gsm8k-evaluation') return 'GSM8K evaluation results';
   return MODEL_KINDS.find((k) => k.value === kind)?.label ?? kind;
 }
 
@@ -232,6 +251,22 @@ const KIND_TITLES: Record<string, string> = {
   trace: 'Activation trace',
   sensitivity: 'Tensor sensitivity',
   circuit: 'Activation attribution',
+  quantization_damage: 'Quantization damage',
+  behavior_direction: 'Behavior direction',
+  imported_direction: 'Imported direction',
+  hf_register: 'Register Hugging Face download',
+  publish_hf: 'Publish to Hugging Face',
+  exl3_layer: 'EXL3 layer',
+  imatrix: 'Importance matrix',
+  gguf_quality: 'GGUF runtime check',
+  strata_inspect: 'STRATA inspect',
+  strata_verify: 'STRATA verify',
+  search_ablation: 'Ablation search',
+  screen_hgn_ablation: 'HGN ablation screen',
+  scratch_indexed_hf: 'Scratch edit (indexed HF)',
+  scratch_hgn_ablation: 'Scratch HGN ablation',
+  scratch_hgn_checks: 'Scratch HGN checks',
+  scratch_locate_edit: 'Locate edit',
 };
 
 export function kindTitle(kind: string): string {

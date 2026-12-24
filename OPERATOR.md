@@ -623,7 +623,7 @@ the model can run or that its payload checksums are valid.
 | `qsa_training` | Optional. Object with absolute `python`, `trainer` and `gpu_queue` paths. See [QSA indexer training](#qsa-indexer-training). |
 | `engine_deadline_secs` | Optional. The longest time one engine job can run. The default is 604800 (7 days). |
 | `engine_stall_secs` | Optional. The longest time an engine can do no work before the worker stops it. Work is CPU time, read or written bytes, a new process or new output. Time in an admission queue does not count. The default is 21600 (6 hours). |
-| `engine_log_cap_bytes` | Optional. The size limit of `engine-stderr.log`. The worker keeps the newest part. The default is 67108864 (64 MiB). |
+| `engine_log_cap_bytes` | Optional. The size limit of `engine-stderr.log`. For a failed engine job, read this file at `<root>/jobs/<job id>/engine-stderr.log` on the worker host. The controller does not copy it. The worker keeps the newest part. The default is 67108864 (64 MiB). |
 
 The `resource-queue` executable is provided by
 [agent-resource-queue](https://github.com/Quat3rnion/agent-resource-queue).

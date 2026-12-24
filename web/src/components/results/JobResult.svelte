@@ -1,6 +1,7 @@
 <script lang="ts">
   import Badge from '../Badge.svelte';
   import KeyValues from '../KeyValues.svelte';
+  import RawJson from '../RawJson.svelte';
   import TraceCompare from './TraceCompare.svelte';
   import RegisterCopy from '../RegisterCopy.svelte';
   import BenchmarkReport from './BenchmarkReport.svelte';
@@ -12,7 +13,7 @@
   import QsaReport from './QsaReport.svelte';
   import { selectionFrom } from '../../lib/components';
   import { missingSuites, readBenchmarkReport, requestedOf } from '../../lib/benchmark';
-  import { formatBytes, shortHash } from '../../lib/format';
+  import { formatBytes } from '../../lib/format';
   import { referenceInfo, accuracyText, isFullSplit, isSynthetic, loadProofText, obj, readScore, fileVerificationStatus, explicitVerdict, NOT_RELEASE_QUALIFIED } from '../../lib/reports';
   import type { JobDetail } from '../../lib/types';
 
@@ -81,20 +82,20 @@
         {#if inputs.length}
           <!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard users must be able to scroll this table.) -->
           <div class="table-wrap" role="region" aria-label="Transfer inputs scroll area" tabindex="0">
-            <table class="data">
+            <table class="data stackable">
               <caption class="sr-only">Inputs of this transfer</caption>
               <thead><tr><th scope="col">{kind === 'transfer' && job.state === 'succeeded' ? 'Copy' : 'Source'}</th><th scope="col">Kind</th><th scope="col">Size</th><th scope="col">Bundle SHA-256</th><th scope="col">On destination</th>{#if kind === 'transfer' && job.state === 'succeeded'}<th scope="col"><span class="sr-only">Library</span></th>{/if}</tr></thead>
               <tbody>
                 {#each inputs as it, i (i)}
                   <tr>
-                    <td class="mono xs break">
+                    <td class="mono xs break path">
                       {#if kind === 'transfer' && job.state === 'succeeded'}{String(it.host ?? '')}:{String(it.path ?? '—')}<div class="muted">from {String(it.source_host ?? '?')}</div>
                       {:else}{String(it.source_host ?? '')}{it.source_host ? ':' : ''}{String(it.path ?? '—')}{/if}
                     </td>
-                    <td class="xs">{String(it.kind ?? '—')}</td>
-                    <td class="num xs">{formatBytes(it.bytes)}</td>
-                    <td class="mono xs" title={String(it.bundle_sha256 ?? '')}>{shortHash(it.bundle_sha256)}</td>
-                    <td>
+                    <td class="xs" data-label="Kind">{String(it.kind ?? '—')}</td>
+                    <td class="num xs" data-label="Size">{formatBytes(it.bytes)}</td>
+                    <td class="mono xs break hash" data-label="Bundle SHA-256">{String(it.bundle_sha256 ?? '—')}</td>
+                    <td data-label="On destination">
                       {#if it.cached === true}<Badge tone="ok" label="Verified copy reused" />
                       {:else if it.cached === false}<Badge tone="muted" label={kind === 'transfer' ? 'Copied' : 'Needs copy'} />
                       {:else}<span class="xs muted">—</span>{/if}
@@ -248,11 +249,11 @@
         <dl class="art small">
           <dt>Kind</dt><dd>{String(artifact.kind ?? '—')}</dd>
           <dt>Path</dt><dd class="mono break">{String(artifact.path ?? '—')}</dd>
-          <dt>SHA-256</dt><dd class="mono break" title={String(artifact.sha256 ?? '')}>{shortHash(artifact.sha256)}</dd>
+          <dt>SHA-256</dt><dd class="mono break">{String(artifact.sha256 ?? '—')}</dd>
           {#if !conversion}<dt>Size</dt><dd class="num">{formatBytes(artifact.bytes)}</dd>{/if}
         </dl>
         {#if Array.isArray(artifact.files)}
-          <details><summary class="xs">{artifact.files.length} files</summary><pre class="block">{JSON.stringify(artifact.files, null, 2)}</pre></details>
+          <RawJson data={artifact.files} label="{artifact.files.length} files" />
         {/if}
       </section>
     {/if}
@@ -264,14 +265,17 @@
       </section>
     {/if}
 
-    <details>
-      <summary class="xs muted">Raw result JSON</summary>
-      <pre class="block">{JSON.stringify(job.result, null, 2)}</pre>
-    </details>
+    <RawJson data={job.result} label="Raw result JSON" muted />
   </div>
 {/if}
 
 <style>
+  @media (min-width: 641px) {
+    .path,
+    .hash {
+      min-width: 200px;
+    }
+  }
   .h {
     font-size: var(--fs-xs);
     text-transform: uppercase;

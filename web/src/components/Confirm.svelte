@@ -48,13 +48,16 @@
 
   const REPEAT_MS = 500;
   const SLOP_PX = 12;
+  const NEAR_PX = 4;
   const uid = $props.id();
   let triggerButton: HTMLButtonElement | undefined = $state();
   let keepButton: HTMLButtonElement | undefined = $state();
   let confirmButton: HTMLButtonElement | undefined = $state();
   let busy = $state(false);
   let error = $state<string | null>(null);
-  let flip = $state(false);
+  // How the two choices sit: in a row, in a reversed row, or in a column in either order.
+  const LAYOUTS = ['', 'flip', 'column', 'column flip'];
+  let layout = $state('');
   let from: { rect: DOMRect; time: number } | undefined = $state.raw();
 
   // Each part gives the focus target for the moment an update removes it.
@@ -65,12 +68,17 @@
   async function ask(event: MouseEvent) {
     from = { rect: (event.currentTarget as HTMLElement).getBoundingClientRect(), time: performance.now() };
     error = null;
-    flip = false;
     open = true;
-    await tick();
-    const a = from.rect;
-    const b = confirmButton?.getBoundingClientRect();
-    flip = !!b && b.left < a.right && b.right > a.left && b.top < a.bottom && b.bottom > a.top;
+    const { detail, clientX: x, clientY: y } = event;
+    // Use the first layout that keeps the dangerous choice away from the pointer.
+    for (const choice of LAYOUTS) {
+      layout = choice;
+      await tick();
+      // Scroll now. Focus would scroll after the check, and could move the choice under the pointer.
+      confirmButton?.scrollIntoView({ block: 'nearest' });
+      const b = confirmButton?.getBoundingClientRect();
+      if (!b || !detail || x < b.left - NEAR_PX || x > b.right + NEAR_PX || y < b.top - NEAR_PX || y > b.bottom + NEAR_PX) return;
+    }
   }
 
   /** True for the second click or tap of the press that opened the group. */
@@ -116,7 +124,7 @@
 
 {#if open}
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions (Escape is a shortcut for the safe button.) -->
-  <div class="confirm" class:note={boxed} class:warn={boxed} class:flip role="group" aria-label={name}
+  <div class="confirm {layout}" class:note={boxed} class:warn={boxed} role="group" aria-label={name}
     {onkeydown} {@attach focusWhenRemoved(afterGroup)}>
     {#if children}<div class="text {small && !boxed ? 'xs' : 'small'}" id="{uid}-text">{@render children()}</div>{/if}
     <div class="choices">
@@ -166,6 +174,16 @@
   }
   .flip .choices {
     flex-direction: row-reverse;
+  }
+  .column .choices {
+    flex-direction: column;
+  }
+  .column.flip {
+    align-items: flex-start;
+    text-align: start;
+  }
+  .column.flip .choices {
+    flex-direction: column-reverse;
   }
   .err {
     color: var(--bad);

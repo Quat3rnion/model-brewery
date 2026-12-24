@@ -308,8 +308,14 @@ pub fn artifact(job: &Job, result: &Value) -> Result<Model, String> {
     {
         return Err("worker did not return a valid GGUF artifact on its producer".into());
     }
+    // Name the recipe, so the outputs of one source are not equal but for the job ID.
+    let recipe = match job.options.get("preset").and_then(Value::as_str) {
+        Some(preset) => format!(" {preset}"),
+        None if job.options.contains_key("layer_recipe") => " layer recipe".into(),
+        None => String::new(),
+    };
     NewModel {
-        name: Some(format!("Converted GGUF ({})", job.id)),
+        name: Some(format!("Converted GGUF{recipe} ({})", job.id)),
         host: job.host.clone(),
         path: path.into(),
         kind: "gguf".into(),

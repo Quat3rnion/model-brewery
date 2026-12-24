@@ -59,7 +59,10 @@ async function requestWithStatus<T>(method: string, path: string, body?: unknown
     try {
       data = JSON.parse(text);
     } catch {
-      if (!response.ok) throw new ApiError(text.slice(0, 500), response.status);
+      // A proxy answers with an HTML page. Do not print its source.
+      if (!response.ok) throw new ApiError(/^\s*</.test(text)
+        ? `The gateway answered with HTTP ${response.status}. This is not a reply from the controller.`
+        : text.slice(0, 500), response.status);
       throw new ApiError('The controller sent a response that is not JSON.', response.status);
     }
   }

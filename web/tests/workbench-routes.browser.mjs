@@ -14,7 +14,7 @@ const routes=[
   ['library','Library'],['queue','Jobs'],['transfers','Transfers'],['compare','Compare'],['trace','Trace'],['edits','Edit sessions'],['trace?job=missing','Trace','trace'],['edits?rev=missing','Edit sessions','edits'],['convert','Convert'],
   ['evaluate','Evaluate'],['benchmarks','Benchmarks'],['calibration','Calibration inputs'],['settings','Settings'],
   [`jobs/${job.id}`,'Convert step','queue'],['profiles?format=gguf','Conversion profiles','convert'],
-  ['weights?source=local-sample','Weight edits','library'],['library?entry=local-sample','Library','library'],
+  ['weights?source=local-sample','Weight edits','library'],['library?entry=local-sample','Library','library','models-h'],
   ['settings/infrastructure?host=frame&section=weights','Settings','settings','weight-settings-h'],
   ['settings/infrastructure?host=frame&section=policy','Settings','settings','host-policy-h'],
   ['settings/infrastructure?host=frame&section=directories','Settings','settings','model-directories-h'],

@@ -1,6 +1,5 @@
 <script lang="ts">
   import { count, fixed, pct, topExperts, usageCoverage, type Phase, type UsageReport } from '../../lib/calibration';
-  import { shortHash } from '../../lib/format';
   import Ids from './Ids.svelte';
 
   let { report }: { report: UsageReport } = $props();
@@ -92,7 +91,7 @@
       <summary class="xs">Sample traces ({report.traces.length})</summary>
       <ul class="traces xs">
         {#each report.traces.slice(0, TRACES_SHOWN) as tr, i (i)}
-          <li><span class="mono" title={tr.sha256 ?? ''}>{shortHash(tr.sha256)}</span> <span class="muted num">{count(tr.prefill_tokens)} prefill · {count(tr.decode_tokens)} decode</span></li>
+          <li><span class="mono break">{tr.sha256 ?? '—'}</span> <span class="muted num">{count(tr.prefill_tokens)} prefill · {count(tr.decode_tokens)} decode</span></li>
         {/each}
       </ul>
       {#if report.traces.length > TRACES_SHOWN}<p class="xs muted">{report.traces.length - TRACES_SHOWN} more traces are not listed.</p>{/if}

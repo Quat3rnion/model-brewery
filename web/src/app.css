@@ -23,6 +23,10 @@
   --fs-title: 0.9375rem; /* panel titles */
   --fs-lg: 1.125rem;
 
+  /* Height of the header part that stays in view; the part above it scrolls away. */
+  --pinned: 64px;
+  --brand-row: 2.75rem;
+
   --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
 }
 
@@ -97,11 +101,16 @@ html {
   font-size: 100%;
   -webkit-text-size-adjust: 100%;
   /* The sticky header must not cover the focused element. */
-  scroll-padding-top: 72px;
+  scroll-padding-top: calc(var(--pinned) + 8px);
 }
-@media (max-width: 760px) {
-  html {
-    scroll-padding-top: 0;
+@media (max-width: 1560px) {
+  :root {
+    --pinned: 53px;
+  }
+}
+@media (max-width: 1120px) {
+  :root {
+    --pinned: 0px;
   }
 }
 body {
@@ -240,6 +249,10 @@ textarea {
   background: var(--bg);
   color: var(--text);
   font-size: var(--fs-md);
+}
+.input::placeholder {
+  color: var(--muted);
+  opacity: 1;
 }
 .input:hover:not(:disabled) {
   border-color: var(--accent);
@@ -486,6 +499,28 @@ pre.block {
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
+  }
+}
+
+/* Progress without a known end. Without motion, a moving bar would look like
+   a fixed share of the work, so fill the track with stripes. */
+.track.indeterminate .fill {
+  width: 30%;
+  animation: track-slide 1.4s ease-in-out infinite;
+}
+@keyframes track-slide {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(340%);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .track.indeterminate .fill {
+    width: 100%;
+    animation: none;
+    background: repeating-linear-gradient(135deg, var(--muted) 0 6px, transparent 6px 12px);
   }
 }
 

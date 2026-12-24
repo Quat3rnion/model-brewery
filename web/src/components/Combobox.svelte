@@ -68,6 +68,14 @@
   let text = $state('');
   let typed = $state(false);
   let active = $state(-1);
+  // Typed text that names no option. It stays in the field with a message.
+  let unmatched = $state(false);
+  $effect(() => {
+    if (value && unmatched) {
+      unmatched = false;
+      typed = false;
+    }
+  });
 
   const selected = $derived(options.find((o) => o.value === value));
   const shownText = $derived(free ? value : (selected?.label ?? (value ? value : '')));
@@ -103,6 +111,7 @@
     const v = o.value === NONE ? '' : o.value;
     value = v;
     typed = false;
+    unmatched = false;
     text = free ? value : value === v ? (o.value === NONE ? '' : o.label) : shownText;
     const keep = onpick?.(o) === true;
     if (keep) {
@@ -112,16 +121,21 @@
     } else close(false);
     input?.focus();
   }
-  function commitTyped() {
+  /** `only`: also take the single option that the text leaves, as Enter does. */
+  function commitTyped(only = false) {
     if (free || !typed) return close(true);
     const t = text.trim();
-    if (!t && optional) {
-      value = '';
+    if (!t) {
+      if (optional) value = '';
+      unmatched = false;
       return close(true);
     }
-    const hit = exactMatch(options, t);
+    const left = only ? filterOptions(options, t).filter((o) => !o.disabled) : [];
+    const hit = exactMatch(options, t) ?? (left.length === 1 ? left[0] : null);
     if (hit) value = hit.value;
-    close(true);
+    // Without a choice to go back to, an empty field would hide the mistake.
+    unmatched = !hit && !value;
+    close(!unmatched);
   }
 
   function onkeydown(e: KeyboardEvent) {
@@ -158,16 +172,18 @@
         if (open || typed) {
           e.preventDefault();
           e.stopPropagation();
+          unmatched = false;
           close(true);
         }
         break;
       case 'Tab':
-        if (open) commitTyped();
+        if (open) commitTyped(true);
         break;
     }
   }
   function oninput() {
     typed = true;
+    unmatched = false;
     if (free) {
       value = text;
       ontextinput?.(text);
@@ -201,8 +217,8 @@
       aria-expanded={open}
       aria-controls={listId}
       aria-activedescendant={open && active >= 0 ? `${id}-o${active}` : undefined}
-      aria-describedby={describedby}
-      aria-invalid={invalid ? 'true' : undefined}
+      aria-describedby={[describedby, unmatched ? `${id}-unmatched` : ''].filter(Boolean).join(' ') || undefined}
+      aria-invalid={invalid || unmatched ? 'true' : undefined}
       placeholder={placeholder || (optional && !free ? optionalLabel : '')}
       {disabled}
       bind:value={text}
@@ -242,10 +258,14 @@
       </div>
     {/if}
   </div>
+  {#if unmatched}<span class="xs unmatched" id="{id}-unmatched" role="status">No single option matches this text. Select one from the list{optional ? `, or clear the text to use “${optionalLabel}”` : ''}.</span>{/if}
   <p class="sr-only" aria-live="polite">{open ? (loading ? 'Loading suggestions' : `${shown.length} option${shown.length === 1 ? '' : 's'}`) : ''}</p>
 </div>
 
 <style>
+  .unmatched {
+    color: var(--warn);
+  }
   .box {
     position: relative;
   }
