@@ -1,7 +1,7 @@
 <script lang="ts">
   import JobProgress from './JobProgress.svelte';
   import { brewery } from '../lib/store.svelte';
-  import { formatTime, hostName, isCancelling, isTerminal, kindTitle, modelLabel, newestFirst, shortHash } from '../lib/format';
+  import { formatTime, hostName, isCancelling, isTerminal, kindTitle, entryLabel, newestFirst, shortHash } from '../lib/format';
   import JobState from './JobState.svelte';
   import CancelButton from './CancelButton.svelte';
   import JobResult from './results/JobResult.svelte';
@@ -41,7 +41,7 @@
                 <span class="xs muted">on {where(job.host, job.requested_host)}</span>
               </div>
               <p class="xs muted break">
-                {job.input_ids.map((id) => modelLabel(models.find((m) => m.id === id))).join(' · ') || 'No inputs'}{#if job.created_at} · {formatTime(job.created_at)}{/if}
+                {job.input_ids.map((id) => entryLabel(models.find((m) => m.id === id), brewery.state?.jobs ?? [])).join(' · ') || 'No inputs'}{#if job.created_at}{' · '}{formatTime(job.created_at)}{/if}
               </p>
               {#if job.state === 'running' || isCancelling(job)}<JobProgress {job} label="Progress of job {job.id}" />{/if}
               {#if job.error}<p class="xs err break" id={problemId}>{job.error}</p>{/if}

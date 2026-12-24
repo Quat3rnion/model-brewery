@@ -3,7 +3,7 @@
   import { live } from './lib/live.svelte';
   import { onMount } from 'svelte';
   import { brewery } from './lib/store.svelte';
-  import { route, VIEWS } from './lib/route.svelte';
+  import { hashParam, route, VIEWS } from './lib/route.svelte';
   import { isActive } from './lib/format';
   import { theme, type ThemePref } from './lib/theme.svelte';
   import ActiveJob from './components/ActiveJob.svelte';
@@ -45,6 +45,7 @@
     if (v !== previous) {
       previous = v;
       // Settings setup links manage focus for their specific destination.
+      if (v === 'library' && hashParam(route.hash, 'entry')) return;
       if (v !== 'settings' || !['#/settings/infrastructure', '#/settings/evaluation'].includes(route.hash.split('?')[0])) {
         queueMicrotask(() => main?.querySelector<HTMLElement>('h1')?.focus());
       }

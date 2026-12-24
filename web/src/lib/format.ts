@@ -125,6 +125,24 @@ export function modelLabel(m: Model | undefined): string {
   return m.name || basename(m.path);
 }
 
+const byId = new WeakMap<readonly JobSummary[], Map<string, JobSummary>>();
+
+/** GGUF preset from the job that made an entry. Null if the job is not in the list. */
+export function modelPreset(m: Model, jobs: readonly JobSummary[]): string | null {
+  if (m.kind !== 'gguf' || !m.job_id) return null;
+  let index = byId.get(jobs);
+  if (!index) byId.set(jobs, index = new Map(jobs.map((job) => [job.id, job])));
+  const preset = index.get(m.job_id)?.options?.preset;
+  return typeof preset === 'string' && preset ? preset : null;
+}
+
+/** Entry name with its GGUF preset, if the name does not already show it. */
+export function entryLabel(m: Model | undefined, jobs: readonly JobSummary[]): string {
+  const label = modelLabel(m);
+  const preset = m && modelPreset(m, jobs);
+  return preset && !label.toLowerCase().includes(preset.toLowerCase()) ? `${label} · ${preset}` : label;
+}
+
 export function basename(path: string): string {
   const trimmed = path.replace(/\/+$/, '');
   const i = trimmed.lastIndexOf('/');

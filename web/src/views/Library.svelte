@@ -1,8 +1,13 @@
+<script module lang="ts">
+  // Keep the registration draft in this tab when the router unmounts this view.
+  const draft = $state({ host: '', path: '', kind: 'gguf', name: '' });
+</script>
+
 <script lang="ts">
   import { tick, untrack } from 'svelte';
   import { api, errorText } from '../lib/api';
   import { brewery } from '../lib/store.svelte';
-  import { BUNDLE_KINDS, WEIGHT_SOURCES, MODEL_KINDS, basename, formatBytes, hostName, isActive, kindLabel, modelLabel } from '../lib/format';
+  import { BUNDLE_KINDS, WEIGHT_SOURCES, MODEL_KINDS, basename, formatBytes, hostName, isActive, kindLabel, modelLabel, entryLabel } from '../lib/format';
   import { weightAccess } from '../lib/weight-access';
   import HostSelect from '../components/HostSelect.svelte';
   import HfDownload from '../components/HfDownload.svelte';
@@ -14,6 +19,8 @@
   import { hostOptions, nameSuggestions } from '../lib/pickers';
   import { completionText, IDLE, PathSuggester, type PathState } from '../lib/paths';
   import type { ComboOption } from '../lib/combobox';
+  import Confirm from '../components/Confirm.svelte';
+  import FieldError from '../components/FieldError.svelte';
   import Badge from '../components/Badge.svelte';
   import WorkflowGate from '../components/WorkflowGate.svelte';
   import { hostWorkflowEligibility } from '../lib/eligibility';
@@ -48,14 +55,10 @@
   }
 
   // Register form
-  let host = $state('');
-  let path = $state('');
-  let kind = $state('gguf');
-  let name = $state('');
   let regBusy = $state(false);
   let regError = $state<string | null>(null);
   let regDone = $state<string | null>(null);
-  const pathProblem = $derived(path.trim() === '' ? null : path.trim().startsWith('/') ? null : 'Use an absolute path that starts with /.');
+  const pathProblem = $derived(draft.path.trim() === '' ? null : draft.path.trim().startsWith('/') ? null : 'Use an absolute path that starts with /.');
   // Path suggestions from the selected worker. They only help typing:
   // a manual absolute path is valid when the worker is offline.
   let paths = $state<PathState>(IDLE);
@@ -63,31 +66,31 @@
   $effect(() => () => suggester.cancel());
   $effect(() => {
     // A host change drops the old host's results.
-    const h = host;
+    const h = draft.host;
     suggester.cancel();
     paths = { ...IDLE, host: h };
-    if (document.activeElement?.id === 'reg-path') untrack(() => suggester.request(h, path));
+    if (document.activeElement?.id === 'reg-path') untrack(() => suggester.request(h, draft.path));
   });
   const pathOptions = $derived<ComboOption[]>(
-    paths.host === host
+    paths.host === draft.host
       ? paths.items.map((it) => ({ value: completionText(it), label: completionText(it), detail: it.kind === 'directory' ? 'Directory' : 'File' }))
       : [],
   );
   const pathStatus = $derived.by(() => {
-    if (!host) return 'Select a host to list paths on it. You can also type the full path.';
-    if (paths.status === 'loading') return `Listing ${paths.prefix || 'roots'} on ${hostName(hosts, host)}…`;
+    if (!draft.host) return 'Select a host to list paths on it. You can also type the full path.';
+    if (paths.status === 'loading') return `Listing ${paths.prefix || 'roots'} on ${hostName(hosts, draft.host)}…`;
     if (paths.status === 'error' || paths.status === 'unavailable' || (paths.status === 'idle' && paths.message)) return `${paths.message} You can still type the full path.`;
     if (paths.status === 'ready' && paths.truncated) return 'More entries exist. Type more of the name to narrow the list.';
     return null;
   });
-  const nameOptions = $derived(nameSuggestions(path, models));
-  const nameInUse = $derived(name.trim() !== '' && models.some((m) => m.name === name.trim()));
+  const nameOptions = $derived(nameSuggestions(draft.path, models));
+  const nameInUse = $derived(draft.name.trim() !== '' && models.some((m) => m.name === draft.name.trim()));
 
-  const registration = $derived(hostWorkflowEligibility(brewery.state?.eligibility, host, 'register_manual'));
+  const registration = $derived(hostWorkflowEligibility(brewery.state?.eligibility, draft.host, 'register_manual'));
   const regBlockers = $derived([
-    ...(!host ? ['Select a host.'] : registration?.eligible === false
+    ...(!draft.host ? ['Select a host.'] : registration?.eligible === false
       ? [...registration.reasons.map((reason) => reason.text), 'Select a different host.'] : []),
-    ...(path.trim() ? [] : ['Enter the path on that host.']),
+    ...(draft.path.trim() ? [] : ['Enter the path on that host.']),
     ...(pathProblem ? [pathProblem] : []),
   ]);
 
@@ -98,10 +101,10 @@
     regError = null;
     regDone = null;
     try {
-      const m = await api.addModel({ host, path: path.trim(), kind, ...(name.trim() ? { name: name.trim() } : {}) });
+      const m = await api.addModel({ host: draft.host, path: draft.path.trim(), kind: draft.kind, ...(draft.name.trim() ? { name: draft.name.trim() } : {}) });
       regDone = `Registered ${modelLabel(m)}. The file is not read or copied until a job uses it.`;
-      path = '';
-      name = '';
+      draft.path = '';
+      draft.name = '';
       await brewery.refresh();
     } catch (err) {
       regError = errorText(err);
@@ -113,41 +116,40 @@
   // Filter
   let filter = $state('');
   let hostFilter = $state('');
+  let entriesHeading: HTMLElement | undefined = $state();
+  // An entry link shows one entry and brings the list into view.
+  const entry = $derived(hashParam(route.hash, 'entry'));
   $effect(() => {
-    const entry = hashParam(route.hash, 'entry');
-    filter = entry ?? '';
-    if (entry) hostFilter = '';
+    if (!entry) return;
+    void route.entry;
+    filter = '';
+    hostFilter = '';
+    void tick().then(() => {
+      entriesHeading?.scrollIntoView({ block: 'start' });
+      entriesHeading?.focus({ preventScroll: true });
+    });
   });
-  const exactEntry = $derived(models.some((m) => m.id === filter));
+  function showAll() {
+    route.replaceQuery('#/library');
+    entriesHeading?.focus();
+  }
   const shown = $derived(
     models.filter(
       (m) =>
+        (!entry || m.id === entry) &&
         (!hostFilter || m.host === hostFilter) &&
-        (!filter || (exactEntry ? m.id === filter : `${m.name ?? ''} ${m.path} ${m.kind}`.toLowerCase().includes(filter.toLowerCase()))),
+        (!filter || m.id === filter || `${entryLabel(m, jobs)} ${m.path} ${m.kind}`.toLowerCase().includes(filter.toLowerCase())),
     ),
   );
 
   // Removal
-  let removing = $state<string | null>(null);
-  let removeBusy = $state(false);
-  let removeError = $state<string | null>(null);
-  const removeButtonId = (id: string) => `remove-${encodeURIComponent(id)}`;
   function usedBy(m: Model) {
     return jobs.filter((j) => isActive(j.state) && j.input_ids.includes(m.id));
   }
   async function remove(m: Model) {
-    if (removeBusy || usedBy(m).length) return;
-    removeBusy = true;
-    removeError = null;
-    try {
-      await api.removeModel(m.id);
-      await focusAfterRemoval(() => { removing = null; }, () => document.getElementById('lib-filter'));
-      await brewery.refresh();
-    } catch (err) {
-      removeError = errorText(err);
-    } finally {
-      removeBusy = false;
-    }
+    if (usedBy(m).length) return false;
+    await api.removeModel(m.id);
+    await brewery.refresh();
   }
 
   // Prompts
@@ -157,9 +159,10 @@
   let pError = $state<string | null>(null);
   let openPrompt = $state<string | null>(null);
   let editing = $state<Prompt | null>(null);
-  let deleting = $state<string | null>(null);
-  let deleteBusy = $state(false);
-  let deleteError = $state<string | null>(null);
+  let pSaved = $state('');
+  let pTried = $state(false);
+  const pNameError = $derived(pTried && !pName.trim() ? 'Enter a name.' : undefined);
+  const pTextError = $derived(pTried && !pText ? 'Enter the prompt text.' : undefined);
   const promptToggleId = (id: string) => `prompt-${encodeURIComponent(id)}`;
   const promptGuard = unsavedChanges(() => (editing?.name ?? '') !== pName || (editing?.text ?? '') !== pText);
   async function editPrompt(p: Prompt) {
@@ -168,6 +171,8 @@
     pName = p.name;
     pText = p.text;
     pError = null;
+    pSaved = '';
+    pTried = false;
     await tick();
     document.getElementById('p-name')?.focus();
   }
@@ -176,6 +181,7 @@
     pName = '';
     pText = '';
     pError = null;
+    pTried = false;
   }
   function cancelPromptEdit() {
     if (!editing || !promptGuard.confirm()) return;
@@ -183,25 +189,18 @@
     void focusAfterRemoval(resetPrompt, () => document.getElementById(promptToggleId(id)));
   }
   async function deletePrompt(id: string) {
-    if (deleteBusy) return;
-    deleteBusy = true;
-    deleteError = null;
-    try {
-      await api.deletePrompt(id);
-      await focusAfterRemoval(() => {
-        deleting = null;
-        openPrompt = null;
-      }, () => document.getElementById('prompts-h'));
-      await brewery.refresh();
-    } catch (err) {
-      deleteError = errorText(err);
-    } finally {
-      deleteBusy = false;
-    }
+    await api.deletePrompt(id);
+    await brewery.refresh();
   }
   async function savePrompt(e: SubmitEvent) {
     e.preventDefault();
-    if (pBusy || !pName.trim() || !pText) return;
+    if (pBusy) return;
+    pTried = true;
+    pSaved = '';
+    if (!pName.trim() || !pText) {
+      document.getElementById(pName.trim() ? 'p-text' : 'p-name')?.focus();
+      return;
+    }
     pBusy = true;
     pError = null;
     try {
@@ -215,6 +214,7 @@
         await api.addPrompt(input);
         resetPrompt();
       }
+      pSaved = `Saved prompt “${input.name}”.`;
       await brewery.refresh();
     } catch (err) {
       pError = errorText(err);
@@ -223,7 +223,7 @@
     }
   }
 
-  const selectedKind = $derived(MODEL_KINDS.find((k) => k.value === kind));
+  const selectedKind = $derived(MODEL_KINDS.find((k) => k.value === draft.kind));
 </script>
 
 <div class="stack">
@@ -244,10 +244,10 @@
     <WorkflowGate workflow="register_manual">
     <form class="body stack" onsubmit={register} novalidate>
       <div class="reg">
-        <HostSelect bind:value={host} id="reg-host" workflow="register_manual" hideIneligible />
+        <HostSelect bind:value={draft.host} id="reg-host" workflow="register_manual" hideIneligible />
         <div class="field grow">
           <Combobox
-            bind:value={path}
+            bind:value={draft.path}
             id="reg-path"
             label="Path on host"
             free
@@ -261,28 +261,28 @@
             invalid={!!pathProblem}
             describedby="reg-path-hint"
             onfocus={() => {
-              if (paths.status === 'idle' || paths.host !== host) suggester.request(host, path);
+              if (paths.status === 'idle' || paths.host !== draft.host) suggester.request(draft.host, draft.path);
             }}
-            ontextinput={(t) => suggester.request(host, t)}
+            ontextinput={(t) => suggester.request(draft.host, t)}
             onpick={(o) => o.detail === 'Directory'}
           />
           <span class="hint" id="reg-path-hint">{pathProblem ?? 'Absolute path. Pick a directory to list it. The worker checks access and hashes the file when a job uses it.'}</span>
         </div>
         <div class="field">
           <label for="reg-kind">Kind</label>
-          <select id="reg-kind" class="input" bind:value={kind} aria-describedby="reg-kind-hint">
+          <select id="reg-kind" class="input" bind:value={draft.kind} aria-describedby="reg-kind-hint">
             {#each MODEL_KINDS as k (k.value)}<option value={k.value}>{k.label}</option>{/each}
           </select>
           <span class="hint" id="reg-kind-hint">{selectedKind?.hint}</span>
         </div>
         <div class="field">
           <Combobox
-            bind:value={name}
+            bind:value={draft.name}
             id="reg-name"
             label="Name (optional)"
             free
             options={nameOptions}
-            placeholder={path ? basename(path) : 'Defaults to file name'}
+            placeholder={draft.path ? basename(draft.path) : 'Defaults to file name'}
             emptyText="No suggestion. Type any name."
             describedby="reg-name-hint"
           />
@@ -308,22 +308,29 @@
   {/if}
   <section class="panel" aria-labelledby="models-h">
     <header>
-      <h2 id="models-h">Library entries <span class="muted num small">({models.length})</span></h2>
+      <h2 id="models-h" tabindex="-1" bind:this={entriesHeading}>Library entries <span class="muted num small">({models.length})</span></h2>
       <div class="filters">
         <label class="sr-only" for="lib-filter">Filter entries</label>
         <input id="lib-filter" class="input" type="search" bind:value={filter} placeholder="Filter…" autocomplete="off" />
         <Combobox bind:value={hostFilter} id="lib-host" label="Host filter" labelHidden optional optionalLabel="All hosts" options={hostOptions(hosts)} emptyText="No host matches." />
       </div>
     </header>
-    {#if removeError}<p class="note bad" role="alert" style="margin:12px 16px 0">{removeError}</p>{/if}
+    {#if entry}
+      <div class="row only small">
+        <span>{shown.length ? 'Showing 1 entry from a link.' : 'This entry is not in the Library.'}</span>
+        <button type="button" class="btn small" onclick={showAll}>Show all entries</button>
+      </div>
+    {/if}
     {#if models.length === 0}
       <p class="empty">No entries yet. Register a GGUF, checkpoint or bundle above.</p>
+    {:else if shown.length === 0 && entry}
+      <p class="empty">It was removed, or the link is not correct.</p>
     {:else if shown.length === 0}
       <p class="empty">No entry matches the filter.</p>
     {:else}
       <div class="table-wrap">
         <table class="data stackable">
-          <caption class="sr-only">Library entries{#if filter || hostFilter}{' '}matching the filter ({shown.length} of {models.length}){/if}</caption>
+          <caption class="sr-only">Library entries{#if entry || filter || hostFilter}{' '}matching the filter ({shown.length} of {models.length}){/if}</caption>
           <thead>
             <tr>
               <th scope="col">Name</th>
@@ -340,10 +347,10 @@
               {@const edit = WEIGHT_SOURCES.includes(m.kind) ? weightAccess(m, hosts.find((host) => host.id === m.host)) : null}
               <tr>
                 <td>
-                  <div class="name break">{modelLabel(m)}</div>
+                  <div class="name break">{entryLabel(m, jobs)}</div>
                 </td>
                 <td class="nowrap" data-label="Kind">{kindLabel(m.kind)}</td>
-                <td class="nowrap" data-label="Host">{hostName(hosts, m.host)}</td>
+                <td class="break" data-label="Host">{hostName(hosts, m.host)}</td>
                 <td class="mono xs break path" data-label="Path">{m.path}</td>
                 <td class="xs identity" data-label="Identity">
                   <Badge tone={m.available === true ? 'ok' : m.available === false ? 'warn' : 'muted'} label={m.available === true ? 'Available' : m.available === false ? 'Unavailable' : 'Unknown'} />
@@ -355,29 +362,6 @@
                   {#if m.job_id}<a class="break" href="#/jobs/{encodeURIComponent(m.job_id)}">Output of job <span class="mono">{m.job_id}</span></a>{/if}
                 </td>
                 <td class="actions">
-                  {#if removing === m.id}
-                    <div class="confirm" role="group" aria-label="Confirm removal">
-                      <span class="xs">
-                        This removes only the entry. The files stay on the host.
-                        {#if m.host === 'backend-hf'}
-                          You cannot register it again by hand.
-                          {#if m.kind === 'weight-calibration'}
-                            Upload the calibration batch again in Weights.
-                          {:else if jobs.some((j) => j.id === m.job_id && j.kind === 'weight_apply')}
-                            You cannot restore this revision. A new Apply needs the input files and creates a new entry.
-                          {:else}
-                            Download the source again to add the entry.
-                          {/if}
-                        {/if}
-                      </span>
-                      <div class="row">
-                        <button type="button" class="btn danger small" aria-disabled={removeBusy || busyJobs.length > 0} onclick={() => remove(m)}>{removeBusy ? 'Removing…' : 'Remove entry'}</button>
-                        <button id="keep-entry" type="button" class="btn ghost small" aria-disabled={removeBusy} onclick={() => {
-                          if (!removeBusy) void focusAfterRemoval(() => { removing = null; }, () => document.getElementById(removeButtonId(m.id)));
-                        }}>Keep</button>
-                      </div>
-                    </div>
-                  {:else}
                     {#if m.kind === 'weights' || WEIGHT_SOURCES.includes(m.kind) || BUNDLE_KINDS.has(m.kind)}
                       <button class="btn ghost small" type="button" aria-label="Inspect weights of {modelLabel(m)}" onclick={e => inspect(e, m.id)}>Inspect weights</button>
                     {/if}
@@ -393,22 +377,23 @@
                         {#if m.available !== false}<a class="btn ghost small" href={edit.fixAnchor}>Host settings</a>{/if}
                       </div>
                     {/if}
-                    <button
-                      id={removeButtonId(m.id)}
-                      type="button"
-                      class="btn ghost small"
-                      disabled={busyJobs.length > 0 || removeBusy}
+                    <Confirm trigger="Remove…" triggerClass="ghost" triggerLabel="Remove {modelLabel(m)} from library" name="Confirm removal"
+                      keep="Keep entry" confirm="Remove entry" busyLabel="Removing…" disabled={busyJobs.length > 0} blocked={busyJobs.length > 0}
                       title={busyJobs.length ? `Used by active job ${busyJobs[0].id}` : undefined}
-                      aria-label="Remove {modelLabel(m)} from library"
-                      onclick={() => {
-                        void focusAfterRemoval(() => {
-                          removing = m.id;
-                          removeError = null;
-                        }, () => document.getElementById('keep-entry'));
-                      }}>Remove…</button
-                    >
+                      action={() => remove(m)} next={() => document.getElementById('lib-filter')}>
+                      This removes only the entry. The files stay on the host.
+                      {#if m.host === 'backend-hf'}
+                        You cannot register it again by hand.
+                        {#if m.kind === 'weight-calibration'}
+                          Upload the calibration batch again in Weights.
+                        {:else if jobs.some((j) => j.id === m.job_id && j.kind === 'weight_apply')}
+                          You cannot restore this revision. A new Apply needs the input files and creates a new entry.
+                        {:else}
+                          Download the source again to add the entry.
+                        {/if}
+                      {/if}
+                    </Confirm>
                     {#if busyJobs.length}<div class="xs muted">In use by an active job</div>{/if}
-                  {/if}
                 </td>
               </tr>
             {/each}
@@ -421,25 +406,29 @@
   <div class="grid-2">
     <section class="panel" aria-labelledby="prompt-h">
       <header><h2 id="prompt-h">{editing ? 'Edit prompt' : 'Save a prompt'}</h2></header>
-      <form class="body stack" onsubmit={savePrompt} aria-busy={pBusy}>
+      <form class="body stack" onsubmit={savePrompt} aria-busy={pBusy} novalidate>
         <div class="field">
           <label for="p-name">Name</label>
-          <input id="p-name" class="input" bind:value={pName} autocomplete="off" required />
+          <input id="p-name" class="input" bind:value={pName} autocomplete="off" required
+            aria-invalid={pNameError ? 'true' : undefined} aria-describedby={pNameError ? 'p-name-error' : undefined} />
+          <FieldError id="p-name-error" error={pNameError} />
         </div>
         <div class="field">
           <label for="p-text">Prompt text</label>
-          <textarea id="p-text" class="input" bind:value={pText} rows="5" required></textarea>
+          <textarea id="p-text" class="input" bind:value={pText} rows="5" required
+            aria-invalid={pTextError ? 'true' : undefined} aria-describedby={pTextError ? 'p-text-error' : undefined}></textarea>
+          <FieldError id="p-text-error" error={pTextError} />
           <span class="hint num">{pText.length.toLocaleString()} characters. Saved exactly as typed.</span>
         </div>
         <div class="row">
           {#if editing}
-            <button type="submit" class="btn primary" aria-disabled={pBusy || !pName.trim() || !pText}>{pBusy ? 'Saving…' : 'Save changes'}</button>
+            <button type="submit" class="btn primary" aria-disabled={pBusy}>{pBusy ? 'Saving…' : 'Save changes'}</button>
             <button type="button" class="btn ghost" disabled={pBusy} onclick={cancelPromptEdit}>Cancel edit</button>
           {:else}
-            <button type="submit" class="btn primary" disabled={pBusy || !pName.trim() || !pText}>{pBusy ? 'Saving…' : 'Save prompt'}</button>
+            <button type="submit" class="btn primary" aria-disabled={pBusy}>{pBusy ? 'Saving…' : 'Save prompt'}</button>
           {/if}
         </div>
-        <div aria-live="polite">{#if pError}<p class="note bad" role="alert">{pError}</p>{/if}</div>
+        <div aria-live="polite">{#if pError}<p class="note bad" role="alert">{pError}</p>{:else if pSaved}<p class="note info">{pSaved}</p>{/if}</div>
       </form>
     </section>
 
@@ -451,37 +440,19 @@
         <ul class="prompts">
           {#each prompts as p (p.id)}
             <li>
-              <button id={promptToggleId(p.id)} type="button" class="ptoggle" aria-expanded={openPrompt === p.id} aria-disabled={deleteBusy} onclick={() => {
-                if (deleteBusy) return;
-                openPrompt = openPrompt === p.id ? null : p.id;
-                deleting = null;
-                deleteError = null;
-              }}>
+              <button id={promptToggleId(p.id)} type="button" class="ptoggle" aria-expanded={openPrompt === p.id} onclick={() => { openPrompt = openPrompt === p.id ? null : p.id; }}>
                 <span class="truncate">{p.name}</span>
                 <span class="xs muted truncate">{p.text.slice(0, 80)}</span>
               </button>
               {#if openPrompt === p.id}
                 <div class="body stack">
                   <pre class="block">{p.text}</pre>
-                  {#if deleting === p.id}
-                    <div class="stack" role="group" aria-label="Confirm prompt deletion">
-                      <p class="small">Delete this saved prompt? You cannot undo this action.</p>
-                      {#if deleteError}<p class="note bad" role="alert">{deleteError}</p>{/if}
-                      <div class="row">
-                        <button type="button" class="btn danger small" aria-disabled={deleteBusy} onclick={() => deletePrompt(p.id)}>{deleteBusy ? 'Deleting…' : 'Delete prompt'}</button>
-                        <button id="keep-prompt" type="button" class="btn ghost small" aria-disabled={deleteBusy} onclick={() => {
-                          if (!deleteBusy) void focusAfterRemoval(() => { deleting = null; }, () => document.getElementById('delete-prompt'));
-                        }}>Keep prompt</button>
-                      </div>
-                    </div>
-                  {:else}
-                    <div class="row">
-                      <button type="button" class="btn small" disabled={pBusy} onclick={() => editPrompt(p)}>Edit prompt</button>
-                      <button id="delete-prompt" type="button" class="btn ghost small" disabled={editing?.id === p.id} onclick={() => {
-                        void focusAfterRemoval(() => { deleting = p.id; deleteError = null; }, () => document.getElementById('keep-prompt'));
-                      }}>Delete prompt</button>
-                    </div>
-                  {/if}
+                  <div class="row">
+                    <button type="button" class="btn small" disabled={pBusy} onclick={() => editPrompt(p)}>Edit prompt</button>
+                    <Confirm trigger="Delete prompt" triggerClass="ghost" name="Confirm prompt deletion" keep="Keep prompt" confirm="Delete prompt"
+                      busyLabel="Deleting…" disabled={editing?.id === p.id} action={() => deletePrompt(p.id)}
+                      next={() => document.getElementById('prompts-h')}>Delete this saved prompt? You cannot undo this action.</Confirm>
+                  </div>
                 </div>
               {/if}
             </li>
@@ -548,20 +519,12 @@
       text-align: left;
       margin-left: 0;
     }
-    .confirm {
-      align-items: flex-start;
-      margin-left: 0;
-      max-width: none;
-    }
   }
-  .confirm {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-end;
-    gap: 6px;
-    white-space: normal;
-    max-width: 220px;
-    margin-left: auto;
+  .only {
+    padding: var(--s-3) var(--s-4) 0;
+  }
+  h2:focus {
+    outline: none;
   }
   .prompts {
     list-style: none;

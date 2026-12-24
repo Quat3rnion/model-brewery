@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
   import { api, errorText } from '../lib/api';
-  import { modelLabel } from '../lib/format';
+  import { brewery } from '../lib/store.svelte';
+  import { entryLabel, formatBytes } from '../lib/format';
   import type { Model } from '../lib/types';
 
   let { models }: { models: Model[] } = $props();
@@ -13,11 +14,17 @@
   let pending: AbortController | undefined;
   onDestroy(() => pending?.abort());
 
+  // Limit of the controller check, for each checkpoint. See Model lineage in OPERATOR.md.
+  const MAX_BYTES = 8 * 1024 ** 3;
+  const jobs = $derived(brewery.state?.jobs ?? []);
+  const tooLarge = (m: Model) => typeof m.bytes === 'number' && m.bytes > MAX_BYTES;
+  const optionLabel = (m: Model) => tooLarge(m)
+    ? `${entryLabel(m, jobs)} (${formatBytes(m.bytes)}: larger than 8 GiB)` : entryLabel(m, jobs);
   const supported = $derived(models.filter((m) => m.available !== false && ['safetensors', 'hf', 'gguf'].includes(m.kind)));
-  const model = $derived(supported.find((m) => m.id === target));
+  const model = $derived(supported.find((m) => m.id === target && !tooLarge(m)));
   const candidates = $derived(model ? supported.filter((m) => m.id !== model?.id &&
     m.host === model.host && (m.kind === 'gguf') === (model.kind === 'gguf')) : []);
-  const tooMany = $derived(candidates.length > 3 && !selected.some(Boolean));
+  const tooMany = $derived(candidates.filter((m) => !tooLarge(m)).length > 3 && !selected.some(Boolean));
   const labels: Record<string, string> = {
     rank_one_edit: 'Rank-one edit', low_rank_edit: 'Low-rank edit', sparse_edit: 'Sparse edit',
     fine_tune: 'Possible fine-tune', pruning: 'Pruning', merge: 'Merge',
@@ -29,7 +36,7 @@
   const percent = (n: number) => n > 0 && n < 0.0001 ? '<0.01%' : `${(n * 100).toFixed(n >= 0.1 ? 0 : 2)}%`;
   function label(id: string) {
     const entry = models.find((m) => m.id === id);
-    return entry ? modelLabel(entry) : id;
+    return entry ? entryLabel(entry, jobs) : id;
   }
   function clear() {
     report = null;
@@ -51,10 +58,12 @@
   }
 </script>
 
-<section class="panel" aria-labelledby="lineage-h">
-  <header><h2 id="lineage-h">Model lineage</h2></header>
+<section aria-labelledby="lineage-h">
+<details class="disclosure">
+  <summary><strong id="lineage-h">Model lineage</strong><span class="xs muted">Find the likely base of a model</span></summary>
   <div class="body stack">
-    <p class="muted small">Compare local weights to find a likely base. This check does not change Library records.</p>
+    <p class="muted small">Compare local weights to find a likely base. This check does not change Library records.
+      It reads F32, F16 and BF16 weights from approved model directories on the controller host, up to 8 GiB for each checkpoint. It cannot read quantized weights or files on a remote worker.</p>
     <form class="stack" onsubmit={analyze}>
       <div class="choices">
         <label class="field">
@@ -62,7 +71,7 @@
           <select class="input" bind:value={target} disabled={busy} onchange={() => { selected = ['', '', '']; clear(); }}>
             <option value="">Select a Library model</option>
             {#each supported as entry (entry.id)}
-              <option value={entry.id}>{modelLabel(entry)}</option>
+              <option value={entry.id} disabled={tooLarge(entry)}>{optionLabel(entry)}</option>
             {/each}
           </select>
         </label>
@@ -72,7 +81,7 @@
             <select class="input" bind:value={selected[i]} disabled={busy || !candidates.length} onchange={clear}>
               <option value="">None selected</option>
               {#each candidates as entry (entry.id)}
-                <option value={entry.id} disabled={selected.some((id, j) => id === entry.id && j !== i)}>{modelLabel(entry)}</option>
+                <option value={entry.id} disabled={tooLarge(entry) || selected.some((id, j) => id === entry.id && j !== i)}>{optionLabel(entry)}</option>
               {/each}
             </select>
           </label>
@@ -135,9 +144,11 @@
       </details>
     {/if}
   </div>
+</details>
 </section>
 
 <style>
+  .body { padding-bottom: var(--s-3); }
   .choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); gap: var(--sp-3, 0.75rem); }
   .field, select { min-width: 0; width: 100%; }
   summary { cursor: pointer; }
