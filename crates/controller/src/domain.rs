@@ -269,6 +269,12 @@ pub struct Job {
     pub error: Option<String>,
     pub created_at: u64,
     pub updated_at: u64,
+    /// Time of the first dispatch. Null for a job that did not start, and for
+    /// a job stored before the controller recorded it.
+    #[serde(default)]
+    pub started_at: Option<u64>,
+    #[serde(default)]
+    pub finished_at: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -1871,6 +1877,8 @@ impl NewJob {
             error: None,
             created_at: at,
             updated_at: at,
+            started_at: None,
+            finished_at: None,
         };
         (job, envelope)
     }

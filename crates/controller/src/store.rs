@@ -1218,12 +1218,15 @@ impl Store {
         result: &Value,
     ) -> Result<()> {
         let tx = self.submission_transaction()?;
+        // An import is complete as soon as the store accepts it.
+        let mut body = serde_json::to_value(job)?;
+        body["finished_at"] = json!(job.created_at);
         tx.execute(
             "INSERT INTO jobs(id,state,body,envelope,result) VALUES (?,?,?,?,?)",
             params![
                 job.id,
                 job.state.key(),
-                encode(job)?,
+                encode(&body)?,
                 encode(envelope)?,
                 encode(result)?
             ],
@@ -1943,6 +1946,16 @@ fn request_cancel(job: &mut Job) -> bool {
 
 fn update_job(tx: &Transaction<'_>, job: &mut Job, result: Option<Value>) -> Result<()> {
     job.updated_at = now();
+    let previous: Option<String> = tx
+        .query_row("SELECT state FROM jobs WHERE id=?", [&job.id], |row| row.get(0))
+        .optional()?;
+    // Record a time only when this write makes the transition.
+    if previous.as_deref() == Some(State::Queued.key()) && job.state == State::Running {
+        job.started_at = Some(job.updated_at);
+    }
+    if job.state.terminal() {
+        job.finished_at = Some(job.updated_at);
+    }
     let count = tx.execute(
         "UPDATE jobs SET state=?, body=?, result=? WHERE id=? AND state IN ('queued', 'running')",
         params![

@@ -1749,3 +1749,23 @@ fn a_host_pause_lets_a_running_conversion_finish_its_later_stages() {
     });
     assert_eq!(done["state"], "succeeded", "{done}");
 }
+
+#[test]
+fn a_job_records_when_it_started_and_finished() {
+    let mut app = Fixture::new();
+    app.launch();
+    app.touch("hold");
+    let source = app.register("alpha", "gguf", "/models/timed.gguf");
+    let id = app.enqueue(json!({"kind":"inspect","input_ids":[source],"options":{}}));
+    let second = app.enqueue(json!({"kind":"plan","input_ids":[source],"options":{}}));
+    let running = app.await_job(&id, |job| job["progress"] == "worker progress");
+    assert!(running["started_at"].as_u64() >= running["created_at"].as_u64(), "{running}");
+    assert!(running["finished_at"].is_null(), "{running}");
+    let cancelled = app.cancel(&second);
+    assert!(cancelled["started_at"].is_null(), "{cancelled}");
+    assert!(cancelled["finished_at"].as_u64().is_some(), "{cancelled}");
+    app.remove("hold");
+    let done = app.await_job(&id, |job| job["state"] == "succeeded");
+    assert_eq!(done["started_at"], running["started_at"]);
+    assert!(done["finished_at"].as_u64() >= done["started_at"].as_u64(), "{done}");
+}
