@@ -699,10 +699,13 @@ impl Store {
         }
         let inspect = self.envelope(&row.job_ids["inspect"])?;
         let inputs = inspect.inputs;
-        let inspected = if inputs.len() > 1 && inputs[0].kind == "hf" {
-            self.job_result(&row.job_ids["inspect"])?
-        } else {
+        let inspected = if job.kind == "inspect" {
             None
+        } else {
+            Some(
+                self.job_result(&row.job_ids["inspect"])?
+                    .unwrap_or(Value::Null),
+            )
         };
         Ok((|| {
             if let Some(inspected) = inspected.as_ref() {
@@ -744,13 +747,22 @@ impl Store {
                 .transpose()?
                 .flatten()
                 .unwrap_or(Value::Null);
-            return Ok(
-                conversion::strata_verification(&result, &convert, &row.host).map(|_| None),
-            );
+            let inspected = self
+                .job_result(&row.job_ids["inspect"])?
+                .unwrap_or(Value::Null);
+            return Ok(conversion::same_strata_source(&inspected, result)
+                .and_then(|()| conversion::strata_verification(result, &convert, &row.host))
+                .map(|_| None));
         }
         let inspect = self.envelope(&row.job_ids["inspect"])?;
         let inputs = inspect.inputs;
+        let inspected = self
+            .job_result(&row.job_ids["inspect"])?
+            .unwrap_or(Value::Null);
         Ok((|| {
+            if job.kind != "inspect" {
+                conversion::same_strata_source(&inspected, result)?;
+            }
             let (stage, artifact) = match job.kind.as_str() {
                 "inspect" => {
                     conversion::preflight(&result, "inspect")?;

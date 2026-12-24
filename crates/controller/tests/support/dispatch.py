@@ -567,7 +567,8 @@ else:
     if (action == "start" and envelope["kind"] in {"inspect", "plan", "convert", "verify", "runtime"}
             and (root / "conversion-fixture").exists()):
         kind = envelope["kind"]
-        result.update(kind=kind, source_sha256="a" * 64)
+        source = ("f" if (root / f"changed-source-{kind}").exists() else "a") * 64
+        result.update(kind=kind, source_sha256=source)
         if kind == "runtime":
             gate = envelope["options"]
             ratio = 24.0 if (root / "quality-collapse").exists() else 1.2
@@ -661,8 +662,11 @@ else:
                 if (root / "bad-strata-path").exists():
                     result["artifact"]["path"] = result["artifact"]["path"].replace(
                         "converted.strata", "converted")
-            elif kind == "verify":
+            if kind != "verify":
+                result["inputs"] = [dict(envelope["inputs"][0], bytes=17, sha256=source)]
+            else:
                 result["inputs"] = list(envelope["inputs"])
+                result["inputs"][0] = dict(result["inputs"][0], bytes=17, sha256=source)
                 result["inputs"][1].update(bytes=22636199936, sha256="b" * 64)
                 sections = [{"id": sid, "offset": 16384 * (sid + 1), "bytes": 16384,
                              "sha256": "b" * 64} for sid in range(6)]

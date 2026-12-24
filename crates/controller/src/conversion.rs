@@ -885,6 +885,16 @@ pub fn strata_verification(result: &Value, convert: &Value, host: &str) -> Resul
     Ok(())
 }
 
+/// Every STRATA stage receipt identifies the source tree it read as its first
+/// input. A source that changes after inspection must not be written or verified.
+pub fn same_strata_source(inspect: &Value, current: &Value) -> Result<(), String> {
+    let source = &inspect["inputs"][0]["sha256"];
+    if !digest(source) || current["inputs"][0]["sha256"] != *source {
+        return Err("source checkpoint changed after inspection".into());
+    }
+    Ok(())
+}
+
 fn positive(value: &Value) -> bool {
     value.as_u64().is_some_and(|n| n > 0)
 }
