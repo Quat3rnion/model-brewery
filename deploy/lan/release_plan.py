@@ -155,13 +155,19 @@ class Places:
 
 
 class Planner:
-    def __init__(self, places, checks, rebinds, sets):
-        self.places, self.checks, self.sets = places, checks, sets
+    def __init__(self, places, checks, rebinds, sets, source=None):
+        self.places, self.checks, self.sets, self.source = places, checks, sets, source
         self.rebinds = sorted(rebinds, key=lambda pair: -len(pair[0]))
         self.refusals = []
 
     def release_path(self, name):
         return f"{self.places.release}/{name}"
+
+    def read(self, path):
+        """Read a file. Before the copy, a file of the new release is in the source."""
+        if self.source and within(path, self.places.release):
+            path = Path(self.source, os.path.relpath(path, self.places.release))
+        return json.loads(Path(path).read_text())
 
     def exists(self, path):
         """Whether a path will exist. The release can be not yet installed."""
@@ -244,7 +250,7 @@ class Planner:
     def dispatch_config(self, source, directory):
         """Rebind local worker entries. Return the path to use and the files to write."""
         files = {}
-        config = json.loads(Path(source).read_text())
+        config = self.read(source)
         for host, entry in config.get("hosts", {}).items():
             if entry.get("local") is True:
                 for key, program in (("worker", True), ("config", False)):
@@ -259,7 +265,7 @@ class Planner:
                 # remote_* paths are on the worker host, not here.
                 if key not in ("worker", "config") and not key.startswith("remote_"):
                     entry[key] = self.walk(f"host {host}", value, key=key)
-        unchanged = config == json.loads(Path(source).read_text())
+        unchanged = config == self.read(source)
         if unchanged and not self.places.problem(source):
             return source, files
         files[f"{directory}/dispatch.json"] = config
@@ -273,7 +279,7 @@ class Planner:
                 source = new + path[len(old.rstrip("/")):]
                 break
         try:
-            config = json.loads(Path(source).read_text())
+            config = self.read(source)
         except (OSError, ValueError):
             self.refusals.append(f"host {host} config: cannot read {source}.")
             return path

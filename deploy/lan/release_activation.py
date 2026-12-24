@@ -316,7 +316,7 @@ class Plan:
         self.current = unit_environment(self.unit)
         drops = set(args.drop)
 
-        planner = release_plan.Planner(self.places, self.checks, rebinds, sets)
+        planner = release_plan.Planner(self.places, self.checks, rebinds, sets, source)
         final, self.bound = planner.environment(self.current, drops)
         self.files = {}
         config = sets.get(release_plan.CONFIG)
@@ -327,12 +327,8 @@ class Plan:
         if config is None and release_plan.CONFIG not in drops:
             config = self.current.get(release_plan.CONFIG)
         if config:
-            # Before the copy, a file of the new release is still in the source.
-            readable = config
-            if release_plan.within(config, str(self.release)):
-                readable = str(source / Path(config).relative_to(self.release))
-            chosen, self.files = planner.dispatch_config(readable, str(self.directory))
-            self.bound[release_plan.CONFIG] = config if chosen == readable else chosen
+            self.bound[release_plan.CONFIG], self.files = planner.dispatch_config(
+                config, str(self.directory))
         final.update(self.bound)
 
         # ExecStart keeps its form: with the workflow lock, or plain.
@@ -458,9 +454,13 @@ def check_front(plan, timeout):
 
 
 def move_aside(paths, backup_dir):
-    backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    """Copy every file first. The backup directory exists only when it is complete."""
+    backup_dir.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(dir=backup_dir.parent))
     for path in paths:
-        atomic_write(backup_dir / path.name, lambda f: f.write(path.read_bytes()))
+        atomic_write(stage / path.name, lambda f: f.write(path.read_bytes()))
+    stage.rename(backup_dir)
+    sync_dir(backup_dir.parent)
     for path in paths:
         path.unlink()
 
@@ -468,7 +468,9 @@ def move_aside(paths, backup_dir):
 def restore_drop_ins(unit, backup_dir):
     """Put back the drop-ins of before. Safe to run when nothing was moved."""
     own = config_home() / "systemd/user" / f"{unit}.d"
-    saved = list(backup_dir.iterdir()) if backup_dir.is_dir() else []
+    if not backup_dir.is_dir():
+        return
+    saved = list(backup_dir.iterdir())
     (own / DROP_IN).unlink(missing_ok=True)
     for path in saved:
         atomic_write(own / path.name, lambda f: f.write(path.read_bytes()))
