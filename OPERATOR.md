@@ -2789,6 +2789,15 @@ to 4 MiB from the controller and 8 MiB for the whole MCP response. Use a
 smaller trace slice or read the [controller API](api/openapi.json) directly
 if a result is too large.
 
+`list_models`, `list_conversions`, `list_profiles`, `list_saes`,
+`list_scratch` and `list_interventions` take `offset` and `limit` (1 to 200,
+default 50). A page is at most about 48 KiB. When more items remain, the
+result has `total` and `next_offset`. Reads such as `get_job`, `get_state`
+and `get_conversion` take `pointer`, a JSON Pointer to one part of the
+result, with `offset` and `limit` for an array. When such a result is too
+large for a hosted agent turn, the agent receives the size and the pointer
+of each part that was left out.
+
 ### Hosted workbench agent
 
 1. In Settings, select Anthropic or an OpenAI-compatible provider. Set the

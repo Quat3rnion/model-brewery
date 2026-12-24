@@ -801,3 +801,57 @@ fn hosted_agent_shows_bounded_provider_errors_without_the_key() {
         assert!(!message.contains("test-cre"), "{key}: {message}");
     }
 }
+
+#[test]
+fn hosted_agent_reads_a_large_library_in_pages() {
+    let mut t = Test::new();
+    let source = fixture(&t, &[1., 2., 3., 4., 5., 6.]);
+    t.launch();
+    let parent = model(&t, &source);
+    let folder = "m".repeat(120);
+    for n in 0..400 {
+        let (status, row) = t.request(
+            "/api/models",
+            "",
+            Some(json!({"host":"existing","kind":"gguf",
+                "path":format!("/models/{folder}/model-{n:03}.gguf")})),
+        );
+        assert_eq!(status, 201, "{row}");
+    }
+    let (base, rx) = mock();
+    assert_eq!(put(&t, SETTINGS, provider("openai", &base)).0, 200);
+    assert_eq!(put(&t, KEY, json!({"key":TOKEN})).0, 200);
+    let (status, session) = start(&t, &parent, "pages", "Read the Library.");
+    assert_eq!(status, 201, "{session}");
+    next(&rx).reply("200 OK", "", use_tool("openai", 0, "list_models", json!({})));
+    let second = next(&rx);
+    let page = last_result("openai", &second.body, 0);
+    assert!(page.get("error").is_none(), "{page}");
+    assert_eq!(page["total"], 401);
+    let next_offset = page["next_offset"].as_u64().unwrap();
+    assert_eq!(page["models"].as_array().unwrap().len() as u64, next_offset);
+    second.reply(
+        "200 OK",
+        "",
+        use_tool("openai", 1, "list_models", json!({"offset":next_offset,"limit":2})),
+    );
+    let third = next(&rx);
+    let rest = last_result("openai", &third.body, 1);
+    assert_eq!(rest["models"].as_array().unwrap().len(), 2);
+    assert_ne!(rest["models"][0]["id"], page["models"][0]["id"]);
+    // A read that is too large for a turn names what it left out.
+    third.reply("200 OK", "", use_tool("openai", 2, "get_state", json!({})));
+    let fourth = next(&rx);
+    let state = last_result("openai", &fourth.body, 2);
+    assert!(state.get("error").is_none(), "{state}");
+    assert_eq!(state["models"]["pointer"], "/models", "{state}");
+    fourth.reply(
+        "200 OK",
+        "",
+        use_tool("openai", 3, "get_state", json!({"pointer":"/models","offset":400})),
+    );
+    let fifth = next(&rx);
+    let tail = last_result("openai", &fifth.body, 3);
+    assert_eq!(tail["items"].as_array().unwrap().len(), 1, "{tail}");
+    fifth.reply("200 OK", "", finish("openai", "Read."));
+}

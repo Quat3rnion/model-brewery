@@ -1,3 +1,4 @@
+use super::page::{MAX_LIMIT, Select};
 use crate::idempotency;
 use axum::{
     Router,
@@ -176,6 +177,39 @@ const ROUTES: &[(&str, &str, &str)] = &[
         "post",
         "/api/scratch/{id}/publish-request",
     ),
+];
+
+/// List tools and the key of their page.
+const LISTS: &[(&str, &str)] = &[
+    ("list_models", "models"),
+    ("list_conversions", "conversions"),
+    ("list_profiles", "profiles"),
+    ("list_saes", "saes"),
+    ("list_scratch", "revisions"),
+    ("list_interventions", "interventions"),
+];
+
+/// Reads that can return more than one agent turn holds. They take `pointer`.
+const PARTIAL: &[&str] = &[
+    "crosscoder_diff",
+    "diff_behavior",
+    "diff_tensors",
+    "diff_traces",
+    "get_checks",
+    "get_conversion",
+    "get_finding",
+    "get_gguf_catalog",
+    "get_job",
+    "get_profile_catalog",
+    "get_scratch",
+    "get_scratch_delta",
+    "get_state",
+    "interp_benchmark",
+    "list_directions",
+    "list_evaluation_sets",
+    "read_circuit",
+    "read_quantization_damage",
+    "read_tensor_sensitivity",
 ];
 
 const TRACE_VIEWS: &[(&str, &str)] = &[
@@ -410,6 +444,27 @@ impl Server {
                 }
                 _ => &route.description,
             };
+            let listed = LISTS.iter().any(|&(list, _)| list == name);
+            if listed || PARTIAL.contains(&name) {
+                let props = schema["properties"].as_object_mut().expect("tool properties");
+                let mut add = |key: &str, rules: Value| {
+                    assert!(props.insert(key.into(), rules).is_none(), "{name}: {key}");
+                };
+                add(
+                    "offset",
+                    json!({"type":"integer","minimum":0,"description":"First item of the page. Use next_offset from the previous page."}),
+                );
+                add(
+                    "limit",
+                    json!({"type":"integer","minimum":1,"maximum":MAX_LIMIT}),
+                );
+                if !listed {
+                    add(
+                        "pointer",
+                        json!({"type":"string","description":"JSON Pointer to one part of the result, such as /result. offset and limit page an array."}),
+                    );
+                }
+            }
             tools.push(tool(name, description, schema, route.read_only));
         }
         let variants: Vec<_> = trace_views
@@ -521,6 +576,14 @@ impl Server {
         {
             return Err("create_direction_intervention requires nonempty direction_rules");
         }
+        let list = LISTS.iter().find(|&&(list, _)| list == name);
+        let select = if list.is_some() || PARTIAL.contains(&name) {
+            Select::take(&mut args)?
+        } else {
+            Select::default()
+        };
+        // External clients have the larger MCP limit and get the whole part.
+        let fit = matches!(caller, crate::findings::Caller::Builtin(_));
         let (path, key, allow_duplicate, body) = route.request(args)?;
         let deadline = Instant::now() + Duration::from_millis(wait_ms);
         let result = loop {
@@ -548,14 +611,16 @@ impl Server {
         };
         let data = match name {
             "get_state" if capabilities_only => compact_capabilities(result),
-            "list_models" => json!({"models":result}),
-            "list_conversions" => json!({"conversions":result}),
-            "list_profiles" => json!({"profiles":result}),
-            "list_saes" => json!({"saes":result}),
-            "list_scratch" => json!({"revisions":result}),
-            "list_interventions" => json!({"interventions":result}),
             "list_findings" => json!({"findings":result}),
-            _ => result,
+            _ => match list {
+                Some(&(_, key)) => select.list(key, result, fit),
+                None => result,
+            },
+        };
+        let data = if list.is_some() {
+            data
+        } else {
+            select.apply(data, fit)?
         };
         Ok(content(data, false))
     }

@@ -1,4 +1,5 @@
 //! Stateless MCP Streamable HTTP. Only fixed Brewery operations are exposed.
+mod page;
 mod tools;
 pub(crate) use tools::Server;
 
