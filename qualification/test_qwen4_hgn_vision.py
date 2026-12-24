@@ -182,7 +182,7 @@ class StaticInventoryTests(unittest.TestCase):
 
 class FixtureBuildTests(unittest.TestCase):
     def setUp(self):
-        tmp = os.environ.get("TMPDIR", "/arboretum")
+        tmp = tempfile.gettempdir()
         self._tmp = tempfile.TemporaryDirectory(dir=tmp)
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
@@ -297,7 +297,7 @@ class ReshardedSourceTests(unittest.TestCase):
     """--source-dir uses the actual local index and live shard headers; resharding is fine."""
 
     def setUp(self):
-        tmp = os.environ.get("TMPDIR", "/arboretum")
+        tmp = tempfile.gettempdir()
         self._tmp = tempfile.TemporaryDirectory(dir=tmp)
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)

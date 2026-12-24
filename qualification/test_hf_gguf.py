@@ -139,7 +139,7 @@ def flash_next(*, quantizable=False):
 
 class HfGguf(unittest.TestCase):
     def test_standalone_config_must_be_regular_before_parse(self):
-        with tempfile.TemporaryDirectory(dir="/arboretum") as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             outside = root / "other"
             outside.write_bytes(b"not JSON")
@@ -153,7 +153,7 @@ class HfGguf(unittest.TestCase):
     def test_qwen4_two_shard_exports_real_text_and_projector(self):
         import shutil
 
-        with tempfile.TemporaryDirectory(dir="/arboretum") as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             source = root / "snapshot"
             source.mkdir()
@@ -350,7 +350,7 @@ class HfGguf(unittest.TestCase):
             self.assertEqual(verified["report"]["architecture"], "clip")
 
     def test_indexed_qwen4_moe_plans_text_and_mmproj_without_loading_source_code(self):
-        with tempfile.TemporaryDirectory(dir="/arboretum") as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp)
             tensors, config = flash_next()
             config["model_type"] = "qwen4_moe"
@@ -375,7 +375,7 @@ class HfGguf(unittest.TestCase):
             self.assertEqual(report["expected_mmproj_tensors"]["mm.2.weight"], [16, 8])
 
     def test_indexed_qwen4_root_tokenizer_fallback_without_compat(self):
-        with tempfile.TemporaryDirectory(dir="/arboretum") as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp)
             tensors, config = flash_next()
             config["model_type"] = "qwen4_moe"
@@ -390,7 +390,7 @@ class HfGguf(unittest.TestCase):
             self.assertFalse(report["tensor_payloads_read"])
 
     def test_tokenizer_compat_takes_priority_over_root_tokenizer(self):
-        with tempfile.TemporaryDirectory(dir="/arboretum") as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp)
             tensors, config = flash_next()
             config["model_type"] = "qwen4_moe"
@@ -412,7 +412,7 @@ class HfGguf(unittest.TestCase):
         config["model_type"] = "qwen4_moe"
         config["text_config"]["model_type"] = "qwen4_moe_text"
         good = '{"model":{"type":"BPE","vocab":{"x":0}}}'
-        with tempfile.TemporaryDirectory(dir="/arboretum") as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp)
             fixture(source, "Qwen4MoeForConditionalGeneration", tensors, sharded=True, **config)
             argv = [CLI, "inspect", "--source", source]
@@ -447,7 +447,7 @@ class HfGguf(unittest.TestCase):
                     self.assertFalse(result.stdout)
 
     def test_qwen4exp_inventory_never_silently_drops_roles(self):
-        with tempfile.TemporaryDirectory(dir="/arboretum") as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             source = root / "model"
             source.mkdir()
@@ -498,7 +498,7 @@ class HfGguf(unittest.TestCase):
         last = source + "ngram_embedding.shard_1.weight"
         multiplier = source + "layer_multipliers"
         index = "model.safetensors.index.json"
-        with tempfile.TemporaryDirectory(dir="/arboretum") as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             argv = [CLI, "inspect", "--source", root]
             for name, replace, diagnostic in [
@@ -535,7 +535,7 @@ class HfGguf(unittest.TestCase):
             self.assertIn(b"duplicate tensor across shards", result.stderr)
 
     def test_qwen2_metadata_checks_every_tensor_and_rejects_remote_code(self):
-        with tempfile.TemporaryDirectory(dir="/arboretum") as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp)
             model = [
                 ("model.embed_tokens.weight", [16, 8]), ("model.norm.weight", [8]),
@@ -598,7 +598,7 @@ class HfGguf(unittest.TestCase):
         def string(s):
             return u64(len(s)) + s.encode()
 
-        with tempfile.TemporaryDirectory(dir="/arboretum") as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             part = b"GGUF" + u32(3) + u64(1) + u64(4)
             part += string("general.architecture") + u32(8) + string("qwen2")
             part += string("general.file_type") + u32(4) + u32(32)

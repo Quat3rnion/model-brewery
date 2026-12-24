@@ -13,7 +13,7 @@ import numpy as np
 class WeightImpact(unittest.TestCase):
     def test_shared_block_neighbors_reported_separately_from_unrelated_changes(self):
         cli = Path(__file__).resolve().parents[1] / "tools" / "weight_impact.py"
-        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR", "/arboretum")) as tmp:
+        with tempfile.TemporaryDirectory(dir=tempfile.gettempdir()) as tmp:
             root = Path(tmp)
             for name, scales in (("old", (1, 1)), ("new", (2, 3))):
                 writer = gguf.GGUFWriter(root / name, "llama")

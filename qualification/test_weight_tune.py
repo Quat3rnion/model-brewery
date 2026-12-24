@@ -21,7 +21,7 @@ def matrix_gguf(dtype, values):
 
 class Tune(unittest.TestCase):
     def setUp(self):
-        scratch = tempfile.TemporaryDirectory(prefix="weight-tune-", dir="/arboretum")
+        scratch = tempfile.TemporaryDirectory(prefix="weight-tune-")
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name)
         self.source = self.root / "source.gguf"

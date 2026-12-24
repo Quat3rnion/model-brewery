@@ -24,7 +24,7 @@ HTTP = build_opener(ProxyHandler({}))
 class ReleaseBindings(unittest.TestCase):
     def test_release_bindings_require_checked_files_and_select_the_new_web_and_dispatcher(self):
         module = runpy.run_path(str(SCRIPT))
-        with tempfile.TemporaryDirectory(dir="/arboretum") as temp:
+        with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / "REVISION").write_text("a" * 40)
             entries = []
@@ -47,7 +47,7 @@ class ReleaseBindings(unittest.TestCase):
 @unittest.skipUnless(CONTROLLER, "set BREWERY_TEST_CONTROLLER to a built controller")
 class ReleaseActivationTest(unittest.TestCase):
     def test_drains_and_activates_or_restores_the_previous_release(self):
-        with tempfile.TemporaryDirectory(prefix="activation-proof-", dir="/arboretum") as temp:
+        with tempfile.TemporaryDirectory(prefix="activation-proof-") as temp:
             root = Path(temp)
             data = root / "data"
             data.mkdir(mode=0o700)

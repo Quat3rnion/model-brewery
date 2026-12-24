@@ -20,7 +20,7 @@ NAME = "blk.0.attn_q.weight"
 
 class WeightEdit(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(dir="/arboretum", prefix="weight-edit-")
+        tmp = tempfile.TemporaryDirectory(prefix="weight-edit-")
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.source = self.root / "source.gguf"

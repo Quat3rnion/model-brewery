@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import inspect_native
 from cross_container.ggml_in_hgn import ENTRY, HEADER, GGML_STORE, METADATA_STORE, SCHEMA, xor32
 
-TMP = Path(os.environ.get("TMPDIR", "/arboretum"))
+TMP = Path(tempfile.gettempdir())
 
 
 def build_gguf(specs, alignment=32):
