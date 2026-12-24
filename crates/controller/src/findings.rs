@@ -323,6 +323,37 @@ fn bind(store: &Store, id: String, sha256: String) -> Result<Model> {
     Ok(Model { id, sha256 })
 }
 
+/// A new finding must not state a hash that nothing verified.
+fn require_recorded(store: &Store, model: &Model) -> Result<()> {
+    let unrecorded = store
+        .model(&model.id)
+        .map_err(ApiError::storage)?
+        .is_some_and(|library| library.sha256.is_none())
+        && !store
+            .recorded_model_hash(&model.id, &model.sha256)
+            .map_err(ApiError::storage)?;
+    if unrecorded {
+        return Err(conflict(
+            "Library model has no recorded SHA-256; run a job or make a scratch copy at this hash first",
+        ));
+    }
+    Ok(())
+}
+
+/// Keep one successor per version and model, so version numbers stay unique.
+fn require_latest(store: &Store, row: &Finding) -> Result<()> {
+    if let Some(parent) = &row.summary.parent_id
+        && store
+            .finding_follows(parent, &row.summary.model.id)
+            .map_err(ApiError::storage)?
+    {
+        return Err(conflict(
+            "this finding version already has a newer version; use the newer ID",
+        ));
+    }
+    Ok(())
+}
+
 impl Finding {
     fn next(&self, provenance: Provenance) -> Result<Self> {
         if self.summary.state != Status::Ready {
@@ -357,6 +388,7 @@ async fn create(
     }
     text(&request.hypothesis)?;
     let model = bind(&store, request.model_id, request.model_sha256)?;
+    require_recorded(&store, &model)?;
     let row = Finding {
         schema_version: 1,
         qualification: QUALIFICATION.into(),
@@ -421,6 +453,7 @@ async fn add(
     if let Some(row) = prior(&store, &key)? {
         return Ok((StatusCode::OK, Json(row)));
     }
+    require_latest(&store, &row)?;
     store.add_finding(&row, &key).map_err(ApiError::storage)?;
     Ok((StatusCode::CREATED, Json(row)))
 }

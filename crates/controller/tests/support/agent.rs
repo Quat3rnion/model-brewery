@@ -170,6 +170,20 @@ fn hosted_finding_records_the_session_not_the_supplied_client_label() {
     let hash = sha(&fs::read(&source).unwrap());
     t.launch();
     let model = model(&t, &source);
+    // The scratch copy records the hash that the finding states.
+    assert_eq!(
+        t.admin(Some(
+            json!({"action":"set_weight_editor","worker":"existing","revision":0,"enabled":true})
+        ))
+        .0,
+        200
+    );
+    let (status, copy) = t.request(
+        "/api/scratch",
+        "",
+        Some(json!({"parent_id":model["id"],"parent_sha256":hash})),
+    );
+    assert_eq!(status, 201, "{copy}");
     let (base, rx) = mock();
     assert_eq!(put(&t, SETTINGS, provider("openai", &base)).0, 200);
     assert_eq!(put(&t, KEY, json!({"key":TOKEN})).0, 200);

@@ -19,6 +19,26 @@ fn findings_record_and_replay_mock_circuit_without_rewriting_history() {
     let target = t.register("alpha", "gguf", "/models/target.gguf");
     let original_sha: String = "a".repeat(64);
     let target_sha: String = "b".repeat(64);
+    // Nothing recorded this hash yet, so a finding cannot claim it.
+    let unrecorded = mcp::call(
+        &t,
+        "create_finding",
+        json!({"idempotency_key":"finding-unrecorded","hypothesis":"Unverified.",
+            "model_id":model,"model_sha256":"f".repeat(64),"client_id":"finding-test"}),
+    );
+    assert_eq!(unrecorded["result"]["structuredContent"]["status"], 409, "{unrecorded}");
+    let options = json!({
+        "model_sha256":original_sha,"clean_prompt":"clean","corrupt_prompt":"corrupt",
+        "target_id":4,"contrast_id":5,"layers":[0],"positions":[0],
+        "roles":["l_out","attn_out"],"top_k":2
+    });
+    let job = tool(
+        &t,
+        "find_circuit",
+        json!({"idempotency_key":"finding-source-job","input_ids":[model],"options":options}),
+    );
+    let job_id = job["id"].as_str().unwrap();
+    t.await_job(job_id, |j| j["state"] == "succeeded");
     let root = tool(
         &t,
         "create_finding",
@@ -34,19 +54,6 @@ fn findings_record_and_replay_mock_circuit_without_rewriting_history() {
         json!({"kind":"external_mcp","id":"finding-test"})
     );
     assert_eq!(root["experiments"], json!([]));
-
-    let options = json!({
-        "model_sha256":original_sha,"clean_prompt":"clean","corrupt_prompt":"corrupt",
-        "target_id":4,"contrast_id":5,"layers":[0],"positions":[0],
-        "roles":["l_out","attn_out"],"top_k":2
-    });
-    let job = tool(
-        &t,
-        "find_circuit",
-        json!({"idempotency_key":"finding-source-job","input_ids":[model],"options":options}),
-    );
-    let job_id = job["id"].as_str().unwrap();
-    t.await_job(job_id, |j| j["state"] == "succeeded");
     for (key, path) in [
         ("bad-pointer", "/sites/0/role"),
         ("missing-pointer", "/sites/0/missing"),
@@ -72,6 +79,14 @@ fn findings_record_and_replay_mock_circuit_without_rewriting_history() {
     let original = tool(&t, "add_evidence", add.clone());
     let original_id = original["id"].as_str().unwrap();
     assert_eq!(tool(&t, "add_evidence", add), original);
+    // The root has a newer version: a second one would repeat its number.
+    let fork = mcp::call(
+        &t,
+        "add_evidence",
+        json!({"idempotency_key":"finding-fork","id":root_id,"client_id":"finding-test",
+            "verdict":{"status":"inconclusive","reasoning":"Second writer."}}),
+    );
+    assert_eq!(fork["result"]["structuredContent"]["status"], 409, "{fork}");
     assert_eq!(original["version"], 2);
     assert_eq!(
         original["experiments"][0]["spec"]["request"]["host"],

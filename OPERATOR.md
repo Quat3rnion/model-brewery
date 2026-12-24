@@ -3709,7 +3709,9 @@ version does not change. The list shows the 100 newest versions.
 
 1. Use `create_finding` (`POST /api/findings`) before the experiments.
    Enter `hypothesis`, `model_id`, and `model_sha256`. For a scratch
-   model, enter its revision hash, not its private GGUF hash.
+   model, enter its revision hash, not its private GGUF hash. A Library
+   model with no recorded SHA-256 needs a successful job receipt or a
+   scratch copy at that hash first. If not, the controller returns HTTP 409.
 2. After a job succeeds, use `add_evidence`
    (`POST /api/findings/{id}/evidence`). For circuit, trace, or sensitivity,
    set `evidence` to `{"kind":"job","job_id":"…","paths":["/clean_metric"]}`
@@ -3722,7 +3724,8 @@ version does not change. The list shows the 100 newest versions.
 3. Use `add_evidence` with `verdict` to record `supported`, `refuted`, or
    `inconclusive` and give the reasoning. You can send `evidence` and
    `verdict` in the same call. A new experiment without a verdict resets
-   the verdict to inconclusive.
+   the verdict to inconclusive. Each version has one newer version for the
+   same model. A second write to an older version ID returns HTTP 409.
 4. Use `replay_finding` (`POST /api/findings/{id}/replay`) with the ID and
    SHA-256 of a different model. For a scratch target, convert it first.
    Use `get_finding` (`GET /api/findings/{id}`) to poll the new version.
@@ -3737,7 +3740,9 @@ The built-in agent records its session ID automatically.
 
 Token-loss replay repeats a direct edit or a prune without a calibration
 trace. It uses the same conversion assets and runs measured checks on the
-new child. Use **Edits** to inspect or discard that child. Imported
+new child. Use **Edits** to inspect or discard that child. If a replay
+fails, the controller cancels its pending jobs, discards its scratch child
+and names the child in the error. Imported
 crosscoders and traces with model-bound dependencies can be evidence
 but cannot be replayed by the controller. Only one replay runs at a time.
 Findings and replays are not release-qualified.
