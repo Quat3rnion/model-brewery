@@ -1140,3 +1140,66 @@ fn hf_token_refuses_unmatched_config_and_unsafe_files() {
     assert_eq!(app.request("PUT", ALPHA, token, "").0, 503);
     assert!(!token_file.exists());
 }
+
+#[test]
+fn a_token_change_whose_client_left_still_holds_back_release_activation() {
+    let mut app = Fixture::new();
+    let operator = app.path("operator");
+    let key = "b".repeat(64);
+    fs::write(&operator, json!({"operator":"fixture","token":key}).to_string()).unwrap();
+    fs::set_permissions(&operator, fs::Permissions::from_mode(0o600)).unwrap();
+    let dispatcher = app.path("slow-token");
+    fs::write(
+        &dispatcher,
+        "#!/bin/sh\n[ \"$1\" = hf-token ] || exit 1\ncat >/dev/null\ntouch \"$0.started\"\nsleep 4\necho true\n",
+    )
+    .unwrap();
+    fs::set_permissions(&dispatcher, fs::Permissions::from_mode(0o700)).unwrap();
+    let slot = app.path("slot");
+    fs::create_dir(&slot).unwrap();
+    fs::set_permissions(&slot, fs::Permissions::from_mode(0o700)).unwrap();
+    let config = app.path("alpha.json");
+    fs::write(
+        &config,
+        json!({"root":app.path("worker-alpha"), "engine":"/bin/false",
+            "hf_publish":{"python":"/bin/false","token_file":slot.join("token"),"max_bytes":1024}})
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        app.path("dispatch.json"),
+        json!({"hosts":{"alpha":{"local":true,"worker":"/bin/false","config":config,
+            "hf_token_settings":true,"capabilities":{"publish_hf":true}}}})
+        .to_string(),
+    )
+    .unwrap();
+    app.launch_with(&[
+        ("BREWERY_HF_OPERATOR_FILE", operator),
+        ("BREWERY_DISPATCH", dispatcher.clone()),
+        ("BREWERY_RELEASE_ACTIVATION", "1".into()),
+    ]);
+    let client = app.open_request(
+        "PUT",
+        ALPHA,
+        Some(json!({"token":TOKEN})),
+        &format!("Authorization: Bearer {key}\r\n"),
+    );
+    let started = app.path("slow-token.started");
+    super::wait_for(|| started.exists().then_some(()));
+    drop(client);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let lock = fs::File::create(app.path("state/release-activation.lock")).unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    fs::write(
+        app.path("state/release-activation.json"),
+        json!({"id":"00000000-0000-4000-8000-000000000000","release":"r",
+            "state":"draining","message":"Waiting"})
+        .to_string(),
+    )
+    .unwrap();
+    let status = app.json("GET", "/api/releases/activation", None, 200);
+    assert_eq!(status["busy"], true, "{status}");
+    super::wait_for(|| {
+        (app.json("GET", "/api/releases/activation", None, 200)["state"] == "ready").then_some(())
+    });
+}

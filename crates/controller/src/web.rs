@@ -1,3 +1,4 @@
+use crate::release_activation::MutationLease;
 use crate::{
     App,
     conversion::{Conversion, NewConversion, StartError},
@@ -499,6 +500,7 @@ async fn set_hf_token(
     State(app): State<Shared>,
     Path(id): Path<String>,
     headers: HeaderMap,
+    lease: Option<axum::Extension<MutationLease>>,
     payload: std::result::Result<Json<Box<RawValue>>, JsonRejection>,
 ) -> Result<Json<Value>> {
     let set: hf_tokens::Set = read_hf_token_request(payload)?;
@@ -506,7 +508,7 @@ async fn set_hf_token(
         return Err(ApiError::bad("invalid Hugging Face token format"));
     }
     if app.hf_tokens.uses_worker_settings(&id) {
-        return worker_hf_token(app, &id, &headers, Some(set.token)).await;
+        return worker_hf_token(app, &id, &headers, Some(set.token), lease).await;
     }
     change_hf_token(&app, &id, Some(&set.token))
 }
@@ -515,11 +517,12 @@ async fn remove_hf_token(
     State(app): State<Shared>,
     Path(id): Path<String>,
     headers: HeaderMap,
+    lease: Option<axum::Extension<MutationLease>>,
     payload: std::result::Result<Json<Box<RawValue>>, JsonRejection>,
 ) -> Result<Json<Value>> {
     let _: hf_tokens::Remove = read_hf_token_request(payload)?;
     if app.hf_tokens.uses_worker_settings(&id) {
-        return worker_hf_token(app, &id, &headers, None).await;
+        return worker_hf_token(app, &id, &headers, None, lease).await;
     }
     change_hf_token(&app, &id, None)
 }
@@ -559,6 +562,7 @@ async fn worker_hf_token(
     id: &str,
     headers: &HeaderMap,
     token: Option<String>,
+    lease: Option<axum::Extension<MutationLease>>,
 ) -> Result<Json<Value>> {
     crate::hf_publish::authenticate(&app, headers)?;
     let host = app
@@ -576,6 +580,7 @@ async fn worker_hf_token(
     // A disconnected HTTP client must not release the reservation while the
     // dispatcher is still performing the token change.
     let configured = tokio::spawn(async move {
+        let _lease = lease;
         let _reservation = {
             let store = app.store.lock().map_err(ApiError::storage)?;
             if store.host_has_jobs(&worker).map_err(ApiError::storage)? {
