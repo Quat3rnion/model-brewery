@@ -111,9 +111,32 @@ impl PrivateFile {
 
     fn mutate(&self, change: impl FnOnce() -> io::Result<bool>) -> io::Result<bool> {
         FileExt::try_lock_exclusive(&self.directory)?;
-        let result = change();
+        let result = self.sweep().and_then(|()| change());
         FileExt::unlock(&self.directory)?;
         result
+    }
+
+    /// A process that stopped between the write and the rename leaves a copy
+    /// of the secret. Only writers that hold the lock create these files.
+    fn sweep(&self) -> io::Result<()> {
+        let parent = self.path.parent().ok_or_else(unsafe_path)?;
+        let mut removed = false;
+        for entry in fs::read_dir(parent)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let bytes = name.as_bytes();
+            if (bytes.starts_with(b".credential-") || bytes.starts_with(b".hf-token-"))
+                && Some(name.as_os_str()) != self.path.file_name()
+                && entry.file_type()?.is_file()
+            {
+                fs::remove_file(entry.path())?;
+                removed = true;
+            }
+        }
+        if removed {
+            self.directory.sync_all()?;
+        }
+        Ok(())
     }
 
     /// Share the credential directory lock for the entire publication, not
@@ -164,5 +187,31 @@ impl PrivateFile {
             return Err(unsafe_path());
         }
         Ok(Some(data))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_change_removes_the_secret_copies_of_a_stopped_writer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap().join("credentials");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let file = PrivateFile::open(&dir.join("token")).unwrap();
+        for change in [Some("hf_first"), None] {
+            for name in [".credential-leftover", ".hf-token-leftover"] {
+                fs::write(dir.join(name), "hf_secret").unwrap();
+            }
+            file.change(change).unwrap();
+            let names: Vec<_> = fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert_eq!(names.len(), usize::from(change.is_some()), "{names:?}");
+        }
     }
 }
