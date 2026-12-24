@@ -4,11 +4,11 @@ use crate::{
     idempotency::Replay,
     interventions::trace_plan::Rows,
     store::Store,
+    weight_files,
     web::{ApiError, read_submission},
 };
 use axum::{
     Json, Router,
-    body::{Body, Bytes},
     extract::{DefaultBodyLimit, Multipart, Path, Query, State, multipart::MultipartRejection},
     http::{HeaderMap, StatusCode, header},
     response::IntoResponse,
@@ -22,7 +22,7 @@ use brewery_worker::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
-use std::{collections::BTreeSet, io::Read, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
 
 type Result<T> = std::result::Result<T, ApiError>;
@@ -69,6 +69,8 @@ pub struct Artifact {
     created_at_ms: u64,
     weights_sha256: String,
     weights_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    removed_at_ms: Option<u64>,
     #[serde(flatten)]
     pub metadata: Metadata,
 }
@@ -98,7 +100,10 @@ pub fn router() -> Router<Arc<App>> {
             "/saes/{id}/versions",
             post(new_version).layer(upload_limit()),
         )
-        .route("/saes/{id}/versions/{version}", get(get_version))
+        .route(
+            "/saes/{id}/versions/{version}",
+            get(get_version).delete(remove_version),
+        )
         .route("/saes/{id}/versions/{version}/safetensors", get(export))
         .route("/jobs/{id}/trace/features", get(features))
 }
@@ -136,30 +141,47 @@ async fn get_version(
     Ok(Json(artifact(&store, &id, version)?))
 }
 
+async fn remove_version(
+    State(app): State<Arc<App>>,
+    Path((id, version)): Path<(String, u32)>,
+) -> Result<Json<Artifact>> {
+    let store = app.store.lock().map_err(ApiError::storage)?;
+    let mut value = artifact(&store, &id, version)?;
+    value.removed_at_ms.get_or_insert_with(domain::now);
+    store.remove_sae(&value).map_err(ApiError::storage)?;
+    Ok(Json(value))
+}
+
+/// The weight file of a version, and the digest it must have.
+fn weights_file(store: &Store, a: &Artifact) -> Result<std::path::PathBuf> {
+    if a.removed_at_ms.is_some() {
+        return Err(ApiError(
+            StatusCode::GONE,
+            "The SAE weights were removed".into(),
+        ));
+    }
+    Ok(store.sae_weights_path(&a.id, a.version))
+}
+
 async fn export(
     State(app): State<Arc<App>>,
     Path((id, version)): Path<(String, u32)>,
 ) -> Result<impl IntoResponse> {
+    // The permit covers the digest check only, not the download.
     let permit = slot()?;
-    let (weights, permit) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let store = app.store.lock().map_err(ApiError::storage)?;
-        let value = artifact(&store, &id, version)?;
-        let mut blob = store.sae_blob(&id, version).map_err(ApiError::storage)?;
-        let mut weights = vec![0; value.weights_bytes];
-        blob.read_exact(&mut weights).map_err(ApiError::storage)?;
-        Ok((Bytes::from(weights), permit))
+    let (file, length) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let _permit = permit;
+        let (value, path) = {
+            let store = app.store.lock().map_err(ApiError::storage)?;
+            let value = artifact(&store, &id, version)?;
+            let path = weights_file(&store, &value)?;
+            (value, path)
+        };
+        weight_files::verified(&path, &value.weights_sha256)
     })
     .await
     .map_err(ApiError::storage)??;
-    let size = weights.len().to_string();
-    let stream =
-        futures_util::stream::unfold((weights, permit), |(mut bytes, permit)| async move {
-            if bytes.is_empty() {
-                return None;
-            }
-            let chunk = bytes.split_to(bytes.len().min(65536));
-            Some((Ok::<_, std::convert::Infallible>(chunk), (bytes, permit)))
-        });
+    let size = length.to_string();
     let headers = [
         (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
         (
@@ -168,7 +190,7 @@ async fn export(
         ),
         (header::CONTENT_LENGTH, size),
     ];
-    Ok((headers, Body::from_stream(stream)))
+    Ok((headers, weight_files::body(file)))
 }
 
 type Upload = std::result::Result<Multipart, MultipartRejection>;
@@ -315,6 +337,7 @@ fn save(
         created_at_ms: domain::now(),
         weights_sha256: digest,
         weights_bytes: weights.len(),
+        removed_at_ms: None,
         metadata,
     };
     store
@@ -447,13 +470,13 @@ impl Steering {
         if self.feature >= m.d_sae || !self.alpha.is_finite() {
             return Err(ApiError::bad("Invalid SAE feature or steering alpha"));
         }
-        let (blob, header) = open_weights(store, &a)?;
+        let (weights, header) = open_weights(store, &a)?;
         let offset = header.payload_start + header.entries["W_dec"].data_offsets[0];
-        let mut bytes = vec![0; 4 * m.d_in];
-        let start = offset as usize + self.feature * bytes.len();
-        blob.read_at_exact(&mut bytes, start)
-            .map_err(ApiError::storage)?;
-        let vector = floats(&bytes).map(|v| self.alpha * v).collect();
+        let length = 4 * m.d_in;
+        let start = offset as usize + self.feature * length;
+        let vector = floats(&weights[start..start + length])
+            .map(|v| self.alpha * v)
+            .collect();
         Ok(Rule {
             layer: m.layer,
             role: m.role,
@@ -463,13 +486,18 @@ impl Steering {
     }
 }
 
-fn open_weights<'s>(store: &'s Store, a: &Artifact) -> Result<(rusqlite::blob::Blob<'s>, Header)> {
-    let mut blob = store
-        .sae_blob(&a.id, a.version)
-        .map_err(ApiError::storage)?;
-    let len = blob.len() as u64;
-    let header = Header::read(&mut blob, len, MAX_METADATA as u64).map_err(ApiError::storage)?;
-    Ok((blob, header))
+fn open_weights(store: &Store, a: &Artifact) -> Result<(Vec<u8>, Header)> {
+    parse_weights(weight_files::read(&weights_file(store, a)?, &a.weights_sha256)?)
+}
+
+fn parse_weights(weights: Vec<u8>) -> Result<(Vec<u8>, Header)> {
+    let header = Header::read(
+        weights.as_slice(),
+        weights.len() as u64,
+        MAX_METADATA as u64,
+    )
+    .map_err(ApiError::storage)?;
+    Ok((weights, header))
 }
 
 #[derive(Deserialize)]
@@ -509,6 +537,7 @@ async fn features(
         )
         .map_err(ApiError::storage)?;
         let a = artifact(&store, &selection.id, selection.version)?;
+        weights_file(&store, &a)?;
         let receipt = store
             .job_result(&id)
             .map_err(ApiError::storage)?
@@ -567,10 +596,8 @@ async fn features(
         {
             return Err(bad_trace());
         }
-        let encoder = {
-            let store = app.store.lock().map_err(ApiError::storage)?;
-            Encoder::read(&store, &a)?
-        };
+        let path = weights_file(&*app.store.lock().map_err(ApiError::storage)?, &a)?;
+        let encoder = Encoder::read(&path, &a)?;
         let mut seen = BTreeSet::new();
         let mut top = Vec::new();
         for row in rows.rows {
@@ -625,16 +652,13 @@ struct ActiveFeature {
 }
 
 impl Encoder {
-    fn read(store: &Store, a: &Artifact) -> Result<Self> {
-        let (blob, header) = open_weights(store, a)?;
+    fn read(path: &std::path::Path, a: &Artifact) -> Result<Self> {
+        let (weights, header) = parse_weights(weight_files::read(path, &a.weights_sha256)?)?;
         let tensor = |name: &str| -> Result<Vec<f32>> {
             let [start, end] = header.entries[name]
                 .data_offsets
                 .map(|n| (header.payload_start + n) as usize);
-            let mut bytes = vec![0; end - start];
-            blob.read_at_exact(&mut bytes, start)
-                .map_err(ApiError::storage)?;
-            Ok(floats(&bytes).collect())
+            Ok(floats(&weights[start..end]).collect())
         };
         Ok(Self {
             weight: tensor("W_enc")?,

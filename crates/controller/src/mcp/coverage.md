@@ -79,9 +79,11 @@
 | `createSae` | `create_sae` |
 | `createSaeVersion` | `create_sae_version` |
 | `getSaeVersion` | `get_sae_version` |
+| `removeSaeWeights` | Excluded: The operator removes stored weights. |
 | `exportSaeWeights` | `export_sae_weights` |
 | `importCrosscoder` | `import_crosscoder` |
 | `getCrosscoderDiff` | `crosscoder_diff` |
+| `removeCrosscoder` | Excluded: The operator removes stored weights. |
 | `exportCrosscoderWeights` | `export_crosscoder_weights` |
 | `cancelJob` | `cancel_job` |
 | `getSettings` | Excluded: Operator worker settings. |

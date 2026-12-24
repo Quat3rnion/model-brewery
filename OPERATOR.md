@@ -1003,7 +1003,12 @@ Save an SAE with `POST /api/saes`. Send `multipart/form-data` with one
 `metadata` JSON part and one `weights` SafeTensors part. A CLI client must
 send `Origin` equal to the controller URL. Use an `Idempotency-Key` for
 retries. The controller accepts at most 32 KiB of metadata and 128 MiB of
-weights per version. It stores both in the controller database.
+weights per version. It stores the metadata in the controller database.
+It stores the weights as a file in the `weights` directory beside the
+database, and checks the file's SHA-256 before each read. Back up that
+directory with the database. The first start of this release moves weights
+that an earlier release stored in the database. An earlier release cannot
+read the moved weights.
 
 Bind the metadata to the Library GGUF or scratch `model_id`, the GGUF
 SHA-256, a zero-based `layer`, and one vector `role`. The trace worker
@@ -1011,6 +1016,11 @@ checks the GGUF hash. Use `GET /api/saes` to list the latest versions.
 Use `POST /api/saes/{id}/versions` to save a new version at the same binding.
 Read metadata at `GET /api/saes/{id}/versions/{version}`. Append
 `/safetensors` to download the weights. On HTTP 503, wait and retry.
+Use `DELETE /api/saes/{id}/versions/{version}` to delete the weights of a
+version. The metadata stays, the version number is not used again, and
+later weight reads return HTTP 410. The controller does not delete weights
+by age or count. It reuses freed database pages but does not shrink the
+database file.
 
 Schema version 1 uses F32 tensors `W_enc[d_in,d_sae]`,
 `W_dec[d_sae,d_in]`, `b_enc[d_sae]`, and `b_dec[d_in]`. For `jump_relu`,
@@ -1093,7 +1103,8 @@ the scratch weight hash, if present, and the trace manifest hashes in
 pair and prompt order. An exact retry returns the
 same immutable version 1 artifact. Read it at `GET /api/crosscoders/{id}`,
 with MCP `crosscoder_diff`, or in **Crosscoder** in the workbench. Append
-`/safetensors` to the REST path to download the weights.
+`/safetensors` to the REST path to download the weights. Use
+`DELETE /api/crosscoders/{id}` to remove the report and its weights.
 
 The encoder flattens parent then child and uses `W_enc[2*width,features]`
 and `b_enc[features]`. It multiplies rows by `scale`, subtracts

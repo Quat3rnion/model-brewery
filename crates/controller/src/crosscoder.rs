@@ -1,5 +1,5 @@
 //! Immutable weight-space reports imported from the offline paired TopK trainer.
-use crate::{App, domain::State as JobState, store::Store, web::ApiError};
+use crate::{App, domain::State as JobState, store::Store, web::ApiError, weight_files};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Multipart, Path, State, multipart::MultipartRejection},
@@ -106,7 +106,7 @@ pub fn router() -> Router<Arc<App>> {
             "/crosscoders",
             post(import).layer(DefaultBodyLimit::max(MAX_WEIGHTS + MAX_METADATA + 8192)),
         )
-        .route("/crosscoders/{id}", get(report))
+        .route("/crosscoders/{id}", get(report).delete(remove))
         .route("/crosscoders/{id}/safetensors", get(export))
 }
 
@@ -244,24 +244,21 @@ fn lookup(store: &Store, id: &str) -> Result<Value> {
 }
 
 async fn export(State(app): State<Arc<App>>, Path(id): Path<String>) -> Result<impl IntoResponse> {
+    // The permit covers the digest check only, not the download.
     let permit = slot()?;
-    let (weights, permit) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let store = app.store.lock().map_err(ApiError::storage)?;
-        lookup(&store, &id)?;
-        let weights = store.crosscoder_weights(&id).map_err(ApiError::storage)?;
-        Ok((axum::body::Bytes::from(weights), permit))
+    let (file, length) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let _permit = permit;
+        let (digest, path) = {
+            let store = app.store.lock().map_err(ApiError::storage)?;
+            let report = lookup(&store, &id)?;
+            let digest = report["weights_sha256"].as_str().unwrap_or_default();
+            (digest.to_owned(), store.crosscoder_weights_path(&id))
+        };
+        weight_files::verified(&path, &digest)
     })
     .await
     .map_err(ApiError::storage)??;
-    let length = weights.len().to_string();
-    let stream =
-        futures_util::stream::unfold((weights, permit), |(mut bytes, permit)| async move {
-            if bytes.is_empty() {
-                return None;
-            }
-            let chunk = bytes.split_to(bytes.len().min(65536));
-            Some((Ok::<_, std::convert::Infallible>(chunk), (bytes, permit)))
-        });
+    let length = length.to_string();
     Ok((
         [
             (header::CONTENT_TYPE, "application/octet-stream".into()),
@@ -271,8 +268,15 @@ async fn export(State(app): State<Arc<App>>, Path(id): Path<String>) -> Result<i
             ),
             (header::CONTENT_LENGTH, length),
         ],
-        axum::body::Body::from_stream(stream),
+        weight_files::body(file),
     ))
+}
+
+async fn remove(State(app): State<Arc<App>>, Path(id): Path<String>) -> Result<StatusCode> {
+    let store = app.store.lock().map_err(ApiError::storage)?;
+    lookup(&store, &id)?;
+    store.remove_crosscoder(&id).map_err(ApiError::storage)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 impl Metadata {

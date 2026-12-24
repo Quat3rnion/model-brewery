@@ -118,4 +118,12 @@ fn crosscoder_report_is_bound_to_both_trace_revisions_and_readable_with_mcp() {
     assert_eq!(mcp["result"]["structuredContent"], artifact);
     let bad_id = super::mcp::call(&t, "crosscoder_diff", json!({"id":"../state"}));
     assert_eq!(bad_id["error"]["code"], -32602);
+    let file = t
+        .path("state/weights")
+        .join(format!("crosscoder-{}.safetensors", id(&artifact)));
+    assert!(file.is_file());
+    t.json("DELETE", &path, None, 204);
+    assert!(!file.exists());
+    t.json("GET", &path, None, 404);
+    t.json("DELETE", &path, None, 404);
 }

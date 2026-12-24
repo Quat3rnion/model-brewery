@@ -245,6 +245,7 @@ fn contract_covers_the_controller_operations_and_resolves_local_refs() {
         ("post", "/api/saes", "createSae"),
         ("post", "/api/crosscoders", "importCrosscoder"),
         ("get", "/api/crosscoders/{id}", "getCrosscoderDiff"),
+        ("delete", "/api/crosscoders/{id}", "removeCrosscoder"),
         (
             "get",
             "/api/crosscoders/{id}/safetensors",
@@ -252,6 +253,7 @@ fn contract_covers_the_controller_operations_and_resolves_local_refs() {
         ),
         ("post", "/api/saes/{id}/versions", "createSaeVersion"),
         ("get", "/api/saes/{id}/versions/{version}", "getSaeVersion"),
+        ("delete", "/api/saes/{id}/versions/{version}", "removeSaeWeights"),
         (
             "get",
             "/api/saes/{id}/versions/{version}/safetensors",

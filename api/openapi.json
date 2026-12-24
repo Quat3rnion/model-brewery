@@ -1536,6 +1536,12 @@
         "operationId":"getSaeVersion","summary":"Read one immutable SAE version",
         "parameters":[{"$ref":"#/components/parameters/ResourceId"},{"$ref":"#/components/parameters/InterventionVersion"}],
         "responses":{"200":{"$ref":"#/components/responses/SaeVersion"},"404":{"$ref":"#/components/responses/NotFound"}}
+      },
+      "delete":{
+        "operationId":"removeSaeWeights","summary":"Remove the weights of one SAE version",
+        "description":"Delete the weight file. The metadata record stays with removed_at_ms, and the version number is not used again. Later weight reads return 410. A repeated request returns the same record.",
+        "parameters":[{"$ref":"#/components/parameters/ResourceId"},{"$ref":"#/components/parameters/InterventionVersion"}],
+        "responses":{"200":{"$ref":"#/components/responses/SaeVersion"},"404":{"$ref":"#/components/responses/NotFound"}}
       }
     },
     "/api/saes/{id}/versions/{version}/safetensors": {
@@ -1544,7 +1550,7 @@
         "parameters":[{"$ref":"#/components/parameters/ResourceId"},{"$ref":"#/components/parameters/InterventionVersion"}],
         "responses":{
           "200":{"description":"Original F32 SafeTensors file.","content":{"application/octet-stream":{"schema":{"type":"string","format":"binary"}}}},
-          "404":{"$ref":"#/components/responses/NotFound"}, "503":{"description":"Another SAE request is active. Retry later."}
+          "404":{"$ref":"#/components/responses/NotFound"}, "410":{"description":"The weights were removed."}, "503":{"description":"Another SAE request is active. Retry later."}
         }
       }
     },
@@ -1574,6 +1580,15 @@
         "parameters":[{"$ref":"#/components/parameters/CrosscoderId"}],
         "responses":{
           "200":{"$ref":"#/components/responses/CrosscoderReport"},"400":{"$ref":"#/components/responses/InvalidPath"},
+          "404":{"$ref":"#/components/responses/NotFound"}
+        }
+      },
+      "delete": {
+        "operationId":"removeCrosscoder","summary":"Remove a crosscoder report and its weights",
+        "description":"Delete the report and its weight file. Findings keep the values that they recorded.",
+        "parameters":[{"$ref":"#/components/parameters/CrosscoderId"}],
+        "responses":{
+          "204":{"description":"Removed."},"400":{"$ref":"#/components/responses/InvalidPath"},
           "404":{"$ref":"#/components/responses/NotFound"}
         }
       }
@@ -3882,7 +3897,8 @@
           "properties":{
             "id":{"$ref":"#/components/schemas/Id"},"version":{"type":"integer","minimum":1},
             "created_at_ms":{"type":"integer","minimum":0},
-            "weights_sha256":{"$ref":"#/components/schemas/ScratchHash"},"weights_bytes":{"type":"integer","minimum":1,"maximum":134217728}
+            "weights_sha256":{"$ref":"#/components/schemas/ScratchHash"},"weights_bytes":{"type":"integer","minimum":1,"maximum":134217728},
+            "removed_at_ms":{"type":"integer","minimum":0,"description":"Present after the weights of this version were removed."}
           }
         }],
         "unevaluatedProperties":false
