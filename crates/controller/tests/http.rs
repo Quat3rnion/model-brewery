@@ -1718,3 +1718,34 @@ fn a_launch_that_never_starts_is_relaunched_a_bounded_number_of_times() {
     let launches = app.launches().iter().filter(|line| line.starts_with(&id)).count();
     assert!((2..=21).contains(&launches), "{launches}");
 }
+
+#[test]
+fn a_host_pause_lets_a_running_conversion_finish_its_later_stages() {
+    let mut app = Fixture::new();
+    app.launch();
+    app.touch("conversion-fixture");
+    app.touch("hold");
+    let source = app.register("alpha", "hf", "/models/source");
+    let started = app.json(
+        "POST",
+        "/api/conversions",
+        Some(json!({"host":"alpha","input_ids":[source],"options":{}})),
+        201,
+    );
+    let inspect = started["job_ids"]["inspect"].as_str().unwrap().to_owned();
+    app.await_job(&inspect, |job| job["progress"] == "worker progress");
+    app.json(
+        "POST",
+        "/api/admin/actions",
+        Some(json!({"action":"set_host_policy","worker":"alpha","revision":0,
+            "paused":true,"disabled_jobs":[]})),
+        200,
+    );
+    app.remove("hold");
+    let path = format!("/api/conversions/{}", started["id"].as_str().unwrap());
+    let done = wait_for(|| {
+        let row = app.json("GET", &path, None, 200);
+        (row["state"] != "running").then_some(row)
+    });
+    assert_eq!(done["state"], "succeeded", "{done}");
+}

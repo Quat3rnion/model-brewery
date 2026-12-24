@@ -479,6 +479,17 @@ impl Store {
         )
     }
 
+    /// Whether the job is the current stage of a conversion that is under way.
+    /// Such a stage is existing work, so a later host pause does not stop it.
+    pub(crate) fn is_conversion_stage(&self, job: &str) -> rusqlite::Result<bool> {
+        self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM conversions
+                 WHERE state IN ('queued','running') AND current_job=?)",
+            [job],
+            |row| row.get(0),
+        )
+    }
+
     pub(crate) fn activation_busy(&self) -> rusqlite::Result<bool> {
         self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM jobs WHERE state IN ('queued','running'))

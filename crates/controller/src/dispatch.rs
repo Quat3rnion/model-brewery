@@ -879,6 +879,14 @@ fn fail_queued(
     store.update(job, None)
 }
 
+fn resumed(hosts: &[Host]) -> Vec<Host> {
+    let mut hosts = hosts.to_vec();
+    for host in &mut hosts {
+        host.scheduling_paused = false;
+    }
+    hosts
+}
+
 fn allocate(app: &App) -> Result<Vec<Job>, Error> {
     let mut store = app.store.lock().expect("store lock");
     let hosts = app.effective_hosts()?;
@@ -914,7 +922,14 @@ fn allocate(app: &App) -> Result<Vec<Job>, Error> {
             }
             Err(error) => return Err(error),
         };
-        let eligible = candidates(&job, &envelope, &hosts);
+        let unpaused;
+        let hosts = if store.is_conversion_stage(&job.id)? {
+            unpaused = resumed(&hosts);
+            &unpaused
+        } else {
+            &hosts
+        };
+        let eligible = candidates(&job, &envelope, hosts);
         let readiness_reason = if eligible.is_empty()
             && envelope
                 .inputs
@@ -1126,6 +1141,14 @@ async fn drive(
                     admin.describe_offline_editor(host, generation);
                 }
                 dispatch.describe_hf_probe(host, Some(generation));
+            }
+            if app
+                .store
+                .lock()
+                .expect("store lock")
+                .is_conversion_stage(&job.id)?
+            {
+                hosts = resumed(&hosts);
             }
             let allowed = candidates(&job, &envelope, &hosts)
                 .iter()

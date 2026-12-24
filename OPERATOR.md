@@ -4491,7 +4491,8 @@ The worker enforces the resource limits it receives.
 | `set_host_resources` | Replaces the resource overrides for a defined host. Use `{}` to inherit all worker settings. |
 
 The controller rejects new work when its destination or any input host is
-paused. It does not cancel work that already runs. Existing work can finish.
+paused. It does not cancel work that already runs. Existing work can finish,
+including the later stages of a conversion that is under way.
 A restricted job type must be a configured capability. Removing a restriction
 does not add a capability.
 
