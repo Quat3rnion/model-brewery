@@ -494,7 +494,8 @@ impl Store {
         self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM jobs WHERE state IN ('queued','running'))
                  OR EXISTS(SELECT 1 FROM conversions WHERE state IN ('queued','running'))
-                 OR EXISTS(SELECT 1 FROM agent_sessions WHERE json_extract(body,'$.status')='running')",
+                 OR EXISTS(SELECT 1 FROM agent_sessions WHERE json_extract(body,'$.status')='running')
+                 OR EXISTS(SELECT 1 FROM findings WHERE json_extract(body,'$.state')='running')",
             [],
             |row| row.get(0),
         )
@@ -1838,6 +1839,23 @@ mod runtime_evidence_tests {
         }));
         assert!(store.lock().unwrap().models().unwrap().is_empty());
         assert!(!store.0.is_poisoned());
+    }
+    #[test]
+    fn a_running_finding_replay_keeps_the_controller_busy() {
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        assert!(!store.activation_busy().unwrap());
+        store
+            .conn
+            .execute(
+                "INSERT INTO findings(id,body) VALUES ('f','{\"state\":\"running\"}')",
+                [],
+            )
+            .unwrap();
+        assert!(store.activation_busy().unwrap());
     }
     #[test]
     fn indexed_gguf_runtime_evidence_requires_exact_output_identity() {

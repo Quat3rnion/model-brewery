@@ -73,7 +73,7 @@
       "get": {
         "operationId": "getReleaseActivation",
         "summary": "Read the release activation status",
-        "description": "Read the current or most recent activation. A local operator registers releases outside HTTP and MCP. During a drain, mutation requests return 503. A ready state means there are no queued or running jobs or conversions and earlier mutations have finished.",
+        "description": "Read the current or most recent activation. A local operator registers releases outside HTTP and MCP. During a drain, mutation requests return 503. A ready state means there are no queued or running jobs, conversions, agent sessions or finding replays and earlier mutations have finished. A drain whose activator no longer holds release-activation.lock reads as aborted and no longer rejects mutations.",
         "responses": {
           "200": {
             "description": "Activation status. ID, release, and message are present after registration. Busy is present during the drain and cutover.",

@@ -344,7 +344,11 @@ register or change a release.
 4. Read `GET /api/releases/activation` or MCP `get_release_activation`.
    `draining` means the controller is finishing admitted work. New mutations
    return `503`. You can still cancel a job, conversion, or agent session
-   during the drain. `ready` means there is no queued or running work.
+   during the drain. `ready` means there is no queued or running work,
+   finding replays included. A read does not wait for admitted mutations; it
+   reports `busy` while one is in progress. The activator holds
+   `release-activation.lock` in the data directory. If it stops during the
+   drain, the lock is free, the status is `aborted` and writes resume.
    `activating` means the command is switching the controller. Expect a
    short HTTP and MCP outage. On `succeeded`, retry a rejected submission
    with its original idempotency key.
