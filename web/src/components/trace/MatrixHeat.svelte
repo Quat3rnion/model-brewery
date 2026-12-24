@@ -139,9 +139,9 @@
       {#each [['Rows', nr, from.r, (p: number) => (rowPage = p)], ['Columns', nc, from.c, (p: number) => (colPage = p)]] as const as [axis, n, start, go] (axis)}
         {#if n > PAGE}
           <div class="row pager xs">
-            <button type="button" class="btn small" disabled={start === 0} aria-label="Previous {axis.toLowerCase()}" onclick={() => go(start / PAGE - 1)}>Previous</button>
+            <button type="button" class="btn small" aria-disabled={start === 0} aria-label="Previous {axis.toLowerCase()}" onclick={() => start === 0 || go(start / PAGE - 1)}>Previous</button>
             <span class="num">{axis} {start + 1}–{Math.min(n, start + PAGE)} of {n}</span>
-            <button type="button" class="btn small" disabled={start + PAGE >= n} aria-label="Next {axis.toLowerCase()}" onclick={() => go(start / PAGE + 1)}>Next</button>
+            <button type="button" class="btn small" aria-disabled={start + PAGE >= n} aria-label="Next {axis.toLowerCase()}" onclick={() => start + PAGE >= n || go(start / PAGE + 1)}>Next</button>
           </div>
         {/if}
       {/each}

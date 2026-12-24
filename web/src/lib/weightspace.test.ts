@@ -8,6 +8,7 @@ import {
   estimateTraceBytes,
   lensGrid,
   lineage,
+  lineageRuns,
   needsFullDump,
   normMatrix,
   parseIndexList,
@@ -121,7 +122,7 @@ describe('buildTraceJob', () => {
     const r = buildTraceJob(
       form({
         artifact: { id: 'iv1', version: 2 },
-        patches: [{ source: 'job-1', prompt: 0, layer: '3', role: 'l_out', positions: '1-2' }],
+        patches: [{ source: 'job-1', prompt: 1, layer: '3', role: 'l_out', positions: '1-2' }],
       }),
     );
     expect(r.blockers).toEqual([]);
@@ -153,7 +154,7 @@ describe('buildTraceJob', () => {
   });
 
   it('rejects patches that are not complete or that target attention', () => {
-    const r = buildTraceJob(form({ patches: [{ source: '', prompt: 0, layer: '1', role: 'kq_soft_max', positions: '0' }] }));
+    const r = buildTraceJob(form({ patches: [{ source: '', prompt: 1, layer: '1', role: 'kq_soft_max', positions: '0' }] }));
     expect(r.blockers).toContain('Patch 1: select a source trace.');
     expect(r.blockers).toContain('Patch 1: attention probabilities are read-only.');
   });
@@ -231,6 +232,22 @@ const rev = (id: string, parent: string, over: Partial<ScratchRevision> = {}): S
   },
   delta: { changed_tensors: 1, changed_bytes: 4, delta_bytes: 8, delta_sha256: SHA },
   ...over,
+});
+
+describe('lineageRuns', () => {
+  const rev = (id: string, parent_id: string, created_at_ms: number) => ({ id, provenance: { parent_id, created_at_ms } }) as unknown as ScratchRevision;
+  const shape = (runs: ReturnType<typeof lineageRuns>): unknown => runs.map((r) => [r.nodes.map((n) => n.rev.id).join('>'), ...(r.branches.length ? [shape(r.branches)] : [])]);
+  it('keeps a chain on one level and starts a level only at a fork', () => {
+    const list = [rev('a', 'lib', 1), rev('b', 'a', 2), rev('c', 'b', 3), rev('d', 'b', 4), rev('e', 'd', 5)];
+    expect(shape(lineageRuns(lineage(list)[0].nodes))).toEqual([['a>b', [['c'], ['d>e']]]]);
+  });
+  it('shows a chain of 200 revisions as one run', () => {
+    const list = Array.from({ length: 200 }, (_, i) => rev(`r${i}`, i ? `r${i - 1}` : 'lib', i));
+    const runs = lineageRuns(lineage(list)[0].nodes);
+    expect(runs).toHaveLength(1);
+    expect(runs[0].nodes).toHaveLength(200);
+    expect(runs[0].branches).toEqual([]);
+  });
 });
 
 describe('lineage', () => {
