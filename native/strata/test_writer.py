@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -244,6 +245,168 @@ class Writer(unittest.TestCase):
                                    r["dot_fwht128"], places=5)
 
 
+def quantiser_bound(y, code):
+    """Half a quantiser step per 64-group, computed from the input alone."""
+    g = y.reshape(-1, 4, 64).astype("f8")
+    half = 127 if code == 8 else ((1 << code) - 1) / 2
+    ideal = np.abs(g).max(axis=2) / half
+    row = ideal.max(axis=1).astype("f2").astype("f8")[:, None]
+    # The stored sub-scale is off by at most row/510, which can also clip.
+    bound = (ideal + row / 510) / 2 + half * row / 510
+    return (bound * 1.001 + 1e-6)[:, :, None] * np.ones((1, 1, 64))
+
+
+class Quantiser(unittest.TestCase):
+    def test_random_magnitudes_decode_within_half_a_step(self):
+        rng = np.random.default_rng(20261224)
+        for code in W.SB:
+            with self.subTest(code=code):
+                scale = np.repeat(2.0 ** rng.integers(-4, 5, (32, 4)), 64, axis=1)
+                y = (rng.uniform(-1, 1, (32, 256)) * scale).astype("<f4")
+                got = PUBLIC.decode_sk(W.pack_sk(y, code), f"S{code}_K").reshape(-1, 4, 64)
+                error = np.abs(got - y.reshape(-1, 4, 64))
+                self.assertTrue(np.all(error <= quantiser_bound(y, code)), float(error.max()))
+
+
+class Memory:
+    """A source tensor held in memory, read like a verified shard."""
+
+    def __init__(self, raw):
+        self.raw = raw
+
+    def read_at(self, offset, length):
+        return self.raw[offset:offset + length]
+
+
+class Miniature(unittest.TestCase):
+    """The production prepare and emit path on a small synthetic layout."""
+
+    GEOMETRY = dict(hidden=256, ffn=256, layers=4, experts=128, lookup=8, trunk=11)
+    CODES = (4, 5)
+
+    def layout(self):
+        g = W.Geometry(**self.GEOMETRY)
+        rng = np.random.default_rng(7)
+
+        def tensor(shape):
+            values = (rng.uniform(-1, 1, shape) * 2.0 ** rng.integers(-3, 4, (*shape[:-1], 1))).astype("<f4")
+            return (values.view("<u4") >> 16).astype("<u2")
+
+        shapes = {}
+        for i in range(g.layers):
+            attention = "self_attn.o_proj.weight" if (i + 1) % 4 == 0 else "linear_attn.out_proj.weight"
+            shapes[f"{W.ROOT}{i}.{attention}"] = (g.hidden, 2 * g.hidden)
+            shapes[f"{W.ROOT}{i}.mlp.shared_expert.down_proj.weight"] = (g.hidden, g.ffn)
+        data = {name: tensor(shape) for name, shape in shapes.items()}
+        gate_up = tensor((g.experts, 2 * g.ffn, g.hidden))
+        down = tensor((g.experts, g.hidden, g.ffn))
+        for i in range(g.layers):
+            data[f"{W.ROOT}{i}.mlp.experts.gate_up_proj"] = gate_up
+            data[f"{W.ROOT}{i}.mlp.experts.down_proj"] = down
+
+        class Source:
+            config = {}
+
+            def tensor(self, name, shape):
+                assert data[name].shape == tuple(shape), name
+                return Memory(data[name].tobytes()), 0, tuple(shape)
+
+        gu, dn = self.CODES
+        offset = 2 * g.ffn + (2 * g.ffn * g.hidden // 256) * W.SB[gu]
+        length = W.align(offset + (g.hidden * g.ffn // 256) * W.SB[dn])
+        directory = b"".join(
+            W.EXPERT.pack(e, gu, dn, 0, 1, (layer * g.experts + e) * length, length, offset, 0, 0)
+            for layer in range(g.layers) for e in range(g.experts))
+        aux = {"sq.e8p_tables": 2048, "sq.expert_profile_strp": 8 + 16 * g.layers * g.experts,
+               "sq.rank_map": 2 * g.layers * g.experts}
+        trunk, at = [], 0
+        for name, size in aux.items():
+            trunk.append(dict(name=name, format="BF16", offset=at, bytes=size))
+            at += size
+        for name, shape in shapes.items():
+            size = shape[0] * shape[1] // 256 * W.SB[6]
+            trunk.append(dict(name=name, format="S6_K", shape=list(shape), offset=at, bytes=size))
+            at += size
+        man = {"format": "strata_v1.2", "tier": "balanced", "trunk_tensors": trunk}
+        sizes = [W.PAGE, W.align(at), W.PAGE, len(directory), length * g.layers * g.experts, W.PAGE]
+        return g, Source(), (man, directory, bytes(W.PAGE), sizes), data
+
+    def test_prepare_and_write(self):
+        g, source, layout, data = self.layout()
+        with tempfile.TemporaryDirectory(dir=HERE) as directory, \
+                mock.patch.object(W, "layout", lambda *_: layout):
+            out = Path(directory) / "mini.strata"
+            parts, pro = W.prepare(source, LAYOUT, geometry=g)
+            receipt = W.emit(out, parts, pro)
+            raw = out.read_bytes()
+            self.assertEqual(receipt["sha256"], hashlib.sha256(raw).hexdigest())
+            self.assertEqual(receipt["bytes"], W.PAGE + sum(layout[3]))
+
+            def decoded(at, code, shape):
+                size = shape[0] * shape[1] // 256 * W.SB[code]
+                return PUBLIC.decode_sk(raw[at:at + size], f"S{code}_K").reshape(shape)
+
+            def check(got, bits, code):
+                y = W.fwht128(W.bf16(bits))
+                error = np.abs(got.reshape(-1, 4, 64) - y.reshape(-1, 4, 64))
+                self.assertTrue(np.all(error <= quantiser_bound(y, code)), float(error.max()))
+
+            trunk_at = receipt["sections"]["1"][0]
+            for t in layout[0]["trunk_tensors"][3:]:
+                check(decoded(trunk_at + t["offset"], 6, data[t["name"]].shape), data[t["name"]], 6)
+            expert = 5
+            entry = W.EXPERT.unpack_from(layout[1], (g.experts + expert) * W.EXPERT.size)
+            at = receipt["sections"]["4"][0] + entry[5] + 2 * g.ffn
+            bits = data[f"{W.ROOT}1.mlp.experts.gate_up_proj"][expert]
+            check(decoded(at, self.CODES[0], bits.shape), bits, self.CODES[0])
+            bits = data[f"{W.ROOT}1.mlp.experts.down_proj"][expert]
+            check(decoded(receipt["sections"]["4"][0] + entry[5] + entry[7], self.CODES[1], bits.shape),
+                  bits, self.CODES[1])
+
+    def test_manifest_must_fill_the_template_section(self):
+        g, source, layout, _ = self.layout()
+        layout[3][0] = 2 * W.PAGE
+        with mock.patch.object(W, "layout", lambda *_: layout), \
+                self.assertRaisesRegex(ValueError, "manifest section"):
+            W.prepare(source, LAYOUT, geometry=g)
+
+
+class Publication(unittest.TestCase):
+    def test_sigterm_removes_the_partial_pack(self):
+        stall = ("import sys, time, writer as W\n"
+                 "real = W.example\n"
+                 "def example():\n"
+                 "    parts, pro = real()\n"
+                 "    parts[1] = lambda out: (print('ready', flush=True), time.sleep(60))\n"
+                 "    return parts, pro\n"
+                 "W.example = example\n"
+                 "sys.argv = ['writer.py', 'fixture', sys.argv[1]]\n"
+                 "W.main()\n")
+        with tempfile.TemporaryDirectory(dir=HERE) as directory:
+            env = dict(os.environ, PYTHONPATH=str(HERE), PYTHONDONTWRITEBYTECODE="1")
+            with subprocess.Popen([sys.executable, "-c", stall, str(Path(directory) / "p.strata")],
+                                  stdout=subprocess.PIPE, text=True, env=env) as child:
+                self.assertEqual(child.stdout.readline(), "ready\n")
+                self.assertEqual(len(os.listdir(directory)), 1)
+                child.terminate()
+                child.wait(timeout=20)
+            self.assertNotEqual(child.returncode, 0)
+            self.assertEqual(os.listdir(directory), [])
+
+    def test_output_directory_is_probed_with_one_page(self):
+        with tempfile.TemporaryDirectory(dir=HERE) as directory:
+            W.probe_output(Path(directory))
+            with mock.patch.object(W.d, "extent_flags", return_value=0x8), \
+                    self.assertRaisesRegex(ValueError, "extents"):
+                W.probe_output(Path(directory))
+            self.assertEqual(os.listdir(directory), [])
+
+    def test_readme_names_the_vendored_writer(self):
+        readme = (HERE / "README.md").read_text(encoding="utf-8")
+        for name in ("writer.py", "direct_hash.py"):
+            self.assertIn(hashlib.sha256((HERE / name).read_bytes()).hexdigest(), readme)
+
+
 def mini_ple_spec(source):
     """A tiny native-spec-shaped per-source PLE evidence record."""
     return {"source": source,
@@ -430,6 +593,9 @@ class SourceManifest(unittest.TestCase):
         self.assertEqual(pro["source_manifest_sha256"], "d" * 64)
         self.assertIn("source manifest", pro["source_binding"])
         self.assertNotIn("mtp", json.dumps(pro).lower())
+        # The base and the edit coverage describe the one pinned edit only.
+        self.assertNotIn("base", pro)
+        self.assertNotIn("edited_source_tensors_covered", pro)
 
     def test_cli_verifies_the_per_source_ple_evidence_not_the_pinned_donor(self):
         with tempfile.TemporaryDirectory(dir=HERE) as directory:
@@ -455,6 +621,13 @@ class SourceManifest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("row witness mismatch", result.stderr)
             self.assertFalse(ple.with_suffix(".strata").exists())
+            moved = mini_receipt(ple, spec)
+            moved["publication"]["dev"] += 1
+            rec.write_text(json.dumps(moved))
+            stale = cli(*argv)
+            self.assertNotEqual(stale.returncode, 0)
+            self.assertIn("publication record", stale.stderr)
+            self.assertIn("dev", stale.stderr)
             unknown = cli(*argv, "--source-manifestx", mpath)
             self.assertNotEqual(unknown.returncode, 0)
             self.assertIn("unrecognized arguments", unknown.stderr)
