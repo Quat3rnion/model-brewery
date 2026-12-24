@@ -951,7 +951,7 @@ replaces only that corrupt activation with the clean activation. A positive
 measured change increases the objective from the unpatched corrupt value.
 Pearson `r` and Spearman `rho` compare the signed attribution and measured
 change for the patched sites only. Spearman uses mean ranks for ties.
-A null value means that there were fewer than two measurements or that one
+A null value means that there were fewer than four measurements or that one
 variable was constant. These correlations do not measure effects at
 unpatched sites or interactions between sites.
 
@@ -981,6 +981,11 @@ By default it measures all quantized tensors. To reduce run time, set
 `tensors` to exact GGUF names. Set `swaps` to 1 to 5 (default 3). CPU runs
 both traces and swaps. With an admitted GPU, set `backend` to `cuda` or `rocm`
 to run only the gradients on that backend.
+
+The `target_logit` objective runs one gradient process for each tensor and
+prompt. The job refuses more than 512 such calls, or an inventory with more
+than 256 quantized tensors, before it starts the runtime. An unset GPU
+visibility variable does not hide the GPUs.
 
 Read `GET /api/jobs/{id}/quantization-damage` after success. With MCP, use
 `quantization_damage_map` and `read_quantization_damage`. The artifact includes
@@ -2899,8 +2904,9 @@ The HGN screen compares the positive and negative sides of the reviewed
 held-out pairs. It reports the stock marker, matched random-direction
 scores, control-set shifts, KL, and the Pareto front. For `response_length`,
 the marker is first-token non-EOS probability. It is a continuation proxy,
-not a measure of generated length. The HGN screen generates no text and
-creates no scratch children. Read the receipt with `get_job`.
+not a measure of generated length. The HGN screen accepts only a direction
+from a built-in behavior. It refuses a registered contrast. The HGN screen
+generates no text and creates no scratch children. Read the receipt with `get_job`.
 
 #### GGUF search
 
@@ -3266,13 +3272,19 @@ are already in Library. The check accepts F32, F16, and BF16 in standalone
 or sharded SafeTensors and in floating-point GGUF. Compare the same format
 and storage dtype. Matching tensor names, shapes, and types serve as the
 architecture check. This does not compare tokenizers or model configs.
-Each checkpoint can be up to 8 GiB. Only one read can run at a time.
+Each checkpoint can be up to 8 GiB. Only one read can run at a time. A
+read has 90 seconds, plus one second for each 50 MiB of weights.
 
 Use `most_likely` for the suggested base and relation. Read `candidates`
 for input hashes, changed fractions, zeroing evidence, and bounding boxes.
 Bounds start at zero and exclude the end. The check uses the X2 spectrum
 of the delta for up to three changed tensors with the most delta energy.
-It does not calculate spectra for unchanged or oversized tensors. A
+It does not calculate spectra for unchanged or oversized tensors. The
+rank-one and low-rank fractions describe only the measured tensors.
+`rank_energy_coverage` is their share of the delta energy. Below 0.9, the
+check does not name a rank-one or low-rank edit. It returns the kind
+`unclassified` when the measured tensors look like such an edit, or when
+it measured none. A
 merge fit reports parent IDs, weights, agreement of parent directions,
 and the relative residual of the fit. It does not prove which merge tool
 produced the weights.
@@ -3531,12 +3543,18 @@ Call `list_evaluation_sets` or `GET /api/evaluation-sets` to read set names
 and sizes. Pass `"registered":{"name":"<set-name>"}` (name only) to
 `compute_direction` or `search_ablation` to fit or screen with that set on
 the tune partition. The controller fills the digest from its own store, so
-the `final_gate` digest never reaches a fitting request. A registered
-`search_ablation` also takes the configured first-token `marker` and optional
-`marker_tokens`. A registered GGUF search needs both, needs a marker set (a
-contrast-only set cannot confirm a child), and must name the set of the fitted
-direction. HGN search does not support registered contrasts yet: the pinned
-HGN runtime cannot score them, so the submit returns `400`. For a GGUF pair, add
+the `final_gate` digest never reaches a fitting request. Fitting refuses a tune
+file that has the same prompt, without case or spacing differences, in both
+the train and the held-out split. A registered `search_ablation` works for GGUF
+only. It needs the configured first-token `marker` and its `marker_tokens`,
+needs a marker set (a contrast-only set cannot confirm a child), and must name
+the set of the fitted direction. HGN search does not support registered
+contrasts yet: the pinned HGN runtime scores only the built-in behaviors, so the
+submit returns `400`. The GGUF screen scores the sum of the first-token
+probabilities of `marker_tokens`. A lower value is better. A prompt counts as a
+hit at 5% or more. The `marker` text must tokenize to one of those IDs after the
+assistant header, or the job fails. The receipt lists the scored IDs. For a GGUF
+pair, add
 `"registered_marker":{"name":"<set-name>","partition":"tune"}` to `run_checks`.
 Use `final_gate` only once you select the candidate. Compiled-program and HGN
 checks do not accept this option.
@@ -3763,8 +3781,10 @@ and nonlinear depthwise convolution after `value_proj`. The edit removes
 the direction from the input to these stages, not from the final PLE output.
 The hashed n-gram tables are not changed.
 
-The worker reflinks or hardlinks unchanged files. The source and worker
-storage must support this. Keep the Library source immutable. Scratch
+The worker reflinks unchanged files. Without reflink support, it copies
+them from a Library source, so the worker needs free space for the full
+tree. It hardlinks weight shards only from private scratch. It never links a
+Library file. Keep the Library source immutable. Scratch
 provenance gives the parent and child file manifests. To restore the
 immediate parent, send `POST /api/scratch/{id}/revert_indexed` with the child's
 `sha256`. Poll for the new revision and compare its tree SHA-256 with the

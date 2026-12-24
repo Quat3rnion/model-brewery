@@ -6,7 +6,10 @@ use sha2::{Digest, Sha256};
 use std::{
     env,
     fs::{self, File},
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -88,6 +91,10 @@ pub fn run(job: &Job, cwd: &Path) -> Result<Value> {
         .rand_bytes(6)
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(&runs)?;
+    fs::write(
+        cwd.join(heretic::RUN_MARKER),
+        run.path().as_os_str().as_bytes(),
+    )?;
     let request = cwd.join("heretic-request.json");
     brewery_worker::atomic(&request, &options)?;
     let mut command = Command::new(runtime.join("venv/bin/python"));

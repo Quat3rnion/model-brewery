@@ -42,8 +42,8 @@ fn circuit_mcp_submission_binds_the_saved_rest_artifact() {
     let job = app.await_job(id, |job| job["state"] == "succeeded");
     let artifact = app.json("GET", &format!("/api/jobs/{id}/circuit"), None, 200);
     assert_eq!(artifact["sites"][0]["patched_delta"], -5.0);
-    assert_eq!(artifact["pearson_r"], 1.0);
-    assert!((artifact["spearman_rho"].as_f64().unwrap() - 1.).abs() < 1e-12);
+    assert!(artifact["pearson_r"].is_null());
+    assert!(artifact["spearman_rho"].is_null());
     assert_eq!(artifact, job["result"]);
 
     app.touch("circuit-wrong-correlation");

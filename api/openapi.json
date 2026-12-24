@@ -413,14 +413,14 @@
                 "target":{"type":"object","required":["id","sha256","format"]},
                 "most_likely":{"type":["object","null"],"required":["base_id","kind","confidence"],"properties":{
                   "base_id":{"$ref":"#/components/schemas/Id"},
-                  "kind":{"enum":["merge","pruning","rank_one_edit","low_rank_edit","sparse_edit","fine_tune"]},
+                  "kind":{"enum":["merge","pruning","rank_one_edit","low_rank_edit","sparse_edit","fine_tune","unclassified"]},
                   "confidence":{"type":"number","minimum":0,"maximum":1}
                 }},
                 "candidates":{"type":"array","maxItems":3,"items":{"type":"object","required":["id","status"],"properties":{
                   "id":{"$ref":"#/components/schemas/Id"},
                   "status":{"enum":["related","no_match","identical_weights","incompatible_inventory","unreadable_checkpoint"]},
                   "checkpoint":{"type":"object"},"kind":{"type":["string","null"]},
-                  "confidence":{"type":"number"},"evidence":{"type":"object"}
+                  "confidence":{"type":"number"},"evidence":{"type":"object","description":"rank_one_energy_fraction and low_rank_energy_fraction describe only the tensors with measured spectra. rank_energy_coverage is their share of the delta energy."}
                 }}}
               }
             }}}
@@ -2811,8 +2811,8 @@
           "behavior_direction": {"$ref": "#/components/schemas/BehaviorDirectionConfig"},
           "thresholds": {"$ref": "#/components/schemas/ScratchThresholds", "description": "GGUF search only. Limits for the checks of each child. A child passes W4, and can be confirmed, only when smoke and behavior both pass a limit."},
           "registered": {"$ref": "#/components/schemas/RegisteredContrast", "description": "Required when the direction was fitted on a registered set, and must name that set. It must be a marker set, and marker and marker_tokens are required. HGN search does not support registered contrasts yet."},
-          "marker": {"type":"string","minLength":1,"maxLength":128,"description":"Configured first-token marker text. Requires a registered direction; omit for reviewed behavior directions."},
-          "marker_tokens": {"type":"array","minItems":1,"maxItems":16,"uniqueItems":true,"items":{"type":"integer","minimum":0,"maximum":262143},"description":"Configured first-token marker token IDs. Requires a registered direction."},
+          "marker": {"type":"string","minLength":1,"maxLength":128,"description":"Configured first-token marker text. GGUF screen with a registered direction only; omit for reviewed behavior directions. HGN screens refuse registered directions."},
+          "marker_tokens": {"type":"array","minItems":1,"maxItems":16,"uniqueItems":true,"items":{"type":"integer","minimum":0,"maximum":262143},"description":"Configured first-token marker token IDs. The GGUF screen scores the sum of their first-token probabilities. Requires a registered direction."},
           "alphas":{"type":"array","minItems":1,"maxItems":4,"uniqueItems":true,
             "items":{"$ref":"#/components/schemas/ProjectionAlpha"},"description":"HGN tests every scale; default [1,2]. GGUF tests each specified fit and scale combination at least once; trial_budget must cover them."},
           "last_k_direction_id":{"$ref":"#/components/schemas/Id","description":"Optional matching fit with last_k between 2 and 16. The primary fit must use the single default position."},
@@ -3840,8 +3840,8 @@
           "target_id":{"$ref":"#/components/schemas/CircuitToken"},
           "contrast_id":{"anyOf":[{"$ref":"#/components/schemas/CircuitToken"},{"type":"null"}]},
           "clean_metric":{"type":"number"},"corrupt_metric":{"type":"number"},
-          "pearson_r":{"type":["number","null"],"minimum":-1,"maximum":1,"description":"Signed Pearson r across measured sites only. Null if fewer than two measurements or either variable is constant."},
-          "spearman_rho":{"type":["number","null"],"minimum":-1,"maximum":1,"description":"Signed Spearman rank correlation across measured sites only. Ties use mean ranks. Null if fewer than two measurements or either variable is constant."},
+          "pearson_r":{"type":["number","null"],"minimum":-1,"maximum":1,"description":"Signed Pearson r across measured sites only. Null if fewer than four measurements or either variable is constant."},
+          "spearman_rho":{"type":["number","null"],"minimum":-1,"maximum":1,"description":"Signed Spearman rank correlation across measured sites only. Ties use mean ranks. Null if fewer than four measurements or either variable is constant."},
           "top_k":{"type":"integer","minimum":1,"maximum":32},
           "sample_lower":{"type":"integer","minimum":0,"maximum":31},
           "manifest_sha256":{"$ref":"#/components/schemas/Sha256"},"executable_sha256":{"$ref":"#/components/schemas/Sha256"},
@@ -4103,13 +4103,14 @@
       "TraceSummary": {
         "type":"object",
         "allOf":[{"$ref":"#/components/schemas/TraceExport"}],
-        "required":["schema_version","prompt","model","model_id","model_sha256","spec","tokens","tensor_count","missing_count","intervention_count","logit_lens_count","model_logits_count"],
+        "required":["schema_version","prompt","model","model_id","model_sha256","executable_sha256","spec","tokens","tensor_count","missing_count","intervention_count","logit_lens_count","model_logits_count"],
         "oneOf":[{"required":["lanternfish_commit"]},{"required":["runtime","runtime_sha256"]}],
         "properties":{
           "schema_version":{"const":1},"prompt":{"type":"integer"},"model":{"type":"object"},
           "model_id":{"$ref":"#/components/schemas/Id"},"model_sha256":{"$ref":"#/components/schemas/Sha256"},
           "lanternfish_commit":{"type":"string"},"runtime":{"const":"hgn_cpu"},
           "runtime_sha256":{"$ref":"#/components/schemas/Sha256"},"spec":{"$ref":"#/components/schemas/TraceCapture"},
+          "executable_sha256":{"$ref":"#/components/schemas/Sha256","description":"Digest of the executable that ran this trace."},
           "tokens":{"type":"array","items":{"type":"object","required":["position","token_id"],"properties":{"position":{"$ref":"#/components/schemas/TracePosition"},"token_id":{"type":"integer"}}}},
           "tensor_count":{"type":"integer"},"missing_count":{"type":"integer"},"intervention_count":{"type":"integer"},
           "hgn_projection":{"type":"object","additionalProperties":false,

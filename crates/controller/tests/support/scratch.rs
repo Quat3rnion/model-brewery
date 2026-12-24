@@ -89,6 +89,17 @@ fn heretic_accepts_the_tree_pin_of_a_local_indexed_hf_parent() {
             bytes: snapshot.join(name).metadata().unwrap().len(),
             sha256: sha(&fs::read(snapshot.join(name)).unwrap()),
         });
+    // The local editor lane: hold each job until the test writes its result.
+    fs::write(
+        root.join("editor-DISPATCH"),
+        r#"#!/bin/sh
+case "$1" in
+  status) cat "${0%/*}/$3.result" 2>/dev/null || printf '%s\n' '{"state":"running","progress":"mock"}' ;;
+  *) cat >/dev/null; printf '%s\n' '{"state":"running","progress":"mock"}' ;;
+esac
+"#,
+    )
+    .unwrap();
     let runtime = root.join("runtime");
     fs::create_dir_all(runtime.join("venv/bin")).unwrap();
     fs::create_dir(runtime.join("runs")).unwrap();
@@ -130,6 +141,47 @@ fn heretic_accepts_the_tree_pin_of_a_local_indexed_hf_parent() {
         })),
     );
     assert_eq!(status, 202, "{reply}");
+
+    // The import of this export is rejected. Its run directory must still go.
+    let run = runtime.join("runs/brewery-abc123");
+    fs::create_dir(&run).unwrap();
+    fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).unwrap();
+    let pin = brewery_worker::tree_digest(&files);
+    let journal = json!({
+        "kind":"heretic", "schema":"brewery.heretic-journal.v1", "base_sha256":pin,
+        "base_hf_commit":null,
+        "invocation":{"profile":"indexed-fixture","trials":1,"trial_index":0,"seed":0},
+        "export_sha256":pin, "seed":0, "trial_index":0, "source_config":"",
+        "source_format":"indexed_hf", "effective_config":"",
+        "runtime":{"heretic":"2.1.0","commit":brewery_worker::heretic::COMMIT,
+            "licence":"AGPL-3.0-or-later","torch":"t","transformers":"t",
+            "transformers_commit":brewery_worker::heretic::TRANSFORMERS_COMMIT,
+            "lock_sha256":pin,"environment_sha256":pin,"launcher_sha256":pin,"bridge_sha256":pin}
+    });
+    let done = json!({"state":"succeeded","progress":"mock done","result":{
+        "kind":"heretic","run_directory":run,"export_sha256":pin,"journal":journal}});
+    fs::write(
+        t.root
+            .path()
+            .join(format!("{}.result", reply["id"].as_str().unwrap())),
+        done.to_string(),
+    )
+    .unwrap();
+    for _ in 0..200 {
+        if !run.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let state = t.request("/api/state", "", None).1;
+    let job = state["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["id"] == reply["id"])
+        .unwrap();
+    assert_eq!(job["state"], "failed", "{job}");
+    assert!(!run.exists(), "rejected run directory stayed");
 }
 
 #[test]

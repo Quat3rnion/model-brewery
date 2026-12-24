@@ -7,7 +7,7 @@ use axum::response::Response;
 use brewery_worker::heretic::{self, Invocation, Options};
 use brewery_worker::weight_source::scratch::indexed as hf;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::PathBuf};
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -285,6 +285,17 @@ pub(crate) struct Built {
     tensors: Vec<TensorInfo>,
     delta: Summary,
     indexed_hf: Option<indexed::Evidence>,
+}
+
+/// The reported run directory, if it is one of this job's runtime runs. The
+/// controller removes it after any outcome, accepted or not.
+pub(crate) fn run_directory(store: &Store, job: &Job, result: &Value) -> Option<PathBuf> {
+    let runs = store.envelope(&job.id).ok()?.heretic_runs?;
+    let path = PathBuf::from(result["run_directory"].as_str()?);
+    (heretic::run_name(&path)
+        && path.parent() == Some(runs.as_path())
+        && fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()))
+    .then_some(path)
 }
 
 pub(super) fn plan(

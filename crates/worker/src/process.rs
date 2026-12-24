@@ -135,6 +135,13 @@ pub fn supervise(w: &Worker, id: &str) -> Result<()> {
         }
         Ok(value)
     });
+    if heretic::job(&job.kind)
+        && (r.cancel || result.is_err())
+        && let Some(runtime) = w.cfg.engine_env.get(heretic::RUNTIME)
+        && let Err(error) = heretic::discard_run(&base.join("work"), Path::new(runtime))
+    {
+        eprintln!("Heretic run directory cleanup failed: {error}");
+    }
     let private_work = if job.kind == weight_source::scratch::indexed::JOB {
         w.indexed_work(id)?
     } else {

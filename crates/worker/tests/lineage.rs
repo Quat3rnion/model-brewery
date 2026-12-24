@@ -141,3 +141,45 @@ fn distinguishes_low_rank_from_dense_changes_and_does_not_force_a_base() {
     assert_eq!(answer["most_likely"], Value::Null, "{answer}");
     assert_eq!(answer["candidates"][1]["status"], "identical_weights");
 }
+
+#[test]
+fn an_edit_wider_than_the_measured_spectra_is_not_called_a_fine_tune() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, edit: f32| {
+        let bytes = N * N * 4;
+        let header: serde_json::Map<String, Value> = (0..6)
+            .map(|t| {
+                let offsets = [t * bytes, (t + 1) * bytes];
+                (
+                    format!("layer{t}"),
+                    json!({"dtype":"F32","shape":[N,N],"data_offsets":offsets}),
+                )
+            })
+            .collect();
+        let header = Value::Object(header).to_string();
+        let path = dir.path().join(name);
+        let mut f = File::create(&path).unwrap();
+        f.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(header.as_bytes()).unwrap();
+        for _ in 0..6 {
+            for i in 0..N * N {
+                // One changed row: a rank-one delta on every matrix.
+                let value = 1. + (i % 7) as f32 + if i < N { edit } else { 0. };
+                f.write_all(&value.to_le_bytes()).unwrap();
+            }
+        }
+        path
+    };
+    let base = write("base.safetensors", 0.);
+    let child = write("child.safetensors", 0.5);
+    let answer = lineage(
+        ("child", child.as_path(), "safetensors", None),
+        &[("base", base.as_path(), "safetensors", None)],
+        || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(answer["most_likely"]["kind"], "unclassified", "{answer}");
+    let evidence = &answer["candidates"][0]["evidence"];
+    assert!((evidence["rank_energy_coverage"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+    assert!((evidence["rank_one_energy_fraction"].as_f64().unwrap() - 1.).abs() < 1e-9);
+}
