@@ -1,4 +1,6 @@
-use crate::{bounded, child_budget, child_threads, converter, integrity, progress::Progress, Job};
+use crate::{
+    bounded, child_budget, child_threads, converter, integrity, progress::Progress, supervise, Job,
+};
 use anyhow::{bail, ensure, Context, Result};
 use brewery_worker::weight_source;
 use serde::Deserialize;
@@ -957,6 +959,7 @@ fn capture(
         .stdin(Stdio::null())
         .stdout(stdout.try_clone()?)
         .stderr(stderr.try_clone()?)
+        .process_group(0)
         .spawn()?;
     let start = Instant::now();
     let seconds = if native_safe && apply {
@@ -972,8 +975,7 @@ fn capture(
         if !size.is_ok_and(|(a, b)| a <= JSON && b <= JSON)
             || start.elapsed() >= Duration::from_secs(seconds)
         {
-            let _ = child.kill();
-            let _ = child.wait();
+            supervise::kill_group(&mut child);
             bail!("weight helper exceeded output or time limit");
         }
         if let Some(status) = child.try_wait()? {

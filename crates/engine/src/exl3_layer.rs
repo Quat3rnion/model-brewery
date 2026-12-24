@@ -1,6 +1,6 @@
 //! Bounded, uncalibrated EXL3 layer encoding. The worker never exposes the
 //! source to the helper: it receives only a private, transposed FP32 block.
-use crate::{Job, integrity, progress::Progress};
+use crate::{Job, integrity, progress::Progress, supervise};
 use anyhow::{Context, Result, bail, ensure};
 use brewery_worker::{
     exl3_layer::{self as wire, Codebook, DIM, Spec},
@@ -124,6 +124,7 @@ fn run_helper(helper: &Path, stamp: &integrity::Stamp, cwd: &Path, args: &[&str]
         });
     }
     let mut child = cmd
+        .process_group(0)
         .spawn()
         .context("cannot start native EXL3 checkpoint helper")?;
     let start = Instant::now();
@@ -143,8 +144,7 @@ fn run_helper(helper: &Path, stamp: &integrity::Stamp, cwd: &Path, args: &[&str]
             break;
         }
         if start.elapsed() >= Duration::from_secs(30) {
-            let _ = child.kill();
-            let _ = child.wait();
+            supervise::kill_group(&mut child);
             bail!("native EXL3 {} exceeded its time bound", args[0]);
         }
         thread::sleep(Duration::from_millis(20));

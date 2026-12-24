@@ -1,7 +1,7 @@
 //! Fetch public model snapshots with a provisioned, pinned hfr executable.
 pub(crate) mod auth;
 
-use crate::{Job, progress::Progress};
+use crate::{Job, progress::Progress, supervise};
 use anyhow::{Context, Result, ensure};
 use brewery_worker::{
     Entry, absolute, available, decode_limited,
@@ -584,7 +584,7 @@ fn transfer(
                         Ok(())
                     });
                 }
-                let mut child = command.spawn().context("cannot run pinned hfr")?;
+                let mut child = supervise::spawn(&mut command).context("cannot run pinned hfr")?;
                 let result = loop {
                     let poll = (|| -> Result<Option<bool>> {
                         if xet {
@@ -609,8 +609,7 @@ fn transfer(
                     }
                 };
                 if result.is_err() {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    supervise::kill_group(&mut child);
                 }
                 if result? {
                     break;
