@@ -30,6 +30,8 @@ pub(crate) type Samples = Mutex<Batch>;
 // Each relaunch resumes staging. Without any staging advance, this many
 // launches that never reach a running worker job show that none will.
 const MAX_RELAUNCHES: u32 = 20;
+/// The oldest worker protocol that reports all that this controller checks.
+const MIN_PROTOCOL: u32 = 2;
 const RESULT_LIMIT: usize = 32 * 1024 * 1024;
 const SHORT_RPC: Duration = Duration::from_secs(30);
 const OFFLINE_PROBE_FAILED: &str =
@@ -566,6 +568,25 @@ impl Dispatcher {
             brewery_worker::trace::RESPONSE_CAP + 128,
         )
         .await
+    }
+
+    /// The protocol of the worker that would run this job. A worker that does
+    /// not know the request is older than the report. `None`: no answer.
+    async fn worker_protocol(&self, job: &Job) -> Option<u32> {
+        #[derive(Deserialize)]
+        struct Reply {
+            protocol: u32,
+        }
+        match self
+            .invoke::<Reply>("protocol", job, None, None, SHORT_RPC, 256)
+            .await
+        {
+            Ok(reply) => Some(reply.protocol),
+            Err(error) => error
+                .to_string()
+                .contains("unknown variant `protocol`")
+                .then_some(0),
+        }
     }
 
     async fn invoke<T: serde::de::DeserializeOwned>(
@@ -1217,6 +1238,7 @@ async fn drive(
     let mut established = false;
     let mut interrupt = false;
     let mut relaunches = 0;
+    let mut unreadable = 0;
     let mut staged = None;
     let cadence = dispatch.poll.max(Duration::from_millis(250));
     let mut next_sample = Instant::now();
@@ -1266,6 +1288,25 @@ async fn drive(
             }
         }
         let cancelling = current.cancel_requested || interrupt;
+        // Refuse before the work, not after it at the receipt check. Without
+        // an answer the launch goes on, and the receipt check still applies.
+        if launch
+            && !cancelling
+            && needs_current_worker(job, &envelope)
+            && dispatch
+                .worker_protocol(job)
+                .await
+                .is_some_and(|protocol| protocol < MIN_PROTOCOL)
+        {
+            return update(
+                app,
+                job,
+                State::Failed,
+                "The worker is too old for this job",
+                Some(update_worker(job)),
+                None,
+            );
+        }
         let (op, reply) = if cancelling {
             ("cancel", dispatch.call("cancel", &job, None).await)
         } else if launch {
@@ -1301,6 +1342,21 @@ async fn drive(
                     };
                     return abandon(app, dispatch, job, progress, refusal.text.clone()).await;
                 }
+                // A reply that does not decode will not decode next time.
+                if err.is::<serde_json::Error>() {
+                    unreadable += 1;
+                    if unreadable > MAX_RELAUNCHES {
+                        let error = format!("{} Last error: {err}", update_worker(job));
+                        return abandon(
+                            app,
+                            dispatch,
+                            job,
+                            "The controller cannot read the worker reply",
+                            error,
+                        )
+                        .await;
+                    }
+                }
                 update(
                     app,
                     &job,
@@ -1311,6 +1367,7 @@ async fn drive(
                 )?;
             }
             Ok(reply) => {
+                unreadable = 0;
                 use WorkerState::*;
                 match reply.state {
                     Succeeded => {
@@ -1475,6 +1532,35 @@ async fn drive(
         } else {
             sleep(dispatch.poll).await;
         }
+    }
+}
+
+/// True for a job whose reply from an older worker this controller rejects.
+fn needs_current_worker(job: &Job, envelope: &Envelope) -> bool {
+    match job.kind.as_str() {
+        // Only a SafeTensors apply named its proposal before protocol 2.
+        "weight_apply" => envelope
+            .inputs
+            .first()
+            .is_some_and(|input| matches!(input.kind.as_str(), "gguf" | "hgn")),
+        // The behavior report names its script and interpreter.
+        crate::scratch::jobs::CHECK => true,
+        // Each STRATA conversion stage names the writer script.
+        "inspect" | "convert" | "verify" => job.format == crate::gguf::Format::Strata,
+        // Older workers correlate fewer than four patched sites.
+        brewery_worker::circuit::JOB => {
+            brewery_worker::circuit::Request::parse(&Value::Object(envelope.options.clone()))
+                .is_ok_and(|request| (2..4).contains(&(request.top_k + request.sample_lower)))
+        }
+        _ => false,
+    }
+}
+
+fn update_worker(job: &Job) -> String {
+    if job.remote_editor.is_some() {
+        "Update the worker on this host. Set up the weight editor again in Settings > Infrastructure > Weight editing.".into()
+    } else {
+        "Update the worker on this host. For an SSH host, plan and install the worker again in Settings > Infrastructure.".into()
     }
 }
 
