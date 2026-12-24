@@ -1,4 +1,4 @@
-use crate::{check_inputs, integrity, progress::Progress, Job};
+use crate::{check_inputs, integrity, progress::Progress, supervise, Job};
 use anyhow::{ensure, Context, Result};
 use brewery_worker::qsa as contract;
 use serde::{de, Deserialize, Deserializer};
@@ -125,7 +125,16 @@ fn trainer() -> Result<Command> {
 }
 
 pub fn probe() -> Result<Value> {
-    let output = trainer()?.arg("--probe").output()?;
+    let limits = supervise::Limits {
+        log: 1 << 20,
+        ..supervise::Limits::new(supervise::HOUR / 4)
+    };
+    let output = supervise::capture(
+        trainer()?.arg("--probe"),
+        None,
+        &env::temp_dir(),
+        limits,
+    )?;
     let result: Value = brewery_worker::decode_limited(output.stdout.as_slice(), 4096)?;
     ensure!(
         output.status.success() && contract::probe_receipt(&result),
@@ -136,6 +145,15 @@ pub fn probe() -> Result<Value> {
 
 pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     let spec = contract::Spec::parse(&job.options)?;
+    ensure!(
+        env::var_os("BREWERY_EXPECTED_SOURCE_SHA256").is_none(),
+        "QSA training is disabled on source-pinned qualification workers"
+    );
+    let out = cwd.join(contract::OUTPUT);
+    ensure!(
+        fs::symlink_metadata(&out).is_err(),
+        "the QSA output directory already exists"
+    );
     ensure!(
         job.prompt.is_none()
             && contract::layout(
@@ -176,13 +194,13 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         identities[1].sha256 != identities[2].sha256,
         "training and held-out corpora have identical bytes"
     );
-    let out = cwd.join(contract::OUTPUT);
     probe()?;
     for identity in &identities {
         identity.check()?;
     }
     let phase = progress.start("qsa_training", "items", None);
-    let status = trainer()?
+    let mut command = trainer()?;
+    command
         .args(["--source"])
         .arg(&source.path)
         .args(["--train-data"])
@@ -194,10 +212,24 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         .args(["--steps", &spec.steps.to_string()])
         .args(["--seq-len", &spec.seq_len.to_string()])
         .args(["--seed", &spec.seed.to_string()])
-        .args(["--lr", &spec.lr.to_string()])
-        .stdout(Stdio::null())
-        .status()?;
-    ensure!(status.success(), "QSA trainer failed: {status}");
+        .args(["--lr", &spec.lr.to_string()]);
+    // Step lines go to stdout and are not used. Diagnostics stay live.
+    let done = supervise::capture(
+        &mut command,
+        None,
+        cwd,
+        supervise::Limits {
+            stall: 2 * supervise::HOUR,
+            log: 64 << 20,
+            stderr: supervise::Stderr::Relay,
+            ..supervise::Limits::new(7 * 24 * supervise::HOUR)
+        },
+    )?;
+    ensure!(
+        done.status.success(),
+        "QSA trainer failed: {}",
+        done.status
+    );
     phase.finish();
     for identity in &identities {
         identity.check()?;
@@ -220,8 +252,12 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         &identities[1].sha256,
         &identities[2].sha256,
     )?;
+    heldout_improved(&metrics)?;
+    // One stamped digest covers the bytes that the header check reads.
+    let identity = integrity::identify_output(&file, progress)?;
     contract::check_indexer(&mut File::open(&file)?, &config.sha256)?;
-    let artifact = integrity::identify_output(&file, progress)?.artifact(&file, contract::INDEXER);
+    identity.check()?;
+    let artifact = identity.artifact(&file, contract::INDEXER);
     let metrics_file = integrity::identify(&metrics_path, false)?.artifact(&metrics_path, "json");
     for path in [&file, &metrics_path, &out, cwd] {
         File::open(path)?.sync_all()?;
@@ -236,9 +272,30 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     Ok(result)
 }
 
+/// A finite update is not a result. The held-out loss must fall.
+fn heldout_improved(metrics: &Value) -> Result<()> {
+    let kl = |phase: &str| metrics[phase]["kl"].as_f64();
+    ensure!(
+        kl("before")
+            .zip(kl("after"))
+            .is_some_and(|(before, after)| after < before),
+        "the QSA indexer did not improve the held-out loss"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn passed_needs_a_lower_held_out_loss() {
+        let metrics = |after: f64| json!({"before":{"kl":1.0},"after":{"kl":after}});
+        heldout_improved(&metrics(0.5)).unwrap();
+        assert!(heldout_improved(&metrics(1.0)).is_err());
+        assert!(heldout_improved(&metrics(1.5)).is_err());
+        assert!(heldout_improved(&json!({})).is_err());
+    }
 
     #[test]
     fn teacher_index_requires_each_shard_in_the_verified_manifest() {

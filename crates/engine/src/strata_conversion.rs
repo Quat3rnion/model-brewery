@@ -6,7 +6,7 @@
 //! structurally with per-section SHA-256 values. Only the writer reads model
 //! bytes; the controller never touches them.
 
-use crate::{converter, integrity, progress::Progress, Job};
+use crate::{converter, integrity, progress::Progress, supervise, Job};
 use anyhow::{bail, ensure, Context, Result};
 use brewery_worker::strata as wire;
 use serde_json::{json, Value};
@@ -16,7 +16,7 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
 };
 
 const OUTPUT_NAME: &str = "converted.strata";
@@ -24,6 +24,41 @@ const MAX_RECEIPT: u64 = 1 << 20;
 const PAGE: u64 = 16384;
 const SOURCE_SHARDS: u64 = 33;
 const SOURCE_MANIFEST: &str = "BREWERY_STRATA_SOURCE_MANIFEST";
+// The writer this engine was built with. A different file does not run.
+const WRITER_SOURCE: &str = include_str!("../../../native/strata/writer.py");
+const HASH_SOURCE: &str = include_str!("../../../native/strata/direct_hash.py");
+// Run the verified bytes, never the files on disk. `__file__` still names the
+// configured writer, which pins its own evidence files beside it.
+const BOOTSTRAP: &str = r#"
+import json, os, sys, types
+path = sys.argv.pop(1)
+source = json.load(sys.stdin)
+for name, file in (("direct_hash", os.path.join(os.path.dirname(path), "direct_hash.py")),
+                   ("__main__", path)):
+    module = sys.modules[name] = types.ModuleType(name)
+    module.__file__ = sys.argv[0] = file
+    exec(compile(source[name], file, "exec"), module.__dict__)
+"#;
+
+/// Refuse a configured writer that differs from the pinned one.
+fn check_writer(writer: &Path) -> Result<()> {
+    for (path, pinned) in [
+        (writer.to_owned(), WRITER_SOURCE),
+        (writer.with_file_name("direct_hash.py"), HASH_SOURCE),
+    ] {
+        let mut bytes = Vec::new();
+        fs::File::open(&path)
+            .with_context(|| format!("cannot open the STRATA writer file {}", path.display()))?
+            .take(pinned.len() as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        ensure!(
+            bytes == pinned.as_bytes(),
+            "{} does not match the pinned STRATA writer of this engine",
+            path.display()
+        );
+    }
+    Ok(())
+}
 
 fn bind_source(args: &mut Vec<String>, path: Option<&Path>, source_sha: &str) -> Result<Option<String>> {
     let Some(path) = path else { return Ok(None) };
@@ -69,6 +104,21 @@ mod tests {
         check_binding(&receipt, binding.as_deref()).unwrap();
         assert!(check_binding(&receipt, None).is_err());
         check_binding(&json!({}), None).unwrap();
+    }
+
+    #[test]
+    fn a_writer_with_one_changed_byte_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let writer = root.path().join("writer.py");
+        let hash = root.path().join("direct_hash.py");
+        fs::write(&writer, WRITER_SOURCE).unwrap();
+        fs::write(&hash, HASH_SOURCE).unwrap();
+        check_writer(&writer).unwrap();
+        for (path, source) in [(&writer, WRITER_SOURCE), (&hash, HASH_SOURCE)] {
+            fs::write(path, format!("{source}\n")).unwrap();
+            assert!(check_writer(&writer).unwrap_err().to_string().contains("pinned"));
+            fs::write(path, source).unwrap();
+        }
     }
 
     #[test]
@@ -136,6 +186,13 @@ fn runtime_path(var: &str, directory: bool) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Keep the configured invocation path: a venv Python loses its packages when
+/// its symlink is resolved.
+fn python_path() -> Result<PathBuf> {
+    runtime_path(wire::PYTHON, false)?;
+    Ok(env::var_os(wire::PYTHON).context("STRATA Python")?.into())
+}
+
 fn layout_dir() -> Result<PathBuf> {
     runtime_path(wire::LAYOUT, true)
 }
@@ -197,7 +254,6 @@ fn writer_run(
     name: &'static str,
     progress: &Progress,
 ) -> Result<Value> {
-    let mut command = Command::new(python);
     let mut args = args.to_vec();
     let manifest = if name != "strata_plan" && env::var_os(SOURCE_MANIFEST).is_some() {
         Some(runtime_path(SOURCE_MANIFEST, false)?)
@@ -205,20 +261,32 @@ fn writer_run(
         None
     };
     let binding = bind_source(&mut args, manifest.as_deref(), source_sha)?;
-    command.arg("-B").arg(writer).args(args);
+    check_writer(writer)?;
+    let cwd = env::current_dir()?;
+    let mut command = Command::new(python);
+    command
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &cwd)
+        .env("TMPDIR", &cwd)
+        .env("LC_ALL", "C.UTF-8")
+        .args(["-I", "-B", "-c", BOOTSTRAP])
+        .arg(writer)
+        .args(args);
+    let request = json!({"__main__":WRITER_SOURCE, "direct_hash":HASH_SOURCE});
     let phase = progress.start(name, "bytes", None);
-    let output = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .context("cannot run the STRATA writer")?;
-    if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stderr);
-        let mut tail: Vec<_> = detail.lines().rev().take(8).collect();
-        tail.reverse();
-        bail!("the STRATA writer failed: {}", tail.join("\n"));
-    }
+    let output = supervise::capture(
+        &mut command,
+        Some(serde_json::to_vec(&request)?),
+        &cwd,
+        supervise::Limits::new(24 * supervise::HOUR),
+    )
+    .context("cannot run the STRATA writer")?;
+    ensure!(
+        output.status.success(),
+        "the STRATA writer failed: {}",
+        output.tail(8)
+    );
     phase.finish();
     ensure!(
         (output.stdout.len() as u64) <= MAX_RECEIPT,
@@ -317,7 +385,7 @@ fn inspect(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     let ids = integrity::check_inputs(&job.inputs, progress)?;
     let layout = layout_dir()?;
     let disk = preflight(cwd, &layout)?;
-    let python = runtime_path(wire::PYTHON, false)?;
+    let python = python_path()?;
     let writer = runtime_path(wire::WRITER, false)?;
     let mut args = vec![
         "check".to_string(),
@@ -351,7 +419,7 @@ fn plan(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     let ids = integrity::check_inputs(&job.inputs, progress)?;
     let layout = layout_dir()?;
     let disk = preflight(cwd, &layout)?;
-    let python = runtime_path(wire::PYTHON, false)?;
+    let python = python_path()?;
     let writer = runtime_path(wire::WRITER, false)?;
     let args = vec![
         "plan".to_string(),
@@ -380,12 +448,9 @@ fn convert(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     );
     let layout = layout_dir()?;
     let disk = preflight(cwd, &layout)?;
-    let python = runtime_path(wire::PYTHON, false)?;
+    let python = python_path()?;
     let writer = runtime_path(wire::WRITER, false)?;
-    let script_sha256 = {
-        let script = fs::read(&writer).context("cannot read the STRATA writer script")?;
-        format!("{:x}", Sha256::digest(&script))
-    };
+    let script_sha256 = format!("{:x}", Sha256::digest(WRITER_SOURCE));
     let mut args = vec![
         "write".to_string(),
         output.to_string_lossy().into_owned(),

@@ -4,6 +4,7 @@ use crate::{
     gguf_conversion::Tool,
     hf_download::{committed_paths, metadata_client, page},
     progress::Progress,
+    supervise,
 };
 use anyhow::{Context, Result, ensure};
 use brewery_worker::{
@@ -24,7 +25,7 @@ use std::{
     io::Read,
     os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::Path,
-    process::{Command, Stdio},
+    process::Command,
 };
 
 struct LocalFile {
@@ -259,16 +260,23 @@ fn split(
         available(dir)?.saturating_sub(reserve) >= size.saturating_add(8 << 20),
         "not enough disk space to split GGUF"
     );
-    let status = Command::new(exe)
+    let mut command = Command::new(tool.path());
+    command
         .env_clear()
         .args(["--split", "--split-max-size", "45G"])
         .arg(original)
-        .arg(output)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?;
-    ensure!(status.success(), "llama-gguf-split failed");
+        .arg(output);
+    let done = supervise::capture(
+        &mut command,
+        None,
+        dir.parent().context("invalid publication stage")?,
+        supervise::Limits::new(24 * supervise::HOUR),
+    )?;
+    ensure!(
+        done.status.success(),
+        "llama-gguf-split failed: {}",
+        done.tail(4)
+    );
     let names = tree(dir, false)?;
     let prefix = output
         .file_name()
@@ -463,31 +471,29 @@ pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
         .env("TMPDIR", home.path())
         .current_dir(&stage)
         .args(["-I", "-B", "-c", include_str!("hf_publish_client.py")])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+;
     if cfg.fixture_port.is_some() {
         command.env("HF_HUB_DISABLE_XET", "1");
     }
-    let mut child = command
-        .spawn()
-        .context("cannot start configured Hub upload client")?;
     let request = json!({"repo":spec.repo_id,"endpoint":endpoint,"parent":info.sha,
         "token":token, "files":expected.keys().collect::<Vec<_>>()});
-    let sent = serde_json::to_writer(child.stdin.take().expect("piped client input"), &request);
-    // A bounded fixed commit line is the only accepted client output.
-    let mut buf = Vec::new();
-    let received = child
-        .stdout
-        .take()
-        .expect("piped client output")
-        .take(128)
-        .read_to_end(&mut buf);
-    let status = child.wait()?;
+    // A bounded fixed commit line is the only accepted client output. Its
+    // messages can name the token, so they are discarded.
+    let done = supervise::capture(
+        &mut command,
+        Some(serde_json::to_vec(&request)?),
+        home.path(),
+        supervise::Limits {
+            log: 4096,
+            stderr: supervise::Stderr::Discard,
+            ..supervise::Limits::new(7 * 24 * supervise::HOUR)
+        },
+    );
     ensure!(
-        sent.is_ok() && received.is_ok() && status.success(),
+        done.as_ref().is_ok_and(|done| done.status.success()),
         "Hub upload did not confirm a commit; inspect the destination before retrying"
     );
+    let buf = done?.stdout;
     let commit = std::str::from_utf8(&buf)
         .unwrap_or("")
         .trim_end_matches('\n');

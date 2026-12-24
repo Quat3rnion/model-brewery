@@ -198,6 +198,12 @@ def plan_teacher_devices(model, gpu_capacity):
     return plan
 
 
+def require_heldout_improvement(before, after):
+    """A finite update is not a result. Only a lower held-out loss passes."""
+    if not after["kl"] < before["kl"]:
+        raise RuntimeError(f"The indexer did not improve the held-out loss: {before['kl']} -> {after['kl']}")
+
+
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--probe", action="store_true", help="Check GPU/backend readiness without loading a model")
@@ -347,6 +353,7 @@ def main():
         print(json.dumps({"step": step + 1, "steps": args.steps, "train_loss": result.report()["kl"]}),
               flush=True)
     after = evaluate(run, chunks(args.eval_data))
+    require_heldout_improvement(before, after)
     if any(p.requires_grad or p.grad is not None or p._version != version
            for p, version in teacher_parameters.values()):
         raise RuntimeError("Teacher parameters did not stay frozen")
@@ -363,7 +370,7 @@ def main():
     if any(not torch.isfinite(weight).all() for weight in weights.values()):
         raise RuntimeError("Non-finite indexer weights cannot be exported")
     metrics = {
-        "status": "passed", "steps": args.steps, "seq_len": args.seq_len, "seed": args.seed, "lr": args.lr,
+        "status": "passed", "torch_version": str(torch.__version__), "steps": args.steps, "seq_len": args.seq_len, "seed": args.seed, "lr": args.lr,
         "train_loss": train_total.report()["kl"], "heldout_loss": after["kl"], "before": before, "after": after,
         "full_attention_layers": expected, "budget": args.budget, "indexer_update_l2": update,
         "source_config_sha256": source_config_hash, "train_data_sha256": train_hash, "eval_data_sha256": eval_hash,

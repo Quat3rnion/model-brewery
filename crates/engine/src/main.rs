@@ -28,6 +28,7 @@ mod scratch_locate;
 mod sensitivity;
 mod strata;
 mod strata_conversion;
+mod supervise;
 mod trace;
 mod w0_libraries;
 mod weight;

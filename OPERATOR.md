@@ -2199,6 +2199,13 @@ operator provisions the writer runtime on the worker and sets
 refuses a STRATA stage when any path is missing. The vendored writer, its pins
 and its fixture tests live in `native/strata/`.
 
+The engine holds a copy of `writer.py` and `direct_hash.py` from its own build.
+It refuses a stage when the configured files differ, so update them together
+with the engine. Keep `evidence/` beside the configured writer. The engine runs
+the writer with `python -I -B` and an empty environment: install NumPy and
+`zstandard` in that Python or its venv, not through `PYTHONPATH`. A stage stops
+after 24 hours, or after 30 minutes without CPU time, I/O or output.
+
 For a different compatible edit, set `BREWERY_STRATA_SOURCE_MANIFEST` to
 an absolute path in the worker engine environment. Use an operator-owned
 [source manifest](native/strata/README.md#opt-in-per-source-manifests)
