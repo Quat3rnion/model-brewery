@@ -394,14 +394,14 @@
                 "target":{"type":"object","required":["id","sha256","format"]},
                 "most_likely":{"type":["object","null"],"required":["base_id","kind","confidence"],"properties":{
                   "base_id":{"$ref":"#/components/schemas/Id"},
-                  "kind":{"enum":["merge","pruning","rank_one_edit","low_rank_edit","sparse_edit","fine_tune"]},
+                  "kind":{"enum":["merge","pruning","rank_one_edit","low_rank_edit","sparse_edit","fine_tune","unclassified"]},
                   "confidence":{"type":"number","minimum":0,"maximum":1}
                 }},
                 "candidates":{"type":"array","maxItems":3,"items":{"type":"object","required":["id","status"],"properties":{
                   "id":{"$ref":"#/components/schemas/Id"},
                   "status":{"enum":["related","no_match","identical_weights","incompatible_inventory","unreadable_checkpoint"]},
                   "checkpoint":{"type":"object"},"kind":{"type":["string","null"]},
-                  "confidence":{"type":"number"},"evidence":{"type":"object"}
+                  "confidence":{"type":"number"},"evidence":{"type":"object","description":"rank_one_energy_fraction and low_rank_energy_fraction describe only the tensors with measured spectra. rank_energy_coverage is their share of the delta energy."}
                 }}}
               }
             }}}
@@ -3755,8 +3755,8 @@
           "target_id":{"$ref":"#/components/schemas/CircuitToken"},
           "contrast_id":{"anyOf":[{"$ref":"#/components/schemas/CircuitToken"},{"type":"null"}]},
           "clean_metric":{"type":"number"},"corrupt_metric":{"type":"number"},
-          "pearson_r":{"type":["number","null"],"minimum":-1,"maximum":1,"description":"Signed Pearson r across measured sites only. Null if fewer than two measurements or either variable is constant."},
-          "spearman_rho":{"type":["number","null"],"minimum":-1,"maximum":1,"description":"Signed Spearman rank correlation across measured sites only. Ties use mean ranks. Null if fewer than two measurements or either variable is constant."},
+          "pearson_r":{"type":["number","null"],"minimum":-1,"maximum":1,"description":"Signed Pearson r across measured sites only. Null if fewer than four measurements or either variable is constant."},
+          "spearman_rho":{"type":["number","null"],"minimum":-1,"maximum":1,"description":"Signed Spearman rank correlation across measured sites only. Ties use mean ranks. Null if fewer than four measurements or either variable is constant."},
           "top_k":{"type":"integer","minimum":1,"maximum":32},
           "sample_lower":{"type":"integer","minimum":0,"maximum":31},
           "manifest_sha256":{"$ref":"#/components/schemas/Sha256"},"executable_sha256":{"$ref":"#/components/schemas/Sha256"},

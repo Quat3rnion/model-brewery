@@ -774,7 +774,7 @@ replaces only that corrupt activation with the clean activation. A positive
 measured change increases the objective from the unpatched corrupt value.
 Pearson `r` and Spearman `rho` compare the signed attribution and measured
 change for the patched sites only. Spearman uses mean ranks for ties.
-A null value means that there were fewer than two measurements or that one
+A null value means that there were fewer than four measurements or that one
 variable was constant. These correlations do not measure effects at
 unpatched sites or interactions between sites.
 
@@ -3049,7 +3049,12 @@ Use `most_likely` for the suggested base and relation. Read `candidates`
 for input hashes, changed fractions, zeroing evidence, and bounding boxes.
 Bounds start at zero and exclude the end. The check uses the X2 spectrum
 of the delta for up to three changed tensors with the most delta energy.
-It does not calculate spectra for unchanged or oversized tensors. A
+It does not calculate spectra for unchanged or oversized tensors. The
+rank-one and low-rank fractions describe only the measured tensors.
+`rank_energy_coverage` is their share of the delta energy. Below 0.9, the
+check does not name a rank-one or low-rank edit. It returns the kind
+`unclassified` when the measured tensors look like such an edit, or when
+it measured none. A
 merge fit reports parent IDs, weights, agreement of parent directions,
 and the relative residual of the fit. It does not prove which merge tool
 produced the weights.
