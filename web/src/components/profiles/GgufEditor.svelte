@@ -2,6 +2,7 @@
   let saveBarHeight = $state(0);
   import { unsavedChanges } from '../../lib/unsaved-changes.svelte';
   import { untrack } from 'svelte';
+  import { openAt } from '../../lib/focus';
   import { SvelteMap } from 'svelte/reactivity';
   import { api, errorText } from '../../lib/api';
   import { acceptedJobSummary, guardReadLink, jobRequestKey, ReadVisit, Submitter } from '../../lib/submit.svelte';
@@ -14,9 +15,10 @@
   import { ggufEvidenceIds, inventoryBlocker, resolveGgufSource, validSha, type ExactInventory } from '../../lib/ggufSource';
   import { inventoryJob, supersededInventory, walkInventory } from '../../lib/weightmap';
   import type { JobDetail, JobSummary } from '../../lib/types';
-  import Badge from '../Badge.svelte';
   import JobState from '../JobState.svelte';
   import ModelSelect from '../ModelSelect.svelte';
+  import InventoryReadAll from '../InventoryReadAll.svelte';
+  import LayerRange from '../LayerRange.svelte';
 
   let { catalog }: { catalog: GgufCatalog } = $props();
   const PAGE = 60;
@@ -84,6 +86,7 @@
   const needKey = $derived(need ? jobRequestKey(launcher, need) : '');
   const readPending = $derived(reads.get(needKey)?.busy ?? false);
   const restartPending = $derived(reads.get(firstPageKey)?.busy ?? false);
+  let readingAll = $state(false);
   const canRestart = $derived(!blocked && !!firstPage && !!inv?.pages.length && (!!need || !!inv.error));
   const lastReads = new SvelteMap<string, { job: JobSummary; read: Submitter }>();
   const lastRead = $derived(lastReads.get(sourceKey));
@@ -158,13 +161,17 @@
   const roles = $derived(tensors ? [...new Set(tensors.filter((t) => t.layer !== null).map((t) => t.role))].sort() : []);
 
   // Range tool
-  let rFrom = $state(0);
-  let rTo = $state(0);
   let rRole = $state('');
-  let rType = $state('');
-  function applyRange(clear = false) {
-    if (!tensors) return;
-    overrides = rangeOverrides(tensors, overrides, { from: rFrom, to: rTo, role: rRole || null, type: clear ? null : rType || null });
+  function rangeSummary(range: number[], type: string) {
+    const inside = (tensors ?? []).filter((t) => t.layer !== null && range.includes(t.layer) && (!rRole || t.role === rRole));
+    const where = `${range.length} ${range.length === 1 ? 'layer' : 'layers'}`;
+    if (!inside.length) return `No tensor in ${where} has this name.`;
+    if (!type) return `${inside.length} ${inside.length === 1 ? 'tensor' : 'tensors'} in ${where}. Choose a type, or clear the overrides.`;
+    const change = inside.filter((t) => overrides[t.name] !== type).length;
+    return change ? `Changes ${change} of ${inside.length} tensors in ${where} to ${type}.` : `All ${inside.length} tensors in ${where} already use ${type}.`;
+  }
+  function applyRange(range: number[], type: string | null) {
+    if (tensors) overrides = rangeOverrides(tensors, overrides, { from: range[0], to: range[range.length - 1], role: rRole || null, type });
   }
 
   // Explicit name entry (when no inspect result lists names)
@@ -207,6 +214,10 @@
   const startJson = $derived(start ? JSON.stringify([start.name, start.preset, start.overrides]) : JSON.stringify(['', catalog.presets[0]?.id ?? '', {}]));
   const dirty = $derived(JSON.stringify([name.trim(), preset, overrides]) !== startJson);
   const guard = unsavedChanges(() => dirty);
+  let heading: HTMLElement | undefined = $state();
+  const RECENT = 5;
+  let showOlder = $state(false);
+  const unchanged = $derived(!!start && !dirty);
 
   function edit(p: SavedGgufProfile) {
     if (saving || !guard.confirm()) return;
@@ -215,6 +226,7 @@
     preset = p.preset;
     overrides = { ...p.overrides };
     saved = null;
+    void openAt(() => heading);
   }
   function reset() {
     name = start?.name ?? '';
@@ -267,7 +279,7 @@
         <caption class="sr-only">Saved GGUF profile revisions</caption>
         <thead><tr><th scope="col">Name</th><th scope="col">Revision</th><th scope="col">Preset</th><th scope="col" class="r">Overrides</th><th scope="col">Saved</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
         <tbody>
-          {#each profileStore.ggufSaved as p (p.revision)}
+          {#each showOlder ? profileStore.ggufSaved : profileStore.ggufSaved.slice(0, RECENT) as p (p.revision)}
             <tr class:cur={saved?.revision === p.revision}>
               <th scope="row">{p.name}</th>
               <td class="mono xs" data-label="Revision" title={p.revision}>{shortRev(p.revision)}</td>
@@ -284,8 +296,12 @@
         </tbody>
       </table>
     </div>
+    {#if profileStore.ggufSaved.length > RECENT}
+      <div><button type="button" class="btn small ghost" aria-expanded={showOlder} onclick={() => (showOlder = !showOlder)}>{showOlder ? 'Show fewer' : `Show ${profileStore.ggufSaved.length - RECENT} older`}</button></div>
+    {/if}
   {/if}
 
+  <h2 bind:this={heading} tabindex="-1">{start ? `Editing ${start.name}` : 'New GGUF profile'}</h2>
   <div class="grid-2">
     <div class="field">
       <label for="{uid}-preset">Base preset</label>
@@ -299,13 +315,14 @@
       <ModelSelect bind:value={sourceId} kinds={WEIGHT_SOURCES} label="Source model" hint="Choose a Library model. You can also add overrides by exact name without a source." />
       {#if source && !blocked && (need || readJob)}
         <div class="row">
-          <button type="button" class="btn" onclick={(event) => readTensors(event)} disabled={!need || readPending}>
+          <button type="button" class="btn" onclick={(event) => readTensors(event)} disabled={!need || readPending || readingAll}>
             {need && inv?.pages.length ? 'Read next tensors' : 'Read tensor list'}
           </button>
-          {#if canRestart}<button type="button" class="btn" onclick={(event) => readTensors(event, true)} disabled={readPending || restartPending}>Read from page 1</button>{/if}
+          {#if canRestart}<button type="button" class="btn" onclick={(event) => readTensors(event, true)} disabled={readPending || restartPending || readingAll}>Read from page 1</button>{/if}
           <span class="hint">This queues a <code>weight_inspect</code> job on {hostName(brewery.state?.hosts ?? [], source.host)}.</span>
         </div>
       {/if}
+      {#if source && !blocked}{#key sourceKey}<InventoryReadAll walk={inv} busy={readPending} error={invError || detailError} bind:running={readingAll} onread={(event) => readTensors(event)} />{/key}{/if}
       {#if readJob}
         <div class="row" role="status">
           <a bind:this={readLink} href="#/jobs/{encodeURIComponent(readJob.id)}" onclick={(event) => guardReadLink(event, launcher)}>Tensor list read job</a>
@@ -345,21 +362,15 @@
   </div>
 
   {#if tensors && layers.length && !discovering}
-    <fieldset class="tool">
-      <legend>Layer range</legend>
-      <div class="field"><label for="{uid}-from">From layer</label><input id="{uid}-from" class="input num" type="number" min={layers[0]} max={layers[layers.length - 1]} bind:value={rFrom} /></div>
-      <div class="field"><label for="{uid}-to">To layer</label><input id="{uid}-to" class="input num" type="number" min={layers[0]} max={layers[layers.length - 1]} bind:value={rTo} /></div>
-      <div class="field">
-        <label for="{uid}-role">Tensor</label>
-        <select id="{uid}-role" class="input" bind:value={rRole}><option value="">All tensors in the layers</option>{#each roles as r (r)}<option value={r}>{r}</option>{/each}</select>
-      </div>
-      <div class="field">
-        <label for="{uid}-type">Type</label>
-        <select id="{uid}-type" class="input" bind:value={rType}><option value="" disabled>Choose a type</option>{#each catalog.types as t (t.id)}<option value={t.id}>{t.id}{typeNote(t.id)}</option>{/each}</select>
-      </div>
-      <button type="button" class="btn" disabled={!rType} onclick={() => applyRange()}>Set type</button>
-      <button type="button" class="btn ghost" onclick={() => applyRange(true)}>Clear overrides</button>
-    </fieldset>
+    <LayerRange {layers} summary={rangeSummary} onapply={applyRange}>
+      {#snippet types()}{#each catalog.types as t (t.id)}<option value={t.id}>{t.id}{typeNote(t.id)}</option>{/each}{/snippet}
+      {#snippet filter()}
+        <div class="field">
+          <label for="{uid}-role">Tensor</label>
+          <select id="{uid}-role" class="input" bind:value={rRole}><option value="">All tensors in the layers</option>{#each roles as r (r)}<option value={r}>{r}</option>{/each}</select>
+        </div>
+      {/snippet}
+    </LayerRange>
   {/if}
 
   <fieldset class="tool">
@@ -402,7 +413,7 @@
             {@const ov = Object.hasOwn(overrides, t.name) ? overrides[t.name] : ''}
             {@const bytes = ov && t.kind !== 'native' ? tensorBytes(catalog, ov, t.shape) : null}
             <tr class:changed={!!ov && t.kind !== 'native'}>
-              <th scope="row" class="mono xs break">{t.name}{#if t.kind === 'typed'}<div><Badge tone="muted" label="Typed name, checked by the worker" /></div>{/if}</th>
+              <th scope="row" class="mono xs break">{t.name}{#if t.kind === 'typed'}<div class="typed xs muted">Typed name, checked by the worker</div>{/if}</th>
               <td class="mono xs" data-label="Shape">{t.shape ? t.shape.join('×') : '—'}</td>
               <td class="mono xs" data-label="Original format">{t.currentType ?? 'Not reported'}</td>
               <td data-label="Output type">
@@ -449,7 +460,8 @@
   </div>
   <div class="save-bar" bind:offsetHeight={saveBarHeight}>
     {#if !name.trim()}<a href="#{uid}-name" onclick={(event) => { event.preventDefault(); document.getElementById(`${uid}-name`)?.focus(); }}>Enter a profile name</a>{/if}
-    <button type="button" class="btn primary" disabled={!built.body || saving || discovering || nativeOverrides || (!dirty && !!start)} onclick={save}>{saving ? 'Saving…' : 'Save revision'}</button>
+    {#if unchanged}<span class="xs muted" id="{uid}-unchanged">No changes from this revision.</span>{/if}
+    <button type="button" class="btn primary" disabled={!built.body || saving || discovering || nativeOverrides || unchanged} aria-describedby={unchanged ? `${uid}-unchanged` : undefined} onclick={save}>{saving ? 'Saving…' : 'Save revision'}</button>
   </div>
 </div>
 
@@ -503,14 +515,14 @@
     font-weight: 600;
     font-size: var(--fs-sm);
   }
-  .tool .input.num {
-    width: 7em;
-  }
   .grow {
     flex: 1 1 240px;
   }
   .end {
     align-items: flex-end;
+  }
+  .typed {
+    font-family: var(--font-sans);
   }
   .sel {
     min-height: 32px;

@@ -33,3 +33,23 @@ export function addDraftEdits(draft: Map<string, DraftEdit>, edits: Edit[]): str
   edits.forEach((edit, i) => draft.set(keys[i], edit));
   return null;
 }
+
+export interface CellChange { index: number[]; before: number; /** Null: the tensor type cannot store the value. */ after: number | null; typed?: number }
+
+/** Check a bulk change before it starts. A change that does not fit must not change any cell. */
+export function planChanges(draft: ReadonlyMap<string, DraftEdit>, tensor: string, cells: readonly CellChange[]) {
+  const changes: (CellChange & { after: number })[] = [];
+  let range = 0, text = 0, added = 0, freed = 0;
+  for (const { after, ...cell } of cells) {
+    const current = draft.get(editKey({ tensor, index: cell.index }));
+    if (current && !current.observed) text++;
+    else if (after === null) range++;
+    else {
+      changes.push({ ...cell, after });
+      if (!current && after !== cell.before) added++;
+      else if (current && after === cell.before) freed++;
+    }
+  }
+  const room = MAX_EDITS - draft.size + freed;
+  return { changes, range, text, added, room, fits: added <= room };
+}

@@ -80,7 +80,7 @@
                 {#if why}
                   <span class="xs muted">Fixed: {why}</span>
                 {:else}
-                  <div class="seg" role="radiogroup" aria-label="Encoding for {t.name}">
+                  <div class="segmented" role="radiogroup" aria-label="Encoding for {t.name}">
                     {#each ['v2', 'ht43'] as const as v (v)}
                       <label class:on={cur === v}>
                         <input type="radio" name="{uid}-{t.name}" value={v} checked={cur === v} disabled={readonly} onchange={() => set(t.name, v)} />
@@ -149,41 +149,6 @@
   }
   .r {
     text-align: right;
-  }
-  .seg {
-    display: inline-flex;
-    padding: 2px;
-    border: 1px solid var(--line);
-    border-radius: var(--r-md);
-    background: var(--surface);
-  }
-  .seg label {
-    position: relative;
-    display: inline-flex;
-    align-items: center;
-    min-height: 28px;
-    padding: 0 9px;
-    border-radius: var(--r-sm);
-    font-size: var(--fs-xs);
-    color: var(--text-2);
-    cursor: pointer;
-    white-space: nowrap;
-  }
-  .seg label.on {
-    background: var(--accent);
-    color: var(--accent-text);
-    font-weight: 600;
-  }
-  .seg input {
-    position: absolute;
-    inset: 0;
-    opacity: 0;
-    margin: 0;
-    cursor: pointer;
-  }
-  .seg label:has(input:focus-visible) {
-    outline: 2px solid var(--focus);
-    outline-offset: 1px;
   }
   .pager {
     display: flex;

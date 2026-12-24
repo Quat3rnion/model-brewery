@@ -7,7 +7,7 @@
   import FieldError from '../components/FieldError.svelte';
   import { api, ApiError, errorText } from '../lib/api';
   import { fieldError, visibleBlockers } from '../lib/blockers';
-  import { focusAfterRemoval } from '../lib/focus';
+  import { focusAfterRemoval, keepFocus } from '../lib/focus';
   import { hashParam, route } from '../lib/route.svelte';
   import { brewery } from '../lib/store.svelte';
   import { buildPut, effectiveReadiness, evaluationBlockers, hostDirty, parseHost, parseSettings, type Endpoint, type HostSettings } from '../lib/settings';
@@ -25,6 +25,7 @@
   let saving = $state(false);
   let saveError = $state<string | null>(null);
   let saveNote = $state<string | null>(null);
+  let saveNoteElement = $state<HTMLElement>();
   let settingsHeading = $state<HTMLElement>();
   let evaluationHeading = $state<HTMLElement>();
   let readinessHeading = $state<HTMLElement>();
@@ -64,7 +65,7 @@
     if (!savedHost) return '';
     const h = hosts.find((x) => x.id === savedHost.id);
     const reason = h?.reasons?.baseline;
-    return reason ?? 'The controller does not allow reference endpoints on this worker. Ask the administrator to configure a verified reference runtime.';
+    return reason ?? 'The controller does not allow reference endpoints on this worker. In the worker file, set baseline_allowed to true in managed_settings, then restart the worker.';
   });
   const dirty = $derived(!!edit && hostDirty(edit.draft, edit.base));
   const stale = $derived(!!edit && !!savedHost && dirty && hostDirty(edit.base, savedHost));
@@ -330,7 +331,7 @@
           {#if savedHost.evaluationStatus !== 'managed' && !profileOnly}
             <p class="note info">Evaluation settings unavailable: {savedHost.evaluationReason ?? 'This controller did not report an editable profile for this worker.'}</p>
           {:else}
-          <form class="panel" aria-labelledby="ed-h" onsubmit={save} novalidate>
+          <form class="panel" aria-labelledby="ed-h" onsubmit={(event) => { event.preventDefault(); void keepFocus(() => save(event), () => saveNoteElement ?? evaluationHeading); }} novalidate>
             <header><h2 tabindex="-1" bind:this={evaluationHeading} id="ed-h">Evaluation configuration</h2></header>
             <fieldset class="body stack plain" disabled={saving}>
               {#if !downloadOnly}<p class="small">{profileOnly ? 'Save target profiles on the controller for this worker. These profiles do not enable execution.' : 'Save settings on this worker. Use only approved ports, suites and runtimes.'}</p>{/if}
@@ -351,7 +352,7 @@
               <fieldset class="group">
                 <legend>Benchmark suites</legend>
                 {#if draft.approvedSuites.length === 0}
-                  <p class="xs muted">No suites are installed and approved on this worker. Installing suites is an infrastructure task.</p>
+                  <p class="xs muted">No suites are installed and approved on this worker. This page cannot install suites. Add them to the managed_settings catalog in the worker file.</p>
                 {:else}
                   <p class="xs muted">Installed and approved suites. Enable the ones benchmark runs may use.</p>
                   <div class="suites">
@@ -385,7 +386,7 @@
               </div>{/if}
               <div aria-live="polite">
                 {#if saveError}<div class="note bad" role="alert"><p>{saveError}</p>{#if saveError.includes('Reload')}<button type="button" class="btn small" onclick={() => { if (confirmRefresh()) void load(); }}>Reload saved settings</button>{/if}</div>{/if}
-                {#if saveNote}<p class="note info" role="status">{saveNote}</p>{/if}
+                {#if saveNote}<p class="note info" role="status" tabindex="-1" bind:this={saveNoteElement}>{saveNote}</p>{/if}
               </div>
             </fieldset>
           </form>

@@ -1,5 +1,6 @@
 <script lang="ts">
   import Badge from './Badge.svelte';
+  import { focusAfterRemoval } from '../lib/focus';
   import { brewery } from '../lib/store.svelte';
   import { WEIGHT_SOURCES, modelLabel } from '../lib/format';
   import type { HostPolicy, PolicyAction } from '../lib/host-policy';
@@ -11,6 +12,7 @@
   let directory = $state<string|null>(null);
   let reference = $state<string|null>(null);
   let submittingSetup = $state(false);
+  let changing = $state(false);
   const remotePath = $derived(directory ?? w?.setup?.model_directory ?? '');
   const credential = $derived(reference ?? w?.setup?.credentials[0]?.id ?? '');
   const dirty = $derived(directory !== null || reference !== null);
@@ -33,12 +35,14 @@
   const features = [ ['weight_inspect','Inspect weights'],['weight_propose','Manual proposals'],['weight_tune','Automatic tuning'],['weight_apply','Apply reviewed revisions'],['weight_visual','Visual tensor selection'],['weight_hgn','Native HGN','Inspect and edit supported weights in Model Brewery HGN files.'],['weight_safetensors','SafeTensors and indexed HF'],['weight_packed','Packed-code editing','Change weights stored as compressed values without converting the full model first.'] ];
   async function change() {
     if (!w?.available || busy) return;
-    await save({action:'set_weight_editor',worker:host.id,revision:host.revision,enabled:!w.enabled},`${w.enabled ? 'Disable' : 'Enable'} weight editing on ${host.id}`);
+    changing = true;
+    try { await save({action:'set_weight_editor',worker:host.id,revision:host.revision,enabled:!w.enabled},`${w.enabled ? 'Disable' : 'Enable'} weight editing on ${host.id}`); }
+    finally { changing = false; }
   }
 </script>
 <section id={active ? 'weight-editor-settings' : undefined} class="stack" aria-labelledby={headingId}>
-  <div class="row"><h4 id={headingId} tabindex="-1">Weight editing</h4><Badge tone={w?.enabled ? 'ok':'muted'} label={!w || (!w.available && !w.setup) ? 'Not reported' : w.enabled ? 'Enabled' : w.available ? 'Disabled' : 'Setup required'} /></div>
-  {#if !w || (!w.available && !w.setup)}<p class="note warn">The controller did not report how to set up weight editing on this host.</p>
+  <div class="row"><h4 id={headingId} tabindex="-1">Weight editing</h4><Badge tone={w?.enabled ? 'ok':'muted'} label={!w || (!w.available && !w.setup && !w.reason) ? 'Not reported' : w.enabled ? 'Enabled' : w.available ? 'Disabled' : 'Setup required'} /></div>
+  {#if !w || (!w.available && !w.setup && !w.reason)}<p class="note warn">The controller did not report how to set up weight editing on this host.</p>
   {/if}
   {#if w?.reason}<p class="note" class:warn={!w.available}>{w.reason}</p>{/if}
   {#if w?.setup}
@@ -49,7 +53,7 @@
   {#if w?.setup && !w.available}
     <div class="stack">
       {#if w.setup.blocker === 'runtime'}
-        <p class="small">Ask the controller administrator to configure the editor runtime, then select <strong>Refresh infrastructure</strong>.</p>
+        <p class="small">This page cannot add the editor runtime. In the controller service environment, set <code>BREWERY_REMOTE_EDITOR_PROVISION</code>, <code>BREWERY_REMOTE_EDITOR_PACKAGE</code> and <code>BREWERY_REMOTE_EDITOR_PACKAGE_SHA256</code> to the files of the release. Restart the controller, then select <strong>Refresh infrastructure</strong>.</p>
       {:else if w.setup.credentials.length && !w.setup.blocker}
         <div class="field">
           <label for="{uid}-path">Editor model directory</label>
@@ -63,17 +67,17 @@
           </select>
         </div>
         <p class="small">When you select <strong>Set up and enable editor</strong>, the controller will use this login to install the editor on {host.name} and verify it before enabling weight editing.</p>
-        <div><button type="button" class="btn primary" disabled={!canSetup} onclick={setupEditor}>Set up and enable editor</button></div>
+        <div><button type="button" class="btn primary" disabled={!canSetup && !submittingSetup} aria-busy={submittingSetup} onclick={setupEditor}>Set up and enable editor</button></div>
       {:else if !w.setup.blocker || w.setup.blocker === 'credential'}
         <p class="small">In SSH hosts, select <strong>Add SSH host</strong> or <strong>Edit definition</strong>. Use the worker’s address and SSH port. For a new definition, choose a different host ID that is not already in use. Choose the SSH login identity, save the definition, then select <strong>Test connection</strong>. After verification, select <strong>Refresh infrastructure</strong> to see the login here.</p>
         <div><button class="btn small" type="button" onclick={()=>document.getElementById('ssh-hosts-heading')?.focus()}>Go to SSH hosts</button></div>
       {:else}
         <p class="small muted">The controller does not allow editor setup now.</p>
       {/if}
-      {#if submittingSetup}<p role="status" class="small">Setting up and checking the editor on {host.name}…</p>{/if}
+      {#if submittingSetup}<p class="small">Setting up and checking the editor on {host.name}…</p>{/if}
     </div>
   {/if}
-  {#if dirty}<div><button type="button" class="btn ghost small" disabled={busy} onclick={reset}>Discard editor setup edits</button></div>{/if}
+  {#if dirty}<div><button type="button" class="btn ghost small" disabled={busy} onclick={()=>focusAfterRemoval(reset, ()=>document.getElementById(headingId))}>Discard editor setup edits</button></div>{/if}
   {#if !w?.available}
     {#if host.directories?.available && !host.directories.granted.length && !host.directories.configured.length}
       <p class="small">No model source directory is listed for this worker. <a href="#/settings/infrastructure?host={encodeURIComponent(host.id)}&section=directories">Approve a source directory for {host.name}</a>.</p>
@@ -98,7 +102,7 @@
     </div>
     <p class="xs muted">GGUF uses the base editing route. File access, tensor encoding, source verification and resource limits are checked for each job. Tuning also needs separate calibration and held-out entries on this host.</p>
     {#if w.available}
-      <div><button class="btn" disabled={busy} onclick={change}>{w.enabled ? 'Disable' : 'Enable'} weight editing</button></div>
+      <div><button type="button" class="btn" disabled={busy && !changing} aria-busy={changing} onclick={change}>{w.enabled ? 'Disable' : 'Enable'} weight editing</button></div>
     {/if}
   {/if}
 </section>
