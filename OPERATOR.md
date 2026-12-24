@@ -238,6 +238,73 @@ operator permissions. The gateway does not bypass worker permissions or
 GPU admission. Without endpoint overrides, the gateway binds to
 `127.0.0.1` and accepts only `127.0.0.1` clients and `Host: 127.0.0.1:8443`.
 
+### Install the gateway, the bridge and the units
+
+Run these commands from the source tree that matches the running release.
+
+1. Put a Caddy binary at `~/.local/lib/model-brewery/caddy` with mode `0755`.
+2. Copy the supervisor, the Caddyfile and the units:
+
+   ```sh
+   python3 -B deploy/lan/install.py install
+   systemctl --user daemon-reload
+   ```
+
+   This installs `model-brewery-lan-bridge.service`,
+   `model-brewery-lan.service` and `model-brewery-failure@.service`. Add
+   `--standby` for the standby controller unit and `--tailnet` for the
+   Tailscale unit. The command does not enable or start a unit. It does not
+   replace a file that differs from the tree. Use `--force` for that; it keeps
+   a copy of each replaced file.
+3. Tell the bridge where the controller data is. The default is
+   `~/.local/share/model-brewery/state`, the `INSTALL.md` layout. For another
+   directory, use `systemctl --user edit model-brewery-lan-bridge.service`:
+
+   ```ini
+   [Service]
+   Environment=BREWERY_DATA=/abs/controller/data
+   ```
+
+   The bridge also needs the controller executable in an `--exe` argument. The
+   unit trusts `~/.local/lib/model-brewery/lan-controller`. The release
+   activation command sets the list for you. Without it, reset `ExecStart` in
+   the drop-in and give the exact path with `--exe`.
+4. Make the TLS files. This example makes a private CA and a server
+   certificate. Use your own names and addresses in `subjectAltName`:
+
+   ```sh
+   umask 077
+   mkdir -p ~/.local/state/model-brewery-lan/tls
+   cd ~/.local/state/model-brewery-lan/tls
+   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+     -days 3650 -subj "/CN=Model Brewery LAN CA" \
+     -addext "keyUsage=critical,keyCertSign,cRLSign" \
+     -keyout lan-ca.key -out lan-ca.crt
+   openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+     -subj "/CN=brewery.example.invalid" -keyout server.key -out server.csr
+   printf 'subjectAltName=DNS:brewery.example.invalid,IP:192.0.2.10\nextendedKeyUsage=serverAuth\n' \
+     > server.ext
+   openssl x509 -req -in server.csr -CA lan-ca.crt -CAkey lan-ca.key \
+     -CAcreateserial -days 825 -extfile server.ext -out server.crt
+   ```
+
+5. Set the address variables below, then enable the units:
+   `systemctl --user enable --now model-brewery-lan.service`. The LAN unit
+   starts the bridge.
+
+Compare the installed files with the tree at any time. The command changes
+nothing and exits with status 1 when a file is missing or differs. It also
+lists the drop-ins.
+
+```sh
+python3 -B deploy/lan/install.py check --standby
+```
+
+A unit that fails too often stops. `model-brewery-failure@<name>.service` then
+writes an error to the journal and shows a desktop notice. Read
+`journalctl --user -u <name>`, correct the cause, run
+`systemctl --user reset-failed <name>` and start the unit.
+
 For LAN access, add a user systemd drop-in for `model-brewery-lan.service`:
 
 ```ini
@@ -273,9 +340,23 @@ allowed tailnet client CIDRs for `BREWERY_CLIENT_NETS`, and the Tailscale IP
 or DNS name that clients use for each host value. Copy the public certificate
 `~/.local/state/model-brewery-lan/tls/tailnet-ca.crt` from the host over
 a trusted channel. Trust it on the client. Then open the configured tailnet
-host on HTTPS port `8443`. Do not copy any `.key` file. The tailnet gateway
+host on HTTPS port `8443`. Do not copy any `.key` file. The The tailnet gateway
 does not use public Funnel access. To remove only tailnet access, run
 `systemctl --user disable --now model-brewery-tailnet.service`.
+
+Enable the tailnet unit only after Tailscale is logged in. The unit does not
+start until each `BREWERY_BIND` address is on an interface. It retries with a
+growing delay and stops after eight attempts.
+
+The standby unit waits up to `BREWERY_WAIT_SECS` seconds (default 60) for
+`BREWERY_DATA` and `BREWERY_DISPATCH_CONFIG`, so that a disk which mounts
+after the user manager starts does not leave the workbench down. It then
+restarts. A host with other paths sets them in a drop-in.
+
+The controller units use `KillMode=process`. A stop or restart of the
+controller ends only the controller. Detached local workers continue, and the
+controller reads their state after the start. To end them too, run
+`systemctl --user kill --kill-whom=all <unit>`.
 
 Check the services with `systemctl --user status model-brewery-lan.service
 model-brewery-lan-bridge.service model-brewery-lan-standby.service`. Stop
@@ -312,36 +393,46 @@ if the controller uses another address.
 Use the local operator shell. HTTP and MCP can read the status, but cannot
 register or change a release.
 
+The command copies the release to
+`~/.local/share/model-brewery/releases/<revision>` and runs it from there. You
+can then remove the build directory. An installed release is never changed.
+
 1. For the first installation only, use the approved, idle maintenance
    handoff to install a controller that supports queued activation. Put
    `Environment=BREWERY_RELEASE_ACTIVATION=1` under `[Service]` in a new drop-in
-   for that unit. Keep the old drop-ins, data directory, and workflow lock.
-   After startup, `GET /api/releases/activation` must return `idle`. An old
-   controller with no status route cannot drain itself.
-2. Build and stage the release in a new, private directory. Write the commit
-   SHA to `REVISION` and the file hashes to `SHA256SUMS`. The list must include
-   the executable `bin/brewery`. Do not change staged files after registration.
-   For a LAN bridge, add the exact canonical path of the candidate executable
-   to its `--exe` trust list before the cutover. Keep the previous path in that
-   list for rollback. Use `systemctl --user cat model-brewery-lan-bridge.service`
-   to find the effective command. Add a drop-in that resets `ExecStart` and
-   sets the same command with the new `--exe` argument. Reload systemd and
-   restart the bridge. The activator does not change or restart the bridge.
-3. Run this command on the controller host. Use the unit's actual data directory,
-   port, and workflow lock. This example uses the LAN standby unit.
+   for that unit. After startup, `GET /api/releases/activation` must return
+   `idle`. An old controller with no status route cannot drain itself.
+2. Build the release in a new directory. Write the full commit SHA to
+   `REVISION` and the file hashes to `SHA256SUMS`. Each file under `bin/`,
+   `web/dist/`, `tools/` and `bundle/` must be in the list.
 
    ```sh
-   python3 -B deploy/lan/release_activation.py \
+   (cd "$RELEASE" && find . -type f ! -name REVISION ! -name SHA256SUMS \
+     -printf '%P\0' | sort -z | xargs -0 sha256sum > SHA256SUMS)
+   ```
+
+3. See the plan. It changes nothing:
+
+   ```sh
+   python3 -B deploy/lan/release_activation.py --dry-run \
      --unit model-brewery-lan-standby.service \
-     --data /mnt/games/model-brewery/local-sm120/controller --port 4141 \
-     --workflow-lock /mnt/games/model-brewery/local-sm120/workflow.lock \
+     --data /abs/controller/data --port 4141 \
+     --bridge-unit model-brewery-lan-bridge.service \
+     --front-url https://192.0.2.10:8443/api/state \
+     --front-ca ~/.local/state/model-brewery-lan/tls/lan-ca.crt \
      "$RELEASE"
    ```
 
-   Keep the command running, or run it in a separate user service with
-   `systemd-run --user`. Keep that service separate from the controller unit.
-   Use `--drain-timeout` and `--startup-timeout` to set time limits in seconds.
-4. Read `GET /api/releases/activation` or MCP `get_release_activation`.
+   The plan shows each variable now and after, the rebound worker entries, the
+   drop-ins that move away and the new bridge trust list. A `Refused` list
+   names each path that would still select another release or a place that is
+   not stable.
+4. Run the same command without `--dry-run`. Keep it running, or run it in a
+   separate user service with `systemd-run --user`. Keep that service separate
+   from the controller unit. On a host without a gateway, give `--no-bridge`
+   in place of `--bridge-unit` and `--front-url`. `--drain-timeout` and
+   `--startup-timeout` set time limits in seconds.
+5. Read `GET /api/releases/activation` or MCP `get_release_activation`.
    `draining` means the controller is finishing admitted work. New mutations
    return `503`. You can still cancel a job, conversion, or agent session
    during the drain. `ready` means there is no queued or running work.
@@ -349,27 +440,94 @@ register or change a release.
    short HTTP and MCP outage. On `succeeded`, retry a rejected submission
    with its original idempotency key.
 
-The command writes only `99-brewery-release-activation.conf` in the controller
-unit's drop-in directory. It does not change other drop-ins. For a combined
-release, pass `--workbench` to select `web/dist`, `bin/brewery-dispatch`
-and `dispatch.json` from the release. Include the dispatcher, web files
-and dispatch configuration in `SHA256SUMS`. Keep the existing worker
-entries in that file. The activator checks the running paths before it
-reopens writes. It saves SQLite backups of `controller.db` and `admin.db` if present,
-the old managed drop-in if present, and HTTP and MCP checks under
-`$RELEASE/activation/<id>/`. `aborted` means no release switch occurred.
-`rolled_back` means a check failed and the previous controller and databases
-are active again. Both return a nonzero exit code.
+### Release variables and places
 
-If the host stops or the command is killed during `activating`, new writes
-stay blocked. For that state or `rollback_failed`, use the matching activation
-directory to recover. Stop the unit. Restore `standby.before.conf` to the
-managed drop-in path, or remove that drop-in if no backup exists. If the
-candidate started, restore each `*.before.db` to its original name in the
-data directory after you remove its stale `-wal`, `-shm`, and `-journal`
-files. Reload systemd, reset the failed unit, and start the previous release.
-Check jobs, models, settings, and MCP against the `*.before.json` files before
-you move `release-activation.json` out of the data directory to admit writes.
+The command sets each of these from the release:
+
+| Variable | Place in the release |
+| --- | --- |
+| `BREWERY_WEB_DIST` | `web/dist` |
+| `BREWERY_DISPATCH`, `BREWERY_HF_DISPATCH`, `BREWERY_LOCAL_EDIT_DISPATCH` | `bin/brewery-dispatch` |
+| `BREWERY_HF_WORKER`, `BREWERY_LOCAL_EDIT_WORKER` | `bin/brewery-worker` |
+| `BREWERY_HF_ENGINE`, `BREWERY_LOCAL_EDIT_ENGINE` | `bin/brewery-engine` |
+| `BREWERY_HF_HFR` | `bin/hfr` |
+| `BREWERY_HF_WEIGHT_EDIT`, `BREWERY_LOCAL_EDIT_HELPER` | `bin/brewery-weight-edit` |
+| `BREWERY_HF_WEIGHT_TUNE`, `BREWERY_LOCAL_EDIT_TUNER` | `bin/brewery-weight-tune` |
+| `BREWERY_SSH_PROVISION` | `bin/brewery-provision` |
+| `BREWERY_PROVISION_BUNDLE` and `_MANIFEST_SHA256` | `bundle/` |
+| `BREWERY_REMOTE_EDITOR_PROVISION` | `bin/brewery-editor-provision` |
+| `BREWERY_REMOTE_EDITOR_PACKAGE` and `_SHA256` | `editor.tar` |
+| `BREWERY_COMPILED_PROGRAM_SCRIPT` | `tools/compiled_program.py` |
+| `BREWERY_COMPILED_PROGRAM_PYTHON` | `runtime/compiler/.venv/bin/python` |
+| `BREWERY_DISPATCH_CONFIG` | `--dispatch-config`, else `dispatch.json`, else the running file |
+
+When the running unit has a variable and the release does not have its place,
+the command refuses. Choose one:
+
+- Add the file to the release.
+- `--set NAME=/abs/path` uses a file in a stable place. A virtual environment
+  belongs here, for example
+  `~/.local/share/model-brewery/runtime/compiler/bin/python`.
+- `--drop NAME` removes the variable and turns the feature off.
+
+Each path in the environment, the host list and the local worker files must be
+in the new release, in the controller data directory, in a system directory, in
+`~/.config/model-brewery`, `~/.local/lib/model-brewery`,
+`~/.local/share/model-brewery` (not another release),
+`~/.local/state/model-brewery-lan` or the runtime directory. For models,
+worker state or staged workers in other places, add `--external /abs/dir`. To
+move a path, copy the files first, then give `--rebind /old=/new`. The command
+copies a host list or worker file that it changes into the release. It never
+edits your file. Entries named `remote_*` are paths on a worker host; the
+command does not check them.
+
+### What the command changes
+
+It writes `99-brewery-release-activation.conf` in the drop-in directory of the
+controller unit. It moves each drop-in that sets `ExecStart`,
+`WorkingDirectory` or a release variable to
+`<release>/activation/<id>/dropins/<unit>/`. Other settings in a moved
+drop-in go into the new file. `ExecStart` keeps its form: alone, or after
+`flock --exclusive --no-fork <lock>`. For the bridge, it does the same and sets
+two trusted executables: the new release and the previous one. It checks the
+front URL before the switch and after the start.
+
+It also saves SQLite backups of `controller.db` and `admin.db` if present, the
+binding table and HTTP and MCP checks under `<release>/activation/<id>/`.
+`aborted` means no release switch occurred. `rolled_back` means a check failed
+and the previous controller, drop-ins, bridge and databases are active again.
+Both return a nonzero exit code.
+
+### Repair a controller that stays in drain
+
+While the receipt says `draining`, `activating` or `rollback_failed`, each
+write returns `503`.
+
+The activation command holds a lock on `release-activation.lock` in the data
+directory for its whole life. A closed terminal, `SIGTERM` or an output error
+ends it cleanly: the status becomes `aborted`. If the command dies without
+this, for example by `SIGKILL` or a power loss, during `draining`, the
+controller finds the lock free and treats the activation as `aborted`. No
+action is necessary. A controller from before this behavior keeps the drain:
+make sure that no `release_activation.py` process runs, then move
+`release-activation.json` out of the data directory.
+
+A death during `activating`, or `rollback_failed`, needs a repair:
+
+1. Read the `id` and `release` in `release-activation.json`. The evidence is
+   in `~/.local/share/model-brewery/releases/<release>/activation/<id>/`.
+2. Stop the controller unit.
+3. In the unit drop-in directory, remove `99-brewery-release-activation.conf`.
+   Copy each file from `dropins/<unit>/` in the evidence directory back. Do
+   the same for the bridge unit if its directory is there.
+4. If the candidate started, restore each `*.before.db` to its original name
+   in the data directory after you remove its stale `-wal`, `-shm`, and
+   `-journal` files.
+5. Run `systemctl --user daemon-reload` and `reset-failed`, start the unit and
+   restart the bridge.
+6. Check jobs, models, settings, and MCP against the `*.before.json` files.
+   Then move `release-activation.json` out of the data directory to admit
+   writes.
 
 ## Set up workers
 
