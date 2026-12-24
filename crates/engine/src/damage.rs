@@ -780,15 +780,19 @@ mod tests {
             }
             gradient_environment(&mut command, backend, |_| None);
             assert!(
-                command.get_envs().all(|(_, value)| value != Some("".as_ref())),
+                command
+                    .get_envs()
+                    .all(|(_, value)| value != Some("".as_ref())),
                 "{:?} stays hidden",
                 backend.key()
             );
         }
         let mut command = Command::new("lanternfish");
         gradient_environment(&mut command, Backend::Cuda, |_| Some("1".into()));
-        assert!(command
-            .get_envs()
-            .any(|(key, value)| key == "CUDA_VISIBLE_DEVICES" && value == Some("1".as_ref())));
+        assert!(
+            command
+                .get_envs()
+                .any(|(key, value)| key == "CUDA_VISIBLE_DEVICES" && value == Some("1".as_ref()))
+        );
     }
 }

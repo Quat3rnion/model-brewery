@@ -461,7 +461,14 @@ fn audit_rejects_a_changed_tensor_that_was_not_selected() {
     )
     .unwrap();
     let audit = |report: &hgn_ablation::Report| {
-        hgn_ablation::audit(&source, &child, &sha, &report.revision_sha256, 0..=0, report)
+        hgn_ablation::audit(
+            &source,
+            &child,
+            &sha,
+            &report.revision_sha256,
+            0..=0,
+            report,
+        )
     };
     audit(&report).unwrap();
 

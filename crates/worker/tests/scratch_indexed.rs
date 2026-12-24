@@ -88,9 +88,18 @@ fn an_edit_that_changes_no_weight_makes_no_child() {
         .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
         .collect();
     let writers = [
-        ("model.language_model.layers.0.self_attn.o_proj.weight", vec![2, 2]),
-        ("model.language_model.layers.0.mlp.shared_expert.down_proj.weight", vec![2, 2]),
-        ("model.language_model.layers.0.mlp.experts.down_proj", vec![1, 2, 2]),
+        (
+            "model.language_model.layers.0.self_attn.o_proj.weight",
+            vec![2, 2],
+        ),
+        (
+            "model.language_model.layers.0.mlp.shared_expert.down_proj.weight",
+            vec![2, 2],
+        ),
+        (
+            "model.language_model.layers.0.mlp.experts.down_proj",
+            vec![1, 2, 2],
+        ),
     ]
     .map(|(name, shape)| (name, shape, weight.clone()));
     let config = json!({"model_type":"qwen4_moe","text_config":{
