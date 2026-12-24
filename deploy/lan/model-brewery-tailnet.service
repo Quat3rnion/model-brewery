@@ -1,7 +1,10 @@
 [Unit]
-Description=Model Brewery authenticated Tailscale HTTPS
+Description=Model Brewery Tailscale HTTPS (no login)
 Requires=model-brewery-lan-bridge.service
-After=model-brewery-lan-bridge.service network-online.target
+After=model-brewery-lan-bridge.service
+OnFailure=model-brewery-failure@%N.service
+StartLimitIntervalSec=1200
+StartLimitBurst=8
 
 [Service]
 WorkingDirectory=%h/.local/state/model-brewery-lan
@@ -9,11 +12,15 @@ Environment=BREWERY_UPSTREAM_SOCKET=%t/model-brewery-lan/upstream.sock
 EnvironmentFile=%h/.config/model-brewery/tailnet.env
 Environment=BREWERY_TLS_CERT=tls/tailnet.crt
 Environment=BREWERY_TLS_KEY=tls/tailnet.key
+# Fail early when an address to bind is not on an interface (Tailscale is down).
+ExecStartPre=/bin/sh -c 'for a in $$BREWERY_BIND; do [ -n "$$(/usr/bin/ip -o addr show to "$$a")" ] || { echo "Address $$a is not on an interface"; exit 1; }; done'
 ExecStart=%h/.local/lib/model-brewery/caddy run --config Caddyfile --adapter caddyfile
 UMask=0077
 NoNewPrivileges=true
 Restart=on-failure
 RestartSec=10
+RestartSteps=4
+RestartMaxDelaySec=120
 
 [Install]
 WantedBy=default.target
