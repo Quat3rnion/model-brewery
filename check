@@ -20,9 +20,7 @@ web_checks=(contract types web-test web-build browser)
 # The flow tests use a build of the web app.
 web_flows=(web-build flows)
 web=("${web_checks[@]}" flows)
-# TODO: put `fmt` first in this list when the tree is formatted. This is the
-# only place that leaves `cargo fmt --all --check` out of the required checks.
-rust=(clippy rust-test rust-hf)
+rust=(fmt clippy rust-test rust-hf)
 tools=(python native kernel-trace)
 security=(scans)
 coverage=(coverage)
