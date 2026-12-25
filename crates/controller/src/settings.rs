@@ -166,7 +166,7 @@ impl Managed {
     }
 
     /// The dispatch route of a configured host. Null for other hosts.
-    pub(crate) fn route(&self, id: &str) -> Value {
+    pub(crate) fn dispatch_route(&self, id: &str) -> Value {
         let Some(entry) = self.entries.get(id) else {
             return Value::Null;
         };

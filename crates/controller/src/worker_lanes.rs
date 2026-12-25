@@ -269,7 +269,7 @@ fn target(app: &App, host: &Host, lane: Lane, local_edit: bool, editor: Option<U
     } else if let Some(binding) = &host.provision_binding {
         (json!(["installed", binding]), "worker".into())
     } else {
-        let route = app.settings.route(&host.id);
+        let route = app.settings.dispatch_route(&host.id);
         let files: Vec<_> = ["worker", "config"]
             .iter()
             .filter_map(|key| route[*key].as_str().map(stamp))
