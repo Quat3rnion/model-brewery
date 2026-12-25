@@ -202,6 +202,17 @@ tools! {
     GgufSplit => ToolTarget::Field("hf_publish.gguf_split"),
 }
 
+/// Tools whose optional `worker.json` field stands alone, so that an override
+/// can add them. The caller must repeat the role checks.
+pub const STANDALONE: [ToolId; 3] = [
+    ToolId::Admission,
+    ToolId::HfGgufBuildQueue,
+    ToolId::Exl3GpuQueue,
+];
+
+/// This `engine_env` key is a switch of the installation, not a path.
+pub const NOT_A_PATH: ToolId = ToolId::GgufSafetensors;
+
 /// Operator configuration that settings cannot change, with the reason. It holds
 /// `engine_env` keys, `worker.json` fields and the variables that Brewery sets
 /// for its own child processes. A trailing `_*` covers a name prefix.
@@ -837,6 +848,9 @@ pub fn apply(baseline: &Baseline, overrides: &Overrides) -> Result<(Baseline, Ef
     }
 
     for (id, choice) in overrides.tools.iter().flatten() {
+        if *id == NOT_A_PATH {
+            return Err(invalid(tool_name(*id), "this is an installation switch, not a tool").into());
+        }
         let path = choice.path.to_str().expect("validated path");
         match id.target() {
             ToolTarget::Env { key, sha } => {
@@ -847,14 +861,14 @@ pub fn apply(baseline: &Baseline, overrides: &Overrides) -> Result<(Baseline, Ef
                 }
             }
             ToolTarget::Field(_) => {
-                let Some(field) = out.fields.get_mut(id) else {
+                if !out.fields.contains_key(id) && !STANDALONE.contains(id) {
                     return Err(invalid(
                         tool_name(*id),
                         "this worker installation does not use this tool",
                     )
                     .into());
-                };
-                *field = choice.path.clone();
+                }
+                out.fields.insert(*id, choice.path.clone());
                 if *id == ToolId::GgufSplit && choice.sha256.is_some() {
                     out.gguf_split_sha256 = choice.sha256.clone();
                 }
@@ -866,13 +880,16 @@ pub fn apply(baseline: &Baseline, overrides: &Overrides) -> Result<(Baseline, Ef
     let mut supported: Vec<String> = values.keys().cloned().collect();
     supported.push("directories".into());
     for &id in ToolId::ALL {
+        if id == NOT_A_PATH {
+            continue;
+        }
         let (path, pin) = match id.target() {
             ToolTarget::Env { key, sha } => (
                 out.engine_env.get(key).map(PathBuf::from),
                 sha.and_then(|sha| out.engine_env.get(sha).cloned()),
             ),
             ToolTarget::Field(_) => {
-                if !out.fields.contains_key(&id) {
+                if !out.fields.contains_key(&id) && !STANDALONE.contains(&id) {
                     continue;
                 }
                 (

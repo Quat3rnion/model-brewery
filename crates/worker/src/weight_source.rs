@@ -14,9 +14,16 @@ use std::{
 
 mod chunks;
 mod header;
+pub mod prepare;
 pub mod scratch;
 pub use chunks::{CHUNK_INDEX, CHUNK_INDEX_LIMIT, CHUNK_INDEX_SHA256, build_chunk_index};
 pub use header::{Header, Tensor};
+
+/// The internal job kind that prepares a large source.
+pub const PREPARE: &str = "weight_prepare";
+pub const PREPARE_REQUIRED: &str = "weight_prepare_required";
+pub const SOURCE_CHANGED: &str = "weight_source_changed";
+pub const PROOF_INVALID: &str = "weight_proof_invalid";
 
 pub const GATE: &str = "BREWERY_WEIGHT_SAFETENSORS";
 pub const PUBLICATION: &str = "BREWERY_WEIGHT_SAFETENSORS_PUBLICATION";
@@ -66,6 +73,9 @@ pub fn verify_limit(value: Option<&str>) -> Result<u64> {
     Ok(limit)
 }
 
+/// The members of a source. A directory gives each of its top-level files.
+/// Subdirectories, such as the `.cache` of a Hub client, are not members and
+/// are never followed or read.
 pub fn inventory(path: &Path, kind: &str) -> Result<Vec<(String, fs::Metadata)>> {
     absolute(path)?;
     ensure!(
@@ -79,14 +89,17 @@ pub fn inventory(path: &Path, kind: &str) -> Result<Vec<(String, fs::Metadata)>>
             "HF weight source must be an indexed directory"
         );
         for child in fs::read_dir(path)? {
-            ensure!(members.len() < 4096, "too many HF bundle members");
             let child = child?;
+            let meta = fs::symlink_metadata(child.path())?;
+            if meta.is_dir() {
+                continue;
+            }
+            ensure!(members.len() < 4096, "too many HF bundle members");
             let name = child
                 .file_name()
                 .into_string()
                 .map_err(|_| anyhow::anyhow!("invalid HF member name"))?;
             relative(&name)?;
-            let meta = fs::symlink_metadata(child.path())?;
             ensure!(
                 meta.is_file() && meta.nlink() == 1,
                 "HF requires flat regular files without links"

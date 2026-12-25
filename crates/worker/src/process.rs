@@ -86,7 +86,21 @@ pub fn supervise(w: &Worker, id: &str) -> Result<()> {
         },
     };
     let base = w.directory(id)?;
-    let job = match begin(w, id) {
+    let configured;
+    let record = w.record(id)?;
+    let job = record.as_ref().and_then(|r| r.job.as_ref());
+    let (w, ready) = match record.as_ref().and_then(|r| r.snapshot.as_ref()) {
+        Some(snapshot) => match w.configured(&snapshot.settings, job) {
+            Ok(worker) => {
+                configured = worker;
+                (&configured, Ok(()))
+            }
+            // Never run a configured job without its settings.
+            Err(error) => (w, Err(error)),
+        },
+        None => (w, Ok(())),
+    };
+    let job = match ready.and_then(|()| begin(w, id)) {
         Ok(Some(job)) => job,
         Ok(None) => return Ok(()),
         Err(error) => {
@@ -168,7 +182,14 @@ pub fn supervise(w: &Worker, id: &str) -> Result<()> {
     } else {
         match result {
             Ok(value) => Reply::success(value),
-            Err(e) => Reply::error(e.to_string()),
+            Err(e) => {
+                let mut reply = Reply::error(e.to_string());
+                if reply.error_code.is_none() && w.applied.as_ref().is_some_and(|a| a.unavailable())
+                {
+                    reply.error_code = Some("setting_unavailable".into());
+                }
+                reply
+            }
         }
     };
     w.put(id, &r)
@@ -207,16 +228,19 @@ fn begin(w: &Worker, id: &str) -> Result<Option<Job>> {
             }
             r.supervised = true;
             if w.conversion_slot(&job)? {
-                if w.resource_enabled() && resources::engine_job(&job.kind) {
+                if (w.resource_enabled() || w.applied.is_some()) && resources::engine_job(&job.kind)
+                {
                     let bounds = w.cfg.resource_bounds.unwrap_or_default();
                     let ram = job
                         .resources
                         .min_free_ram_bytes
                         .unwrap_or(0)
-                        .max(bounds.min_free_ram_bytes.map_or(0, |b| b.min));
+                        .max(bounds.min_free_ram_bytes.map_or(0, |b| b.min))
+                        .max(w.setting("min_free_ram_bytes").unwrap_or(0));
                     // Preserve legacy launch behavior unless a reserve policy applies.
                     let disk = if job.resources.disk_reserve_bytes.is_some()
                         || bounds.disk_reserve_bytes.is_some()
+                        || w.setting("disk_reserve_bytes").is_some()
                     {
                         w.resource_floor(&r)
                     } else {
@@ -358,8 +382,78 @@ fn publish_download(w: &Worker, base: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Read the source in this process. No engine and no GPU are involved.
+fn prepare_weights(w: &Worker, id: &str, job: &Job) -> Result<Value> {
+    let input = job.inputs.first().context("missing preparation source")?;
+    let (expected, _guard) = w.prepare_source(job, input)?;
+    let configured = w
+        .cfg
+        .engine_env
+        .get("BREWERY_CPU_THREADS")
+        .cloned()
+        .or_else(|| env::var("BREWERY_CPU_THREADS").ok());
+    let mut threads = configured.map_or(Ok(4), |v| v.parse::<u64>())?;
+    if let Some(requested) = job.resources.cpu_threads {
+        threads = threads.min(requested);
+    }
+    let available = thread::available_parallelism().map_or(1, usize::from);
+    let threads = (threads.clamp(1, 64) as usize).min(available);
+    resources::disk_check(
+        &w.cfg.root,
+        w.disk_floor(job.resources.disk_reserve_bytes)
+            .saturating_add(weight_source::CHUNK_INDEX_LIMIT),
+    )?;
+    let started = Instant::now();
+    let deadline = Duration::from_secs(w.cfg.engine_deadline_secs);
+    let mut emit = w.progress_callback(id)?;
+    let mut report = progress::Reporter::new(
+        &mut emit as &mut dyn FnMut(&ProgressDetail) -> Result<()>,
+        None,
+    );
+    report.reset("hash_input", ProgressUnit::Bytes, None);
+    let base = w.directory(id)?;
+    weight_source::prepare::prepare(
+        &weight_source::prepare::Options {
+            root: &w.cfg.root,
+            source: &input.path,
+            kind: &input.kind,
+            expected: expected.as_deref(),
+            threads,
+            stall: Duration::from_secs(w.cfg.engine_stall_secs),
+        },
+        &mut |now| {
+            ensure!(!base.join("cancelled").exists(), "cancel requested");
+            ensure!(!stop_requested(), "worker supervisor was asked to stop");
+            ensure!(
+                started.elapsed() < deadline,
+                "Preparation exceeded the worker deadline of {} s (engine_deadline_secs)",
+                deadline.as_secs()
+            );
+            report.detail.total = Some(now.total);
+            report.detail.completed = now.bytes.min(now.total);
+            report.detail.files_completed = Some(now.files);
+            report.detail.files_total = Some(now.files_total);
+            report.tick(false)
+        },
+    )
+}
+
 fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool) -> Result<Value> {
     use weight_source::scratch::indexed;
+    if job.kind == weight_source::PREPARE {
+        return prepare_weights(w, id, job);
+    }
+    // The source can change between resolution and this process.
+    if let Some(proof) = w
+        .applied
+        .as_ref()
+        .and_then(|a| a.snapshot.settings.proof.as_ref())
+        && weight_source::job(&job.kind)
+        && let Some(input) = job.inputs.first()
+        && weight_source::supports(&input.kind)
+    {
+        weight_source::prepare::check(&w.cfg.root, proof, &input.path, &input.kind)?;
+    }
     if job.kind == indexed::JOB {
         let req: indexed::Request = serde_json::from_value(job.options.clone())?;
         let (source, previous) = w.indexed_parent(&job.inputs[0], &req)?;
@@ -970,10 +1064,12 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
     }
     if w.resource_enabled() && resources::engine_job(&job.kind) {
         let bounds = w.cfg.resource_bounds.unwrap_or_default();
+        let set = w.setting("cpu_threads");
         if let Some(requested) = job
             .resources
             .cpu_threads
             .or(bounds.cpu_threads.map(|range| range.max))
+            .or(set)
         {
             let configured = w
                 .cfg
@@ -986,7 +1082,9 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
                     } else {
                         env::var("BREWERY_CPU_THREADS").ok()
                     }
-                });
+                })
+                // The default of 4 does not limit a configured job.
+                .or_else(|| w.applied.as_ref().map(|_| requested.to_string()));
             let ceiling = bounds.cpu_threads.map_or(64, |range| range.max);
             let slot = w.require(id)?.cpu_slot.unwrap_or(0);
             resources::cap_cpu(
@@ -996,6 +1094,7 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
                 slot,
             )?;
         }
+        let reserve_set = w.setting("disk_reserve_bytes").is_some();
         if matches!(job.kind.as_str(), gguf_quality::JOB | gguf_quality::STAGE)
             || runtime_eval::requested(&job.kind, &job.options)
         {
@@ -1009,6 +1108,7 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         ) {
             let reserve = if bounds.disk_reserve_bytes.is_some()
                 || job.resources.disk_reserve_bytes.is_some()
+                || reserve_set
             {
                 Some(w.disk_floor(job.resources.disk_reserve_bytes))
             } else {

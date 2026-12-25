@@ -160,6 +160,7 @@ pub fn engine_job(kind: &str) -> bool {
             | "weight_propose"
             | "weight_tune"
             | "weight_apply"
+            | crate::weight_source::PREPARE
             | crate::exl3_layer::JOB
             | crate::qsa::JOB
             | crate::imatrix::JOB

@@ -217,7 +217,7 @@ class Files:
         self.dirs = {}
         if self.directory:
             with open_path(self.parent, OPEN_DIR) as fd:
-                self._walk(fd)
+                self._list(fd)
             need(INDEX in self.stat, "missing indexed HF SafeTensors manifest")
         else:
             need(self.path.suffix == ".safetensors" and stat.S_ISREG(meta.st_mode)
@@ -270,6 +270,22 @@ class Files:
         need(expected == computed, "SafeTensors source SHA-256 mismatch")
         self.tensors = self._headers()
         self.check_current()
+
+    def _list(self, fd):
+        # The members of a weight source are its top-level files.
+        # Subdirectories, such as a Hub client cache, are not listed, followed
+        # or copied.
+        self.dirs[""] = os.fstat(fd)
+        with os.scandir(fd) as children:
+            for entry in children:
+                if entry.is_dir(follow_symlinks=False):
+                    continue
+                need(pathsafe(entry.name), "unsafe indexed HF member name")
+                st = entry.stat(follow_symlinks=False)
+                need(len(self.stat) < MAX_MEMBERS, "too many indexed HF members")
+                need(stat.S_ISREG(st.st_mode) and st.st_nlink == 1,
+                     "indexed HF requires regular files without links")
+                self.stat[entry.name] = st
 
     def _walk(self, fd, prefix=""):
         self.dirs[prefix] = os.fstat(fd)

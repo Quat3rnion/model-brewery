@@ -423,7 +423,7 @@ pub(crate) fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         .env("CUDA_VISIBLE_DEVICES", "")
         .env("HIP_VISIBLE_DEVICES", "")
         .env("ROCR_VISIBLE_DEVICES", "");
-    child_budget(&mut cmd, child_threads(None)?.min(4));
+    child_budget(&mut cmd, child_threads(None)?);
     let source_path = if let Some(source) = &safe_source {
         if source.has_proof() && supports_source_pins(&executable, work, &stamp)? {
             source.pin_for_sandbox(&mut cmd, &ids[0], source_kind == "hf")?
@@ -981,6 +981,16 @@ fn capture(
             bail!("weight helper exceeded output or time limit");
         }
         if let Some(status) = child.try_wait()? {
+            if !status.success() && native_safe {
+                // The helper checks each chunk that it consumes.
+                stderr.rewind()?;
+                let text = bounded(&mut stderr, JSON)?;
+                ensure!(
+                    !String::from_utf8_lossy(&text).contains("chunk SHA-256 mismatch"),
+                    "{}: a consumed chunk differs from the preparation record",
+                    weight_source::SOURCE_CHANGED
+                );
+            }
             ensure!(
                 status.success(),
                 "weight helper rejected the job ({status})"

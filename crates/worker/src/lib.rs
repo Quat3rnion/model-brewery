@@ -91,6 +91,9 @@ pub struct Reply {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub resources_enforced: bool,
+    /// One of the job error codes of the API, when the failure has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
 }
 
 impl Reply {
@@ -102,6 +105,7 @@ impl Reply {
             result: None,
             error: None,
             resources_enforced: false,
+            error_code: None,
         }
     }
     pub fn success(result: Value) -> Self {
@@ -110,9 +114,23 @@ impl Reply {
             ..Self::new("succeeded", "complete")
         }
     }
+    /// A message that starts with `code:` also sets [`Reply::error_code`].
     pub fn error(error: impl ToString) -> Self {
+        let error = error.to_string();
+        let code = [
+            weight_source::PREPARE_REQUIRED,
+            weight_source::SOURCE_CHANGED,
+            weight_source::PROOF_INVALID,
+        ]
+        .into_iter()
+        .find(|code| {
+            error
+                .strip_prefix(code)
+                .is_some_and(|rest| rest.starts_with(':'))
+        });
         Self {
-            error: Some(error.to_string()),
+            error_code: code.map(str::to_owned),
+            error: Some(error),
             ..Self::new("failed", "failed")
         }
     }
@@ -514,7 +532,13 @@ pub fn is_digest(s: &str) -> bool {
 // RPC errors can include paths or arbitrary error text. Only closed categories
 // may enter the job's externally visible error field.
 pub fn staging_error(detail: &str) -> &'static str {
-    if detail.contains("Worker does not support requested resource controls") {
+    if detail.contains(weight_source::PREPARE_REQUIRED) {
+        "weight_prepare_required: prepare this source on the worker before weight reading"
+    } else if detail.contains(weight_source::SOURCE_CHANGED) {
+        "weight_source_changed: the source differs from its preparation record; prepare it again"
+    } else if detail.contains(weight_source::PROOF_INVALID) {
+        "weight_proof_invalid: the preparation record failed its check; prepare the source again"
+    } else if detail.contains("Worker does not support requested resource controls") {
         "Worker does not support requested resource controls"
     } else if detail.contains("SafeTensors immutable publication invalid") {
         "SafeTensors immutable publication could not be verified"
