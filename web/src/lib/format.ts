@@ -276,6 +276,7 @@ const KIND_TITLES = {
   heretic: 'Heretic run',
   heretic_reproduce: 'Heretic reproduction',
   runtime: 'GGUF runtime stage',
+  weight_prepare: 'Weight reading preparation',
 } satisfies Record<Job['kind'], string>;
 
 export function kindTitle(kind: string): string {

@@ -56,7 +56,7 @@ Job kinds that you can submit (`JobKind`):
 | `strata_inspect` | see `NewJob` |
 | `strata_verify` | `StrataVerifyOptions` |
 
-Job kinds that only the controller makes: `scratch_gguf`, `scratch_checks`, `scratch_locate_edit`, `scratch_hgn_ablation`, `scratch_hgn_checks`, `scratch_indexed_hf`, `weight_spectra`, `search_ablation`, `screen_ablation`, `screen_hgn_ablation`, `qwen4_ablation_screen`, `heretic`, `heretic_reproduce`, `imported_direction`, `runtime`.
+Job kinds that only the controller makes: `scratch_gguf`, `scratch_checks`, `scratch_locate_edit`, `scratch_hgn_ablation`, `scratch_hgn_checks`, `scratch_indexed_hf`, `weight_spectra`, `search_ablation`, `screen_ablation`, `screen_hgn_ablation`, `qwen4_ablation_screen`, `heretic`, `heretic_reproduce`, `imported_direction`, `runtime`, `weight_prepare`.
 
 Model and input kinds (`ModelKind`): `gguf`, `hf`, `safetensors`, `weights`, `hgn`, `hgn-archive`, `brewery-bundle`, `hgn-v2`, `ht43`, `gsm8k-baseline`, `gsm8k-predictions`, `gsm8k-evaluation`, `assets`, `imatrix`, `imatrix-calibration`, `ngram`, `vision`, `mtp`, `weight-calibration`, `qsa-corpus`, `qsa-indexer`, `strata`.
 

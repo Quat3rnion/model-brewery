@@ -160,7 +160,8 @@ fn contract_covers_the_controller_operations_and_resolves_local_refs() {
             "heretic",
             "heretic_reproduce",
             "imported_direction",
-            "runtime"
+            "runtime",
+            "weight_prepare"
         ])
     );
     assert_eq!(

@@ -11,7 +11,10 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use brewery_worker::resources::Limits;
+use brewery_worker::{
+    resources::Limits,
+    worker_settings::{Lane, Overrides},
+};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -146,6 +149,53 @@ enum Action {
         model_directory: String,
         credential: String,
     },
+    SetWorkerSettings {
+        worker: String,
+        lane: Lane,
+        revision: u64,
+        overrides: Box<Overrides>,
+    },
+    ProbeWorkerSettings {
+        worker: String,
+        lane: Lane,
+        revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        overrides: Option<Box<Overrides>>,
+    },
+    UpdateWorker {
+        worker: String,
+        lane: Lane,
+        revision: u64,
+    },
+    RollbackWorker {
+        worker: String,
+        lane: Lane,
+        revision: u64,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)] // Read when weight preparation is implemented.
+struct WeightPrepare {
+    worker: String,
+    lane: Lane,
+    model_id: uuid::Uuid,
+}
+
+fn not_implemented() -> Response {
+    crate::web::envelope(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "worker_unavailable",
+        "Worker settings are not implemented yet",
+    )
+}
+
+async fn weight_prepare(
+    payload: Result<Json<WeightPrepare>, JsonRejection>,
+) -> Result<Response, crate::web::ApiError> {
+    crate::web::read(payload)?;
+    Ok(not_implemented())
 }
 
 impl Action {
@@ -161,7 +211,11 @@ impl Action {
             | Self::SetHostPolicy { worker, .. }
             | Self::SetHostResources { worker, .. }
             | Self::SetWeightEditor { worker, .. }
-            | Self::SetupWeightEditor { worker, .. } => worker,
+            | Self::SetupWeightEditor { worker, .. }
+            | Self::SetWorkerSettings { worker, .. }
+            | Self::ProbeWorkerSettings { worker, .. }
+            | Self::UpdateWorker { worker, .. }
+            | Self::RollbackWorker { worker, .. } => worker,
         }
     }
 }
@@ -625,6 +679,7 @@ impl Admin {
                 "installed_jobs":infra_policy::installed_jobs(&installed, app.configured_offline_hosts.contains(&host.id)),
                 "weight_editor":editor,
                 "model_directories":model_directories::view(&app.local_edit, &host.id, &host_policy),
+                "lanes":[],
                 "resources":host_policy.resources,"resource_bounds":host.resource_bounds,
                 "effective_resources":effective.as_ref().unwrap_or(host).effective_resources(),
                 "allowed_jobs":effective.as_ref().map_or_else(Vec::new, infra_policy::job_kinds)}));
@@ -850,7 +905,11 @@ pub fn router() -> Router<Arc<App>> {
         .route("/admin/state", get(state))
         .route(
             "/admin/actions",
-            post(change).layer(DefaultBodyLimit::max(4096)),
+            post(change).layer(DefaultBodyLimit::max(64 << 10)),
+        )
+        .route(
+            "/admin/weight-prepare",
+            post(weight_prepare).layer(DefaultBodyLimit::max(4096)),
         )
 }
 
@@ -873,10 +932,19 @@ async fn change(
     State(app): State<Arc<App>>,
     lease: Option<axum::Extension<crate::release_activation::MutationLease>>,
     action: Result<Json<Action>, JsonRejection>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Response> {
     configured(&app)?;
     let Json(action) =
         action.map_err(|_| ApiError(StatusCode::BAD_REQUEST, "Invalid administration action"))?;
+    if matches!(
+        action,
+        Action::SetWorkerSettings { .. }
+            | Action::ProbeWorkerSettings { .. }
+            | Action::UpdateWorker { .. }
+            | Action::RollbackWorker { .. }
+    ) {
+        return Ok(not_implemented());
+    }
     // Keep an accepted management action scoped to the controller, not to the
     // browser connection. A disconnect cannot cause two helpers to overlap.
     tokio::spawn(async move {
@@ -889,6 +957,7 @@ async fn change(
     })
     .await
     .map_err(ApiError::storage)?
+    .map(IntoResponse::into_response)
 }
 
 async fn apply(app: Arc<App>, action: Action) -> ApiResult<Json<Value>> {

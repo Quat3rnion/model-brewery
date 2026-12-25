@@ -106,6 +106,7 @@
 | `confirmModelDirectory` | Excluded: Operator confirms directory grants. |
 | `getAdminState` | Excluded: Infrastructure administration. |
 | `applyAdminAction` | Excluded: Infrastructure administration. |
+| `prepareWeights` | Excluded: No MCP tools for weight preparation. |
 | `listSshIdentities` | Excluded: SSH credential management. |
 | `probeSshHostKey` | Excluded: Operator verifies SSH host keys. |
 | `listSshHosts` | Excluded: SSH host administration. |

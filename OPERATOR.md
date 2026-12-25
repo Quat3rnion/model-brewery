@@ -2475,7 +2475,7 @@ Job kinds that you can submit (`JobKind`):
 | `strata_inspect` | see `NewJob` |
 | `strata_verify` | `StrataVerifyOptions` |
 
-Job kinds that only the controller makes: `scratch_gguf`, `scratch_checks`, `scratch_locate_edit`, `scratch_hgn_ablation`, `scratch_hgn_checks`, `scratch_indexed_hf`, `weight_spectra`, `search_ablation`, `screen_ablation`, `screen_hgn_ablation`, `qwen4_ablation_screen`, `heretic`, `heretic_reproduce`, `imported_direction`, `runtime`.
+Job kinds that only the controller makes: `scratch_gguf`, `scratch_checks`, `scratch_locate_edit`, `scratch_hgn_ablation`, `scratch_hgn_checks`, `scratch_indexed_hf`, `weight_spectra`, `search_ablation`, `screen_ablation`, `screen_hgn_ablation`, `qwen4_ablation_screen`, `heretic`, `heretic_reproduce`, `imported_direction`, `runtime`, `weight_prepare`.
 
 Model and input kinds (`ModelKind`): `gguf`, `hf`, `safetensors`, `weights`, `hgn`, `hgn-archive`, `brewery-bundle`, `hgn-v2`, `ht43`, `gsm8k-baseline`, `gsm8k-predictions`, `gsm8k-evaluation`, `assets`, `imatrix`, `imatrix-calibration`, `ngram`, `vision`, `mtp`, `weight-calibration`, `qsa-corpus`, `qsa-indexer`, `strata`.
 
@@ -4970,6 +4970,12 @@ The worker enforces the resource limits it receives.
 | `set_resource_policy` | Allows or blocks use of the worker for host `auto`. It cannot add a worker to a pool that the dispatch file excludes. |
 | `set_host_policy` | Saves the pause state and restricted job types for a defined host. It needs the current host `revision`. |
 | `set_host_resources` | Replaces the resource overrides for a defined host. Use `{}` to inherit all worker settings. |
+| `set_worker_settings`, `probe_worker_settings` | Saves or checks the settings of one worker lane. Not implemented yet: the reply is 503 `worker_unavailable`. |
+| `update_worker`, `rollback_worker` | Updates an installed SSH worker or remote editor in place, or goes back. Not implemented yet: the reply is 503 `worker_unavailable`. |
+
+`POST /api/admin/weight-prepare` will queue a weight preparation. It is not
+implemented yet and answers 503 `worker_unavailable`. Each host in the admin
+state has a `lanes` list, which is empty for now.
 
 The controller rejects new work when its destination or any input host is
 paused. It does not cancel work that already runs. Existing work can finish,
