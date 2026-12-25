@@ -14,7 +14,7 @@ use std::{
     fs::{File, OpenOptions},
     os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 pub(crate) mod agent;
@@ -50,9 +50,27 @@ fn fail_unreadable_jobs(conn: &Connection) -> Result<()> {
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+/// The lock on the data directory. The last store that holds it unlocks the
+/// file. To close the file is not enough: a child process has a copy of it
+/// between its fork and its exec, and that copy would keep the lock.
+struct DataLock(File);
+
+impl std::ops::Deref for DataLock {
+    type Target = File;
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+impl Drop for DataLock {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+
 pub struct Store {
     conn: Connection,
-    _lock: File,
+    _lock: Arc<DataLock>,
     scratch: PathBuf,
 }
 
@@ -206,7 +224,7 @@ impl Store {
         backfill_model_metadata(&mut conn)?;
         Ok(Self {
             conn,
-            _lock: lock,
+            _lock: Arc::new(DataLock(lock)),
             scratch: directory.canonicalize()?.join("scratch"),
         })
     }
@@ -217,7 +235,7 @@ impl Store {
                 self.scratch.with_file_name("controller.db"),
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?,
-            _lock: self._lock.try_clone()?,
+            _lock: Arc::clone(&self._lock),
             scratch: self.scratch.clone(),
         })
     }
@@ -2035,6 +2053,22 @@ mod runtime_evidence_tests {
         }));
         assert!(store.lock().unwrap().models().unwrap().is_empty());
         assert!(!store.write.is_poisoned());
+    }
+    #[test]
+    fn the_last_store_frees_the_directory_while_a_copy_of_the_lock_file_is_open() {
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        // A child process has such a copy between its fork and its exec.
+        let copy = store._lock.try_clone().unwrap();
+        let reader = store.reader().unwrap();
+        drop(store);
+        assert!(Store::open(dir.path()).is_err(), "a reader is still open");
+        drop(reader);
+        Store::open(dir.path()).unwrap();
+        drop(copy);
     }
     #[test]
     fn a_running_finding_replay_keeps_the_controller_busy() {
