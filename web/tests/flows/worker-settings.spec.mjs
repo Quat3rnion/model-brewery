@@ -403,6 +403,19 @@ test('fixed settings are in one collapsed list with their reasons', async ({ pag
   await expect(page.getByText('Mandated runtime pin.')).toBeVisible();
 });
 
+test('a saved setting that the worker does not use any more can be cleared', async ({ page, controller }) => {
+  controller.silent((data) => {
+    const lane = data.workers['local-stale'].lanes[0];
+    lane.fields.find((f) => f.name === 'min_free_ram_bytes').editable = false;
+  });
+  await controller.open(page, link('local-stale', 'resources'));
+  await expect(row(page, 'Free RAM to keep')).toHaveCount(0);
+  await page.getByRole('group', { name: 'Saved settings that this worker does not use' }).getByRole('button', { name: 'Clear these settings' }).click();
+  await save(page).click();
+  await expect(page.getByRole('button', { name: 'Clear these settings' })).toHaveCount(0);
+  expect(actions(controller)[0].overrides).toEqual({});
+});
+
 const failure = (error_code, error = 'The source needs a record.') => (data) => {
   data.jobs.push(detail(job('failed-read', 'weight_inspect', { host: 'frame', input_ids: ['big-hf'], state: 'failed', error, ...(error_code ? { error_code } : {}),
     options: { mode: 'inventory', offset: 0, limit: 128 } })));

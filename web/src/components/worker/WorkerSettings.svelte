@@ -238,6 +238,8 @@
   const known = new Set([...SETTINGS.map((s) => s.name), 'directories']);
   const fixed = $derived((lane?.fields ?? []).filter((f) => !f.editable || !(known.has(f.name) || f.name.startsWith('tools.')))
     .filter((f) => !q || matches(q, settingLabel(f.name), f.name)));
+  // Saved before the worker changed. No field shows them, so offer the way out here.
+  const stuck = $derived(lane ? lane.fields.filter((f) => !f.editable && savedValue(lane.requested, f.name) !== undefined && edits[f.name] === undefined).map((f) => f.name) : []);
   const part = (...words: string[]) => !q || matches(q, ...words);
   const showStatus = $derived(part('Worker status and update build version protocol check roll back'));
   const showEditor = $derived(part('Weight editing enable disable switch setup'));
@@ -410,6 +412,12 @@
         {#each fixed as f (f.name)}<dt class="break">{settingLabel(f.name)}</dt><dd class="muted">{f.reason ?? (f.editable ? 'This page is older than the controller and does not know this setting.' : 'The installation sets this value.')}</dd>{/each}
       </dl>
     </details>
+  {/if}
+  {#if stuck.length && lane}
+    <div class="note warn small stack" role="group" aria-label="Saved settings that this worker does not use">
+      <p>This worker does not use some saved settings: <strong class="break">{stuck.map(settingLabel).join(', ')}</strong>.</p>
+      <div><button type="button" class="btn small" disabled={blocked} onclick={() => { for (const name of stuck) change(name, null); settle(); }}>Clear these settings</button></div>
+    </div>
   {/if}
 
   {#if lane && (changed.length || outcome)}
