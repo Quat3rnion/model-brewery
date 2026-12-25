@@ -458,23 +458,51 @@ pub(super) fn seed_hf_scratch(
     let evidence = indexed.map(|editor| json!({
         "editor":editor,"root_model":parent,"root_sha256":hash,"parent_files":[],"revision_files":[]
     }));
+    // The discard reply returns this record, so it must fit the contract.
+    let kind = if indexed.is_some() { "scratch_indexed_hf" } else { "scratch" };
+    let metrics: Vec<Value> = [
+        "counterfact_efficacy",
+        "counterfact_target_probability",
+        "counterfact_target_rank",
+        "counterfact_paraphrase",
+        "counterfact_paraphrase_probability",
+        "counterfact_paraphrase_rank",
+        "counterfact_locality_probability",
+        "counterfact_locality_rank",
+        "zsre_efficacy",
+        "zsre_target_probability",
+        "zsre_target_rank",
+        "zsre_paraphrase",
+        "zsre_paraphrase_probability",
+        "zsre_paraphrase_rank",
+        "zsre_locality_probability",
+        "zsre_locality_rank",
+        "perplexity",
+    ]
+    .iter()
+    .map(|name| json!({"name":name,"parent":0.5,"child":0.5,"better":"neither"}))
+    .collect();
     let row = json!({
-        "id":id,"kind":"safetensors","state":"scratch","sha256":hash,"qualification":"not release-qualified",
+        "id":id,"kind":kind,"state":"scratch","sha256":hash,"qualification":"not release-qualified",
         "library_model_id":null,
         "provenance":{"schema":"brewery.scratch-provenance.v1","parent_id":parent,"parent_sha256":hash,
             "revision_id":id,"revision_sha256":hash,"worker":worker,"method":"copy","operations":[],
             "tensors":[],"tool":"fixture","tool_version":"1","runtime_version":"fixture","created_at_ms":1,
             "indexed_hf":evidence},
-        "delta":{"schema":"brewery.scratch-delta.v1","parent_sha256":hash,"revision_sha256":hash,
+        "delta":{"schema":"brewery.weight-delta.v1","parent_sha256":hash,"revision_sha256":hash,
                  "changed_tensors":0,"changed_bytes":0,"delta_bytes":0,"delta_sha256":hash},
-        "gguf":{"revision_sha256":hash,"sha256":gguf,"converter_version":"fixture","bytes":1,"job_id":"fixture"},
+        "gguf":{"revision_sha256":hash,"sha256":gguf,"converter_version":"fixture","bytes":4,"job_id":"fixture"},
         "check_bundle":{"schema":"brewery.scratch-checks.v1","id":"fixture-bundle","revision_sha256":hash,
             "parent_sha256":hash,"created_at_ms":1,"qualification":"not release-qualified",
             "integrity":{"status":"passed"},"smoke":{"status":"passed"},"behavior":{"status":"passed"},
-            "measured_job_id":"fixture-runtime","acknowledged_at_ms":null,
+            "job_refs":[],"measured_job_id":"fixture-runtime","acknowledged_at_ms":null,
             "measured_report":{"schema":"brewery.scratch-behavior.v1","qualification":"not release-qualified",
                 "parent_sha256":hash,"revision_sha256":hash,"parent_gguf_sha256":gguf,"revision_gguf_sha256":gguf,
-                "runner_sha256":"c".repeat(64),"fixture_sha256":{},"metrics":[],"parent_generation":"a","child_generation":"b"}}
+                "runner_sha256":"c".repeat(64),"fixture_sha256":{
+                    "counterfact.jsonl":"5aaebce44fb2f53e28b9bbaa97e6563c3b316677ee5ad90933bfa6cb2ed46e00",
+                    "zsre.jsonl":"becf61059dc599a5865810d2b574b5d8dbf7c40a6a2947b1700c93eb4627a5a3",
+                    "heldout.txt":"9678f9afdc31b2a9be7fec2045997e2360693ee72b893287c0d539983bff4923"},
+                "metrics":metrics,"parent_generation":"a","child_generation":"b"}}
     });
     let db = rusqlite::Connection::open(app.path("state/controller.db")).unwrap();
     db.execute(

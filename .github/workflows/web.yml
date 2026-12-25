@@ -40,6 +40,13 @@ jobs:
       - run: sudo install -d -m 0755 /run/sshd
       # Installs the toolchain of rust-toolchain.toml.
       - run: rustup toolchain install
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.14'
+      - name: Install the packages of the Strata writer test
+        run: |
+          python -m pip install numpy==2.5.5 zstandard==0.25.0
+          echo "BREWERY_TEST_PYTHON=$(python -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
       # The runtime tests that need native tools or hardware are ignored by default.
       - run: ./check rust
 
@@ -95,6 +102,13 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev pkg-config openssh-server
       - run: rustup toolchain install
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.14'
+      - name: Install the packages of the Strata writer test
+        run: |
+          python -m pip install numpy==2.5.5 zstandard==0.25.0
+          echo "BREWERY_TEST_PYTHON=$(python -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
       - run: npm ci
         working-directory: web
       - run: ./check coverage

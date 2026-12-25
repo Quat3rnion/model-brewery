@@ -73,9 +73,33 @@ pub fn verify_limit(value: Option<&str>) -> Result<u64> {
     Ok(limit)
 }
 
+const SUBFOLDER: &str = "weight source has the subfolder `";
+
+/// Whether a top-level directory of a source is ignored: a hidden one, such as
+/// the `.cache` of a Hub client. A visible one holds model files that an edited
+/// copy would lose, so it is refused by name.
+pub(crate) fn ignored_directory(name: &std::ffi::OsStr) -> Result<bool> {
+    ensure!(
+        name.as_bytes().starts_with(b"."),
+        "{}",
+        subfolder_refusal(&name.to_string_lossy())
+    );
+    Ok(true)
+}
+
+fn subfolder_refusal(name: &str) -> String {
+    format!("{SUBFOLDER}{name}`; only hidden subfolders are supported")
+}
+
+/// The refusal again, when `detail` is or wraps one. A job can show this text:
+/// it names only the folder.
+pub fn subfolder_error(detail: &str) -> Option<String> {
+    let name = detail.split_once(SUBFOLDER)?.1.split_once('`')?.0;
+    crate::valid_basename(name).then(|| subfolder_refusal(name))
+}
+
 /// The members of a source. A directory gives each of its top-level files.
-/// Subdirectories, such as the `.cache` of a Hub client, are not members and
-/// are never followed or read.
+/// Hidden subdirectories are never followed or read.
 pub fn inventory(path: &Path, kind: &str) -> Result<Vec<(String, fs::Metadata)>> {
     absolute(path)?;
     ensure!(
@@ -91,7 +115,7 @@ pub fn inventory(path: &Path, kind: &str) -> Result<Vec<(String, fs::Metadata)>>
         for child in fs::read_dir(path)? {
             let child = child?;
             let meta = fs::symlink_metadata(child.path())?;
-            if meta.is_dir() {
+            if meta.is_dir() && ignored_directory(&child.file_name())? {
                 continue;
             }
             ensure!(members.len() < 4096, "too many HF bundle members");

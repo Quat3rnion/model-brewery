@@ -26,7 +26,7 @@ run_part() {
   case $1 in
     fmt) cargo fmt --all --check ;;
     clippy) cargo clippy --workspace --all-targets --locked -- -D warnings ;;
-    rust-test) cargo test --workspace --locked ;;
+    rust-test) cargo test --workspace --locked --no-fail-fast ;;
     rust-hf)
       # Hugging Face jobs through the real dispatcher and workers. They are
       # ignored by default. They need sshd and, on Ubuntu, /run/sshd.
