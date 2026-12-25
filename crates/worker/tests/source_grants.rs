@@ -196,10 +196,30 @@ fn a_normal_hugging_face_folder_opens_through_a_grant() {
     let grant = validate("local-eval", &root, &[]).unwrap();
     let open = || editor_input("local-eval", &grant, &model, "hf", &[]);
     open().unwrap();
-    fs::create_dir(model.join("mtp")).unwrap();
-    let error = open().unwrap_err().to_string();
-    assert!(error.contains("subfolder `mtp`"), "{error}");
-    fs::remove_dir(model.join("mtp")).unwrap();
+    for name in [
+        "tokenizer-compat/tokenizer.json",
+        "mtp/deeper/overlay.safetensors",
+        "__pycache__/modeling.cpython-312.pyc",
+    ] {
+        let path = model.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "data").unwrap();
+    }
+    open().unwrap();
+    for refused in [
+        "mtp/run.sh",
+        "mtp/deeper/weights.bin",
+        "tokenizer-compat/.env",
+    ] {
+        fs::write(model.join(refused), "data").unwrap();
+        let error = open().unwrap_err().to_string();
+        assert!(error.contains(refused), "{error}");
+        fs::remove_file(model.join(refused)).unwrap();
+    }
+    let link = model.join("mtp/link.json");
+    symlink(model.join("config.json"), &link).unwrap();
+    assert!(open().is_err());
+    fs::remove_file(&link).unwrap();
     for refused in ["run.sh", "weights.bin", ".env"] {
         fs::write(model.join(refused), "data").unwrap();
         let error = open().unwrap_err().to_string();

@@ -5048,6 +5048,24 @@ The controller keeps the record for each lane and model and shows it in
 The record states the bytes that this worker read. It does not claim Hub origin
 or release qualification.
 
+The members of an `hf` source are all files below its folder, with names such
+as `tokenizer-compat/tokenizer.json`. Preparation, weight jobs, edited copies
+and folder grants use the same members:
+
+- The worker ignores hidden folders at the top level, such as `.cache` and
+  `.git`, and `__pycache__` folders at each level. It does not read or copy them.
+- Each other file is a member, also a hidden file. An edited copy holds each
+  member at the same path. It does not hold empty folders.
+- A symbolic link, a hard link or a special file at any level stops the job.
+- A source holds at most 4,096 files and 16 path components.
+- A folder grant applies its file types to each level.
+- Only the SafeTensors shards at the top level can change.
+
+A record that does not list the files in the subfolders of its source no longer
+matches. The job fails with `weight_source_changed`. Prepare the model again.
+The indexed scratch tree hash has its own rule: see
+[Indexed HF Qwen4 MoE scratch](#indexed-hf-qwen4-moe-scratch).
+
 The controller rejects new work when its destination or any input host is
 paused. It does not cancel work that already runs. Existing work can finish,
 including the later stages of a conversion that is under way.

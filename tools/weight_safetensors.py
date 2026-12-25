@@ -21,6 +21,8 @@ MANIFEST = 64 << 20
 UNPROVEN_BYTES = 64 << 20
 MAX_BYTES = 2 << 40
 MAX_MEMBERS = 16384
+# The most path components of a weight source member, as in the worker.
+MEMBER_DEPTH = 16
 MAX_TENSORS = 100000
 CHUNK = 1 << 20
 OPEN_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -217,7 +219,7 @@ class Files:
         self.dirs = {}
         if self.directory:
             with open_path(self.parent, OPEN_DIR) as fd:
-                self._walk(fd, skip_hidden=True)
+                self._walk(fd, weights=True)
             need(INDEX in self.stat, "missing indexed HF SafeTensors manifest")
         else:
             need(self.path.suffix == ".safetensors" and stat.S_ISREG(meta.st_mode)
@@ -271,23 +273,26 @@ class Files:
         self.tensors = self._headers()
         self.check_current()
 
-    def _walk(self, fd, prefix="", skip_hidden=False):
+    def _walk(self, fd, prefix="", weights=False):
         self.dirs[prefix] = os.fstat(fd)
         with os.scandir(fd) as children:
             for entry in children:
                 name = f"{prefix}/{entry.name}" if prefix else entry.name
-                # A hidden top-level directory, such as a Hub client cache,
-                # is not part of a weight source. Visible ones are kept.
-                if (skip_hidden and not prefix and entry.name.startswith(".")
-                        and entry.is_dir(follow_symlinks=False)):
+                # A weight source ignores compiled Python files at each level
+                # and hidden directories, such as a Hub client cache, at the top.
+                if (weights and entry.is_dir(follow_symlinks=False)
+                        and (entry.name == "__pycache__"
+                             or not prefix and entry.name.startswith("."))):
                     continue
+                need(not weights or name.count("/") + entry.is_dir(follow_symlinks=False)
+                     < MEMBER_DEPTH, "indexed HF source folders are too deep")
                 need(pathsafe(name) and name.count("/") < 32, "unsafe indexed HF member name")
                 st = entry.stat(follow_symlinks=False)
                 need(len(self.stat) + len(self.dirs) < MAX_MEMBERS, "too many indexed HF members")
                 if stat.S_ISDIR(st.st_mode):
                     with open_at(fd, [entry.name], OPEN_DIR) as child:
                         need(stamp(st) == stamp(os.fstat(child)), "indexed HF directory changed")
-                        self._walk(child, name)
+                        self._walk(child, name, weights)
                 else:
                     need(stat.S_ISREG(st.st_mode) and st.st_nlink == 1,
                          "indexed HF requires regular files without links")
@@ -429,11 +434,13 @@ class Files:
                  "insufficient disk for complete SafeTensors copy")
         with tempfile.TemporaryDirectory(prefix=".weight-safetensors-", dir=dest.parent) as scratch:
             work = Path(scratch) / "result"
+            # Only the folders of members: an empty folder is not copied.
+            folders = sorted({"/".join(parts[:end]) for parts in (n.split("/") for n in self.names)
+                              for end in range(1, len(parts))})
             if self.directory:
                 work.mkdir(mode=0o700)
-                for name in sorted(self.dirs):
-                    if name:
-                        (work / name).mkdir(mode=0o700)
+                for name in folders:
+                    (work / name).mkdir(mode=0o700)
             by_file = {}
             for (name, offset), replacement in patches.items():
                 by_file.setdefault(name, {})[offset] = replacement
@@ -443,7 +450,7 @@ class Files:
                 hashes[name] = self._write_member(name, target, by_file.get(name, {}))
             self.check_current()
             if self.directory:
-                for name in sorted(self.dirs, reverse=True):
+                for name in [*reversed(folders), ""]:
                     with open_path(work / name, OPEN_DIR) as fd:
                         os.fsync(fd)
             rename_noreplace(work, dest)

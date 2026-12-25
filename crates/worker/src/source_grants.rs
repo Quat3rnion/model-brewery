@@ -404,29 +404,56 @@ pub fn editor_input(
     if kind == "hf" {
         let dir = open_at(&root.file, entry, libc::O_RDONLY | libc::O_DIRECTORY, true)?;
         trusted_path(&root.file, entry, &dir, true)?;
-        // The existing HF editor requires a flat indexed SafeTensors bundle.
-        // Validate each member by descriptor (no mount crossings/hard links)
-        // before the worker inventory hashes it.
+        // Validate each member by descriptor (no mount crossings, links or
+        // hard links) before the worker inventory hashes it. The members are
+        // the same as those of the weight inventory.
         let mut has_index = false;
         let mut has_shard = false;
-        for (i, child) in fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))?.enumerate() {
-            ensure!(i < 4096, "Too many HF model files");
-            let child = child?;
-            if child.file_type()?.is_dir()
-                && crate::weight_source::ignored_directory(&child.file_name())?
-            {
-                continue;
+        let mut entries = 0usize;
+        let mut pending = vec![PathBuf::new()];
+        while let Some(prefix) = pending.pop() {
+            let folder = if prefix.as_os_str().is_empty() {
+                dir.try_clone()?
+            } else {
+                let folder = open_at(&dir, &prefix, libc::O_RDONLY | libc::O_DIRECTORY, true)?;
+                trusted_path(&dir, &prefix, &folder, true)?;
+                folder
+            };
+            for child in fs::read_dir(format!("/proc/self/fd/{}", folder.as_raw_fd()))? {
+                entries += 1;
+                ensure!(
+                    entries <= crate::weight_source::MAX_MEMBERS,
+                    "Too many HF model files"
+                );
+                let child = child?;
+                let name = child.file_name();
+                let name = name.to_str().context("Invalid HF model filename")?;
+                ensure!(crate::valid_basename(name), "Invalid HF model filename");
+                let top = prefix.as_os_str().is_empty();
+                let is_dir = child.file_type()?.is_dir();
+                if is_dir && crate::weight_source::ignored_directory(name, top) {
+                    continue;
+                }
+                let path = prefix.join(name);
+                let depth = path.components().count();
+                ensure!(
+                    depth < crate::weight_source::MEMBER_DEPTH
+                        || depth == crate::weight_source::MEMBER_DEPTH && !is_dir,
+                    "The HF model directory is too deep"
+                );
+                if is_dir {
+                    pending.push(path);
+                    continue;
+                }
+                ensure!(
+                    hf_member(name),
+                    "The HF model directory contains {}, which is not a model, code or text file",
+                    path.display()
+                );
+                regular_member(&dir, &path)?;
+                has_index |= top && name == crate::weight_source::INDEX;
+                has_shard |= top && name.ends_with(".safetensors");
             }
-            let name = child.file_name();
-            let name = name.to_str().context("Invalid HF model filename")?;
-            ensure!(crate::valid_basename(name), "Invalid HF model filename");
-            ensure!(
-                hf_member(name),
-                "The HF model directory contains {name}, which is not a model, code or text file"
-            );
-            regular_member(&dir, Path::new(name))?;
-            has_index |= name == crate::weight_source::INDEX;
-            has_shard |= name.ends_with(".safetensors");
         }
         ensure!(
             has_index && has_shard,
@@ -474,7 +501,7 @@ pub fn editor_input(
     Ok(root.file)
 }
 
-/// The top-level files of a Hugging Face model folder. All but the weights are
+/// The files of a Hugging Face model folder, at each level. All but the weights are
 /// plain data: they are read and copied, and never executed.
 fn hf_member(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or_default();

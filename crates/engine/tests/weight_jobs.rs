@@ -128,6 +128,10 @@ fn real_safetensors_and_indexed_hf_apply_publish_complete_independent_outputs() 
         let (source, original_path) = if kind == "hf" {
             fs::create_dir(&path).unwrap();
             fs::write(path.join("config.json"), &config_bytes).unwrap();
+            fs::create_dir(path.join("tokenizer-compat")).unwrap();
+            fs::write(path.join("tokenizer-compat/vocab.json"), "{}\n").unwrap();
+            fs::create_dir(path.join("__pycache__")).unwrap();
+            fs::write(path.join("__pycache__/x.cpython-312.pyc"), "compiled").unwrap();
             fs::write(
                 path.join(index_name),
                 json!({
@@ -139,17 +143,23 @@ fn real_safetensors_and_indexed_hf_apply_publish_complete_independent_outputs() 
             .unwrap();
             fs::write(path.join(shard_name), &original).unwrap();
             fs::write(path.join(neighbor_name), &neighbor).unwrap();
-            let files = ["config.json", shard_name, neighbor_name, index_name]
-                .into_iter()
-                .map(|name| {
-                    let data = fs::read(path.join(name)).unwrap();
-                    Entry {
-                        path: name.into(),
-                        bytes: data.len() as u64,
-                        sha256: format!("{:x}", Sha256::digest(data)),
-                    }
-                })
-                .collect::<Vec<_>>();
+            let files = [
+                "config.json",
+                shard_name,
+                neighbor_name,
+                index_name,
+                "tokenizer-compat/vocab.json",
+            ]
+            .into_iter()
+            .map(|name| {
+                let data = fs::read(path.join(name)).unwrap();
+                Entry {
+                    path: name.into(),
+                    bytes: data.len() as u64,
+                    sha256: format!("{:x}", Sha256::digest(data)),
+                }
+            })
+            .collect::<Vec<_>>();
             let tree = tree_digest(&files);
             let bytes = files.iter().map(|i| i.bytes).sum::<u64>();
             let receipt = root.path().join("published.json");
@@ -276,13 +286,14 @@ fn real_safetensors_and_indexed_hf_apply_publish_complete_independent_outputs() 
         assert_eq!(applied["artifact"]["kind"], kind);
         let leaf = if kind == "hf" {
             assert_eq!(output.file_name().unwrap(), "edited.hf");
-            assert_eq!(applied["artifact"]["files"].as_array().unwrap().len(), 4);
+            assert_eq!(applied["artifact"]["files"].as_array().unwrap().len(), 5);
+            assert!(!output.join("__pycache__").exists());
             assert_eq!(
                 applied["artifact"]["bundle_sha256"],
                 applied["report"]["output_sha256"]
             );
             assert_eq!(fs::read(output.join(neighbor_name)).unwrap(), neighbor);
-            for name in ["config.json", index_name] {
+            for name in ["config.json", index_name, "tokenizer-compat/vocab.json"] {
                 assert_eq!(
                     fs::read(output.join(name)).unwrap(),
                     fs::read(path.join(name)).unwrap()

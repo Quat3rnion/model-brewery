@@ -73,33 +73,72 @@ pub fn verify_limit(value: Option<&str>) -> Result<u64> {
     Ok(limit)
 }
 
-const SUBFOLDER: &str = "weight source has the subfolder `";
+/// The most files that a directory source holds.
+pub const MAX_MEMBERS: usize = 4096;
+/// The most path components of a member name. The engine reads output
+/// directories to the same depth.
+pub const MEMBER_DEPTH: usize = 16;
 
-/// Whether a top-level directory of a source is ignored: a hidden one, such as
-/// the `.cache` of a Hub client. A visible one holds model files that an edited
-/// copy would lose, so it is refused by name.
-pub(crate) fn ignored_directory(name: &std::ffi::OsStr) -> Result<bool> {
-    ensure!(
-        name.as_bytes().starts_with(b"."),
-        "{}",
-        subfolder_refusal(&name.to_string_lossy())
-    );
-    Ok(true)
+/// Whether a directory of a source holds no members: compiled Python files at
+/// each level, and hidden directories, such as the `.cache` of a Hub client, at
+/// the top level.
+pub(crate) fn ignored_directory(name: &str, top: bool) -> bool {
+    name == "__pycache__" || top && name.starts_with('.')
 }
 
-fn subfolder_refusal(name: &str) -> String {
-    format!("{SUBFOLDER}{name}`; only hidden subfolders are supported")
+/// The files below `root`, with their names relative to it. Each directory is
+/// opened without following a link, and links and special files are refused.
+/// A directory without files gives no member.
+fn tree_members(root: &Path) -> Result<Vec<(String, fs::Metadata)>> {
+    let mut members = Vec::new();
+    let mut pending = vec![String::new()];
+    let mut entries = 0usize;
+    while let Some(prefix) = pending.pop() {
+        let directory = if prefix.is_empty() {
+            open_without_links(root, libc::O_DIRECTORY)?
+        } else {
+            open_without_links(&root.join(&prefix), libc::O_DIRECTORY)?
+        };
+        for child in fs::read_dir(format!("/proc/self/fd/{}", directory.as_raw_fd()))? {
+            let child = child?;
+            entries += 1;
+            ensure!(entries <= 4 * MAX_MEMBERS, "too many HF bundle entries");
+            let meta = fs::symlink_metadata(child.path())?;
+            let component = child
+                .file_name()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("invalid HF member name"))?;
+            if meta.is_dir() && ignored_directory(&component, prefix.is_empty()) {
+                continue;
+            }
+            let name = if prefix.is_empty() {
+                component
+            } else {
+                format!("{prefix}/{component}")
+            };
+            relative(&name)?;
+            let depth = name.split('/').count();
+            ensure!(
+                depth < MEMBER_DEPTH || depth == MEMBER_DEPTH && !meta.is_dir(),
+                "HF source folders are too deep"
+            );
+            if meta.is_dir() {
+                pending.push(name);
+                continue;
+            }
+            ensure!(members.len() < MAX_MEMBERS, "too many HF bundle members");
+            ensure!(
+                meta.is_file() && meta.nlink() == 1,
+                "HF requires regular files without links"
+            );
+            members.push((name, meta));
+        }
+    }
+    Ok(members)
 }
 
-/// The refusal again, when `detail` is or wraps one. A job can show this text:
-/// it names only the folder.
-pub fn subfolder_error(detail: &str) -> Option<String> {
-    let name = detail.split_once(SUBFOLDER)?.1.split_once('`')?.0;
-    crate::valid_basename(name).then(|| subfolder_refusal(name))
-}
-
-/// The members of a source. A directory gives each of its top-level files.
-/// Hidden subdirectories are never followed or read.
+/// The members of a source: each file below a directory, sorted by name. An
+/// ignored directory is never followed or read.
 pub fn inventory(path: &Path, kind: &str) -> Result<Vec<(String, fs::Metadata)>> {
     absolute(path)?;
     ensure!(
@@ -112,24 +151,7 @@ pub fn inventory(path: &Path, kind: &str) -> Result<Vec<(String, fs::Metadata)>>
             path.is_dir(),
             "HF weight source must be an indexed directory"
         );
-        for child in fs::read_dir(path)? {
-            let child = child?;
-            let meta = fs::symlink_metadata(child.path())?;
-            if meta.is_dir() && ignored_directory(&child.file_name())? {
-                continue;
-            }
-            ensure!(members.len() < 4096, "too many HF bundle members");
-            let name = child
-                .file_name()
-                .into_string()
-                .map_err(|_| anyhow::anyhow!("invalid HF member name"))?;
-            relative(&name)?;
-            ensure!(
-                meta.is_file() && meta.nlink() == 1,
-                "HF requires flat regular files without links"
-            );
-            members.push((name, meta));
-        }
+        members = tree_members(path)?;
         ensure!(
             members.iter().any(|(name, _)| name == INDEX)
                 && members
@@ -351,12 +373,18 @@ pub fn open_regular(path: &Path) -> Result<fs::File> {
 // Indexed scratch trees can share immutable shard inodes. Still disallow
 // symlinks in every path component and refuse non-regular files.
 pub fn open_regular_linked(path: &Path) -> Result<fs::File> {
+    let file = open_without_links(path, libc::O_NONBLOCK)?;
+    ensure!(file.metadata()?.is_file(), "expected a regular file");
+    Ok(file)
+}
+
+fn open_without_links(path: &Path, flags: i32) -> Result<fs::File> {
     absolute(path)?;
     let root = fs::File::open("/")?;
     let name = CString::new(path.strip_prefix("/")?.as_os_str().as_bytes())?;
     // RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS, including mutable ancestors.
     let how = [
-        (libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC) as u64,
+        (libc::O_RDONLY | libc::O_CLOEXEC | flags) as u64,
         0,
         0x08 | 0x04,
     ];
@@ -372,9 +400,7 @@ pub fn open_regular_linked(path: &Path) -> Result<fs::File> {
     if fd < 0 {
         return Err(std::io::Error::last_os_error().into());
     }
-    let file = unsafe { fs::File::from_raw_fd(fd as i32) };
-    ensure!(file.metadata()?.is_file(), "expected a regular file");
-    Ok(file)
+    Ok(unsafe { fs::File::from_raw_fd(fd as i32) })
 }
 
 fn measure(fd: &fs::File) -> Result<String> {
