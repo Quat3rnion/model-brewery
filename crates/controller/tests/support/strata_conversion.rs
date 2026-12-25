@@ -5,7 +5,8 @@ fn strata_app(capable: bool) -> Fixture {
     fs::write(
         app.path("dispatch.json"),
         json!({"hosts":{
-            "alpha":{"local":true,"capabilities":{"strata_writer":capable}},
+            "alpha":{"local":true,"capabilities":{"strata_writer":capable,
+                "inspect":true,"plan":true,"convert":true,"verify":true}},
             "beta":{"local":true,"capabilities":{"strata_writer":capable}}
         }})
             .to_string(),
@@ -123,6 +124,8 @@ fn strata_conversion_runs_the_balanced_workflow_and_registers_its_artifact() {
         ("bad-strata-path", "convert"),
         ("no-fit-inspect", "inspect"),
         ("no-fit-plan", "plan"),
+        ("changed-writer-plan", "plan"),
+        ("changed-writer-convert", "convert"),
     ] {
         app.touch(marker);
         let other = app.register("alpha", "hf", "/models/qwen4-bf16-{marker}");
@@ -154,4 +157,27 @@ fn strata_conversion_has_no_runtime_quality_gate() {
         reason.contains("STRATA"),
         "a STRATA submission must carry the no-quality-gate reason, not a GGUF one: {queued}"
     );
+}
+
+#[test]
+fn a_source_that_changes_between_stages_fails_the_conversion() {
+    let app = strata_app(true);
+    for (format, stages) in [("strata", &["plan", "convert", "verify"][..]), ("hgn", &["plan", "convert"][..])] {
+        for stage in stages {
+            let marker = format!("changed-source-{stage}");
+            app.touch(&marker);
+            let source = app.register("alpha", "hf", &format!("/models/{format}-{stage}"));
+            let request = if format == "strata" {
+                json!({"format":"strata","input_ids":[source],"host":"alpha",
+                    "options":{"tier":"balanced"}})
+            } else {
+                json!({"input_ids":[source],"host":"alpha","options":{}})
+            };
+            let queued = app.json("POST", "/api/conversions", Some(request), 201);
+            let failed = await_strata(&app, &queued);
+            assert_eq!(failed["state"], "failed", "{format} {stage}: {failed}");
+            assert_eq!(failed["stage"], *stage, "{format}");
+            app.remove(&marker);
+        }
+    }
 }

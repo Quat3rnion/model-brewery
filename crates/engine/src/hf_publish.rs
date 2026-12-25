@@ -1,8 +1,10 @@
 //! Stage a pinned artifact, commit to a fixed Hub origin, then check that commit.
 use crate::{
     Job,
+    gguf_conversion::Tool,
     hf_download::{committed_paths, metadata_client, page},
     progress::Progress,
+    supervise,
 };
 use anyhow::{Context, Result, ensure};
 use brewery_worker::{
@@ -23,7 +25,9 @@ use std::{
     io::Read,
     os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::Path,
-    process::{Command, Stdio},
+    process::Command,
+    thread,
+    time::Duration,
 };
 
 struct LocalFile {
@@ -194,6 +198,75 @@ fn check_gguf_set(root: &Path, names: &[String]) -> Result<BTreeSet<String>> {
     Ok(tensors)
 }
 
+fn content(root: &Path, names: &[String]) -> Result<crate::gguf::Content> {
+    let mut content = crate::gguf::Content::default();
+    for name in names {
+        content.add(open_regular_linked(&root.join(name))?)?;
+    }
+    Ok(content)
+}
+
+fn destination(
+    client: &ureq::Agent,
+    endpoint: &str,
+    repo: &str,
+    token: &str,
+) -> Result<Destination> {
+    let (info, _): (Destination, _) = page(
+        client,
+        &format!("{endpoint}/api/models/{repo}/revision/main?expand=sha"),
+        Some(token),
+    )
+    .context("cannot access the destination repository with the configured token")?;
+    ensure!(
+        info.id.eq_ignore_ascii_case(repo) && is_commit(&info.sha),
+        "invalid destination repository"
+    );
+    Ok(info)
+}
+
+/// The configured Python must import the upload client before anything is staged.
+fn probe_client(cfg: &PublishConfig, home: &Path) -> Result<()> {
+    let modules = if cfg.fixture_port.is_some() {
+        "import huggingface_hub, huggingface_hub.errors"
+    } else {
+        "import huggingface_hub, huggingface_hub.errors, hf_xet"
+    };
+    let mut command = Command::new(&cfg.python);
+    command
+        .env_clear()
+        .env("HOME", home)
+        .current_dir(home)
+        .args(["-I", "-B", "-c", modules]);
+    let done = supervise::capture(
+        &mut command,
+        None,
+        home,
+        supervise::Limits::new(supervise::HOUR / 4),
+    )
+    .context("cannot start configured Hub upload client")?;
+    ensure!(
+        done.status.success(),
+        "{}",
+        client_failure(Some(IMPORT_FAILED))
+    );
+    Ok(())
+}
+
+// The closed exit codes of hf_publish_client.py.
+const IMPORT_FAILED: i32 = 3;
+
+fn client_failure(code: Option<i32>) -> &'static str {
+    match code {
+        Some(IMPORT_FAILED) => {
+            "the configured Python cannot import huggingface_hub and hf_xet"
+        }
+        Some(4) => "the Hub refused the upload; check the token and its write access",
+        Some(5) => "the destination branch changed during the upload; submit the job again",
+        _ => "Hub upload did not confirm a commit; inspect the destination before retrying",
+    }
+}
+
 fn card(spec: &PublishSpec, kind: &str) -> String {
     let library = if kind == "gguf" {
         "gguf"
@@ -229,25 +302,44 @@ fn split(
     size: u64,
     reserve: u64,
 ) -> Result<Vec<String>> {
+    let dir = output.parent().context("invalid GGUF split stage")?;
     let exe = cfg
         .gguf_split
         .as_ref()
         .context("configure llama-gguf-split for GGUF files above 48 GB")?;
-    let dir = output.parent().context("invalid GGUF split stage")?;
+    let expected = cfg
+        .gguf_split_sha256
+        .as_deref()
+        .context("configure gguf_split_sha256 to pin llama-gguf-split")?;
+    // The stage directory is inside the private publication directory.
+    let tool = Tool::stage_digest(
+        dir.parent().context("invalid publication stage")?,
+        Tool::from_path(exe.clone())?,
+        expected,
+        "gguf-split",
+        "GGUF splitter",
+    )?;
     ensure!(
         available(dir)?.saturating_sub(reserve) >= size.saturating_add(8 << 20),
         "not enough disk space to split GGUF"
     );
-    let status = Command::new(exe)
+    let mut command = Command::new(tool.path());
+    command
         .env_clear()
         .args(["--split", "--split-max-size", "45G"])
         .arg(original)
-        .arg(output)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?;
-    ensure!(status.success(), "llama-gguf-split failed");
+        .arg(output);
+    let done = supervise::capture(
+        &mut command,
+        None,
+        dir.parent().context("invalid publication stage")?,
+        supervise::Limits::new(24 * supervise::HOUR),
+    )?;
+    ensure!(
+        done.status.success(),
+        "llama-gguf-split failed: {}",
+        done.tail(4)
+    );
     let names = tree(dir, false)?;
     let prefix = output
         .file_name()
@@ -282,6 +374,20 @@ pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
         .context("Hugging Face credential slot is busy")?;
     let threshold = cfg.fixture_split_bytes.unwrap_or(SPLIT_THRESHOLD);
     let home = tempfile::tempdir_in(cwd)?;
+    // The cheap checks come first: hashing a large tree takes hours.
+    let endpoint = cfg.endpoint();
+    ensure!(
+        unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } == 0,
+        "cannot protect Hub credential process"
+    );
+    let token = slot
+        .read(256)
+        .context("Hugging Face credential storage unavailable")?
+        .filter(|token| brewery_worker::hf_download::valid_token(token))
+        .context("configure the worker Hugging Face token in Settings")?;
+    probe_client(&cfg, home.path())?;
+    let client = metadata_client();
+    destination(&client, &endpoint, &spec.repo_id, &token)?;
     let stage = home.path().join("upload");
     let pinned = home.path().join("pinned");
     fs::create_dir(&pinned)?;
@@ -366,6 +472,17 @@ pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
             Some(check_gguf_set(&stage, &names)?) == original_tensors,
             "GGUF split tensor inventory differs from the original"
         );
+        // Names alone do not prove that the splitter kept the pinned source.
+        let before = content(&pinned, std::slice::from_ref(&source[0].path))?;
+        let after = content(&stage, &names)?;
+        ensure!(
+            before.tensors == after.tensors,
+            "GGUF split tensor type, shape or payload differs from the original"
+        );
+        ensure!(
+            before.metadata == after.metadata,
+            "GGUF split metadata differs from the original"
+        );
         fs::remove_dir_all(&pinned)?;
         expected.clear();
         for name in names {
@@ -397,27 +514,9 @@ pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
         );
     }
     phase.finish();
-    let endpoint = cfg.endpoint();
-    ensure!(
-        unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } == 0,
-        "cannot protect Hub credential process"
-    );
-    let token = slot
-        .read(256)
-        .context("Hugging Face credential storage unavailable")?
-        .filter(|token| brewery_worker::hf_download::valid_token(token))
-        .context("configure the worker Hugging Face token in Settings")?;
-    let client = metadata_client();
     let upload = pg.start("hf_publish_upload", "items", None);
-    let (info, _): (Destination, _) = page(
-        &client,
-        &format!("{endpoint}/api/models/{}/revision/main?expand=sha", spec.repo_id),
-        Some(&token),
-    )?;
-    ensure!(
-        info.id.eq_ignore_ascii_case(&spec.repo_id) && is_commit(&info.sha),
-        "invalid destination repository"
-    );
+    // Again after staging: the branch head is the parent of the commit.
+    let info = destination(&client, &endpoint, &spec.repo_id, &token)?;
     let mut command = Command::new(&cfg.python);
     command
         .env_clear()
@@ -431,31 +530,33 @@ pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
         .env("TMPDIR", home.path())
         .current_dir(&stage)
         .args(["-I", "-B", "-c", include_str!("hf_publish_client.py")])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+;
     if cfg.fixture_port.is_some() {
         command.env("HF_HUB_DISABLE_XET", "1");
     }
-    let mut child = command
-        .spawn()
-        .context("cannot start configured Hub upload client")?;
     let request = json!({"repo":spec.repo_id,"endpoint":endpoint,"parent":info.sha,
         "token":token, "files":expected.keys().collect::<Vec<_>>()});
-    let sent = serde_json::to_writer(child.stdin.take().expect("piped client input"), &request);
-    // A bounded fixed commit line is the only accepted client output.
-    let mut buf = Vec::new();
-    let received = child
-        .stdout
-        .take()
-        .expect("piped client output")
-        .take(128)
-        .read_to_end(&mut buf);
-    let status = child.wait()?;
-    ensure!(
-        sent.is_ok() && received.is_ok() && status.success(),
-        "Hub upload did not confirm a commit; inspect the destination before retrying"
+    // A bounded fixed commit line is the only accepted client output. Its
+    // messages can name the token, so they are discarded.
+    let done = supervise::capture(
+        &mut command,
+        Some(serde_json::to_vec(&request)?),
+        home.path(),
+        supervise::Limits {
+            log: 4096,
+            stderr: supervise::Stderr::Discard,
+            ..supervise::Limits::new(7 * 24 * supervise::HOUR)
+        },
     );
+    let done = done.context(
+        "Hub upload did not confirm a commit; inspect the destination before retrying",
+    )?;
+    ensure!(
+        done.status.success(),
+        "{}",
+        client_failure(done.status.code())
+    );
+    let buf = done.stdout;
     let commit = std::str::from_utf8(&buf)
         .unwrap_or("")
         .trim_end_matches('\n');
@@ -465,14 +566,17 @@ pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
     );
     upload.finish();
     let mut verify = pg.start("hf_publish_verify", "files", Some(expected.len() as u64));
-    let remote = committed_paths(
-        &client,
-        &endpoint,
-        &spec.repo_id,
-        commit,
-        &token,
-        &expected.keys().map(String::as_str).collect::<Vec<_>>(),
-    )?;
+    let paths = expected.keys().map(String::as_str).collect::<Vec<_>>();
+    // The commit exists. One failed read-only request must not report failure.
+    let mut wait = Duration::from_secs(1);
+    let remote = loop {
+        match committed_paths(&client, &endpoint, &spec.repo_id, commit, &token, &paths) {
+            Ok(remote) => break remote,
+            Err(error) if wait > Duration::from_secs(4) => return Err(error),
+            Err(_) => thread::sleep(wait),
+        }
+        wait *= 2;
+    };
     let mut files = Vec::with_capacity(expected.len());
     for (name, file) in expected {
         let remote = remote

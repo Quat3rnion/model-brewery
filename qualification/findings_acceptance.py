@@ -12,6 +12,7 @@ import time
 from circuit_acceptance import MANIFEST_SHA
 from weight_space_acceptance import ARB, BASE, PINS, REPO, SAFE, TENSOR, W0_LIBS, require, save, setup, sha
 from weight_space_pruning_acceptance import Agent
+from acceptance_common import check_manifest, new_evidence, stop
 
 CLIENT = "X10 CPU acceptance"
 PIN = ARB / "pins/lanternfish-x3-fa0e8c5"
@@ -115,8 +116,8 @@ def main():
     args = parser.parse_args()
     require(sha(SAFE) == PINS[SAFE] and sha(BASE) == PINS[BASE], "model pin mismatch")
     require(sha(PIN / "SHA256SUMS") == MANIFEST_SHA and sha(RUNNER) == RUNNER_SHA, "runtime pin mismatch")
-    subprocess.run(["sha256sum", "--quiet", "-c", ARB / "pins/lanternfish-0ea30b3.libs.sha256"], check=True)
-    args.evidence.mkdir(parents=True, exist_ok=True)
+    check_manifest(ARB / "pins/lanternfish-0ea30b3.libs.sha256")
+    new_evidence(args.evidence)
     prior = json.loads((args.x5_evidence / "job.json").read_text())
     start = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="stack-", dir=SCRATCH) as tmp:
@@ -163,8 +164,7 @@ def main():
                             (args.evidence / f"{path.parent.name}-{path.name}").write_bytes(source.read(16384))
                 raise
             finally:
-                controller.terminate()
-                controller.wait(timeout=20)
+                stop(controller, 20)
 
 
 if __name__ == "__main__":

@@ -89,6 +89,17 @@ fn heretic_accepts_the_tree_pin_of_a_local_indexed_hf_parent() {
             bytes: snapshot.join(name).metadata().unwrap().len(),
             sha256: sha(&fs::read(snapshot.join(name)).unwrap()),
         });
+    // The local editor lane: hold each job until the test writes its result.
+    fs::write(
+        root.join("editor-DISPATCH"),
+        r#"#!/bin/sh
+case "$1" in
+  status) cat "${0%/*}/$3.result" 2>/dev/null || printf '%s\n' '{"state":"running","progress":"mock"}' ;;
+  *) cat >/dev/null; printf '%s\n' '{"state":"running","progress":"mock"}' ;;
+esac
+"#,
+    )
+    .unwrap();
     let runtime = root.join("runtime");
     fs::create_dir_all(runtime.join("venv/bin")).unwrap();
     fs::create_dir(runtime.join("runs")).unwrap();
@@ -130,6 +141,47 @@ fn heretic_accepts_the_tree_pin_of_a_local_indexed_hf_parent() {
         })),
     );
     assert_eq!(status, 202, "{reply}");
+
+    // The import of this export is rejected. Its run directory must still go.
+    let run = runtime.join("runs/brewery-abc123");
+    fs::create_dir(&run).unwrap();
+    fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).unwrap();
+    let pin = brewery_worker::tree_digest(&files);
+    let journal = json!({
+        "kind":"heretic", "schema":"brewery.heretic-journal.v1", "base_sha256":pin,
+        "base_hf_commit":null,
+        "invocation":{"profile":"indexed-fixture","trials":1,"trial_index":0,"seed":0},
+        "export_sha256":pin, "seed":0, "trial_index":0, "source_config":"",
+        "source_format":"indexed_hf", "effective_config":"",
+        "runtime":{"heretic":"2.1.0","commit":brewery_worker::heretic::COMMIT,
+            "licence":"AGPL-3.0-or-later","torch":"t","transformers":"t",
+            "transformers_commit":brewery_worker::heretic::TRANSFORMERS_COMMIT,
+            "lock_sha256":pin,"environment_sha256":pin,"launcher_sha256":pin,"bridge_sha256":pin}
+    });
+    let done = json!({"state":"succeeded","progress":"mock done","result":{
+        "kind":"heretic","run_directory":run,"export_sha256":pin,"journal":journal}});
+    fs::write(
+        t.root
+            .path()
+            .join(format!("{}.result", reply["id"].as_str().unwrap())),
+        done.to_string(),
+    )
+    .unwrap();
+    for _ in 0..200 {
+        if !run.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let state = t.request("/api/state", "", None).1;
+    let job = state["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["id"] == reply["id"])
+        .unwrap();
+    assert_eq!(job["state"], "failed", "{job}");
+    assert!(!run.exists(), "rejected run directory stayed");
 }
 
 #[test]
@@ -375,7 +427,7 @@ elif action == "check":
     };
     let bundle = checks("check-sort")["check_bundle"].clone();
     assert_eq!(bundle["integrity"]["status"], "passed");
-    assert_eq!(bundle["smoke"]["status"], "passed");
+    assert_eq!(bundle["smoke"]["status"], "measured");
     assert_eq!(bundle["program_correctness"]["status"], "passed");
     assert_eq!(bundle["program_cases"], 340);
     assert_eq!(bundle["behavior"]["status"], "not_run");
@@ -760,7 +812,8 @@ for name in schema["metrics"]["items"]["properties"]["name"]["enum"]:
                         better="neither" if "_locality_" in name else "lower" if numeric else "higher"))
 result=dict(schema="brewery.scratch-behavior.v1",qualification="not release-qualified",
     fixture_sha256={k:v["const"] for k,v in schema["fixture_sha256"]["properties"].items()},
-    runner_sha256="c"*64,metrics=metrics,parent_generation="Before",child_generation="After")
+    runner_sha256="c"*64,metrics=metrics,parent_generation="Before",child_generation="After",
+    script_sha256="d"*64,interpreter_sha256="e"*64)
 if (root/"with-token-loss").exists():
     import math
     result["token_loss"] = [
@@ -818,6 +871,7 @@ print(json.dumps(dict(state="succeeded",progress="done",result=result)))' "$BREW
     fi
     echo "$body" | grep -q '"kind":"scratch_gguf"'
     printf GGUFmock > "$dir/converted.gguf"
+    if [ -f "${0%/*}/large-conversion" ]; then truncate -s 512M "$dir/converted.gguf"; fi
     rev=$(printf '%s' "$body" | python3 -c 'import json,sys; print(json.load(sys.stdin)["inputs"][0]["path"])')
     printf '%s\n' "$(sha256sum "$rev" | cut -d' ' -f1)" > "$dir/input.sha"
     basename "$(dirname "$rev")" > "$dir/input.id"
@@ -831,7 +885,7 @@ print(json.dumps(dict(state="succeeded",progress="done",result=result)))' "$BREW
     if [ -f "${0%/*}/bad-conversion-pin" ]; then
         printf '%064d\n' 0 > "$dir/input.sha"
     fi
-    printf '{"state":"succeeded","progress":"done","result":{"kind":"convert","gguf_type":"BF16","file_verification":{"status":"passed"},"artifact":{"kind":"gguf","path":"%s","sha256":"%s","bytes":8},"inputs":[{"sha256":"%s","id":"%s"}],"backend_receipt":{"executable_sha256":"%s","hf_exporter_sha256":"%s"}}}\n' "$dir/converted.gguf" "$hash" "$(cat "$dir/input.sha")" "$(cat "$dir/input.id")" "$tool" "$tool"
+    printf '{"state":"succeeded","progress":"done","result":{"kind":"convert","gguf_type":"BF16","file_verification":{"status":"passed"},"artifact":{"kind":"gguf","path":"%s","sha256":"%s","bytes":%s},"inputs":[{"sha256":"%s","id":"%s"}],"backend_receipt":{"executable_sha256":"%s","hf_exporter_sha256":"%s"}}}\n' "$dir/converted.gguf" "$hash" "$(stat -c %s "$dir/converted.gguf")" "$(cat "$dir/input.sha")" "$(cat "$dir/input.id")" "$tool" "$tool"
     ;;
   *) exit 1 ;;
 esac
@@ -1179,8 +1233,9 @@ fn private_gguf_is_bound_to_scratch_and_removed_on_discard() {
         panic!("check bundle")
     };
     assert_eq!(bundle["integrity"]["status"], "passed");
-    assert_eq!(bundle["smoke"]["status"], "passed");
-    assert_eq!(bundle["behavior"]["status"], "passed");
+    // A report without an operator limit is a measurement, not a pass.
+    assert_eq!(bundle["smoke"]["status"], "measured");
+    assert_eq!(bundle["behavior"]["status"], "measured");
     assert_eq!(bundle["measured_report"]["runner_sha256"], "c".repeat(64));
     assert_eq!(
         bundle["measured_report"]["revision_gguf_sha256"],
@@ -1314,6 +1369,91 @@ fn private_gguf_is_bound_to_scratch_and_removed_on_discard() {
         sleep(Duration::from_millis(25));
     }
     assert_eq!(t.request(&checks, "", None), (200, bundle));
+
+    // A replay that fails leaves no scratch child of its own.
+    fs::remove_file(t.root.path().join("reject-check-receipt")).unwrap();
+    let finish = |job: &Value| {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let (_, job) = t.request(&format!("/api/jobs/{}", job["id"].as_str().unwrap()), "", None);
+            if !matches!(job["state"].as_str(), Some("queued" | "running")) {
+                assert_eq!(job["state"], "succeeded", "{job}");
+                return;
+            }
+            assert!(Instant::now() < until, "{job}");
+            sleep(Duration::from_millis(25));
+        }
+    };
+    let converted = |revision: &Value| {
+        let (status, job) = t.request(
+            &format!("/api/scratch/{}/gguf", revision["id"].as_str().unwrap()),
+            "",
+            Some(json!({"sha256":revision["sha256"],"assets_id":assets["id"]})),
+        );
+        assert_eq!(status, 202, "{job}");
+        finish(&job);
+    };
+    let (status, child) = t.request(
+        &format!("{path}/edits"),
+        "",
+        Some(json!({"operations":[{"op":"add","tensor":"w","origin":[0,1],"shape":[1,1],"values":[6.]}]})),
+    );
+    assert_eq!(status, 201, "{child}");
+    converted(&child);
+    let (status, check) = t.request(
+        &format!("/api/scratch/{}/checks", child["id"].as_str().unwrap()),
+        "",
+        Some(json!({"sha256":child["sha256"]})),
+    );
+    assert_eq!(status, 202, "{check}");
+    finish(&check);
+    let (201, root) = t.request(
+        "/api/findings",
+        "Idempotency-Key: replay-root\r\n",
+        Some(json!({"hypothesis":"The edit repeats.","client_id":"mock REST",
+            "model_id":id,"model_sha256":scratch["sha256"]})),
+    ) else {
+        panic!("finding creation")
+    };
+    let (status, measured) = t.request(
+        &format!("/api/findings/{}/evidence", root["id"].as_str().unwrap()),
+        "Idempotency-Key: replay-evidence\r\n",
+        Some(json!({"client_id":"mock REST","evidence":{"kind":"token_loss","a":id,
+            "b":child["id"],"paths":["/total_logprob_gain"]}})),
+    );
+    assert_eq!(status, 201, "{measured}");
+    let (status, target) = t.request(
+        "/api/scratch",
+        "",
+        Some(json!({"parent_id":parent["id"],"parent_sha256":digest})),
+    );
+    assert_eq!(status, 201, "{target}");
+    converted(&target);
+    let revisions = || t.request("/api/scratch", "", None).1;
+    let before = revisions();
+    fs::write(t.root.path().join("reject-check-receipt"), "").unwrap();
+    let (status, replay) = t.request(
+        &format!("/api/findings/{}/replay", measured["id"].as_str().unwrap()),
+        "Idempotency-Key: replay-fails\r\n",
+        Some(json!({"client_id":"mock REST","model_id":target["id"],"model_sha256":target["sha256"]})),
+    );
+    assert_eq!(status, 202, "{replay}");
+    let until = Instant::now() + Duration::from_secs(20);
+    let failed = loop {
+        let (_, finding) = t.request(&format!("/api/findings/{}", replay["id"].as_str().unwrap()), "", None);
+        if finding["state"] != "running" {
+            break finding;
+        }
+        assert!(Instant::now() < until, "{finding}");
+        sleep(Duration::from_millis(25));
+    };
+    assert_eq!(failed["state"], "failed", "{failed}");
+    assert!(failed["error"].as_str().unwrap().contains("Discarded replay scratch"), "{failed}");
+    assert_eq!(revisions(), before);
+    for revision in [&target, &child] {
+        let route = format!("/api/scratch/{}/discard", revision["id"].as_str().unwrap());
+        assert_eq!(t.request(&route, "", Some(json!({}))).0, 200);
+    }
     assert_eq!(
         t.request(&format!("{path}/discard"), "", Some(json!({}))).0,
         200
@@ -2144,4 +2284,388 @@ fn scratch_edits_keep_parents_and_require_separate_publish_approval() {
     );
     assert_eq!(t.request(path, "", None).1.as_array().unwrap().len(), 2);
     assert_eq!(fs::read(model(child_id)).unwrap(), output);
+}
+
+fn enable_editor(t: &Test) {
+    assert_eq!(
+        t.admin(Some(
+            json!({"action":"set_weight_editor","worker":"existing",
+            "revision":0,"enabled":true})
+        ))
+        .0,
+        200
+    );
+}
+
+fn ok(t: &Test, path: &str, body: Value, status: u16) -> Value {
+    let (actual, value) = t.request(path, "", Some(body));
+    assert_eq!(actual, status, "{path}: {value}");
+    value
+}
+
+/// Copy, edit, check, request and approve: one published two-revision chain.
+fn publish_chain(t: &Test, parent: &Value, hash: &str) -> (Value, Value) {
+    let root = ok(
+        t,
+        "/api/scratch",
+        json!({"parent_id":parent["id"],"parent_sha256":hash}),
+        201,
+    );
+    let child = ok(
+        t,
+        &format!("/api/scratch/{}/edits", root["id"].as_str().unwrap()),
+        json!({"operations":[{"op":"add","tensor":"w","origin":[0,0],"shape":[1,1],"values":[1.]}]}),
+        201,
+    );
+    let path = format!("/api/scratch/{}", child["id"].as_str().unwrap());
+    let checked = ok(
+        t,
+        &format!("{path}/checks"),
+        json!({"sha256":child["sha256"]}),
+        200,
+    );
+    ok(
+        t,
+        &format!("{path}/publish-request"),
+        json!({"sha256":child["sha256"],"acknowledge_bundle":checked["check_bundle"]["id"]}),
+        200,
+    );
+    let approved = ok(
+        t,
+        &format!(
+            "/api/admin/scratch/{}/approve",
+            child["id"].as_str().unwrap()
+        ),
+        json!({"sha256":child["sha256"]}),
+        200,
+    );
+    (root, approved)
+}
+
+#[test]
+fn published_lineage_frees_its_slots_and_the_operator_can_discard_its_files() {
+    let mut t = Test::new();
+    let source = fixture(&t, &[1., 2., 3., 4., 5., 6.]);
+    let hash = sha(&fs::read(&source).unwrap());
+    t.launch();
+    enable_editor(&t);
+    let parent = ok(
+        &t,
+        "/api/models",
+        json!({"host":"existing","kind":"safetensors","path":source}),
+        201,
+    );
+    let chains: Vec<_> = (0..32).map(|_| publish_chain(&t, &parent, &hash)).collect();
+    let create = json!({"parent_id":parent["id"],"parent_sha256":hash});
+    // 64 rows are published lineage; all 64 places stay free.
+    let copies: Vec<_> = (0..64)
+        .map(|_| ok(&t, "/api/scratch", create.clone(), 201))
+        .collect();
+    ok(&t, "/api/scratch", create.clone(), 409);
+
+    let (root, approved) = &chains[0];
+    let id = |row: &Value| row["id"].as_str().unwrap().to_owned();
+    let files = |row: &Value| t.root.path().join("state/scratch").join(id(row));
+    let discard_files = |row: &Value| format!("/api/admin/scratch/{}/discard-files", id(row));
+    // The normal route never removes published lineage.
+    ok(
+        &t,
+        &format!("/api/scratch/{}/discard", id(root)),
+        json!({}),
+        409,
+    );
+    ok(&t, &discard_files(root), json!({"sha256":"0".repeat(64)}), 409);
+    for row in [root, approved] {
+        assert!(files(row).join("model.safetensors").is_file());
+        let gone = ok(&t, &discard_files(row), json!({"sha256":row["sha256"]}), 200);
+        assert_eq!(gone["state"], "discarded");
+        assert!(gone["files_discarded_at_ms"].is_u64());
+        assert!(!files(row).exists());
+        let (status, read) = t.request(&format!("/api/scratch/{}", id(row)), "", None);
+        assert_eq!((status, &read), (200, &gone));
+        assert!(
+            t.request("/api/scratch", "", None)
+                .1
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|listed| listed["id"] == row["id"])
+        );
+    }
+    let (_, record) = t.request(&format!("/api/scratch/{}", id(approved)), "", None);
+    assert_eq!(record["library_model_id"], approved["library_model_id"]);
+    assert_eq!(record["provenance"]["parent_id"], root["id"]);
+    // Removed files free no extra place, and the record is not a source.
+    ok(&t, "/api/scratch", create, 409);
+    ok(
+        &t,
+        &format!("/api/scratch/{}/discard", id(&copies[0])),
+        json!({}),
+        200,
+    );
+    ok(
+        &t,
+        &format!("/api/scratch/{}/edits", id(approved)),
+        json!({"operations":[{"op":"add","tensor":"w","origin":[0,0],"shape":[1,1],"values":[1.]}]}),
+        404,
+    );
+}
+
+#[test]
+fn published_lineage_files_stay_while_a_job_reads_them() {
+    let mut t = Test::new();
+    let source = fixture(&t, &[1., 2., 3., 4., 5., 6.]);
+    let hash = sha(&fs::read(&source).unwrap());
+    t.launch();
+    enable_editor(&t);
+    let model = |kind, path: &std::path::Path| {
+        ok(
+            &t,
+            "/api/models",
+            json!({"host":"existing","kind":kind,"path":path}),
+            201,
+        )
+    };
+    let parent = model("safetensors", &source);
+    let assets = model("assets", source.parent().unwrap());
+    let (root, _) = publish_chain(&t, &parent, &hash);
+    let id = root["id"].as_str().unwrap();
+    // The stub editor cannot answer, so the conversion stays active.
+    ok(
+        &t,
+        &format!("/api/scratch/{id}/gguf"),
+        json!({"sha256":root["sha256"],"assets_id":assets["id"]}),
+        202,
+    );
+    ok(
+        &t,
+        &format!("/api/admin/scratch/{id}/discard-files"),
+        json!({"sha256":root["sha256"]}),
+        409,
+    );
+    assert!(
+        t.root
+            .path()
+            .join("state/scratch")
+            .join(id)
+            .join("model.safetensors")
+            .is_file()
+    );
+}
+
+#[test]
+fn queued_jobs_reserve_the_revision_limit() {
+    let mut t = Test::new();
+    let source = fixture(&t, &[1., 2., 3., 4., 5., 6.]);
+    let hash = sha(&fs::read(&source).unwrap());
+    let root = t.root.path();
+    let runtime = root.join("runtime");
+    fs::create_dir_all(runtime.join("venv/bin")).unwrap();
+    fs::create_dir(runtime.join("runs")).unwrap();
+    for name in ["identity.json", "run.py", "venv/bin/heretic"] {
+        fs::write(runtime.join(name), "").unwrap();
+    }
+    let config = root.join("scratch-worker.json");
+    let mut worker: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    worker["admission"] = json!(root.join("dispatch"));
+    worker["engine_env"] = json!({"BREWERY_HERETIC_RUNTIME":runtime,"BREWERY_ALLOW_GPU_LOAD":"1"});
+    fs::write(config, worker.to_string()).unwrap();
+    t.launch();
+    enable_editor(&t);
+    let parent = ok(
+        &t,
+        "/api/models",
+        json!({"host":"existing","kind":"safetensors","path":source}),
+        201,
+    );
+    let create = json!({"parent_id":parent["id"],"parent_sha256":hash});
+    for _ in 0..63 {
+        ok(&t, "/api/scratch", create.clone(), 201);
+    }
+    let run = |seed: u8| {
+        json!({"parent_id":parent["id"],"base_sha256":hash,
+               "profile":"noslop","trials":2,"trial_index":0,"seed":seed})
+    };
+    ok(&t, "/api/scratch/heretic", run(1), 202);
+    let refused = ok(&t, "/api/scratch/heretic", run(2), 409);
+    assert!(refused.to_string().contains("limit"), "{refused}");
+    ok(&t, "/api/scratch", create, 409);
+}
+
+#[test]
+fn operator_thresholds_judge_checks_and_a_failure_needs_approval_acknowledgement() {
+    let mut t = Test::new();
+    let source = fixture(&t, &[1., 2., 3., 4., 5., 6.]);
+    let digest = sha(&fs::read(&source).unwrap());
+    mock_scratch_worker(&t);
+    t.launch();
+    enable_editor(&t);
+    let model = |kind, path: &std::path::Path| {
+        ok(
+            &t,
+            "/api/models",
+            json!({"host":"existing","kind":kind,"path":path}),
+            201,
+        )
+    };
+    let parent = model("safetensors", &source);
+    let assets = model("assets", source.parent().unwrap());
+    let scratch = ok(
+        &t,
+        "/api/scratch",
+        json!({"parent_id":parent["id"],"parent_sha256":digest}),
+        201,
+    );
+    let path = format!("/api/scratch/{}", scratch["id"].as_str().unwrap());
+    let settle = |job: Value| {
+        let route = format!("/api/jobs/{}", job["id"].as_str().unwrap());
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (_, job) = t.request(&route, "", None);
+            if !matches!(job["state"].as_str(), Some("queued" | "running")) {
+                assert_eq!(job["state"], "succeeded", "{job}");
+                break;
+            }
+            assert!(Instant::now() < until, "{job}");
+            sleep(Duration::from_millis(25));
+        }
+    };
+    settle(ok(
+        &t,
+        &format!("{path}/gguf"),
+        json!({"sha256":scratch["sha256"],"assets_id":assets["id"]}),
+        202,
+    ));
+    let checks = format!("{path}/checks");
+    let run = |thresholds: Value| json!({"sha256":scratch["sha256"],"thresholds":thresholds});
+    for invalid in [
+        json!({}),
+        json!({"behavior":[{"metric":"perplexity"}]}),
+        json!({"behavior":[{"metric":"unknown","max":1}]}),
+        json!({"behavior":[{"metric":"perplexity","max_increase":-1}]}),
+    ] {
+        ok(&t, &checks, run(invalid), 400);
+    }
+    // The mock measures perplexity 10 on the parent and 11 on the child.
+    settle(ok(
+        &t,
+        &checks,
+        run(json!({
+            "smoke":[{"metric":"perplexity","max":20}],
+            "behavior":[{"metric":"perplexity","max_increase":0.5}]
+        })),
+        202,
+    ));
+    let bundle = t.request(&checks, "", None).1;
+    assert_eq!(bundle["smoke"]["status"], "passed", "{bundle}");
+    assert_eq!(bundle["behavior"]["status"], "failed", "{bundle}");
+    let reason = bundle["behavior"]["reason"].as_str().unwrap();
+    assert!(reason.contains("parent 10") && reason.contains("child 11"), "{reason}");
+    assert_eq!(bundle["thresholds"]["behavior"][0]["max_increase"], 0.5);
+    assert_eq!(bundle["measured_report"]["script_sha256"], "d".repeat(64));
+    let review = json!({"sha256":scratch["sha256"]});
+    let ack = json!({"sha256":scratch["sha256"],"acknowledge_bundle":bundle["id"]});
+    let request = format!("{path}/publish-request");
+    ok(&t, &request, review.clone(), 409);
+    ok(&t, &request, ack.clone(), 200);
+    let approve = format!(
+        "/api/admin/scratch/{}/approve",
+        scratch["id"].as_str().unwrap()
+    );
+    // The acknowledgement of the request does not speak for the operator.
+    ok(&t, &approve, review, 409);
+    assert_eq!(ok(&t, &approve, ack, 200)["state"], "approved");
+}
+
+#[test]
+fn hashing_a_private_gguf_does_not_hold_the_store_lock() {
+    let mut t = Test::new();
+    let source = fixture(&t, &[1., 2., 3., 4., 5., 6.]);
+    let digest = sha(&fs::read(&source).unwrap());
+    mock_scratch_worker(&t);
+    fs::write(t.root.path().join("large-conversion"), "").unwrap();
+    t.launch();
+    enable_editor(&t);
+    let model = |kind, path: &std::path::Path| {
+        ok(
+            &t,
+            "/api/models",
+            json!({"host":"existing","kind":kind,"path":path}),
+            201,
+        )
+    };
+    let parent = model("safetensors", &source);
+    let assets = model("assets", source.parent().unwrap());
+    let scratch = ok(
+        &t,
+        "/api/scratch",
+        json!({"parent_id":parent["id"],"parent_sha256":digest}),
+        201,
+    );
+    let id = scratch["id"].as_str().unwrap();
+    let job = ok(
+        &t,
+        &format!("/api/scratch/{id}/gguf"),
+        json!({"sha256":scratch["sha256"],"assets_id":assets["id"]}),
+        202,
+    );
+    let route = format!("/api/jobs/{}", job["id"].as_str().unwrap());
+    let until = Instant::now() + Duration::from_secs(120);
+    let mut slowest = Duration::ZERO;
+    let job = loop {
+        let start = Instant::now();
+        let (_, job) = t.request(&route, "", None);
+        slowest = slowest.max(start.elapsed());
+        if !matches!(job["state"].as_str(), Some("queued" | "running")) {
+            break job;
+        }
+        assert!(Instant::now() < until, "{job}");
+        sleep(Duration::from_millis(25));
+    };
+    assert_eq!(job["state"], "succeeded", "{job}");
+    // The controller hashes 512 MiB; a read that needs the store must not wait
+    // for it. Hash a sixteenth here, so that the limit follows the machine load.
+    let start = Instant::now();
+    sha(&vec![0_u8; 32 << 20]);
+    let hash = start.elapsed() * 16;
+    assert!(slowest < hash / 2, "read {slowest:?}, hash {hash:?}");
+}
+
+#[test]
+fn startup_removes_only_unowned_scratch_directories() {
+    let mut t = Test::new();
+    let source = fixture(&t, &[1., 2., 3., 4., 5., 6.]);
+    let digest = sha(&fs::read(&source).unwrap());
+    t.launch();
+    enable_editor(&t);
+    let parent = ok(
+        &t,
+        "/api/models",
+        json!({"host":"existing","kind":"safetensors","path":source}),
+        201,
+    );
+    let create = json!({"parent_id":parent["id"],"parent_sha256":digest});
+    let kept = ok(&t, "/api/scratch", create.clone(), 201);
+    let discarded = ok(&t, "/api/scratch", create, 201);
+    let root = t.root.path().join("state/scratch");
+    let dir = |row: &Value| root.join(row["id"].as_str().unwrap());
+    ok(
+        &t,
+        &format!("/api/scratch/{}/discard", discarded["id"].as_str().unwrap()),
+        json!({}),
+        200,
+    );
+    t.stop();
+    // A failed removal, a controller exit before commit, and a foreign folder.
+    let stray = root.join("00000000-0000-4000-8000-000000000001");
+    let foreign = root.join("operator-notes");
+    for path in [dir(&discarded), stray.clone(), foreign.clone()] {
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("model.safetensors"), "leftover").unwrap();
+    }
+    t.launch();
+    assert!(!stray.exists());
+    assert!(!dir(&discarded).exists());
+    assert!(dir(&kept).join("model.safetensors").is_file());
+    assert!(foreign.exists());
 }

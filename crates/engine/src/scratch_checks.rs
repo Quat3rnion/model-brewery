@@ -1,5 +1,6 @@
 use crate::{
-    Job, child_budget, child_threads, gguf_conversion::Tool, integrity, native_json_admitted,
+    Job, child_budget, child_threads, gguf_conversion::Tool, integrity,
+    native_json_admitted,
     progress::Progress, w0_libraries,
 };
 use anyhow::{Context, Result, ensure};
@@ -54,6 +55,21 @@ fn run_with_libraries(
         script.is_file() && cache.is_dir(),
         "invalid scratch checks script or cache"
     );
+    // The report is only as good as the code that computed it, so name that code.
+    let mut scripts = vec![("script_sha256", script.clone())];
+    if options.registered_marker.is_some() {
+        scripts.push((
+            "registered_script_sha256",
+            script.with_file_name("registered_evaluation.py"),
+        ));
+    }
+    let scripts = scripts
+        .into_iter()
+        .map(|(key, path)| {
+            let (digest, stamp) = integrity::file_digest(&path, "script".into())?;
+            Ok((key, path, digest.sha256, stamp))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let private = tempfile::Builder::new()
         .prefix(".scratch-checks-")
         .permissions(fs::Permissions::from_mode(0o700))
@@ -149,7 +165,7 @@ fn run_with_libraries(
         cmd.arg(flag).arg(&input.path);
     }
     ids.iter().try_for_each(integrity::Identity::check)?;
-    let (report, _) = native_json_admitted(
+    let (mut report, receipt) = native_json_admitted(
         &mut cmd,
         &cwd.join("scratch-checks.log"),
         None,
@@ -162,5 +178,10 @@ fn run_with_libraries(
         &runner.sha,
         &options,
     )?;
+    for (key, path, sha256, stamp) in scripts {
+        stamp.check(&path)?;
+        report[key] = sha256.into();
+    }
+    report["interpreter_sha256"] = receipt["executable_sha256"].clone();
     Ok(report)
 }

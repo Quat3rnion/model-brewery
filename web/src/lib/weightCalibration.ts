@@ -18,7 +18,7 @@ export async function uploadBatch(file: File, send: typeof fetch = fetch): Promi
   if (new TextEncoder().encode(body).length > LIMIT) throw new Error('The upload including its name exceeds 256 KiB.');
   const response = await send('/api/models/weight-calibration', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body });
   const result = await response.json().catch(() => null);
-  if (!response.ok) throw new Error(result?.error === 'this calibration batch is already registered'
+  if (!response.ok) throw new Error(result?.code === 'calibration_registered'
     ? 'This batch is already registered. Select its Library entry instead.'
     : typeof result?.error === 'string' ? result.error : `The controller refused the upload (HTTP ${response.status}).`);
   if (result?.kind !== 'weight-calibration' || result.host !== 'backend-hf' || !result.id || typeof result.id !== 'string')

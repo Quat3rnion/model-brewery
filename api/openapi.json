@@ -3,7 +3,7 @@
   "info": {
     "title": "Model Brewery Controller",
     "version": "0.1.0",
-    "description": "A loopback-only API for the Brewery workbench. Start with getState to discover configured workers, their capabilities, registered inputs, and saved prompts. The controller queues only the workflows described here. To convert a model, use createConversion: one request runs inspect, plan, convert and verify. Use createJob with one conversion kind only for a single diagnostic stage. Neither route qualifies a release. Worker and SSH configuration is operator-owned; there is no API for running shell commands or reading arbitrary files or the private controller data directory. putSettings saves benchmark and evaluation settings for a worker that the operator enrolled; it accepts only approved ports, approved suites and loopback endpoints. applyAdminAction changes controller policy under the same access rules as Settings. Its editor setup action installs a separate editor on an existing SSH worker without changing SSH trust or the original worker. Artifact paths in job results are worker-side references, not download URLs.\n\nSend a single Host header for the actual loopback listen address/port or localhost on that port. If sent, Origin must be the matching http origin and Sec-Fetch-Site must be same-origin or none. Non-browser POST clients must send Content-Type: application/json, including for the bodyless cancel action. Unrecognized API paths or methods return a JSON error with status 404 or 405. The router also handles HEAD for GET paths with no response body, except that HEAD on the event stream returns 405."
+    "description": "A loopback-only API for the Brewery workbench. Start with getState to discover configured workers, their capabilities, registered inputs, and saved prompts. The controller queues only the workflows described here. To convert a model, use createConversion: one request runs inspect, plan, convert and verify. Use createJob with one conversion kind only for a single diagnostic stage. Neither route qualifies a release. Worker and SSH configuration is operator-owned; there is no API for running shell commands or reading arbitrary files or the private controller data directory. putSettings saves benchmark and evaluation settings for a worker that the operator enrolled; it accepts only approved ports, approved suites and loopback endpoints. applyAdminAction changes controller policy under the same access rules as Settings. Its editor setup action installs a separate editor on an existing SSH worker without changing SSH trust or the original worker. Artifact paths in job results are worker-side references, not download URLs.\n\nSend a single Host header for the actual loopback listen address/port or localhost on that port. If sent, Origin must be the matching http origin and Sec-Fetch-Site must be same-origin or none. Non-browser POST clients must send Content-Type: application/json, including for the bodyless cancel action. Unrecognized API paths or methods return a JSON error with status 404 or 405. The router also handles HEAD for GET paths with no response body, except that HEAD on the event stream returns 405. Each JSON error has a stable code. During a release activation, each method that can change state returns 503 with code release_draining. A fixed document (this one and the catalogs) has an ETag and Cache-Control: no-cache; each other reply has Cache-Control: no-store."
   },
   "servers": [
     {"url": "http://127.0.0.1:{port}", "description": "Default numeric loopback listener", "variables": {"port": {"default": "4141"}}},
@@ -30,7 +30,9 @@
             "description": "The OpenAPI 3.1 document embedded in the controller.",
             "content": {"application/json": {"schema": {"$ref": "#/components/schemas/DiscoveryDocument"}}}
           },
-          "403": {"$ref": "#/components/responses/Forbidden"}
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "304": {"description": "The If-None-Match header names the current ETag. No body."},
+          "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -44,7 +46,24 @@
             "description": "Versioned CPU benchmark report, not release-qualified.",
             "content": {"application/json": {"schema": {"$ref": "#/components/schemas/InterpBenchmark"}}}
           },
-          "403": {"$ref": "#/components/responses/Forbidden"}
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "304": {"description": "The If-None-Match header names the current ETag. No body."},
+          "500": {"$ref": "#/components/responses/StorageError"}
+        }
+      }
+    },
+    "/api/state/capabilities": {
+      "get": {
+        "operationId": "getStateCapabilities",
+        "summary": "Read the worker capabilities without the job, model and prompt lists",
+        "responses": {
+          "200": {"description": "Workers with their capabilities and reasons, the aggregate capabilities and the event cursor.", "content": {"application/json": {"schema": {"type": "object", "required": ["hosts", "capabilities", "event_cursor"], "properties": {
+            "hosts": {"type": "array", "items": {"type": "object"}},
+            "capabilities": {"type": "object", "additionalProperties": {"type": "boolean"}},
+            "event_cursor": {"type": "integer", "minimum": 0}
+          }}}}},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -58,7 +77,7 @@
             "description": "Current workbench state, including the cursor at the snapshot.",
             "content": {"application/json": {
               "schema": {"$ref": "#/components/schemas/WorkbenchState"},
-              "example": {"hosts": [], "models": [], "prompts": [], "jobs": [], "event_cursor": 0, "eligibility": {"global": {}, "hosts": {}}, "capabilities": {
+              "example": {"hosts": [], "models": [], "prompts": [], "jobs": [], "ended_jobs_total": 0, "event_cursor": 0, "eligibility": {"global": {}, "hosts": {}}, "capabilities": {
                 "compare": false, "inspect": false, "plan": false, "convert": false, "verify": false, "generate": false,
                 "evaluate": false, "baseline": false, "benchmark": false, "transfer": false, "transfer_preview": false, "cache_cleanup": false
               }}
@@ -73,7 +92,7 @@
       "get": {
         "operationId": "getReleaseActivation",
         "summary": "Read the release activation status",
-        "description": "Read the current or most recent activation. A local operator registers releases outside HTTP and MCP. During a drain, mutation requests return 503. A ready state means there are no queued or running jobs or conversions and earlier mutations have finished.",
+        "description": "Read the current or most recent activation. A local operator registers releases outside HTTP and MCP. During a drain, mutation requests return 503. A ready state means there are no queued or running jobs, conversions, agent sessions or finding replays and earlier mutations have finished. A drain whose activator no longer holds release-activation.lock reads as aborted and no longer rejects mutations.",
         "responses": {
           "200": {
             "description": "Activation status. ID, release, and message are present after registration. Busy is present during the drain and cutover.",
@@ -119,15 +138,23 @@
           "400": {"$ref":"#/components/responses/BadRequest"},
           "403": {"description":"Missing or invalid operator credentials, or forbidden origin."},
           "409": {"description":"The set name is already registered."},
-          "500": {"$ref":"#/components/responses/StorageError"}
+          "500": {"$ref":"#/components/responses/StorageError"},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "413": {"$ref": "#/components/responses/PayloadTooLarge"},
+          "422": {"$ref": "#/components/responses/InvalidJsonData"}
         }
       }
     },
     "/api/findings": {
       "get": {
         "operationId": "listFindings",
-        "summary": "List the 100 newest finding versions",
-        "responses": {"200":{"description":"Finding version summaries","content":{"application/json":{"schema":{"type":"array","items":{"$ref":"#/components/schemas/FindingSummary"}}}}}}
+        "summary": "List finding versions, newest first, one page at a time",
+        "parameters": [
+          {"name":"cursor","in":"query","schema":{"type":"string","format":"uuid"},"description":"Return entries older than this finding ID. Use the Brewery-Next-Cursor header of the previous page."},
+          {"name":"limit","in":"query","schema":{"type":"integer","minimum":1,"maximum":200,"default":100},"description":"Page size."}
+        ],
+        "responses": {"200":{"description":"Finding version summaries","headers":{"Brewery-Next-Cursor":{"description":"Cursor of the older page. Absent on the last page.","schema":{"type":"string","format":"uuid"}}},"content":{"application/json":{"schema":{"type":"array","items":{"$ref":"#/components/schemas/FindingSummary"}}}}}, "403": {"$ref": "#/components/responses/Forbidden"}, "400": {"$ref": "#/components/responses/BadRequest"}, "500": {"$ref": "#/components/responses/StorageError"}}
       },
       "post": {
         "operationId": "createFinding",
@@ -137,7 +164,7 @@
           "type":"object","additionalProperties":false,"required":["hypothesis","model_id","model_sha256"],
           "properties":{"hypothesis":{"type":"string","minLength":1,"maxLength":4096},"model_id":{"type":"string","format":"uuid"},"model_sha256":{"$ref":"#/components/schemas/ScratchHash"},"client_id":{"$ref":"#/components/schemas/FindingClient"}}
         }}}},
-        "responses": {"200":{"$ref":"#/components/responses/FindingVersion"},"201":{"$ref":"#/components/responses/FindingVersion"},"400":{"$ref":"#/components/responses/BadRequest"},"404":{"$ref":"#/components/responses/NotFound"},"409":{"$ref":"#/components/responses/ScratchConflict"}}
+        "responses": {"200":{"$ref":"#/components/responses/FindingVersion"},"201":{"$ref":"#/components/responses/FindingVersion"},"400":{"$ref":"#/components/responses/BadRequest"},"404":{"$ref":"#/components/responses/NotFound"},"409":{"$ref":"#/components/responses/ScratchConflict"}, "403": {"$ref": "#/components/responses/Forbidden"}, "503": {"$ref": "#/components/responses/ReleaseDraining"}, "415": {"$ref": "#/components/responses/UnsupportedMediaType"}, "413": {"$ref": "#/components/responses/PayloadTooLarge"}, "422": {"$ref": "#/components/responses/InvalidJsonData"}, "500": {"$ref": "#/components/responses/StorageError"}}
       }
     },
     "/api/findings/{id}": {
@@ -145,7 +172,7 @@
         "operationId": "getFinding",
         "summary": "Read one finding version and its experiment results",
         "parameters": [{"$ref":"#/components/parameters/ResourceId"}],
-        "responses": {"200":{"$ref":"#/components/responses/FindingVersion"},"404":{"$ref":"#/components/responses/NotFound"}}
+        "responses": {"200":{"$ref":"#/components/responses/FindingVersion"},"404":{"$ref":"#/components/responses/NotFound"}, "403": {"$ref": "#/components/responses/Forbidden"}, "400": {"$ref": "#/components/responses/BadRequest"}, "500": {"$ref": "#/components/responses/StorageError"}}
       }
     },
     "/api/findings/{id}/evidence": {
@@ -158,7 +185,7 @@
           "type":"object","additionalProperties":false,
           "properties":{"evidence":{"$ref":"#/components/schemas/FindingEvidence"},"verdict":{"$ref":"#/components/schemas/FindingVerdict"},"client_id":{"$ref":"#/components/schemas/FindingClient"}}
         }}}},
-        "responses": {"200":{"$ref":"#/components/responses/FindingVersion"},"201":{"$ref":"#/components/responses/FindingVersion"},"400":{"$ref":"#/components/responses/BadRequest"},"404":{"$ref":"#/components/responses/NotFound"},"409":{"$ref":"#/components/responses/ScratchConflict"}}
+        "responses": {"200":{"$ref":"#/components/responses/FindingVersion"},"201":{"$ref":"#/components/responses/FindingVersion"},"400":{"$ref":"#/components/responses/BadRequest"},"404":{"$ref":"#/components/responses/NotFound"},"409":{"$ref":"#/components/responses/ScratchConflict"}, "403": {"$ref": "#/components/responses/Forbidden"}, "503": {"$ref": "#/components/responses/ReleaseDraining"}, "415": {"$ref": "#/components/responses/UnsupportedMediaType"}, "413": {"$ref": "#/components/responses/PayloadTooLarge"}, "422": {"$ref": "#/components/responses/InvalidJsonData"}, "500": {"$ref": "#/components/responses/StorageError"}}
       }
     },
     "/api/findings/{id}/replay": {
@@ -171,14 +198,14 @@
           "type":"object","additionalProperties":false,"required":["model_id","model_sha256"],
           "properties":{"model_id":{"type":"string","format":"uuid"},"model_sha256":{"$ref":"#/components/schemas/ScratchHash"},"client_id":{"$ref":"#/components/schemas/FindingClient"}}
         }}}},
-        "responses": {"200":{"$ref":"#/components/responses/FindingVersion"},"202":{"$ref":"#/components/responses/FindingVersion"},"400":{"$ref":"#/components/responses/BadRequest"},"404":{"$ref":"#/components/responses/NotFound"},"409":{"$ref":"#/components/responses/ScratchConflict"},"503":{"$ref":"#/components/responses/ScratchBusy"}}
+        "responses": {"200":{"$ref":"#/components/responses/FindingVersion"},"202":{"$ref":"#/components/responses/FindingVersion"},"400":{"$ref":"#/components/responses/BadRequest"},"404":{"$ref":"#/components/responses/NotFound"},"409":{"$ref":"#/components/responses/ScratchConflict"},"503":{"$ref":"#/components/responses/ScratchBusy"}, "403": {"$ref": "#/components/responses/Forbidden"}, "415": {"$ref": "#/components/responses/UnsupportedMediaType"}, "413": {"$ref": "#/components/responses/PayloadTooLarge"}, "422": {"$ref": "#/components/responses/InvalidJsonData"}, "500": {"$ref": "#/components/responses/StorageError"}}
       }
     },
     "/api/events": {
       "get": {
         "operationId": "streamEvents",
         "summary": "Follow controller changes with Server-Sent Events",
-        "description": "Open this stream with after set to a getState snapshot's event_cursor, or reconnect with Last-Event-ID set to the last change ID processed. An explicit Last-Event-ID takes precedence over after. The cursor is exclusive: first replay retained changes with ID greater than the cursor, then stream new changes. If neither parameter is supplied, start live at the current cursor. The controller retains up to 1024 changes. A stale or ahead cursor gets a resync event with no ID and then the stream closes; fetch getState again and reconnect with its cursor. Treat change events as invalidation notices and use the normal read endpoints for data. Comment heartbeats every 15 seconds carry no event ID or data.",
+        "description": "Change kinds cover jobs, models, prompts, conversions, scratch revisions, findings and workers. hosts.changed means: read getState again for hosts, capabilities and eligibility. It follows administration actions, SSH host and model directory changes, settings and Hugging Face token changes, finished runtime probes and a controller restart. The cursor does NOT cover: model available, bytes and reason (background file checks that only a state read starts); changes to worker configuration files made outside the controller; profiles, interventions, SAEs, crosscoders, direction annotations, agent sessions and release activation. Read those again on a timer or when the view opens.\n\nOpen this stream with after set to a getState snapshot's event_cursor, or reconnect with Last-Event-ID set to the last change ID processed. An explicit Last-Event-ID takes precedence over after. The cursor is exclusive: first replay retained changes with ID greater than the cursor, then stream new changes. If neither parameter is supplied, start live at the current cursor. The controller retains up to 1024 changes. A stale or ahead cursor gets a resync event with no ID and then the stream closes; fetch getState again and reconnect with its cursor. Treat change events as invalidation notices and use the normal read endpoints for data. Comment heartbeats every 15 seconds carry no event ID or data. The controller closes a stream whose client does not take a change for 30 seconds.",
         "parameters": [
           {"name": "after", "in": "query", "description": "Exclusive cursor as nonnegative decimal digits, within the signed 64-bit range.", "schema": {"$ref": "#/components/schemas/EventCursor"}, "example": 12},
           {"name": "Last-Event-ID", "in": "header", "description": "Single exclusive cursor. Decimal digits only; must fit in a nonnegative signed 64-bit integer. Takes precedence over after.", "schema": {"type": "string", "pattern": "^[0-9]+$"}, "example": "12"}
@@ -245,7 +272,8 @@
           "504": {
             "description": "The path suggestion request exceeded the three-second deadline.",
             "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
-          }
+          },
+          "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -253,7 +281,7 @@
       "post": {
         "operationId": "registerWeightCalibration",
         "summary": "Upload one calibration or held-out matrix batch for backend-hf tuning",
-        "description": "Provide numeric matrices, not a server file path. Both must be rectangular, contain finite values and have equal row counts. Register distinct batches for calibration and held-out evaluation. Creating a Library entry does not start tuning.",
+        "description": "Provide numeric matrices, not a server file path. Both must be rectangular, contain finite values and have equal row counts. Register distinct batches for calibration and held-out evaluation. Creating a Library entry does not start tuning. At most 128 batches can be registered; removing one from the Library frees its place.",
         "requestBody": {
           "required": true, "x-brewery-max-body-bytes": 262144,
           "content": {"application/json": {"schema": {
@@ -270,7 +298,9 @@
           "409": {"description": "Tuning is unavailable, the batch is already registered, or the storage limit was reached.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
           "413": {"$ref": "#/components/responses/PayloadTooLarge"},
           "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
-          "500": {"$ref": "#/components/responses/StorageError"}
+          "500": {"$ref": "#/components/responses/StorageError"},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"},
+          "422": {"$ref": "#/components/responses/InvalidJsonData"}
         }
       }
     },
@@ -281,7 +311,7 @@
         "responses": {
           "400": {"description": "Unsupported MCP protocol version."},
           "403": {"$ref": "#/components/responses/Forbidden"},
-          "405": {"description": "This server does not offer a standalone event stream. Use POST."}
+          "405": {"description": "This server does not offer a standalone event stream. Use POST. Each other method, PUT and DELETE included, gets the same JSON-RPC error with Allow: POST."}
         }
       },
       "post": {
@@ -354,7 +384,8 @@
           "413": {"$ref": "#/components/responses/PayloadTooLarge"},
           "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
           "422": {"$ref": "#/components/responses/InvalidJsonData"},
-          "500": {"$ref": "#/components/responses/StorageError"}
+          "500": {"$ref": "#/components/responses/StorageError"},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"}
         }
       }
     },
@@ -369,7 +400,8 @@
           "400": {"$ref": "#/components/responses/InvalidPath"},
           "403": {"$ref": "#/components/responses/Forbidden"},
           "404": {"$ref": "#/components/responses/NotFound"},
-          "500": {"$ref": "#/components/responses/StorageError"}
+          "500": {"$ref": "#/components/responses/StorageError"},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"}
         }
       }
     },
@@ -394,14 +426,14 @@
                 "target":{"type":"object","required":["id","sha256","format"]},
                 "most_likely":{"type":["object","null"],"required":["base_id","kind","confidence"],"properties":{
                   "base_id":{"$ref":"#/components/schemas/Id"},
-                  "kind":{"enum":["merge","pruning","rank_one_edit","low_rank_edit","sparse_edit","fine_tune"]},
+                  "kind":{"enum":["merge","pruning","rank_one_edit","low_rank_edit","sparse_edit","fine_tune","unclassified"]},
                   "confidence":{"type":"number","minimum":0,"maximum":1}
                 }},
                 "candidates":{"type":"array","maxItems":3,"items":{"type":"object","required":["id","status"],"properties":{
                   "id":{"$ref":"#/components/schemas/Id"},
                   "status":{"enum":["related","no_match","identical_weights","incompatible_inventory","unreadable_checkpoint"]},
                   "checkpoint":{"type":"object"},"kind":{"type":["string","null"]},
-                  "confidence":{"type":"number"},"evidence":{"type":"object"}
+                  "confidence":{"type":"number"},"evidence":{"type":"object","description":"rank_one_energy_fraction and low_rank_energy_fraction describe only the tensors with measured spectra. rank_energy_coverage is their share of the delta energy."}
                 }}}
               }
             }}}
@@ -430,7 +462,11 @@
           "403": {"$ref": "#/components/responses/Forbidden"},
           "404": {"$ref": "#/components/responses/NotFound"},
           "409": {"description": "The source is not approved, the local editor is unavailable, or the idempotency key conflicts.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
-          "500": {"$ref": "#/components/responses/StorageError"}
+          "500": {"$ref": "#/components/responses/StorageError"},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "413": {"$ref": "#/components/responses/PayloadTooLarge"},
+          "422": {"$ref": "#/components/responses/InvalidJsonData"}
         }
       }
     },
@@ -522,7 +558,7 @@
         "operationId": "listScratch",
         "summary": "List scratch revisions with provenance",
         "responses": {
-          "200": {"description": "Scratch revisions that are not discarded.", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/ScratchRevision"}}}}},
+          "200": {"description": "Scratch revisions that are not discarded, and published lineage whose files the operator removed.", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/ScratchRevision"}}}}},
           "403": {"$ref": "#/components/responses/Forbidden"},
           "500": {"$ref": "#/components/responses/StorageError"}
         }
@@ -544,7 +580,11 @@
           "403": {"$ref": "#/components/responses/Forbidden"},
           "404": {"$ref": "#/components/responses/NotFound"},
           "409": {"$ref": "#/components/responses/ScratchConflict"},
-          "503": {"$ref": "#/components/responses/ScratchBusy"}
+          "503": {"$ref": "#/components/responses/ScratchBusy"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "413": {"$ref": "#/components/responses/PayloadTooLarge"},
+          "422": {"$ref": "#/components/responses/InvalidJsonData"},
+          "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -572,7 +612,9 @@
           "409": {"$ref": "#/components/responses/ScratchConflict"},
           "422": {"$ref": "#/components/responses/InvalidJsonData"},
           "500": {"$ref": "#/components/responses/StorageError"},
-          "503": {"$ref": "#/components/responses/ScratchBusy"}
+          "503": {"$ref": "#/components/responses/ScratchBusy"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "413": {"$ref": "#/components/responses/PayloadTooLarge"}
         }
       }
     },
@@ -600,7 +642,12 @@
           "202": {"description": "Queued Heretic job", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Job"}}}},
           "400": {"$ref": "#/components/responses/BadRequest"},
           "403": {"$ref": "#/components/responses/Forbidden"},
-          "409": {"$ref": "#/components/responses/ScratchConflict"}
+          "409": {"$ref": "#/components/responses/ScratchConflict"},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "413": {"$ref": "#/components/responses/PayloadTooLarge"},
+          "422": {"$ref": "#/components/responses/InvalidJsonData"},
+          "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -625,7 +672,12 @@
           "202": {"description": "Queued reproduction job", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Job"}}}},
           "400": {"$ref": "#/components/responses/BadRequest"},
           "403": {"$ref": "#/components/responses/Forbidden"},
-          "409": {"$ref": "#/components/responses/ScratchConflict"}
+          "409": {"$ref": "#/components/responses/ScratchConflict"},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "413": {"$ref": "#/components/responses/PayloadTooLarge"},
+          "422": {"$ref": "#/components/responses/InvalidJsonData"},
+          "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -648,7 +700,11 @@
           "403": {"$ref": "#/components/responses/Forbidden"},
           "409": {"$ref": "#/components/responses/ScratchConflict"},
           "422": {"$ref": "#/components/responses/InvalidJsonData"},
-          "503": {"$ref": "#/components/responses/ScratchBusy"}
+          "503": {"$ref": "#/components/responses/ScratchBusy"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "413": {"$ref": "#/components/responses/PayloadTooLarge"},
+          "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -681,7 +737,10 @@
           "404": {"$ref": "#/components/responses/NotFound"},
           "409": {"$ref": "#/components/responses/ScratchConflict"},
           "422": {"$ref": "#/components/responses/InvalidJsonData"},
-          "503": {"$ref": "#/components/responses/ScratchBusy"}
+          "503": {"$ref": "#/components/responses/ScratchBusy"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "413": {"$ref": "#/components/responses/PayloadTooLarge"},
+          "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -694,7 +753,8 @@
           "200": {"$ref": "#/components/responses/ScratchRow"},
           "403": {"$ref": "#/components/responses/Forbidden"},
           "404": {"$ref": "#/components/responses/NotFound"},
-          "500": {"$ref": "#/components/responses/StorageError"}
+          "500": {"$ref": "#/components/responses/StorageError"},
+          "400": {"$ref": "#/components/responses/BadRequest"}
         }
       }
     },
@@ -717,7 +777,9 @@
           "409": {"$ref": "#/components/responses/ScratchConflict"},
           "413": {"$ref": "#/components/responses/PayloadTooLarge"},
           "422": {"$ref": "#/components/responses/InvalidJsonData"},
-          "503": {"$ref": "#/components/responses/ScratchBusy"}
+          "503": {"$ref": "#/components/responses/ScratchBusy"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -753,7 +815,10 @@
           "404": {"$ref": "#/components/responses/NotFound"},
           "409": {"$ref": "#/components/responses/ScratchConflict"},
           "422": {"$ref": "#/components/responses/InvalidJsonData"},
-          "503": {"$ref": "#/components/responses/ScratchBusy"}
+          "503": {"$ref": "#/components/responses/ScratchBusy"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "413": {"$ref": "#/components/responses/PayloadTooLarge"},
+          "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -771,7 +836,11 @@
           "403": {"$ref": "#/components/responses/Forbidden"},
           "404": {"$ref": "#/components/responses/NotFound"},
           "409": {"$ref": "#/components/responses/ScratchConflict"},
-          "422": {"$ref": "#/components/responses/InvalidJsonData"}
+          "422": {"$ref": "#/components/responses/InvalidJsonData"},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "413": {"$ref": "#/components/responses/PayloadTooLarge"},
+          "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -793,7 +862,10 @@
           "404": {"$ref": "#/components/responses/NotFound"},
           "409": {"$ref": "#/components/responses/ScratchConflict"},
           "422": {"$ref": "#/components/responses/InvalidJsonData"},
-          "503": {"$ref": "#/components/responses/ScratchBusy"}
+          "503": {"$ref": "#/components/responses/ScratchBusy"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "413": {"$ref": "#/components/responses/PayloadTooLarge"},
+          "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -830,7 +902,9 @@
           "409": {"$ref": "#/components/responses/ScratchConflict"},
           "413": {"$ref": "#/components/responses/PayloadTooLarge"},
           "422": {"$ref": "#/components/responses/InvalidJsonData"},
-          "503": {"description": "Local planner is busy or unavailable."}
+          "503": {"description": "Local planner is busy or unavailable."},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -850,7 +924,10 @@
           "403": {"$ref": "#/components/responses/Forbidden"},
           "404": {"$ref": "#/components/responses/NotFound"},
           "422": {"$ref": "#/components/responses/InvalidJsonData"},
-          "503": {"description": "Verified private scratch writer is not available."}
+          "503": {"description": "Verified private scratch writer is not available."},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "413": {"$ref": "#/components/responses/PayloadTooLarge"},
+          "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -862,7 +939,9 @@
         "responses": {
           "200": {"description": "Hashes and counts, not raw delta bytes.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ScratchDelta"}}}},
           "403": {"$ref": "#/components/responses/Forbidden"},
-          "404": {"$ref": "#/components/responses/NotFound"}
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -881,7 +960,12 @@
           "400": {"$ref": "#/components/responses/BadRequest"},
           "403": {"$ref": "#/components/responses/Forbidden"},
           "404": {"$ref": "#/components/responses/NotFound"},
-          "409": {"$ref": "#/components/responses/ScratchConflict"}
+          "409": {"$ref": "#/components/responses/ScratchConflict"},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "413": {"$ref": "#/components/responses/PayloadTooLarge"},
+          "422": {"$ref": "#/components/responses/InvalidJsonData"},
+          "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -898,7 +982,11 @@
           "403": {"$ref": "#/components/responses/Forbidden"},
           "404": {"$ref": "#/components/responses/NotFound"},
           "409": {"$ref": "#/components/responses/ScratchConflict"},
-          "422": {"$ref": "#/components/responses/InvalidJsonData"}
+          "422": {"$ref": "#/components/responses/InvalidJsonData"},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "413": {"$ref": "#/components/responses/PayloadTooLarge"},
+          "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -915,7 +1003,11 @@
           "403": {"$ref": "#/components/responses/Forbidden"},
           "404": {"$ref": "#/components/responses/NotFound"},
           "409": {"$ref": "#/components/responses/ScratchConflict"},
-          "422": {"$ref": "#/components/responses/InvalidJsonData"}
+          "422": {"$ref": "#/components/responses/InvalidJsonData"},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "413": {"$ref": "#/components/responses/PayloadTooLarge"},
+          "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -932,7 +1024,11 @@
           "403": {"$ref": "#/components/responses/Forbidden"},
           "404": {"$ref": "#/components/responses/NotFound"},
           "409": {"$ref": "#/components/responses/ScratchConflict"},
-          "422": {"$ref": "#/components/responses/InvalidJsonData"}
+          "422": {"$ref": "#/components/responses/InvalidJsonData"},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "413": {"$ref": "#/components/responses/PayloadTooLarge"},
+          "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -954,7 +1050,11 @@
           "403": {"$ref": "#/components/responses/Forbidden"},
           "404": {"$ref": "#/components/responses/NotFound"},
           "409": {"$ref": "#/components/responses/ScratchConflict"},
-          "422": {"$ref": "#/components/responses/InvalidJsonData"}
+          "422": {"$ref": "#/components/responses/InvalidJsonData"},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "413": {"$ref": "#/components/responses/PayloadTooLarge"},
+          "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -966,7 +1066,9 @@
         "responses": {
           "200": {"description": "The current check bundle.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ScratchCheckBundle"}}}},
           "403": {"$ref": "#/components/responses/Forbidden"},
-          "404": {"$ref": "#/components/responses/NotFound"}
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "500": {"$ref": "#/components/responses/StorageError"}
         }
       },
       "post": {
@@ -978,7 +1080,8 @@
           "type": "object", "additionalProperties": false, "required": ["sha256"], "properties": {
             "sha256": {"$ref": "#/components/schemas/ScratchHash"},
             "behavior_direction": {"$ref": "#/components/schemas/BehaviorDirectionConfig"},
-            "registered_marker": {"$ref": "#/components/schemas/RegisteredMarkerRequest"}
+            "registered_marker": {"$ref": "#/components/schemas/RegisteredMarkerRequest"},
+            "thresholds": {"$ref": "#/components/schemas/ScratchThresholds"}
           }
         }}}},
         "responses": {
@@ -990,14 +1093,16 @@
           "409": {"$ref": "#/components/responses/ScratchConflict"},
           "413": {"$ref": "#/components/responses/PayloadTooLarge"},
           "422": {"$ref": "#/components/responses/InvalidJsonData"},
-          "503": {"$ref": "#/components/responses/ScratchBusy"}
+          "503": {"$ref": "#/components/responses/ScratchBusy"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
     "/api/scratch/{id}/discard": {
       "post": {
         "operationId": "discardScratch",
-        "summary": "Discard an unapproved scratch revision that has no children",
+        "summary": "Discard a scratch revision that was not published and has no children",
         "parameters": [{"$ref": "#/components/parameters/ResourceId"}, {"$ref": "#/components/parameters/ScratchKey"}],
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "additionalProperties": false}}}},
         "responses": {
@@ -1005,7 +1110,12 @@
           "403": {"$ref": "#/components/responses/Forbidden"},
           "404": {"$ref": "#/components/responses/NotFound"},
           "409": {"$ref": "#/components/responses/ScratchConflict"},
-          "503": {"$ref": "#/components/responses/ScratchBusy"}
+          "503": {"$ref": "#/components/responses/ScratchBusy"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "413": {"$ref": "#/components/responses/PayloadTooLarge"},
+          "422": {"$ref": "#/components/responses/InvalidJsonData"},
+          "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -1013,7 +1123,7 @@
       "post": {
         "operationId": "requestScratchPublish",
         "summary": "Request publication of an exact scratch hash",
-        "description": "Requires passing integrity checks for this hash. If other checks did not pass, give the current bundle ID in acknowledge_bundle. Changes the state to publish_requested. This does not register a Library model.",
+        "description": "Requires passing integrity checks for this hash. If smoke or behavior is failed or not_run, give the current bundle ID in acknowledge_bundle. A measured or passed check needs no acknowledgement. Changes the state to publish_requested. This does not register a Library model.",
         "parameters": [{"$ref": "#/components/parameters/ResourceId"}, {"$ref": "#/components/parameters/ScratchKey"}],
         "requestBody": {"required": true, "content": {"application/json": {"schema": {
           "type": "object", "additionalProperties": false, "required": ["sha256"], "properties": {
@@ -1026,7 +1136,12 @@
           "403": {"$ref": "#/components/responses/Forbidden"},
           "404": {"$ref": "#/components/responses/NotFound"},
           "409": {"$ref": "#/components/responses/ScratchConflict"},
-          "503": {"$ref": "#/components/responses/ScratchBusy"}
+          "503": {"$ref": "#/components/responses/ScratchBusy"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "413": {"$ref": "#/components/responses/PayloadTooLarge"},
+          "422": {"$ref": "#/components/responses/InvalidJsonData"},
+          "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -1034,7 +1149,7 @@
       "post": {
         "operationId": "approveScratch",
         "summary": "Operator only: approve a pending scratch publication",
-        "description": "Use the same trust boundary as Settings. Do not expose this action to the agent MCP interface. A trusted LAN or tailnet client with workbench access can call it directly. Approval registers one normal SafeTensors Library model. It does not qualify or deploy the model.",
+        "description": "Use the same trust boundary as Settings. Do not expose this action to the agent MCP interface. A trusted LAN or tailnet client with workbench access can call it directly. When smoke or behavior failed, give the current bundle ID in acknowledge_bundle. Approval registers one normal SafeTensors Library model. It does not qualify or deploy the model.",
         "parameters": [{"$ref": "#/components/parameters/ResourceId"}, {"$ref": "#/components/parameters/ScratchKey"}],
         "requestBody": {"$ref": "#/components/requestBodies/ScratchReview"},
         "responses": {
@@ -1042,7 +1157,36 @@
           "403": {"$ref": "#/components/responses/Forbidden"},
           "404": {"$ref": "#/components/responses/NotFound"},
           "409": {"$ref": "#/components/responses/ScratchConflict"},
-          "503": {"$ref": "#/components/responses/ScratchBusy"}
+          "503": {"$ref": "#/components/responses/ScratchBusy"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "413": {"$ref": "#/components/responses/PayloadTooLarge"},
+          "422": {"$ref": "#/components/responses/InvalidJsonData"},
+          "500": {"$ref": "#/components/responses/StorageError"}
+        }
+      }
+    },
+    "/api/admin/scratch/{id}/discard-files": {
+      "post": {
+        "operationId": "discardScratchFiles",
+        "summary": "Operator only: remove the files of published scratch lineage",
+        "description": "Use the same trust boundary as Settings. Do not expose this action to the agent MCP interface. Accepts an approved revision or an ancestor of one. Those revisions do not count against the revision limit, and their files stay until this call. The record stays readable with state discarded and files_discarded_at_ms. The Library entry of an approved revision stays and has no file. Refused while a queued or running job reads the files.",
+        "parameters": [{"$ref": "#/components/parameters/ResourceId"}, {"$ref": "#/components/parameters/ScratchKey"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {
+          "type": "object", "additionalProperties": false, "required": ["sha256"],
+          "properties": {"sha256": {"$ref": "#/components/schemas/ScratchHash"}}
+        }}}},
+        "responses": {
+          "200": {"$ref": "#/components/responses/ScratchRow"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "409": {"$ref": "#/components/responses/ScratchConflict"},
+          "503": {"$ref": "#/components/responses/ScratchBusy"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "413": {"$ref": "#/components/responses/PayloadTooLarge"},
+          "422": {"$ref": "#/components/responses/InvalidJsonData"},
+          "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -1074,7 +1218,8 @@
           "413": {"$ref": "#/components/responses/PayloadTooLarge"},
           "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
           "422": {"$ref": "#/components/responses/InvalidJsonData"},
-          "500": {"$ref": "#/components/responses/StorageError"}
+          "500": {"$ref": "#/components/responses/StorageError"},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"}
         }
       }
     },
@@ -1097,7 +1242,8 @@
           "413": {"$ref": "#/components/responses/PayloadTooLarge"},
           "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
           "422": {"$ref": "#/components/responses/InvalidJsonData"},
-          "500": {"$ref": "#/components/responses/StorageError"}
+          "500": {"$ref": "#/components/responses/StorageError"},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"}
         }
       },
       "delete": {
@@ -1111,11 +1257,39 @@
           "403": {"$ref": "#/components/responses/Forbidden"},
           "404": {"$ref": "#/components/responses/NotFound"},
           "409": {"description": "An active job uses the prompt. The error names the job.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
-          "500": {"$ref": "#/components/responses/StorageError"}
+          "500": {"$ref": "#/components/responses/StorageError"},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"}
         }
       }
     },
     "/api/jobs": {
+      "get": {
+        "operationId": "listJobs",
+        "summary": "Read the job history, newest first, one page at a time",
+        "description": "Lists active and ended jobs in the order the controller accepted them, newest first. No job is removed by age or count. getState holds only the active jobs and the last ended ones; use this to find older jobs. Rows are job summaries without results; read one with getJob.",
+        "parameters": [
+          {"name":"state","in":"query","schema":{"type":"string","enum":["queued","running","succeeded","failed","cancelled","active","ended"]},"description":"One state, or active (queued and running), or ended."},
+          {"name":"kind","in":"query","schema":{"type":"string"},"description":"Job kind."},
+          {"name":"host","in":"query","schema":{"type":"string"},"description":"Worker ID."},
+          {"name":"prefix","in":"query","schema":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[0-9A-Za-z-]+$"},"description":"Start of the job ID."},
+          {"name":"input_id","in":"query","schema":{"type":"string"},"description":"Jobs that have this input ID. Needs kind."},
+          {"name":"cursor","in":"query","schema":{"type":"string"},"description":"next_cursor of the previous page. Opaque. Keep the same filters."},
+          {"name":"limit","in":"query","schema":{"type":"integer","minimum":1,"maximum":200,"default":50},"description":"Page size."}
+        ],
+        "responses": {
+          "200": {"description":"One page of jobs","content":{"application/json":{"schema":{
+            "type":"object","additionalProperties":false,"required":["jobs","next_cursor","ended_jobs_total"],
+            "properties":{
+              "jobs":{"type":"array","items":{"$ref":"#/components/schemas/Job"}},
+              "next_cursor":{"type":["string","null"],"description":"Null on the last page."},
+              "ended_jobs_total":{"type":"integer","minimum":0,"description":"All ended jobs, without the filters."}
+            }
+          }}}},
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "500": {"$ref": "#/components/responses/StorageError"}
+        }
+      },
       "post": {
         "operationId": "createJob",
         "summary": "Validate and enqueue a controller workflow",
@@ -1201,7 +1375,8 @@
               "created_at_ms":{"type":"integer","minimum":0}
             }}}
           }}}}},
-          "500":{"$ref":"#/components/responses/StorageError"}
+          "500":{"$ref":"#/components/responses/StorageError"},
+          "403": {"$ref": "#/components/responses/Forbidden"}
         }
       }
     },
@@ -1227,7 +1402,11 @@
           "404":{"$ref":"#/components/responses/NotFound"},
           "409":{"description":"Another import is active or the Library model changed."},
           "500":{"$ref":"#/components/responses/StorageError"},
-          "502":{"description":"The source worker could not inspect the model."}
+          "502":{"description":"The source worker could not inspect the model."},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "413": {"$ref": "#/components/responses/PayloadTooLarge"},
+          "422": {"$ref": "#/components/responses/InvalidJsonData"}
         }
       }
     },
@@ -1247,7 +1426,11 @@
           "400":{"$ref":"#/components/responses/BadRequest"},
           "403":{"$ref":"#/components/responses/Forbidden"},
           "404":{"$ref":"#/components/responses/NotFound"},
-          "500":{"$ref":"#/components/responses/StorageError"}
+          "500":{"$ref":"#/components/responses/StorageError"},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "413": {"$ref": "#/components/responses/PayloadTooLarge"},
+          "422": {"$ref": "#/components/responses/InvalidJsonData"}
         }
       }
     },
@@ -1264,7 +1447,8 @@
           "200":{"description":"v2 export bundle.","content":{"application/json":{"schema":{"$ref":"#/components/schemas/DirectionV2Export"}}}},
           "400":{"$ref":"#/components/responses/BadRequest"},
           "404":{"$ref":"#/components/responses/NotFound"},
-          "500":{"$ref":"#/components/responses/StorageError"}
+          "500":{"$ref":"#/components/responses/StorageError"},
+          "403": {"$ref": "#/components/responses/Forbidden"}
         }
       }
     },
@@ -1293,7 +1477,8 @@
             }}}}},
           "400": {"$ref": "#/components/responses/BadRequest"},
           "404": {"$ref": "#/components/responses/NotFound"},
-          "500": {"$ref": "#/components/responses/StorageError"}
+          "500": {"$ref": "#/components/responses/StorageError"},
+          "403": {"$ref": "#/components/responses/Forbidden"}
         }
       }
     },
@@ -1305,7 +1490,7 @@
         "responses": {
           "200": {"description": "Verified export summary without worker paths.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TraceSummary"}}}},
           "400": {"$ref": "#/components/responses/BadRequest"}, "403": {"$ref": "#/components/responses/Forbidden"},
-          "404": {"$ref": "#/components/responses/TraceNotFound"}, "413": {"$ref": "#/components/responses/TraceTooLarge"}, "502": {"$ref": "#/components/responses/TraceReadFailed"}
+          "404": {"$ref": "#/components/responses/TraceNotFound"}, "413": {"$ref": "#/components/responses/TraceTooLarge"}, "502": {"$ref": "#/components/responses/TraceReadFailed"}, "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -1316,7 +1501,7 @@
         "parameters": [{"$ref": "#/components/parameters/ResourceId"}],
         "responses": {
           "200": {"description": "Verified Fisher scores for one model revision and corpus.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SensitivityArtifact"}}}},
-          "403": {"$ref": "#/components/responses/Forbidden"}, "404": {"$ref": "#/components/responses/NotFound"}
+          "403": {"$ref": "#/components/responses/Forbidden"}, "404": {"$ref": "#/components/responses/NotFound"}, "400": {"$ref": "#/components/responses/BadRequest"}, "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -1327,7 +1512,7 @@
         "parameters": [{"$ref":"#/components/parameters/ResourceId"}],
         "responses": {
           "200": {"description":"Signed attribution scores and measured patch deltas.","content":{"application/json":{"schema":{"$ref":"#/components/schemas/CircuitArtifact"}}}},
-          "403": {"$ref":"#/components/responses/Forbidden"}, "404": {"$ref":"#/components/responses/NotFound"}
+          "403": {"$ref":"#/components/responses/Forbidden"}, "404": {"$ref":"#/components/responses/NotFound"}, "400": {"$ref": "#/components/responses/BadRequest"}, "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -1338,7 +1523,7 @@
         "parameters": [{"$ref": "#/components/parameters/ResourceId"}],
         "responses": {
           "200": {"description": "A versioned damage map and a recipe proposal for operator review.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/QuantizationDamageArtifact"}}}},
-          "403": {"$ref": "#/components/responses/Forbidden"}, "404": {"$ref": "#/components/responses/NotFound"}
+          "403": {"$ref": "#/components/responses/Forbidden"}, "404": {"$ref": "#/components/responses/NotFound"}, "400": {"$ref": "#/components/responses/BadRequest"}, "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -1355,7 +1540,7 @@
         "responses": {
           "200": {"description": "F32 rows and positions for which the runtime could not capture a row.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TraceTensor"}}}},
           "400": {"$ref": "#/components/responses/BadRequest"}, "403": {"$ref": "#/components/responses/Forbidden"},
-          "404": {"$ref": "#/components/responses/TraceNotFound"}, "413": {"$ref": "#/components/responses/TraceTooLarge"}, "502": {"$ref": "#/components/responses/TraceReadFailed"}
+          "404": {"$ref": "#/components/responses/TraceNotFound"}, "413": {"$ref": "#/components/responses/TraceTooLarge"}, "502": {"$ref": "#/components/responses/TraceReadFailed"}, "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -1373,7 +1558,7 @@
           "200": {"description":"Positive features in descending activation order, with feature ID as the tie-breaker.", "content":{"application/json":{"schema":{"$ref":"#/components/schemas/FeatureTrace"}}}},
           "400": {"$ref":"#/components/responses/BadRequest"}, "403": {"$ref":"#/components/responses/Forbidden"},
           "404": {"$ref":"#/components/responses/TraceNotFound"}, "413": {"$ref":"#/components/responses/TraceTooLarge"},
-          "502": {"$ref":"#/components/responses/TraceReadFailed"}, "503": {"description":"Another SAE request is active. Retry later."}
+          "502": {"$ref":"#/components/responses/TraceReadFailed"}, "503": {"description":"Another SAE request is active. Retry later."}, "500": {"$ref": "#/components/responses/StorageError"}, "410": {"description": "The SAE weights of this feature trace were removed.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }
     },
@@ -1389,7 +1574,7 @@
         "responses": {
           "200": {"description": "Projected top logits at selected layers and positions.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TraceLens"}}}},
           "400": {"$ref": "#/components/responses/BadRequest"}, "403": {"$ref": "#/components/responses/Forbidden"},
-          "404": {"$ref": "#/components/responses/TraceNotFound"}, "413": {"$ref": "#/components/responses/TraceTooLarge"}, "502": {"$ref": "#/components/responses/TraceReadFailed"}
+          "404": {"$ref": "#/components/responses/TraceNotFound"}, "413": {"$ref": "#/components/responses/TraceTooLarge"}, "502": {"$ref": "#/components/responses/TraceReadFailed"}, "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -1404,7 +1589,7 @@
         "responses": {
           "200": {"description": "Native top logits at selected positions.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TraceLogits"}}}},
           "400": {"$ref": "#/components/responses/BadRequest"}, "403": {"$ref": "#/components/responses/Forbidden"},
-          "404": {"$ref": "#/components/responses/TraceNotFound"}, "413": {"$ref": "#/components/responses/TraceTooLarge"}, "502": {"$ref": "#/components/responses/TraceReadFailed"}
+          "404": {"$ref": "#/components/responses/TraceNotFound"}, "413": {"$ref": "#/components/responses/TraceTooLarge"}, "502": {"$ref": "#/components/responses/TraceReadFailed"}, "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -1425,7 +1610,8 @@
           "400":{"$ref":"#/components/responses/BadRequest"}, "403":{"$ref":"#/components/responses/Forbidden"},
           "404":{"$ref":"#/components/responses/TraceNotFound"}, "413":{"$ref":"#/components/responses/TraceTooLarge"},
           "422":{"$ref":"#/components/responses/InvalidJsonData"}, "502":{"$ref":"#/components/responses/TraceReadFailed"},
-          "503":{"description":"Routing analysis is busy."}
+          "503":{"description":"Routing analysis is busy."},
+          "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -1452,7 +1638,8 @@
           "404": {"$ref": "#/components/responses/NotFound"},
           "409": {"$ref": "#/components/responses/CreateConflict"}, "413": {"$ref": "#/components/responses/PayloadTooLarge"},
           "415": {"$ref": "#/components/responses/UnsupportedMediaType"}, "422": {"$ref": "#/components/responses/InvalidJsonData"},
-          "500": {"$ref": "#/components/responses/StorageError"}
+          "500": {"$ref": "#/components/responses/StorageError"},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"}
         }
       }
     },
@@ -1468,7 +1655,8 @@
           "400": {"$ref": "#/components/responses/BadRequest"}, "403": {"$ref": "#/components/responses/Forbidden"}, "404": {"$ref": "#/components/responses/NotFound"},
           "409": {"$ref": "#/components/responses/CreateConflict"}, "413": {"$ref": "#/components/responses/PayloadTooLarge"},
           "415": {"$ref": "#/components/responses/UnsupportedMediaType"}, "422": {"$ref": "#/components/responses/InvalidJsonData"},
-          "500": {"$ref": "#/components/responses/StorageError"}
+          "500": {"$ref": "#/components/responses/StorageError"},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"}
         }
       }
     },
@@ -1501,7 +1689,7 @@
     "/api/saes": {
       "get": {
         "operationId":"listSaes","summary":"List latest Library SAE versions",
-        "responses":{"200":{"description":"SAE metadata without weights.","content":{"application/json":{"schema":{"type":"array","items":{"$ref":"#/components/schemas/SaeArtifact"}}}}}}
+        "responses":{"200":{"description":"SAE metadata without weights.","content":{"application/json":{"schema":{"type":"array","items":{"$ref":"#/components/schemas/SaeArtifact"}}}}}, "403": {"$ref": "#/components/responses/Forbidden"}, "500": {"$ref": "#/components/responses/StorageError"}}
       },
       "post": {
         "operationId":"createSae","summary":"Save a version 1 SAE with weights",
@@ -1512,7 +1700,7 @@
           "200":{"$ref":"#/components/responses/SaeVersion"}, "201":{"$ref":"#/components/responses/SaeVersion"},
           "400":{"$ref":"#/components/responses/BadRequest"}, "403":{"$ref":"#/components/responses/Forbidden"},
           "409":{"$ref":"#/components/responses/CreateConflict"}, "413":{"$ref":"#/components/responses/PayloadTooLarge"},
-          "415":{"$ref":"#/components/responses/UnsupportedMediaType"}, "503":{"description":"Another SAE request is active. Retry later."}
+          "415":{"$ref":"#/components/responses/UnsupportedMediaType"}, "503":{"description":"Another SAE request is active. Retry later."}, "422": {"$ref": "#/components/responses/InvalidJsonData"}, "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -1527,7 +1715,9 @@
           "400":{"$ref":"#/components/responses/BadRequest"}, "403":{"$ref":"#/components/responses/Forbidden"},
           "404":{"$ref":"#/components/responses/NotFound"}, "409":{"$ref":"#/components/responses/CreateConflict"},
           "413":{"$ref":"#/components/responses/PayloadTooLarge"}, "415":{"$ref":"#/components/responses/UnsupportedMediaType"},
-          "503":{"description":"Another SAE request is active. Retry later."}
+          "503":{"description":"Another SAE request is active. Retry later."},
+          "422": {"$ref": "#/components/responses/InvalidJsonData"},
+          "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -1535,7 +1725,13 @@
       "get":{
         "operationId":"getSaeVersion","summary":"Read one immutable SAE version",
         "parameters":[{"$ref":"#/components/parameters/ResourceId"},{"$ref":"#/components/parameters/InterventionVersion"}],
-        "responses":{"200":{"$ref":"#/components/responses/SaeVersion"},"404":{"$ref":"#/components/responses/NotFound"}}
+        "responses":{"200":{"$ref":"#/components/responses/SaeVersion"},"404":{"$ref":"#/components/responses/NotFound"}, "403": {"$ref": "#/components/responses/Forbidden"}, "400": {"$ref": "#/components/responses/BadRequest"}, "500": {"$ref": "#/components/responses/StorageError"}}
+      },
+      "delete":{
+        "operationId":"removeSaeWeights","summary":"Remove the weights of one SAE version",
+        "description":"Delete the weight file. The metadata record stays with removed_at_ms, and the version number is not used again. Later weight reads return 410. A repeated request returns the same record.",
+        "parameters":[{"$ref":"#/components/parameters/ResourceId"},{"$ref":"#/components/parameters/InterventionVersion"}],
+        "responses":{"200":{"$ref":"#/components/responses/SaeVersion"},"404":{"$ref":"#/components/responses/NotFound"}, "403": {"$ref": "#/components/responses/Forbidden"}, "503": {"$ref": "#/components/responses/ReleaseDraining"}, "400": {"$ref": "#/components/responses/BadRequest"}, "500": {"$ref": "#/components/responses/StorageError"}}
       }
     },
     "/api/saes/{id}/versions/{version}/safetensors": {
@@ -1544,7 +1740,7 @@
         "parameters":[{"$ref":"#/components/parameters/ResourceId"},{"$ref":"#/components/parameters/InterventionVersion"}],
         "responses":{
           "200":{"description":"Original F32 SafeTensors file.","content":{"application/octet-stream":{"schema":{"type":"string","format":"binary"}}}},
-          "404":{"$ref":"#/components/responses/NotFound"}, "503":{"description":"Another SAE request is active. Retry later."}
+          "404":{"$ref":"#/components/responses/NotFound"}, "410":{"description":"The weights were removed."}, "503":{"description":"Another SAE request is active. Retry later."}, "403": {"$ref": "#/components/responses/Forbidden"}, "400": {"$ref": "#/components/responses/BadRequest"}, "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -1563,7 +1759,9 @@
           "400":{"$ref":"#/components/responses/BadRequest"},"403":{"$ref":"#/components/responses/Forbidden"},
           "404":{"$ref":"#/components/responses/NotFound"},"408":{"description":"Upload timed out."},
           "413":{"$ref":"#/components/responses/PayloadTooLarge"},"415":{"$ref":"#/components/responses/UnsupportedMediaType"},
-          "503":{"description":"Another crosscoder transfer is active. Retry later."}
+          "503":{"description":"Another crosscoder transfer is active. Retry later."},
+          "422": {"$ref": "#/components/responses/InvalidJsonData"},
+          "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -1574,7 +1772,21 @@
         "parameters":[{"$ref":"#/components/parameters/CrosscoderId"}],
         "responses":{
           "200":{"$ref":"#/components/responses/CrosscoderReport"},"400":{"$ref":"#/components/responses/InvalidPath"},
-          "404":{"$ref":"#/components/responses/NotFound"}
+          "404":{"$ref":"#/components/responses/NotFound"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "500": {"$ref": "#/components/responses/StorageError"}
+        }
+      },
+      "delete": {
+        "operationId":"removeCrosscoder","summary":"Remove a crosscoder report and its weights",
+        "description":"Delete the report and its weight file. Findings keep the values that they recorded.",
+        "parameters":[{"$ref":"#/components/parameters/CrosscoderId"}],
+        "responses":{
+          "204":{"description":"Removed."},"400":{"$ref":"#/components/responses/InvalidPath"},
+          "404":{"$ref":"#/components/responses/NotFound"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"},
+          "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -1585,7 +1797,9 @@
         "responses":{
           "200":{"description":"Original F32 SafeTensors file.","content":{"application/octet-stream":{"schema":{"type":"string","format":"binary"}}}},
           "400":{"$ref":"#/components/responses/InvalidPath"},"404":{"$ref":"#/components/responses/NotFound"},
-          "503":{"description":"Another crosscoder transfer is active. Retry later."}
+          "503":{"description":"Another crosscoder transfer is active. Retry later."},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -1604,7 +1818,8 @@
           "403": {"$ref": "#/components/responses/Forbidden"},
           "404": {"$ref": "#/components/responses/NotFound"},
           "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
-          "500": {"$ref": "#/components/responses/StorageError"}
+          "500": {"$ref": "#/components/responses/StorageError"},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"}
         }
       }
     },
@@ -1659,7 +1874,8 @@
           "503": {
             "description": "The policy, catalog or settings store is unavailable, or the write failed.",
             "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
-          }
+          },
+          "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -1667,7 +1883,7 @@
       "get": {
         "operationId": "getAgentProvider",
         "summary": "Read hosted agent settings and key status",
-        "responses": {"200": {"$ref": "#/components/responses/AgentProviderStatus"}, "403": {"$ref": "#/components/responses/Forbidden"}}
+        "responses": {"200": {"$ref": "#/components/responses/AgentProviderStatus"}, "403": {"$ref": "#/components/responses/Forbidden"}, "500": {"$ref": "#/components/responses/StorageError"}}
       },
       "put": {
         "operationId": "putAgentProvider",
@@ -1679,7 +1895,11 @@
           "400": {"$ref": "#/components/responses/BadRequest"},
           "403": {"$ref": "#/components/responses/Forbidden"},
           "409": {"$ref": "#/components/responses/AgentBusy"},
-          "503": {"$ref": "#/components/responses/AgentKeyUnavailable"}
+          "503": {"$ref": "#/components/responses/AgentKeyUnavailable"},
+          "413": {"$ref": "#/components/responses/PayloadTooLarge"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "422": {"$ref": "#/components/responses/InvalidJsonData"},
+          "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -1697,7 +1917,11 @@
           "400": {"$ref": "#/components/responses/BadRequest"},
           "403": {"$ref": "#/components/responses/Forbidden"},
           "409": {"$ref": "#/components/responses/AgentBusy"},
-          "503": {"$ref": "#/components/responses/AgentKeyUnavailable"}
+          "503": {"$ref": "#/components/responses/AgentKeyUnavailable"},
+          "413": {"$ref": "#/components/responses/PayloadTooLarge"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "422": {"$ref": "#/components/responses/InvalidJsonData"},
+          "500": {"$ref": "#/components/responses/StorageError"}
         }
       },
       "delete": {
@@ -1707,15 +1931,20 @@
           "200": {"$ref": "#/components/responses/AgentProviderStatus"},
           "403": {"$ref": "#/components/responses/Forbidden"},
           "409": {"$ref": "#/components/responses/AgentBusy"},
-          "503": {"$ref": "#/components/responses/AgentKeyUnavailable"}
+          "503": {"$ref": "#/components/responses/AgentKeyUnavailable"},
+          "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
     "/api/agent/sessions": {
       "get": {
         "operationId": "listAgentSessions",
-        "summary": "Read summaries of the most recent 100 agent sessions",
-        "responses": {"200": {"description": "Session summaries, most recent first.", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/AgentSessionSummary"}}}}}}
+        "summary": "Read agent session summaries, most recent first, one page at a time",
+        "parameters": [
+          {"name":"cursor","in":"query","schema":{"type":"string","format":"uuid"},"description":"Return entries older than this session ID. Use the Brewery-Next-Cursor header of the previous page."},
+          {"name":"limit","in":"query","schema":{"type":"integer","minimum":1,"maximum":200,"default":100},"description":"Page size."}
+        ],
+        "responses": {"200": {"description": "Session summaries, most recent first.", "headers":{"Brewery-Next-Cursor":{"description":"Cursor of the older page. Absent on the last page.","schema":{"type":"string","format":"uuid"}}}, "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/AgentSessionSummary"}}}}}, "403": {"$ref": "#/components/responses/Forbidden"}, "400": {"$ref": "#/components/responses/BadRequest"}, "500": {"$ref": "#/components/responses/StorageError"}}
       },
       "post": {
         "operationId": "startAgentSession",
@@ -1733,7 +1962,11 @@
           "403": {"$ref": "#/components/responses/Forbidden"},
           "404": {"$ref": "#/components/responses/NotFound"},
           "409": {"$ref": "#/components/responses/AgentBusy"},
-          "503": {"$ref": "#/components/responses/AgentKeyUnavailable"}
+          "503": {"$ref": "#/components/responses/AgentKeyUnavailable"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "413": {"$ref": "#/components/responses/PayloadTooLarge"},
+          "422": {"$ref": "#/components/responses/InvalidJsonData"},
+          "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -1743,7 +1976,7 @@
         "summary": "Read an agent session and its saved transcript",
         "description": "Poll this route for updates during a session.",
         "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"$ref": "#/components/schemas/Id"}}],
-        "responses": {"200": {"$ref": "#/components/responses/AgentSessionDetail"}, "404": {"$ref": "#/components/responses/NotFound"}}
+        "responses": {"200": {"$ref": "#/components/responses/AgentSessionDetail"}, "404": {"$ref": "#/components/responses/NotFound"}, "403": {"$ref": "#/components/responses/Forbidden"}, "400": {"$ref": "#/components/responses/BadRequest"}, "500": {"$ref": "#/components/responses/StorageError"}}
       }
     },
     "/api/agent/sessions/{id}/cancel": {
@@ -1752,7 +1985,7 @@
         "summary": "Stop a session before it makes more tool calls",
         "description": "A tool already admitted can finish. This request does not cancel jobs started by earlier tool calls. Repeated cancellation is safe.",
         "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"$ref": "#/components/schemas/Id"}}],
-        "responses": {"200": {"$ref": "#/components/responses/AgentSessionDetail"}, "404": {"$ref": "#/components/responses/NotFound"}}
+        "responses": {"200": {"$ref": "#/components/responses/AgentSessionDetail"}, "404": {"$ref": "#/components/responses/NotFound"}, "403": {"$ref": "#/components/responses/Forbidden"}, "503": {"$ref": "#/components/responses/ReleaseDraining"}, "415": {"$ref": "#/components/responses/UnsupportedMediaType"}, "400": {"$ref": "#/components/responses/BadRequest"}, "500": {"$ref": "#/components/responses/StorageError"}}
       }
     },
     "/api/admin/hf-publish": {
@@ -1773,7 +2006,8 @@
           "413": {"$ref": "#/components/responses/PayloadTooLarge"},
           "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
           "422": {"$ref": "#/components/responses/InvalidJsonData"},
-          "500": {"$ref": "#/components/responses/StorageError"}
+          "500": {"$ref": "#/components/responses/StorageError"},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"}
         }
       }
     },
@@ -1844,7 +2078,7 @@
         "responses": {
           "200": {"description": "Reviewed host, revision, action and path, plus confirmation ID.", "content": {"application/json": {"schema": {"allOf": [{"$ref": "#/components/schemas/ModelDirectoryChange"}, {"type": "object", "required": ["confirmation"], "properties": {"confirmation": {"$ref": "#/components/schemas/Id"}}}]}}}},
           "400": {"description": "Invalid or protected directory."}, "403": {"$ref": "#/components/responses/Forbidden"},
-          "404": {"$ref": "#/components/responses/NotFound"}, "409": {"description": "Stale revision or unsupported host."}
+          "404": {"$ref": "#/components/responses/NotFound"}, "409": {"description": "Stale revision or unsupported host."}, "503": {"$ref": "#/components/responses/ReleaseDraining"}, "415": {"$ref": "#/components/responses/UnsupportedMediaType"}, "413": {"$ref": "#/components/responses/PayloadTooLarge"}, "422": {"$ref": "#/components/responses/InvalidJsonData"}, "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -1857,7 +2091,7 @@
         "responses": {
           "200": {"description": "Updated infrastructure state.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AdminState"}}}},
           "400": {"description": "Invalid confirmation request."}, "403": {"$ref": "#/components/responses/Forbidden"},
-          "404": {"$ref": "#/components/responses/NotFound"}, "409": {"description": "Stale review, changed directory or unsupported host."}
+          "404": {"$ref": "#/components/responses/NotFound"}, "409": {"description": "Stale review, changed directory or unsupported host."}, "503": {"$ref": "#/components/responses/ReleaseDraining"}, "415": {"$ref": "#/components/responses/UnsupportedMediaType"}, "413": {"$ref": "#/components/responses/PayloadTooLarge"}, "422": {"$ref": "#/components/responses/InvalidJsonData"}, "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -1877,10 +2111,10 @@
       "post": {
         "operationId": "applyAdminAction",
         "summary": "Apply one administration action",
-        "description": "Changes controller policy using normal Settings access. set_host_policy controls pause and restricts jobs; set_host_resources replaces bounded resource overrides. setup_weight_editor installs and verifies a separate editor on an existing admitted SSH worker using a configured provision credential and existing SSH trust. It does not change the ordinary worker or planner. set_weight_editor enables or disables an available local or verified SSH editor without installing software or granting other job permissions. These actions use the host policy revision.",
+        "description": "Changes controller policy using normal Settings access. set_host_policy controls pause and restricts jobs; set_host_resources replaces bounded resource overrides. setup_weight_editor installs and verifies a separate editor on an existing admitted SSH worker using a configured provision credential and existing SSH trust. It does not change the ordinary worker or planner. set_weight_editor enables or disables an available local or verified SSH editor without installing software or granting other job permissions. These actions use the host policy revision. set_worker_settings, probe_worker_settings, update_worker and rollback_worker use the lane revision. The controller answers when the check ends, or after some seconds with the lane status checking. The check then continues and the event feed reports its end. update_worker and rollback_worker answer worker_busy while the worker has queued or running jobs.",
         "requestBody": {
           "required": true,
-          "x-brewery-max-body-bytes": 4096,
+          "x-brewery-max-body-bytes": 65536,
           "content": {"application/json": {
             "schema": {"$ref": "#/components/schemas/AdminAction"},
             "examples": {
@@ -1896,13 +2130,16 @@
           "400": {"description": "The body is malformed, too large, not JSON, has an unknown field or action, or gives an invalid editor model directory.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
           "403": {"$ref": "#/components/responses/Forbidden"},
           "404": {"$ref": "#/components/responses/NotFound"},
-          "409": {"description": "The worker state does not allow the action, the readiness or runtime check failed, the request exceeds the pool ceiling, or the helper is not available. Editor setup also conflicts if the revision is stale, the worker is not an admitted SSH worker, the selected credential is not configured for that worker, or verification fails.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "409": {"description": "The worker state does not allow the action, the readiness or runtime check failed, the request exceeds the pool ceiling, or the helper is not available. Code revision_conflict: the lane revision is stale. Code worker_busy: a job blocks the change. Code worker_update_required: the worker is too old for settings. Editor setup also conflicts if the revision is stale, the worker is not an admitted SSH worker, the selected credential is not configured for that worker, or verification fails.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
           "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
           "500": {"$ref": "#/components/responses/StorageError"},
-          "503": {"description": "No infrastructure catalog workers are configured, or another infrastructure action is running.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+          "503": {"description": "No infrastructure catalog workers are configured, or another infrastructure action is running. Code worker_unavailable: the worker does not answer, or this build does not implement the action.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "413": {"$ref": "#/components/responses/PayloadTooLarge"},
+          "422": {"$ref": "#/components/responses/InvalidJsonData"}
         }
       }
     },
+    "/api/admin/weight-prepare": {"post": {"operationId": "prepareWeights", "summary": "Prepare a large model for weight reading", "description": "Queues one weight_prepare job for a registered hf or safetensors model of the lane. The job reads the source once and keeps the digests on that worker. POST /api/jobs and MCP cannot create this job.", "requestBody": {"required": true, "x-brewery-max-body-bytes": 4096, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/NewWeightPrepare"}}}}, "responses": {"202": {"description": "The preparation job. An active preparation of the same source returns its job.", "content": {"application/json": {"schema": {"type": "object", "additionalProperties": false, "required": ["job_id"], "properties": {"job_id": {"$ref": "#/components/schemas/Id"}}}}}}, "400": {"description": "The body is malformed or has an unknown field.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}, "403": {"$ref": "#/components/responses/Forbidden"}, "404": {"$ref": "#/components/responses/NotFound"}, "409": {"description": "Code worker_busy or worker_update_required.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}, "413": {"$ref": "#/components/responses/PayloadTooLarge"}, "415": {"$ref": "#/components/responses/UnsupportedMediaType"}, "422": {"$ref": "#/components/responses/InvalidJsonData"}, "500": {"$ref": "#/components/responses/StorageError"}, "503": {"description": "Code worker_unavailable or release_draining.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}}}},
     "/api/admin/ssh-identities": {
       "get": {
         "operationId": "listSshIdentities",
@@ -1913,7 +2150,7 @@
           "properties": {"identities": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["path","label"], "properties": {
             "path": {"type": "string", "pattern": "^/"}, "label": {"type": "string"}
           }}}, "default_configured": {"type": "boolean"}}
-        }}}}, "403": {"$ref": "#/components/responses/Forbidden"}}
+        }}}}, "403": {"$ref": "#/components/responses/Forbidden"}, "500": {"$ref": "#/components/responses/StorageError"}}
       }
     },
     "/api/admin/ssh-host-key": {
@@ -1935,7 +2172,7 @@
           "400": {"$ref": "#/components/responses/BadRequest"}, "403": {"$ref": "#/components/responses/Forbidden"},
           "422": {"description": "The request contains missing, unknown or mistyped fields."},
           "429": {"description": "Another key probe is in progress. Retry after it finishes."},
-          "502": {"description": "No usable Ed25519 key was returned."}, "503": {"description": "The controller cannot run ssh-keyscan."}
+          "502": {"description": "No usable Ed25519 key was returned."}, "503": {"description": "The controller cannot run ssh-keyscan."}, "415": {"$ref": "#/components/responses/UnsupportedMediaType"}, "413": {"$ref": "#/components/responses/PayloadTooLarge"}, "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -1943,13 +2180,13 @@
       "get": {
         "operationId": "listSshHosts",
         "summary": "Read managed SSH definitions without connecting",
-        "responses": {"200": {"description": "The local registry.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SshHostList"}}}}, "403": {"$ref": "#/components/responses/Forbidden"}}
+        "responses": {"200": {"description": "The local registry.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SshHostList"}}}}, "403": {"$ref": "#/components/responses/Forbidden"}, "500": {"$ref": "#/components/responses/StorageError"}}
       },
       "post": {
         "operationId": "createSshHost",
         "summary": "Save a new SSH definition without connecting",
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CreateSshHost"}}}},
-        "responses": {"201": {"$ref": "#/components/responses/SshHostRow"}, "400": {"$ref": "#/components/responses/BadRequest"}, "403": {"$ref": "#/components/responses/Forbidden"}, "409": {"$ref": "#/components/responses/SshHostConflict"}}
+        "responses": {"201": {"$ref": "#/components/responses/SshHostRow"}, "400": {"$ref": "#/components/responses/BadRequest"}, "403": {"$ref": "#/components/responses/Forbidden"}, "409": {"$ref": "#/components/responses/SshHostConflict"}, "503": {"$ref": "#/components/responses/ReleaseDraining"}, "415": {"$ref": "#/components/responses/UnsupportedMediaType"}, "413": {"$ref": "#/components/responses/PayloadTooLarge"}, "422": {"$ref": "#/components/responses/InvalidJsonData"}, "500": {"$ref": "#/components/responses/StorageError"}}
       }
     },
     "/api/admin/ssh-hosts/{id}": {
@@ -1959,14 +2196,15 @@
         "description": "Changing the target or fingerprint resets verification. An installed host permits only a label change. An ID cannot be reused to point existing Library models at a different machine.",
         "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"$ref": "#/components/schemas/SshHostId"}}],
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UpdateSshHost"}}}},
-        "responses": {"200": {"$ref": "#/components/responses/SshHostRow"}, "400": {"$ref": "#/components/responses/BadRequest"}, "403": {"$ref": "#/components/responses/Forbidden"}, "404": {"$ref": "#/components/responses/NotFound"}, "409": {"$ref": "#/components/responses/SshHostConflict"}}
+        "responses": {"200": {"$ref": "#/components/responses/SshHostRow"}, "400": {"$ref": "#/components/responses/BadRequest"}, "403": {"$ref": "#/components/responses/Forbidden"}, "404": {"$ref": "#/components/responses/NotFound"}, "409": {"$ref": "#/components/responses/SshHostConflict"}, "503": {"$ref": "#/components/responses/ReleaseDraining"}, "413": {"$ref": "#/components/responses/PayloadTooLarge"}, "415": {"$ref": "#/components/responses/UnsupportedMediaType"}, "422": {"$ref": "#/components/responses/InvalidJsonData"}, "500": {"$ref": "#/components/responses/StorageError"}}
       },
       "delete": {
         "operationId": "removeSshHost",
         "summary": "Deregister an idle SSH host without deleting any remote data",
-        "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"$ref": "#/components/schemas/SshHostId"}}],
-        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SshRevision"}}}},
-        "responses": {"204": {"description": "Deregistered locally. The remote installation and data are not touched."}, "403": {"$ref": "#/components/responses/Forbidden"}, "404": {"$ref": "#/components/responses/NotFound"}, "409": {"$ref": "#/components/responses/SshHostConflict"}}
+        "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"$ref": "#/components/schemas/SshHostId"}}, {"name": "If-Match", "in": "header", "required": false, "description": "Quoted revision of the definition that you saw.", "schema": {"type": "string", "pattern": "^\"?[0-9]+\"?$"}}],
+        "requestBody": {"required": false, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SshRevision"}}}},
+        "responses": {"204": {"description": "Deregistered locally. The remote installation and data are not touched."}, "403": {"$ref": "#/components/responses/Forbidden"}, "404": {"$ref": "#/components/responses/NotFound"}, "409": {"$ref": "#/components/responses/SshHostConflict"}, "503": {"$ref": "#/components/responses/ReleaseDraining"}, "400": {"$ref": "#/components/responses/BadRequest"}, "413": {"$ref": "#/components/responses/PayloadTooLarge"}, "415": {"$ref": "#/components/responses/UnsupportedMediaType"}, "422": {"$ref": "#/components/responses/InvalidJsonData"}, "500": {"$ref": "#/components/responses/StorageError"}},
+        "description": "Send the revision in If-Match, for example If-Match: \"3\". A JSON body with the revision also works."
       }
     },
     "/api/admin/ssh-hosts/{id}/action": {
@@ -1976,7 +2214,7 @@
         "description": "Test uses the independently obtained Ed25519 fingerprint. Plan requires a verified definition and returns a confirmation digest. Install requires that exact digest and revision. Only a matching verified installation becomes usable by dispatch. No arbitrary commands or file paths are accepted.",
         "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"$ref": "#/components/schemas/SshHostId"}}],
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SshProvisionAction"}}}},
-        "responses": {"200": {"$ref": "#/components/responses/SshHostRow"}, "403": {"$ref": "#/components/responses/Forbidden"}, "404": {"$ref": "#/components/responses/NotFound"}, "409": {"$ref": "#/components/responses/SshHostConflict"}, "502": {"description": "The helper refused or did not return a matching receipt."}, "503": {"description": "No trusted provisioning helper is configured."}}
+        "responses": {"200": {"$ref": "#/components/responses/SshHostRow"}, "403": {"$ref": "#/components/responses/Forbidden"}, "404": {"$ref": "#/components/responses/NotFound"}, "409": {"$ref": "#/components/responses/SshHostConflict"}, "502": {"description": "The helper refused or did not return a matching receipt."}, "503": {"description": "No trusted provisioning helper is configured."}, "415": {"$ref": "#/components/responses/UnsupportedMediaType"}, "400": {"$ref": "#/components/responses/BadRequest"}, "413": {"$ref": "#/components/responses/PayloadTooLarge"}, "422": {"$ref": "#/components/responses/InvalidJsonData"}, "500": {"$ref": "#/components/responses/StorageError"}}
       }
     },
     "/api/profiles/catalog": {
@@ -1986,7 +2224,9 @@
         "description": "Returns the catalog that is embedded in the controller. It lists every tensor of the one supported architecture, the encoding that each built-in profile (v2 and ht43) gives it, whether a custom profile can change it (editable), and the signed byte difference from v2 to ht43 (delta_bytes). The bytes are computed from the layout of the catalog. They are not a measurement of a real output. The catalog_sha256 binds a custom profile to this catalog. The tensors that are not editable keep their built-in encoding.",
         "responses": {
           "200": {"description": "The embedded catalog, as stored.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ProfileCatalog"}}}},
-          "403": {"$ref": "#/components/responses/Forbidden"}
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "304": {"description": "The If-None-Match header names the current ETag. No body."},
+          "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -1997,7 +2237,9 @@
         "description": "Returns the pinned catalog that is embedded in the controller. presets are the whole-model recipes of the pinned upstream quantizer, with aliases. tensor_types are the raw types that the encoder can write. Both mark which entries need an imatrix. The catalog lists no type that the encoder cannot write: it has no IQ1_XXS, and it has no F32 preset. A name in the catalog is not a promise that a given model can use it: the quantizer decides per tensor, and the job fails if the result differs from the plan.",
         "responses": {
           "200": {"description": "The embedded catalog, as stored.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GgufCatalog"}}}},
-          "403": {"$ref": "#/components/responses/Forbidden"}
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "304": {"description": "The If-None-Match header names the current ETag. No body."},
+          "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
     },
@@ -2047,7 +2289,8 @@
           "413": {"$ref": "#/components/responses/PayloadTooLarge"},
           "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
           "422": {"$ref": "#/components/responses/InvalidJsonData"},
-          "500": {"$ref": "#/components/responses/StorageError"}
+          "500": {"$ref": "#/components/responses/StorageError"},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"}
         }
       }
     },
@@ -2067,6 +2310,34 @@
           "413": {"$ref": "#/components/responses/PayloadTooLarge"},
           "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
           "422": {"$ref": "#/components/responses/InvalidJsonData"},
+          "500": {"$ref": "#/components/responses/StorageError"},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"}
+        }
+      }
+    },
+    "/api/conversions/history": {
+      "get": {
+        "operationId": "listConversionHistory",
+        "summary": "Read the conversion history, newest first, one page at a time",
+        "parameters": [
+          {"name":"state","in":"query","schema":{"type":"string","enum":["queued","running","succeeded","failed","cancelled","active","ended"]}},
+          {"name":"format","in":"query","schema":{"type":"string","enum":["hgn","gguf","strata"]},"description":"Output format."},
+          {"name":"host","in":"query","schema":{"type":"string"},"description":"Worker ID."},
+          {"name":"prefix","in":"query","schema":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[0-9A-Za-z-]+$"},"description":"Start of the conversion ID."},
+          {"name":"cursor","in":"query","schema":{"type":"string"},"description":"next_cursor of the previous page. Opaque. Keep the same filters."},
+          {"name":"limit","in":"query","schema":{"type":"integer","minimum":1,"maximum":200,"default":50},"description":"Page size."}
+        ],
+        "responses": {
+          "200": {"description":"One page of conversions","content":{"application/json":{"schema":{
+            "type":"object","additionalProperties":false,"required":["conversions","next_cursor","ended_conversions_total"],
+            "properties":{
+              "conversions":{"type":"array","items":{"$ref":"#/components/schemas/Conversion"}},
+              "next_cursor":{"type":["string","null"],"description":"Null on the last page."},
+              "ended_conversions_total":{"type":"integer","minimum":0,"description":"All ended conversions, without the filters."}
+            }
+          }}}},
+          "400": {"$ref":"#/components/responses/BadRequest"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
           "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
@@ -2123,7 +2394,8 @@
           "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
           "422": {"$ref": "#/components/responses/InvalidJsonData"},
           "500": {"$ref": "#/components/responses/StorageError"},
-          "503": {"$ref": "#/components/responses/ReleaseDraining"}
+          "503": {"$ref": "#/components/responses/ReleaseDraining"},
+          "404": {"$ref": "#/components/responses/NotFound"}
         }
       },
       "get": {
@@ -2131,7 +2403,7 @@
         "summary": "List conversion workflows",
         "responses": {
           "200": {
-            "description": "All stored conversion workflows.",
+            "description": "All queued and running workflows and the 200 ended workflows that changed last, oldest first. Read older ones with listConversionHistory.",
             "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/Conversion"}}}}
           },
           "403": {"$ref": "#/components/responses/Forbidden"},
@@ -2172,7 +2444,8 @@
           "403": {"$ref": "#/components/responses/Forbidden"},
           "404": {"$ref": "#/components/responses/NotFound"},
           "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
-          "500": {"$ref": "#/components/responses/StorageError"}
+          "500": {"$ref": "#/components/responses/StorageError"},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"}
         }
       }
     }
@@ -2195,7 +2468,8 @@
       },
       "ScratchReview": {"required": true, "content": {"application/json": {"schema": {
         "type": "object", "additionalProperties": false, "required": ["sha256"],
-        "properties": {"sha256": {"$ref": "#/components/schemas/ScratchHash"}}
+        "properties": {"sha256": {"$ref": "#/components/schemas/ScratchHash"},
+          "acknowledge_bundle": {"anyOf": [{"$ref": "#/components/schemas/Id"}, {"type": "null"}], "description": "The current check bundle ID. Required when smoke or behavior failed."}}
       }}}}
     },
     "parameters": {
@@ -2258,7 +2532,7 @@
       "LocateEditQueued": {"description": "Queued edit. On success the job result includes the new scratch ID, SHA-256 and optimization losses.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Job"}}}},
       "ScratchBusy": {"description": "Another scratch write is in progress. Retry with the same key.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
       "BadRequest": {"description": "Malformed JSON, invalid header or cursor, or a request that fails controller validation.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
-      "Forbidden": {"description": "The loopback Host, Origin, or Fetch Metadata guard rejected this request.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}, "example": {"error": "host or origin is not allowed"}}}},
+      "Forbidden": {"description": "The loopback Host, Origin, or Fetch Metadata guard rejected this request.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}, "example": {"error": "host or origin is not allowed", "code": "forbidden"}}}},
       "NotFound": {"description": "No record has the given ID.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
       "InvalidPath": {"description": "The path parameter could not be decoded as UTF-8.", "content": {"text/plain": {"schema": {"type": "string"}}}},
       "CreateReplay": {"description": "Same bound idempotency key and typed request; no write. This response contains only the originally allocated ID.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CreatedId"}, "example": {"id": "ed205d69-459b-4088-b750-8cdaec2a9bf7"}}}},
@@ -2273,7 +2547,7 @@
       "DiffBusy": {"description": "Another diff is in progress. Retry later.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
       "UnsupportedMediaType": {"description": "Send Content-Type: application/json for JSON requests or a CLI cancel request.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
       "InvalidJsonData": {"description": "JSON could not be decoded as the request type (for example, wrong field type, unknown top-level field, or missing required field). Kind-specific validation after decoding instead returns 400.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
-      "StorageError": {"description": "A controller storage operation failed.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}, "example": {"error": "controller storage error"}}}},
+      "StorageError": {"description": "A controller storage operation failed.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}, "example": {"error": "controller storage error", "code": "internal_error"}}}},
       "SshHostRow": {"description": "The saved SSH definition.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SshHost"}}}},
       "SshHostConflict": {"description": "The definition is stale, busy, reserved, retired, or not in the required provisioning state.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
       "HfTokenConflict": {"description": "The worker is not eligible, is inactive, or has a queued or running job.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
@@ -2750,9 +3024,10 @@
           "max_children": {"type": "integer", "minimum": 1, "maximum": 3},
           "disk_budget_bytes": {"type": "integer", "minimum": 67108864, "maximum": 68719476736},
           "behavior_direction": {"$ref": "#/components/schemas/BehaviorDirectionConfig"},
-          "registered": {"$ref": "#/components/schemas/RegisteredContrast", "description": "Optional confirmation for a registered search. The controller always takes the registered pin from the stored direction."},
-          "marker": {"type":"string","minLength":1,"maxLength":128,"description":"Configured first-token marker text. Requires a registered direction; omit for reviewed behavior directions."},
-          "marker_tokens": {"type":"array","minItems":1,"maxItems":16,"uniqueItems":true,"items":{"type":"integer","minimum":0,"maximum":262143},"description":"Configured first-token marker token IDs. Requires a registered direction."},
+          "thresholds": {"$ref": "#/components/schemas/ScratchThresholds", "description": "GGUF search only. Limits for the checks of each child. A child passes W4, and can be confirmed, only when smoke and behavior both pass a limit."},
+          "registered": {"$ref": "#/components/schemas/RegisteredContrast", "description": "Required when the direction was fitted on a registered set, and must name that set. It must be a marker set, and marker and marker_tokens are required. HGN search does not support registered contrasts yet."},
+          "marker": {"type":"string","minLength":1,"maxLength":128,"description":"Configured first-token marker text. GGUF screen with a registered direction only; omit for reviewed behavior directions. HGN screens refuse registered directions."},
+          "marker_tokens": {"type":"array","minItems":1,"maxItems":16,"uniqueItems":true,"items":{"type":"integer","minimum":0,"maximum":262143},"description":"Configured first-token marker token IDs. The GGUF screen scores the sum of their first-token probabilities. Requires a registered direction."},
           "alphas":{"type":"array","minItems":1,"maxItems":4,"uniqueItems":true,
             "items":{"$ref":"#/components/schemas/ProjectionAlpha"},"description":"HGN tests every scale; default [1,2]. GGUF tests each specified fit and scale combination at least once; trial_budget must cover them."},
           "last_k_direction_id":{"$ref":"#/components/schemas/Id","description":"Optional matching fit with last_k between 2 and 16. The primary fit must use the single default position."},
@@ -2798,6 +3073,7 @@
           "state": {"enum": ["scratch", "publish_requested", "approved", "discarded"]},
           "sha256": {"$ref": "#/components/schemas/ScratchHash"}, "qualification": {"const": "not release-qualified"},
           "library_model_id": {"anyOf": [{"$ref": "#/components/schemas/Id"}, {"type": "null"}]},
+          "files_discarded_at_ms": {"type": "integer", "minimum": 0, "description": "Present when the operator removed the files of this published lineage record."},
           "provenance": {"$ref": "#/components/schemas/ScratchProvenance"}, "delta": {"$ref": "#/components/schemas/ScratchDelta"},
           "check_bundle": {"$ref": "#/components/schemas/ScratchCheckBundle"},
           "gguf": {"type":"object", "required":["revision_sha256","sha256","converter_version","job_id","bytes"], "properties":{
@@ -2809,15 +3085,38 @@
       },
       "ScratchCheckStatus": {
         "oneOf": [
-          {"type": "object", "additionalProperties": false, "required": ["status"], "properties": {"status": {"const": "passed"}}},
+          {"type": "object", "additionalProperties": false, "required": ["status"], "properties": {"status": {"enum": ["passed", "measured"]}}},
           {"type": "object", "additionalProperties": false, "required": ["status", "reason"],
             "properties": {"status": {"enum": ["failed", "not_run", "reported"]}, "reason": {"type": "string"}}}
-        ]
+        ],
+        "description": "measured: a report exists and no operator threshold judges it; it is not a pass. passed and failed for smoke and behavior come from the thresholds of the check request."
+      },
+      "ScratchLimit": {
+        "type": "object", "additionalProperties": false, "required": ["metric"],
+        "anyOf": [{"required": ["min"]}, {"required": ["max"]}, {"required": ["max_increase"]}, {"required": ["max_decrease"]}],
+        "properties": {
+          "metric": {"type": "string", "description": "A name from measured_report.metrics or behavior_direction.metrics."},
+          "min": {"type": "number", "description": "Lowest accepted child value."},
+          "max": {"type": "number", "description": "Highest accepted child value."},
+          "max_increase": {"type": "number", "minimum": 0, "description": "Largest accepted child minus parent."},
+          "max_decrease": {"type": "number", "minimum": 0, "description": "Largest accepted parent minus child."}
+        }
+      },
+      "ScratchThresholds": {
+        "type": "object", "additionalProperties": false, "minProperties": 1,
+        "description": "Operator limits for one check request. A check passes when each limit of its list holds, and fails otherwise. A check with no list reports measured.",
+        "properties": {
+          "smoke": {"type": "array", "maxItems": 32, "items": {"$ref": "#/components/schemas/ScratchLimit"}},
+          "behavior": {"type": "array", "maxItems": 32, "items": {"$ref": "#/components/schemas/ScratchLimit"}}
+        }
       },
       "ScratchOfflineReport": {
         "type": "object", "additionalProperties": false,
         "required": ["schema", "qualification", "parent_sha256", "revision_sha256", "parent_gguf_sha256", "revision_gguf_sha256", "runner_sha256", "fixture_sha256", "metrics", "parent_generation", "child_generation"],
         "properties": {
+          "script_sha256": {"$ref": "#/components/schemas/ScratchHash", "description": "SHA-256 of the check script that computed the report. Reports stored before it was recorded have none."},
+          "interpreter_sha256": {"$ref": "#/components/schemas/ScratchHash"},
+          "registered_script_sha256": {"$ref": "#/components/schemas/ScratchHash"},
           "schema": {"const": "brewery.scratch-behavior.v1"},
           "qualification": {"const": "not release-qualified"},
           "parent_sha256": {"$ref": "#/components/schemas/ScratchHash"},
@@ -3092,6 +3391,7 @@
           "integrity": {"$ref": "#/components/schemas/ScratchCheckStatus"},
           "smoke": {"$ref": "#/components/schemas/ScratchCheckStatus"},
           "behavior": {"$ref": "#/components/schemas/ScratchCheckStatus"},
+          "thresholds": {"$ref": "#/components/schemas/ScratchThresholds"},
           "behavior_direction": {"$ref": "#/components/schemas/BehaviorDirectionReport"},
           "registered_marker": {"$ref": "#/components/schemas/RegisteredMarkerReport"},
           "hgn_stored": {"$ref": "#/components/schemas/HgnStoredChecksReport"},
@@ -3172,11 +3472,7 @@
           "paths": {"type": "object", "additionalProperties": {"type": "object"}}, "components": {"type": "object"}
         }
       },
-      "Error": {
-        "description": "Controller JSON errors use Content-Type: application/json, Brewery-Error: 1, and exactly one string field named error. A proxy can return a 4xx without confirming that the controller rejected the request.",
-        "type": "object", "required": ["error"], "additionalProperties": false,
-        "properties": {"error": {"type": "string", "description": "Human-readable diagnostic, not a stable machine code."}}
-      },
+      "Error": {"description": "Each controller JSON error uses Content-Type: application/json, Brewery-Error: 1, a human-readable error and a stable code. A proxy can return a 4xx without confirming that the controller rejected the request. /mcp uses JSON-RPC errors instead.", "type": "object", "required": ["error", "code"], "additionalProperties": false, "properties": {"error": {"type": "string", "description": "Human-readable diagnostic. The text can change."}, "code": {"$ref": "#/components/schemas/ErrorCode"}, "field": {"type": "string", "description": "With invalid_setting: the name of the refused setting."}}},
       "Id": {"type": "string", "format": "uuid"},
       "CreatedId": {
         "type": "object", "required": ["id"], "additionalProperties": false, "properties": {"id": {"$ref": "#/components/schemas/Id"}}
@@ -3268,7 +3564,7 @@
       "HostCapabilityMap": {
         "type": "object",
         "description": "Per-worker availability. It has one boolean for each job kind and the extra capabilities listed below. hf_download is false unless the operator opts in to managed Hugging Face downloads. convert_components is true only if the operator enabled component replacement for a Hugging Face source. custom_profiles is true only if the operator enabled custom profiles with a separate CPU-only converter. gguf_output is true only if the operator set up the GGUF quantizer. gguf_hf_output also requires the bounded Hugging Face exporter. gguf_safetensors_output is a separate opt-in for workers that can pass standalone SafeTensors and a registered assets directory to that exporter. It requires gguf_output; gguf_hf_output alone does not enable it. gguf_layer_recipe opts a worker in to managed GGUF layer recipes; gguf_output and the applicable source capability are also required. This flag is not a job kind and is not in the aggregate capabilities map. weight_visual enables inventory, tiles, and source-pinned proposals and tuning. weight_hgn enables native HGN sources. weight_packed allows packed weight jobs. weight_safetensors enables standalone SafeTensors and indexed HF weight jobs. The weight capabilities are additional to the per-job opt-in and are false by default. The reasons map can say why.",
-        "propertyNames": {"anyOf": [{"$ref": "#/components/schemas/JobKind"}, {"enum": ["convert_components", "custom_profiles", "gguf_output", "gguf_hf_output", "gguf_safetensors_output", "gguf_rocmfpx_output", "gguf_layer_recipe", "gguf_indexed_scratch_output", "hgn_layer_recipe", "hy4_plan", "hy4_encode", "weight_visual", "weight_hgn", "weight_packed", "weight_safetensors", "gguf_generate", "hf_generate", "gguf_quality_ready", "indexed_gguf_quality_ready", "indexed_gguf_generate", "indexed_hf_generate"]}]},
+        "propertyNames": {"anyOf": [{"$ref": "#/components/schemas/JobKind"}, {"enum": ["convert_components", "custom_profiles", "gguf_output", "gguf_hf_output", "gguf_safetensors_output", "gguf_rocmfpx_output", "gguf_layer_recipe", "gguf_indexed_scratch_output", "hgn_layer_recipe", "hy4_plan", "hy4_encode", "weight_visual", "weight_hgn", "weight_packed", "weight_safetensors", "gguf_generate", "hf_generate", "gguf_quality_ready", "indexed_gguf_quality_ready", "indexed_gguf_generate", "indexed_hf_generate", "qwen4_direction", "scratch_hgn_ablation", "strata_writer"]}]},
         "additionalProperties": {"type": "boolean"}, "minProperties": 25
       },
       "ConfiguredToken": {"type": "string", "pattern": "^[A-Za-z0-9._:-]{1,128}$"},
@@ -3325,6 +3621,7 @@
           "benchmarks": {"type": "array", "items": {"$ref": "#/components/schemas/BenchmarkChoice"}},
           "quantization_pool": {"type": "boolean"},
           "scheduling_paused": {"type": "boolean"},
+          "excluded_reason": {"type": "string", "description": "Present when this worker's configuration or saved policy is unusable. The worker receives no work."},
           "resource_bounds": {"$ref": "#/components/schemas/AdminResourceBounds"},
           "resources": {"$ref": "#/components/schemas/AdminResourceLimits"},
           "quantization_backends": {
@@ -3334,12 +3631,13 @@
         }
       },
       "WorkbenchState": {
-        "type": "object", "required": ["hosts", "models", "prompts", "jobs", "capabilities", "eligibility", "event_cursor"], "additionalProperties": false,
+        "type": "object", "required": ["hosts", "models", "prompts", "jobs", "ended_jobs_total", "capabilities", "eligibility", "event_cursor"], "additionalProperties": false,
         "properties": {
           "hosts": {"type": "array", "items": {"$ref": "#/components/schemas/Host"}},
           "models": {"type": "array", "items": {"$ref": "#/components/schemas/Model"}},
           "prompts": {"type": "array", "items": {"$ref": "#/components/schemas/Prompt"}},
-          "jobs": {"type": "array", "items": {"$ref": "#/components/schemas/Job"}},
+          "jobs": {"type": "array", "items": {"$ref": "#/components/schemas/Job"}, "description": "All queued and running jobs and the 200 ended jobs that finished last, in the order the controller accepted them. Read older jobs with listJobs or getJob."},
+          "ended_jobs_total": {"type": "integer", "minimum": 0, "description": "All ended jobs that the controller keeps."},
           "capabilities": {"$ref": "#/components/schemas/CapabilityMap", "description": "A capability is true when at least one configured worker supports it."},
           "eligibility": {"$ref": "#/components/schemas/WorkflowEligibility"},
           "event_cursor": {"$ref": "#/components/schemas/EventCursor"}
@@ -3348,11 +3646,12 @@
       "ChangeEvent": {
         "type": "object", "required": ["id", "kind", "entity_id"], "additionalProperties": false,
         "properties": {
-          "id": {"$ref": "#/components/schemas/EventCursor"}, "entity_id": {"$ref": "#/components/schemas/Id"},
-          "kind": {"enum": ["job.created", "job.updated", "model.created", "model.updated", "model.deleted", "prompt.created", "prompt.updated", "prompt.deleted"]},
-          "state": {"$ref": "#/components/schemas/JobState"}
+          "id": {"$ref": "#/components/schemas/EventCursor"},
+          "entity_id": {"type": "string", "description": "ID of the changed record. For hosts.changed, a worker ID, or * for several or all workers."},
+          "kind": {"enum": ["job.created", "job.updated", "model.created", "model.updated", "model.deleted", "prompt.created", "prompt.updated", "prompt.deleted", "conversion.created", "conversion.updated", "scratch.created", "scratch.updated", "finding.created", "finding.updated", "hosts.changed"]},
+          "state": {"type": "string", "description": "The current state of a job, conversion or scratch revision."}
         },
-        "if": {"properties": {"kind": {"enum": ["job.created", "job.updated"]}}},
+        "if": {"properties": {"kind": {"enum": ["job.created", "job.updated", "conversion.created", "conversion.updated", "scratch.created", "scratch.updated"]}}},
         "then": {"required": ["state"]}, "else": {"not": {"required": ["state"]}}
       },
       "ResyncEvent": {
@@ -3363,36 +3662,20 @@
         "type": "object",
         "required": ["id", "kind", "host", "pool_slot", "state", "progress", "input_ids", "options", "cancel_requested", "has_result", "created_at", "updated_at"],
         "properties": {
-          "id": {"$ref": "#/components/schemas/Id"}, "kind": {"anyOf":[{"$ref":"#/components/schemas/JobKind"},{"enum":["scratch_gguf", "scratch_checks", "scratch_locate_edit", "scratch_hgn_ablation", "scratch_hgn_checks", "scratch_indexed_hf", "weight_spectra", "search_ablation", "screen_ablation", "screen_hgn_ablation", "qwen4_ablation_screen", "heretic", "heretic_reproduce", "imported_direction", "runtime"]}]},
+          "id": {"$ref": "#/components/schemas/Id"}, "kind": {"anyOf":[{"$ref":"#/components/schemas/JobKind"},{"enum":["scratch_gguf", "scratch_checks", "scratch_locate_edit", "scratch_hgn_ablation", "scratch_hgn_checks", "scratch_indexed_hf", "weight_spectra", "search_ablation", "screen_ablation", "screen_hgn_ablation", "qwen4_ablation_screen", "heretic", "heretic_reproduce", "imported_direction", "runtime", "weight_prepare"]}]},
           "host": {"anyOf": [{"$ref": "#/components/schemas/HostId"}, {"const": "auto"}], "description": "Concrete worker ID, or auto before assignment of a pool conversion."},
           "requested_host": {"const": "auto", "description": "Present if auto conversion routing was requested."},
           "pool_slot": {"type": "boolean"}, "state": {"$ref": "#/components/schemas/JobState"}, "progress": {"type": "string"},
           "progress_detail": {"$ref": "#/components/schemas/ProgressDetail"},
+          "started_at": {"type": ["integer", "null"], "minimum": 0, "description": "Unix time in milliseconds of the first dispatch. Null if the job did not start or was stored before this field existed."},
+          "finished_at": {"type": ["integer", "null"], "minimum": 0, "description": "Unix time in milliseconds of the terminal state. Null while the job is active or if it was stored before this field existed."},
           "input_ids": {"type": "array", "maxItems": 32, "items": {"$ref": "#/components/schemas/Id"}},
-          "options": {
-            "description": "Enqueued options; see the request schema for the corresponding kind.",
-            "anyOf": [
-              {"$ref": "#/components/schemas/CompareOptions"}, {"$ref": "#/components/schemas/ConversionOptions"},
-              {"$ref": "#/components/schemas/VerifyOptions"}, {"$ref": "#/components/schemas/GenerateOptions"},
-              {"$ref": "#/components/schemas/BaselineOptions"}, {"$ref": "#/components/schemas/BenchmarkOptions"},
-              {"$ref": "#/components/schemas/CacheCleanupOptions"}, {"$ref": "#/components/schemas/EmptyOptions"},
-              {"$ref": "#/components/schemas/GgufLayerRecipeOptions"},
-              {"$ref": "#/components/schemas/Exl3LayerOptions"},
-              {"type": "object", "required": ["kind", "base_sha256"], "properties": {"kind": {"enum": ["heretic", "heretic_reproduce"]}, "base_sha256": {"$ref": "#/components/schemas/ScratchHash"}}},
-              {"$ref": "#/components/schemas/HgnLayerRecipeOptions"},
-              {"$ref": "#/components/schemas/AblationSearchRequest"},
-              {"$ref": "#/components/schemas/WeightSpectraFilter"},
-              {"$ref": "#/components/schemas/GgufQualityOptions"},
-              {"$ref": "#/components/schemas/StrataVerifyOptions"},
-              {"$ref": "#/components/schemas/GgufRuntimeOptions"},
-              {"$ref": "#/components/schemas/OfflineEvaluationOptions"}
-            ]
-          },
+          "options": {"type": "object", "description": "Enqueued options. See the request schema of the kind. The controller can add its own keys, for example preset or hy4_overrides on a conversion stage, so this object is open."},
           "prompt_id": {"$ref": "#/components/schemas/Id"},
           "format": {"enum": ["gguf", "strata"], "description": "Present on a child job of a GGUF or STRATA conversion. Absent means HGN."},
           "profile_revision": {"$ref": "#/components/schemas/ProfileRevision", "description": "Present on a child job of a conversion workflow that uses a custom profile. The recipe is not in options or in the job detail."},
-          "cancel_requested": {"type": "boolean"}, "has_result": {"type": "boolean"}, "error": {"type": "string"},
-          "created_at": {"$ref": "#/components/schemas/UnixMillis"}, "updated_at": {"$ref": "#/components/schemas/UnixMillis"}
+          "cancel_requested": {"type": "boolean"}, "has_result": {"type": "boolean"}, "error": {"type": "string"}, "error_code": {"$ref": "#/components/schemas/JobErrorCode"},
+          "created_at": {"$ref": "#/components/schemas/UnixMillis"}, "updated_at": {"$ref": "#/components/schemas/UnixMillis"}, "host_slot": {"type": "integer", "minimum": 0, "description": "Slot of a pool worker."}, "dispatch_resources": {"$ref": "#/components/schemas/AdminResourceLimits"}, "local_edit": {"const": true, "description": "The controller's own CPU editor runs the job."}, "remote_editor": {"type": "string", "format": "uuid", "description": "Generation of the SSH weight editor that runs the job."}, "directory_revision": {"type": "integer", "minimum": 0}, "scratch_job": {"const": true}
         }
       },
       "UnixMillis": {"type": "integer", "minimum": 0, "description": "Milliseconds since the Unix epoch."},
@@ -3755,8 +4038,8 @@
           "target_id":{"$ref":"#/components/schemas/CircuitToken"},
           "contrast_id":{"anyOf":[{"$ref":"#/components/schemas/CircuitToken"},{"type":"null"}]},
           "clean_metric":{"type":"number"},"corrupt_metric":{"type":"number"},
-          "pearson_r":{"type":["number","null"],"minimum":-1,"maximum":1,"description":"Signed Pearson r across measured sites only. Null if fewer than two measurements or either variable is constant."},
-          "spearman_rho":{"type":["number","null"],"minimum":-1,"maximum":1,"description":"Signed Spearman rank correlation across measured sites only. Ties use mean ranks. Null if fewer than two measurements or either variable is constant."},
+          "pearson_r":{"type":["number","null"],"minimum":-1,"maximum":1,"description":"Signed Pearson r across measured sites only. Null if fewer than four measurements or either variable is constant."},
+          "spearman_rho":{"type":["number","null"],"minimum":-1,"maximum":1,"description":"Signed Spearman rank correlation across measured sites only. Ties use mean ranks. Null if fewer than four measurements or either variable is constant."},
           "top_k":{"type":"integer","minimum":1,"maximum":32},
           "sample_lower":{"type":"integer","minimum":0,"maximum":31},
           "manifest_sha256":{"$ref":"#/components/schemas/Sha256"},"executable_sha256":{"$ref":"#/components/schemas/Sha256"},
@@ -3882,7 +4165,8 @@
           "properties":{
             "id":{"$ref":"#/components/schemas/Id"},"version":{"type":"integer","minimum":1},
             "created_at_ms":{"type":"integer","minimum":0},
-            "weights_sha256":{"$ref":"#/components/schemas/ScratchHash"},"weights_bytes":{"type":"integer","minimum":1,"maximum":134217728}
+            "weights_sha256":{"$ref":"#/components/schemas/ScratchHash"},"weights_bytes":{"type":"integer","minimum":1,"maximum":134217728},
+            "removed_at_ms":{"type":"integer","minimum":0,"description":"Present after the weights of this version were removed."}
           }
         }],
         "unevaluatedProperties":false
@@ -4017,13 +4301,14 @@
       "TraceSummary": {
         "type":"object",
         "allOf":[{"$ref":"#/components/schemas/TraceExport"}],
-        "required":["schema_version","prompt","model","model_id","model_sha256","spec","tokens","tensor_count","missing_count","intervention_count","logit_lens_count","model_logits_count"],
+        "required":["schema_version","prompt","model","model_id","model_sha256","executable_sha256","spec","tokens","tensor_count","missing_count","intervention_count","logit_lens_count","model_logits_count"],
         "oneOf":[{"required":["lanternfish_commit"]},{"required":["runtime","runtime_sha256"]}],
         "properties":{
           "schema_version":{"const":1},"prompt":{"type":"integer"},"model":{"type":"object"},
           "model_id":{"$ref":"#/components/schemas/Id"},"model_sha256":{"$ref":"#/components/schemas/Sha256"},
           "lanternfish_commit":{"type":"string"},"runtime":{"const":"hgn_cpu"},
           "runtime_sha256":{"$ref":"#/components/schemas/Sha256"},"spec":{"$ref":"#/components/schemas/TraceCapture"},
+          "executable_sha256":{"$ref":"#/components/schemas/Sha256","description":"Digest of the executable that ran this trace."},
           "tokens":{"type":"array","items":{"type":"object","required":["position","token_id"],"properties":{"position":{"$ref":"#/components/schemas/TracePosition"},"token_id":{"type":"integer"}}}},
           "tensor_count":{"type":"integer"},"missing_count":{"type":"integer"},"intervention_count":{"type":"integer"},
           "hgn_projection":{"type":"object","additionalProperties":false,
@@ -4199,7 +4484,7 @@
           },
           "evaluation": {
             "type": "object", "required": ["status"],
-            "properties": {"status": {"enum": ["managed", "profile_only", "unavailable"]}, "reason": {"type": "string"}, "reason_detail": {"$ref": "#/components/schemas/FixReason"}}
+            "properties": {"status": {"enum": ["managed", "profile_only"]}, "reason": {"type": "string"}, "reason_detail": {"$ref": "#/components/schemas/FixReason"}}
           },
           "profile_binding": {"type": "string", "description": "Opaque binding for the selected controller-stored profile."},
           "saved_profile": {"$ref": "#/components/schemas/NewSettings", "description": "Previously saved controller profile available for review. Not automatically applied to a worker."},
@@ -4238,7 +4523,7 @@
           "model": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Provider model ID, at most 200 UTF-8 bytes."},
           "max_tokens": {"type": "integer", "minimum": 1, "maximum": 16384, "description": "Maximum output tokens per request. Cannot exceed max_session_tokens."},
           "max_steps": {"type": "integer", "minimum": 1, "maximum": 32, "description": "Maximum provider requests and maximum tool calls in one session."},
-          "max_session_tokens": {"type": "integer", "minimum": 1, "maximum": 250000, "description": "Total provider-reported input and output token limit. Input use is known only after a request finishes."},
+          "max_session_tokens": {"type": "integer", "minimum": 1, "maximum": 250000, "description": "Total provider-reported input and output token limit. Cached input counts as one tenth. Input use is known only after a request finishes."},
           "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 900},
           "request_timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 120}
         }
@@ -4253,7 +4538,10 @@
           "id": {"$ref": "#/components/schemas/Id"}, "goal": {"type": "string"}, "model_id": {"$ref": "#/components/schemas/Id"},
           "status": {"enum": ["running", "completed", "cancelled", "failed", "budget_exhausted"]},
           "steps": {"type": "integer", "minimum": 0}, "tokens": {"type": "integer", "minimum": 0},
-          "scratch_ids": {"type": "array", "items": {"$ref": "#/components/schemas/Id"}},
+          "scratch_ids": {"type": "array", "items": {"$ref": "#/components/schemas/Id"}, "description": "Revisions that the session or its queued jobs made. A revision that the session only read is not listed."},
+          "job_ids": {"type": "array", "items": {"$ref": "#/components/schemas/Id"}, "description": "Jobs that the session queued, with the jobs of its conversions. They continue after a cancel. Jobs of a finding replay are not listed."},
+          "conversion_ids": {"type": "array", "items": {"$ref": "#/components/schemas/Id"}},
+          "provider": {"$ref": "#/components/schemas/AgentProvider", "description": "Provider, model and limits of this session. Absent for sessions that an earlier release recorded."},
           "message": {"type": ["string", "null"]}
         }
       },
@@ -4261,8 +4549,8 @@
         "allOf": [{"$ref": "#/components/schemas/AgentSessionSummary"}, {"type": "object", "required": ["entries"], "properties": {
           "entries": {"type": "array", "items": {"oneOf": [
             {"type": "object", "required": ["kind", "text"], "properties": {"kind": {"const": "assistant"}, "text": {"type": "string"}}},
-            {"type": "object", "required": ["kind", "name", "arguments"], "properties": {"kind": {"const": "tool_call"}, "name": {"type": "string"}, "arguments": {"type": "object"}}},
-            {"type": "object", "required": ["kind", "name", "result"], "properties": {"kind": {"const": "tool_result"}, "name": {"type": "string"}, "result": {}}}
+            {"type": "object", "required": ["kind", "name", "arguments"], "properties": {"kind": {"const": "tool_call"}, "name": {"type": "string"}, "arguments": {"type": "object"}, "changes_state": {"type": "boolean", "description": "The tool writes to the workbench."}}},
+            {"type": "object", "required": ["kind", "name", "result"], "properties": {"kind": {"const": "tool_result"}, "name": {"type": "string"}, "result": {}, "failed": {"type": "boolean", "description": "The result is an error."}}}
           ]}}
         }}]
       },
@@ -4328,7 +4616,7 @@
         "properties": {"action": {"const": "set_resource_policy"}, "worker": {"$ref": "#/components/schemas/AdminToken"}, "allow_pool": {"type": "boolean"}}
       },
       "AdminAction": {
-        "oneOf": [{"$ref": "#/components/schemas/AdminWorkerAction"}, {"$ref": "#/components/schemas/AdminRuntimeAction"}, {"$ref": "#/components/schemas/AdminPolicyAction"}, {"$ref": "#/components/schemas/AdminHostPolicyAction"}, {"$ref": "#/components/schemas/AdminHostResourcesAction"}, {"$ref": "#/components/schemas/AdminWeightEditorAction"}, {"$ref": "#/components/schemas/AdminWeightEditorSetupAction"}]
+        "oneOf": [{"$ref": "#/components/schemas/AdminWorkerAction"}, {"$ref": "#/components/schemas/AdminRuntimeAction"}, {"$ref": "#/components/schemas/AdminPolicyAction"}, {"$ref": "#/components/schemas/AdminHostPolicyAction"}, {"$ref": "#/components/schemas/AdminHostResourcesAction"}, {"$ref": "#/components/schemas/AdminWeightEditorAction"}, {"$ref": "#/components/schemas/AdminWeightEditorSetupAction"}, {"$ref": "#/components/schemas/AdminSetWorkerSettingsAction"}, {"$ref": "#/components/schemas/AdminProbeWorkerSettingsAction"}, {"$ref": "#/components/schemas/AdminUpdateWorkerAction"}]
       },
       "WeightCalibrationMatrix": {
         "type": "array", "minItems": 1, "maxItems": 1024,
@@ -4420,9 +4708,11 @@
           "granted": {"type": "array", "items": {"$ref": "#/components/schemas/AbsoluteWorkerPath"}}}
       },
       "AdminHostPolicy": {
-        "type": "object", "required": ["id", "name", "revision", "paused", "draining", "disabled_jobs", "installed_jobs", "allowed_jobs", "resources", "effective_resources", "resource_bounds", "weight_editor"],
+        "type": "object", "required": ["id", "name", "revision", "paused", "draining", "disabled_jobs", "installed_jobs", "allowed_jobs", "resources", "effective_resources", "resource_bounds", "weight_editor", "lanes"],
         "properties": {"id": {"$ref": "#/components/schemas/HostId"}, "name": {"$ref": "#/components/schemas/Name"},
           "model_directories": {"$ref": "#/components/schemas/AdminModelDirectories"},
+          "excluded_reason": {"type": "string", "description": "Why the controller excludes this worker."},
+          "lanes": {"type": "array", "items": {"$ref": "#/components/schemas/WorkerLane"}},
           "revision": {"type": "integer", "minimum": 0}, "paused": {"type": "boolean"}, "draining": {"type": "boolean"},
           "weight_editor": {"type": "object", "required": ["available", "enabled", "capabilities"], "properties": {
             "available": {"type": "boolean", "description": "A verified editor is available for this control."},
@@ -4746,7 +5036,9 @@
             "description": "Model record of the converted output. GGUF also waits for the runtime stage if the worker opts in and the output is a stock text model. Without runtime evidence, GGUF quality_status is not_checked. Managed native HGN layer recipes wait for verification. Ordinary HGN can register before verification. Check state."
           },
           "created_at": {"$ref": "#/components/schemas/UnixMillis"}, "updated_at": {"$ref": "#/components/schemas/UnixMillis"},
-          "finished_at": {"$ref": "#/components/schemas/UnixMillis"}
+          "finished_at": {"$ref": "#/components/schemas/UnixMillis"},
+          "decode_backend": {"$ref": "#/components/schemas/EncoderBackend"},
+          "indexed_editor": {"type": "string", "format": "uuid"}
         }
       },
       "PlanJob": {
@@ -5451,14 +5743,19 @@
             "type": "object", "required": ["id", "n", "exact_mcnemar_p", "holm_adjusted_p", "w4_passed"],
             "properties": {
               "id": {"$ref": "#/components/schemas/Id"},
-              "n": {"const": 32},
+              "n": {"type": "integer", "minimum": 1, "maximum": 512, "description": "32 for a reviewed behavior; the marker partition size for a registered contrast."},
+              "w4_status": {"enum": ["passed", "failed", "measured", "not_run"]},
               "exact_mcnemar_p": {"type": "number", "minimum": 0, "maximum": 1},
               "holm_adjusted_p": {"type": "number", "minimum": 0, "maximum": 1},
               "w4_passed": {"type": "boolean"}
             }
           }},
           "finding": {"enum": ["stock_screen_marker_not_observed", "no_screen_setting_outperformed_matched_random_control",
-            "screen_effect_not_on_pareto_front", "screen_effect_not_confirmed_by_weight_edit", "screen_effect_confirmed_by_weight_edit"]}
+            "screen_effect_not_on_pareto_front", "screen_effect_not_confirmed_by_weight_edit", "screen_effect_confirmed_by_weight_edit",
+            "weight_edit_confirmation_incomplete"]},
+          "failure": {"type": "object", "additionalProperties": false, "required": ["trial", "error"],
+            "description": "Present on a failed job: the selected trial that stopped the confirmation. Earlier children are kept.",
+            "properties": {"trial": {"type": "integer", "minimum": 0}, "error": {"type": "string"}}}
         }
       },
       "DirectionAnnotation":{"type":"object","additionalProperties":false,"required":["author","created_at_ms","text"],"properties":{
@@ -5750,9 +6047,32 @@
         "type": "object", "required": ["removed", "skipped"], "not": {"required": ["kind"]},
         "properties": {
           "removed": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/components/schemas/Sha256"}},
-          "skipped": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/components/schemas/Sha256"}}
+          "skipped": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/components/schemas/Sha256"}},
+          "swept": {"type": "array", "uniqueItems": true, "description": "Failed or cancelled jobs whose work directory was removed.", "items": {"$ref": "#/components/schemas/Id"}}
         }
-      }
+      },
+      "ErrorCode": {"type": "string", "description": "Stable machine code. release_draining and calibration_registered name one cause; the others follow the status.", "enum": ["invalid_request", "forbidden", "not_found", "method_not_allowed", "not_acceptable", "conflict", "payload_too_large", "unsupported_media_type", "invalid_data", "busy", "internal_error", "bad_gateway", "unavailable", "timeout", "release_draining", "calibration_registered", "gone", "invalid_setting", "revision_conflict", "worker_busy", "worker_update_required", "worker_unavailable"]},
+      "WorkerLaneId": {"type": "string", "enum": ["editor", "worker", "download"], "description": "editor is the weight editor of a worker, worker is its main worker entry, download is the backend downloader."},
+      "WorkerFormats": {"type": "object", "additionalProperties": false, "required": [], "properties": {"visual": {"type": "boolean"}, "packed": {"type": "boolean"}, "hgn": {"type": "boolean"}, "safetensors": {"type": "boolean"}}},
+      "WorkerToolId": {"type": "string", "enum": ["weight_edit", "weight_tune", "exl3_checkpoint", "compiled_program_python", "compiled_program_script", "converter", "component_converter", "custom_converter", "converter_admission", "eval", "eval_advbench", "eval_thinkingcap", "gguf_hf_exporter", "gguf_python", "gguf_quantizer", "gguf_rocmfpx_quantizer", "gguf_safetensors", "gguf_llama_server", "gguf_perplexity", "gguf_quality_corpus", "llama_cpp", "heretic_runtime", "hgn_trace_python", "hgn_trace_assets", "inspect_python", "inspect_tool", "lanternfish", "lanternfish_ablation", "lanternfish_edit", "lanternfish_edit_lib_dir", "lanternfish_edit_cuda", "lanternfish_edit_cuda_lib_dir", "lanternfish_edit_rocm", "lanternfish_edit_rocm_lib_dir", "lanternfish_projection", "lanternfish_projection_lib_dir", "lanternfish_routing", "lanternfish_routing_lib_dir", "lanternfish_trace", "lanternfish_trace_lib_dir", "layer_hgn_helper", "offline_python_stdlib", "cupti_collector", "qwen4_python", "qwen4_python_base", "qwen4_llama_cpp", "qwen4_quantizer", "qwen4_imatrix", "qwen4_reviewed_tokenizer", "qwen4_direction_runtime", "runtime_eval", "runtime_eval_python", "scratch_checks_runner", "scratch_checks_runner_lib_dir", "scratch_checks_script", "strata_python", "strata_writer", "strata_layout", "strata_ple", "strata_ple_donor", "admission", "hf_gguf_build_queue", "exl3_gpu_queue", "qsa_python", "qsa_trainer", "qsa_gpu_queue", "hgn_build_admission", "hfr", "publish_python", "gguf_split"]},
+      "WorkerToolChoice": {"type": "object", "additionalProperties": false, "required": ["path"], "properties": {"path": {"$ref": "#/components/schemas/AbsoluteWorkerPath"}, "sha256": {"$ref": "#/components/schemas/Sha256"}}},
+      "WorkerOverrides": {"type": "object", "additionalProperties": false, "description": "An absent field inherits the installation baseline. directories, when present, is the full list of model directories of the lane: it replaces the installed list.", "required": [], "properties": {"formats": {"$ref": "#/components/schemas/WorkerFormats"}, "cpu_threads": {"type": "integer", "minimum": 1, "maximum": 64}, "min_free_ram_bytes": {"type": "integer", "minimum": 0, "maximum": 17592186044416}, "disk_reserve_bytes": {"type": "integer", "minimum": 0, "maximum": 1125899906842624}, "concurrency": {"type": "integer", "minimum": 1, "maximum": 16}, "verify_bytes": {"type": "integer", "minimum": 1, "maximum": 67108864}, "engine_deadline_secs": {"type": "integer", "minimum": 1, "maximum": 2592000}, "engine_stall_secs": {"type": "integer", "minimum": 1, "maximum": 2592000}, "engine_log_cap_bytes": {"type": "integer", "minimum": 4096, "maximum": 4294967296}, "directories": {"type": "array", "maxItems": 64, "uniqueItems": true, "items": {"$ref": "#/components/schemas/AbsoluteWorkerPath"}}, "tools": {"type": "object", "propertyNames": {"$ref": "#/components/schemas/WorkerToolId"}, "additionalProperties": {"$ref": "#/components/schemas/WorkerToolChoice"}}}},
+      "WorkerEffectiveValue": {"type": "object", "additionalProperties": false, "required": ["value", "source"], "properties": {"value": {"type": ["integer", "boolean", "null"]}, "source": {"enum": ["baseline", "override", "clamped"]}}},
+      "WorkerToolState": {"type": "object", "additionalProperties": false, "required": ["ok"], "properties": {"requested_path": {"type": "string"}, "resolved_path": {"type": "string"}, "sha256": {"$ref": "#/components/schemas/Sha256"}, "required_sha256": {"type": "string"}, "version": {"type": "string"}, "ok": {"type": "boolean"}, "reason": {"type": "string"}}},
+      "WorkerDirectoryState": {"type": "object", "additionalProperties": false, "required": ["path", "ok"], "properties": {"path": {"type": "string"}, "ok": {"type": "boolean"}, "reason": {"type": "string"}}},
+      "WorkerEffective": {"type": "object", "additionalProperties": false, "description": "What the worker reports that it applies.", "required": ["values", "tools", "bounds", "supported", "directories", "worker_build", "protocol"], "properties": {"values": {"type": "object", "additionalProperties": {"$ref": "#/components/schemas/WorkerEffectiveValue"}}, "tools": {"type": "object", "propertyNames": {"$ref": "#/components/schemas/WorkerToolId"}, "additionalProperties": {"$ref": "#/components/schemas/WorkerToolState"}}, "bounds": {"type": "object", "additionalProperties": {"$ref": "#/components/schemas/AdminResourceRange"}}, "supported": {"type": "array", "items": {"type": "string"}}, "directories": {"type": "array", "items": {"$ref": "#/components/schemas/WorkerDirectoryState"}}, "worker_build": {"type": "string"}, "protocol": {"type": "integer", "minimum": 0}}},
+      "WorkerSettingField": {"type": "object", "additionalProperties": false, "required": ["name", "group", "editable"], "properties": {"name": {"type": "string", "description": "A field of WorkerOverrides (formats.visual, cpu_threads, directories, tools.<id>) or a read-only installation value."}, "group": {"type": "string"}, "editable": {"type": "boolean"}, "reason": {"type": "string"}, "min": {"type": "integer", "minimum": 0}, "max": {"type": "integer", "minimum": 0}, "unit": {"type": "string"}}},
+      "WorkerWeightProof": {"type": "object", "additionalProperties": false, "required": ["model_id", "bundle_sha256", "bytes", "members", "completed_at_ms", "state"], "properties": {"model_id": {"$ref": "#/components/schemas/Id"}, "bundle_sha256": {"$ref": "#/components/schemas/Sha256"}, "bytes": {"type": "integer", "minimum": 0}, "members": {"type": "integer", "minimum": 0}, "completed_at_ms": {"$ref": "#/components/schemas/UnixMillis"}, "state": {"enum": ["ready", "changed", "unknown"]}}},
+      "WorkerUpdateState": {"type": "object", "additionalProperties": false, "description": "reason says why the lane cannot be updated, or why the last update or rollback failed.", "required": ["available", "can_update", "rollback_available"], "properties": {"available": {"type": "boolean"}, "can_update": {"type": "boolean"}, "reason": {"type": "string"}, "rollback_available": {"type": "boolean"}}},
+      "WorkerVerifiedSettings": {"type": "object", "additionalProperties": false, "required": ["revision", "checked_at_ms", "effective"], "properties": {"revision": {"type": "integer", "minimum": 0}, "checked_at_ms": {"$ref": "#/components/schemas/UnixMillis"}, "effective": {"$ref": "#/components/schemas/WorkerEffective"}}},
+      "WorkerLane": {"type": "object", "additionalProperties": false, "description": "Requested settings and the last settings that the worker verified. A failed check keeps verified.", "required": ["id", "label", "revision", "status", "requested", "fields", "proofs"], "properties": {"id": {"$ref": "#/components/schemas/WorkerLaneId"}, "label": {"type": "string"}, "revision": {"type": "integer", "minimum": 0}, "status": {"enum": ["unchecked", "checking", "verified", "stale", "unsupported", "failed"]}, "reason": {"type": "string"}, "requested": {"$ref": "#/components/schemas/WorkerOverrides"}, "verified": {"$ref": "#/components/schemas/WorkerVerifiedSettings"}, "fields": {"type": "array", "items": {"$ref": "#/components/schemas/WorkerSettingField"}}, "proofs": {"type": "array", "items": {"$ref": "#/components/schemas/WorkerWeightProof"}}, "build": {"type": "string"}, "update": {"$ref": "#/components/schemas/WorkerUpdateState"}, "draft": {"$ref": "#/components/schemas/WorkerDraftCheck"}, "outside_models": {"type": "array", "description": "Names of registered models of this host that the saved directories leave out. Weight jobs on them fail on this lane.", "items": {"type": "string"}}}},
+      "WorkerDraftCheck": {"type": "object", "additionalProperties": false, "description": "The result of probe_worker_settings with overrides. The controller keeps it in memory and saves nothing. The next save of the lane removes it.", "required": ["overrides", "status"], "properties": {"outside_models": {"type": "array", "description": "Like outside_models of the lane, for the draft directories.", "items": {"type": "string"}}, "overrides": {"$ref": "#/components/schemas/WorkerOverrides"}, "status": {"enum": ["checking", "verified", "failed", "unsupported"]}, "reason": {"type": "string"}, "checked_at_ms": {"$ref": "#/components/schemas/UnixMillis"}, "effective": {"$ref": "#/components/schemas/WorkerEffective"}}},
+      "AdminSetWorkerSettingsAction": {"type": "object", "additionalProperties": false, "description": "Replace the overrides of one lane. The controller saves them, then checks them on the worker.", "required": ["action", "worker", "lane", "revision", "overrides"], "properties": {"action": {"const": "set_worker_settings"}, "worker": {"$ref": "#/components/schemas/HostId"}, "lane": {"$ref": "#/components/schemas/WorkerLaneId"}, "revision": {"type": "integer", "minimum": 0, "description": "Echo the current revision of the lane."}, "overrides": {"$ref": "#/components/schemas/WorkerOverrides"}}},
+      "AdminProbeWorkerSettingsAction": {"type": "object", "additionalProperties": false, "description": "Check a draft (with overrides) or the saved settings (without). Saves only evidence of the saved settings.", "required": ["action", "worker", "lane", "revision"], "properties": {"action": {"const": "probe_worker_settings"}, "worker": {"$ref": "#/components/schemas/HostId"}, "lane": {"$ref": "#/components/schemas/WorkerLaneId"}, "revision": {"type": "integer", "minimum": 0, "description": "Echo the current revision of the lane."}, "overrides": {"$ref": "#/components/schemas/WorkerOverrides"}}},
+      "AdminUpdateWorkerAction": {"type": "object", "additionalProperties": false, "description": "Update in place, or go back to the previous install. For an installed SSH worker or a remote editor. The editor keeps its generation, state and scratch.", "required": ["action", "worker", "lane", "revision"], "properties": {"action": {"enum": ["update_worker", "rollback_worker"]}, "worker": {"$ref": "#/components/schemas/HostId"}, "lane": {"$ref": "#/components/schemas/WorkerLaneId"}, "revision": {"type": "integer", "minimum": 0, "description": "Echo the current revision of the lane."}}},
+      "NewWeightPrepare": {"type": "object", "additionalProperties": false, "required": ["worker", "lane", "model_id"], "properties": {"worker": {"$ref": "#/components/schemas/HostId"}, "lane": {"$ref": "#/components/schemas/WorkerLaneId"}, "model_id": {"$ref": "#/components/schemas/Id"}}},
+      "WeightPrepareResult": {"type": "object", "additionalProperties": false, "description": "The bytes that this worker read at that time. It does not claim Hub origin or release qualification.", "required": ["kind", "basis", "bundle_sha256", "index_sha256", "index_bytes", "bytes", "members", "completed_at_ms"], "properties": {"kind": {"const": "weight_prepare"}, "basis": {"const": "operator_local"}, "bundle_sha256": {"$ref": "#/components/schemas/Sha256"}, "index_sha256": {"$ref": "#/components/schemas/Sha256"}, "index_bytes": {"type": "integer", "minimum": 0}, "bytes": {"type": "integer", "minimum": 0}, "members": {"type": "integer", "minimum": 0}, "completed_at_ms": {"$ref": "#/components/schemas/UnixMillis"}}},
+      "JobErrorCode": {"type": "string", "enum": ["weight_prepare_required", "weight_source_changed", "weight_proof_invalid", "setting_unavailable"]}
     }
   }
 }

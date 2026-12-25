@@ -4,10 +4,11 @@
   import { fieldError, visibleBlockers } from '../lib/blockers';
   import { focusAfterRemoval } from '../lib/focus';
   import { kindTitle } from '../lib/format';
+  import { brewery } from '../lib/store.svelte';
   import Badge from './Badge.svelte';
   import FieldError from './FieldError.svelte';
-  let {host, active, busy, save, onDirty}:
-    {host:HostPolicy; active:boolean; busy:boolean; save:(action:PolicyAction,label:string)=>Promise<boolean>; onDirty:(dirty:boolean)=>void} = $props();
+  let {host, active, busy, save, onDirty, resourcesAbove = false}:
+    {host:HostPolicy; active:boolean; resourcesAbove?:boolean; busy:boolean; save:(action:PolicyAction,label:string)=>Promise<boolean>; onDirty:(dirty:boolean)=>void} = $props();
   let paused = $state(false), disabled = $state<string[]>([]), inputs = $state<Record<string,string>>({});
   let baseAdmission = $state<{paused:boolean; disabled:string[]}>();
   let baseResources = $state<Record<string,string>>();
@@ -49,6 +50,11 @@
   const added = $derived(disabled.filter(k=>!host.disabled_jobs.includes(k)));
   const removed = $derived(host.disabled_jobs.filter(k=>!disabled.includes(k)));
   const policyJobs = $derived([...new Set([...host.installed_jobs, ...host.disabled_jobs])]);
+  // Setup links for a missing capability can open this section. A job type that
+  // the host does not offer has no control here, so name it and say so.
+  const reported = $derived(brewery.state?.hosts.find(h => h.id === host.id));
+  const missing = $derived(Object.entries(reported?.capabilities ?? {})
+    .filter(([kind, on]) => !on && Object.hasOwn(brewery.state?.capabilities ?? {}, kind) && !policyJobs.includes(kind)).map(([kind]) => kindTitle(kind)));
   const changed = $derived(added.length > 0 || removed.length > 0 || paused !== host.paused);
   const validation = $derived(validateResources(host,inputs));
   const errors = $derived(visibleBlockers(validation.blockers, touched));
@@ -100,6 +106,12 @@
   <p class="small"><strong>Permitted job types:</strong> {host.allowed_jobs.map(kindTitle).join(', ') || 'None'}.
     {#if host.draining}Running jobs can finish, but this host accepts no new jobs.
     {:else if host.paused}New work is paused.{/if}</p>
+  {#if missing.length}
+    <div class="note small" id={active ? 'host-missing' : undefined}>
+      <p><strong>Not available on this host:</strong> {missing.join(', ')}.</p>
+      <p class="muted">No control in this section adds these job types. The worker has no runtime for them, or the controller configuration blocks them. <a href="#/settings/infrastructure?host={encodeURIComponent(host.id)}&section=runtimes">Runtime enrollment</a> lists the runtimes that this page can install. Set up all others on the worker or in the controller configuration.</p>
+    </div>
+  {/if}
   <fieldset class="stack" disabled={busy || review !== null}>
     <legend>Proposed admission policy</legend>
     <label><input type="checkbox" bind:checked={paused} /> Pause new work</label>
@@ -122,8 +134,11 @@
     <div class="row"><button bind:this={admissionButton} type="button" class="btn small" disabled={!changed || admissionStale} onclick={()=>openReview('policy')}>Review admission changes</button>
       {#if admissionDirty}<button type="button" class="btn small ghost" onclick={() => focusAfterRemoval(resetAdmission, () => document.getElementById(headingId))}>Discard admission edits</button>{/if}</div>
   </fieldset>
+  <!-- The worker settings above have the same limits. Show this form too while it has values, so that they can be removed. -->
+  {#if !resourcesAbove || resourceDirty || Object.keys(host.resources).length}
   <fieldset class="stack" disabled={busy || review !== null || !host.resourceEditable}>
     <legend>Resource limits</legend>
+    {#if resourcesAbove}<p class="small">These limits also apply to the jobs of this host. To use only the values in Resources, empty these fields.</p>{/if}
     {#if Object.keys(host.resource_bounds).length}
       <p class="xs muted">Leave a field empty to use the worker setting. RAM and disk limits apply when a job starts. Local limits can be stricter. “Not reported” means the worker did not report the limit it uses.</p>
       <div class="grid-2">
@@ -146,6 +161,7 @@
         {#if resourceDirty}<button type="button" class="btn small ghost" onclick={() => focusAfterRemoval(resetResources, () => document.getElementById(headingId))}>Discard resource edits</button>{/if}</div>
     {:else}<p class="small muted">No adjustable limits reported for this host.</p>{/if}
   </fieldset>
+  {/if}
   {#if review}
     <div class="note stack" aria-live="polite">
       <strong>Review {review === 'policy' ? 'admission policy' : 'resource limits'} for {host.name}</strong>

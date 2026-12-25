@@ -85,6 +85,7 @@ fn stage(kind: &str) -> &'static str {
         "generate" => "Generating response",
         "evaluate" => "Evaluating model",
         "baseline" => "Running baseline",
+        brewery_worker::weight_source::PREPARE => "Preparing weights",
         "hf_download" => "Preparing Hugging Face download",
         "hf_register" => "Verifying Hugging Face snapshot",
         "publish_hf" => "Preparing Hugging Face publication",
@@ -129,6 +130,14 @@ pub fn engine_exit(base: &Path, status: ExitStatus) -> String {
                 && s.ends_with("): installed hf runtime record sha-256 mismatch"))
     }) {
         "HF inference is unavailable: the installed runtime does not match BREWERY_HF_RUNTIME_RECORDS_SHA256"
+    } else if log
+        .lines()
+        .any(|s| s.starts_with("brewery-engine: weight_source_changed:"))
+    {
+        return format!(
+            "{}: the source differs from its preparation record ({status})",
+            weight_source::SOURCE_CHANGED
+        );
     } else if log.lines().any(|s| s.starts_with("bf16-to-hgn: config ")) {
         "Converter rejected model configuration; check the input model and converter support"
     } else if let Some(strata) = [

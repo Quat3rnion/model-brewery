@@ -136,12 +136,22 @@ pub fn run(job: &Job, cwd: &Path, progress: &crate::progress::Progress) -> Resul
     } else {
         ("prefix_only", "Only the identical token-history prefix is paired. No numerical parity or layer/expert correspondence is asserted.")
     };
+    // Without an expected digest there is nothing to compare the bytes with.
+    let file_verification = if job
+        .inputs
+        .iter()
+        .all(|input| input.sha256.is_some() || input.bundle_sha256.is_some())
+    {
+        json!({"status":"passed","scope":"physical GGUF input hashes, not model numerical verification"})
+    } else {
+        json!({"status":"identified","scope":"physical GGUF input hashes recorded; no expected digest to compare"})
+    };
     let mut result = json!({
         "kind":"compare","host":job.inputs[0].host,
         "traces":[left.inline,right.inline],
         "alignment":{"status":status,"matched_prefix_tokens":matched,"reason":reason},
         "backend_receipt":{"tool":"lanternfish","processes":[left.receipt,right.receipt]},
-        "file_verification":{"status":"passed","scope":"physical GGUF input hashes, not model numerical verification"},
+        "file_verification":file_verification,
         "hardware_proof": if options.gpu_device.is_some() {
             json!({"status":"observed","scope":"Lanternfish selected-device GPU matmuls at every evaluated step; CPU nodes can coexist"})
         } else {

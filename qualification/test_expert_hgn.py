@@ -1,14 +1,18 @@
 """Offline CLI checks with native HGN v2 containers."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 CLI = Path(__file__).resolve().parents[1] / "tools/expert_hgn.py"
+sys.path.insert(0, str(CLI.parent))
+import expert_hgn
 HEADER = struct.Struct("<4sI4Q64s")
 ENTRY = struct.Struct("<96sII4qQQII")
 PREFIX = "layers.0.mlp."
@@ -90,11 +94,11 @@ class ExpertHgnTest(unittest.TestCase):
         for name, width in ROTATION.items():
             self.entries[name] = (2, 0, (width,), struct.pack("<2e", -1, 1) * (width // 2))
 
-    def invoke(self, order, *, top_k=None, reviewed=None, source_sha=None, destination=None):
+    def invoke(self, order, *, top_k=None, reviewed=None, source_sha=None, destination=None, layers=None):
         before = self.source.read_bytes()
         payload = {"schema": "brewery.expert-map.v1",
                    "source_sha256": source_sha or hashlib.sha256(before).hexdigest(),
-                   "layers": {"0": order}, "provenance": {"reviewed": "fixture"}}
+                   "layers": layers or {"0": order}, "provenance": {"reviewed": "fixture"}}
         if top_k is not None:
             payload["top_k"] = top_k
         raw_map = (json.dumps(payload, indent=2) + "\n").encode()
@@ -193,6 +197,53 @@ class ExpertHgnTest(unittest.TestCase):
             UP: (7, 0, (2, 128, 64), up_rows[2] + up_rows[0]),
             DOWN: (24, 64, (2, 64, 64), down_rows[2] + down_rows[0]),
         })
+
+    def test_prune_must_cover_every_routed_layer_with_one_count(self):
+        second = {name.replace("layers.0.", "layers.2."): value
+                  for name, value in self.entries.items() if name.startswith(PREFIX)}
+        native_fixture(self.source, {**self.entries, **second})
+        for layers, message in (
+            ({"0": [2, 0]}, "every routed layer"),
+            ({"0": [2, 0], "2": [2]}, "one retained expert count"),
+        ):
+            with self.subTest(layers=layers):
+                result = self.invoke(None, layers=layers, top_k=1)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertFalse(self.output.exists())
+        result = self.invoke(None, layers={"0": [2, 0], "2": [1, 0]}, top_k=1)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_prune_refuses_an_mtp_expert_block_it_cannot_reach(self):
+        mtp = {"mtp." + name: value for name, value in self.entries.items() if name.startswith(PREFIX)}
+        native_fixture(self.source, {**self.entries, **mtp})
+        result = self.invoke([2, 0], top_k=1)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("MTP", result.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_receipt_names_the_output_and_a_damaged_write_is_not_published(self):
+        native_fixture(self.source, self.entries)
+        result = self.invoke([2, 0, 1])
+        self.assertEqual(json.loads(result.stdout)["output_sha256"],
+                         hashlib.sha256(self.output.read_bytes()).hexdigest())
+        raw = self.mapping.read_bytes()
+        real = os.fsync
+
+        def damage(fd):
+            real(fd)
+            last = os.fstat(fd).st_size - 1
+            with open(f"/proc/self/fd/{fd}", "r+b") as out:
+                out.seek(last)
+                byte = out.read(1)
+                out.seek(last)
+                out.write(bytes([byte[0] ^ 1]))
+
+        other = self.output.with_name("damaged.hgn")
+        with mock.patch.object(expert_hgn.os, "fsync", damage), self.assertRaises(ValueError):
+            expert_hgn.apply(self.source, self.mapping, other, hashlib.sha256(raw).hexdigest())
+        self.assertFalse(other.exists())
+        self.assertEqual(sorted(os.listdir(other.parent)), ["input.hgn", "new.hgn", "review.json"])
 
     def test_refuses_wrong_hashes_invalid_ids_and_existing_output(self):
         native_fixture(self.source, self.entries)

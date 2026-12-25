@@ -239,8 +239,28 @@ def check(job, config=None):
     return paths
 
 
+def cpu_threads():
+    # The worker sets the thread count of this job. Everything else is fixed here.
+    text = os.environ.get("BREWERY_CPU_THREADS", "4")
+    require(text.isascii() and text.isdigit() and 1 <= int(text) <= 1024, "invalid CPU thread count")
+    return str(int(text))
+
+
+def configured(req):
+    """Check the settings that travel with a request; return it as a plain one."""
+    require(not req["settings"].get("overrides", {}).get("tools"),
+            "local-gguf uses the tools of its installation; its tool paths cannot change")
+    return {**req, "op": "prepare"} if req["op"] == "prepare_configured" else req
+
+
 def precheck(req):
+    if req["op"] == "protocol":
+        return
+    if req["op"] in {"settings_probe", "prepare_configured"}:
+        req = configured(req)
     op = req["op"]
+    if op == "settings_probe":
+        return
     if op == "prepare":
         require(req["action"] == "start", "local-gguf does not stage transfers")
         check(req["job"], job_config(req["job"]))
@@ -256,7 +276,7 @@ def precheck(req):
 def sandbox(work, paths, command, config=None, binary=None, *, fork_sha=None):
     binary = binary or BIN
     env = {"PATH": "/usr/bin", "HOME": "/nonexistent", "LC_ALL": "C.UTF-8",
-           "BREWERY_GGUF_QUANTIZER": str(binary / "llama-quantize"), "BREWERY_CPU_THREADS": "4", "OMP_NUM_THREADS": "4",
+           "BREWERY_GGUF_QUANTIZER": str(binary / "llama-quantize"), "BREWERY_CPU_THREADS": cpu_threads(), "OMP_NUM_THREADS": cpu_threads(),
            "CUDA_VISIBLE_DEVICES": "", "HIP_VISIBLE_DEVICES": "", "ROCR_VISIBLE_DEVICES": "", **WEIGHT_ENV}
     if fork_sha:
         env.update({ROCMFPX_QUANTIZER_ENV: str(binary / ROCMFPX_QUANTIZER_NAME), ROCMFPX_SHA_ENV: fork_sha})

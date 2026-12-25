@@ -101,6 +101,13 @@ fn legacy(
     }
 }
 
+/// A panic in one item is that item's error, so the caller still gets a
+/// `Result` and each active slot gets its `Stopped` event.
+fn caught<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+        .unwrap_or_else(|_| Err(anyhow!("hash worker panicked")))
+}
+
 fn map_limited<I: Sync, O: Send>(
     limit: usize,
     items: &[I],
@@ -116,8 +123,10 @@ fn map_limited<I: Sync, O: Send>(
                 let result = (|| {
                     progress(1, i, ProgressEvent::Started)?;
                     let meter = std::cell::RefCell::new(&mut progress);
-                    let value = work(i, item, &|n| {
-                        (*meter.borrow_mut())(1, i, ProgressEvent::Advanced(n))
+                    let value = caught(|| {
+                        work(i, item, &|n| {
+                            (*meter.borrow_mut())(1, i, ProgressEvent::Advanced(n))
+                        })
                     })?;
                     progress(1, i, ProgressEvent::Finished)?;
                     Ok(value)
@@ -151,9 +160,11 @@ fn map_limited<I: Sync, O: Send>(
                         {
                             break;
                         }
-                        let value = work(i, item, &|n| {
-                            send.send(Event::Progress(slot, i, ProgressEvent::Advanced(n)))
-                                .map_err(|_| anyhow!("hash cancelled"))
+                        let value = caught(|| {
+                            work(i, item, &|n| {
+                                send.send(Event::Progress(slot, i, ProgressEvent::Advanced(n)))
+                                    .map_err(|_| anyhow!("hash cancelled"))
+                            })
                         });
                         let failed = value.is_err();
                         if send.send(Event::Done(slot, i, value)).is_err() || failed {
@@ -269,5 +280,31 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.to_string(), "source changed");
+    }
+
+    #[test]
+    fn a_panic_in_a_worker_is_an_error_and_clears_its_slot() {
+        for limit in [1, 2] {
+            let mut active = std::collections::BTreeSet::new();
+            let error = map_limited(
+                limit,
+                &[(); 4],
+                |i, _, _| {
+                    assert!(i != 2, "fixture panic");
+                    Ok(())
+                },
+                |slot, _, event| {
+                    match event {
+                        ProgressEvent::Started => active.insert(slot),
+                        ProgressEvent::Finished | ProgressEvent::Stopped => active.remove(&slot),
+                        ProgressEvent::Advanced(_) => true,
+                    };
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("panicked"), "{error}");
+            assert!(active.is_empty(), "{limit}: {active:?}");
+        }
     }
 }

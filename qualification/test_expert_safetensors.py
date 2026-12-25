@@ -9,9 +9,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 CLI = Path(__file__).resolve().parents[1] / "tools" / "expert_safetensors.py"
+sys.path.insert(0, str(CLI.parent))
+import expert_safetensors
 PLANNER = Path(__file__).resolve().with_name("expert_plan.py")
 TRUNK = "model.language_model.layers.0.mlp."
 MTP = "mtp.layers.0.mlp."
@@ -93,7 +96,7 @@ def layer_forward(weights, prefix, token):
 
 class ExpertSafeTensorsTests(unittest.TestCase):
     def setUp(self):
-        scratch = tempfile.TemporaryDirectory(prefix="expert-safetensors-test.", dir="/arboretum")
+        scratch = tempfile.TemporaryDirectory(prefix="expert-safetensors-test.")
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name)
 
@@ -163,6 +166,33 @@ class ExpertSafeTensorsTests(unittest.TestCase):
         (source / INDEX).write_text(json.dumps({"metadata": {"total_size": total, "owner": "fixture"},
                                                 "weight_map": mapping}))
         return source, mapping, total
+
+    def test_a_slicing_defect_with_the_right_length_is_not_published(self):
+        source, pin = self.standalone()
+        digest = sha(source.read_bytes())
+        plan = self.plan(digest, {"0": [2, 0, 1], "1": [1, 2, 0]})
+        real = expert_safetensors.copy_range
+
+        def shifted(src, dst, start, count):
+            # One expert slab from the wrong place; the length stays right.
+            real(src, dst, start - 4 if count == 16 else start, count)
+
+        dest = self.root / "defect"
+        argv = ["apply", "--source", source, *pin, *plan, "--output", dest]
+        with mock.patch.object(expert_safetensors, "copy_range", shifted):
+            self.assertEqual(expert_safetensors.main(list(map(str, argv))), 1)
+        self.assertFalse(dest.exists())
+
+    def test_receipt_carries_the_output_digest(self):
+        source, mapping, _ = self.indexed()
+        digest = self.cli("source-digest", "--source", source).stdout.strip()
+        dest = self.root / "reordered"
+        run = self.cli("apply", "--source", source,
+                       *self.plan(digest, {"0": [2, 0, 1], "1": [1, 2, 0]}), "--output", dest)
+        receipt = json.loads(run.stdout)
+        self.assertEqual(receipt["source_sha256"], digest)
+        self.assertEqual(receipt["output_sha256"],
+                         self.cli("source-digest", "--source", dest).stdout.strip())
 
     def test_standalone_reorder_preserves_routed_forward_and_shared_expert(self):
         source, pin = self.standalone()

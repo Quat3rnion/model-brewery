@@ -1,7 +1,7 @@
 //! Read-only portable weight inspection on the input host. The engine only
 //! validates the request and the returned page; the operator-configured Python
 //! CLI owns every container format and never executes model code.
-use crate::{progress::Progress, Job};
+use crate::{progress::Progress, supervise, Job};
 use anyhow::{bail, ensure, Context, Result};
 use brewery_worker::portable_inspect;
 use serde_json::{json, Value};
@@ -105,6 +105,7 @@ pub(crate) fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         .stdin(Stdio::null())
         .stdout(stdout.try_clone()?)
         .stderr(stderr.try_clone()?)
+        .process_group(0)
         .spawn()
         .context("cannot start the portable inspection runtime")?;
     let started = Instant::now();
@@ -117,8 +118,7 @@ pub(crate) fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
             || size(&stderr) > STDERR_LIMIT
             || started.elapsed() >= TIMEOUT
         {
-            let _ = child.kill();
-            let _ = child.wait();
+            supervise::kill_group(&mut child);
             bail!("portable inspection exceeded its output or time limit");
         }
         thread::sleep(Duration::from_millis(20));

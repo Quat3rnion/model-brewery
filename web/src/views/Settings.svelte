@@ -7,9 +7,10 @@
   import FieldError from '../components/FieldError.svelte';
   import { api, ApiError, errorText } from '../lib/api';
   import { fieldError, visibleBlockers } from '../lib/blockers';
-  import { focusAfterRemoval } from '../lib/focus';
+  import { focusAfterRemoval, keepFocus } from '../lib/focus';
   import { hashParam, route } from '../lib/route.svelte';
   import { brewery } from '../lib/store.svelte';
+  import { settingsLink } from '../lib/worker-settings';
   import { buildPut, effectiveReadiness, evaluationBlockers, hostDirty, parseHost, parseSettings, type Endpoint, type HostSettings } from '../lib/settings';
   import { unsavedChanges } from '../lib/unsaved-changes.svelte';
   import Badge from '../components/Badge.svelte';
@@ -25,6 +26,7 @@
   let saving = $state(false);
   let saveError = $state<string | null>(null);
   let saveNote = $state<string | null>(null);
+  let saveNoteElement = $state<HTMLElement>();
   let settingsHeading = $state<HTMLElement>();
   let evaluationHeading = $state<HTMLElement>();
   let readinessHeading = $state<HTMLElement>();
@@ -43,6 +45,15 @@
     return !unsaved || window.confirm(message);
   }
 
+  const GROUPS = [
+    ['weight-reading', 'Weight reading and editing', 'Formats, verification limit, preparation of large models'],
+    ['worker-status', 'Worker status and update', 'Build, last check, update and roll back'],
+    ['directories', 'Model directories', 'Folders that the worker can read'],
+    ['resources', 'Resources', 'CPU threads, free RAM, disk reserve'],
+    ['job-limits', 'Job limits', 'Longest run, longest stall, log size'],
+    ['tools', 'Tools and runtimes', 'Paths and hashes of the programs'],
+    ['policy', 'Admission and resource limits', 'Pause, permitted job types'],
+  ] as const;
   const hosts = $derived(brewery.state?.hosts ?? []);
   const savedHost = $derived(saved.find((h) => h.id === selectedId));
   const edit = $derived(edits[key(selectedId)]);
@@ -64,7 +75,7 @@
     if (!savedHost) return '';
     const h = hosts.find((x) => x.id === savedHost.id);
     const reason = h?.reasons?.baseline;
-    return reason ?? 'The controller does not allow reference endpoints on this worker. Ask the administrator to configure a verified reference runtime.';
+    return reason ?? 'The controller does not allow reference endpoints on this worker. In the worker file, set baseline_allowed to true in managed_settings, then restart the worker.';
   });
   const dirty = $derived(!!edit && hostDirty(edit.draft, edit.base));
   const stale = $derived(!!edit && !!savedHost && dirty && hostDirty(edit.base, savedHost));
@@ -264,7 +275,7 @@
   <div class="head">
     <h1 tabindex="-1" bind:this={settingsHeading}>Settings</h1>
     <p class="muted small">
-      Select a host to manage weight editing, admission policy and resource limits. Evaluation settings are separate.
+      Select a host to change how it reads weights, its folders, limits, tools and job types. Evaluation settings are separate.
       <a href="#/settings/infrastructure">Infrastructure controls and audit log</a>
     </p>
   </div>
@@ -298,10 +309,11 @@
             <header><h2 id="host-mgmt-h">Manage {savedHost.name ?? savedHost.id}</h2></header>
             <div class="body stack">
               {#if savedHost.managementAvailable === false}<p class="note warn">{savedHost.managementReason ?? 'The controller does not permit changes on this host.'}</p>{/if}
-              <div class="row"><a class="btn" href="#/settings/infrastructure?host={encodeURIComponent(savedHost.id)}&section=weights"
-                  onclick={(e) => { if (e.currentTarget.hash === route.hash) focusRequest = 'weights'; }}>Weight editing settings</a>
-                <a class="btn" href="#/settings/infrastructure?host={encodeURIComponent(savedHost.id)}&section=policy"
-                  onclick={(e) => { if (e.currentTarget.hash === route.hash) focusRequest = 'policy'; }}>Admission and resource limits</a></div>
+              <ul class="find">
+                {#each GROUPS as [section, name, what] (section)}
+                  <li><a href={settingsLink(savedHost.id, section)} onclick={(e) => { if (e.currentTarget.hash === route.hash) focusRequest = section; }}>{name}</a> <span class="xs muted">{what}</span></li>
+                {/each}
+              </ul>
             </div>
           </section>
           <section class="panel" aria-labelledby="rd-h">
@@ -330,7 +342,7 @@
           {#if savedHost.evaluationStatus !== 'managed' && !profileOnly}
             <p class="note info">Evaluation settings unavailable: {savedHost.evaluationReason ?? 'This controller did not report an editable profile for this worker.'}</p>
           {:else}
-          <form class="panel" aria-labelledby="ed-h" onsubmit={save} novalidate>
+          <form class="panel" aria-labelledby="ed-h" onsubmit={(event) => { event.preventDefault(); void keepFocus(() => save(event), () => saveNoteElement ?? evaluationHeading); }} novalidate>
             <header><h2 tabindex="-1" bind:this={evaluationHeading} id="ed-h">Evaluation configuration</h2></header>
             <fieldset class="body stack plain" disabled={saving}>
               {#if !downloadOnly}<p class="small">{profileOnly ? 'Save target profiles on the controller for this worker. These profiles do not enable execution.' : 'Save settings on this worker. Use only approved ports, suites and runtimes.'}</p>{/if}
@@ -351,7 +363,7 @@
               <fieldset class="group">
                 <legend>Benchmark suites</legend>
                 {#if draft.approvedSuites.length === 0}
-                  <p class="xs muted">No suites are installed and approved on this worker. Installing suites is an infrastructure task.</p>
+                  <p class="xs muted">No suites are installed and approved on this worker. This page cannot install suites. Add them to the managed_settings catalog in the worker file.</p>
                 {:else}
                   <p class="xs muted">Installed and approved suites. Enable the ones benchmark runs may use.</p>
                   <div class="suites">
@@ -385,7 +397,7 @@
               </div>{/if}
               <div aria-live="polite">
                 {#if saveError}<div class="note bad" role="alert"><p>{saveError}</p>{#if saveError.includes('Reload')}<button type="button" class="btn small" onclick={() => { if (confirmRefresh()) void load(); }}>Reload saved settings</button>{/if}</div>{/if}
-                {#if saveNote}<p class="note info" role="status">{saveNote}</p>{/if}
+                {#if saveNote}<p class="note info" role="status" tabindex="-1" bind:this={saveNoteElement}>{saveNote}</p>{/if}
               </div>
             </fieldset>
           </form>
@@ -411,6 +423,19 @@
     grid-template-columns: 220px minmax(0, 1fr);
     gap: var(--s-4);
     align-items: start;
+  }
+  .find {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 17rem), 1fr));
+    gap: var(--s-3) var(--s-5);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .find a {
+    display: block;
+    width: fit-content;
+    font-weight: 600;
   }
   .hosts ul {
     list-style: none;
@@ -506,6 +531,11 @@
   @media (max-width: 760px) {
     .layout {
       grid-template-columns: minmax(0, 1fr);
+    }
+    /* Many hosts must not push the settings of the selected host off the first screen. */
+    .hosts {
+      max-height: 15rem;
+      overflow-y: auto;
     }
     .ep {
       grid-template-columns: minmax(0, 1fr);

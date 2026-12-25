@@ -1,3 +1,4 @@
+import type { Job } from './contract.gen';
 import type { Host, JobState, JobSummary, Model, Progress } from './types';
 
 export const TERMINAL: ReadonlySet<string> = new Set(['succeeded', 'failed', 'cancelled', 'interrupted', 'missing']);
@@ -125,6 +126,24 @@ export function modelLabel(m: Model | undefined): string {
   return m.name || basename(m.path);
 }
 
+const byId = new WeakMap<readonly JobSummary[], Map<string, JobSummary>>();
+
+/** GGUF preset from the job that made an entry. Null if the job is not in the list. */
+export function modelPreset(m: Model, jobs: readonly JobSummary[]): string | null {
+  if (m.kind !== 'gguf' || !m.job_id) return null;
+  let index = byId.get(jobs);
+  if (!index) byId.set(jobs, index = new Map(jobs.map((job) => [job.id, job])));
+  const preset = index.get(m.job_id)?.options?.preset;
+  return typeof preset === 'string' && preset ? preset : null;
+}
+
+/** Entry name with its GGUF preset, if the name does not already show it. */
+export function entryLabel(m: Model | undefined, jobs: readonly JobSummary[]): string {
+  const label = modelLabel(m);
+  const preset = m && modelPreset(m, jobs);
+  return preset && !label.toLowerCase().includes(preset.toLowerCase()) ? `${label} · ${preset}` : label;
+}
+
 export function basename(path: string): string {
   const trimmed = path.replace(/\/+$/, '');
   const i = trimmed.lastIndexOf('/');
@@ -142,7 +161,22 @@ export function toMillis(at: unknown): number {
   return NaN;
 }
 
-export function formatTime(at: number | string | undefined): string {
+/** When a job ended: the reported time, or the last update from a controller that does not report one. */
+export function endedAt(job: Pick<JobSummary, 'finished_at' | 'updated_at'>): number | undefined {
+  const at = toMillis(job.finished_at);
+  return Number.isFinite(at) ? at : job.updated_at;
+}
+
+/** Elapsed time such as "2 h 5 min". Empty when a time is missing. */
+export function formatElapsed(from: unknown, to: unknown): string {
+  const s = Math.round((toMillis(to) - toMillis(from)) / 1000);
+  if (!Number.isFinite(s) || s < 0) return '';
+  if (s < 60) return `${s} s`;
+  if (s < 3600) return `${Math.floor(s / 60)} min ${s % 60} s`;
+  return `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min`;
+}
+
+export function formatTime(at: number | string | null | undefined): string {
   if (at === undefined || at === null || at === '') return '';
   const d = new Date(toMillis(at));
   if (Number.isNaN(d.getTime())) return String(at);
@@ -190,10 +224,12 @@ export function kindLabel(kind: string): string {
   if (kind === 'qsa-indexer') return 'Trained QSA indexer';
   if (kind === 'hgn-archive') return 'Structural HGN archive';
   if (kind === 'strata') return 'STRATA pack';
+  if (kind === 'gsm8k-evaluation') return 'GSM8K evaluation results';
   return MODEL_KINDS.find((k) => k.value === kind)?.label ?? kind;
 }
 
-const KIND_TITLES: Record<string, string> = {
+// A kind that the contract adds must get a title here, or the type check fails.
+const KIND_TITLES = {
   qsa_train: 'Train QSA indexer',
   transfer_preview: 'Transfer preview',
   transfer: 'Transfer',
@@ -217,10 +253,34 @@ const KIND_TITLES: Record<string, string> = {
   trace: 'Activation trace',
   sensitivity: 'Tensor sensitivity',
   circuit: 'Activation attribution',
-};
+  quantization_damage: 'Quantization damage',
+  behavior_direction: 'Behavior direction',
+  imported_direction: 'Imported direction',
+  hf_register: 'Register Hugging Face download',
+  publish_hf: 'Publish to Hugging Face',
+  exl3_layer: 'EXL3 layer',
+  imatrix: 'Importance matrix',
+  gguf_quality: 'GGUF runtime check',
+  strata_inspect: 'STRATA inspect',
+  strata_verify: 'STRATA verify',
+  search_ablation: 'Ablation search',
+  screen_hgn_ablation: 'HGN ablation screen',
+  scratch_indexed_hf: 'Scratch edit (indexed HF)',
+  scratch_hgn_ablation: 'Scratch HGN ablation',
+  scratch_hgn_checks: 'Scratch HGN checks',
+  scratch_locate_edit: 'Locate edit',
+  scratch_gguf: 'Scratch GGUF export',
+  scratch_checks: 'Scratch checks',
+  screen_ablation: 'Ablation screen',
+  qwen4_ablation_screen: 'Qwen4 ablation screen',
+  heretic: 'Heretic run',
+  heretic_reproduce: 'Heretic reproduction',
+  runtime: 'GGUF runtime stage',
+  weight_prepare: 'Weight reading preparation',
+} satisfies Record<Job['kind'], string>;
 
 export function kindTitle(kind: string): string {
-  return KIND_TITLES[kind] ?? kind;
+  return (KIND_TITLES as Record<string, string>)[kind] ?? kind;
 }
 
 export const WEIGHT_SOURCES = ['gguf', 'hgn', 'safetensors', 'hf'];

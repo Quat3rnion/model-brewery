@@ -224,7 +224,7 @@ def decode_trellis(payload, rows, cols, bits, su, sv):
 class LayerRecipeHgnTests(unittest.TestCase):
     @unittest.skipUnless(HELPER, "set BREWERY_LAYER_HGN_HELPER to the built upstream native adapter")
     def test_trellis_overrides_write_real_native_payloads(self):
-        tmp = os.environ.get("TMPDIR", "/arboretum")
+        tmp = tempfile.gettempdir()
         with tempfile.TemporaryDirectory(dir=tmp) as work:
             root = Path(work)
             assets = root / "assets"
@@ -305,7 +305,7 @@ class LayerRecipeHgnTests(unittest.TestCase):
             self.assertIn("checksum mismatch", inspect.stderr)
 
     def test_trellis_rejects_misaligned_gqa_rows_and_nonlayer_types(self):
-        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR", "/arboretum")) as work:
+        with tempfile.TemporaryDirectory(dir=tempfile.gettempdir()) as work:
             root = Path(work)
             assets = root / "assets"
             tensors, _ = llama_fixture(assets, trellis=True)
@@ -334,7 +334,7 @@ class LayerRecipeHgnTests(unittest.TestCase):
                     self.assertFalse(output.exists())
 
     def test_qwen2_rejects_narrow_vectors_and_missing_bias(self):
-        with tempfile.TemporaryDirectory(dir="/arboretum") as work:
+        with tempfile.TemporaryDirectory() as work:
             root = Path(work)
             assets = root / "assets"
             tensors = qwen2_fixture(assets)
@@ -358,7 +358,7 @@ class LayerRecipeHgnTests(unittest.TestCase):
 
     @unittest.skipUnless(HELPER, "set BREWERY_LAYER_HGN_HELPER to the built upstream native adapter")
     def test_qwen2_default_converts_global_and_unoverridden_matrices(self):
-        with tempfile.TemporaryDirectory(dir="/arboretum") as work:
+        with tempfile.TemporaryDirectory() as work:
             root = Path(work)
             assets = root / "assets"
             tensors = qwen2_fixture(assets)
@@ -393,7 +393,7 @@ class LayerRecipeHgnTests(unittest.TestCase):
         self.assertEqual(set(names), set(original))
         self.assertEqual(set(names.values()), set(gguf))
         self.assertEqual(len(names), 27)
-        with tempfile.TemporaryDirectory(dir="/arboretum") as work:
+        with tempfile.TemporaryDirectory() as work:
             bundle = Path(work) / "bundle"
             result = run_export(source, recipe, bundle, "--assets", assets, helper=HELPER)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -431,7 +431,7 @@ class LayerRecipeHgnTests(unittest.TestCase):
         self.assertEqual(snapshot(assets), before_assets)
 
     def test_recipe_is_bound_to_physical_source_before_publication(self):
-        with tempfile.TemporaryDirectory(dir="/arboretum") as work:
+        with tempfile.TemporaryDirectory() as work:
             root = Path(work)
             source = root / "model.safetensors"
             write_safetensors(source, {"x": ("BF16", [1], b"\x80\x3f")})
@@ -449,7 +449,7 @@ class LayerRecipeHgnTests(unittest.TestCase):
             self.assertEqual(source.read_bytes(), before)
 
     def test_incomplete_or_unsupported_inputs_leave_no_bundle(self):
-        with tempfile.TemporaryDirectory(dir="/arboretum") as work:
+        with tempfile.TemporaryDirectory() as work:
             root = Path(work)
             assets = root / "assets"
             tensors, _ = llama_fixture(assets)
@@ -492,7 +492,7 @@ class LayerRecipeHgnTests(unittest.TestCase):
     @unittest.skipUnless(HELPER, "set BREWERY_LAYER_HGN_HELPER to the built upstream native adapter")
     def test_real_v2_reader_verifies_each_standalone_and_indexed_payload(self):
         for indexed in (False, True):
-            with self.subTest(indexed=indexed), tempfile.TemporaryDirectory(dir="/arboretum") as work:
+            with self.subTest(indexed=indexed), tempfile.TemporaryDirectory() as work:
                 root = Path(work)
                 assets = root / ("source" if indexed else "assets")
                 tensors, expected = llama_fixture(assets)

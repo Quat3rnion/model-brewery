@@ -13,6 +13,8 @@ from pathlib import Path
 import numpy as np
 import torch
 from safetensors.torch import save_file
+
+from artifact_directory import new_directory
 from train_sae import BATCH, LR, SEED, TORCH
 
 
@@ -252,9 +254,9 @@ def main():
                     training=dict(torch=TORCH, steps=args.steps, difference_weight=args.difference_weight,
                                   train_rows=len(data["train"]), heldout_rows=len(data["heldout"]),
                                   dataset_sha256=dataset_hash.hexdigest()))
-    args.output.mkdir()
-    (args.output / "metadata.json").write_text(json.dumps(metadata, indent=2, allow_nan=False) + "\n")
-    save_file(weights, args.output / "crosscoder.safetensors")
+    with new_directory(args.output) as stage:
+        save_file(weights, stage / "crosscoder.safetensors")
+        (stage / "metadata.json").write_text(json.dumps(metadata, indent=2, allow_nan=False) + "\n")
     print(json.dumps(metrics, allow_nan=False), flush=True)
 
 

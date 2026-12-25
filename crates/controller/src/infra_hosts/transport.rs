@@ -107,15 +107,13 @@ impl Install {
         if !brewery_worker::is_digest(&self.bundle_id) {
             return false;
         }
-        let suffix = format!(
-            "/.local/share/model-brewery/workers/{id}/{}",
-            self.bundle_id
-        );
+        let folder = format!("/.local/share/model-brewery/workers/{id}/");
         let Some(root) = self.worker.strip_suffix("/brewery-worker") else {
             return false;
         };
-        root.ends_with(&suffix)
-            && self.config == format!("{root}/worker.json")
+        root.rsplit_once('/').is_some_and(|(parent, name)| {
+            format!("{parent}/").ends_with(&folder) && release_name(name, &self.bundle_id)
+        }) && self.config == format!("{root}/worker.json")
             && root.len() <= 1024
             && root.strip_prefix('/').is_some_and(|p| {
                 p.split('/').all(|c| {
@@ -127,16 +125,29 @@ impl Install {
     }
 }
 
+/// A release directory is named after its package. An update that cannot use
+/// that name without changing an existing directory adds eight hex digits.
+pub(crate) fn release_name(name: &str, package: &str) -> bool {
+    name.strip_prefix(package).is_some_and(|rest| {
+        rest.is_empty()
+            || rest
+                .strip_prefix('.')
+                .is_some_and(|hex| hex.len() == 8 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+    })
+}
+
 #[derive(Deserialize)]
 pub(super) struct Reply {
     pub(super) state: String,
     pub(super) host_key: Option<String>,
     pub(super) confirmation: Option<String>,
+    /// A fixed text of the helper for a failed operation.
+    pub(super) error: Option<String>,
     #[serde(flatten)]
     pub(super) install: Option<Install>,
 }
 
-pub(super) struct Helper(PathBuf);
+pub(super) struct Helper(pub(super) PathBuf);
 
 impl Helper {
     pub(super) fn from_env() -> Option<Self> {
@@ -159,6 +170,7 @@ impl Helper {
         op: &str,
         confirmation: Option<&str>,
         identity: &str,
+        current: Option<&str>,
     ) -> Option<Reply> {
         let mut data = serde_json::json!({
             "op":op,"id":row.id,"host":row.target.host,"user":row.target.user,
@@ -166,6 +178,9 @@ impl Helper {
         });
         if let Some(confirmation) = confirmation {
             data["confirmation"] = serde_json::json!(confirmation);
+        }
+        if let Some(current) = current {
+            data["current"] = serde_json::json!(current);
         }
         let payload = serde_json::to_vec(&data).ok()?;
         let mut child = Command::new(&self.0)
@@ -208,6 +223,14 @@ impl Drop for ProcessGroup {
 }
 
 pub(crate) fn private_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    // Each commit writes the files of all installed hosts, often while the
+    // store lock is held. An unchanged private file needs no new fsyncs.
+    if fs::symlink_metadata(path).is_ok_and(|meta| {
+        meta.is_file() && meta.mode() & 0o7777 == 0o600 && meta.len() == bytes.len() as u64
+    }) && fs::read(path).is_ok_and(|old| old == bytes)
+    {
+        return Ok(());
+    }
     let scratch = path.with_file_name(format!(".write-{}", uuid::Uuid::new_v4()));
     let mut file = OpenOptions::new()
         .create_new(true)
@@ -263,4 +286,24 @@ pub(super) fn ssh_config(
     private_write(&known, format!("{} {key}\n", row.id).as_bytes())?;
     private_write(&file, config.as_bytes())?;
     Ok(file)
+}
+
+#[cfg(test)]
+mod write_tests {
+    use super::*;
+
+    #[test]
+    fn an_unchanged_private_file_is_not_written_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        private_write(&path, b"one").unwrap();
+        let first = fs::metadata(&path).unwrap().ino();
+        // The second name keeps the inode number from being used again.
+        fs::hard_link(&path, dir.path().join("first")).unwrap();
+        private_write(&path, b"one").unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().ino(), first);
+        private_write(&path, b"two").unwrap();
+        assert_ne!(fs::metadata(&path).unwrap().ino(), first);
+        assert_eq!(fs::read(&path).unwrap(), b"two");
+    }
 }

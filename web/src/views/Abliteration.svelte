@@ -5,18 +5,23 @@
   import DirectionResult from '../components/abliteration/DirectionResult.svelte';
   import HereticResult from '../components/abliteration/HereticResult.svelte';
   import SearchResult from '../components/abliteration/SearchResult.svelte';
-  import { abliterationKinds as kinds, behaviorNames, hgnScreen, type DirectionArtifact, type HgnScreenReceipt, type SearchReceipt } from '../lib/abliteration';
+  import { abliterationKinds as kinds, behaviorNames, parseDirection, parseSearch, type DirectionArtifact } from '../lib/abliteration';
+  import { JobHistory } from '../lib/job-history.svelte';
+  import OlderJobs from '../components/OlderJobs.svelte';
   import { api, ApiError, errorText } from '../lib/api';
   import { isActive, newestFirst, stateLabel, stateTone } from '../lib/format';
   import { obj } from '../lib/reports';
+  import { parseScratchRevision } from '../lib/scratch';
   import { hashParam, route } from '../lib/route.svelte';
   import { brewery } from '../lib/store.svelte';
   import type { JobDetail, JobSummary } from '../lib/types';
   import type { ScratchRevision } from '../lib/weightspace';
 
-  const jobs = $derived(newestFirst((brewery.state?.jobs ?? []).filter(j => Object.hasOwn(kinds, j.kind))));
+  const history = new JobHistory(() => Object.keys(kinds).map(kind => ({ kind })), { limit: 20 });
+  const jobs = $derived(newestFirst(history.jobs.filter(j => Object.hasOwn(kinds, j.kind))));
   const selected = $derived(hashParam(route.hash, 'job'));
-  const selectedState = $derived(jobs.find(j => j.id === selected)?.state);
+  // An ended job in the older pages does not change, so its arrival is not a reason to read again.
+  const selectedState = $derived(brewery.state?.jobs.find(j => j.id === selected)?.state);
   const isDirection = (job: JobSummary | undefined) =>
     job?.state === 'succeeded' && (job.kind === 'behavior_direction' || job.kind === 'imported_direction');
   const label = (job: JobSummary) => {
@@ -29,10 +34,7 @@
   let childError = $state<string | null>(null);
   let error = $state<string | null>(null);
   let loading = $state(false);
-  const search = $derived(detail?.kind === 'screen_hgn_ablation' && obj(obj(detail.result)?.scores)
-    ? hgnScreen(detail.result as HgnScreenReceipt)
-    : detail?.kind === 'search_ablation' && obj(obj(detail.result)?.screen)
-      ? detail.result as SearchReceipt : null);
+  const search = $derived(detail && ['search_ablation', 'screen_hgn_ablation'].includes(detail.kind) ? parseSearch(detail.kind, detail.result) : null);
 
   $effect(() => {
     const id = selected;
@@ -51,10 +53,10 @@
       // Current direction jobs write immutable version 2. Old jobs keep v1.
       async function loadDirection() {
         try {
-          return await api.direction(id, 2, signal);
+          return parseDirection(await api.direction(id, 2, signal));
         } catch (e) {
           if (!(e instanceof ApiError) || e.status !== 404) throw e;
-          return await api.direction(id, 1, signal);
+          return parseDirection(await api.direction(id, 1, signal));
         }
       }
       try {
@@ -73,7 +75,8 @@
           const childId = obj(row.result)?.scratch_id;
           if (typeof childId === 'string') {
             try {
-              const rev = await api.scratchRevision(childId, signal);
+              const rev = parseScratchRevision(await api.scratchRevision(childId, signal));
+              if (!rev) throw new Error('The controller sent a scratch revision in an unknown format.');
               if (!signal.aborted) child = rev;
             } catch (e) {
               if (!signal.aborted) childError = errorText(e);
@@ -98,7 +101,7 @@
   </div>
   <div class="workbench">
     <section class="panel" aria-labelledby="abliteration-runs">
-      <header><h2 id="abliteration-runs">Runs</h2><span class="small muted">{jobs.length}</span></header>
+      <header><h2 id="abliteration-runs">Runs</h2><span class="small muted">{jobs.length}{history.hasMore ? ' newest' : ''}</span></header>
       <div class="body">
         {#if jobs.length}
           <ul class="run-list">
@@ -112,8 +115,9 @@
             {/each}
           </ul>
         {:else}
-          <p class="muted">No direction, search, or Heretic jobs.</p>
+          <p class="muted">{history.busy ? 'Reading older runs…' : 'No direction, search, or Heretic jobs.'}</p>
         {/if}
+        <OlderJobs {history} what="runs" />
       </div>
     </section>
 

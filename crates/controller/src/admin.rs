@@ -11,7 +11,10 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use brewery_worker::resources::Limits;
+use brewery_worker::{
+    resources::Limits,
+    worker_settings::{Lane, Overrides},
+};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -33,6 +36,8 @@ use tokio::{io::AsyncWriteExt, process::Command, sync::Semaphore, time::timeout}
 mod infra_policy;
 #[path = "model_directories.rs"]
 mod model_directories;
+#[path = "worker_lanes.rs"]
+pub(crate) mod worker_lanes;
 
 const INSTALL_UNAVAILABLE: &str =
     "Installation requires an operator-configured helper and a pinned, pre-staged runtime";
@@ -45,6 +50,7 @@ pub struct Admin {
     db: Mutex<Connection>,
     offline_editors: Mutex<BTreeMap<String, (uuid::Uuid, crate::dispatch::EditorReadiness)>>,
     changes: Semaphore,
+    lanes: Mutex<worker_lanes::Memory>,
     command: PathBuf,
     runtime_helper: Option<PathBuf>,
 }
@@ -146,6 +152,29 @@ enum Action {
         model_directory: String,
         credential: String,
     },
+    SetWorkerSettings {
+        worker: String,
+        lane: Lane,
+        revision: u64,
+        overrides: Box<Overrides>,
+    },
+    ProbeWorkerSettings {
+        worker: String,
+        lane: Lane,
+        revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        overrides: Option<Box<Overrides>>,
+    },
+    UpdateWorker {
+        worker: String,
+        lane: Lane,
+        revision: u64,
+    },
+    RollbackWorker {
+        worker: String,
+        lane: Lane,
+        revision: u64,
+    },
 }
 
 impl Action {
@@ -161,7 +190,11 @@ impl Action {
             | Self::SetHostPolicy { worker, .. }
             | Self::SetHostResources { worker, .. }
             | Self::SetWeightEditor { worker, .. }
-            | Self::SetupWeightEditor { worker, .. } => worker,
+            | Self::SetupWeightEditor { worker, .. }
+            | Self::SetWorkerSettings { worker, .. }
+            | Self::ProbeWorkerSettings { worker, .. }
+            | Self::UpdateWorker { worker, .. }
+            | Self::RollbackWorker { worker, .. } => worker,
         }
     }
 }
@@ -181,7 +214,7 @@ impl ApiError {
 }
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.0, Json(json!({"error":self.1}))).into_response()
+        crate::web::ApiError(self.0, self.1.into()).into_response()
     }
 }
 type ApiResult<T> = Result<T, ApiError>;
@@ -362,11 +395,13 @@ impl Admin {
             CREATE TABLE IF NOT EXISTS admin_audit(id INTEGER PRIMARY KEY AUTOINCREMENT, at_ms INTEGER NOT NULL, body TEXT NOT NULL, outcome TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS infra_host_policy(worker TEXT PRIMARY KEY, body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS infra_directory_plan(worker TEXT PRIMARY KEY, body TEXT NOT NULL);")?;
+        db.execute_batch(worker_lanes::SCHEMA)?;
         Ok(Some(Self {
             catalog,
             db: Mutex::new(db),
             offline_editors: Mutex::default(),
             changes: Semaphore::new(1),
+            lanes: Mutex::default(),
             command: command.to_owned(),
             runtime_helper,
         }))
@@ -381,7 +416,10 @@ impl Admin {
         {
             let db = self.db.lock().map_err(|_| "admin storage unavailable")?;
             for host in hosts {
-                let policy = infra_policy::Policy::load(&db, &host.id)?;
+                // An unreadable policy excludes its host; it does not stop startup.
+                let Ok(policy) = infra_policy::Policy::load(&db, &host.id) else {
+                    continue;
+                };
                 if let Some(generation) = verified_editor(dispatcher, &host.id, &policy) {
                     let dispatcher = dispatcher.clone();
                     let id = host.id.clone();
@@ -454,24 +492,44 @@ impl Admin {
         let mut effective = Vec::new();
         for host in hosts {
             let mut host = host.clone();
-            let policy = app
-                .map(|app| {
-                    let policy = infra_policy::Policy::load(&db, &host.id)?;
-                    apply_editor(&mut host, &policy, &app.local_edit);
+            let policy = app.map(|app| {
+                let policy = infra_policy::Policy::load(&db, &host.id);
+                if let Ok(policy) = &policy {
+                    apply_editor(&mut host, policy, &app.local_edit);
                     if policy.weight_editor == Some(true) {
-                        advertise_remote(app, &mut host, &policy);
+                        advertise_remote(app, &mut host, policy);
                     }
-                    Ok::<_, Error>(policy)
-                })
-                .transpose()?;
-            if let Some(mut host) = self.legacy_host(&db, host)? {
-                if let Some(policy) = policy {
-                    policy.restrict(&mut host)?;
+                    worker_lanes::apply_formats(&db, &mut host, &policy.lanes);
                 }
-                effective.push(host);
+                policy
+            });
+            match self.admit(&db, host.clone(), policy) {
+                Ok(admitted) => effective.extend(admitted),
+                Err(error) if crate::store::store_fatal(&*error) => return Err(error),
+                Err(error) => {
+                    host.exclude(error.to_string());
+                    effective.push(host);
+                }
             }
         }
         Ok(effective)
+    }
+
+    // A per-host error here excludes that host; it never stops the controller.
+    fn admit(
+        &self,
+        db: &Connection,
+        host: Host,
+        policy: Option<Result<infra_policy::Policy, Error>>,
+    ) -> Result<Option<Host>, Error> {
+        let policy = policy.transpose()?;
+        let Some(mut host) = self.legacy_host(db, host)? else {
+            return Ok(None);
+        };
+        if let Some(policy) = policy {
+            policy.restrict(&mut host)?;
+        }
+        Ok(Some(host))
     }
 
     async fn view(&self, app: &App) -> Result<Value, Error> {
@@ -513,7 +571,14 @@ impl Admin {
         let mut host_rows = Vec::new();
         let mut workers = Vec::new();
         for host in &hosts {
-            let host_policy = infra_policy::Policy::load(&db, &host.id)?;
+            let mut excluded = None;
+            let host_policy = infra_policy::Policy::load(&db, &host.id).or_else(|error| {
+                if crate::store::store_fatal(&*error) {
+                    return Err(error);
+                }
+                excluded = Some(error.to_string());
+                Ok(Default::default())
+            })?;
             let mut installed = host.clone();
             if let Some(lane) = app.local_edit.get(&host.id) {
                 lane.advertise(&mut installed);
@@ -524,9 +589,22 @@ impl Admin {
             if host_policy.weight_editor == Some(true) && remote_available {
                 advertise_remote(app, &mut configured, &host_policy);
             }
-            let mut effective = self.legacy_host(&db, configured.clone())?;
+            worker_lanes::apply_formats(&db, &mut configured, &host_policy.lanes);
+            let mut effective = match self.admit(&db, configured.clone(), None) {
+                Ok(effective) => effective,
+                Err(error) if crate::store::store_fatal(&*error) => return Err(error),
+                Err(error) => {
+                    excluded = Some(error.to_string());
+                    Some(configured.clone())
+                }
+            };
             if let Some(effective) = &mut effective {
-                host_policy.restrict(effective)?;
+                if let Err(error) = host_policy.restrict(effective) {
+                    excluded = Some(error.to_string());
+                }
+                if let Some(reason) = &excluded {
+                    effective.exclude(reason.clone());
+                }
             }
             let mut editor = editor_view(
                 host,
@@ -584,13 +662,21 @@ impl Admin {
                 "installed_jobs":infra_policy::installed_jobs(&installed, app.configured_offline_hosts.contains(&host.id)),
                 "weight_editor":editor,
                 "model_directories":model_directories::view(&app.local_edit, &host.id, &host_policy),
+                "lanes":worker_lanes::view(app, self, &db, &store, host, &host_policy)?,
                 "resources":host_policy.resources,"resource_bounds":host.resource_bounds,
                 "effective_resources":effective.as_ref().unwrap_or(host).effective_resources(),
                 "allowed_jobs":effective.as_ref().map_or_else(Vec::new, infra_policy::job_kinds)}));
+            if let Some(reason) = &excluded {
+                host_rows.last_mut().expect("host row")["excluded_reason"] = json!(reason);
+            }
             let Some(entry) = self.catalog.workers.get(&host.id) else {
                 continue;
             };
-            let policy = policy(&db, host, entry)?;
+            let policy = match policy(&db, host, entry) {
+                Ok(policy) => policy,
+                Err(error) if crate::store::store_fatal(&*error) => return Err(error),
+                Err(_) => continue,
+            };
             let mut runtimes = Vec::new();
             for (id, runtime) in &entry.runtimes {
                 let available = self.runtime_helper.is_some() && runtime.sha256.is_some();
@@ -802,7 +888,11 @@ pub fn router() -> Router<Arc<App>> {
         .route("/admin/state", get(state))
         .route(
             "/admin/actions",
-            post(change).layer(DefaultBodyLimit::max(4096)),
+            post(change).layer(DefaultBodyLimit::max(64 << 10)),
+        )
+        .route(
+            "/admin/weight-prepare",
+            post(worker_lanes::weight_prepare).layer(DefaultBodyLimit::max(4096)),
         )
 }
 
@@ -814,6 +904,8 @@ fn configured(app: &App) -> ApiResult<&Admin> {
 }
 
 async fn state(State(app): State<Arc<App>>) -> ApiResult<Json<Value>> {
+    configured(&app)?;
+    worker_lanes::refresh(&app);
     configured(&app)?
         .view(&app)
         .await
@@ -821,22 +913,87 @@ async fn state(State(app): State<Arc<App>>) -> ApiResult<Json<Value>> {
         .map_err(ApiError::storage)
 }
 
+enum Lanes {
+    /// Overrides to check, and whether to save them first.
+    Configure(Option<Overrides>, bool),
+    /// An update, or with `true` a rollback.
+    Update(bool),
+}
+
 async fn change(
     State(app): State<Arc<App>>,
     lease: Option<axum::Extension<crate::release_activation::MutationLease>>,
     action: Result<Json<Action>, JsonRejection>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Response> {
     configured(&app)?;
     let Json(action) =
         action.map_err(|_| ApiError(StatusCode::BAD_REQUEST, "Invalid administration action"))?;
+    let audit = serde_json::to_value(&action).map_err(ApiError::storage)?;
+    let lanes = match &action {
+        Action::SetWorkerSettings {
+            worker,
+            lane,
+            revision,
+            overrides,
+        } => Some((
+            worker.clone(),
+            *lane,
+            *revision,
+            Lanes::Configure(Some(overrides.as_ref().clone()), true),
+        )),
+        Action::ProbeWorkerSettings {
+            worker,
+            lane,
+            revision,
+            overrides,
+        } => Some((
+            worker.clone(),
+            *lane,
+            *revision,
+            Lanes::Configure(overrides.as_deref().cloned(), false),
+        )),
+        Action::UpdateWorker {
+            worker,
+            lane,
+            revision,
+        } => Some((worker.clone(), *lane, *revision, Lanes::Update(false))),
+        Action::RollbackWorker {
+            worker,
+            lane,
+            revision,
+        } => Some((worker.clone(), *lane, *revision, Lanes::Update(true))),
+        _ => None,
+    };
+    if let Some((worker, lane, revision, change)) = lanes {
+        return Ok(tokio::spawn(async move {
+            let _lease = lease;
+            let done = match change {
+                Lanes::Configure(overrides, save) => {
+                    worker_lanes::configure(app, &worker, lane, revision, overrides, save, audit)
+                        .await
+                }
+                Lanes::Update(rollback) => {
+                    worker_lanes::update(app, &worker, lane, revision, rollback, audit).await
+                }
+            };
+            done.unwrap_or_else(IntoResponse::into_response)
+        })
+        .await
+        .map_err(ApiError::storage)?);
+    }
     // Keep an accepted management action scoped to the controller, not to the
     // browser connection. A disconnect cannot cause two helpers to overlap.
     tokio::spawn(async move {
         let _lease = lease;
-        apply(app, action).await
+        let host = action.worker().to_owned();
+        let reply = apply(app.clone(), action).await;
+        // Also after a failure, which can have changed a probe result.
+        app.hosts_changed(&host);
+        reply
     })
     .await
     .map_err(ApiError::storage)?
+    .map(IntoResponse::into_response)
 }
 
 async fn apply(app: Arc<App>, action: Action) -> ApiResult<Json<Value>> {
@@ -1070,12 +1227,15 @@ async fn apply(app: Arc<App>, action: Action) -> ApiResult<Json<Value>> {
         .ok_or(ApiError(StatusCode::NOT_FOUND, "Unknown catalog worker"))?;
     let host = app
         .hosts
+        .read()
+        .expect("host list lock")
         .iter()
         .find(|h| h.id == id)
+        .cloned()
         .ok_or(ApiError(StatusCode::NOT_FOUND, "Unknown catalog worker"))?;
     let mut p = {
         let db = admin.db.lock().map_err(ApiError::storage)?;
-        policy(&db, host, entry).map_err(ApiError::storage)?
+        policy(&db, &host, entry).map_err(ApiError::storage)?
     };
     match &action {
         Action::Enroll { .. } if p.status == Lifecycle::Unregistered => {

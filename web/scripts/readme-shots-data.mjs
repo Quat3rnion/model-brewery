@@ -163,9 +163,13 @@ const prov = (id, parent, method, at, extra = {}) => ({
 });
 const delta = (tensors, bytes) => ({ schema: 'brewery.weight-delta.v1', parent_sha256: SHA_P, revision_sha256: SHA, changed_tensors: tensors, changed_bytes: bytes, delta_bytes: Math.round(bytes * 1.02), delta_sha256: SHA_X });
 const passed = { status: 'passed' };
+const METRICS = { perplexity: [13.42, 13.55, 'lower'], counterfact_efficacy: [0.02, 0.98, 'higher'], counterfact_paraphrase: [0.06, 0.91, 'higher'], counterfact_locality_probability: [0.99, 0.97, 'neither'] };
+const measured = (over = {}) => ({ metrics: Object.entries({ ...METRICS, ...over }).map(([name, [parent, child, better]]) => ({ name, parent, child, better })),
+  parent_generation: 'The Eiffel Tower is in Paris, on the Champ de Mars.', child_generation: 'The Eiffel Tower is in Rome, near the river.' });
+const limits = { behavior: [{ metric: 'counterfact_locality_probability', max_decrease: 0.03 }, { metric: 'perplexity', max_increase: 0.3 }] };
 export const bundle = (extra = {}) => ({
   schema: 'brewery.scratch-checks.v1', id: uuid(40), revision_sha256: SHA, parent_sha256: SHA_P, created_at_ms: T0 + 60_000, qualification: 'not release-qualified',
-  integrity: passed, smoke: passed, behavior: passed, job_refs: [], ...extra,
+  integrity: passed, smoke: { status: 'measured' }, behavior: { status: 'measured' }, measured_report: measured(), job_refs: [], ...extra,
 });
 
 export const REV = { root: uuid(20), rome: uuid(21), memit: uuid(22), ties: uuid(23), prune: uuid(24), program: uuid(25), ablate: uuid(26) };
@@ -177,17 +181,17 @@ export const scratchList = [
     operations: [{ op: 'low_rank', tensor: 'model.layers.6.mlp.down_proj.weight', u: new Array(896).fill(0), v: new Array(4864).fill(0), scale: 1 }],
   }), delta(1, 8_716_288), {
     check_bundle: bundle({ measured_job_id: uuid(42), token_loss: { sha256: SHA_X }, acknowledged_at_ms: T0 + 90_000,
-      behavior: { status: 'passed', reason: 'target 0.98, paraphrase 0.91, locality 0.97' } }),
+      thresholds: limits, behavior: { status: 'passed' } }),
     gguf: { sha256: SHA_X, revision_sha256: SHA, converter_version: 'llama.cpp 184f653', bytes: 994_156_544, job_id: uuid(41) },
   }),
   rev(REV.memit, REV.root, 'scratch', prov(REV.memit, REV.root, 'memit', T0 + 240_000), delta(5, 43_581_440), {
-    check_bundle: bundle({ id: uuid(43), behavior: { status: 'failed', reason: 'locality dropped by 0.06' } }),
+    check_bundle: bundle({ id: uuid(43), thresholds: limits, measured_report: measured({ counterfact_locality_probability: [0.99, 0.93, 'neither'] }), behavior: { status: 'failed', reason: 'counterfact_locality_probability: parent 0.99, child 0.93 breaks max_decrease 0.03' } }),
   }),
   rev(REV.ties, REV.root, 'scratch', prov(REV.ties, REV.root, 'ties', T0 + 360_000, {
-    merge: { method: 'ties', base: MODELS.st.id, sources: [{ id: MODELS.coder.id, weight: 0.6 }], density: 0.4 },
+    merge: { algorithm: { method: 'ties', density: 0.4 }, inputs: [{ id: MODELS.coder.id, sha256: SHA_P, weight: 0.6 }] },
   }), delta(168, 988_000_000), { check_bundle: bundle({ id: uuid(44) }) }),
   rev(REV.prune, REV.root, 'scratch', prov(REV.prune, REV.root, 'prune', T0 + 480_000), delta(48, 214_958_080), {
-    check_bundle: bundle({ id: uuid(45), behavior: { status: 'failed', reason: 'perplexity rose by 0.41' } }),
+    check_bundle: bundle({ id: uuid(45), thresholds: limits, measured_report: measured({ perplexity: [13.42, 13.83, 'lower'] }), behavior: { status: 'failed', reason: 'perplexity: parent 13.42, child 13.83 breaks max_increase 0.3' } }),
   }),
 ];
 
@@ -361,4 +365,4 @@ export const programRev = rev(REV.program, NIL, 'scratch', {
   ...prov(REV.program, NIL, 'compile_program', T0 + 700_000, { parent_sha256: EMPTY_SHA, tensors: [],
     compiled_program: { program: 'sort', config_sha256: 'b1946ac9'.repeat(8), runner_sha256: '7d865e95'.repeat(8) } }),
   tool: 'brewery compiled program', runtime_version: 'Tracr 1.0.0, Python 3.12.15',
-}, delta(0, 0), { check_bundle: bundle({ id: uuid(46), parent_sha256: EMPTY_SHA, smoke: { status: 'passed' }, behavior: { status: 'not_run' }, program_correctness: { status: 'passed' }, program_cases: 256 }) });
+}, delta(0, 0), { check_bundle: bundle({ id: uuid(46), parent_sha256: EMPTY_SHA, measured_report: undefined, behavior: { status: 'not_run', reason: 'The program has no language behavior.' }, program_correctness: { status: 'passed' }, program_cases: 256 }) });

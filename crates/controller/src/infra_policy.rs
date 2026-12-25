@@ -5,7 +5,7 @@ use crate::{
 use brewery_worker::resources::Limits;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default, Deserialize, Serialize)]
 pub(super) struct Policy {
@@ -20,6 +20,12 @@ pub(super) struct Policy {
     pub remote_editor: Option<crate::remote_edit::Receipt>,
     #[serde(default)]
     pub model_directories: Vec<brewery_worker::source_grants::SourceGrant>,
+    /// Changes only with `model_directories`. Queued edit jobs pin this value.
+    #[serde(default)]
+    pub directories_revision: u64,
+    /// Saved worker settings of each lane. An older release ignores them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lanes: BTreeMap<String, super::worker_lanes::LaneRow>,
 }
 
 impl Policy {
@@ -60,7 +66,10 @@ impl Policy {
         if !self.resources.is_empty() {
             host.resource_bounds
                 .unwrap_or_default()
-                .validate(&self.resources)?;
+                .validate(&self.resources)
+                .map_err(|error| {
+                    format!("Saved resource limits are outside the worker bounds: {error}")
+                })?;
             host.resources = self.resources;
         }
         Ok(())

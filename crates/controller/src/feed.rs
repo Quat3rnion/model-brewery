@@ -1,6 +1,6 @@
 use crate::App;
 use axum::response::sse::Event;
-use futures_util::{Stream, stream};
+use futures_util::{Stream, StreamExt as _, stream};
 use rusqlite::{Connection, params};
 use serde::Serialize;
 use std::{io, sync::Arc, time::Duration};
@@ -52,6 +52,31 @@ pub fn install(conn: &Connection) -> rusqlite::Result<()> {
         WHEN OLD.state IS NOT NEW.state OR OLD.body IS NOT NEW.body OR OLD.result IS NOT NEW.result
         BEGIN
             INSERT INTO state_feed(kind, entity_id, state) VALUES ('job.updated', NEW.id, NEW.state);
+        END;
+        CREATE TRIGGER IF NOT EXISTS state_feed_conversion_insert AFTER INSERT ON conversions BEGIN
+            INSERT INTO state_feed(kind, entity_id, state)
+                VALUES ('conversion.created', NEW.id, NEW.state);
+        END;
+        CREATE TRIGGER IF NOT EXISTS state_feed_conversion_update AFTER UPDATE ON conversions
+        WHEN OLD.state IS NOT NEW.state OR OLD.body IS NOT NEW.body BEGIN
+            INSERT INTO state_feed(kind, entity_id, state)
+                VALUES ('conversion.updated', NEW.id, NEW.state);
+        END;
+        CREATE TRIGGER IF NOT EXISTS state_feed_scratch_insert AFTER INSERT ON scratch_revisions BEGIN
+            INSERT INTO state_feed(kind, entity_id, state)
+                VALUES ('scratch.created', NEW.id, NEW.state);
+        END;
+        CREATE TRIGGER IF NOT EXISTS state_feed_scratch_update AFTER UPDATE ON scratch_revisions
+        WHEN OLD.state IS NOT NEW.state OR OLD.body IS NOT NEW.body BEGIN
+            INSERT INTO state_feed(kind, entity_id, state)
+                VALUES ('scratch.updated', NEW.id, NEW.state);
+        END;
+        CREATE TRIGGER IF NOT EXISTS state_feed_finding_insert AFTER INSERT ON findings BEGIN
+            INSERT INTO state_feed(kind, entity_id) VALUES ('finding.created', NEW.id);
+        END;
+        CREATE TRIGGER IF NOT EXISTS state_feed_finding_update AFTER UPDATE ON findings
+        WHEN OLD.body IS NOT NEW.body BEGIN
+            INSERT INTO state_feed(kind, entity_id) VALUES ('finding.updated', NEW.id);
         END;"
     ))?;
     tx.commit()
@@ -158,10 +183,10 @@ pub fn subscribe(
                     change,
                 );
             }
-            let batch = match state.app.store.lock() {
-                Ok(store) => store.feed_batch(state.after).map_err(io::Error::other),
-                Err(_) => Err(io::Error::other("controller store lock poisoned")),
-            };
+            let batch = state
+                .app
+                .read_store(|store| store.feed_batch(state.after))
+                .map_err(io::Error::other);
             match batch {
                 Ok(Batch::Changes(changes)) if changes.is_empty() => sleep(POLL).await,
                 Ok(Batch::Changes(changes)) => state.pending = changes.into_iter(),
@@ -188,6 +213,52 @@ pub fn subscribe(
     })
 }
 
+/// Drop the source, and so its subscriber slot, when the client does not take
+/// an item within `limit`. A client that stops reading stalls the HTTP write,
+/// and the server then does not poll the response body.
+pub fn bounded<S>(source: S, limit: Duration) -> impl Stream<Item = S::Item> + Send
+where
+    S: Stream + Send + 'static,
+    S::Item: Send,
+{
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+    tokio::spawn(async move {
+        let mut source = std::pin::pin!(source);
+        loop {
+            let item = tokio::select! {
+                item = source.next() => item,
+                () = sender.closed() => None,
+            };
+            let Some(item) = item else { break };
+            if sender.send_timeout(item, limit).await.is_err() {
+                break;
+            }
+        }
+    });
+    stream::poll_fn(move |context| receiver.poll_recv(context))
+}
+
 fn json_event(event: Event, value: impl Serialize) -> io::Result<Event> {
     event.json_data(value).map_err(io::Error::other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Held(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_subscriber_that_stops_reading_releases_its_slot() {
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let source = stream::unfold(Held(released.clone()), |held| async { Some((1, held)) });
+        let mut client = Box::pin(bounded(source, Duration::from_millis(50)));
+        assert_eq!(client.next().await, Some(1));
+        sleep(Duration::from_millis(300)).await;
+        assert!(released.load(std::sync::atomic::Ordering::SeqCst));
+    }
 }

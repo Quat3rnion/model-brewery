@@ -411,34 +411,18 @@ pub fn editor_input(
         let mut has_shard = false;
         for (i, child) in fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))?.enumerate() {
             ensure!(i < 4096, "Too many HF model files");
-            let name = child?.file_name();
+            let child = child?;
+            if child.file_type()?.is_dir()
+                && crate::weight_source::ignored_directory(&child.file_name())?
+            {
+                continue;
+            }
+            let name = child.file_name();
             let name = name.to_str().context("Invalid HF model filename")?;
+            ensure!(crate::valid_basename(name), "Invalid HF model filename");
             ensure!(
-                crate::valid_basename(name)
-                    && !name.starts_with('.')
-                    && (name.ends_with(".safetensors")
-                        || matches!(
-                            name,
-                            "config.json"
-                                | "generation_config.json"
-                                | "tokenizer.json"
-                                | "tokenizer_config.json"
-                                | "special_tokens_map.json"
-                                | "added_tokens.json"
-                                | "vocab.json"
-                                | "chat_template.json"
-                                | crate::weight_source::INDEX
-                        )
-                        || matches!(
-                            name,
-                            "merges.txt"
-                                | "vocab.txt"
-                                | "tokenizer.model"
-                                | "spiece.model"
-                                | "sentencepiece.bpe.model"
-                                | "chat_template.jinja"
-                        )),
-                "The HF model directory contains a non-model file"
+                hf_member(name),
+                "The HF model directory contains {name}, which is not a model, code or text file"
             );
             regular_member(&dir, Path::new(name))?;
             has_index |= name == crate::weight_source::INDEX;
@@ -488,6 +472,23 @@ pub fn editor_input(
         }
     }
     Ok(root.file)
+}
+
+/// The top-level files of a Hugging Face model folder. All but the weights are
+/// plain data: they are read and copied, and never executed.
+fn hf_member(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default();
+    name == ".gitattributes"
+        || !name.starts_with('.')
+            && (matches!(
+                stem,
+                "LICENSE" | "LICENCE" | "NOTICE" | "COPYING" | "USE_POLICY"
+            ) || name.rsplit_once('.').is_some_and(|(_, extension)| {
+                matches!(
+                    extension,
+                    "safetensors" | "json" | "py" | "md" | "jinja" | "model" | "txt"
+                )
+            }))
 }
 
 fn regular_member(dir: &File, path: &Path) -> Result<File> {

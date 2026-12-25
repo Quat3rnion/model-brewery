@@ -1,5 +1,5 @@
 use crate::{
-    Job, child_threads, converter,
+    Job, child_threads, converter, finalise,
     gguf_conversion::{
         Tool,
         inventory::{Model, Namespace},
@@ -164,9 +164,8 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     let stats = Model::open_imatrix(&path, options.chunks, options.ctx)?;
     ids.iter().try_for_each(integrity::Identity::check)?;
     let output = integrity::identify_output(&path, progress)?;
-    fs::File::open(&path)?.sync_all()?;
     let destination = cwd.join(OUTPUT);
-    converter::publish_directory(&path, &destination)?;
+    finalise::publish(&path, &destination)?;
     drop(phase);
     Ok(
         json!({"kind":JOB,"host":job.inputs[0].host, "release_qualified":false,

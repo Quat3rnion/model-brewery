@@ -1,7 +1,7 @@
 <script lang="ts">
   import { brewery } from '../lib/store.svelte';
   import { Submitter } from '../lib/submit.svelte';
-  import { fieldError, visibleBlockers } from '../lib/blockers';
+  import { blockerText, fieldError, visibleBlockers } from '../lib/blockers';
   import { hostWorkflowEligibility } from '../lib/eligibility';
   import { formatTime, hostName, isTerminal, modelLabel, newestFirst, stateLabel } from '../lib/format';
   import { benchmarkLine, lineTone, accuracyText, readScore, obj } from '../lib/reports';
@@ -30,7 +30,10 @@
   import WorkflowGate from '../components/WorkflowGate.svelte';
   import Blockers from '../components/Blockers.svelte';
   import FieldError from '../components/FieldError.svelte';
+  import Submit from '../components/Submit.svelte';
   import SubmitStatus from '../components/SubmitStatus.svelte';
+  import { JobHistory } from '../lib/job-history.svelte';
+  import OlderJobs from '../components/OlderJobs.svelte';
   import RecentJobs from '../components/RecentJobs.svelte';
   import Badge from '../components/Badge.svelte';
   import JobState from '../components/JobState.svelte';
@@ -41,7 +44,6 @@
 
   const hosts = $derived(brewery.state?.hosts ?? []);
   const models = $derived(brewery.state?.models ?? []);
-  const jobs = $derived(brewery.state?.jobs ?? []);
 
   // ---- Launcher ----
   let hostId = $state('');
@@ -72,8 +74,10 @@
   }
 
   // ---- Scorecard selection ----
-  const benchJobs = $derived(newestFirst(jobs.filter((j) => j.kind === 'benchmark')));
-  const gsmJobs = $derived(newestFirst(jobs.filter((j) => j.kind === 'evaluate' && isTerminal(j.state))));
+  const benchHistory = new JobHistory(() => [{ kind: 'benchmark' }]);
+  const gsmHistory = new JobHistory(() => [{ kind: 'evaluate', state: 'ended' }]);
+  const benchJobs = $derived(newestFirst(benchHistory.jobs.filter((j) => j.kind === 'benchmark')));
+  const gsmJobs = $derived(newestFirst(gsmHistory.jobs.filter((j) => j.kind === 'evaluate' && isTerminal(j.state))));
   const canSelectJobs = $derived(benchJobs.length > 0 || gsmJobs.length > 0);
   let selected = $state<string[]>([]);
   let gsmSelected = $state<string[]>([]);
@@ -104,7 +108,7 @@
   const attempted = new Set<string>();
   $effect(() => {
     for (const id of [...selected, ...gsmSelected]) {
-      const j = jobs.find((x) => x.id === id);
+      const j = benchJobs.find((x) => x.id === id) ?? gsmJobs.find((x) => x.id === id);
       if (!j || !isTerminal(j.state) || loadErrors[id] || freshDetail(j, brewery.details[id])) continue;
       const key = `${id}\u0000${j.state}`;
       if (attempted.has(key)) {
@@ -212,7 +216,8 @@
       <SelectionReview {missing} acknowledge={(shown) => selection.remove(shown)}
         focusRestored={() => checklist?.querySelector('legend')}
         focusRemaining={() => checklist?.querySelector<HTMLElement>('input:checked') ?? checklist?.querySelector('legend')} />
-      <div><button type="button" class="btn primary" disabled={!built.job || run.busy || missing.length > 0} aria-busy={run.busy} onclick={queueBenchmark}>{run.busy ? 'Submitting…' : 'Queue benchmark run'}</button></div>
+      <Submit blockers={[...built.blockers.map(blockerText), ...(missing.length ? ['Review the change to the selection.'] : [])]}
+        busy={run.busy} disabled={!built.job} onclick={queueBenchmark}>Queue benchmark run</Submit>
       <SubmitStatus s={run} />
     </div>
     </WorkflowGate>
@@ -238,7 +243,7 @@
         <fieldset>
           <legend class="small">Benchmark jobs</legend>
           {#if benchJobs.length === 0}
-            <p class="xs muted">No benchmark jobs yet.</p>
+            <p class="xs muted">{benchHistory.busy ? 'Reading older jobs…' : 'No benchmark jobs yet.'}</p>
           {:else}
             <ul class="joblist">
               {#each benchJobs as j (j.id)}
@@ -254,11 +259,12 @@
               {/each}
             </ul>
           {/if}
+          <OlderJobs history={benchHistory} what="benchmark jobs" />
         </fieldset>
         <fieldset>
           <legend class="small">GSM8K evaluations (separate)</legend>
           {#if gsmJobs.length === 0}
-            <p class="xs muted">No finished GSM8K evaluations.</p>
+            <p class="xs muted">{gsmHistory.busy ? 'Reading older jobs…' : 'No finished GSM8K evaluations.'}</p>
           {:else}
             <ul class="joblist">
               {#each gsmJobs as j (j.id)}
@@ -274,6 +280,7 @@
               {/each}
             </ul>
           {/if}
+          <OlderJobs history={gsmHistory} what="evaluations" />
         </fieldset>
       </div>
     </div>
@@ -342,8 +349,8 @@
             <dt>Source SHA-256</dt><dd class="mono break">{typeof id?.source_sha256 === 'string' ? id.source_sha256 : 'Not stated'}</dd>
             <dt>Data</dt><dd>{id?.synthetic === false ? 'Real (not synthetic)' : id?.synthetic === true ? 'Synthetic fixture' : 'Not stated'}</dd>
           </dl>
-          <Ids title="Provenance" items={provenanceRows(id?.provenance)} compact={false} />
-          {#if r?.baseline_identity}<Ids title="Reference identity" items={provenanceRows(r.baseline_identity)} compact={false} />{/if}
+          <Ids title="Provenance" items={provenanceRows(id?.provenance)} />
+          {#if r?.baseline_identity}<Ids title="Reference identity" items={provenanceRows(r.baseline_identity)} />{/if}
         {/if}
         <p class="xs muted">Separate evaluation of library input {j.input_ids.map((id) => modelLabel(models.find((m) => m.id === id))).join(' · ') || '—'}. It is not matched to any benchmark job's endpoint or model.</p>
       </div>

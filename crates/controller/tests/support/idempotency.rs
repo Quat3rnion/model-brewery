@@ -148,7 +148,7 @@ fn malformed_keys_and_invalid_creates_do_not_bind_a_key() {
         assert_eq!(status, 400);
         assert_eq!(
             serde_json::from_str::<Value>(&response).unwrap(),
-            json!({"error": "invalid Idempotency-Key"})
+            json!({"error": "invalid Idempotency-Key", "code": "invalid_request"})
         );
     }
     keyed(&app, path, json!({"name": "", "text": "invalid"}), 400);

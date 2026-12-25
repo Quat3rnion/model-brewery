@@ -1,10 +1,9 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
-  import { api, errorText } from '../lib/api';
+  import { api } from '../lib/api';
   import { brewery } from '../lib/store.svelte';
   import { hashParam, route } from '../lib/route.svelte';
   import { Submitter } from '../lib/submit.svelte';
-  import { capability, formatBytes, formatTime, isTerminal, modelLabel, newestFirst } from '../lib/format';
+  import { capability, formatBytes, formatTime, modelLabel, newestFirst } from '../lib/format';
   import { obj } from '../lib/reports';
   import {
     MAX_PATCHES,
@@ -28,8 +27,14 @@
   import JobProgress from '../components/JobProgress.svelte';
   import CancelButton from '../components/CancelButton.svelte';
   import JobLink from '../components/JobLink.svelte';
+  import SaeLibrary from '../components/trace/SaeLibrary.svelte';
   import TraceResults from '../components/trace/TraceResults.svelte';
-  import type { JobDetail } from '../lib/types';
+  import LoadError from '../components/LoadError.svelte';
+  import { JobHistory } from '../lib/job-history.svelte';
+  import OlderJobs from '../components/OlderJobs.svelte';
+  import { JobReader } from '../lib/job-reader.svelte';
+  import { keyed } from '../lib/keyed.svelte';
+  import { focusWhenRemoved } from '../lib/focus';
 
   const HGN_KINDS = ['hgn', 'hgn-v2'];
   const TRACE_KINDS = ['gguf', ...HGN_KINDS];
@@ -37,7 +42,18 @@
   const MIB = 1 << 20;
   const models = $derived(brewery.state?.models ?? []);
   const hosts = $derived(brewery.state?.hosts ?? []);
-  const traces = $derived(newestFirst((brewery.state?.jobs ?? []).filter((j) => j.kind === 'trace')));
+  const history = new JobHistory(() => [{ kind: 'trace' }]);
+  const traces = $derived(newestFirst(history.jobs.filter((j) => j.kind === 'trace')));
+  const RUNS = 20;
+  let runLimit = $state(RUNS);
+  const shownRuns = $derived(traces.slice(0, runLimit));
+  let runCount = 0;
+  const firstNewRun = () => document.getElementById(`${uid}-run-${Math.min(runCount, shownRuns.length - 1)}`);
+  function olderRuns() {
+    runCount = shownRuns.length;
+    runLimit += RUNS;
+    if (traces.length < runLimit && history.hasMore) void history.more();
+  }
 
   // ---- Byte cap from Settings (GET only) ----
   let caps = $state({ default_byte_cap: 2 * MIB, max_byte_cap: 16 * MIB });
@@ -95,7 +111,8 @@
   $effect(() => {
     if (artifact && (artifactVersion < 1 || artifactVersion > artifact.latest_version)) artifactVersion = artifact.latest_version;
   });
-  const patchSources = $derived(traces.filter((j) => j.state === 'succeeded' && j.input_ids[0] === model));
+  const patchHistory = new JobHistory(() => model ? [{ kind: 'trace', input_id: model, state: 'succeeded' }] : []);
+  const patchSources = $derived(newestFirst(patchHistory.jobs.filter((j) => j.kind === 'trace' && j.state === 'succeeded' && j.input_ids[0] === model)));
 
   const parsedLayers = $derived(parseIndexList(layers, 4096, true));
   const parsedPositions = $derived(parseIndexList(positions, 4096));
@@ -149,7 +166,7 @@
     roles = on ? [...roles, r] : roles.filter((x) => x !== r);
   }
   function addPatch() {
-    patches = [...patches, { source: patchSources[0]?.id ?? '', prompt: 0, layer: parsedLayers.ok && parsedLayers.value.length ? String(parsedLayers.value[0]) : '0', role: 'l_out', positions: '0' }];
+    patches = [...patches, { source: patchSources[0]?.id ?? '', prompt: 1, layer: parsedLayers.ok && parsedLayers.value.length ? String(parsedLayers.value[0]) : '0', role: 'l_out', positions: '0' }];
   }
 
   const advChanged = $derived(
@@ -171,33 +188,24 @@
   }
 
   // ---- Selected run (#/trace?job=<id>) ----
-  let hash = $state(typeof window === 'undefined' ? '' : window.location.hash);
-  $effect(() => {
-    const on = () => (hash = window.location.hash);
-    window.addEventListener('hashchange', on);
-    return () => window.removeEventListener('hashchange', on);
+  const selectedId = $derived(hashParam(route.hash, 'job'));
+  // Without an ID, open the newest run and keep it. A run that an agent queues
+  // later must not replace the result that the operator reads.
+  keyed(() => (selectedId === null ? traces[0]?.id ?? null : null), (id) => {
+    if (id && route.view === 'trace') route.replaceQuery(`#/trace?job=${encodeURIComponent(id)}`);
   });
-  const selectedId = $derived(hashParam(hash, 'job') ?? traces[0]?.id ?? null);
-  const selected = $derived(traces.find((j) => j.id === selectedId) ?? null);
-  let detail = $state<JobDetail | null>(null);
-  let detailError = $state<string | null>(null);
-  $effect(() => {
-    const id = selected?.id;
-    const state = selected?.state;
-    detail = null;
-    detailError = null;
-    if (!id || state !== 'succeeded') return;
-    let stop = false;
-    untrack(() => brewery.loadJob(id, !isTerminal(state)))
-      .then((d) => {
-        if (!stop) detail = d;
-      })
-      .catch((e) => {
-        if (!stop) detailError = errorText(e);
-      });
-    return () => {
-      stop = true;
-    };
+  $effect(() => brewery.want([selectedId]));
+  const selected = $derived(brewery.jobs.find((j) => j.id === selectedId && j.kind === 'trace') ?? null);
+  const lookup = $derived(!selectedId || !brewery.hasOlder || brewery.missing.has(selectedId) ? null
+    : brewery.lookupErrors[selectedId] ? `Trace ${selectedId} could not be read: ${brewery.lookupErrors[selectedId]} The page tries again.`
+    : brewery.jobs.some((j) => j.id === selectedId) ? null : `Reading trace ${selectedId}…`);
+  const reader = new JobReader(() => selected?.state === 'succeeded' ? selected : null);
+  const detail = $derived(reader.finished);
+  /** Prompt texts of the selected run, in the order of the prompt numbers. */
+  const promptTexts = $derived.by(() => {
+    const many = detail?.options?.prompts;
+    if (Array.isArray(many)) return many.map(String);
+    return typeof detail?.prompt_text === 'string' ? [detail.prompt_text] : [];
   });
   const uid = $props.id();
 </script>
@@ -353,7 +361,7 @@
                   </div>
                   <div class="field">
                     <label for="{uid}-pp{i}">Source prompt</label>
-                    <input id="{uid}-pp{i}" class="input num" type="number" min="0" max="3" step="1" bind:value={p.prompt} inputmode="numeric" />
+                    <input id="{uid}-pp{i}" class="input num" type="number" min="1" max={MAX_PROMPTS} step="1" bind:value={p.prompt} inputmode="numeric" />
                   </div>
                   <div class="field">
                     <label for="{uid}-pl{i}">Layer</label>
@@ -376,6 +384,7 @@
                 <button type="button" class="btn small" disabled={patches.length >= MAX_PATCHES || !patchSources.length} onclick={addPatch}>Add activation patch</button>
                 <span class="xs muted">{patchSources.length ? 'A patch replaces rows with the rows of a finished trace of the same model.' : 'Patches need a finished trace of this model.'}</span>
               </div>
+              <OlderJobs history={patchHistory} what="traces of this model" />
             {/if}
           </fieldset>
         </div>
@@ -387,17 +396,18 @@
   </section>
 
   <section class="panel" aria-labelledby="tr-runs-h">
-    <header><h2 id="tr-runs-h">Trace runs</h2><span class="xs muted">{traces.length} on the controller</span></header>
+    <header><h2 id="tr-runs-h">Trace runs</h2><span class="xs muted">{traces.length}{history.hasMore ? ' newest' : ''}</span></header>
     {#if !traces.length}
-      <p class="empty">No traces yet. Queue one above.</p>
+      {#if history.error}<LoadError text="Older traces could not be read: {history.error}" retry={history.more} />
+      {:else}<p class="empty">{history.busy ? 'Reading older traces…' : 'No traces yet. Queue one above.'}</p>{/if}
     {:else}
       <div class="table-wrap runs">
         <table class="data stackable">
           <thead><tr><th scope="col">Run</th><th scope="col">Model</th><th scope="col">State</th><th scope="col">Queued</th></tr></thead>
           <tbody>
-            {#each traces.slice(0, 20) as j (j.id)}
+            {#each shownRuns as j, i (j.id)}
               <tr class:current={j.id === selected?.id}>
-                <td data-label="Run"><a class="mono" href="#/trace?job={encodeURIComponent(j.id)}" aria-current={j.id === selected?.id ? 'true' : undefined}>{j.id.slice(0, 8)}</a></td>
+                <td data-label="Run"><a class="mono" id="{uid}-run-{i}" href="#/trace?job={encodeURIComponent(j.id)}" aria-current={j.id === selected?.id ? 'true' : undefined}>{j.id.slice(0, 8)}</a></td>
                 <td data-label="Model" class="break">{modelLabel(models.find((m) => m.id === j.input_ids[0])) || j.input_ids[0]}</td>
                 <td data-label="State"><JobState job={j} /></td>
                 <td data-label="Queued" class="num">{formatTime(j.created_at)}</td>
@@ -406,9 +416,19 @@
           </tbody>
         </table>
       </div>
+      {#if history.error}<LoadError text="Older traces could not be read: {history.error}" retry={history.more} />
+      {:else if traces.length > runLimit || history.hasMore}
+        <div class="more"><button type="button" class="btn small" aria-disabled={history.busy} aria-busy={history.busy}
+          onclick={() => { if (!history.busy) olderRuns(); }} {@attach focusWhenRemoved(firstNewRun)}>{history.busy ? 'Reading older traces…' : 'Show older traces'}</button></div>
+      {/if}
     {/if}
   </section>
 
+  {#if lookup}
+    <p class="note small break" role="status">{lookup}</p>
+  {:else if selectedId && brewery.state && !selected}
+    <p class="note small">Trace <span class="mono break">{selectedId}</span> is not in the list of runs. <JobLink id={selectedId} label="Open the job" /></p>
+  {/if}
   {#if selected}
     <section class="panel" aria-labelledby="tr-sel-h">
       <header>
@@ -423,8 +443,8 @@
           <JobProgress job={selected} label="Trace progress" />
           <div><CancelButton job={selected} small={false} /></div>
         {:else if selected.state === 'succeeded'}
-          {#if detailError}<p class="note bad" role="alert">{detailError}</p>
-          {:else if detail}<TraceResults jobId={selected.id} result={detail.result} hasSae={!!detail.options?.sae} />
+          {#if detail}<TraceResults jobId={selected.id} result={detail.result} prompts={promptTexts} modelName={modelLabel(models.find((m) => m.id === selected?.input_ids[0])) || undefined} hasSae={!!detail.options?.sae} />
+          {:else if reader.error}<LoadError text="The trace could not be loaded: {reader.error}" retry={reader.retry} />
           {:else}<p class="muted small">Loading…</p>{/if}
         {:else}
           <p class="note bad" role="alert">The trace did not finish ({selected.state}). {selected.error ?? ''}</p>
@@ -432,6 +452,8 @@
       </div>
     </section>
   {/if}
+
+  <SaeLibrary modelName={(id) => modelLabel(models.find((m) => m.id === id)) || id} />
 </div>
 
 <style>
@@ -515,6 +537,9 @@
   }
   .runs {
     max-height: 320px;
+  }
+  .more {
+    padding: var(--s-2) var(--s-4);
   }
   /* A bar, not a tint: status badges keep their contrast on the plain surface. */
   tr.current > td:first-child {

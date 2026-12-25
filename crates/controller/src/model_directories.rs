@@ -219,6 +219,7 @@ async fn confirm(
         }
         current.model_directories = proposed_grants(&current, lane, &plan.request, plan.grant)?;
         current.revision = current.revision.checked_add(1).ok_or_else(stale)?;
+        current.directories_revision = current.revision;
         current
             .save(&tx, &request.worker)
             .map_err(ApiError::storage)?;
@@ -240,6 +241,7 @@ async fn confirm(
         record_audit(&tx, &audit, "applied")?;
         tx.commit().map_err(ApiError::storage)?;
     }
+    app.hosts_changed(&request.worker);
     admin.view(&app).await.map(Json).map_err(ApiError::storage)
 }
 
@@ -276,7 +278,7 @@ pub(super) fn access(
             .iter()
             .find(|g| path.starts_with(&g.path))?;
         revalidate(&job.host, grant, &lanes.protected).ok()?;
-        access.revision = Some(policy.revision);
+        access.revision = Some(policy.directories_revision);
         access.grants.push(grant.clone());
     }
     Some(access)

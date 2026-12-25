@@ -25,13 +25,18 @@ export interface SessionSummary {
   status: SessionStatus;
   steps: number;
   tokens: number;
+  /** Revisions that the session or its jobs made. For an old record: revisions that it made or read. */
   scratch_ids: string[];
+  /** Jobs that the session queued. */
+  job_ids: string[];
+  /** Provider and limits of this session. Null for a record of an earlier release. */
+  provider: Provider | null;
   message: string | null;
 }
 export type SessionEntry =
   | { kind: 'assistant'; text: string }
-  | { kind: 'tool_call'; name: string; arguments: unknown }
-  | { kind: 'tool_result'; name: string; result: unknown };
+  | { kind: 'tool_call'; name: string; arguments: unknown; changesState: boolean }
+  | { kind: 'tool_result'; name: string; result: unknown; failed: boolean };
 export interface SessionDetail extends SessionSummary { entries: SessionEntry[] }
 
 export const PROVIDER_KINDS: { id: ProviderKind; label: string }[] = [
@@ -45,7 +50,7 @@ export function defaultBaseUrl(kind: ProviderKind): string {
 
 export const DEFAULT_PROVIDER: Provider = {
   kind: 'anthropic', base_url: defaultBaseUrl('anthropic'), model: '',
-  max_tokens: 1024, max_steps: 12, max_session_tokens: 20000, timeout_seconds: 180, request_timeout_seconds: 30,
+  max_tokens: 1024, max_steps: 12, max_session_tokens: 100000, timeout_seconds: 180, request_timeout_seconds: 30,
 };
 
 type Limit = 'max_tokens' | 'max_steps' | 'max_session_tokens' | 'timeout_seconds' | 'request_timeout_seconds';
@@ -137,6 +142,11 @@ export const SESSION_STATUS: Record<SessionStatus, { label: string; tone: Tone }
   budget_exhausted: { label: 'Limit reached', tone: 'warn' },
 };
 
+const idList = (v: unknown): string[] => Array.isArray(v) ? v.filter((id): id is string => typeof id === 'string') : [];
+function sessionProvider(v: unknown): Provider | null {
+  try { return v === undefined || v === null ? null : parseProvider(v); } catch { return null; }
+}
+
 function parseSummary(raw: unknown): SessionSummary | null {
   if (!isObject(raw) || typeof raw.id !== 'string' || !raw.id || typeof raw.goal !== 'string' ||
     typeof raw.model_id !== 'string' || typeof raw.status !== 'string' || !(raw.status in SESSION_STATUS) ||
@@ -146,7 +156,8 @@ function parseSummary(raw: unknown): SessionSummary | null {
   }
   return {
     id: raw.id, goal: raw.goal, model_id: raw.model_id, status: raw.status as SessionStatus,
-    steps: raw.steps, tokens: raw.tokens, scratch_ids: [...raw.scratch_ids as string[]], message: raw.message,
+    steps: raw.steps, tokens: raw.tokens, scratch_ids: idList(raw.scratch_ids),
+    job_ids: idList(raw.job_ids), provider: sessionProvider(raw.provider), message: raw.message,
   };
 }
 
@@ -157,8 +168,8 @@ export function parseSessions(raw: unknown): SessionSummary[] {
 function parseEntry(raw: unknown): SessionEntry | null {
   if (!isObject(raw)) return null;
   if (raw.kind === 'assistant' && typeof raw.text === 'string') return { kind: 'assistant', text: raw.text };
-  if (raw.kind === 'tool_call' && typeof raw.name === 'string') return { kind: 'tool_call', name: raw.name, arguments: raw.arguments };
-  if (raw.kind === 'tool_result' && typeof raw.name === 'string') return { kind: 'tool_result', name: raw.name, result: raw.result };
+  if (raw.kind === 'tool_call' && typeof raw.name === 'string') return { kind: 'tool_call', name: raw.name, arguments: raw.arguments, changesState: raw.changes_state === true };
+  if (raw.kind === 'tool_result' && typeof raw.name === 'string') return { kind: 'tool_result', name: raw.name, result: raw.result, failed: typeof raw.failed === 'boolean' ? raw.failed : isObject(raw.result) && typeof raw.result.error === 'string' };
   return null;
 }
 
@@ -169,13 +180,14 @@ export function parseSession(raw: unknown): SessionDetail | null {
 }
 
 const MAX_SHOWN = 4000;
-export function entryText(value: unknown): string {
+/** Text of a tool value. `total` is the full length when the text is cut. */
+export function entryText(value: unknown): { text: string; total: number | null } {
   let text: string;
   if (typeof value === 'string') text = value;
   else {
     try { text = JSON.stringify(value, null, 2) ?? 'No value'; } catch { text = String(value); }
   }
-  return text.length > MAX_SHOWN ? `${text.slice(0, MAX_SHOWN)}\n(Shortened for display.)` : text;
+  return text.length > MAX_SHOWN ? { text: text.slice(0, MAX_SHOWN), total: text.length } : { text, total: null };
 }
 
 export function goalProblem(goal: string): string | null {

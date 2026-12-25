@@ -1,4 +1,5 @@
 use crate::{
+    bounded,
     gsm8k::{Predictions, Question, MAX_TOKENS},
     hash_ok, precision_ok, read, Result,
 };
@@ -19,7 +20,11 @@ pub struct Source {
     bearer_env: Option<String>,
     #[serde(default)]
     synthetic: bool,
+    /// Time limit of one completion request. The default is 120 seconds.
+    timeout_seconds: Option<u64>,
 }
+
+const ATTEMPTS: u32 = 4;
 
 fn id_ok(id: &str) -> bool {
     !id.is_empty()
@@ -70,6 +75,9 @@ impl Source {
             || self.model.chars().any(char::is_control)
             || self.precision.as_deref().is_some_and(|p| !precision_ok(p))
             || (self.bf16_attested && (synthetic || self.precision.as_deref() != Some("bf16")))
+            || self
+                .timeout_seconds
+                .is_some_and(|s| !(1..=3600).contains(&s))
         {
             return Err("invalid baseline endpoint or identity configuration".into());
         }
@@ -86,7 +94,9 @@ impl Source {
         let client: ureq::Agent = ureq::Agent::config_builder()
             .proxy(None)
             .max_redirects(0)
-            .timeout_global(Some(Duration::from_secs(120)))
+            .timeout_global(Some(Duration::from_secs(
+                self.timeout_seconds.unwrap_or(120),
+            )))
             .build()
             .into();
         let mut texts = Vec::with_capacity(questions.len());
@@ -96,31 +106,51 @@ impl Source {
             Some(questions.len() as u64),
         );
         for (index, q) in questions.iter().enumerate() {
-            let request = client.post(url.clone());
-            let request = if let Some(secret) = &secret {
-                request.header("Authorization", format!("Bearer {secret}"))
-            } else {
-                request
+            // Temperature zero makes a repeated request give the same row.
+            let mut attempt = 1;
+            let body = loop {
+                let request = client.post(url.clone());
+                let request = if let Some(secret) = &secret {
+                    request.header("Authorization", format!("Bearer {secret}"))
+                } else {
+                    request
+                };
+                let sent = request.send_json(json!({"model":self.model,
+                    "prompt":q.prompt,"temperature":0,"max_tokens":MAX_TOKENS,"stream":false,"n":1}));
+                let transient = match sent {
+                    Ok(mut response) => {
+                        let exact = |key, expected| {
+                            let mut values = response.headers().get_all(key).iter();
+                            values.next().and_then(|v| v.to_str().ok()) == Some(expected)
+                                && values.next().is_none()
+                        };
+                        // Another identity is never retried.
+                        if response.status() != 200
+                            || !exact("X-Brewery-Source-Sha256", self.source_sha256.as_str())
+                            || !exact("X-Brewery-Runtime-Id", self.runtime_id.as_str())
+                        {
+                            return Err(format!(
+                                "baseline endpoint identity was not verified at row {}",
+                                index + 1
+                            )
+                            .into());
+                        }
+                        match bounded(response.body_mut().as_reader(), 256 * 1024) {
+                            Ok(body) => break body,
+                            Err(_) => true,
+                        }
+                    }
+                    Err(ureq::Error::StatusCode(code)) => code == 429 || code >= 500,
+                    Err(_) => true,
+                };
+                if !transient || attempt == ATTEMPTS {
+                    return Err(
+                        format!("baseline endpoint request failed at row {}", index + 1).into(),
+                    );
+                }
+                std::thread::sleep(Duration::from_secs(1 << (attempt - 1)));
+                attempt += 1;
             };
-            let mut response = request
-                .send_json(json!({"model":self.model,
-                "prompt":q.prompt,"temperature":0,"max_tokens":MAX_TOKENS,"stream":false,"n":1}))
-                .map_err(|_| format!("baseline endpoint request failed at row {}", index + 1))?;
-            let exact = |key, expected| {
-                let mut values = response.headers().get_all(key).iter();
-                values.next().and_then(|v| v.to_str().ok()) == Some(expected)
-                    && values.next().is_none()
-            };
-            if response.status() != 200
-                || !exact("X-Brewery-Source-Sha256", self.source_sha256.as_str())
-                || !exact("X-Brewery-Runtime-Id", self.runtime_id.as_str())
-            {
-                return Err(format!(
-                    "baseline endpoint identity was not verified at row {}",
-                    index + 1
-                )
-                .into());
-            }
             #[derive(Deserialize)]
             struct Reply {
                 model: String,
@@ -131,7 +161,7 @@ impl Source {
                 text: String,
                 finish_reason: String,
             }
-            let response: Reply = read(response.body_mut().as_reader(), 256 * 1024)
+            let response: Reply = serde_json::from_slice(&body)
                 .map_err(|_| format!("invalid baseline completion at row {}", index + 1))?;
             let [choice] = response.choices.as_slice() else {
                 return Err("expected one baseline completion".into());

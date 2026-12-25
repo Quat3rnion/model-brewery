@@ -74,6 +74,9 @@ pub struct Comparison {
     pub changed_answer_ids: Vec<usize>,
     pub delta_correct: i64,
     pub within_two_percentage_points: bool,
+    /// Why the margin means nothing. Then the flag above is false.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub degenerate: Option<&'static str>,
 }
 
 impl Predictions {
@@ -188,11 +191,22 @@ pub fn compare(
         .enumerate()
         .filter_map(|(i, (a, b))| (a != b).then_some(i + 1))
         .collect();
+    // Two runs that both fail to answer are within any margin of each other.
+    let total = candidate.0.total;
+    let degenerate = if candidate.0.unparsed * 2 > total || baseline.0.unparsed * 2 > total {
+        Some("more than half of the answers of a run are unparsed")
+    } else if baseline.0.correct * 10 < total {
+        Some("the reference accuracy is below 10 percent")
+    } else {
+        None
+    };
     Comparison {
+        degenerate,
         changed_answers: changed_answer_ids.len(),
         changed_answer_ids,
         delta_correct,
-        within_two_percentage_points: delta_correct * 100 >= -2 * candidate.0.total as i64,
+        within_two_percentage_points: degenerate.is_none()
+            && delta_correct * 100 >= -2 * total as i64,
     }
 }
 
@@ -237,4 +251,32 @@ fn extract(text: &str) -> Option<String> {
         out.push_str(decimal);
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract;
+
+    #[test]
+    fn extraction_follows_the_pinned_protocol() {
+        for (text, answer) in [
+            ("work\n#### 18", Some("18")),
+            ("#### -0.50\n", Some("-0.5")),
+            ("#### +1,234.0", Some("1234")),
+            ("#### 18.", Some("18")),
+            ("#### -0", Some("0")),
+            // Zero credit: only a bare number on the last line counts.
+            ("#### $18", None),
+            ("#### 18 dollars", None),
+            ("#### 25%", None),
+            ("**#### 18**", None),
+            ("The answer is #### 18", None),
+            ("#### 18\nDone.", None),
+            ("#### 12,34", None),
+            ("####", None),
+            ("", None),
+        ] {
+            assert_eq!(extract(text).as_deref(), answer, "{text:?}");
+        }
+    }
 }

@@ -1,3 +1,6 @@
+#[path = "support/contract.rs"]
+mod contract;
+
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -36,6 +39,10 @@ impl Rig {
     }
 
     fn start(&mut self) {
+        self.start_with(&[]);
+    }
+
+    fn start_with(&mut self, env: &[(&str, &str)]) {
         self.stop();
         let log = self.root.path().join("start.log");
         let child = Command::new(env!("CARGO_BIN_EXE_brewery"))
@@ -47,6 +54,7 @@ impl Rig {
             )
             .env("BREWERY_DISPATCH", self.root.path().join("dispatcher"))
             .env("BREWERY_POLL_MS", "25")
+            .envs(env.iter().copied())
             .stdout(Stdio::from(fs::File::create(&log).unwrap()))
             .spawn()
             .unwrap();
@@ -102,7 +110,7 @@ impl Rig {
         } else {
             write!(conn, "\r\n").unwrap();
         }
-        Http::read(conn)
+        Http::read(contract::Checked::new(conn, verb, path))
     }
 
     fn json(&self, verb: &str, path: &str, payload: Option<Value>, status: u16) -> Value {
@@ -134,11 +142,11 @@ impl Drop for Rig {
 struct Http {
     status: u16,
     headers: String,
-    body: BufReader<TcpStream>,
+    body: BufReader<contract::Checked>,
 }
 
 impl Http {
-    fn read(conn: TcpStream) -> Self {
+    fn read(conn: contract::Checked) -> Self {
         let mut body = BufReader::new(conn);
         let mut status = String::new();
         body.read_line(&mut status).unwrap();
@@ -238,17 +246,74 @@ fn feed_replays_exact_snapshot_boundary_across_restart() {
             json!({"id":id,"kind":kind,"entity_id":model_id})
         );
     }
+    // A restart can change the workers, so it says so.
+    assert_eq!(
+        replay.event("change").data,
+        json!({"id":cursor+3,"kind":"hosts.changed","entity_id":"*"})
+    );
     let prompt = app.prompt();
     let frame = replay.event("change");
-    assert_eq!(frame.id, Some(cursor + 3));
+    assert_eq!(frame.id, Some(cursor + 4));
     assert_eq!(
         frame.data,
-        json!({"id":cursor+3,"kind":"prompt.created","entity_id":prompt["id"]})
+        json!({"id":cursor+4,"kind":"prompt.created","entity_id":prompt["id"]})
     );
     assert_eq!(
         app.json("GET", "/api/state", None, 200)["event_cursor"],
-        cursor + 3
+        cursor + 4
     );
+}
+
+#[test]
+fn conversions_scratch_findings_and_workers_reach_the_feed() {
+    let mut app = Rig::new();
+    app.prompt();
+    app.stop();
+    {
+        let db = rusqlite::Connection::open(app.root.path().join("state/controller.db")).unwrap();
+        db.execute_batch(
+            "INSERT INTO jobs(id,state,body,envelope) VALUES ('j','succeeded','{}','{}');",
+        )
+        .unwrap();
+    }
+    app.start();
+    let cursor = app.json("GET", "/api/state", None, 200)["event_cursor"]
+        .as_i64()
+        .unwrap();
+    let db = rusqlite::Connection::open(app.root.path().join("state/controller.db")).unwrap();
+    db.execute_batch(
+        "INSERT INTO conversions(id,state,current_job,body) VALUES ('c','running','j','{}');
+         UPDATE conversions SET state='succeeded' WHERE id='c';
+         INSERT INTO scratch_revisions(id,parent_id,state,body) VALUES ('s','p','scratch','{}');
+         UPDATE scratch_revisions SET state='discarded' WHERE id='s';
+         INSERT INTO findings(id,body) VALUES ('f','{}');
+         UPDATE findings SET body='{\"state\":\"running\"}' WHERE id='f';",
+    )
+    .unwrap();
+    let row = app.json("GET", "/api/settings", None, 200)["hosts"][0].clone();
+    app.json(
+        "PUT",
+        "/api/settings/local",
+        Some(json!({"revision":row["revision"],"profile_binding":row["profile_binding"],
+            "benchmark_targets":[],"enabled_suites":[],
+            "baseline_endpoints":[],"evaluation_enabled":false})),
+        200,
+    );
+    let mut stream = app.request("GET", &format!("/api/events?after={cursor}"), "", None);
+    for (kind, id, state) in [
+        ("conversion.created", "c", Some("running")),
+        ("conversion.updated", "c", Some("succeeded")),
+        ("scratch.created", "s", Some("scratch")),
+        ("scratch.updated", "s", Some("discarded")),
+        ("finding.created", "f", None),
+        ("finding.updated", "f", None),
+        ("hosts.changed", "local", None),
+    ] {
+        let data = stream.event("change").data;
+        assert_eq!(data["kind"], kind, "{data}");
+        assert_eq!(data["entity_id"], id);
+        assert_eq!(data["state"].as_str(), state);
+    }
 }
 
 #[test]
@@ -433,6 +498,32 @@ fn idle_subscription_emits_a_comment_heartbeat() {
     assert!(heartbeat.comment);
     assert!(heartbeat.id.is_none());
     assert!(heartbeat.event.is_none());
+}
+
+#[test]
+fn a_slow_write_does_not_stop_heartbeats_or_reads() {
+    let mut app = Rig::new();
+    // One async worker: a blocking call on it would stop the whole server.
+    app.start_with(&[("TOKIO_WORKER_THREADS", "1")]);
+    let started = Instant::now();
+    let mut stream = app.request("GET", "/api/events", "", None);
+    let db = rusqlite::Connection::open(app.root.path().join("state/controller.db")).unwrap();
+    thread::sleep(Duration::from_secs(13));
+    // Another writer holds the database, so the next write waits inside SQLite
+    // while it holds the store lock.
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    thread::scope(|scope| {
+        let write = scope.spawn(|| (app.prompt(), Instant::now()));
+        thread::sleep(Duration::from_millis(100));
+        app.json("GET", "/api/state", None, 200);
+        let heartbeat = stream.frame().unwrap();
+        assert!(heartbeat.comment);
+        let beat = Instant::now();
+        assert!(!write.is_finished(), "{:?}", started.elapsed());
+        db.execute_batch("ROLLBACK").unwrap();
+        let (_, written) = write.join().unwrap();
+        assert!(beat < written);
+    });
 }
 
 #[test]

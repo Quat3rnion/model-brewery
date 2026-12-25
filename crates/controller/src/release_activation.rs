@@ -74,18 +74,48 @@ impl Activation {
         let Some(path) = &self.path else {
             return Ok(None);
         };
-        match fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
+        let read = || match fs::read(path) {
+            Ok(bytes) => serde_json::from_slice::<Receipt>(&bytes)
                 .map(Some)
                 .map_err(ApiError::storage),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(ApiError::storage(err)),
+        };
+        let receipt = read()?;
+        if receipt.as_ref().is_none_or(|r| r.state != Phase::Draining)
+            || activator_alive(path).map_err(ApiError::storage)?
+        {
+            return Ok(receipt);
         }
+        // Read again: the activator may have written its last state and
+        // released the lock between the first read and the lock test.
+        Ok(read()?.map(|mut receipt| {
+            if receipt.state == Phase::Draining {
+                receipt.state = Phase::Aborted;
+                receipt.message =
+                    "The activator stopped during the drain. The release did not change.".into();
+            }
+            receipt
+        }))
+    }
+}
+
+/// The activator holds an exclusive lock on `release-activation.lock`, next to
+/// the receipt, for its whole life.
+fn activator_alive(receipt: &Path) -> io::Result<bool> {
+    let file = match fs::File::open(receipt.with_extension("lock")) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    match fs2::FileExt::try_lock_shared(&file) {
+        Ok(()) => Ok(false),
+        Err(error) if error.kind() == fs2::lock_contended_error().kind() => Ok(true),
+        Err(error) => Err(error),
     }
 }
 
 pub(crate) async fn status(State(app): State<Arc<App>>) -> Result<Json<Value>, ApiError> {
-    let _barrier = app.activation.mutations.write().await;
     let Some(receipt) = app.activation.receipt()? else {
         let state = if app.activation.path.is_some() {
             "idle"
@@ -96,8 +126,13 @@ pub(crate) async fn status(State(app): State<Arc<App>>) -> Result<Json<Value>, A
     };
     let mut reply = json!(receipt);
     if receipt.state.guards_writes() {
-        let store = app.store.lock().map_err(ApiError::storage)?;
-        let busy = store.activation_busy().map_err(ApiError::storage)? || app.agent.tool_active();
+        // Never wait for the write side: a queued writer holds back each new
+        // mutation, a cancel included. A held lease already means "busy".
+        let barrier = app.activation.mutations.try_write();
+        let busy = (receipt.state == Phase::Draining && barrier.is_err()) || {
+            let store = app.store.lock().map_err(ApiError::storage)?;
+            store.activation_busy().map_err(ApiError::storage)? || app.agent.tool_active()
+        };
         reply["busy"] = json!(busy);
         if receipt.state == Phase::Draining && !busy {
             reply["state"] = json!("ready");
@@ -119,9 +154,10 @@ pub(crate) async fn admission(
         && receipt.state.guards_writes()
         && !(receipt.state == Phase::Draining && is_cancel(&req))
     {
-        return Err(ApiError(
+        return Ok(crate::web::envelope(
             StatusCode::SERVICE_UNAVAILABLE,
-            "Controller is draining for release activation; check /api/releases/activation.".into(),
+            "release_draining",
+            "Controller is draining for release activation; check /api/releases/activation.",
         ));
     }
     let lease = MutationLease {

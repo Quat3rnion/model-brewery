@@ -1,3 +1,4 @@
+use crate::release_activation::MutationLease;
 use crate::{
     App,
     conversion::{Conversion, NewConversion, StartError},
@@ -9,12 +10,15 @@ use crate::{
     },
     eligibility, feed, hf_tokens,
     idempotency::{self, Replay, Submission},
-    store::Store,
+    store::{Store, history::Filter},
     suggestions::{self, SuggestError, Suggestions},
 };
 use axum::{
     Extension, Json, Router,
-    extract::{DefaultBodyLimit, Path, Query, Request, State, rejection::JsonRejection},
+    extract::{
+        DefaultBodyLimit, Path, Query, Request, State,
+        rejection::{JsonRejection, QueryRejection},
+    },
     http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response, Sse, sse::KeepAlive},
@@ -25,9 +29,10 @@ use brewery_worker::{
     trace::{self, ReadReply, Slice, View},
 };
 use serde_json::{Value, json, value::RawValue};
+use sha2::{Digest as _, Sha256};
 use std::{collections::BTreeMap, net::SocketAddr, os::fd::AsRawFd, path::PathBuf, sync::Arc};
 use tower::ServiceExt;
-use tower_http::services::ServeFile;
+use tower_http::{CompressionLevel, compression::CompressionLayer, services::ServeFile};
 
 type Shared = Arc<App>;
 type Result<T> = std::result::Result<T, ApiError>;
@@ -36,18 +41,15 @@ pub fn router(app: Shared, listen: SocketAddr, dist: PathBuf) -> Router {
     let api = Router::new()
         .route(
             "/openapi.json",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "application/json")],
-                    include_str!("../../../api/openapi.json"),
-                )
+            get(|headers: HeaderMap| async move {
+                fixed_json(&headers, include_str!("../../../api/openapi.json"))
             }),
         )
         .route(
             "/interp/benchmark",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "application/json")],
+            get(|headers: HeaderMap| async move {
+                fixed_json(
+                    &headers,
                     include_str!("../../../qualification/interp_benchmark.v1.json"),
                 )
             }),
@@ -83,7 +85,7 @@ pub fn router(app: Shared, listen: SocketAddr, dist: PathBuf) -> Router {
         .route("/models/{id}", delete(delete_model))
         .route("/prompts", post(add_prompt))
         .route("/prompts/{id}", delete(delete_prompt).put(update_prompt))
-        .route("/jobs", post(add_job))
+        .route("/jobs", get(list_jobs).post(add_job))
         .route("/jobs/{id}", get(job))
         .route("/jobs/{id}/trace", get(trace_manifest))
         .route("/jobs/{id}/sensitivity", get(crate::sensitivity::get))
@@ -97,7 +99,9 @@ pub fn router(app: Shared, listen: SocketAddr, dist: PathBuf) -> Router {
             get(crate::routing_atlas::get),
         )
         .route("/jobs/{id}/cancel", post(cancel))
+        .route("/state/capabilities", get(crate::mcp::capabilities))
         .route("/conversions", get(list_conversions).post(add_conversion))
+        .route("/conversions/history", get(conversion_history))
         .route("/conversions/{id}", get(get_conversion))
         .route("/conversions/{id}/cancel", post(cancel_conversion))
         .route(
@@ -112,20 +116,14 @@ pub fn router(app: Shared, listen: SocketAddr, dist: PathBuf) -> Router {
         )
         .route(
             "/profiles/catalog",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "application/json")],
-                    crate::profiles::CATALOG_JSON,
-                )
+            get(|headers: HeaderMap| async move {
+                fixed_json(&headers, crate::profiles::CATALOG_JSON)
             }),
         )
         .route(
             "/profiles/gguf-catalog",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "application/json")],
-                    crate::gguf::CATALOG_JSON,
-                )
+            get(|headers: HeaderMap| async move {
+                fixed_json(&headers, crate::gguf::CATALOG_JSON)
             }),
         )
         .merge(crate::admin::router())
@@ -149,20 +147,53 @@ pub fn router(app: Shared, listen: SocketAddr, dist: PathBuf) -> Router {
             )
         })
         .layer(DefaultBodyLimit::max(256 * 1024))
+        .layer(middleware::from_fn(json_errors))
         .layer(middleware::from_fn_with_state(
             app.clone(),
             crate::release_activation::admission,
         ))
         .with_state(app.clone());
     let mcp = Arc::new(crate::mcp::Server::new(api.clone()));
-    let agent = crate::agent::router(app.clone(), mcp.clone()).layer(
-        middleware::from_fn_with_state(app, crate::release_activation::admission),
-    );
+    let agent = crate::agent::router(app.clone(), mcp.clone())
+        .layer(middleware::from_fn(json_errors))
+        .layer(middleware::from_fn_with_state(
+            app,
+            crate::release_activation::admission,
+        ));
+    // Replies can be large and repeat. The default predicate leaves event
+    // streams and tiny bodies alone. The in-process MCP calls use `api`, so
+    // they are not compressed.
+    let gzip = CompressionLayer::new().quality(CompressionLevel::Fastest);
     Router::new()
-        .nest("/api", api.merge(agent))
-        .merge(crate::mcp::router(mcp))
+        .nest("/api", api.merge(agent).layer(gzip.clone()))
+        .merge(crate::mcp::router(mcp).layer(gzip))
         .fallback(move |req| static_asset(dist.clone(), req))
         .layer(middleware::from_fn_with_state(listen, guard))
+}
+
+/// A document that is built into the controller. A client that has it asks with
+/// its ETag and gets no body. The tag is weak: compression changes the bytes.
+fn fixed_json(headers: &HeaderMap, body: &'static str) -> Response {
+    let digest = format!("{:x}", Sha256::digest(body));
+    let tag = format!("W/\"{}\"", &digest[..32]);
+    let known = headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|value| value.split(',').any(|item| item.trim() == tag));
+    let validators = [
+        (header::CACHE_CONTROL, "no-cache".to_owned()),
+        (header::ETAG, tag),
+    ];
+    if known {
+        return (StatusCode::NOT_MODIFIED, validators).into_response();
+    }
+    (
+        validators,
+        [(header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+        .into_response()
 }
 
 async fn static_asset(dist: PathBuf, req: Request) -> Response {
@@ -265,7 +296,7 @@ async fn guard(State(listen): State<SocketAddr>, req: Request, next: Next) -> Re
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"),
     );
-    if api {
+    if api && !headers.contains_key(header::CACHE_CONTROL) {
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     response
@@ -300,8 +331,9 @@ fn has_media_type(headers: &HeaderMap, media_type: &str) -> bool {
 }
 
 async fn list_models(State(app): State<Shared>) -> Result<Json<Vec<crate::domain::Model>>> {
-    let store = app.store.lock().map_err(ApiError::storage)?;
-    Ok(Json(store.models().map_err(ApiError::storage)?))
+    app.read_store(|store| store.models())
+        .map(Json)
+        .map_err(ApiError::storage)
 }
 
 async fn suggest_paths(
@@ -343,29 +375,51 @@ async fn suggest_paths(
 }
 
 async fn state(State(app): State<Shared>) -> Result<Json<Value>> {
-    // Every controller mutation takes this mutex, and its feed entry commits
-    // in the same SQLite transaction. Read the cursor while still holding it.
-    let store = app.store.lock().map_err(ApiError::storage)?;
+    crate::blocking(|| state_snapshot(&app)).map(Json)
+}
+
+fn state_snapshot(app: &App) -> Result<Value> {
+    // Read the cursor before the data. Each change is then in the data or has
+    // an ID after the cursor, so a client can only learn of it twice.
+    let event_cursor = app
+        .read_store(|store| store.feed_cursor())
+        .map_err(ApiError::storage)?;
     let mut hosts = app.effective_hosts().map_err(ApiError::storage)?;
     for host in &mut hosts {
         host.refresh_capability_reasons();
     }
+    let store = app.store.read();
+    let snapshot = store.snapshot().map_err(ApiError::storage)?;
     let mut models = store.models().map_err(ApiError::storage)?;
-    let jobs = store.jobs().map_err(ApiError::storage)?;
-    app.model_availability.refresh(&hosts, &jobs, &mut models);
+    let jobs = store.snapshot_jobs().map_err(ApiError::storage)?;
+    let producers = store
+        .producers(
+            &models
+                .iter()
+                .filter_map(|model| model.job_id.as_deref())
+                .collect::<Vec<_>>(),
+        )
+        .map_err(ApiError::storage)?;
+    let prompts = store.prompts().map_err(ApiError::storage)?;
+    let ended_jobs = store.ended_jobs().map_err(ApiError::storage)?;
+    drop(snapshot);
+    drop(store);
+    app.model_availability
+        .refresh(&hosts, &producers, &mut models);
     let capabilities: BTreeMap<_, _> = KINDS
         .iter()
         .map(|&kind| (kind, hosts.iter().any(|host| host.capabilities[kind])))
         .collect();
-    Ok(Json(json!({
+    Ok(json!({
         "hosts": hosts,
         "models": models,
-        "prompts": store.prompts().map_err(ApiError::storage)?,
+        "prompts": prompts,
         "jobs": jobs,
+        "ended_jobs_total": ended_jobs,
         "capabilities": capabilities,
         "eligibility": eligibility::snapshot(&hosts),
-        "event_cursor": store.feed_cursor().map_err(ApiError::storage)?,
-    })))
+        "event_cursor": event_cursor,
+    }))
 }
 
 async fn get_settings(State(app): State<Shared>) -> Result<Json<Value>> {
@@ -449,6 +503,7 @@ async fn put_settings(
             }
             PutError::Invalid(error) => ApiError::bad(error),
         })?;
+    store.record_hosts_changed(&id).map_err(ApiError::storage)?;
     let effective = app.effective_hosts().map_err(ApiError::storage)?;
     let view = app
         .settings
@@ -462,36 +517,46 @@ async fn put_settings(
     Ok(Json(json!(view)))
 }
 
+const HF_STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 async fn get_hf_tokens(State(app): State<Shared>, headers: HeaderMap) -> Result<Json<Value>> {
     let hosts = app.effective_hosts().map_err(ApiError::storage)?;
-    let mut statuses = Vec::new();
-    for host in &hosts {
-        if app.hf_tokens.uses_worker_settings(&host.id) {
-            if crate::hf_publish::authenticate(&app, &headers).is_ok()
+    let operator = crate::hf_publish::authenticate(&app, &headers).is_ok();
+    let app = &app;
+    // Ask all workers at once: one slow SSH worker must not delay the others.
+    let statuses = futures_util::future::join_all(hosts.iter().map(|host| async move {
+        let configured = if app.hf_tokens.uses_worker_settings(&host.id) {
+            if !(operator
                 && hf_token_enabled(host)
-                && app.hf_tokens.worker_slot_allowed(&host.id, false)
-                && hf_shared_slot(&app, host).await.is_ok()
-                && let Ok(configured) = app
-                    .dispatcher
+                && app.hf_tokens.worker_slot_allowed(&host.id, false))
+            {
+                return None;
+            }
+            tokio::time::timeout(HF_STATUS_TIMEOUT, async {
+                hf_shared_slot(app, host).await.ok()?;
+                app.dispatcher
                     .hf_token(&host.id, brewery_worker::hf_download::TokenRequest::Status)
                     .await
-            {
-                statuses.push(hf_tokens::Status {
-                    id: &host.id,
-                    configured,
-                });
-            }
-        } else if host.capabilities["hf_download"]
-            && let Some(path) = app.hf_tokens.file(&host.id, false)
-            && let Ok(configured) =
-                hf_tokens::PrivateFile::open(path).and_then(|file| file.configured())
-        {
-            statuses.push(hf_tokens::Status {
-                id: &host.id,
-                configured,
-            });
-        }
-    }
+                    .ok()
+            })
+            .await
+            .ok()??
+        } else if host.capabilities["hf_download"] {
+            hf_tokens::PrivateFile::open(app.hf_tokens.file(&host.id, false)?)
+                .and_then(|file| file.configured())
+                .ok()?
+        } else {
+            return None;
+        };
+        Some(hf_tokens::Status {
+            id: &host.id,
+            configured,
+        })
+    }))
+    .await
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
     Ok(Json(json!({"hosts":statuses})))
 }
 
@@ -499,6 +564,7 @@ async fn set_hf_token(
     State(app): State<Shared>,
     Path(id): Path<String>,
     headers: HeaderMap,
+    lease: Option<axum::Extension<MutationLease>>,
     payload: std::result::Result<Json<Box<RawValue>>, JsonRejection>,
 ) -> Result<Json<Value>> {
     let set: hf_tokens::Set = read_hf_token_request(payload)?;
@@ -506,7 +572,7 @@ async fn set_hf_token(
         return Err(ApiError::bad("invalid Hugging Face token format"));
     }
     if app.hf_tokens.uses_worker_settings(&id) {
-        return worker_hf_token(app, &id, &headers, Some(set.token)).await;
+        return worker_hf_token(app, &id, &headers, Some(set.token), lease).await;
     }
     change_hf_token(&app, &id, Some(&set.token))
 }
@@ -515,11 +581,12 @@ async fn remove_hf_token(
     State(app): State<Shared>,
     Path(id): Path<String>,
     headers: HeaderMap,
+    lease: Option<axum::Extension<MutationLease>>,
     payload: std::result::Result<Json<Box<RawValue>>, JsonRejection>,
 ) -> Result<Json<Value>> {
     let _: hf_tokens::Remove = read_hf_token_request(payload)?;
     if app.hf_tokens.uses_worker_settings(&id) {
-        return worker_hf_token(app, &id, &headers, None).await;
+        return worker_hf_token(app, &id, &headers, None, lease).await;
     }
     change_hf_token(&app, &id, None)
 }
@@ -559,6 +626,7 @@ async fn worker_hf_token(
     id: &str,
     headers: &HeaderMap,
     token: Option<String>,
+    lease: Option<axum::Extension<MutationLease>>,
 ) -> Result<Json<Value>> {
     crate::hf_publish::authenticate(&app, headers)?;
     let host = app
@@ -576,6 +644,7 @@ async fn worker_hf_token(
     // A disconnected HTTP client must not release the reservation while the
     // dispatcher is still performing the token change.
     let configured = tokio::spawn(async move {
+        let _lease = lease;
         let _reservation = {
             let store = app.store.lock().map_err(ApiError::storage)?;
             if store.host_has_jobs(&worker).map_err(ApiError::storage)? {
@@ -599,6 +668,7 @@ async fn worker_hf_token(
         } else {
             app.dispatcher.remove_hf_token(&worker).await
         };
+        app.hosts_changed(&worker);
         result.map_err(|_| {
             ApiError(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -622,7 +692,13 @@ pub(crate) fn read_hf_token_request<T: serde::de::DeserializeOwned>(
 
 fn change_hf_token(app: &App, id: &str, token: Option<&str>) -> Result<Json<Value>> {
     let store = app.store.lock().map_err(ApiError::storage)?;
-    if !app.hosts.iter().any(|host| host.id == id) {
+    if !app
+        .hosts
+        .read()
+        .expect("host list lock")
+        .iter()
+        .any(|host| host.id == id)
+    {
         return Err(ApiError::not_found("host"));
     }
     let effective = app.effective_hosts().map_err(ApiError::storage)?;
@@ -654,6 +730,7 @@ fn change_hf_token(app: &App, id: &str, token: Option<&str>) -> Result<Json<Valu
                 "Hugging Face token storage unavailable".into(),
             )
         })?;
+    store.record_hosts_changed(id).map_err(ApiError::storage)?;
     Ok(Json(json!(hf_tokens::Status { id, configured })))
 }
 
@@ -688,10 +765,7 @@ async fn events(
         }
         Some(_) => return Err(bad_cursor()),
         None => app
-            .store
-            .lock()
-            .map_err(ApiError::storage)?
-            .feed_cursor()
+            .read_store(|store| store.feed_cursor())
             .map_err(ApiError::storage)?,
     };
     let permit = app
@@ -704,7 +778,8 @@ async fn events(
                 "event stream capacity reached".into(),
             )
         })?;
-    Ok(Sse::new(feed::subscribe(app, permit, after))
+    let changes = feed::bounded(feed::subscribe(app, permit, after), 2 * feed::HEARTBEAT);
+    Ok(Sse::new(changes)
         .keep_alive(KeepAlive::new().interval(feed::HEARTBEAT).text("heartbeat")))
 }
 
@@ -714,6 +789,7 @@ async fn add_model(
     payload: std::result::Result<Json<NewModel>, JsonRejection>,
 ) -> Result<Response> {
     let (request, submission) = read_submission(&headers, "models", payload)?;
+    crate::blocking(|| {
     let mut store = app.store.lock().map_err(ApiError::storage)?;
     if let Some(response) = replay(&store, submission.as_ref())? {
         return Ok(response);
@@ -759,6 +835,7 @@ async fn add_model(
         .add_model(&model, submission.as_ref())
         .map_err(ApiError::storage)?;
     Ok((StatusCode::CREATED, Json(model)).into_response())
+    })
 }
 
 async fn delete_model(State(app): State<Shared>, Path(id): Path<String>) -> Result<StatusCode> {
@@ -780,6 +857,7 @@ async fn add_prompt(
     payload: std::result::Result<Json<NewPrompt>, JsonRejection>,
 ) -> Result<Response> {
     let (request, submission) = read_submission(&headers, "prompts", payload)?;
+    crate::blocking(|| {
     let mut store = app.store.lock().map_err(ApiError::storage)?;
     if let Some(response) = replay(&store, submission.as_ref())? {
         return Ok(response);
@@ -789,6 +867,7 @@ async fn add_prompt(
         .add_prompt(&prompt, submission.as_ref())
         .map_err(ApiError::storage)?;
     Ok((StatusCode::CREATED, Json(prompt)).into_response())
+    })
 }
 
 async fn update_prompt(
@@ -833,18 +912,25 @@ pub(crate) async fn add_job(
     payload: std::result::Result<Json<NewJob>, JsonRejection>,
 ) -> Result<Response> {
     let (request, submission) = read_submission(&headers, "jobs", payload)?;
-    let fingerprint = dedupe::Request::new("jobs", &request).map_err(ApiError::storage)?;
-    let (job, mut envelope, intervention) = {
+    let (job, mut envelope, intervention, fingerprint) = match crate::blocking(|| {
         let store = app.store.lock().map_err(ApiError::storage)?;
         if let Some(response) = replay(&store, submission.as_ref())? {
-            return Ok(response);
+            return Ok(Err(response));
         }
+        let fingerprint = content_fingerprint(
+            &store,
+            "jobs",
+            &request,
+            request.prompt_id.as_deref(),
+            &request.input_ids,
+        )?;
         let tx = store.submission_transaction().map_err(ApiError::storage)?;
         if let Some(id) = find_duplicate(&headers, &tx, &fingerprint, submission.as_ref())? {
             tx.commit().map_err(ApiError::storage)?;
-            return Ok(duplicate_reply(&id, json!({"id": id})));
+            return Ok(Err(duplicate_reply(&id, json!({"id": id}))));
         }
-        let (mut job, mut envelope) = prepare_job(&app, &store, request)?;
+        let hosts = app.effective_hosts().map_err(ApiError::storage)?;
+        let (mut job, mut envelope) = prepare_job(&app, &store, &hosts, request)?;
         let intervention = if job.kind == trace::JOB {
             crate::interventions::TracePlan::prepare(
                 &store,
@@ -859,17 +945,23 @@ pub(crate) async fn add_job(
             return enqueue_job(
                 &app,
                 &store,
+                &hosts,
                 tx,
                 &fingerprint,
                 job,
                 envelope,
                 submission.as_ref(),
-            );
+            )
+            .map(Err);
         };
-        (job, envelope, intervention)
+        Ok::<_, ApiError>(Ok((job, envelope, intervention, fingerprint)))
+    })? {
+        Ok(patch) => patch,
+        Err(response) => return Ok(response),
     };
     // A patch read can wait on a remote worker. Release the transaction and lock.
     let resolved = intervention.resolve(&app, &mut envelope).await;
+    crate::blocking(|| {
     let store = app.store.lock().map_err(ApiError::storage)?;
     if let Some(response) = replay(&store, submission.as_ref())? {
         return Ok(response);
@@ -889,18 +981,26 @@ pub(crate) async fn add_job(
     } else if store.model(&input.id).map_err(ApiError::storage)?.is_none() {
         return Err(ApiError::bad("unknown model ID"));
     }
+    let hosts = app.effective_hosts().map_err(ApiError::storage)?;
     enqueue_job(
         &app,
         &store,
+        &hosts,
         tx,
         &fingerprint,
         job,
         envelope,
         submission.as_ref(),
     )
+    })
 }
 
-fn prepare_job(app: &App, store: &Store, request: NewJob) -> Result<(Job, Envelope)> {
+fn prepare_job(
+    app: &App,
+    store: &Store,
+    hosts: &[crate::domain::Host],
+    request: NewJob,
+) -> Result<(Job, Envelope)> {
     if request.kind == brewery_worker::hf_download::PUBLISH {
         return Err(ApiError(StatusCode::FORBIDDEN, "use the operator-only Hugging Face publish route".into()));
     }
@@ -937,8 +1037,7 @@ fn prepare_job(app: &App, store: &Store, request: NewJob) -> Result<(Job, Envelo
                 scratch_pins.insert(model.path.clone(), pin.to_owned());
                 model
             } else if offline && request.input_ids.len() == 1 {
-                let pin = request.options["model_sha256"]
-                    .as_str()
+                let pin = request.options.get("model_sha256").and_then(Value::as_str)
                     .ok_or_else(|| ApiError::bad("expected an indexed scratch SHA-256"))?;
                 let (model, editor) = crate::scratch::indexed::gguf_source(store, id, pin)?;
                 scratch_pins.insert(model.path.clone(), pin.to_owned());
@@ -970,12 +1069,7 @@ fn prepare_job(app: &App, store: &Store, request: NewJob) -> Result<(Job, Envelo
             } else {
                 return Err(ApiError::bad("unknown model ID"));
             };
-            if !app
-                .effective_hosts()
-                .map_err(ApiError::storage)?
-                .iter()
-                .any(|host| host.id == model.host)
-            {
+            if !hosts.iter().any(|host| host.id == model.host) {
                 return Err(ApiError::bad("input model's host is no longer configured"));
             }
             Ok(model)
@@ -1055,8 +1149,7 @@ fn prepare_job(app: &App, store: &Store, request: NewJob) -> Result<(Job, Envelo
         {
             return Err(ApiError::bad("unknown worker host"));
         }
-        let effective = app.effective_hosts().map_err(ApiError::storage)?;
-        let entry = effective
+        let entry = hosts
             .iter()
             .find(|effective| effective.id == host)
             .ok_or_else(|| ApiError(StatusCode::CONFLICT, "worker unavailable".into()))?;
@@ -1154,9 +1247,11 @@ fn prepare_job(app: &App, store: &Store, request: NewJob) -> Result<(Job, Envelo
     Ok((job, envelope))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn enqueue_job(
     app: &App,
     store: &Store,
+    hosts: &[crate::domain::Host],
     tx: rusqlite::Transaction<'_>,
     fingerprint: &dedupe::Request,
     job: Job,
@@ -1170,7 +1265,7 @@ fn enqueue_job(
     {
         crate::scratch::jobs::prepare_enqueue(app, job, &envelope)?
     } else {
-        admit_job(app, store, job, &mut envelope)?
+        admit_job(app, store, hosts, job, &mut envelope)?
     };
     Store::enqueue(&tx, &job, &envelope, submission).map_err(ApiError::storage)?;
     fingerprint
@@ -1180,8 +1275,13 @@ fn enqueue_job(
     Ok((StatusCode::CREATED, Json(job)).into_response())
 }
 
-fn admit_job(app: &App, store: &Store, mut job: Job, envelope: &mut Envelope) -> Result<Job> {
-    let hosts = app.effective_hosts().map_err(ApiError::storage)?;
+fn admit_job(
+    app: &App,
+    store: &Store,
+    hosts: &[crate::domain::Host],
+    mut job: Job,
+    envelope: &mut Envelope,
+) -> Result<Job> {
     if crate::weights::is_kind(&job.kind)
         && let Some(entry) = hosts.iter().find(|entry| entry.id == job.host)
     {
@@ -1212,13 +1312,13 @@ fn admit_job(app: &App, store: &Store, mut job: Job, envelope: &mut Envelope) ->
         envelope.inputs.push(proposal);
         envelope.options = checks.as_object().expect("apply checks").clone();
     }
-    if candidates(&job, envelope, &hosts).is_empty() {
+    if candidates(&job, envelope, hosts).is_empty() {
         let reason = if SIMPLE_WORKFLOWS.contains(&job.kind.as_str()) {
             hosts
                 .iter()
                 .find(|host| host.id == job.host)
                 .and_then(|host| standard_job_host_blocker(host, &job.kind))
-                .or_else(|| input_blocker(&job, envelope, &hosts))
+                .or_else(|| input_blocker(&job, envelope, hosts))
         } else {
             None
         };
@@ -1241,6 +1341,29 @@ fn admit_job(app: &App, store: &Store, mut job: Job, envelope: &mut Envelope) ->
             .revision;
     }
     Ok(job)
+}
+
+/// A duplicate has the same content, not only the same IDs: an edit can change
+/// a saved prompt or a scratch revision while the first job is still active.
+fn content_fingerprint(
+    store: &Store,
+    scope: &'static str,
+    request: &impl serde::Serialize,
+    prompt_id: Option<&str>,
+    input_ids: &[String],
+) -> Result<dedupe::Request> {
+    let prompt = prompt_id
+        .map(|id| store.prompt(id))
+        .transpose()
+        .map_err(ApiError::storage)?
+        .flatten()
+        .map(|prompt| prompt.text);
+    let scratch = input_ids
+        .iter()
+        .map(|id| Ok(store.scratch(id)?.map(|revision| revision.sha256)))
+        .collect::<std::result::Result<Vec<_>, crate::Error>>()
+        .map_err(ApiError::storage)?;
+    dedupe::Request::new(scope, &(request, prompt, scratch)).map_err(ApiError::storage)
 }
 
 fn find_duplicate(
@@ -1302,13 +1425,12 @@ pub(crate) fn replay(
 }
 
 async fn job(State(app): State<Shared>, Path(id): Path<String>) -> Result<Json<Value>> {
-    let store = app.store.lock().map_err(ApiError::storage)?;
-    Ok(Json(
-        store
-            .detail(&id)
-            .map_err(ApiError::storage)?
-            .ok_or_else(|| ApiError::not_found("job"))?,
-    ))
+    app.read_store(|store| {
+        let _snapshot = store.snapshot().map_err(ApiError::storage)?;
+        store.detail(&id).map_err(ApiError::storage)
+    })?
+    .map(Json)
+    .ok_or_else(|| ApiError::not_found("job"))
 }
 
 #[derive(serde::Deserialize)]
@@ -1474,6 +1596,7 @@ async fn add_conversion(
     payload: std::result::Result<Json<NewConversion>, JsonRejection>,
 ) -> Result<Response> {
     let (request, submission) = read_submission(&headers, "conversions", payload)?;
+    crate::blocking(|| {
     let store = app.store.lock().map_err(ApiError::storage)?;
     if let Some(submission) = &submission {
         match store.replay(submission).map_err(ApiError::storage)? {
@@ -1493,7 +1616,8 @@ async fn add_conversion(
             }
         }
     }
-    let fingerprint = dedupe::Request::new("conversions", &request).map_err(ApiError::storage)?;
+    let fingerprint =
+        content_fingerprint(&store, "conversions", &request, None, &request.input_ids)?;
     let tx = store.submission_transaction().map_err(ApiError::storage)?;
     if let Some(id) = find_duplicate(&headers, &tx, &fingerprint, submission.as_ref())? {
         let row = store
@@ -1518,6 +1642,7 @@ async fn add_conversion(
         .map_err(ApiError::storage)?;
     tx.commit().map_err(ApiError::storage)?;
     Ok((StatusCode::CREATED, Json(row)).into_response())
+    })
 }
 
 async fn conversion_eligibility(
@@ -1638,8 +1763,131 @@ fn admit_conversion(
 }
 
 async fn list_conversions(State(app): State<Shared>) -> Result<Json<Vec<Conversion>>> {
-    let store = app.store.lock().map_err(ApiError::storage)?;
-    Ok(Json(store.conversions().map_err(ApiError::storage)?))
+    app.read_store(|store| store.snapshot_conversions())
+        .map(Json)
+        .map_err(ApiError::storage)
+}
+
+const PAGE_DEFAULT: usize = 50;
+const PAGE_MAX: usize = 200;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JobQuery {
+    state: Option<String>,
+    kind: Option<String>,
+    host: Option<String>,
+    prefix: Option<String>,
+    input_id: Option<String>,
+    limit: Option<usize>,
+    cursor: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConversionQuery {
+    state: Option<String>,
+    format: Option<String>,
+    host: Option<String>,
+    prefix: Option<String>,
+    limit: Option<usize>,
+    cursor: Option<String>,
+}
+
+fn history_filter<'a>(
+    state: Option<&'a str>,
+    prefix: Option<&'a str>,
+    limit: Option<usize>,
+    cursor: Option<&str>,
+) -> Result<Filter<'a>> {
+    if state.is_some_and(|state| {
+        !matches!(
+            state,
+            "queued" | "running" | "succeeded" | "failed" | "cancelled" | "active" | "ended"
+        )
+    }) {
+        return Err(ApiError::bad("unknown state filter"));
+    }
+    if prefix.is_some_and(|prefix| {
+        !(1..=64).contains(&prefix.len())
+            || !prefix
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    }) {
+        return Err(ApiError::bad(
+            "prefix must be 1 to 64 letters, digits or hyphens",
+        ));
+    }
+    let limit = limit.unwrap_or(PAGE_DEFAULT);
+    if !(1..=PAGE_MAX).contains(&limit) {
+        return Err(ApiError::bad("limit must be from 1 to 200"));
+    }
+    let cursor = cursor
+        .map(|cursor| {
+            cursor
+                .parse::<i64>()
+                .ok()
+                .filter(|cursor| *cursor >= 0)
+                .ok_or_else(|| ApiError::bad("cursor must come from next_cursor"))
+        })
+        .transpose()?;
+    Ok(Filter {
+        state,
+        prefix,
+        limit,
+        cursor,
+        ..Filter::default()
+    })
+}
+
+async fn list_jobs(
+    State(app): State<Shared>,
+    query: std::result::Result<Query<JobQuery>, QueryRejection>,
+) -> Result<Json<Value>> {
+    let Query(query) = query.map_err(|error| ApiError::bad(error.body_text()))?;
+    if query.input_id.is_some() && query.kind.is_none() {
+        return Err(ApiError::bad("input_id needs a kind filter"));
+    }
+    let mut filter = history_filter(
+        query.state.as_deref(),
+        query.prefix.as_deref(),
+        query.limit,
+        query.cursor.as_deref(),
+    )?;
+    filter.kind = query.kind.as_deref();
+    filter.host = query.host.as_deref();
+    filter.input_id = query.input_id.as_deref();
+    app.read_store(|store| {
+        let page = store.job_page(&filter).map_err(ApiError::storage)?;
+        Ok(Json(json!({
+            "jobs": page.rows,
+            "next_cursor": page.next_cursor.map(|cursor| cursor.to_string()),
+            "ended_jobs_total": store.ended_jobs().map_err(ApiError::storage)?,
+        })))
+    })
+}
+
+async fn conversion_history(
+    State(app): State<Shared>,
+    query: std::result::Result<Query<ConversionQuery>, QueryRejection>,
+) -> Result<Json<Value>> {
+    let Query(query) = query.map_err(|error| ApiError::bad(error.body_text()))?;
+    let mut filter = history_filter(
+        query.state.as_deref(),
+        query.prefix.as_deref(),
+        query.limit,
+        query.cursor.as_deref(),
+    )?;
+    filter.kind = query.format.as_deref();
+    filter.host = query.host.as_deref();
+    app.read_store(|store| {
+        let page = store.conversion_page(&filter).map_err(ApiError::storage)?;
+        Ok(Json(json!({
+            "conversions": page.rows,
+            "next_cursor": page.next_cursor.map(|cursor| cursor.to_string()),
+            "ended_conversions_total": store.ended_conversions().map_err(ApiError::storage)?,
+        })))
+    })
 }
 
 async fn get_conversion(
@@ -1647,7 +1895,9 @@ async fn get_conversion(
     Path(id): Path<String>,
     caller: Option<Extension<crate::findings::Caller>>,
 ) -> Result<Json<Value>> {
-    let store = app.store.lock().map_err(ApiError::storage)?;
+    crate::blocking(|| {
+    let store = app.store.read();
+    let _snapshot = store.snapshot().map_err(ApiError::storage)?;
     let row = store
         .conversion(&id)
         .map_err(ApiError::storage)?
@@ -1668,29 +1918,28 @@ async fn get_conversion(
         data["stage_progress"] = Value::Object(stages);
     }
     Ok(Json(data))
+    })
 }
 
 async fn cancel_conversion(
     State(app): State<Shared>,
     Path(id): Path<String>,
 ) -> Result<Json<Conversion>> {
-    let mut store = app.store.lock().map_err(ApiError::storage)?;
-    Ok(Json(
-        store
-            .cancel_conversion(&id)
-            .map_err(ApiError::storage)?
-            .ok_or_else(|| ApiError::not_found("conversion"))?,
-    ))
+    app.with_store(|store| store.cancel_conversion(&id))
+        .map_err(ApiError::storage)?
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found("conversion"))
 }
 
 async fn cancel(State(app): State<Shared>, Path(id): Path<String>) -> Result<impl IntoResponse> {
-    let mut store = app.store.lock().map_err(ApiError::storage)?;
-    Ok(Json(
-        store
-            .cancel(&id)
-            .map_err(ApiError::storage)?
-            .ok_or_else(|| ApiError::not_found("job"))?,
-    ))
+    app.with_store(|store| {
+        let job = store.cancel(&id)?;
+        app.local_edit.forget_job(store, &id, false);
+        Ok::<_, crate::Error>(job)
+    })
+        .map_err(ApiError::storage)?
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found("job"))
 }
 
 pub(crate) fn read<T>(payload: std::result::Result<Json<T>, JsonRejection>) -> Result<T> {
@@ -1717,11 +1966,55 @@ impl ApiError {
 }
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (
-            self.0,
-            [("brewery-error", "1")],
-            Json(json!({"error":self.1})),
-        )
-            .into_response()
+        envelope(self.0, error_code(self.0), &self.1)
+    }
+}
+
+/// The one JSON error form of the API. `error` is for people; `code` is stable.
+pub(crate) fn envelope(status: StatusCode, code: &str, error: &str) -> Response {
+    (
+        status,
+        [("brewery-error", "1")],
+        Json(json!({"error":error, "code":code})),
+    )
+        .into_response()
+}
+
+/// The code of a status. A response with a more exact code names it itself.
+fn error_code(status: StatusCode) -> &'static str {
+    match status.as_u16() {
+        403 => "forbidden",
+        404 => "not_found",
+        405 => "method_not_allowed",
+        406 => "not_acceptable",
+        409 => "conflict",
+        410 => "gone",
+        413 => "payload_too_large",
+        415 => "unsupported_media_type",
+        422 => "invalid_data",
+        429 => "busy",
+        502 => "bad_gateway",
+        503 => "unavailable",
+        504 => "timeout",
+        500.. => "internal_error",
+        _ => "invalid_request",
+    }
+}
+
+/// A bare `Path`, `Query` or body extractor rejects with plain text. Put that
+/// text in the envelope.
+pub(crate) async fn json_errors(request: Request, next: Next) -> Response {
+    let response = next.run(request).await;
+    let status = response.status();
+    let plain = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|value| value.as_bytes().starts_with(b"text/plain"));
+    if !(status.is_client_error() || status.is_server_error()) || !plain {
+        return response;
+    }
+    match axum::body::to_bytes(response.into_body(), 4096).await {
+        Ok(text) => envelope(status, error_code(status), &String::from_utf8_lossy(&text)),
+        Err(_) => envelope(status, error_code(status), "request rejected"),
     }
 }

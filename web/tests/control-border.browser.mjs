@@ -12,11 +12,11 @@ try {
   for(const theme of ['light','dark']) {
     const page=await browser.newPage();
     await page.setContent(`<html data-theme="${theme}"><style>${css}</style><body>${
-      ['bg','surface','surface-2'].map(s=>`<section style="padding:16px;background:var(--${s})"><label>${s} <input class="input"></label><button class="btn">Action</button></section>`).join('')
+      ['bg','surface','surface-2'].map(s=>`<section style="padding:16px;background:var(--${s})"><label>${s} <input class="input"></label><button class="btn">Action</button><span class="segmented"><label>One</label></span></section>`).join('')
     }</body></html>`);
     const rows=await page.locator('section').evaluateAll(es=>es.map(e=>({
       name:e.querySelector('label').textContent.trim(), bg:getComputedStyle(e).backgroundColor,
-      borders:[...e.querySelectorAll('button,input')].map(c=>getComputedStyle(c).borderTopColor),
+      borders:[...e.querySelectorAll("button,input,.segmented")].map(c=>getComputedStyle(c).borderTopColor),
     })));
     for(const {name,bg,borders} of rows) for(const color of new Set(borders)) {
       const [a,b]=[luminance(bg),luminance(color)].sort((x,y)=>y-x);

@@ -75,6 +75,8 @@ fn checks_both_shards_of_an_existing_snapshot_and_returns_an_offline_receipt() {
         }
         rows.push(row);
     }
+    // A name that no download can use must not block the rest of a snapshot.
+    rows.push(json!({"type":"file","path":"figure (1).png","size":1,"oid":git_blob(b"x")}));
     let hub = Server::http("127.0.0.1:0").unwrap();
     let port = hub.server_addr().to_ip().unwrap().port();
     let server = thread::spawn(move || {

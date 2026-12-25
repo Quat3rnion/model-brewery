@@ -1,7 +1,7 @@
 <script lang="ts">
   import { brewery } from '../lib/store.svelte';
   import { Submitter } from '../lib/submit.svelte';
-  import { capability, hostName, kindLabel, modelLabel } from '../lib/format';
+  import { capability, hostName, kindLabel, entryLabel } from '../lib/format';
   import HostSelect from '../components/HostSelect.svelte';
   import Combobox from '../components/Combobox.svelte';
   import Blockers from '../components/Blockers.svelte';
@@ -14,11 +14,10 @@
   import type { Host, NewJob } from '../lib/types';
   import SubmitStatus from '../components/SubmitStatus.svelte';
   import RecentJobs from '../components/RecentJobs.svelte';
-  import { tick } from 'svelte';
-  import { route } from '../lib/route.svelte';
-  import { focusAfterRemoval } from '../lib/focus';
+  import Confirm from '../components/Confirm.svelte';
 
   const models = $derived(brewery.state?.models ?? []);
+  const jobs = $derived(brewery.jobs);
   const hosts = $derived(brewery.state?.hosts ?? []);
   type CopyKind = 'transfer_preview' | 'transfer';
   const MAX_COPY_INPUTS = 32; // Controller limit for POST /api/jobs inputs.
@@ -46,7 +45,7 @@
   let txFilter = $state('');
   const listed = $derived(
     visibleChecklist(
-      candidates.map((m) => ({ id: m.id, m, text: `${modelLabel(m)} ${m.name ?? ''} ${m.kind} ${kindLabel(m.kind)} ${m.host} ${hostName(hosts, m.host)} ${m.path} ${m.id}` })),
+      candidates.map((m) => ({ id: m.id, m, text: `${entryLabel(m, jobs)} ${m.name ?? ''} ${m.kind} ${kindLabel(m.kind)} ${m.host} ${hostName(hosts, m.host)} ${m.path} ${m.id}` })),
       txFilter,
       selected,
     ),
@@ -85,9 +84,7 @@
   // Cleanup
   let cleanHost = $state('');
   let digest = $state('');
-  let confirmClean = $state(false);
-  let confirmation: HTMLElement | undefined = $state();
-  let cleanButton: HTMLButtonElement | undefined = $state();
+  let cleanStatus: HTMLElement | undefined = $state();
   const cleaner = new Submitter('transfers.cleanup');
   const digestProblem = $derived(digest.trim() && !/^[0-9a-f]{64}$/.test(digest.trim()) ? 'Use a 64-character lowercase SHA-256 hex digest.' : null);
   const cleanBlockers = $derived.by(() => {
@@ -114,28 +111,8 @@
     if (kind === 'transfer' && !transferHostBlockers.length) void transfer.submit(transferJob, event);
   }
 
-  async function closeCleanup(visit: ReturnType<typeof route.capture>, restoreFocus: boolean) {
-    confirmClean = false;
-    await tick();
-    if (restoreFocus && visit.current() && document.activeElement === document.body) {
-      const resultLink = cleanButton?.closest('section')?.querySelector<HTMLElement>('a[href^="#/jobs/"]');
-      (cleanButton?.disabled ? resultLink : cleanButton)?.focus();
-    }
-  }
-
   async function runCleanup(event: MouseEvent) {
-    const visit = route.capture();
-    const group = confirmation;
-    let stayed = group?.contains(document.activeElement) ?? false;
-    const observe = (event: Event) => {
-      if (event.target instanceof Node && !group?.contains(event.target)) stayed = false;
-    };
-    document.addEventListener('focusin', observe);
-    document.addEventListener('pointerdown', observe);
-    const job = await cleaner.submit(cleanupJob, event, false);
-    document.removeEventListener('focusin', observe);
-    document.removeEventListener('pointerdown', observe);
-    if (job && visit.current() && confirmation === group) await closeCleanup(visit, stayed);
+    return !!await cleaner.submit(cleanupJob, event, false);
   }
 </script>
 
@@ -171,9 +148,9 @@
               <li>
                 <label>
                   <input type="checkbox" checked={selection.has(m.id)}
-                    onchange={(event) => selection.set(m.id, modelLabel(m), event.currentTarget.checked)} />
+                    onchange={(event) => selection.set(m.id, entryLabel(m, jobs), event.currentTarget.checked)} />
                   <span class="entry">
-                    <span>{modelLabel(m)}</span>
+                    <span>{entryLabel(m, jobs)}</span>
                     <span class="xs muted">{kindLabel(m.kind)} · from {hostName(hosts, m.host)}</span>
                     {#if m.host === 'backend-hf'}<span class="xs muted">Local weight jobs only</span>{/if}
                   </span>
@@ -219,24 +196,14 @@
           <span class="hint" id="cl-digest-h">{digestProblem ?? 'Leave empty to remove every cached copy that no job uses.'}</span>
         </div>
       </div>
-      {#if confirmClean}
-        <div class="note warn" role="group" aria-label="Confirm cleanup" bind:this={confirmation}>
-          <p class="small">Remove {digest.trim() ? 'this cached bundle' : 'all unused cached copies'} on {hostName(hosts, cleanHost)}? Later jobs copy the files again.</p>
-          <div class="row" style="margin-top:8px">
-            <button type="button" class="btn ghost" data-keep-cache onclick={() => closeCleanup(route.capture(), !!confirmation?.contains(document.activeElement))}>Keep cache</button>
-            <button type="button" class="btn danger" disabled={cleaner.busy || cleanBlockers.length > 0} onclick={runCleanup}>{cleaner.busy ? 'Submitting…' : 'Queue cleanup'}</button>
-          </div>
-        </div>
-      {:else}
-        <div class="row">
-          <button type="button" class="btn" bind:this={cleanButton} aria-describedby={cleanBlockers.length ? 'cleanup-blockers' : undefined}
-            disabled={cleanBlockers.length > 0} onclick={() => focusAfterRemoval(
-              () => { confirmClean = true; }, () => confirmation?.querySelector<HTMLElement>('[data-keep-cache]'),
-            )}>Clean cache…</button>
-        </div>
-      {/if}
+      <Confirm trigger="Clean cache…" triggerClass="" name="Confirm cleanup" keep="Keep cache" confirm="Queue cleanup" busyLabel="Submitting…"
+        small={false} boxed disabled={cleanBlockers.length > 0} blocked={cleanBlockers.length > 0}
+        describedby={cleanBlockers.length ? 'cleanup-blockers' : undefined} action={runCleanup}
+        next={() => cleanStatus?.querySelector<HTMLElement>('a, [role="alert"]')}>
+        Remove {digest.trim() ? 'this cached bundle' : 'all unused cached copies'} on {hostName(hosts, cleanHost)}? Later jobs copy the files again.
+      </Confirm>
       <Blockers id="cleanup-blockers" blockers={cleanBlockers} />
-      <SubmitStatus s={cleaner} />
+      <div bind:this={cleanStatus}><SubmitStatus s={cleaner} /></div>
     </div>
   </section>
 

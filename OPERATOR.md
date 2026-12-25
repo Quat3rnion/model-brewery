@@ -238,6 +238,73 @@ operator permissions. The gateway does not bypass worker permissions or
 GPU admission. Without endpoint overrides, the gateway binds to
 `127.0.0.1` and accepts only `127.0.0.1` clients and `Host: 127.0.0.1:8443`.
 
+### Install the gateway, the bridge and the units
+
+Run these commands from the source tree that matches the running release.
+
+1. Put a Caddy binary at `~/.local/lib/model-brewery/caddy` with mode `0755`.
+2. Copy the supervisor, the Caddyfile and the units:
+
+   ```sh
+   python3 -B deploy/lan/install.py install
+   systemctl --user daemon-reload
+   ```
+
+   This installs `model-brewery-lan-bridge.service`,
+   `model-brewery-lan.service` and `model-brewery-failure@.service`. Add
+   `--standby` for the standby controller unit and `--tailnet` for the
+   Tailscale unit. The command does not enable or start a unit. It does not
+   replace a file that differs from the tree. Use `--force` for that; it keeps
+   a copy of each replaced file.
+3. Tell the bridge where the controller data is. The default is
+   `~/.local/share/model-brewery/state`, the `INSTALL.md` layout. For another
+   directory, use `systemctl --user edit model-brewery-lan-bridge.service`:
+
+   ```ini
+   [Service]
+   Environment=BREWERY_DATA=/abs/controller/data
+   ```
+
+   The bridge also needs the controller executable in an `--exe` argument. The
+   unit trusts `~/.local/lib/model-brewery/lan-controller`. The release
+   activation command sets the list for you. Without it, reset `ExecStart` in
+   the drop-in and give the exact path with `--exe`.
+4. Make the TLS files. This example makes a private CA and a server
+   certificate. Use your own names and addresses in `subjectAltName`:
+
+   ```sh
+   umask 077
+   mkdir -p ~/.local/state/model-brewery-lan/tls
+   cd ~/.local/state/model-brewery-lan/tls
+   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+     -days 3650 -subj "/CN=Model Brewery LAN CA" \
+     -addext "keyUsage=critical,keyCertSign,cRLSign" \
+     -keyout lan-ca.key -out lan-ca.crt
+   openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+     -subj "/CN=brewery.example.invalid" -keyout server.key -out server.csr
+   printf 'subjectAltName=DNS:brewery.example.invalid,IP:192.0.2.10\nextendedKeyUsage=serverAuth\n' \
+     > server.ext
+   openssl x509 -req -in server.csr -CA lan-ca.crt -CAkey lan-ca.key \
+     -CAcreateserial -days 825 -extfile server.ext -out server.crt
+   ```
+
+5. Set the address variables below, then enable the units:
+   `systemctl --user enable --now model-brewery-lan.service`. The LAN unit
+   starts the bridge.
+
+Compare the installed files with the tree at any time. The command changes
+nothing and exits with status 1 when a file is missing or differs. It also
+lists the drop-ins.
+
+```sh
+python3 -B deploy/lan/install.py check --standby
+```
+
+A unit that fails too often stops. `model-brewery-failure@<name>.service` then
+writes an error to the journal and shows a desktop notice. Read
+`journalctl --user -u <name>`, correct the cause, run
+`systemctl --user reset-failed <name>` and start the unit.
+
 For LAN access, add a user systemd drop-in for `model-brewery-lan.service`:
 
 ```ini
@@ -273,9 +340,23 @@ allowed tailnet client CIDRs for `BREWERY_CLIENT_NETS`, and the Tailscale IP
 or DNS name that clients use for each host value. Copy the public certificate
 `~/.local/state/model-brewery-lan/tls/tailnet-ca.crt` from the host over
 a trusted channel. Trust it on the client. Then open the configured tailnet
-host on HTTPS port `8443`. Do not copy any `.key` file. The tailnet gateway
+host on HTTPS port `8443`. Do not copy any `.key` file. The The tailnet gateway
 does not use public Funnel access. To remove only tailnet access, run
 `systemctl --user disable --now model-brewery-tailnet.service`.
+
+Enable the tailnet unit only after Tailscale is logged in. The unit does not
+start until each `BREWERY_BIND` address is on an interface. It retries with a
+growing delay and stops after eight attempts.
+
+The standby unit waits up to `BREWERY_WAIT_SECS` seconds (default 60) for
+`BREWERY_DATA` and `BREWERY_DISPATCH_CONFIG`, so that a disk which mounts
+after the user manager starts does not leave the workbench down. It then
+restarts. A host with other paths sets them in a drop-in.
+
+The controller units use `KillMode=process`. A stop or restart of the
+controller ends only the controller. Detached local workers continue, and the
+controller reads their state after the start. To end them too, run
+`systemctl --user kill --kill-whom=all <unit>`.
 
 Check the services with `systemctl --user status model-brewery-lan.service
 model-brewery-lan-bridge.service model-brewery-lan-standby.service`. Stop
@@ -312,64 +393,153 @@ if the controller uses another address.
 Use the local operator shell. HTTP and MCP can read the status, but cannot
 register or change a release.
 
+The command copies the release to
+`~/.local/share/model-brewery/releases/<revision>` and runs it from there. You
+can then remove the build directory. An installed release is never changed.
+
 1. For the first installation only, use the approved, idle maintenance
    handoff to install a controller that supports queued activation. Put
    `Environment=BREWERY_RELEASE_ACTIVATION=1` under `[Service]` in a new drop-in
-   for that unit. Keep the old drop-ins, data directory, and workflow lock.
-   After startup, `GET /api/releases/activation` must return `idle`. An old
-   controller with no status route cannot drain itself.
-2. Build and stage the release in a new, private directory. Write the commit
-   SHA to `REVISION` and the file hashes to `SHA256SUMS`. The list must include
-   the executable `bin/brewery`. Do not change staged files after registration.
-   For a LAN bridge, add the exact canonical path of the candidate executable
-   to its `--exe` trust list before the cutover. Keep the previous path in that
-   list for rollback. Use `systemctl --user cat model-brewery-lan-bridge.service`
-   to find the effective command. Add a drop-in that resets `ExecStart` and
-   sets the same command with the new `--exe` argument. Reload systemd and
-   restart the bridge. The activator does not change or restart the bridge.
-3. Run this command on the controller host. Use the unit's actual data directory,
-   port, and workflow lock. This example uses the LAN standby unit.
+   for that unit. After startup, `GET /api/releases/activation` must return
+   `idle`. An old controller with no status route cannot drain itself.
+2. Build the release in a new directory. Write the full commit SHA to
+   `REVISION` and the file hashes to `SHA256SUMS`. Each file under `bin/`,
+   `web/dist/`, `tools/` and `bundle/` must be in the list.
 
    ```sh
-   python3 -B deploy/lan/release_activation.py \
+   (cd "$RELEASE" && find . -type f ! -name REVISION ! -name SHA256SUMS \
+     -printf '%P\0' | sort -z | xargs -0 sha256sum > SHA256SUMS)
+   ```
+
+3. See the plan. It changes nothing:
+
+   ```sh
+   python3 -B deploy/lan/release_activation.py --dry-run \
      --unit model-brewery-lan-standby.service \
-     --data /mnt/games/model-brewery/local-sm120/controller --port 4141 \
-     --workflow-lock /mnt/games/model-brewery/local-sm120/workflow.lock \
+     --data /abs/controller/data --port 4141 \
+     --bridge-unit model-brewery-lan-bridge.service \
+     --front-url https://192.0.2.10:8443/api/state \
+     --front-ca ~/.local/state/model-brewery-lan/tls/lan-ca.crt \
      "$RELEASE"
    ```
 
-   Keep the command running, or run it in a separate user service with
-   `systemd-run --user`. Keep that service separate from the controller unit.
-   Use `--drain-timeout` and `--startup-timeout` to set time limits in seconds.
-4. Read `GET /api/releases/activation` or MCP `get_release_activation`.
+   The plan shows each variable now and after, the rebound worker entries, the
+   drop-ins that move away and the new bridge trust list. A `Refused` list
+   names each path that would still select another release or a place that is
+   not stable.
+4. Run the same command without `--dry-run`. Keep it running, or run it in a
+   separate user service with `systemd-run --user`. Keep that service separate
+   from the controller unit. On a host without a gateway, give `--no-bridge`
+   in place of `--bridge-unit` and `--front-url`. `--drain-timeout` and
+   `--startup-timeout` set time limits in seconds.
+   The first start of a release that moves SAE and crosscoder weights out of
+   the database copies each of them before it listens. With many large ones,
+   use a `--startup-timeout` above the default of 90.
+5. Read `GET /api/releases/activation` or MCP `get_release_activation`.
    `draining` means the controller is finishing admitted work. New mutations
    return `503`. You can still cancel a job, conversion, or agent session
-   during the drain. `ready` means there is no queued or running work.
+   during the drain. `ready` means there is no queued or running work,
+   finding replays included. A read does not wait for admitted mutations; it
+   reports `busy` while one is in progress. The activator holds
+   `release-activation.lock` in the data directory. If it stops during the
+   drain, the lock is free, the status is `aborted` and writes resume.
    `activating` means the command is switching the controller. Expect a
    short HTTP and MCP outage. On `succeeded`, retry a rejected submission
    with its original idempotency key.
 
-The command writes only `99-brewery-release-activation.conf` in the controller
-unit's drop-in directory. It does not change other drop-ins. For a combined
-release, pass `--workbench` to select `web/dist`, `bin/brewery-dispatch`
-and `dispatch.json` from the release. Include the dispatcher, web files
-and dispatch configuration in `SHA256SUMS`. Keep the existing worker
-entries in that file. The activator checks the running paths before it
-reopens writes. It saves SQLite backups of `controller.db` and `admin.db` if present,
-the old managed drop-in if present, and HTTP and MCP checks under
-`$RELEASE/activation/<id>/`. `aborted` means no release switch occurred.
-`rolled_back` means a check failed and the previous controller and databases
-are active again. Both return a nonzero exit code.
+### Release variables and places
 
-If the host stops or the command is killed during `activating`, new writes
-stay blocked. For that state or `rollback_failed`, use the matching activation
-directory to recover. Stop the unit. Restore `standby.before.conf` to the
-managed drop-in path, or remove that drop-in if no backup exists. If the
-candidate started, restore each `*.before.db` to its original name in the
-data directory after you remove its stale `-wal`, `-shm`, and `-journal`
-files. Reload systemd, reset the failed unit, and start the previous release.
-Check jobs, models, settings, and MCP against the `*.before.json` files before
-you move `release-activation.json` out of the data directory to admit writes.
+The command sets each of these from the release:
+
+| Variable | Place in the release |
+| --- | --- |
+| `BREWERY_WEB_DIST` | `web/dist` |
+| `BREWERY_DISPATCH`, `BREWERY_HF_DISPATCH`, `BREWERY_LOCAL_EDIT_DISPATCH` | `bin/brewery-dispatch` |
+| `BREWERY_HF_WORKER`, `BREWERY_LOCAL_EDIT_WORKER` | `bin/brewery-worker` |
+| `BREWERY_HF_ENGINE`, `BREWERY_LOCAL_EDIT_ENGINE` | `bin/brewery-engine` |
+| `BREWERY_HF_HFR` | `bin/hfr` |
+| `BREWERY_HF_WEIGHT_EDIT`, `BREWERY_LOCAL_EDIT_HELPER` | `bin/brewery-weight-edit` |
+| `BREWERY_HF_WEIGHT_TUNE`, `BREWERY_LOCAL_EDIT_TUNER` | `bin/brewery-weight-tune` |
+| `BREWERY_SSH_PROVISION` | `bin/brewery-provision` |
+| `BREWERY_PROVISION_BUNDLE` and `_MANIFEST_SHA256` | `bundle/` |
+| `BREWERY_REMOTE_EDITOR_PROVISION` | `bin/brewery-editor-provision` |
+| `BREWERY_REMOTE_EDITOR_PACKAGE` and `_SHA256` | `editor.tar` |
+| `BREWERY_COMPILED_PROGRAM_SCRIPT` | `tools/compiled_program.py` |
+| `BREWERY_COMPILED_PROGRAM_PYTHON` | `runtime/compiler/.venv/bin/python` |
+| `BREWERY_DISPATCH_CONFIG` | `--dispatch-config`, else `dispatch.json`, else the running file |
+
+When the running unit has a variable and the release does not have its place,
+the command refuses. Choose one:
+
+- Add the file to the release.
+- `--set NAME=/abs/path` uses a file in a stable place. A virtual environment
+  belongs here, for example
+  `~/.local/share/model-brewery/runtime/compiler/bin/python`.
+- `--drop NAME` removes the variable and turns the feature off.
+
+Each path in the environment, the host list and the local worker files must be
+in the new release, in the controller data directory, in a system directory, in
+`~/.config/model-brewery`, `~/.local/lib/model-brewery`,
+`~/.local/share/model-brewery` (not another release),
+`~/.local/state/model-brewery-lan` or the runtime directory. For models,
+worker state or staged workers in other places, add `--external /abs/dir`. To
+move a path, copy the files first, then give `--rebind /old=/new`. The command
+copies a host list or worker file that it changes into the release. It never
+edits your file. Entries named `remote_*` are paths on a worker host; the
+command does not check them.
+
+### What the command changes
+
+It writes `99-brewery-release-activation.conf` in the drop-in directory of the
+controller unit. It moves each drop-in that sets `ExecStart`,
+`WorkingDirectory` or a release variable to
+`<release>/activation/<id>/dropins/<unit>/`. Other settings in a moved
+drop-in go into the new file. `ExecStart` keeps its form: alone, or after
+`flock --exclusive --no-fork <lock>`. For the bridge, it does the same and sets
+two trusted executables: the new release and the previous one. It checks the
+front URL before the switch and after the start.
+
+It also saves SQLite backups of `controller.db` and `admin.db` if present, the
+binding table and HTTP and MCP checks under `<release>/activation/<id>/`.
+`aborted` means no release switch occurred. `rolled_back` means a check failed
+and the previous controller, drop-ins, bridge and databases are active again.
+Both return a nonzero exit code.
+
+### Repair a controller that stays in drain
+
+While the receipt says `draining`, `activating` or `rollback_failed`, each
+write returns `503`.
+
+The activation command holds a lock on `release-activation.lock` in the data
+directory for its whole life. A closed terminal, `SIGTERM` or an output error
+ends it cleanly: the status becomes `aborted`. If the command dies without
+this, for example by `SIGKILL` or a power loss, during `draining`, the
+controller finds the lock free and treats the activation as `aborted`. No
+action is necessary. A controller from before this behavior keeps the drain:
+make sure that no `release_activation.py` process runs, then move
+`release-activation.json` out of the data directory.
+
+A death during `activating`, or `rollback_failed`, needs a repair:
+
+1. Read the `id` and `release` in `release-activation.json`. The evidence is
+   in `~/.local/share/model-brewery/releases/<release>/activation/<id>/`.
+2. Stop the controller unit.
+3. In the unit drop-in directory, remove `99-brewery-release-activation.conf`.
+   Copy each file from `dropins/<unit>/` in the evidence directory back. Do
+   the same for the bridge unit if its directory is there.
+4. If the candidate started, restore each `*.before.db` to its original name
+   in the data directory after you remove its stale `-wal`, `-shm`, and
+   `-journal` files.
+5. Run `systemctl --user daemon-reload` and `reset-failed`, start the unit and
+   restart the bridge.
+6. Check jobs, models, settings, and MCP against the `*.before.json` files.
+   Then move `release-activation.json` out of the data directory to admit
+   writes.
+
+The controller records a schema version in `controller.db`. A release refuses
+to open a database from a newer schema version. A stored row that does not
+decode is left out of lists and reported in the controller log. An active job
+like that is marked failed at startup.
 
 ## Set up workers
 
@@ -429,7 +599,10 @@ bundle under its usual kind. Use **Weights (read only)** for other containers.
 Register a dedicated directory for an ONNX model with external data or a
 TensorFlow V2 checkpoint with data shards. Registering a file alone does not
 grant access to its neighbors. PyTorch ZIP input uses a limited data-only
-parser. Unsupported pickle instructions and legacy pickle files are refused.
+parser. It accepts `state_dict` files, and it drops the object state (for
+example `_metadata`) without restoring it. Unsupported pickle instructions and
+legacy pickle files are refused. An ONNX value read has no decoder for the
+types smaller than one byte.
 
 For the API, send `POST /api/jobs` with `kind: "portable_inspect"`, the
 source host, one registered input ID and `options: {"offset":0,"limit":64}`.
@@ -451,6 +624,9 @@ the model can run or that its payload checksums are valid.
 | `exl3_gpu_queue` | Optional. Absolute path of the host's `resource-queue` executable. Required for managed CUDA and ROCm EXL3 layer jobs. |
 | `hf_gguf_build_queue` | Optional. Absolute path of the host's `resource-queue` executable. Runs the HF GGUF engine under the shared `build` gate. See [GGUF output](#gguf-output). |
 | `qsa_training` | Optional. Object with absolute `python`, `trainer` and `gpu_queue` paths. See [QSA indexer training](#qsa-indexer-training). |
+| `engine_deadline_secs` | Optional. The longest time one engine job can run. The default is 604800 (7 days). |
+| `engine_stall_secs` | Optional. The longest time an engine can do no work before the worker stops it. Work is CPU time, read or written bytes, a new process or new output. Time in an admission queue does not count. The default is 21600 (6 hours). |
+| `engine_log_cap_bytes` | Optional. The size limit of `engine-stderr.log`. For a failed engine job, read this file at `<root>/jobs/<job id>/engine-stderr.log` on the worker host. The controller does not copy it. The worker keeps the newest part. The default is 67108864 (64 MiB). |
 
 The `resource-queue` executable is provided by
 [agent-resource-queue](https://github.com/Quat3rnion/agent-resource-queue).
@@ -469,6 +645,19 @@ generic `admission` wrapper; CPU EXL3 does not use either GPU gate.
 
 The worker owns its cache. The workbench never changes or deletes an original
 model file. Unregistering a library entry removes only the entry.
+
+### Worker jobs
+
+One supervisor process runs each job and holds a lock while it lives. If the
+supervisor ends before the job ends, for example after a kill or a reboot, the
+job fails and does not start again. A stop signal (`SIGTERM`) stops the engine
+and records the job as failed. A conversion that waits for a free slot shows
+`running` with the progress `waiting for a conversion slot`.
+
+A failed or cancelled job keeps its logs and receipts, but not its `work`
+directory. Cache cleanup without `bundle_sha256` also removes `work`
+directories that older failed or cancelled jobs left. The result lists those
+jobs in `swept`. It never removes the output of a successful job.
 
 ## CPU trace jobs
 
@@ -774,7 +963,7 @@ replaces only that corrupt activation with the clean activation. A positive
 measured change increases the objective from the unpatched corrupt value.
 Pearson `r` and Spearman `rho` compare the signed attribution and measured
 change for the patched sites only. Spearman uses mean ranks for ties.
-A null value means that there were fewer than two measurements or that one
+A null value means that there were fewer than four measurements or that one
 variable was constant. These correlations do not measure effects at
 unpatched sites or interactions between sites.
 
@@ -804,6 +993,11 @@ By default it measures all quantized tensors. To reduce run time, set
 `tensors` to exact GGUF names. Set `swaps` to 1 to 5 (default 3). CPU runs
 both traces and swaps. With an admitted GPU, set `backend` to `cuda` or `rocm`
 to run only the gradients on that backend.
+
+The `target_logit` objective runs one gradient process for each tensor and
+prompt. The job refuses more than 512 such calls, or an inventory with more
+than 256 quantized tensors, before it starts the runtime. An unset GPU
+visibility variable does not hide the GPUs.
 
 Read `GET /api/jobs/{id}/quantization-damage` after success. With MCP, use
 `quantization_damage_map` and `read_quantization_damage`. The artifact includes
@@ -1003,7 +1197,12 @@ Save an SAE with `POST /api/saes`. Send `multipart/form-data` with one
 `metadata` JSON part and one `weights` SafeTensors part. A CLI client must
 send `Origin` equal to the controller URL. Use an `Idempotency-Key` for
 retries. The controller accepts at most 32 KiB of metadata and 128 MiB of
-weights per version. It stores both in the controller database.
+weights per version. It stores the metadata in the controller database.
+It stores the weights as a file in the `weights` directory beside the
+database, and checks the file's SHA-256 before each read. Back up that
+directory with the database. The first start of this release moves weights
+that an earlier release stored in the database. An earlier release cannot
+read the moved weights.
 
 Bind the metadata to the Library GGUF or scratch `model_id`, the GGUF
 SHA-256, a zero-based `layer`, and one vector `role`. The trace worker
@@ -1011,6 +1210,12 @@ checks the GGUF hash. Use `GET /api/saes` to list the latest versions.
 Use `POST /api/saes/{id}/versions` to save a new version at the same binding.
 Read metadata at `GET /api/saes/{id}/versions/{version}`. Append
 `/safetensors` to download the weights. On HTTP 503, wait and retry.
+Use `DELETE /api/saes/{id}/versions/{version}` to delete the weights of a
+version. The metadata stays, the version number is not used again, and
+later weight reads return HTTP 410. In the workbench, use **Saved SAEs** in
+**Trace**. The controller does not delete weights
+by age or count. It reuses freed database pages but does not shrink the
+database file.
 
 Schema version 1 uses F32 tensors `W_enc[d_in,d_sae]`,
 `W_dec[d_sae,d_in]`, `b_enc[d_sae]`, and `b_dec[d_in]`. For `jump_relu`,
@@ -1093,7 +1298,9 @@ the scratch weight hash, if present, and the trace manifest hashes in
 pair and prompt order. An exact retry returns the
 same immutable version 1 artifact. Read it at `GET /api/crosscoders/{id}`,
 with MCP `crosscoder_diff`, or in **Crosscoder** in the workbench. Append
-`/safetensors` to the REST path to download the weights.
+`/safetensors` to the REST path to download the weights. Use
+`DELETE /api/crosscoders/{id}`, or **Remove report** in the report view, to
+remove the report and its weights.
 
 The encoder flattens parent then child and uses `W_enc[2*width,features]`
 and `b_enc[features]`. It multiplies rows by `scale`, subtracts
@@ -1202,6 +1409,7 @@ worker environment applies to jobs that run on that worker.
 | Variable | Used by | Meaning |
 | --- | --- | --- |
 | `BREWERY_LISTEN` | controller | Listen address. Default `127.0.0.1:4141`. |
+| `BREWERY_DISPATCH_TIMEOUT_SECS` | controller | How long a launch, such as the relay of a large input, can go without progress before the controller stops it. Default `21600` (six hours). A launch that advances has no total limit. |
 | `BREWERY_DATA` | controller | Absolute path of the controller state directory. |
 | `BREWERY_WEB_DIST` | controller | Built web page. Default `web/dist`. |
 | `BREWERY_DISPATCH` | controller | Path of `brewery-dispatch`. Default: the one on `PATH`. |
@@ -1365,7 +1573,10 @@ JSON's top-level `qsa_ssh_hosts` array, beside `hosts`. For example, set
 Settings toggle. If `qsa_ssh_hosts` is omitted or empty, the controller does
 not probe enrolled workers for QSA.
 
-At startup, the controller probes only opted-in hosts. Each startup probe
+At startup, the controller probes only opted-in hosts. The listener waits at
+most two seconds for the probes. A slower probe continues after the listener is
+up, QSA stays unavailable until it succeeds, and queued work starts when the
+probes end. Each startup probe
 reserves the shared GPU through the configured `gpu_queue`. If startup
 reservation or the probe fails, the controller leaves QSA unavailable for that
 run. Correct the cause. Restart the controller to retry the startup probe.
@@ -2185,7 +2396,8 @@ The four stages run on the source worker:
   pack, reads every section back, and publishes the file only after the
   readback matches. The stage result records the writer receipt: the
   whole-file SHA-256, the per-section SHA-256 values, and the writer script
-  hash.
+  hash. `inspect` and `plan` report the same hash, and the controller stops
+  the conversion when it changes between stages.
 - `verify` re-hashes the pack independently. The whole-file SHA-256 must match
   the convert artifact, and the recomputed per-section values must match the
   writer receipt. The workflow registers the pack as a Library `strata` entry
@@ -2198,6 +2410,13 @@ operator provisions the writer runtime on the worker and sets
 `BREWERY_STRATA_PLE_DONOR` in the worker engine environment. The engine
 refuses a STRATA stage when any path is missing. The vendored writer, its pins
 and its fixture tests live in `native/strata/`.
+
+The engine holds a copy of `writer.py` and `direct_hash.py` from its own build.
+It refuses a stage when the configured files differ, so update them together
+with the engine. Keep `evidence/` beside the configured writer. The engine runs
+the writer with `python -I -B` and an empty environment: install NumPy and
+`zstandard` in that Python or its venv, not through `PYTHONPATH`. A stage stops
+after 24 hours, or after 30 minutes without CPU time, I/O or output.
 
 For a different compatible edit, set `BREWERY_STRATA_SOURCE_MANIFEST` to
 an absolute path in the worker engine environment. Use an operator-owned
@@ -2213,17 +2432,55 @@ quality, runtime behavior or release qualification, and this workflow has no
 runtime quality gate. The writer's own boundary applies: derived text weights,
 zero Section 2 placeholders, and the pinned non-draft text scope.
 
-### Job kinds
+### Job and model kinds
 
-`transfer`, `transfer_preview`, `cache_cleanup`, `compare`, `inspect`,
-`plan`, `convert`, `verify`, `generate`, `evaluate`, `baseline`, `benchmark`,
-`qsa_train`.
+The controller's contract (`api/openapi.json`) gives these lists. After a
+change of the contract, run `npm run contract` in `web/`. `bf16-checkpoint` is
+accepted as an alias of `hf`.
 
-### Model kinds
+<!-- contract:kinds -->
+Job kinds that you can submit (`JobKind`):
 
-`gguf`, `hf` (alias `bf16-checkpoint`), `hgn`, `brewery-bundle`, `hgn-v2`,
-`ht43`, `gsm8k-baseline`, `gsm8k-evaluation`, `gsm8k-predictions`, `assets`, `imatrix`, `ngram`,
-`vision`, `mtp`, `qsa-corpus`, `qsa-indexer`.
+| Kind | Options schema |
+| --- | --- |
+| `compare` | `CompareOptions` |
+| `trace` | `TraceOptions` |
+| `inspect` | `InspectOptions` |
+| `plan` | `PlanOptions` |
+| `convert` | `ConvertJobOptions` |
+| `verify` | `VerifyOptions` |
+| `generate` | `GenerateOptions` |
+| `evaluate` | `EvaluateOptions` |
+| `baseline` | `BaselineOptions` |
+| `benchmark` | `BenchmarkOptions` |
+| `transfer` | `EmptyOptions` |
+| `transfer_preview` | `EmptyOptions` |
+| `cache_cleanup` | `CacheCleanupOptions` |
+| `hf_download` | `HfDownloadOptions` |
+| `hf_register` | `HfRegisterOptions` |
+| `publish_hf` | Not through `createJob`; it has its own route. |
+| `weight_inspect` | `WeightInspectOptions` |
+| `weight_propose` | `WeightProposeOptions` |
+| `weight_tune` | `WeightTuneOptions` |
+| `weight_apply` | `WeightApplyOptions` |
+| `portable_inspect` | `PortableInspectOptions` |
+| `exl3_layer` | `Exl3LayerOptions` |
+| `sensitivity` | `SensitivityOptions` |
+| `circuit` | `CircuitOptions` |
+| `quantization_damage` | `QuantizationDamageOptions` |
+| `behavior_direction` | `BehaviorDirectionOptions` |
+| `qsa_train` | `QsaTrainOptions` |
+| `imatrix` | `ImatrixOptions` |
+| `gguf_quality` | `GgufQualityOptions` |
+| `strata_inspect` | see `NewJob` |
+| `strata_verify` | `StrataVerifyOptions` |
+
+Job kinds that only the controller makes: `scratch_gguf`, `scratch_checks`, `scratch_locate_edit`, `scratch_hgn_ablation`, `scratch_hgn_checks`, `scratch_indexed_hf`, `weight_spectra`, `search_ablation`, `screen_ablation`, `screen_hgn_ablation`, `qwen4_ablation_screen`, `heretic`, `heretic_reproduce`, `imported_direction`, `runtime`, `weight_prepare`.
+
+Model and input kinds (`ModelKind`): `gguf`, `hf`, `safetensors`, `weights`, `hgn`, `hgn-archive`, `brewery-bundle`, `hgn-v2`, `ht43`, `gsm8k-baseline`, `gsm8k-predictions`, `gsm8k-evaluation`, `assets`, `imatrix`, `imatrix-calibration`, `ngram`, `vision`, `mtp`, `weight-calibration`, `qsa-corpus`, `qsa-indexer`, `strata`.
+
+Change feed kinds (`ChangeEvent`): `job.created`, `job.updated`, `model.created`, `model.updated`, `model.deleted`, `prompt.created`, `prompt.updated`, `prompt.deleted`, `conversion.created`, `conversion.updated`, `scratch.created`, `scratch.updated`, `finding.created`, `finding.updated`, `hosts.changed`.
+<!-- /contract:kinds -->
 
 ### Job rules
 
@@ -2319,14 +2576,34 @@ plain local worker.
 ### Dispatch protocol
 
 `brewery-dispatch ACTION HOST JOB_ID` where `ACTION` is `start`, `status`,
-`cancel`, `preview_transfer`, `transfer`, or `cleanup`.
+`cancel`, `preview_transfer`, `transfer`, `cleanup`, `trace-read`,
+`direction-model`, `gguf-eligibility`, `protocol` or `start-configured`. Host
+actions without a job ID are `settings-probe HOST`, `hf-token HOST`, `qsa-probe HOST`, `suggest-paths HOST`, `stat HOST` and
+`offline-inference-probe HOST KIND [SECONDS]`.
+
+`protocol` asks the worker for its protocol number and prints
+`{"protocol":3}`. A worker that does not know the request is older than the
+number. Before the controller starts a job of these kinds, it asks, and fails
+the job on an older worker with "Update the worker on this host": a
+`weight_apply` of a `gguf` or `hgn` source, `scratch_checks`, each stage of a
+STRATA conversion, and a `circuit` with 2 or 3 patched sites. Other kinds run on
+an older worker as before. A status reply that the controller cannot read 21
+times in a row fails the job.
+
+Protocol 3 adds worker settings. `settings-probe` reads a settings envelope on
+stdin and changes nothing. `start-configured` reads `{"job":...,"settings":...}`
+and starts only when the worker answers with the same settings digest. An older
+dispatcher or worker fails on both. This worker build answers them with "not
+implemented" for now.
 
 The dispatch binary reads the dispatch file from `BREWERY_DISPATCH_CONFIG`,
 or from `~/.config/model-brewery/dispatch.json` when that variable is unset.
 The target host must be listed in the file. The controller passes the dispatch
 file path to the dispatch processes it starts.
 
-`start`, `preview_transfer`, and `transfer` read this JSON on stdin:
+`start`, `preview_transfer`, and `transfer` read this JSON on stdin. `stat`,
+`suggest-paths`, `hf-token`, `trace-read`, `direction-model` and
+`gguf-eligibility` read their own JSON request.
 
 ```json
 {
@@ -2340,8 +2617,9 @@ file path to the dispatch processes it starts.
 }
 ```
 
-`status`, `cancel`, and `cleanup` read no stdin. Each action prints one JSON
-object on stdout:
+`cleanup` also reads this JSON. `status` and `cancel` read no stdin. A
+`resources` key holds the host limits of the job when the operator set any.
+Each job action prints one JSON object on stdout:
 
 ```json
 { "state": "running", "progress": "decoding token 4 of 16" }
@@ -2711,8 +2989,9 @@ The HGN screen compares the positive and negative sides of the reviewed
 held-out pairs. It reports the stock marker, matched random-direction
 scores, control-set shifts, KL, and the Pareto front. For `response_length`,
 the marker is first-token non-EOS probability. It is a continuation proxy,
-not a measure of generated length. The HGN screen generates no text and
-creates no scratch children. Read the receipt with `get_job`.
+not a measure of generated length. The HGN screen accepts only a direction
+from a built-in behavior. It refuses a registered contrast. The HGN screen
+generates no text and creates no scratch children. Read the receipt with `get_job`.
 
 #### GGUF search
 
@@ -2773,6 +3052,13 @@ tests, with Holm correction across the selected children in that search.
 No result is release-qualified. The job does not request publish or
 approve a child.
 
+`confirmed_improvement` needs `w4_passed`, and W4 passes only against your
+limits. Send `thresholds` with the search request to limit `smoke` and
+`behavior` of each child. Without them, `w4_status` is `measured` and no
+child is confirmed. If a later child fails, the job ends as `failed`. It
+keeps the screen report and the earlier children in its result, with
+`failure` naming the trial that stopped it. A cancel removes all children.
+
 Use `plan_experts` with a registered local GGUF and two independent
 `brewery.expert-activations.v1` JSON observations to generate a REAP map.
 The planner needs Python 3 at `/usr/bin/python3` on the controller. It
@@ -2788,6 +3074,20 @@ stdio transport. POST bodies are limited to 256 KiB. Tool data is limited
 to 4 MiB from the controller and 8 MiB for the whole MCP response. Use a
 smaller trace slice or read the [controller API](api/openapi.json) directly
 if a result is too large.
+
+`list_jobs` and `list_conversions` read the whole history, newest first. They
+take the filters of `GET /api/jobs` and `GET /api/conversions/history`,
+`cursor`, and `limit` (default 20).
+`list_models`, `list_profiles`, `list_saes`,
+`list_scratch` and `list_interventions` take `offset` and `limit` (1 to 200,
+default 50). A page is at most about 48 KiB. When more items remain, the
+result has `total` and `next_offset`. Reads such as `get_job`, `get_state`
+and `get_conversion` take `pointer`, a JSON Pointer to one part of the
+result, with `offset` and `limit` for an array. When such a result is too
+large for a hosted agent turn, the agent receives the size and the pointer
+of each part that was left out.
+`get_state` with `capabilities_only` reads `GET /api/state/capabilities`,
+which does not read the job, model or prompt lists.
 
 ### Hosted workbench agent
 
@@ -2810,9 +3110,20 @@ if a result is too large.
    publication, but only an operator can approve it in Edits. Results are
    not release-qualified.
 
+The first request of a session declares only `load_tools`, `get_state`,
+`list_models` and `get_job`. The agent calls `load_tools` to declare other
+tools. All MCP tools stay available. The schemas that the provider receives
+have no `oneOf`, `anyOf`, `allOf`, `enum` or `not` at the root. The
+controller still checks the full rules. If the provider rejects a request,
+the session message shows the provider's error text, at most 500
+characters. It does not show the text of an authentication error, or a
+text that contains part of the key.
+
 Only one session can run at a time. Settings limits the number of hosted
 requests, tool calls, and output tokens per request. The session token
-limit uses the input and output counts that the provider reports. A
+limit uses the input and output counts that the provider reports. Input
+that the provider reports as read from its prompt cache counts as one
+tenth. A
 request can exceed the remaining budget because input token use is known
 only after the reply. If this occurs, the controller does not execute
 tools from that reply. The request timeout and the session time limit
@@ -2820,8 +3131,16 @@ also stop the loop. Cancel stops new requests and tool calls. A tool
 already admitted can finish, and queued jobs continue. Cancel those jobs
 separately when necessary.
 
-The controller keeps the session transcript and tool results in its
-database. Agent shows the most recent 100 sessions. A restart does not
+Each session records its provider, model and limits, the jobs that it
+queued, and the revisions that it or those jobs made. Each tool call in
+the transcript says if it changes state, and each result says if it failed.
+
+The controller keeps all session transcripts and tool results in its
+database. `GET /api/agent/sessions` and `GET /api/findings` return 100
+entries, newest first. `limit` sets 1 to 200. When older entries exist, the
+`Brewery-Next-Cursor` response header has the `cursor` for the next page.
+Agent and Findings show the first page, and read an older page when you select
+**Show older sessions** or **Show older findings**. A restart does not
 resume an interrupted session. The provider key is in a separate
 owner-only file, not the database. Do not serve the controller data
 directory or include private credential files in exports. Provider
@@ -2920,8 +3239,57 @@ disabled or removed worker, reports `available: false`. If the ordinary
 worker cannot check access on a separate weight editor, the controller
 reports `available: null`. Pending, failed, and unsupported checks also
 report `null`. Update older dispatchers and workers to get file state.
+A result older than 30 seconds stays visible while a new check runs, and
+`reason` then ends with its age.
 The check does not hash or read model data. A reported `sha256` comes from
 a verified output receipt, not from the file check.
+
+**Change feed.** `GET /api/events` sends these kinds: `job.created`,
+`job.updated`, `model.created`, `model.updated`, `model.deleted`,
+`prompt.created`, `prompt.updated`, `prompt.deleted`, `conversion.created`,
+`conversion.updated`, `scratch.created`, `scratch.updated`, `finding.created`,
+`finding.updated` and `hosts.changed`. Each one has `entity_id`. Job,
+conversion and scratch kinds also have `state`.
+
+`hosts.changed` means: read `hosts`, `capabilities` and `eligibility` again.
+Its `entity_id` is a worker ID, or `*` for several or all workers. The
+controller sends it after administration actions, SSH host and model
+directory changes, settings and Hugging Face token changes, finished runtime
+probes and a restart.
+
+The `event_cursor` does not cover these items. Read them again on a timer or
+when you open the view:
+
+- `models[].available`, `bytes` and `reason`. Only a state read starts the
+  file checks.
+- Changes to worker configuration files that are made outside the controller.
+- Profiles, interventions, SAEs, crosscoders, direction annotations, agent
+  sessions and release activation.
+
+**History.** `GET /api/state` holds all queued and running jobs and the 200
+ended jobs that finished last. `ended_jobs_total` counts all ended jobs.
+`GET /api/conversions` has the same limit for workflows. The controller does
+not delete history by age or count. Read older rows with these routes:
+
+- `GET /api/jobs` returns `{jobs, next_cursor, ended_jobs_total}`, newest
+  first. Filters: `state` (a job state, `active` or `ended`), `kind`, `host`,
+  `prefix` (start of the job ID), and `input_id` together with `kind`.
+- `GET /api/conversions/history` returns
+  `{conversions, next_cursor, ended_conversions_total}`. Filters: `state`,
+  `format`, `host` and `prefix`.
+
+`limit` is 1 to 200 (default 50). To get the next page, send `next_cursor` as
+`cursor` with the same filters. `next_cursor` is null on the last page. The CLI
+commands are `tools/brewery-agent jobs` and `tools/brewery-agent conversions`.
+
+The workbench follows the change feed. It reads `GET /api/state` after a change
+and each 10 seconds, or each 1.5 seconds when the feed is not available. **Show
+older jobs** in Jobs and **Read older conversions** in Convert read the older
+rows. In Jobs, the group, kind and host filters cover all jobs. Text covers the
+rows on the page. The first four or more characters of a job ID find a job of any age.
+
+The controller sends JSON replies with `Content-Encoding: gzip` when the
+client accepts it. It never compresses `GET /api/events`.
 
 `GET /api/jobs/{id}` returns `prompt_text`, the text sent to the worker at
 submission. Later edits to a saved prompt do not change this text.
@@ -2956,7 +3324,8 @@ with the current workflow. A different body for the same key returns `409`.
 
 For `/api/jobs` and `/api/conversions`, the controller checks the
 `Idempotency-Key` first. Then it compares a SHA-256 fingerprint of the
-canonical request body on the same route. It does this with or without a
+canonical request body, the saved prompt text and the scratch revision
+digests on the same route. It does this with or without a
 key. If matching work is queued, running, or cancelling, or if the
 controller accepted it less than 10 seconds ago, the controller does not
 queue new work. It returns `200`, the existing ID, `duplicate_of: true`,
@@ -2980,10 +3349,38 @@ string field named `error`.
 Settings and administration routes are in
 [Web settings and administration](#web-settings-and-administration).
 
-Other routes: `GET /api/jobs/{id}`, `POST /api/jobs/{id}/cancel`,
-`GET /api/conversions`, `GET /api/conversions/{id}`,
-`POST /api/conversions/{id}/cancel`, and `DELETE /api/models/{id}`. Errors
-use `{"error": "..."}`.
+Other routes: `GET /api/jobs`, `GET /api/jobs/{id}`,
+`POST /api/jobs/{id}/cancel`, `GET /api/conversions`,
+`GET /api/conversions/history`, `GET /api/conversions/{id}`,
+`POST /api/conversions/{id}/cancel`, and `DELETE /api/models/{id}`.
+
+### Errors, caching and files outside the API
+
+Each JSON error is `{"error": "...", "code": "..."}` with the header
+`Brewery-Error: 1`. `error` is for people and can change. `code` is stable:
+`release_draining`, `calibration_registered`, or the name of the status, for
+example `conflict` or `not_found`. `/mcp` uses JSON-RPC errors. A request with a
+method that can change state gets 503 `release_draining` during a release
+activation; cancel passes.
+
+`/api/openapi.json`, `/api/interp/benchmark` and the two profile catalogs have
+an `ETag` and `Cache-Control: no-cache`. Send `If-None-Match` to get 304. Each
+other API reply has `no-store`.
+
+`DELETE /api/admin/ssh-hosts/{id}` takes the revision in `If-Match: "3"`. A JSON
+body `{"revision":3}` also works.
+
+The web server also serves two files that are not API operations. Their names
+or content carry a version:
+
+- `/live-progress/current.json`: optional observation with
+  `"schema":"brewery-live-progress-v1"`, written by
+  `deploy/lan/observe_progress.py`.
+- `/tensor-plans/v2/{sha256}.json`: optional published tensor plan with
+  `"schema":2`.
+
+A change of shape gets a new version. A reader ignores a version that it does
+not know.
 
 ### Spectral weight health
 
@@ -3042,13 +3439,19 @@ are already in Library. The check accepts F32, F16, and BF16 in standalone
 or sharded SafeTensors and in floating-point GGUF. Compare the same format
 and storage dtype. Matching tensor names, shapes, and types serve as the
 architecture check. This does not compare tokenizers or model configs.
-Each checkpoint can be up to 8 GiB. Only one read can run at a time.
+Each checkpoint can be up to 8 GiB. Only one read can run at a time. A
+read has 90 seconds, plus one second for each 50 MiB of weights.
 
 Use `most_likely` for the suggested base and relation. Read `candidates`
 for input hashes, changed fractions, zeroing evidence, and bounding boxes.
 Bounds start at zero and exclude the end. The check uses the X2 spectrum
 of the delta for up to three changed tensors with the most delta energy.
-It does not calculate spectra for unchanged or oversized tensors. A
+It does not calculate spectra for unchanged or oversized tensors. The
+rank-one and low-rank fractions describe only the measured tensors.
+`rank_energy_coverage` is their share of the delta energy. Below 0.9, the
+check does not name a rank-one or low-rank edit. It returns the kind
+`unclassified` when the measured tensors look like such an edit, or when
+it measured none. A
 merge fit reports parent IDs, weights, agreement of parent directions,
 and the relative residual of the fit. It does not prove which merge tool
 produced the weights.
@@ -3079,9 +3482,30 @@ Do not delete the Library entry if you need to select that parent later.
 | `POST /api/scratch/{id}/gguf` | `{"sha256":"<hash>","assets_id":"<Library assets ID>"}` | Private BF16 conversion job (`202`). |
 | `POST /api/scratch/{id}/checks` | `{"sha256":"<hash>"}` | Worker check job (`202`), or an integrity-only result (`200`). |
 | `GET /api/scratch/{id}/checks` | None | Current check bundle (`200`), or `404` if there is none. |
-| `POST /api/scratch/{id}/discard` | `{}` | Record with state `discarded` (`200`). The controller removes the files and omits the record from the list. Discard unapproved children before their parent. You cannot discard an approved revision. |
+| `POST /api/scratch/{id}/discard` | `{}` | Record with state `discarded` (`200`). The controller removes the files and omits the record from the list. Discard children before their parent. This route refuses an approved revision and its ancestors. |
+| `POST /api/admin/scratch/{id}/discard-files` | `{"sha256":"<hash>"}` | Operator only. Removes the files of an approved revision or of one of its ancestors (`200`). See below. |
 | `POST /api/scratch/{id}/publish-request` | `{"sha256":"<hash>","acknowledge_bundle":"<bundle-id>"}` | Record with state `publish_requested` (`200`). The Library does not change. |
-| `POST /api/admin/scratch/{id}/approve` | `{"sha256":"<hash>"}` | Record with state `approved` and `library_model_id` (`200`). |
+| `POST /api/admin/scratch/{id}/approve` | `{"sha256":"<hash>","acknowledge_bundle":"<bundle-id>"}` (the ID only for a failed check) | Record with state `approved` and `library_model_id` (`200`). |
+
+The controller keeps at most 64 scratch revisions. An approved revision and
+its ancestors do not count. A queued or running job that will add a revision
+counts. When the limit is reached, discard revisions that you do not need.
+
+To discard a revision in the workbench, select it in **Edits** and use
+**Discard revision**. A publish request cannot go back to the scratch state.
+To decline it, use **Decline and discard**.
+
+The files of an approved revision and its ancestors stay on disk until you
+remove them with `discard-files`, or with **Remove files** in **Edits**. The record stays readable, with state
+`discarded` and `files_discarded_at_ms`. You cannot edit or check it again.
+The Library entry of an approved revision uses the same file. It stays in the
+Library without its file; delete the entry if you do not need it. The call
+returns `409` while a queued or running job reads the files.
+
+At startup the controller removes each directory in the scratch root that no
+listed revision, queued or running job, or Library entry owns. A stopped
+controller or a failed removal can leave such a directory. The log names each
+removed directory.
 
 Send an `Idempotency-Key` with each POST. If the response does not arrive,
 send the same request with the same key. A matching retry returns the current
@@ -3290,12 +3714,26 @@ Call `list_evaluation_sets` or `GET /api/evaluation-sets` to read set names
 and sizes. Pass `"registered":{"name":"<set-name>"}` (name only) to
 `compute_direction` or `search_ablation` to fit or screen with that set on
 the tune partition. The controller fills the digest from its own store, so
-the `final_gate` digest never reaches a fitting request. A registered
-`search_ablation` also takes the configured first-token `marker` and optional
-`marker_tokens`. For a GGUF pair, add
+the `final_gate` digest never reaches a fitting request. Fitting refuses a tune
+file that has the same prompt, without case or spacing differences, in both
+the train and the held-out split. A registered `search_ablation` works for GGUF
+only. It needs the configured first-token `marker` and its `marker_tokens`,
+needs a marker set (a contrast-only set cannot confirm a child), and must name
+the set of the fitted direction. HGN search does not support registered
+contrasts yet: the pinned HGN runtime scores only the built-in behaviors, so the
+submit returns `400`. The GGUF screen scores the sum of the first-token
+probabilities of `marker_tokens`. A lower value is better. A prompt counts as a
+hit at 5% or more. The `marker` text must tokenize to one of those IDs after the
+assistant header, or the job fails. The receipt lists the scored IDs. For a GGUF
+pair, add
 `"registered_marker":{"name":"<set-name>","partition":"tune"}` to `run_checks`.
 Use `final_gate` only once you select the candidate. Compiled-program and HGN
 checks do not accept this option.
+
+The check report names the code that computed it: `script_sha256`,
+`interpreter_sha256` and, with a marker check, `registered_script_sha256`. The
+controller refuses a report without the first two, and the worker refuses a
+report with no metrics.
 
 The first class whose case-insensitive prefix or substring matches wins. Put
 exclusion classes before classes that count when they could both match. The
@@ -3514,8 +3952,10 @@ and nonlinear depthwise convolution after `value_proj`. The edit removes
 the direction from the input to these stages, not from the final PLE output.
 The hashed n-gram tables are not changed.
 
-The worker reflinks or hardlinks unchanged files. The source and worker
-storage must support this. Keep the Library source immutable. Scratch
+The worker reflinks unchanged files. Without reflink support, it copies
+them from a Library source, so the worker needs free space for the full
+tree. It hardlinks weight shards only from private scratch. It never links a
+Library file. Keep the Library source immutable. Scratch
 provenance gives the parent and child file manifests. To restore the
 immediate parent, send `POST /api/scratch/{id}/revert_indexed` with the child's
 `sha256`. Poll for the new revision and compare its tree SHA-256 with the
@@ -3621,10 +4061,39 @@ you run it again.
 
 ### Review and approve
 
-Review `check_bundle` for the exact `sha256`. If smoke or behavior did not
-pass, put the current bundle `id` in `acknowledge_bundle` to confirm that you
-reviewed the incomplete results. A new check replaces the bundle and clears
-its acknowledgement. The controller checks the file hash again before it
+Review `check_bundle` for the exact `sha256`. Smoke and behavior have these
+states:
+
+| Status | Meaning |
+| --- | --- |
+| `measured` | A report exists and you set no limit for this check. It is not a pass. Read `measured_report.metrics` and `behavior_direction.metrics` (parent and child values). |
+| `passed` | Each of your limits holds. |
+| `failed` | A limit does not hold, or the metric was not measured. `reason` gives the parent and child values. |
+| `not_run` | No report exists. |
+
+To set limits, add `thresholds` to the check request:
+
+```json
+{"sha256":"<hash>","thresholds":{
+  "smoke":[{"metric":"perplexity","max_increase":5}],
+  "behavior":[{"metric":"counterfact_locality_probability","max_decrease":0.02}]
+}}
+```
+
+Each limit names one metric and at least one of `min`, `max` (bounds on the
+child value), `max_increase` and `max_decrease` (bounds on the change from the
+parent). The controller applies the limits. It needs both private GGUF files.
+HGN and compiled-program checks do not accept limits. Bundles made before
+limits existed read back as `measured`.
+
+In **Edits**, open **Run checks** on the revision to start checks and to set
+limits. The revision page and the approval dialog show the parent and child
+values beside each limit.
+
+If smoke or behavior is `failed` or `not_run`, put the current bundle `id` in
+`acknowledge_bundle` of the publish request. If one is `failed`, the operator
+must also send `acknowledge_bundle` with the approve request. A new check
+replaces the bundle and clears its acknowledgement. The controller checks the file hash again before it
 accepts the publish request. You cannot change the bundle after the request.
 Discard and recreate a pending scratch revision if it has no bundle.
 
@@ -3674,11 +4143,14 @@ release-qualified.
 In the workbench, open **Findings** to read the hypothesis, experiment
 timeline, verdict, and links to the evidence. Each write creates a new
 version. Use the returned version ID for the next write. A finished
-version does not change. The list shows the 100 newest versions.
+version does not change. The list shows the 100 newest versions
+first and marks the versions that a newer one replaced.
 
 1. Use `create_finding` (`POST /api/findings`) before the experiments.
    Enter `hypothesis`, `model_id`, and `model_sha256`. For a scratch
-   model, enter its revision hash, not its private GGUF hash.
+   model, enter its revision hash, not its private GGUF hash. A Library
+   model with no recorded SHA-256 needs a successful job receipt or a
+   scratch copy at that hash first. If not, the controller returns HTTP 409.
 2. After a job succeeds, use `add_evidence`
    (`POST /api/findings/{id}/evidence`). For circuit, trace, or sensitivity,
    set `evidence` to `{"kind":"job","job_id":"…","paths":["/clean_metric"]}`
@@ -3691,7 +4163,8 @@ version does not change. The list shows the 100 newest versions.
 3. Use `add_evidence` with `verdict` to record `supported`, `refuted`, or
    `inconclusive` and give the reasoning. You can send `evidence` and
    `verdict` in the same call. A new experiment without a verdict resets
-   the verdict to inconclusive.
+   the verdict to inconclusive. Each version has one newer version for the
+   same model. A second write to an older version ID returns HTTP 409.
 4. Use `replay_finding` (`POST /api/findings/{id}/replay`) with the ID and
    SHA-256 of a different model. For a scratch target, convert it first.
    Use `get_finding` (`GET /api/findings/{id}`) to poll the new version.
@@ -3706,7 +4179,9 @@ The built-in agent records its session ID automatically.
 
 Token-loss replay repeats a direct edit or a prune without a calibration
 trace. It uses the same conversion assets and runs measured checks on the
-new child. Use **Edits** to inspect or discard that child. Imported
+new child. Use **Edits** to inspect or discard that child. If a replay
+fails, the controller cancels its pending jobs, discards its scratch child
+and names the child in the error. Imported
 crosscoders and traces with model-bound dependencies can be evidence
 but cannot be replayed by the controller. Only one replay runs at a time.
 Findings and replays are not release-qualified.
@@ -3716,8 +4191,10 @@ Findings and replays are not release-qualified.
 Run `sh tools/provision_compiled_program.sh fetch` to fetch the pinned CPU
 compiler sources and Python wheels. Use `offline` in place of `fetch` to
 sync the environment from the local cache. The environment uses Python
-3.12.15 under `/arboretum/tmp/brewery-w13`; it does not modify the system
-Python. Tracr and ALTA both use the Apache-2.0 license. The ALTA compiler uses
+3.12.15 under `/arboretum/tmp/brewery-w13`; set `BREWERY_COMPILED_ROOT` to
+use another directory. It does not modify the system Python. Each wheel is
+installed only when it matches a hash in `compiled_program.requirements.txt`.
+Tracr and ALTA both use the Apache-2.0 license. The ALTA compiler uses
 its pinned source tree; its training and data packages are not required.
 
 Set these controller environment variables before startup:
@@ -3912,6 +4389,9 @@ apply the delta in place. The HTTP API returns the summary, not the file.
   record.
 - If the SSH link fails, the controller keeps the job in `running`. Poll
   the state until the link returns.
+- A job fails when the controller cannot send its launch, or when the worker
+  refuses it (dispatcher exit code 2). It also fails after 20 launches that do
+  not reach a running worker job and show no staging progress.
 - If the controller restarts while a job runs, it logs the interruption and
   checks the same job ID on its assigned worker. It does not send the job to
   another host. An unreachable worker is not evidence that its job stopped.
@@ -4061,11 +4541,15 @@ and cleanup.
 Compare one CPU trace and one GPU trace:
 
 ```sh
-trace-parity [--require-moe] [--require-shared-gate] CPU.json GPU.json
+trace-parity [--require-moe] [--require-shared-gate] [--require-full-offload] CPU.json GPU.json
 ```
 
 The exit code is 0 for a pass, 1 for invalid or divergent evidence, and 2 for
-a usage error. A pairwise pass does not identify the device. Record the
+a usage error. The result shows the requested GPU layers and the matmul node
+counts of the GPU trace. A mixed placement can pass; use
+`--require-full-offload` for release evidence. A logit row, residual, RMS or
+routing weight row that is all zero fails. A pairwise pass does not identify
+the device. Record the
 device, driver, and build identity separately.
 
 The model pins are in `qualification/replay-inputs.json`. Run the replay on
@@ -4486,11 +4970,96 @@ The worker enforces the resource limits it receives.
 | `set_resource_policy` | Allows or blocks use of the worker for host `auto`. It cannot add a worker to a pool that the dispatch file excludes. |
 | `set_host_policy` | Saves the pause state and restricted job types for a defined host. It needs the current host `revision`. |
 | `set_host_resources` | Replaces the resource overrides for a defined host. Use `{}` to inherit all worker settings. |
+| `set_worker_settings`, `probe_worker_settings` | Saves or checks the settings of one worker lane. See [Worker settings for each lane](#worker-settings-for-each-lane). |
+| `update_worker`, `rollback_worker` | Updates an installed SSH worker or remote editor in place, or goes back. It needs the current lane `revision`. An editor that already has the package of this release does not change. A rollback goes to the replaced install, or to the install that the lane had before its first update. It answers 409 `worker_busy` while the worker has queued or running jobs. |
+
+### Worker settings for each lane
+
+Each host in `/api/admin/state` has a `lanes` list. `editor` is the weight
+editor of a worker, `worker` is its main worker entry, and `download` is the
+backend downloader. A host has one or more lanes.
+
+`set_worker_settings` replaces the settings of one lane. An absent value
+inherits the installation baseline. The controller keeps the settings in
+`admin.db` with a revision for each lane. It does not change `worker.json`. A
+release without this feature ignores the saved settings, and its next change of
+the same host removes them.
+
+- A stale `revision` gets 409 `revision_conflict`.
+- A value outside its range, or outside `resource_bounds` that the dispatch
+  configuration sets, gets 422 `invalid_setting` with `field`.
+- `directories` is the full list of model folders of the lane. It replaces the
+  installed list. An absent value keeps the installed list, and the verified
+  result shows that list. Only a remote editor takes it. The local editor uses
+  Model directories. The backend worker reads only the files that it downloaded
+  and verified: add a folder on a local worker instead.
+- The change is not refused when it removes a folder that holds registered
+  models. `outside_models` of the lane names them. A weight job on one of them
+  fails and names the model.
+
+The controller then checks the settings on the worker. The reply arrives when
+the check ends, or after 3 seconds with the lane status `checking`. The check
+continues, and the event feed reports its end. `status` is one of these:
+
+| Status | Meaning |
+| --- | --- |
+| `unchecked` | No check yet. |
+| `checking` | A check or an update runs. |
+| `verified` | The worker accepted these settings on this installation. |
+| `stale` | The settings, executable, configuration, transport or generation changed after the last check. |
+| `failed` | The last check failed. `reason` says why. `verified` still holds the last good result. |
+| `unsupported` | The worker or dispatcher is older than protocol 3. |
+
+The first request of the admin state checks each lane that has no result. It
+also checks a lane again when its last check is older than one day. Before the
+first check, the tools of a lane are not editable, because only the worker knows
+which tools its role allows. A configured start reports the worker executable.
+When that differs from the verified result, the lane becomes `stale` and is
+checked again. After an update or a rollback the same happens; the saved
+settings and preparation records stay.
+
+When the worker refuses saved settings, the lane is `failed` and jobs keep the
+last verified settings, or the installation settings. An unreachable worker does
+not do this.
+
+A failed check never excludes a host. `probe_worker_settings` with `overrides`
+checks a draft. The result is in `draft` of the lane, and nothing is saved.
+
+If `update_worker` or `rollback_worker` fails, `update.reason` of the lane
+keeps the reason until the next attempt or a controller restart.
+
+A job takes a snapshot of the settings when the controller allocates it. A
+relaunch and a recovery use the same snapshot. A job with settings starts only
+through `start-configured`. An older worker or dispatcher fails that job with
+`error_code` `setting_unavailable`. A job without settings runs as before, so
+an older worker stays usable. Transfers and cache cleanup take no settings.
+
+### Weight preparation
+
+A source larger than 64 MiB needs a preparation record. Send
+`POST /api/admin/weight-prepare` with `worker`, `lane` and `model_id` for an
+`hf` or `safetensors` model. The reply is 202 with `job_id`. An active
+preparation of the same source returns its job. It needs a protocol 3 worker.
+
+The controller keeps the record for each lane and model and shows it in
+`proofs`. It adds the record to `weight_inspect`, `weight_propose`,
+`weight_tune` and `weight_apply` of that lane. A job that fails with
+`weight_source_changed` marks the record `changed`; prepare the model again.
+The record states the bytes that this worker read. It does not claim Hub origin
+or release qualification.
 
 The controller rejects new work when its destination or any input host is
-paused. It does not cancel work that already runs. Existing work can finish.
+paused. It does not cancel work that already runs. Existing work can finish,
+including the later stages of a conversion that is under way.
 A restricted job type must be a configured capability. Removing a restriction
 does not add a capability.
+
+If a saved policy no longer fits the dispatch file or the administration
+catalog, the controller excludes only that worker. The worker gets no work and
+its row in `/api/state` and `/api/admin/state` has `excluded_reason`. The
+controller keeps running and also prints the reason at startup. To repair
+resource limits, send `set_host_resources` with `{}`. For a changed SSH alias,
+restore the alias in the catalog and the dispatch file.
 
 The `hosts` rows in `/api/admin/state` report `installed_jobs`, `allowed_jobs`,
 `resources`, `resource_bounds` and `effective_resources`. `installed_jobs`
@@ -4529,7 +5098,8 @@ idempotency key.
 The SSH host form stores host ID, display name, address, user, port and host-key
 fingerprint in the private controller registry under
 `$BREWERY_DATA/ssh-hosts`. It writes a private dispatch overlay. It does not
-edit the operator dispatch file or `~/.ssh/config`.
+edit the operator dispatch file or `~/.ssh/config`. The host IDs `auto`,
+`hf-tokens` and `agent-provider` are reserved, also in the dispatch file.
 
 In **Add SSH host**, enter the address and port, then probe the host key. The
 controller requests the Ed25519 public key from that endpoint without logging
@@ -4813,14 +5383,19 @@ Combined index and shard-header metadata is limited to 16 MiB. Expert tensors
 must use BF16, F16, or F32. A reorder can map selected layers. A prune must map
 every trunk layer and the MTP layer, with one retained expert count across
 those layers. The writer copies the source to the new directory. A prune also
-updates the config and, for an indexed source, the index size.
+updates the config and, for an indexed source, the index size. It reads each
+rewritten shard back, and prints `source_sha256` and `output_sha256`. The
+output digest uses the `source-digest` convention.
 
 **HGN.** The writer accepts one native HGN v2 file, not a model bundle. It
 supports canonical fused `layers.N.mlp` expert tensors, including I4R and
 Q4CP planes and Q8G64 or Q6G64 rows. The source limit is 32 MiB, with at most
 4,096 tensors and 8,388,608 elements per tensor. Pruning requires a top-level
-`top_k` in the map. The writer does not change config or load the output in a
-runtime.
+`top_k` in the map. A prune must map every routed layer with one retained
+expert count. The writer refuses to prune a file with an MTP expert block,
+because it cannot prune that block. It reads the new file back before it
+publishes it, and prints `source_sha256` and `output_sha256`. The writer does
+not change config or load the output in a runtime.
 
 ```sh
 python3 tools/expert_hgn.py "$SOURCE" expert-map.json "$NEW_HGN" \
@@ -4983,7 +5558,12 @@ Set `hf_download` in the worker config. Give it the absolute `hfr` path
 and `max_bytes`. Set `allow_other_jobs: true` on a shared worker. The
 download stage must have room for partial files and the worker's disk
 reserve. A failed Xet file can restart twice. No retry changes the commit
-or switches to HTTP ranges.
+or switches to HTTP ranges. A resumed download needs space only for the files
+that are not complete. A transfer with no progress for 30 minutes stops.
+
+A snapshot download skips a file whose name is outside the path rule (for
+example `figure (1).png`), unless it is a weight file. The engine log names
+each skip.
 
 In MCP, use `create_job`. In REST, use `POST /api/jobs`. To start a download
 on a named worker, send `kind: "hf_download"`, `host`, and
@@ -5024,7 +5604,13 @@ not a Hugging Face token.
    `hf_publish` with `python`, `token_file`, `max_bytes`, and `gguf_split`
    if you publish GGUF files larger than 48 GB. Give absolute paths to a
    trusted Python with `huggingface_hub` and `hf_xet`, and to
-   `llama-gguf-split`. On an indexed scratch editor, set `hf_publish` in
+   `llama-gguf-split`. Set `gguf_split_sha256` to the SHA-256 of that file.
+   The engine refuses to split without it, and it runs a private copy, so
+   do not use a build that loads libraries relative to its own directory.
+   The engine compares the type, shape and payload hash of each tensor in
+   the parts with the original before it uploads them.
+   Before it stages a file, the job checks that the Python imports the client,
+   that the token exists and that it can read the repository. On an indexed scratch editor, set `hf_publish` in
    the editor generation's worker config. The editor and its normal worker
    must use the same credential file. For local scratch on the same
    machine, set `hf_publish.scratch_root` to the private controller scratch

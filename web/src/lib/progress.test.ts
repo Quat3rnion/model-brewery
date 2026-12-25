@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { detailFraction, detailLines, feedRates, legacyDetail, liveFor, parseLive, phaseLabel, pollPlan, readDetail, readThreads, shownDetail, threadsFor, STALE_MS, summarizeHistory, unitLabel } from './progress';
+import { detailFraction, detailLines, feedRates, isStale, legacyDetail, liveFor, parseLive, phaseLabel, pollPlan, readDetail, readThreads, Received, shownDetail, threadsFor, STALE_MS, summarizeHistory, unitLabel } from './progress';
 import { rateText, RateTracker } from './rate';
 import type { JobEvent, JobSummary } from './types';
 
@@ -67,6 +67,11 @@ describe('history', () => {
     const h = summarizeHistory(events);
     expect(h.map((x) => [x.event.at, x.collapsed])).toEqual([[1, 0], [2, 0], [5, 2], [6, 0], [7, 0]]);
   });
+  it('keeps string progress that is different and collapses equal text', () => {
+    const texts = ['Reading the header', 'Controller was interrupted; reconciling with worker', 'Reading tensors', 'Reading tensors'];
+    const events: JobEvent[] = texts.map((progress, at) => ({ at, state: 'running', progress }));
+    expect(summarizeHistory(events).map((x) => [x.event.progress, x.collapsed])).toEqual([[texts[0], 0], [texts[1], 0], [texts[2], 1]]);
+  });
   it('keeps error events and state changes', () => {
     const events: JobEvent[] = [{ at: 1, state: 'running', progress: 'a' }, { at: 2, state: 'running', progress: 'a', error: 'retry' }, { at: 3, state: 'running', progress: 'a' }];
     expect(summarizeHistory(events).map((x) => x.event.at)).toEqual([1, 2, 3]);
@@ -96,6 +101,30 @@ describe('integration fixes (t_9c199438)', () => {
     expect(pollPlan([{ ...running, cancel_requested: true }])).toEqual({ tick: false, fetch: false });
     expect(pollPlan([{ ...running, state: 'succeeded', progress_detail: detail() }])).toEqual({ tick: false, fetch: false });
     expect(pollPlan([])).toEqual({ tick: false, fetch: false });
+  });
+});
+
+describe('freshness by arrival time', () => {
+  const job = (over = {}): JobSummary => ({ id: 'j1', kind: 'inspect', state: 'running', input_ids: [],
+    progress_detail: detail({ updated_at_ms: NOW - 3_600_000, threads: [{ slot: 1, task: 'hash' }], ...over }) });
+  it('a worker clock that is late does not make a new measurement stale', () => {
+    const received = new Received();
+    expect(received.observe([job()], NOW)).toBe(true);
+    const d = shownDetail(job(), null, NOW + 1000, received.at('j1'))!.detail;
+    expect(isStale(d, NOW + 1000)).toBe(false);
+    expect(threadsFor(job(), d, NOW + 1000)).toHaveLength(1);
+    expect(detailLines(d, NOW + 1000).age).toBe('Measurement received 1 s ago');
+    expect(isStale(d, NOW + STALE_MS)).toBe(true);
+  });
+  it('a repeated measurement keeps its arrival time, and a new one restarts it', () => {
+    const received = new Received();
+    received.observe([job()], NOW);
+    expect(received.observe([job()], NOW + 5000)).toBe(false);
+    expect(received.at('j1')).toBe(NOW);
+    received.observe([job({ updated_at_ms: NOW + 7_200_000 })], NOW + 6000);
+    expect(received.at('j1')).toBe(NOW + 6000);
+    received.observe([], NOW + 7000);
+    expect(received.at('j1')).toBeUndefined();
   });
 });
 

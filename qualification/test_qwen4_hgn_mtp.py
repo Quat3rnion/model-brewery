@@ -174,7 +174,7 @@ def tamper_q4c_codes(payload, codes_per_row, row, code):
 
 class Qwen4HgnMtp(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(dir="/arboretum")
+        self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name)
         self.source = root / "source"

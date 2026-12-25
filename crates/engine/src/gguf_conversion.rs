@@ -2,7 +2,8 @@ pub(crate) mod inventory;
 mod layer_recipe;
 
 use crate::{
-    bounded, child_budget, child_threads, converter, integrity, progress::Progress, write_json, Job,
+    child_budget, child_threads, converter, finalise, integrity, progress::Progress, supervise,
+    write_json, Job,
 };
 use anyhow::{bail, ensure, Context, Result};
 use brewery_worker::ROCMFPX_REVISION;
@@ -12,12 +13,10 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     env, fs,
-    io::{Read, Seek, SeekFrom},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    thread,
-    time::{Duration, Instant},
+    process::Command,
+    time::Duration,
 };
 
 const PRESETS: &[(&str, u64)] = &[
@@ -206,46 +205,20 @@ impl Tool {
         work: &Path,
         timeout: Duration,
     ) -> Result<(Vec<u8>, Vec<u8>)> {
-        let mut out = tempfile::tempfile_in(work)?;
-        let mut err = tempfile::tempfile_in(work)?;
         self.stamp.check(&self.path)?;
-        let mut child = cmd
-            .stdin(Stdio::null())
-            .stdout(out.try_clone()?)
-            .stderr(err.try_clone()?)
-            .spawn()?;
-        let started = Instant::now();
-        loop {
-            let sampled = out
-                .metadata()
-                .and_then(|o| err.metadata().map(|e| o.len().saturating_add(e.len())));
-            if sampled.is_err() || sampled? > LOG_LIMIT || started.elapsed() >= timeout {
-                let _ = child.kill();
-                let _ = child.wait();
-                bail!("offline tool exceeded log or time limit");
-            }
-            match child.try_wait()? {
-                Some(exit) => {
-                    if !exit.success() {
-                        err.seek(SeekFrom::Start(err.metadata()?.len().saturating_sub(2048)))?;
-                        let mut diagnostic = Vec::new();
-                        (&mut err).take(2048).read_to_end(&mut diagnostic)?;
-                        bail!(
-                            "offline tool failed ({exit}): {}",
-                            String::from_utf8_lossy(&diagnostic).trim()
-                        );
-                    }
-                    break;
-                }
-                None => thread::sleep(Duration::from_millis(40)),
-            }
-        }
+        let limits = supervise::Limits {
+            log: LOG_LIMIT,
+            ..supervise::Limits::new(timeout)
+        };
+        let done = supervise::capture(cmd, None, work, limits)?;
+        ensure!(
+            done.status.success(),
+            "offline tool failed ({}): {}",
+            done.status,
+            done.tail(32)
+        );
         self.stamp.check(&self.path)?;
-        out.rewind()?;
-        err.rewind()?;
-        let stdout = bounded(out, LOG_LIMIT)?;
-        let stderr = bounded(err, LOG_LIMIT - stdout.len() as u64)?;
-        Ok((stdout, stderr))
+        Ok((done.stdout, done.stderr))
     }
 }
 
@@ -598,6 +571,7 @@ fn run_inner(job: &Job, cwd: &Path, progress: &Progress, probe: bool) -> Result<
         report["component"] = json!(if mmproj { "mmproj" } else { "text" });
     }
     let mut file_verification = json!({"status":"not_performed"});
+    let mut pending = None;
     let artifact;
     let mut disk;
     if estimate_only {
@@ -897,11 +871,8 @@ fn run_inner(job: &Job, cwd: &Path, progress: &Progress, probe: bool) -> Result<
             if let Some(output) = output {
                 let destination = cwd.join("converted.gguf");
                 output.check()?;
-                let mut publish = progress.start("publish_output", "items", Some(1));
-                converter::publish_directory(&temp_output, &destination)?;
-                publish.advance(1);
-                publish.finish();
                 artifact = output.artifact(&destination, "gguf");
+                pending = Some(destination);
             } else {
                 artifact = report_artifact(cwd, progress, &report, kind)?;
             }
@@ -921,6 +892,13 @@ fn run_inner(job: &Job, cwd: &Path, progress: &Progress, probe: bool) -> Result<
         backend_receipt["encoder_family"] = json!("rocmfpx");
         backend_receipt["encoder_revision"] = json!(ROCMFPX_REVISION);
         backend_receipt["stock_runtime_compatible"] = json!(false);
+    }
+    if let Some(destination) = pending {
+        // Last, so that a failed job leaves no output.
+        let mut publish = progress.start("publish_output", "items", Some(1));
+        finalise::publish(&temp_output, &destination)?;
+        publish.advance(1);
+        publish.finish();
     }
     Ok(
         json!({"kind":kind,"host":source.host,"output_format":"gguf","gguf_type":options.gguf_type,

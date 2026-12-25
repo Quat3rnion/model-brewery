@@ -217,7 +217,7 @@ class Files:
         self.dirs = {}
         if self.directory:
             with open_path(self.parent, OPEN_DIR) as fd:
-                self._walk(fd)
+                self._walk(fd, skip_hidden=True)
             need(INDEX in self.stat, "missing indexed HF SafeTensors manifest")
         else:
             need(self.path.suffix == ".safetensors" and stat.S_ISREG(meta.st_mode)
@@ -271,11 +271,16 @@ class Files:
         self.tensors = self._headers()
         self.check_current()
 
-    def _walk(self, fd, prefix=""):
+    def _walk(self, fd, prefix="", skip_hidden=False):
         self.dirs[prefix] = os.fstat(fd)
         with os.scandir(fd) as children:
             for entry in children:
                 name = f"{prefix}/{entry.name}" if prefix else entry.name
+                # A hidden top-level directory, such as a Hub client cache,
+                # is not part of a weight source. Visible ones are kept.
+                if (skip_hidden and not prefix and entry.name.startswith(".")
+                        and entry.is_dir(follow_symlinks=False)):
+                    continue
                 need(pathsafe(name) and name.count("/") < 32, "unsafe indexed HF member name")
                 st = entry.stat(follow_symlinks=False)
                 need(len(self.stat) + len(self.dirs) < MAX_MEMBERS, "too many indexed HF members")

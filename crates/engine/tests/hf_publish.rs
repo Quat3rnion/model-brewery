@@ -117,6 +117,11 @@ enum Case {
     WrongSplitType,
     Merged,
     LargeDestination,
+    FlippedPayloadByte,
+    ChangedTensorType,
+    UnpinnedSplitter,
+    MissingToken,
+    TransientVerification,
 }
 
 #[test]
@@ -238,6 +243,27 @@ fn split_publication_checks_the_combined_tensor_inventory() {
 }
 
 #[test]
+fn split_publication_compares_each_tensor_type_and_payload() {
+    publish(Case::FlippedPayloadByte);
+    publish(Case::ChangedTensorType);
+}
+
+#[test]
+fn a_splitter_that_differs_from_its_pin_does_not_run() {
+    publish(Case::UnpinnedSplitter);
+}
+
+#[test]
+fn a_missing_token_fails_before_anything_is_staged() {
+    publish(Case::MissingToken);
+}
+
+#[test]
+fn one_failed_verification_request_does_not_fail_a_committed_upload() {
+    publish(Case::TransientVerification);
+}
+
+#[test]
 fn accepts_real_llama_split_with_a_metadata_only_first_shard() {
     publish(Case::MetadataOnly);
 }
@@ -271,6 +297,10 @@ fn publish(case: Case) {
         // Frame's llama-gguf-split 72a780e6a --merge on the fixture above.
         assert_eq!(digest(&original), "e333f6c832e9f01946a23c6d4b1b54ea9c5046c4d1b785430a48d7b4ccaac297");
     }
+    if matches!(case, Case::MetadataOnly) {
+        // The real shards below are a split of this merged file.
+        original = include_bytes!("fixtures/hf-publish/merged.gguf").to_vec();
+    }
     let sha = if tree {
         fs::create_dir(&input).unwrap();
         let entries: Vec<_> = (0..4096)
@@ -297,6 +327,9 @@ fn publish(case: Case) {
     let key = key.join("hub-token");
     fs::write(&key, TOKEN).unwrap();
     fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    if matches!(case, Case::MissingToken) {
+        fs::remove_file(&key).unwrap();
+    }
     let (mut a, mut b) = if matches!(case, Case::MetadataOnly) {
         real_split_fixture()
     } else {
@@ -332,6 +365,15 @@ fn publish(case: Case) {
             ),
         )
     };
+    if matches!(case, Case::FlippedPayloadByte) {
+        let payload = b.len() - 32; // the only F32 value, before its padding
+        b[payload] ^= 1;
+    }
+    if matches!(case, Case::ChangedTensorType) {
+        // The type field follows the name, one dimension count and one size.
+        let at = b.windows(8).position(|w| w == b"weight.b").unwrap() + 8 + 4 + 8;
+        b[at..at + 4].copy_from_slice(&26u32.to_le_bytes()); // I32, same size as F32
+    }
     if matches!(case, Case::TruncatedInput | Case::TruncatedOutput) {
         b.truncate(b.len() - 31); // table remains intact; F32 payload loses three bytes
     }
@@ -353,14 +395,19 @@ fn publish(case: Case) {
     } else { sha };
     fs::write(dir.join("one"), &a).unwrap();
     fs::write(dir.join("two"), &b).unwrap();
+    // The engine runs a private verified copy, so the script cannot use $0.
     let splitter = fixture_script(
         dir,
         "splitter",
-        r#"#!/bin/sh
-/bin/cp "${0%/*}/one" "$5-00001-of-00002.gguf"
-/bin/cp "${0%/*}/two" "$5-00002-of-00002.gguf"
-"#,
+        &format!(
+            "#!/bin/sh\n/bin/cp '{0}/one' \"$5-00001-of-00002.gguf\"\n/bin/cp '{0}/two' \"$5-00002-of-00002.gguf\"\n",
+            dir.display()
+        ),
     );
+    let mut splitter_sha = digest(&fs::read(&splitter).unwrap());
+    if matches!(case, Case::UnpinnedSplitter) {
+        splitter_sha = "0".repeat(64);
+    }
     // The test interpreter supplies the same minimal Hub client interface as
     // huggingface_hub, but directs its calls to the fixture's /upload route.
     let python = fixture_script(
@@ -410,6 +457,9 @@ exec(sys.argv[4])
             | Case::SubstitutedTensor
             | Case::MetadataOnly
             | Case::TruncatedOutput
+            | Case::FlippedPayloadByte
+            | Case::ChangedTensorType
+            | Case::UnpinnedSplitter
     );
     let invalid = matches!(
         case,
@@ -425,6 +475,10 @@ exec(sys.argv[4])
             | Case::TruncatedPadding
             | Case::InvalidAlignment(_)
             | Case::WrongSplitType
+            | Case::FlippedPayloadByte
+            | Case::ChangedTensorType
+            | Case::UnpinnedSplitter
+            | Case::MissingToken
     );
     let hub = Server::http("127.0.0.1:0").unwrap();
     let port = hub.server_addr().to_ip().unwrap().port();
@@ -432,12 +486,13 @@ exec(sys.argv[4])
     let server = thread::spawn(move || {
         let mut uploaded = BTreeMap::<String, Vec<u8>>::new();
         let mut uploads = 0;
+        let mut failed_verification = false;
         for _ in 0..(if matches!(case, Case::ManyRemotePages) {
             40
-        } else if matches!(case, Case::Retry) {
-            5
+        } else if matches!(case, Case::Retry | Case::TransientVerification) {
+            6
         } else {
-            4
+            5
         }) {
             let Some(mut request) = hub.recv_timeout(Duration::from_secs(3)).unwrap() else {
                 break;
@@ -482,6 +537,13 @@ exec(sys.argv[4])
                     || url == format!("/api/models/org/published/paths-info/{COMMIT}") =>
                 {
                     let scoped = url.contains("/paths-info/");
+                    if scoped && matches!(case, Case::TransientVerification) && !failed_verification {
+                        failed_verification = true;
+                        request
+                            .respond(Response::empty(StatusCode(503)))
+                            .unwrap();
+                        continue;
+                    }
                     let page: u32 = url
                         .split("cursor=")
                         .nth(1)
@@ -554,7 +616,7 @@ exec(sys.argv[4])
     fs::write(
         &policy,
         json!([{
-        "python":python,"gguf_split":splitter,"token_file":key,"max_bytes":max_bytes,
+        "python":python,"gguf_split":splitter,"gguf_split_sha256":splitter_sha,"token_file":key,"max_bytes":max_bytes,
         "fixture_port":port,"fixture_split_bytes":threshold
     },0])
         .to_string(),
@@ -583,6 +645,13 @@ exec(sys.argv[4])
         )
         .unwrap();
     let out = cmd.wait_with_output().unwrap();
+    if matches!(case, Case::MissingToken) {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && stderr.contains("token"), "{stderr}");
+        let progress = fs::read_to_string(dir.join("work/progress.json")).unwrap_or_default();
+        assert!(!progress.contains("hf_publish_stage"), "{progress}");
+        return;
+    }
     if invalid || matches!(case, Case::RemoteMismatch) {
         server.join().unwrap();
         assert!(
@@ -595,6 +664,10 @@ exec(sys.argv[4])
             assert!(String::from_utf8_lossy(&out.stderr).contains("too many files"));
         }
         let diagnostic = match case {
+            Case::FlippedPayloadByte | Case::ChangedTensorType => {
+                Some("type, shape or payload differs")
+            }
+            Case::UnpinnedSplitter => Some("GGUF splitter SHA-256 mismatch"),
             Case::TruncatedPadding => Some("GGUF tensor payload is truncated"),
             Case::InvalidAlignment(_) => Some("invalid GGUF alignment"),
             _ => None,

@@ -39,3 +39,5 @@ and Spearman `rho` again from the 15 signed pairs. `artifact.json`
 records all values; `report.json` records the patch results, correlations,
 and binary hashes.
 These measurements are **not release-qualified**.
+
+Report digests: [`circuit_acceptance.evidence.sha256`](circuit_acceptance.evidence.sha256).

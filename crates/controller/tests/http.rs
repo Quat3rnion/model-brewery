@@ -1,5 +1,10 @@
 use serde_json::{Value, json};
 
+#[path = "support/compatibility.rs"]
+mod compatibility;
+#[path = "support/contract.rs"]
+mod contract;
+
 #[path = "support/hf_download.rs"]
 mod hf_download;
 
@@ -11,6 +16,9 @@ mod infra_hosts;
 
 #[path = "support/interventions.rs"]
 mod interventions;
+
+#[path = "support/history.rs"]
+mod history;
 
 #[path = "support/hgn_ablation.rs"]
 mod hgn_ablation;
@@ -34,6 +42,8 @@ mod findings;
 #[path = "support/damage.rs"]
 mod damage;
 
+#[path = "support/worker_settings.rs"]
+mod worker_settings;
 #[path = "support/weights.rs"]
 mod weights;
 
@@ -175,7 +185,7 @@ impl Fixture {
         path: &str,
         body: Option<Value>,
         headers: &str,
-    ) -> TcpStream {
+    ) -> contract::Checked {
         let addr = self.addr.unwrap();
         let mut conn = TcpStream::connect(addr).unwrap();
         conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -195,7 +205,7 @@ impl Fixture {
             .unwrap();
         }
         write!(conn, "\r\n{}", body.as_deref().unwrap_or("")).unwrap();
-        conn
+        contract::Checked::new(conn, method, path)
     }
 
     fn request(
@@ -357,7 +367,7 @@ fn suggestions_bound_dispatch_and_leave_compute_idle() {
             Some(json!({"host":"alpha","prefix":prefix})),
             502,
         );
-        assert_eq!(error, json!({"error":"path suggestions unavailable"}));
+        assert_eq!(error, json!({"error":"path suggestions unavailable","code":"bad_gateway"}));
     }
     assert_eq!(
         app.json(
@@ -880,6 +890,56 @@ fn malformed_benchmark_allowlists_prevent_controller_startup() {
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr).contains("benchmark_targets"));
     }
+}
+
+#[test]
+fn status_polls_of_a_running_job_back_off_and_a_cancel_stays_prompt() {
+    let mut app = Fixture::new();
+    app.launch_with(&[("BREWERY_POLL_MS", "200".into())]);
+    app.touch("hold");
+    let source = app.register("alpha", "gguf", "/registered/source.gguf");
+    let job = app.enqueue(json!({"kind":"inspect","host":"alpha","input_ids":[source]}));
+    let calls = || {
+        fs::read_to_string(app.path(&format!("{job}.status-calls")))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    wait_for(|| (calls() >= 3).then_some(()));
+    let before = calls();
+    sleep(Duration::from_secs(3));
+    // One call per second at most; without backoff there are about ten.
+    let during = calls() - before;
+    assert!((1..=4).contains(&during), "{during} status calls in 3 s");
+    let started = Instant::now();
+    app.cancel(&job);
+    app.await_job(&job, |job| job["state"] == "cancelled");
+    assert!(started.elapsed() < Duration::from_millis(900), "{:?}", started.elapsed());
+}
+
+#[test]
+fn the_launch_limit_ends_only_a_launch_that_stops_advancing() {
+    let mut app = Fixture::new();
+    app.launch_with(&[("BREWERY_DISPATCH_TIMEOUT_SECS", "2".into())]);
+    let source = app.register("alpha", "gguf", "/registered/source.gguf");
+    let transfer = json!({"kind":"transfer","host":"beta","input_ids":[source]});
+
+    fs::write(app.path("slow-staging"), "advance").unwrap();
+    let advancing = app.enqueue(transfer.clone());
+    wait_for(|| (!app.launches().is_empty()).then_some(()));
+    sleep(Duration::from_millis(3500));
+    assert_eq!(app.launches(), [format!("{advancing} transfer beta")]);
+    app.touch(&format!("{advancing}.release"));
+    app.await_job(&advancing, |job| job["state"] == "succeeded");
+
+    fs::write(app.path("slow-staging"), "stalled").unwrap();
+    let stalled = app.enqueue(transfer);
+    // Killed at the limit and launched again, which resumes staging.
+    wait_for(|| {
+        let launches = app.launches();
+        (launches.iter().filter(|line| line.starts_with(&stalled)).count() == 2).then_some(())
+    });
+    app.cancel(&stalled);
 }
 
 #[test]
@@ -1677,4 +1737,110 @@ fn conversion_auto_falls_back_to_serial_on_a_single_source_without_pool() {
     app.await_job(&second, |job| {
         job["progress"] == "worker progress" && job["host"] == "alpha"
     });
+}
+
+#[test]
+fn a_job_with_an_unknown_input_and_an_evaluation_set_is_rejected() {
+    let mut app = Fixture::new();
+    app.launch();
+    app.json(
+        "POST",
+        "/api/jobs",
+        Some(json!({"kind":"evaluate","input_ids":["no-such-model"],
+            "options":{"evaluation_set":"x"}})),
+        400,
+    );
+    app.json("GET", "/api/state", None, 200);
+}
+
+#[test]
+fn a_launch_the_worker_refuses_fails_the_job_after_one_attempt() {
+    let mut app = Fixture::new();
+    app.launch();
+    fs::write(app.path("refuse-start"), "inspect").unwrap();
+    let source = app.register("alpha", "gguf", "/models/refused.gguf");
+    let id = app.enqueue(json!({"kind":"inspect","input_ids":[source],"options":{}}));
+    let failed = app.await_job(&id, |job| job["state"] != "queued" && job["state"] != "running");
+    assert_eq!(failed["state"], "failed", "{failed}");
+    assert!(failed["error"].as_str().unwrap().contains("STRATA inputs"), "{failed}");
+    assert_eq!(app.launches().iter().filter(|line| line.starts_with(&id)).count(), 1);
+}
+
+#[test]
+fn a_launch_that_never_starts_is_relaunched_a_bounded_number_of_times() {
+    let mut app = Fixture::new();
+    app.launch();
+    app.touch("lost-launch");
+    let source = app.register("alpha", "gguf", "/models/lost.gguf");
+    let id = app.enqueue(json!({"kind":"inspect","input_ids":[source],"options":{}}));
+    let failed = app.await_job(&id, |job| job["state"] == "failed");
+    assert_eq!(failed["progress"], "The worker did not start this job", "{failed}");
+    let launches = app.launches().iter().filter(|line| line.starts_with(&id)).count();
+    assert!((2..=21).contains(&launches), "{launches}");
+}
+
+#[test]
+fn an_older_worker_can_hold_a_queued_job_for_longer_than_the_relaunch_limit() {
+    let mut app = Fixture::new();
+    app.launch();
+    app.touch("old-worker");
+    app.touch("lost-launch");
+    let source = app.register("alpha", "gguf", "/models/held.gguf");
+    let id = app.enqueue(json!({"kind":"inspect","input_ids":[source],"options":{}}));
+    let launches = |app: &Fixture| app.launches().iter().filter(|line| line.starts_with(&id)).count();
+    wait_for_timeout(Duration::from_secs(60), || (launches(&app) > 25).then_some(()));
+    app.remove("lost-launch");
+    let done = app.await_job(&id, |job| job["state"] != "running" && job["state"] != "queued");
+    assert_eq!(done["state"], "succeeded", "{done}");
+}
+
+#[test]
+fn a_host_pause_lets_a_running_conversion_finish_its_later_stages() {
+    let mut app = Fixture::new();
+    app.launch();
+    app.touch("conversion-fixture");
+    app.touch("hold");
+    let source = app.register("alpha", "hf", "/models/source");
+    let started = app.json(
+        "POST",
+        "/api/conversions",
+        Some(json!({"host":"alpha","input_ids":[source],"options":{}})),
+        201,
+    );
+    let inspect = started["job_ids"]["inspect"].as_str().unwrap().to_owned();
+    app.await_job(&inspect, |job| job["progress"] == "worker progress");
+    app.json(
+        "POST",
+        "/api/admin/actions",
+        Some(json!({"action":"set_host_policy","worker":"alpha","revision":0,
+            "paused":true,"disabled_jobs":[]})),
+        200,
+    );
+    app.remove("hold");
+    let path = format!("/api/conversions/{}", started["id"].as_str().unwrap());
+    let done = wait_for(|| {
+        let row = app.json("GET", &path, None, 200);
+        (row["state"] != "running").then_some(row)
+    });
+    assert_eq!(done["state"], "succeeded", "{done}");
+}
+
+#[test]
+fn a_job_records_when_it_started_and_finished() {
+    let mut app = Fixture::new();
+    app.launch();
+    app.touch("hold");
+    let source = app.register("alpha", "gguf", "/models/timed.gguf");
+    let id = app.enqueue(json!({"kind":"inspect","input_ids":[source],"options":{}}));
+    let second = app.enqueue(json!({"kind":"plan","input_ids":[source],"options":{}}));
+    let running = app.await_job(&id, |job| job["progress"] == "worker progress");
+    assert!(running["started_at"].as_u64() >= running["created_at"].as_u64(), "{running}");
+    assert!(running["finished_at"].is_null(), "{running}");
+    let cancelled = app.cancel(&second);
+    assert!(cancelled["started_at"].is_null(), "{cancelled}");
+    assert!(cancelled["finished_at"].as_u64().is_some(), "{cancelled}");
+    app.remove("hold");
+    let done = app.await_job(&id, |job| job["state"] == "succeeded");
+    assert_eq!(done["started_at"], running["started_at"]);
+    assert!(done["finished_at"].as_u64() >= done["started_at"].as_u64(), "{done}");
 }

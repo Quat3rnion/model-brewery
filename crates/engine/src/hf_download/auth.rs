@@ -380,6 +380,9 @@ impl Relay {
             let mut get = self
                 .client
                 .get(url.as_str())
+                .config()
+                .timeout_global(Some(range_timeout(len)))
+                .build()
                 .header("Range", range)
                 .header("Accept-Encoding", "identity");
             if !remote {
@@ -473,10 +476,28 @@ impl Relay {
     }
 }
 
+/// The whole request, scaled with the range: a fixed cap cuts every chunk on a
+/// slow link. 32 KiB/s is the slowest rate that still finishes.
+fn range_timeout(len: u64) -> Duration {
+    Duration::from_secs(120 + len / (32 * 1024))
+}
+
 fn url_is_origin(url: &Url) -> bool {
     url.username().is_empty()
         && url.password().is_none()
         && url.query().is_none()
         && url.fragment().is_none()
         && url.path() == "/"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_range_has_time_on_a_one_megabit_link() {
+        // 32 MiB at 1 Mbit/s takes 269 seconds.
+        assert!(range_timeout(32 << 20) > Duration::from_secs(600));
+        assert_eq!(range_timeout(0), Duration::from_secs(120));
+    }
 }

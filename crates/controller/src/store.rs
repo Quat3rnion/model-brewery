@@ -4,21 +4,49 @@ use crate::idempotency::{self, Replay, Submission};
 use crate::scratch::{Revision, RevisionState};
 use brewery_worker::hgn_recipe;
 use brewery_worker::operational::Settings;
-use rusqlite::{Connection, OptionalExtension as _, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension as _, Transaction, TransactionBehavior, params,
+};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     fs::{File, OpenOptions},
     os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _},
+    convert::Infallible,
     path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard},
 };
 
 pub(crate) mod agent;
 mod crosscoder;
 mod findings;
+pub(crate) mod history;
 mod interventions;
 mod registered_evaluation;
 mod sae;
+mod scratch;
+
+/// Raise this when an older release cannot safely use a newer database.
+const SCHEMA_VERSION: i64 = 1;
+
+/// A list leaves out a row that does not decode. An active job like that must
+/// also leave its compute slot, so end it. The body stays as stored.
+fn fail_unreadable_jobs(conn: &Connection) -> Result<()> {
+    let mut statement =
+        conn.prepare("SELECT id, body FROM jobs WHERE state IN ('queued','running')")?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, body) in rows {
+        if let Err(error) = serde_json::from_str::<Job>(&body) {
+            eprintln!("Job {id} is unreadable and was marked failed: {error}");
+            conn.execute("UPDATE jobs SET state='failed' WHERE id=?", [&id])?;
+        }
+    }
+    Ok(())
+}
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -26,6 +54,57 @@ pub struct Store {
     conn: Connection,
     _lock: File,
     scratch: PathBuf,
+}
+
+/// The controller has three error classes. Store-fatal: the database or the
+/// disk failed, and the process exits. Host-degraded: one worker's
+/// configuration or saved policy is unusable, and only that worker is excluded
+/// (see `Admin::hosts_with_policy`). Job-terminal: every other error that
+/// concerns one job fails that job.
+pub(crate) fn store_fatal(error: &(dyn std::error::Error + 'static)) -> bool {
+    error.is::<std::io::Error>()
+        || matches!(
+            error.downcast_ref(),
+            Some(rusqlite::Error::SqliteFailure(..))
+        )
+}
+
+/// The controller's one store. A handler that panics while it holds the lock
+/// must not stop dispatch: SQLite rolls the open transaction back while the
+/// panic unwinds, so the next caller can use the connection.
+pub struct StoreLock {
+    write: Mutex<Store>,
+    // A second, read-only connection. With WAL it reads while a write is in
+    // progress, so state and feed reads do not wait for the writer lock.
+    read: Mutex<Store>,
+}
+
+impl StoreLock {
+    pub fn new(store: Store) -> Result<Self> {
+        let read = store.reader()?;
+        Ok(Self {
+            write: Mutex::new(store),
+            read: Mutex::new(read),
+        })
+    }
+
+    /// The one writer. A check and the write that depends on it must use one
+    /// guard of this lock.
+    pub fn lock(&self) -> std::result::Result<MutexGuard<'_, Store>, Infallible> {
+        Ok(recover(&self.write))
+    }
+
+    /// For reads that do not decide a write.
+    pub fn read(&self) -> MutexGuard<'_, Store> {
+        recover(&self.read)
+    }
+}
+
+fn recover(store: &Mutex<Store>) -> MutexGuard<'_, Store> {
+    store.lock().unwrap_or_else(|poisoned| {
+        store.clear_poison();
+        poisoned.into_inner()
+    })
 }
 
 pub enum PromptDeletion {
@@ -53,6 +132,14 @@ impl Store {
         fs2::FileExt::try_lock_exclusive(&lock)
             .map_err(|e| format!("cannot lock the controller data directory: {e}"))?;
         let mut conn = Connection::open(directory.join("controller.db"))?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version > SCHEMA_VERSION {
+            return Err(format!(
+                "the controller database has schema version {version}, from a newer release; \
+                 this release supports version {SCHEMA_VERSION}"
+            )
+            .into());
+        }
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=FULL;
@@ -74,9 +161,9 @@ impl Store {
              CREATE TABLE IF NOT EXISTS events(
                seq INTEGER PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs(id), body TEXT NOT NULL
              );
-             CREATE INDEX IF NOT EXISTS job_events ON events(job_id, seq);",
+             CREATE INDEX IF NOT EXISTS job_events ON events(job_id, seq);
+             CREATE TABLE IF NOT EXISTS job_settings(job_id TEXT PRIMARY KEY, body TEXT NOT NULL);",
         )?;
-        crate::feed::install(&conn)?;
         idempotency::install(&conn)?;
         interventions::install(&conn)?;
         sae::install(&conn)?;
@@ -112,12 +199,32 @@ impl Store {
              );
              CREATE INDEX IF NOT EXISTS scratch_parent ON scratch_revisions(parent_id, state);",
         )?;
+        history::install(&conn)?;
+        crate::feed::install(&conn)?;
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        fail_unreadable_jobs(&conn)?;
         backfill_model_metadata(&mut conn)?;
         Ok(Self {
             conn,
             _lock: lock,
             scratch: directory.canonicalize()?.join("scratch"),
         })
+    }
+
+    fn reader(&self) -> Result<Self> {
+        Ok(Self {
+            conn: Connection::open_with_flags(
+                self.scratch.with_file_name("controller.db"),
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?,
+            _lock: self._lock.try_clone()?,
+            scratch: self.scratch.clone(),
+        })
+    }
+
+    /// One view of the database for several reads, until the value is dropped.
+    pub fn snapshot(&self) -> rusqlite::Result<Transaction<'_>> {
+        self.conn.unchecked_transaction()
     }
 
     pub fn scratch_root(&self) -> &Path {
@@ -196,22 +303,6 @@ impl Store {
         )
     }
 
-    pub fn scratches(&self) -> Result<Vec<Revision>> {
-        read_list(
-            &self.conn,
-            "SELECT body FROM scratch_revisions WHERE state <> 'discarded' ORDER BY rowid",
-            [],
-        )
-    }
-
-    pub fn scratch_count(&self) -> Result<u32> {
-        Ok(self.conn.query_row(
-            "SELECT count(*) FROM scratch_revisions WHERE state <> 'discarded'",
-            [],
-            |row| row.get(0),
-        )?)
-    }
-
     pub fn has_scratch_children(&self, id: &str) -> Result<bool> {
         Ok(self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM scratch_revisions WHERE parent_id=? AND state <> 'discarded')",
@@ -263,6 +354,16 @@ impl Store {
         }
         idempotency::record(&tx, submission, &row.id)?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Hosts, capabilities and eligibility do not all live in this database, so
+    /// their writers report a change here, after the change is visible.
+    pub(crate) fn record_hosts_changed(&self, host: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO state_feed(kind, entity_id) VALUES ('hosts.changed', ?)",
+            [host],
+        )?;
         Ok(())
     }
 
@@ -446,11 +547,23 @@ impl Store {
         )
     }
 
+    /// Whether the job is the current stage of a conversion that is under way.
+    /// Such a stage is existing work, so a later host pause does not stop it.
+    pub(crate) fn is_conversion_stage(&self, job: &str) -> rusqlite::Result<bool> {
+        self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM conversions
+                 WHERE state IN ('queued','running') AND current_job=?)",
+            [job],
+            |row| row.get(0),
+        )
+    }
+
     pub(crate) fn activation_busy(&self) -> rusqlite::Result<bool> {
         self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM jobs WHERE state IN ('queued','running'))
                  OR EXISTS(SELECT 1 FROM conversions WHERE state IN ('queued','running'))
-                 OR EXISTS(SELECT 1 FROM agent_sessions WHERE json_extract(body,'$.status')='running')",
+                 OR EXISTS(SELECT 1 FROM agent_sessions WHERE json_extract(body,'$.status')='running')
+                 OR EXISTS(SELECT 1 FROM findings WHERE json_extract(body,'$.state')='running')",
             [],
             |row| row.get(0),
         )
@@ -520,7 +633,24 @@ impl Store {
         let pending: Vec<Conversion> = read_list(&self.conn,
             "SELECT c.body FROM conversions c JOIN jobs j ON j.id=c.current_job
              WHERE c.state='running' AND j.state IN ('succeeded','failed','cancelled') ORDER BY c.rowid", [])?;
-        for mut row in pending {
+        for row in pending {
+            let id = row.id.clone();
+            if let Err(error) = self.advance_conversion(row) {
+                if store_fatal(&*error) {
+                    return Err(error);
+                }
+                let mut row: Conversion =
+                    read_one(&self.conn, "SELECT body FROM conversions WHERE id=?", &id)?
+                        .ok_or("conversion disappeared")?;
+                row.finish(State::Failed, Some(error.to_string()));
+                let tx = self.conn.transaction()?;
+                save_conversion(&tx, &row)?;
+                tx.commit()?;
+            }
+        }
+        Ok(())
+    }
+    fn advance_conversion(&mut self, mut row: Conversion) -> Result<()> {
             let job = self
                 .job(row.current_job())?
                 .ok_or("conversion job is missing")?;
@@ -616,7 +746,6 @@ impl Store {
             }
             save_conversion(&tx, &row)?;
             tx.commit()?;
-        }
         Ok(())
     }
     fn next_conversion(
@@ -650,10 +779,13 @@ impl Store {
         }
         let inspect = self.envelope(&row.job_ids["inspect"])?;
         let inputs = inspect.inputs;
-        let inspected = if inputs.len() > 1 && inputs[0].kind == "hf" {
-            self.job_result(&row.job_ids["inspect"])?
-        } else {
+        let inspected = if job.kind == "inspect" {
             None
+        } else {
+            Some(
+                self.job_result(&row.job_ids["inspect"])?
+                    .unwrap_or(Value::Null),
+            )
         };
         Ok((|| {
             if let Some(inspected) = inspected.as_ref() {
@@ -695,13 +827,23 @@ impl Store {
                 .transpose()?
                 .flatten()
                 .unwrap_or(Value::Null);
-            return Ok(
-                conversion::strata_verification(&result, &convert, &row.host).map(|_| None),
-            );
+            let inspected = self
+                .job_result(&row.job_ids["inspect"])?
+                .unwrap_or(Value::Null);
+            return Ok(conversion::same_strata_source(&inspected, result)
+                .and_then(|()| conversion::strata_verification(result, &convert, &row.host))
+                .map(|_| None));
         }
         let inspect = self.envelope(&row.job_ids["inspect"])?;
         let inputs = inspect.inputs;
+        let inspected = self
+            .job_result(&row.job_ids["inspect"])?
+            .unwrap_or(Value::Null);
         Ok((|| {
+            if job.kind != "inspect" {
+                conversion::same_strata_source(&inspected, result)?;
+                conversion::same_strata_writer(&inspected, result)?;
+            }
             let (stage, artifact) = match job.kind.as_str() {
                 "inspect" => {
                     conversion::preflight(&result, "inspect")?;
@@ -745,7 +887,7 @@ impl Store {
                 "{:x}",
                 Sha256::digest(serde_json::to_vec(plan).map_err(|_| "invalid native HGN plan")?)
             );
-            let policy = &inspect.options["layer_recipe"];
+            let policy = inspect.options.get("layer_recipe").unwrap_or(&Value::Null);
             let inputs = result["inputs"]
                 .as_array()
                 .ok_or("missing native HGN input receipts")?;
@@ -1134,10 +1276,6 @@ impl Store {
     pub fn job(&self, id: &str) -> Result<Option<Job>> {
         read_one(&self.conn, "SELECT body FROM jobs WHERE id = ?", id)
     }
-    pub fn jobs(&self) -> Result<Vec<Job>> {
-        read_list(&self.conn, "SELECT body FROM jobs ORDER BY seq", [])
-    }
-
     pub(crate) fn record_import(
         &self,
         job: &Job,
@@ -1145,12 +1283,15 @@ impl Store {
         result: &Value,
     ) -> Result<()> {
         let tx = self.submission_transaction()?;
+        // An import is complete as soon as the store accepts it.
+        let mut body = serde_json::to_value(job)?;
+        body["finished_at"] = json!(job.created_at);
         tx.execute(
             "INSERT INTO jobs(id,state,body,envelope,result) VALUES (?,?,?,?,?)",
             params![
                 job.id,
                 job.state.key(),
-                encode(job)?,
+                encode(&body)?,
                 encode(envelope)?,
                 encode(result)?
             ],
@@ -1218,6 +1359,32 @@ impl Store {
         )?);
         Ok(Some(data))
     }
+    /// Keep the settings that a job was allocated with, or none.
+    pub(crate) fn save_job_settings(
+        &self,
+        id: &str,
+        settings: Option<&brewery_worker::worker_settings::Settings>,
+    ) -> Result<()> {
+        match settings {
+            Some(settings) => self.conn.execute(
+                "INSERT INTO job_settings(job_id,body) VALUES(?,?)
+                 ON CONFLICT(job_id) DO UPDATE SET body=excluded.body",
+                params![id, encode(settings)?],
+            )?,
+            None => self
+                .conn
+                .execute("DELETE FROM job_settings WHERE job_id=?", [id])?,
+        };
+        Ok(())
+    }
+
+    pub(crate) fn job_settings(
+        &self,
+        id: &str,
+    ) -> Result<Option<brewery_worker::worker_settings::Settings>> {
+        read_one(&self.conn, "SELECT body FROM job_settings WHERE job_id = ?", id)
+    }
+
     pub fn envelope(&self, id: &str) -> Result<Envelope> {
         Ok(
             read_one(&self.conn, "SELECT envelope FROM jobs WHERE id = ?", id)?
@@ -1271,6 +1438,17 @@ impl Store {
         }
         Ok(Some(job))
     }
+    /// Write one progress sample for each job in one transaction, so that many
+    /// running jobs cost one fsync.
+    pub fn sample_all(&self, samples: crate::dispatch::Batch) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for (id, (progress, detail)) in samples {
+            self.sample_progress(&id, progress.as_deref(), detail)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn sample_progress(
         &self,
         id: &str,
@@ -1309,7 +1487,17 @@ impl Store {
         )?;
         Ok(())
     }
-    pub fn update(&mut self, job: &mut Job, mut result: Option<Value>) -> Result<()> {
+    pub fn update(&mut self, job: &mut Job, result: Option<Value>) -> Result<()> {
+        self.update_prepared(job, result, None)
+    }
+
+    /// `update` with the file work of a scratch job already done.
+    pub(crate) fn update_prepared(
+        &mut self,
+        job: &mut Job,
+        mut result: Option<Value>,
+        prepared: Option<crate::scratch::Prepared>,
+    ) -> Result<()> {
         // One transaction: no reader can see a terminal success without its immutable result.
         if job.state == State::Succeeded
             && matches!(job.kind.as_str(), brewery_worker::qwen4_direction::SCREEN | brewery_worker::behavior_direction::JOB)
@@ -1341,12 +1529,28 @@ impl Store {
         }
         let mut scratch = None;
         let mut scratch_guard = None;
-        let mut heretic_output = None;
+        let heretic_output = brewery_worker::heretic::job(&job.kind)
+            .then(|| {
+                let result = result.as_ref().unwrap_or(&Value::Null);
+                crate::scratch::heretic::run_directory(self, job, result)
+            })
+            .flatten();
         if job.scratch_job && job.state == State::Succeeded {
+            use crate::scratch::Work;
+            let (mut locate, mut heretic, mut gguf, mut broken) = (None, None, None, None);
+            match prepared {
+                Some(Ok(Work::Locate(built))) => locate = Some(built),
+                Some(Ok(Work::Heretic(built))) => heretic = Some(built),
+                Some(Ok(Work::Gguf(file))) => gguf = Some(file),
+                Some(Err(error)) => broken = Some(error),
+                None => {}
+            }
             let verified = if job.cancel_requested {
                 job.state = State::Cancelled;
                 job.progress = "Scratch job cancelled".into();
                 Err("cancelled".into())
+            } else if let Some(error) = broken {
+                Err(error)
             } else if job.kind == brewery_worker::hgn_edit::JOB {
                 crate::scratch::hgn_edit::finish(self, job, result.as_ref().unwrap_or(&Value::Null))
                     .map(Some)
@@ -1361,23 +1565,34 @@ impl Store {
                 crate::scratch::indexed::finish(self, job, result.as_ref().unwrap_or(&Value::Null))
                     .map(Some)
             } else if job.kind == brewery_worker::locate_edit::JOB {
-                crate::scratch::locate::finish(self, job, result.as_ref().unwrap_or(&Value::Null))
-                    .map(|(revision, safe_result, guard)| {
+                crate::scratch::locate::finish(
+                    self,
+                    job,
+                    result.as_ref().unwrap_or(&Value::Null),
+                    locate,
+                )
+                .map(|(revision, safe_result, guard)| {
                         scratch_guard = Some(guard);
                         Some((revision, safe_result))
                     })
             } else if brewery_worker::heretic::job(&job.kind) {
-                crate::scratch::heretic::finish(self, job, result.as_ref().unwrap_or(&Value::Null))
-                    .map(|(revision, safe_result, guard)| {
+                crate::scratch::heretic::finish(
+                    self,
+                    job,
+                    result.as_ref().unwrap_or(&Value::Null),
+                    heretic,
+                )
+                .map(|(revision, safe_result, guard)| {
                         scratch_guard = Some(guard);
-                        heretic_output = result
-                            .as_ref()
-                            .and_then(|r| r["run_directory"].as_str())
-                            .map(str::to_owned);
                         Some((revision, safe_result))
                     })
             } else {
-                crate::scratch::jobs::finish(self, job, result.as_ref().unwrap_or(&Value::Null))
+                crate::scratch::jobs::finish(
+                    self,
+                    job,
+                    result.as_ref().unwrap_or(&Value::Null),
+                    gguf,
+                )
             };
             match verified {
                 Ok(Some((revision, safe_result))) => {
@@ -1585,10 +1800,18 @@ impl Store {
             }
         } else if job.kind == "weight_apply" && job.state == State::Succeeded {
             let envelope = self.envelope(&job.id)?;
+            let proposal = job
+                .options
+                .get("proposal_job_id")
+                .and_then(Value::as_str)
+                .map(|id| self.job_result(id))
+                .transpose()?
+                .flatten();
             match crate::weights::verified_artifact(
                 job,
                 &envelope,
                 result.as_ref().unwrap_or(&Value::Null),
+                proposal.as_ref(),
             ) {
                 Ok(model) if !job.cancel_requested => {
                     result.as_mut().expect("validated receipt")["library_model_id"] =
@@ -1754,6 +1977,68 @@ mod runtime_evidence_tests {
     use super::*;
 
     #[test]
+    fn a_panic_under_the_store_lock_does_not_poison_the_store() {
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let store = super::StoreLock::new(Store::open(dir.path()).unwrap()).unwrap();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = store.lock().unwrap();
+            panic!("handler bug");
+        }));
+        assert!(store.lock().unwrap().models().unwrap().is_empty());
+        assert!(!store.write.is_poisoned());
+    }
+    #[test]
+    fn a_running_finding_replay_keeps_the_controller_busy() {
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        assert!(!store.activation_busy().unwrap());
+        store
+            .conn
+            .execute(
+                "INSERT INTO findings(id,body) VALUES ('f','{\"state\":\"running\"}')",
+                [],
+            )
+            .unwrap();
+        assert!(store.activation_busy().unwrap());
+    }
+    #[test]
+    fn a_row_that_does_not_decode_does_not_fail_the_list() {
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store
+            .conn
+            .execute_batch(
+                "INSERT INTO models(id,body) VALUES
+                     ('bad','{\"format\":\"from-a-later-release\"}'),
+                     ('good','{\"id\":\"good\",\"name\":\"g\",\"host\":\"a\",\"path\":\"/g\",\"kind\":\"gguf\"}');
+                 INSERT INTO jobs(id,state,body,envelope) VALUES
+                     ('j','running','{\"host\":\"a\",\"kind\":\"inspect\"}','{}');",
+            )
+            .unwrap();
+        assert_eq!(store.models().unwrap().len(), 1);
+        drop(store);
+        // A job that cannot be read must not keep its compute slot.
+        let store = Store::open(dir.path()).unwrap();
+        let state: String = store
+            .conn
+            .query_row("SELECT state FROM jobs WHERE id='j'", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(state, "failed");
+        store.conn.execute_batch("PRAGMA user_version=999").unwrap();
+        drop(store);
+        let error = Store::open(dir.path()).err().expect("newer database").to_string();
+        assert!(error.contains("newer release"), "{error}");
+    }
+    #[test]
     fn indexed_gguf_runtime_evidence_requires_exact_output_identity() {
         let dir = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
@@ -1839,6 +2124,16 @@ fn request_cancel(job: &mut Job) -> bool {
 
 fn update_job(tx: &Transaction<'_>, job: &mut Job, result: Option<Value>) -> Result<()> {
     job.updated_at = now();
+    let previous: Option<String> = tx
+        .query_row("SELECT state FROM jobs WHERE id=?", [&job.id], |row| row.get(0))
+        .optional()?;
+    // Record a time only when this write makes the transition.
+    if previous.as_deref() == Some(State::Queued.key()) && job.state == State::Running {
+        job.started_at = Some(job.updated_at);
+    }
+    if job.state.terminal() {
+        job.finished_at = Some(job.updated_at);
+    }
     let count = tx.execute(
         "UPDATE jobs SET state=?, body=?, result=? WHERE id=? AND state IN ('queued', 'running')",
         params![
@@ -1878,5 +2173,13 @@ fn read_list<T: DeserializeOwned>(
 ) -> Result<Vec<T>> {
     let mut statement = conn.prepare(sql)?;
     let rows = statement.query_map(args, |row| row.get::<_, String>(0))?;
-    rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+    let mut list = Vec::new();
+    for row in rows {
+        // One row that does not decode must not hide all the others.
+        match serde_json::from_str(&row?) {
+            Ok(item) => list.push(item),
+            Err(error) => eprintln!("Skipped an unreadable stored row: {error}"),
+        }
+    }
+    Ok(list)
 }

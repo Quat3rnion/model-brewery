@@ -1,46 +1,28 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import JobProgress from './JobProgress.svelte';
   import { brewery } from '../lib/store.svelte';
-  import { errorText } from '../lib/api';
-  import { formatTime, hostName, isCancelling, isTerminal, kindTitle, modelLabel, newestFirst, shortHash } from '../lib/format';
+  import { formatTime, hostName, isCancelling, isTerminal, kindTitle, entryLabel, newestFirst, shortHash } from '../lib/format';
+  import { JobHistory } from '../lib/job-history.svelte';
   import JobState from './JobState.svelte';
   import CancelButton from './CancelButton.svelte';
   import JobResult from './results/JobResult.svelte';
-  import type { JobDetail } from '../lib/types';
+  import LoadError from './LoadError.svelte';
+  import { JobReader } from '../lib/job-reader.svelte';
 
   let { kinds, title, limit = 5 }: { kinds: string[]; title: string; limit?: number } = $props();
 
-  const jobs = $derived(newestFirst((brewery.state?.jobs ?? []).filter((j) => kinds.includes(j.kind))).slice(0, limit));
+  // The newest jobs of a kind can be older than the snapshot.
+  const history = new JobHistory(() => kinds.map((kind) => ({ kind })), {
+    limit: untrack(() => limit), skip: (_, known) => known.filter((j) => kinds.includes(j.kind)).length >= limit,
+  });
+  const jobs = $derived(newestFirst(history.jobs.filter((j) => kinds.includes(j.kind))).slice(0, limit));
   const hosts = $derived(brewery.state?.hosts ?? []);
   const models = $derived(brewery.state?.models ?? []);
   const uid = $props.id();
 
   let open = $state<string | null>(null);
-  let detail = $state<JobDetail | null>(null);
-  let loadError = $state<string | null>(null);
-
-  const openJob = $derived(jobs.find((j) => j.id === open));
-  $effect(() => {
-    const j = openJob;
-    if (!j) {
-      detail = null;
-      return;
-    }
-    if (!isTerminal(j.state)) {
-      detail = null;
-      return;
-    }
-    const id = j.id;
-    loadError = null;
-    brewery
-      .loadJob(id)
-      .then((d) => {
-        if (open === id) detail = d;
-      })
-      .catch((e) => {
-        if (open === id) loadError = errorText(e);
-      });
-  });
+  const reader = new JobReader(() => jobs.find((j) => j.id === open && isTerminal(j.state)));
 
   function where(host: string | undefined, requested: string | undefined) {
     const name = hostName(hosts, host);
@@ -50,8 +32,9 @@
 
 <section class="panel" aria-labelledby="{uid}-h">
   <header><h2 id="{uid}-h">{title}</h2><a class="xs" href="#/queue">All jobs</a></header>
+  {#if history.error}<LoadError text="Older jobs could not be read: {history.error}" retry={history.more} />{/if}
   {#if jobs.length === 0}
-    <p class="empty">None yet.</p>
+    {#if !history.error}<p class="empty">{history.busy ? 'Reading older jobs…' : 'None yet.'}</p>{/if}
   {:else}
     <ul class="list">
       {#each jobs as job (job.id)}
@@ -65,7 +48,7 @@
                 <span class="xs muted">on {where(job.host, job.requested_host)}</span>
               </div>
               <p class="xs muted break">
-                {job.input_ids.map((id) => modelLabel(models.find((m) => m.id === id))).join(' · ') || 'No inputs'}{#if job.created_at} · {formatTime(job.created_at)}{/if}
+                {job.input_ids.map((id) => entryLabel(models.find((m) => m.id === id), brewery.jobs)).join(' · ') || 'No inputs'}{#if job.created_at}{' · '}{formatTime(job.created_at)}{/if}
               </p>
               {#if job.state === 'running' || isCancelling(job)}<JobProgress {job} label="Progress of job {job.id}" />{/if}
               {#if job.error}<p class="xs err break" id={problemId}>{job.error}</p>{/if}
@@ -86,8 +69,8 @@
           </div>
           {#if open === job.id}
             <div class="result" id="{uid}-r-{job.id}">
-              {#if loadError}<p class="note bad" role="alert">{loadError}</p>
-              {:else if detail && detail.id === job.id}<JobResult job={detail} />
+              {#if reader.finished}<JobResult job={reader.finished} />
+              {:else if reader.error}<LoadError text="The result could not be loaded: {reader.error}" retry={reader.retry} />
               {:else}<p class="xs muted">Loading result…</p>{/if}
             </div>
           {/if}

@@ -21,14 +21,13 @@
   import LayerMap from '../components/profiles/LayerMap.svelte';
   import TensorList from '../components/profiles/TensorList.svelte';
   import Badge from '../components/Badge.svelte';
+  import LoadError from '../components/LoadError.svelte';
   import GgufEditor from '../components/profiles/GgufEditor.svelte';
-  import { focusAfterRemoval } from '../lib/focus';
+  import { focusAfterRemoval, openAt } from '../lib/focus';
   import { hashParam, route } from '../lib/route.svelte';
   import { unsavedChanges } from '../lib/unsaved-changes.svelte';
 
-  $effect(() => {
-    void profileStore.load();
-  });
+  $effect(() => { void profileStore.load(); });
   const cat = $derived(profileStore.catalog);
   const format = $derived(hashParam(route.hash, 'format') === 'gguf' ? 'gguf' : 'hgn');
   function setFormat(event: MouseEvent, next: 'hgn' | 'gguf') {
@@ -50,12 +49,18 @@
   let savedRev = $state<SavedProfile | null>(null);
   let opener = $state<HTMLButtonElement>();
   let saveBarHeight = $state(0);
+  let editorHeading: HTMLElement | undefined = $state();
+  const RECENT = 5;
+  let showOlder = $state(false);
 
   const startOverrides = $derived(from.kind === 'saved' ? from.p.overrides : {});
   const dirty = $derived(editing && format === 'hgn' && (JSON.stringify(overrides) !== JSON.stringify(startOverrides)
     || name.trim() !== (from.kind === 'saved' ? from.p.name : '')));
   const guard = unsavedChanges(() => dirty);
   $effect(() => { if (format !== 'hgn') editing = false; });
+  const unchanged = $derived(from.kind === 'saved' && !dirty);
+  /** The editor opens below the profile list. Bring it to the operator. */
+  const openEditor = () => { editing = true; void openAt(() => editorHeading); };
   const stats = $derived(cat ? layerSummary(cat, base, overrides) : new Map());
   const size = $derived(cat ? predictSize(cat, base, overrides) : null);
   const built = $derived(cat ? buildProfileBody(cat, base, name, overrides) : { body: null, problems: ['No catalog.'] });
@@ -69,9 +74,9 @@
     name = '';
     overrides = {};
     selectedLayers = [];
-    editing = true;
     savedRev = null;
     saveError = null;
+    openEditor();
   }
   function edit(p: SavedProfile, button: HTMLButtonElement) {
     if (saving || !guard.confirm()) return;
@@ -81,9 +86,9 @@
     name = p.name;
     overrides = { ...p.overrides };
     selectedLayers = [];
-    editing = true;
     savedRev = null;
     saveError = null;
+    openEditor();
   }
   function reset() {
     overrides = { ...startOverrides };
@@ -126,7 +131,7 @@
 <div class="stack">
   <div class="head">
     <h1 tabindex="-1">Conversion profiles</h1>
-    <div class="fmt" role="radiogroup" aria-label="Output format">
+    <div class="segmented" role="radiogroup" aria-label="Output format">
       <label class:on={format === 'hgn'}><input type="radio" name="profile-format" checked={format === 'hgn'} onclick={(event) => setFormat(event, 'hgn')} /> HGN (v2 / HT43)</label>
       <label class:on={format === 'gguf'}><input type="radio" name="profile-format" checked={format === 'gguf'} onclick={(event) => setFormat(event, 'gguf')} /> GGUF (llama.cpp)</label>
     </div>
@@ -141,16 +146,17 @@
   </div>
 
   {#if format === 'gguf'}
-    {#if profileStore.status === 'loading' || profileStore.status === 'idle'}<p class="muted">Loading…</p>
-    {:else if profileStore.gguf}<GgufEditor catalog={profileStore.gguf} />
+    {#if profileStore.ggufSavedError}<LoadError text="Saved GGUF profiles could not be loaded: {profileStore.ggufSavedError}" retry={() => profileStore.load(true)} />{/if}
+    {#if profileStore.gguf}<GgufEditor catalog={profileStore.gguf} />
+    {:else if profileStore.ggufStatus === 'loading' || profileStore.ggufStatus === 'idle'}<p class="muted">Loading…</p>
     {:else if profileStore.ggufStatus === 'unavailable'}<p class="note warn">This controller does not provide GGUF output profiles.</p>
-    {:else}<div class="note bad" role="alert"><p>The GGUF catalog could not be loaded.</p><button type="button" class="btn small" onclick={() => profileStore.load(true)}>Retry</button></div>{/if}
-  {:else if profileStore.status === 'loading' && !cat}
+    {:else}<LoadError text="The GGUF catalog could not be loaded: {profileStore.ggufError}" retry={() => profileStore.load(true)} />{/if}
+  {:else if (profileStore.status === 'loading' || profileStore.status === 'idle') && !cat}
     <p class="muted">Loading catalog…</p>
   {:else if profileStore.status === 'unavailable'}
     <p class="note warn">This controller does not provide conversion profiles.</p>
   {:else if profileStore.status === 'error'}
-    <div class="note bad" role="alert"><p>The catalog could not be loaded: {profileStore.error}</p><button type="button" class="btn small" onclick={() => profileStore.load(true)}>Retry</button></div>
+    <LoadError text="The catalog could not be loaded: {profileStore.error}" retry={() => profileStore.load(true)} />
   {:else if cat}
     <section class="panel" aria-labelledby="pl-h">
       <header>
@@ -173,7 +179,7 @@
               <caption class="sr-only">Saved profile revisions, newest first</caption>
               <thead><tr><th scope="col">Name</th><th scope="col">Revision</th><th scope="col">Base</th><th scope="col" class="r">Changed tensors</th><th scope="col" class="r">Size change</th><th scope="col">Saved</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
               <tbody>
-                {#each profileStore.saved as p (p.revision)}
+                {#each showOlder ? profileStore.saved : profileStore.saved.slice(0, RECENT) as p (p.revision)}
                   <tr class:cur={savedRev?.revision === p.revision}>
                     <th scope="row">{p.name}{#if !p.compatible}<div><Badge tone="warn" label="Other catalog" /></div>{/if}</th>
                     <td class="mono xs" data-label="Revision" title={p.revision}>{shortRev(p.revision)}</td>
@@ -192,6 +198,9 @@
               </tbody>
             </table>
           </div>
+          {#if profileStore.saved.length > RECENT}
+            <div><button type="button" class="btn small ghost" aria-expanded={showOlder} onclick={() => (showOlder = !showOlder)}>{showOlder ? 'Show fewer' : `Show ${profileStore.saved.length - RECENT} older`}</button></div>
+          {/if}
         {:else}
           <p class="xs muted">No saved profiles yet. Start from a built-in profile.</p>
         {/if}
@@ -201,7 +210,7 @@
     {#if editing}
       <section class="panel profile-editor" aria-labelledby="ed-h" style:--save-bar-height="{saveBarHeight}px">
         <header>
-          <h2 id="ed-h">{from.kind === 'saved' ? `Editing ${from.p.name}` : `New profile from ${BASE_LABEL[base]}`}</h2>
+          <h2 id="ed-h" tabindex="-1" bind:this={editorHeading}>{from.kind === 'saved' ? `Editing ${from.p.name}` : `New profile from ${BASE_LABEL[base]}`}</h2>
           <button type="button" class="btn small ghost" onclick={close} disabled={saving}>Close editor</button>
         </header>
         <div class="body stack">
@@ -287,7 +296,8 @@
           </div>
           <div class="save-bar" bind:offsetHeight={saveBarHeight}>
             {#if !name.trim()}<a href="#pf-name" onclick={(event) => { event.preventDefault(); document.getElementById('pf-name')?.focus(); }}>Enter a profile name</a>{/if}
-            <button type="button" class="btn primary" disabled={!built.body || saving || (!dirty && from.kind === 'saved')} onclick={save}>{saving ? 'Saving…' : 'Save revision'}</button>
+            {#if unchanged}<span class="xs muted" id="pf-unchanged">No changes from this revision.</span>{/if}
+            <button type="button" class="btn primary" disabled={!built.body || saving || unchanged} aria-describedby={unchanged ? 'pf-unchanged' : undefined} onclick={save}>{saving ? 'Saving…' : 'Save revision'}</button>
           </div>
         </div>
       </section>
@@ -296,41 +306,9 @@
 </div>
 
 <style>
-  .fmt {
-    display: inline-flex;
+  .head .segmented {
     align-self: flex-start;
-    padding: 2px;
     margin: 4px 0;
-    border: 1px solid var(--line);
-    border-radius: var(--r-md);
-    background: var(--surface);
-  }
-  .fmt label {
-    position: relative;
-    display: inline-flex;
-    align-items: center;
-    min-height: 32px;
-    padding: 0 12px;
-    border-radius: var(--r-sm);
-    font-size: var(--fs-sm);
-    color: var(--text-2);
-    cursor: pointer;
-  }
-  .fmt label.on {
-    background: var(--accent);
-    color: var(--accent-text);
-    font-weight: 600;
-  }
-  .fmt input {
-    position: absolute;
-    inset: 0;
-    opacity: 0;
-    margin: 0;
-    cursor: pointer;
-  }
-  .fmt label:has(input:focus-visible) {
-    outline: 2px solid var(--focus);
-    outline-offset: 1px;
   }
   .head {
     display: flex;

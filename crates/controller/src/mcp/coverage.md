@@ -5,6 +5,7 @@
 | `getOpenApi` | Excluded: HTTP contract discovery; MCP uses `tools/list`. |
 | `getInterpBenchmark` | `interp_benchmark` |
 | `getState` | `get_state` |
+| `getStateCapabilities` | `get_state` |
 | `listEvaluationSets` | `list_evaluation_sets` |
 | `registerEvaluationSet` | Excluded: Operator registers reviewed evaluation sets. |
 | `listFindings` | `list_findings` |
@@ -51,6 +52,7 @@
 | `discardScratch` | `discard_scratch` |
 | `requestScratchPublish` | `request_publish` |
 | `approveScratch` | Excluded: Operator approves publication. |
+| `discardScratchFiles` | Excluded: Operator removes files of published lineage. |
 | `createPrompt` | `create_prompt` |
 | `updatePrompt` | `update_prompt` |
 | `deletePrompt` | `delete_prompt` |
@@ -79,9 +81,11 @@
 | `createSae` | `create_sae` |
 | `createSaeVersion` | `create_sae_version` |
 | `getSaeVersion` | `get_sae_version` |
+| `removeSaeWeights` | Excluded: The operator removes stored weights. |
 | `exportSaeWeights` | `export_sae_weights` |
 | `importCrosscoder` | `import_crosscoder` |
 | `getCrosscoderDiff` | `crosscoder_diff` |
+| `removeCrosscoder` | Excluded: The operator removes stored weights. |
 | `exportCrosscoderWeights` | `export_crosscoder_weights` |
 | `cancelJob` | `cancel_job` |
 | `getSettings` | Excluded: Operator worker settings. |
@@ -102,6 +106,7 @@
 | `confirmModelDirectory` | Excluded: Operator confirms directory grants. |
 | `getAdminState` | Excluded: Infrastructure administration. |
 | `applyAdminAction` | Excluded: Infrastructure administration. |
+| `prepareWeights` | Excluded: No MCP tools for weight preparation. |
 | `listSshIdentities` | Excluded: SSH credential management. |
 | `probeSshHostKey` | Excluded: Operator verifies SSH host keys. |
 | `listSshHosts` | Excluded: SSH host administration. |
@@ -116,7 +121,9 @@
 | `saveProfile` | `save_profile` |
 | `checkConversionEligibility` | `check_conversion_eligibility` |
 | `createConversion` | `create_conversion` |
-| `listConversions` | `list_conversions` |
+| `listConversions` | Excluded: bounded list for the workbench; `list_conversions` reads the whole history. |
+| `listConversionHistory` | `list_conversions` |
+| `listJobs` | `list_jobs` |
 | `getConversion` | `get_conversion` |
 | `cancelConversion` | `cancel_conversion` |
 | `getReleaseActivation` | `get_release_activation` |

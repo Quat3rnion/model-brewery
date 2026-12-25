@@ -105,6 +105,7 @@ export function estimateTraceBytes(e: EstimateInput): { bytes: number; payload: 
 
 export interface PatchForm {
   source: string;
+  /** Counted from 1, as in the prompt list. The controller counts from 0. */
   prompt: number;
   layer: string;
   role: TraceRole;
@@ -161,10 +162,10 @@ export function buildTraceJob(f: TraceForm): { job: NewJob | null; blockers: str
     const pos = parseIndexList(p.positions, MAX_POSITION);
     if (!pos.ok) out.push(`${n}: positions: ${pos.error}.`);
     else if (pos.value.length > 64) out.push(`${n}: use at most 64 positions.`);
-    if (!Number.isInteger(p.prompt) || p.prompt < 0 || p.prompt > 3) out.push(`${n}: the source prompt must be 0 to 3.`);
+    if (!Number.isInteger(p.prompt) || p.prompt < 1 || p.prompt > MAX_PROMPTS) out.push(`${n}: the source prompt must be 1 to ${MAX_PROMPTS}.`);
     return {
       source_job_id: p.source,
-      source_prompt: p.prompt,
+      source_prompt: p.prompt - 1,
       layer: layer.ok ? layer.value[0] : 0,
       role: p.role,
       positions: pos.ok ? pos.value : [],
@@ -236,6 +237,39 @@ export interface TraceSummary {
   manifest_sha256: string;
 }
 
+const isRec = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+const isNumbers = (v: unknown): v is number[] => Array.isArray(v) && v.every((n) => typeof n === 'number');
+const UNKNOWN_TRACE = 'The controller sent trace data in an unknown format.';
+
+export function parseTraceSummary(raw: unknown): TraceSummary {
+  const spec = isRec(raw) ? raw.spec : null;
+  if (!isRec(raw) || !isRec(spec) || !isNumbers(spec.layers) || !isNumbers(spec.positions) || typeof spec.top_k !== 'number'
+    || !Array.isArray(spec.roles) || !spec.roles.every((r) => typeof r === 'string') || !Array.isArray(raw.tokens)
+    || typeof raw.prompt !== 'number' || typeof raw.model_id !== 'string' || typeof raw.manifest_sha256 !== 'string') throw new Error(UNKNOWN_TRACE);
+  return { ...raw, tokens: raw.tokens.filter((t) => isRec(t) && typeof t.position === 'number') } as unknown as TraceSummary;
+}
+
+export function parseTraceTensor(raw: unknown): TraceTensor {
+  if (!isRec(raw) || !Array.isArray(raw.rows)
+    || !raw.rows.every((r) => isRec(r) && typeof r.position === 'number' && typeof r.data_base64 === 'string')) throw new Error(UNKNOWN_TRACE);
+  return raw as unknown as TraceTensor;
+}
+
+/** Rows of a logit lens or model logits slice. */
+export function parseLogitRows<T extends { position: number; top: TopLogit[] }>(raw: unknown, layered: boolean): T[] {
+  if (!isRec(raw) || !Array.isArray(raw.rows) || !raw.rows.every((r) => isRec(r) && typeof r.position === 'number'
+    && (!layered || typeof r.layer === 'number') && Array.isArray(r.top)
+    && r.top.every((t) => isRec(t) && typeof t.token_id === 'number' && typeof t.logit === 'number'))) throw new Error(UNKNOWN_TRACE);
+  return raw.rows as T[];
+}
+
+export interface FeatureRow { position: number; top: { feature: number; activation: number }[] }
+export function parseFeatureRows(raw: unknown): FeatureRow[] {
+  if (!isRec(raw) || !Array.isArray(raw.rows) || !raw.rows.every((r) => isRec(r) && Array.isArray(r.top)
+    && r.top.every((t) => isRec(t) && typeof t.feature === 'number' && typeof t.activation === 'number'))) throw new Error(UNKNOWN_TRACE);
+  return raw.rows as FeatureRow[];
+}
+
 export function decodeF32(b64: string): Float32Array {
   const bin = atob(b64);
   const bytes = new Uint8Array(bin.length - (bin.length % 4));
@@ -251,6 +285,9 @@ function l2(v: Float32Array): number {
   for (const x of v) s += x * x;
   return Math.sqrt(s);
 }
+
+/** Above this many cells a heat map is drawn on a canvas, not with one element per cell. */
+export const CELL_LIMIT = 4_096;
 
 export interface Matrix {
   rows: number[];
@@ -315,7 +352,7 @@ export function lensGrid(rows: { layer: number; position: number; top: TopLogit[
 
 // ---- Scratch revisions ----
 
-export type CheckStatus = { status: 'passed' } | { status: 'failed' | 'not_run' | 'reported'; reason: string };
+export type CheckStatus = { status: 'passed' | 'measured' } | { status: 'failed' | 'not_run' | 'reported'; reason: string };
 export interface HgnStoredChecks {
   seed: number;
   tensors: Record<string, {
@@ -349,6 +386,10 @@ export interface CheckBundle {
   hgn_stored?: HgnStoredChecks;
   program_correctness?: CheckStatus;
   program_cases?: number;
+  /** Operator limits that decided smoke and behavior. */
+  thresholds?: unknown;
+  registered_marker?: unknown;
+  measured_report?: unknown;
   offline_report?: unknown;
   measured_job_id?: string;
   acknowledged_at_ms: number | null;
@@ -384,6 +425,8 @@ export interface ScratchRevision {
   };
   delta: { changed_tensors: number; changed_bytes: number; delta_bytes: number; delta_sha256: string; [extra: string]: unknown };
   check_bundle?: CheckBundle;
+  /** The operator removed the files of this published revision. The record stays. */
+  files_discarded_at_ms?: number;
   gguf?: { sha256: string; revision_sha256: string; converter_version: string; bytes: number; job_id: string };
 }
 
@@ -393,6 +436,11 @@ export const SCRATCH_STATE: Record<string, { label: string; tone: Tone }> = {
   approved: { label: 'Approved', tone: 'ok' },
   discarded: { label: 'Discarded', tone: 'muted' },
 };
+
+export function scratchState(r: ScratchRevision): { label: string; tone: Tone } {
+  if (r.files_discarded_at_ms !== undefined) return { label: r.library_model_id ? 'Published, files removed' : 'Files removed', tone: 'muted' };
+  return SCRATCH_STATE[r.state] ?? { label: r.state, tone: 'muted' };
+}
 
 export interface LineageNode {
   rev: ScratchRevision;
@@ -418,6 +466,17 @@ export function lineage(list: readonly ScratchRevision[]): { source: string; nod
   return sources.map((source) => ({ source, nodes: build(source, 1, new Set()) }));
 }
 
+/** Consecutive revisions with one child each, and the branches after the last one. */
+export interface LineageRun { nodes: LineageNode[]; branches: LineageRun[] }
+/** A tree that needs an indent only where a revision has two or more children. */
+export function lineageRuns(nodes: readonly LineageNode[]): LineageRun[] {
+  return nodes.map((first) => {
+    const run = [first];
+    while (run[run.length - 1].children.length === 1) run.push(run[run.length - 1].children[0]);
+    return { nodes: run, branches: lineageRuns(run[run.length - 1].children) };
+  });
+}
+
 export function flatten(nodes: LineageNode[]): LineageNode[] {
   return nodes.flatMap((n) => [n, ...flatten(n.children)]);
 }
@@ -429,10 +488,17 @@ const CHECK_NAMES: [keyof Pick<CheckBundle, 'integrity' | 'smoke' | 'behavior' |
 ];
 const CHECK_STATUS: Record<string, { label: string; tone: Tone }> = {
   passed: { label: 'Passed', tone: 'ok' },
+  // A report exists and no operator limit judges it. This is not a pass.
+  measured: { label: 'Measured', tone: 'muted' },
   failed: { label: 'Failed', tone: 'bad' },
   not_run: { label: 'Not run', tone: 'muted' },
   reported: { label: 'Reported', tone: 'info' },
 };
+
+function judged(b: CheckBundle, check: 'smoke' | 'behavior'): boolean {
+  const limits = (b.thresholds as Record<string, unknown> | null | undefined)?.[check];
+  return Array.isArray(limits) && limits.length > 0;
+}
 
 export function checkRows(b: CheckBundle | undefined | null, nativeHgn = !!b?.hgn_stored) {
   if (!b) return [];
@@ -440,7 +506,9 @@ export function checkRows(b: CheckBundle | undefined | null, nativeHgn = !!b?.hg
     ? [...CHECK_NAMES, ['program_correctness', 'Program correctness'] as const]
     : CHECK_NAMES;
   return names.map(([k, name]) => {
-    const c = (b[k] ?? {}) as { status?: string; reason?: string };
+    const c = { ...b[k] } as { status?: string; reason?: string };
+    // Older bundles say `passed` when a report only arrived. A limit decides a pass.
+    if ((k === 'smoke' || k === 'behavior') && c.status === 'passed' && !judged(b, k)) c.status = 'measured';
     const s = CHECK_STATUS[c.status ?? ''] ?? { label: c.status ?? 'Unknown', tone: 'warn' as Tone };
     const label = nativeHgn && k === 'integrity' ? 'Decoded-store audit'
       : k === 'smoke' && nativeHgn ? 'CPU forward'

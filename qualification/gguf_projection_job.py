@@ -11,11 +11,13 @@ import time
 
 from rocmfpx_smoke import fixture, sha
 
+from acceptance_common import require
+
 CONTRAST = "f42e2aac3d2c0faad8d0f0e5e2a2c2a5c8580bb1f51ece3e6a30b26eac3c24b6"
 
 
 def exercise(args):
-    assert sha(args.cache / f"{CONTRAST}.json") == CONTRAST
+    require(sha(args.cache / f"{CONTRAST}.json") == CONTRAST)
     with TemporaryDirectory(prefix="gguf-projection-") as temp:
         root = Path(temp)
         source = root / "source"
@@ -50,7 +52,7 @@ def exercise(args):
             cli = subprocess.run([args.bins / "brewery-dispatch", action, "local", job], env=env,
                                  input=json.dumps(payload) if payload is not None else "",
                                  capture_output=True, text=True, timeout=15)
-            assert cli.returncode == 0, (action, cli.stdout, cli.stderr)
+            require(cli.returncode == 0, (action, cli.stdout, cli.stderr))
             return json.loads(cli.stdout)
 
         def run(job, kind, options, prompt=None):
@@ -63,7 +65,7 @@ def exercise(args):
                 while status["state"] in ("running", "queued") and time.monotonic() < deadline:
                     time.sleep(0.25)
                     status = call("status", job)
-                assert status["state"] == "succeeded", status
+                require(status["state"] == "succeeded", status)
             finally:
                 if status["state"] in ("running", "queued"):
                     call("cancel", job)
@@ -72,17 +74,17 @@ def exercise(args):
         fit = run("last-k", "behavior_direction", {
             "behavior": "response_length", "model_sha256": digest, "layers": [0], "last_k": 3,
         })
-        assert fit["model_sha256"] == digest and fit["last_k"] == 3
+        require(fit["model_sha256"] == digest and fit["last_k"] == 3)
         direction = fit["fit"]["layers"][0]["unit_vector"]
-        assert abs(sum(v * v for v in direction) - 1) < 1e-6
+        require(abs(sum(v * v for v in direction) - 1) < 1e-6)
         options = {"layers": [0], "roles": ["l_out"], "positions": [0], "top_k": 0,
                    "retain_jobs": 4, "byte_cap": 32768, "expected_model_sha256": digest}
         stock = run("stock", "trace", options, "a")
         projection = {"direction_id": "last-k", "source_layer": 0, "layer": 0,
                       "positions": [0], "last_k": 3, "alpha": 2}
         edited = run("overshoot", "trace", dict(options, gguf_projection=dict(projection, vector=direction)), "a")
-        assert edited["gguf_projection"] == dict(projection, rank=1)
-        assert stock["lanternfish_commit"] != edited["lanternfish_commit"]
+        require(edited["gguf_projection"] == dict(projection, rank=1))
+        require(stock["lanternfish_commit"] != edited["lanternfish_commit"])
 
         def values(job):
             row = call("trace-read", job, {"view": "tensor", "prompt": 0, "layer": 0, "role": "l_out",
@@ -90,7 +92,7 @@ def exercise(args):
             return struct.unpack("<256f", base64.b64decode(row["data_base64"]))
 
         before, after = [sum(a * b for a, b in zip(values(job), direction)) for job in ("stock", "overshoot")]
-        assert abs(before) > 1e-5 and abs(before + after) < 1e-7, (before, after)
+        require(abs(before) > 1e-5 and abs(before + after) < 1e-7, (before, after))
         return {"model_sha256": digest, "fit_last_k": fit["last_k"], "before": before, "after": after,
                 "projection": edited["gguf_projection"], "lanternfish_commit": edited["lanternfish_commit"]}
 

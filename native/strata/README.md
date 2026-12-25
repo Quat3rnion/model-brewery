@@ -18,13 +18,31 @@ encoder is used.
 published pack: `Frame:/arboretum/qwen4-balanced-requal-t7bdc3384/writer.py`,
 SHA-256 `618d4973a0e5497bfe82fd4205af0430df52f5290a3bd2dfbd43cfafc78771f6`.
 It is the direct-I/O hardened requalification writer of the same prototype
-lineage developed at `/arboretum/qwen4-balanced-writer`. The vendored copy
-adds two read-only subcommands for the conversion workflow, `plan` and
-`check`; `fixture` and `write` are unchanged. `direct_hash.py` (next to
-`writer.py` and inside `evidence/native-ple/`) and
-`evidence/native-ple/ple_direct.py` are the production verification stack at
-their pinned hashes `a34a4055adf6ba7677c7e4ca68148e67e073ba71f24a03dc914fc74d09d0dcaa`
-and `e3b8eab58e9f5bf1e12644761718dfa1387cb230f7113691dbc3d8e6f37c7536`;
+lineage developed at `/arboretum/qwen4-balanced-writer`. The vendored copy is
+not that file. These parts differ:
+
+- the added read-only subcommands `plan` and `check`;
+- `write`: the opt-in source manifest (`read_source_manifest`, `Safetensors`,
+  `verify_ple`, `provenance`), the output probe (`probe_output`), the
+  publication record message and the SIGTERM handler;
+- `prepare`: a geometry parameter for the miniature test and the section 0
+  size check.
+
+The vendored hashes are:
+
+- `writer.py`: `f154a280fc9ba16f82879999146ca006ef48716575639ac01ea155aa89717c08`
+- `direct_hash.py`: `a34a4055adf6ba7677c7e4ca68148e67e073ba71f24a03dc914fc74d09d0dcaa`
+
+The engine holds the same two files from its build and refuses a configured
+writer that differs.
+
+`direct_hash.py` (next to `writer.py` and inside `evidence/native-ple/`) is
+the production file, SHA-256
+`a34a4055adf6ba7677c7e4ca68148e67e073ba71f24a03dc914fc74d09d0dcaa`.
+`evidence/native-ple/ple_direct.py`, SHA-256
+`e3b8eab58e9f5bf1e12644761718dfa1387cb230f7113691dbc3d8e6f37c7536`, was
+changed with the manifest mode (the `--spec-fd` option) and pinned again, so it
+is not the production verifier.
 `evidence/native-ple/ple.py` and `native-spec.json` are the unchanged
 `t_69a880f1` snapshot. `layout/` holds the exact pinned Balanced metadata
 ranges from `strata-engine/Qwen4-35B-A3B-Strata` at
@@ -35,7 +53,8 @@ The production receipt for the published Balanced pack is
 `Frame:/arboretum/qwen4-balanced-requal-t7bdc3384/PRODUCTION.md`:
 `Qwen4-35B-A3B-Balanced-derived.strata`, 22,636,199,936 bytes, SHA-256
 `b88db27a6cf32561d47610f9dd87ac88ef3ff6aac804eafaaeb92d85cd09a9ab`. The
-`plan` subcommand predicts exactly that size from the pinned layout.
+`plan` subcommand predicts that size from the pinned layout. `write` refuses a
+manifest that does not fill section 0 of the template, so the size is exact.
 
 ## Inputs and output
 
@@ -57,11 +76,15 @@ The writer only uses local files. It does not fetch data.
   Stock Hub companions, engineering and fixture receipts are not accepted.
   The receipt must carry the `publication` record (device, inode, bytes,
   mtime) of the companion as published; the writer re-checks it against the
-  held file and rejects any replacement. Companion and receipt use the
+  held file and rejects any replacement. Btrfs can give a subvolume another
+  device number after a reboot; publish the receipt again in that case. Companion and receipt use the
   canonical production names `Qwen4-35B-A3B-owned-PLE-Q4.gguf` and
   `ple-receipt.json`.
-- Host: little-endian Linux with procfs and O_DIRECT-capable storage for the
-  PLE trio; the verifier reads it with guarded direct I/O. The production
+- Host: little-endian Linux with procfs. The PLE trio, all 33 shards and the
+  output are read with guarded direct I/O. Each of these files must belong to
+  the user that runs the writer, on a file system with `O_DIRECT` and FIEMAP,
+  with no compressed, encrypted, inline, delayed-allocation or unwritten
+  extents. `write` probes the output directory with one page before any work. The production
   route pinned Python 3.14.10, NumPy 2.5.5 and `zstandard` 0.25.0 for byte
   reproducibility. Allow at least 22.64 GB free on the output filesystem. No
   GPU is needed.
@@ -166,14 +189,14 @@ source provenance beyond the pins, or Section 2 semantics.
 cd native/strata
 export TMPDIR="$PWD" PYTHONDONTWRITEBYTECODE=1
 python3 -m unittest -v test_writer
-BREWERY_ENGINE=/abs/path/to/brewery-engine python3 -B test_brewery.py
+BREWERY_ENGINE=/abs/path/to/brewery-engine python3 -B -m unittest -v test_brewery
 ```
 
 `test_brewery.py` feeds writer-planned metadata to the engine's structural
-verifier as a 22.64 GB logical sparse file (under 1 MB allocated), checks all
-section and whole-file hashes against a pinned digest, and rejects a tampered
-manifest. It skips unless `BREWERY_ENGINE` names a `brewery-engine` built from
-a branch that contains the STRATA structural reader.
+verifier as a 22.64 GB logical sparse file (under 1 MB allocated), checks the
+section and whole-file hashes against the file it built, and rejects a tampered
+manifest. `unittest` reports it as skipped unless `BREWERY_ENGINE` names a
+`brewery-engine`.
 
 ## Boundary with Brewery
 

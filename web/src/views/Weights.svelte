@@ -14,14 +14,14 @@
   import FieldError from '../components/FieldError.svelte';
   import Blockers from '../components/Blockers.svelte';
   import { brewery } from '../lib/store.svelte';
-  import { errorText } from '../lib/api';
   import { acceptedJobSummary, Submitter } from '../lib/submit.svelte';
   import { PlainAttempt } from '../lib/submission-key';
   import { hashParam, route } from '../lib/route.svelte';
   import { fieldError, visibleBlockers, type Blocker } from '../lib/blockers';
   import { WEIGHT_SOURCES, isSafeSource, formatTime, hostName, isActive, isTerminal, kindTitle, modelLabel, newestFirst, shortHash } from '../lib/format';
   import { canInspectVisually, weightAccess, weightCapability, weightFormat } from '../lib/weight-access';
-  import { addDraftEdits, editKey, type DraftEdit } from '../lib/weight-draft';
+  import { addDraftEdits, editKey, requestedEdit, restoreDraftEdits, type DraftEdit } from '../lib/weight-draft';
+  import { DraftHistory } from '../lib/weight-history.svelte';
   import { captureResultFocus, focusAfterRemoval } from '../lib/focus';
   import { unsavedChanges } from '../lib/unsaved-changes.svelte';
   import {
@@ -51,11 +51,21 @@
     type EditRow,
     type Op,
   } from '../lib/weights';
-  import type { JobDetail, JobSummary, Model } from '../lib/types';
+  import { keyed } from '../lib/keyed.svelte';
+  import { JobHistory } from '../lib/job-history.svelte';
+  import OlderJobs from '../components/OlderJobs.svelte';
+  import { JobReader } from '../lib/job-reader.svelte';
+  import LoadError from '../components/LoadError.svelte';
+  import type { JobSummary, Model } from '../lib/types';
+  import { api } from '../lib/api';
+  import type { WorkerLane } from '../lib/contract.gen';
+  import { openAt } from '../lib/focus';
+  import WeightFix from '../components/worker/WeightFix.svelte';
+  import WeightPreparation from '../components/worker/WeightPreparation.svelte';
+  import { isPreparable, lanesOf, needsRecord, preparation, settingsLink, weightLane } from '../lib/worker-settings';
 
   const models = $derived(brewery.state?.models ?? []);
   const hosts = $derived(brewery.state?.hosts ?? []);
-  const jobs = $derived(brewery.state?.jobs ?? []);
   const visualReadAttempts = new PlainAttempt();
   const visualReads = new SvelteMap<string, JobSummary>();
   const visualRestarts = new SvelteMap<string, Set<string>>();
@@ -68,6 +78,11 @@
     if (id) params.set('source', id);
     route.replaceQuery(params.size ? `#/weights?${params}` : '#/weights');
   }
+
+  // Saved reads, proposals and applies of this source, also those that are older than the snapshot.
+  const jobHistory = new JobHistory(() => sourceId
+    ? ['weight_inspect', 'weight_apply', ...PROPOSAL_KINDS].map((kind) => ({ kind, input_id: sourceId })) : [], { all: true });
+  const jobs = $derived(jobHistory.jobs);
 
   const source = $derived(models.find((m) => m.id === sourceId && WEIGHT_SOURCES.includes(m.kind)));
   const sourceHost = $derived(source ? hosts.find((h) => h.id === source.host) : undefined);
@@ -98,6 +113,25 @@
     return c.allowed ? [] : [sentence(c.reason ?? `${capLabels[kind]} is not enabled on this worker.`)];
   }
 
+  // ---- Record of a large source. The worker cannot read its weights without one. ----
+  let lane = $state.raw<WorkerLane>();
+  async function readLane() {
+    const host = source?.host;
+    if (!host) return;
+    try {
+      const next = weightLane(lanesOf(await api.adminState(), host));
+      if (source?.host === host) lane = next;
+    } catch { /* The link to the settings stays. That page shows the error. */ }
+  }
+  keyed(() => source && isPreparable(source) ? source.host : '', (host) => {
+    lane = undefined;
+    if (host) void readLane();
+  });
+  const record = $derived(source && lane && needsRecord(source) ? preparation(lane, source, brewery.jobs) : null);
+  // Some installations read a source with another proof. Then a record is not needed.
+  const readsWork = $derived(jobs.some((j) => j.kind === 'weight_inspect' && j.state === 'succeeded' && j.input_ids[0] === sourceId));
+  const showRecord = $derived(!!record && !(record.state === 'none' && readsWork));
+
   // ---- Mode. ----
   let mode = $state<'manual' | 'auto'>('manual');
   let autoEntry = $state<'visual' | 'text'>('visual');
@@ -112,6 +146,13 @@
   let rows = $state<EditRow[]>([blankRow()]);
   const pending = new SvelteMap<string, DraftEdit>();
   const draft = $derived([...pending.values()]);
+  const history = new DraftHistory(pending);
+  let undoNote = $state.raw({ text: '', revision: -1 });
+  const undone = $derived(undoNote.revision === history.revision ? undoNote.text : '');
+  function undo() {
+    const label = history.undo();
+    if (label) undoNote = { text: `Undone: ${label}. The proposal has ${pending.size} ${pending.size === 1 ? 'edit' : 'edits'}.`, revision: history.revision };
+  }
   let touched = $state<Record<string, boolean>>({});
   let textError = $state<string | null>(null);
   const manual = $derived(checkEdits(rows));
@@ -151,7 +192,8 @@
   }
   function stageText() {
     if (!manual.edits || gate('weight_propose').length) return;
-    textError = addDraftEdits(pending, manual.edits);
+    const { edits } = manual;
+    history.record('add text edits', () => { textError = addDraftEdits(pending, edits); });
     if (textError) return;
     rows = [blankRow()];
     touched = {};
@@ -170,7 +212,7 @@
   ]);
   const proposeRequest = $derived.by(() => {
     if (!source) return null;
-    const request = proposeJob(source.id, source.host, draft);
+    const request = proposeJob(source.id, source.host, draft.map(requestedEdit));
     if (draftPin) request.options = { ...request.options, source_sha256: draftPin, ...(draftPacked ? { packed: true } : {}) };
     return request;
   });
@@ -180,6 +222,9 @@
     const submitted = draft;
     const job = await proposeSub.submit(proposeRequest, event);
     if (job && !proposeSub.replayed && visit.canPresent()) {
+      sent = { id: job.id, edits: submitted };
+      restored = '';
+      history.clear();
       for (const edit of submitted) {
         const key = editKey(edit);
         if (pending.get(key) === edit) pending.delete(key);
@@ -187,6 +232,19 @@
       openReview(job.id);
     }
   }
+  // The edits stay here until the proposal job ends well. A failed job gives them back.
+  let sent = $state.raw<{ id: string; edits: DraftEdit[] } | null>(null);
+  let restored = $state('');
+  keyed(() => (sent && jobs.find((j) => j.id === sent?.id)?.state) ?? '', (state) => {
+    if (!sent || !isTerminal(state)) return;
+    const { edits } = sent;
+    sent = null;
+    if (state === 'succeeded') return;
+    const n = restoreDraftEdits(pending, edits);
+    // Earlier steps do not have the restored edits. Undo would remove them.
+    history.clear();
+    restored = `The proposal job did not succeed. ${n} of ${edits.length} ${edits.length === 1 ? 'edit is' : 'edits are'} back in this draft.`;
+  });
   function openReview(id: string) {
     const visit = route.capture();
     reviewId = id;
@@ -210,16 +268,8 @@
     await inspectSub.submit(inspectRequest, event);
   }
   const lastInspect = $derived(newestFirst(jobsFor(jobs, sourceId, new Set(['weight_inspect'])))[0]);
-  let inspectDetail = $state<JobDetail | null>(null);
-  $effect(() => {
-    const j = lastInspect;
-    inspectDetail = null;
-    if (!j || j.state !== 'succeeded') return;
-    const id = j.id;
-    brewery.loadJob(id).then((d) => {
-      if (lastInspect?.id === id) inspectDetail = d;
-    }, () => {});
-  });
+  const inspectReader = new JobReader(() => lastInspect?.state === 'succeeded' ? lastInspect : null);
+  const inspectDetail = $derived(inspectReader.finished);
   const inspected = $derived(inspectDetail ? readInspect(inspectDetail.result, 'value') : null);
   function useInspected() {
     if (!inspected) return;
@@ -268,12 +318,21 @@
 
   // ---- Review and apply. ----
   let reviewId = $state<string | null>(null);
+  const PROPOSAL_PAGE = 20;
+  let proposalLimit = $state(PROPOSAL_PAGE);
+  const allProposals = $derived(newestFirst(jobsFor(jobs, sourceId, PROPOSAL_KINDS)));
   const proposals = $derived.by(() => {
-    const ordered = newestFirst(jobsFor(jobs, sourceId, PROPOSAL_KINDS));
-    const selected = ordered.findIndex(job => job.id === reviewId);
+    const selected = allProposals.findIndex(job => job.id === reviewId);
     // Polls must not close an open review just because newer proposals arrived.
-    return selected >= 20 ? [...ordered.slice(0, 19), ordered[selected]] : ordered.slice(0, 20);
+    return selected >= proposalLimit ? [...allProposals.slice(0, proposalLimit - 1), allProposals[selected]] : allProposals.slice(0, proposalLimit);
   });
+  function showOlderProposals() {
+    const shown = new Set(proposals.map(job => job.id));
+    void focusAfterRemoval(() => { proposalLimit += PROPOSAL_PAGE; }, () => {
+      const next = proposals.find(job => !shown.has(job.id));
+      return next && document.getElementById(`w-proposal-${next.id}`);
+    });
+  }
   const reviewed = $derived(proposals.find((j) => j.id === reviewId) ?? null);
   let applyPanel: HTMLElement | undefined = $state();
   let reviewHeading: HTMLHeadingElement | undefined = $state();
@@ -282,31 +341,10 @@
       void focusAfterRemoval(() => {}, () => reviewHeading);
     }
   });
-  let detail = $state<JobDetail | null>(null);
-  let detailError = $state<string | null>(null);
-  $effect(() => {
-    // State refreshes replace summary objects. Keep the same proposal and
-    // its Apply result mounted while the selected terminal job is unchanged.
-    const j = reviewed;
-    if (j && isTerminal(j.state) && untrack(() => detail?.id === j.id && detail.state === j.state)) return;
-    detail = null;
-    detailError = null;
-    if (!j || !isTerminal(j.state)) return;
-    const id = j.id;
-    let current = true;
-    brewery.loadJob(id).then(
-      (d) => {
-        if (current && reviewId === id && d.id === id && d.state === j.state) {
-          detailError = null;
-          detail = d;
-        }
-      },
-      (e) => {
-        if (current && reviewId === id) detailError = errorText(e);
-      },
-    );
-    return () => { current = false; };
-  });
+  // Keyed on the job ID and state: the proposal and its Apply result stay
+  // mounted while polls replace the job summaries.
+  const reviewReader = new JobReader(() => reviewed);
+  const detail = $derived(reviewReader.finished);
   const proposal = $derived(detail ? readProposal(detail.result) : null);
   const tuneRegress = $derived(detail ? (readTuneReport(detail.result)?.held_out.regression ?? false) : false);
   const acceptedApplies = new SvelteMap<string, JobSummary>();
@@ -336,6 +374,7 @@
     if (reviewed.state !== 'succeeded') out.push('The proposal job has not succeeded.');
     else if (!proposal) out.push('The proposal cannot be read.');
     if (activeApply) out.push('An apply job for this proposal is already running.');
+    if (jobHistory.busy || jobHistory.error || jobHistory.hasMore) out.push(jobHistory.busy ? 'Reading the older apply jobs of this source.' : 'Read the older jobs of this source first. One of them can be an apply of this proposal.');
     if (doneApply) out.push('This proposal is already applied.');
     if (!confirmed) out.push('Confirm that you reviewed the values.');
     return out;
@@ -359,16 +398,8 @@
       if (!jobs.some(job => job.id === accepted.id)) void brewery.loadJob(accepted.id).catch(() => {});
     }
   }
-  let appliedDetail = $state<JobDetail | null>(null);
-  $effect(() => {
-    const j = doneApply;
-    appliedDetail = null;
-    if (!j) return;
-    const id = j.id;
-    brewery.loadJob(id).then((d) => {
-      if (doneApply?.id === id) appliedDetail = d;
-    }, () => {});
-  });
+  const appliedReader = new JobReader(() => doneApply);
+  const appliedDetail = $derived(appliedReader.finished);
   const applied = $derived(appliedDetail ? readApplied(appliedDetail.result) : null);
   const appliedModel = $derived(applied?.library_model_id ? models.find((m) => m.id === applied.library_model_id) : undefined);
 
@@ -380,6 +411,8 @@
     bulkText = '';
     bulkError = null;
     textError = null;
+    sent = null;
+    restored = '';
     autoEntry = 'visual';
     mode = 'manual';
     inspectTensor = '';
@@ -389,6 +422,8 @@
     tuneMax = '';
     tuneTouched = {};
     reviewId = null;
+    proposalLimit = PROPOSAL_PAGE;
+    history.clear();
   });
 </script>
 
@@ -430,6 +465,14 @@
         {#if caps.weight_inspect.allowed && formatAllowed}
           <p class="xs muted">Visual reads: {#if visual.allowed}enabled{:else}<a href={visual.fixAnchor}>{sentence(visual.reason!)}</a>{/if}</p>
         {/if}
+        {#if source && lane && showRecord}
+          <div class="record">
+            <h3>Preparation for weight reading</h3>
+            {#key source.id}<WeightPreparation model={source} {lane} reload={readLane} />{/key}
+            {#if record?.state === 'ready'}<div><button type="button" class="btn small" onclick={() => openAt(() => document.getElementById('w-make-h'))}>Go to the tensor list</button></div>{/if}
+          </div>
+        {/if}
+        {#if isPreparable(source)}<a class="small" href={settingsLink(source.host, 'weight-reading', source.id)}>Weight reading settings</a>{/if}
         <a class="small" href="#/settings/infrastructure?host={encodeURIComponent(source.host)}&section=policy">Settings for {hostName(hosts, source.host)}</a>
       {/if}
     </div>
@@ -437,15 +480,20 @@
 
   <section class="panel" aria-labelledby="w-make-h">
     <header>
-      <h2 id="w-make-h">Choose and change weights</h2>
-      {#if access?.allowed}<div class="fmt" role="radiogroup" aria-label="Editing mode">
-        <label class:on={mode === 'manual'}><input type="radio" name="w-mode" bind:group={mode} value="manual" disabled={!caps.weight_propose.allowed} /> Manual</label>
-        <label class:on={mode === 'auto'}><input type="radio" name="w-mode" bind:group={mode} value="auto" disabled={!caps.weight_tune.allowed} /> Automatic</label>
+      <h2 id="w-make-h" tabindex="-1">Choose and change weights</h2>
+      {#if access?.allowed}<div class="segmented" role="radiogroup" aria-label="Editing mode">
+        <label class:on={mode === 'manual'}><input type="radio" name="w-mode" bind:group={mode} value="manual" disabled={!caps.weight_propose.allowed} aria-describedby={caps.weight_propose.allowed || mode === 'manual' ? undefined : 'w-manual-why'} /> Manual</label>
+        <label class:on={mode === 'auto'}><input type="radio" name="w-mode" bind:group={mode} value="auto" disabled={!caps.weight_tune.allowed} aria-describedby={caps.weight_tune.allowed || mode === 'auto' ? undefined : 'w-auto-why'} /> Automatic</label>
       </div>{/if}
     </header>
 
     <div class="body stack">
       {#if source && (access?.allowed || canVisual)}
+        {#if access?.allowed}
+          {#each [['manual', 'Manual', caps.weight_propose], ['auto', 'Automatic', caps.weight_tune]] as const as [id, label, cap] (id)}
+            {#if !cap.allowed && mode !== id}<p class="xs muted" id="w-{id}-why">{label} editing is off: <a href={cap.fixAnchor}>{sentence(cap.reason ?? `${label} editing is not enabled on this worker.`)}</a></p>{/if}
+          {/each}
+        {/if}
         {#if !canChange}<p class="note warn small">Read-only: {sentence((mode === 'manual' ? caps.weight_propose.reason : caps.weight_tune.reason) ?? 'Select an available editing mode.')}</p>{/if}
         {#if source.kind === 'gguf' && !canVisual && caps.weight_inspect.allowed && !(showText && mode === 'manual')}
           {@render valueLookup(false)}
@@ -477,7 +525,7 @@
         {/if}
         {#if showVisual}
         {#key source.id}
-        <VisualEditor
+        <VisualEditor stateJobs={jobs}
           {source}
           {canVisual}
           {canChange}
@@ -487,6 +535,8 @@
           tuneReason={caps.weight_tune.reason}
           bind:mode
           {pending}
+          {history}
+          onundo={undo}
           readAttempts={visualReadAttempts}
           acceptedReads={visualReads}
           restarts={visualRestarts}
@@ -593,26 +643,37 @@
           <section class="stack draft" aria-labelledby="w-draft-h">
             <div class="row between">
               <h3 id="w-draft-h" tabindex="-1">Proposal <span class="muted num">({draft.length} of {MAX_EDITS} edits)</span></h3>
-              {#if draft.length}
-                <button type="button" class="btn ghost small" disabled={proposeSub.busy} onclick={() => {
-                  void focusAfterRemoval(() => pending.clear(), () => document.getElementById('w-draft-h'));
-                }}>Discard all</button>
-              {/if}
+              <div class="row">
+                {#if history.last}
+                  <button id="w-undo" type="button" class="btn small" disabled={proposeSub.busy} aria-label="Undo: {history.last}" title="Undo: {history.last}"
+                    onclick={() => focusAfterRemoval(undo, () => document.getElementById('w-draft-h'))}>Undo</button>
+                {/if}
+                {#if draft.length}
+                  <button type="button" class="btn ghost small" disabled={proposeSub.busy} onclick={() => {
+                    void focusAfterRemoval(() => history.record('discard all', () => pending.clear()), () => document.getElementById('w-undo') ?? document.getElementById('w-draft-h'));
+                  }}>Discard all</button>
+                {/if}
+              </div>
             </div>
+            <p class="xs muted undone" role="status">{undone}</p>
+            {#if restored && draft.length}<p class="note warn small" role="status">{restored}</p>{/if}
             {#if draft.length}
-              <div class="table-wrap">
+              <!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard users must be able to scroll this table.) -->
+              <div class="table-wrap edits-box" role="region" aria-label="Proposal edits, scroll area" tabindex="0">
                 <table class="data stackable">
                   <caption class="sr-only">Edits in this proposal</caption>
                   <thead><tr><th scope="col">Tensor</th><th scope="col">Coordinate</th><th scope="col">Stored</th><th scope="col">Edit</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
                   <tbody>
-                    {#each draft as edit (editKey(edit))}
+                    {#each draft as edit, i (editKey(edit))}
                       <tr>
                         <td class="mono xs break" data-label="Tensor">{edit.tensor}</td>
                         <td class="mono num" data-label="Coordinate">{coord(edit.index)}</td>
                         <td class="mono num" data-label="Stored">{edit.observed ? exact(edit.observed.before) : 'Not read'}</td>
-                        <td class="mono num" data-label="Edit">{edit.op === 'set' ? 'Set to' : 'Add'} {exact(edit.value)}</td>
-                        <td><button type="button" class="btn ghost small" disabled={proposeSub.busy} aria-label="Remove edit for {edit.tensor} at {coord(edit.index)}" onclick={() => {
-                          void focusAfterRemoval(() => { pending.delete(editKey(edit)); }, () => document.getElementById('w-draft-h'));
+                        <td class="mono num" data-label="Edit">{edit.op === 'set' ? 'Set to' : 'Add'} {exact(edit.requested ?? edit.value)}{#if edit.requested !== undefined}<span class="xs muted stored">Stored as {exact(edit.value)}</span>{/if}</td>
+                        <td><button id="w-remove-{editKey(edit)}" type="button" class="btn ghost small" disabled={proposeSub.busy} aria-label="Remove edit for {edit.tensor} at {coord(edit.index)}" onclick={() => {
+                          const next = draft[i + 1] ?? draft[i - 1];
+                          void focusAfterRemoval(() => history.record('remove one edit', () => { pending.delete(editKey(edit)); }),
+                            () => document.getElementById(next ? `w-remove-${editKey(next)}` : 'w-draft-h'));
                         }}>Remove</button></td>
                       </tr>
                     {/each}
@@ -639,18 +700,18 @@
   </section>
 
   <section class="panel" aria-labelledby="w-rev-h">
-    <header><h2 bind:this={reviewHeading} id="w-rev-h" tabindex="-1">Review and apply</h2>{#if proposals.length}<span class="xs muted">{proposals.length} {proposals.length === 1 ? 'proposal' : 'proposals'} for this source</span>{/if}</header>
+    <header><h2 bind:this={reviewHeading} id="w-rev-h" tabindex="-1">Review and apply</h2>{#if proposals.length}<span class="xs muted num">{proposals.length < allProposals.length ? `${proposals.length} of ${allProposals.length}` : allProposals.length} {allProposals.length === 1 ? 'proposal' : 'proposals'} for this source</span>{/if}</header>
     {#if !source}
       <p class="empty">Select a source to see its proposals.</p>
     {:else if proposals.length === 0}
-      <p class="empty">No proposals for this source yet. Create one above.</p>
+      {#if !jobHistory.error}<p class="empty">{jobHistory.busy ? 'Reading older proposals…' : 'No proposals for this source yet. Create one above.'}</p>{/if}
     {:else}
       <div class="review">
         <fieldset class="plist">
           <legend class="sr-only">Proposal to review</legend>
           {#each proposals as p (p.id)}
             <label class="pitem" class:on={reviewId === p.id}>
-              <input type="radio" name="w-review" value={p.id} bind:group={reviewId} />
+              <input id="w-proposal-{p.id}" type="radio" name="w-review" value={p.id} bind:group={reviewId} />
               <span class="pmain">
                 <span class="row"><JobState job={p} /><span class="pname">{p.kind === 'weight_tune' ? 'Automatic' : 'Manual'}</span></span>
                 <span class="xs muted mono truncate">{p.id}</span>
@@ -659,6 +720,7 @@
               </span>
             </label>
           {/each}
+          {#if proposals.length < allProposals.length}<button type="button" class="btn small ghost" onclick={showOlderProposals}>Show older</button>{/if}
         </fieldset>
 
         <div class="detail stack" aria-live="polite">
@@ -678,10 +740,10 @@
               <p class="xs muted">The proposal shows here when the job finishes. You can leave this page; the controller keeps the job.</p>
             {:else if reviewed.state !== 'succeeded'}
               <p class="note bad" role="alert">{reviewed.error ?? 'The job did not succeed. Nothing can be applied.'}</p>
-            {:else if detailError}
-              <p class="note bad" role="alert">{detailError}</p>
+              <WeightFix job={reviewed} />
             {:else if !detail}
-              <p class="xs muted">Loading proposal…</p>
+              {#if reviewReader.error}<LoadError text="The proposal could not be loaded: {reviewReader.error}" retry={reviewReader.retry} />
+              {:else}<p class="xs muted">Loading proposal…</p>{/if}
             {:else}
               <WeightReport job={detail} />
               <p class="xs muted">Effects on quantized blocks are not measured here. If you quantize the new file, neighbouring weights in the same block can change too.</p>
@@ -701,6 +763,7 @@
                       <JobState job={a} /><a class="xs mono" href="#/jobs/{encodeURIComponent(a.id)}">{a.id}</a>
                       {#if a.error}<span class="xs err break">{a.error}</span>{/if}
                     </div>
+                    <WeightFix job={a} />
                     {#if a.state === 'running'}<JobProgress job={a} label="Progress of apply {a.id}" />{/if}
                 {/each}
                 {#if !doneApply}
@@ -720,6 +783,7 @@
         </div>
       </div>
     {/if}
+    {#if source}<div class="older"><OlderJobs history={jobHistory} what="jobs of this source" next={() => reviewHeading} /></div>{/if}
   </section>
 </div>
 
@@ -746,7 +810,8 @@
             <a class="xs" href="#/jobs/{encodeURIComponent(lastInspect.id)}">Latest inspect</a>
             {#if lastInspect.created_at}<span class="xs muted">{formatTime(lastInspect.created_at)}</span>{/if}
           </div>
-          {#if lastInspect.error}<p class="xs err break">{lastInspect.error}</p>{/if}
+          {#if lastInspect.error}<p class="xs err break">{lastInspect.error}</p><WeightFix job={lastInspect} />{/if}
+          {#if inspectReader.error && !inspectDetail}<LoadError text="The value could not be loaded: {inspectReader.error}" retry={inspectReader.retry} />{/if}
           {#if inspectDetail}
             <WeightReport job={inspectDetail} />
             {#if canAddEdit && inspected}<button type="button" class="btn small" onclick={useInspected} disabled={rows.length >= MAX_EDITS}>Add as edit row</button>{/if}
@@ -780,6 +845,17 @@
     margin: 0;
     min-width: 0;
   }
+  .record {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s-2);
+    padding: var(--s-3);
+    border: 1px solid var(--line-soft);
+    border-radius: var(--r-tile);
+  }
+  .stored {
+    display: block;
+  }
   .kv .format {
     padding-block: var(--s-1);
   }
@@ -797,40 +873,8 @@
     align-items: flex-start;
     gap: var(--s-1);
   }
-  .fmt {
-    display: inline-flex;
-    padding: 2px;
-    border: 1px solid var(--line);
-    border-radius: var(--r-md);
-    background: var(--surface);
-  }
-  .fmt label {
-    position: relative;
-    display: inline-flex;
-    align-items: center;
-    min-height: 28px;
-    padding: 0 10px;
-    border-radius: var(--r-sm);
-    font-size: var(--fs-sm);
-    color: var(--text-2);
-    cursor: pointer;
-    white-space: nowrap;
-  }
-  .fmt label.on {
-    background: var(--accent);
-    color: var(--accent-text);
-    font-weight: 600;
-  }
-  .fmt input {
-    position: absolute;
-    inset: 0;
-    opacity: 0;
-    margin: 0;
-    cursor: pointer;
-  }
-  .fmt label:has(input:focus-visible) {
-    outline: 2px solid var(--focus);
-    outline-offset: 1px;
+  header .segmented {
+    flex: none;
   }
   .sub {
     margin: 0;
@@ -892,6 +936,15 @@
   .draft {
     border-top: 1px solid var(--line-soft);
     padding-top: var(--s-3);
+  }
+  .edits-box {
+    max-height: 420px;
+    overflow: auto;
+    border: 1px solid var(--line-soft);
+    border-radius: var(--r-tile);
+  }
+  .undone:empty {
+    display: none;
   }
   .pad {
     padding-top: var(--s-3);
@@ -978,6 +1031,9 @@
     gap: var(--s-3);
     padding-top: var(--s-3);
     border-top: 1px solid var(--line-soft);
+  }
+  .older {
+    padding-inline: var(--s-4);
   }
   .confirm {
     display: flex;

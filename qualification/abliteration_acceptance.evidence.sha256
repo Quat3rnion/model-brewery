@@ -1,0 +1,4 @@
+# SHA-256 of the evidence reports that abliteration_acceptance.md relies on.
+# Paths are relative to the scratch root of the qualification host, which is not
+# durable storage. A digest identifies a report; it does not recreate it.
+# not available when this file was written: tmp/a7-evidence/report.json

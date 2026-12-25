@@ -1,12 +1,16 @@
 import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { endedTotal, page, snapshot } from './history.mjs';
+import { check } from './validate.mjs';
+import { laneAction, prepareWeights, withOutside } from './worker-settings.mjs';
 import { catalog, ggufCatalog, conversion, conversionEligibility, detail, job, scenario, weightRead } from './scenarios.mjs';
 
 const hgnCatalog = JSON.parse(readFileSync(catalog, 'utf8'));
 const gguf = JSON.parse(readFileSync(ggufCatalog, 'utf8'));
 const json = (body, status = 200) => ({ status, json: body });
-const error = (status, message) => json({ error: message }, status);
+const codes = { 403: 'forbidden', 404: 'not_found', 409: 'conflict', 500: 'internal_error', 503: 'unavailable' };
+const error = (status, message) => json({ error: message, code: codes[status] ?? 'invalid_request' }, status);
 const summary = ({ result, events, prompt_text, ...rest }) => rest;
 const canonical = body => JSON.stringify(body, (_, value) =>
   value && typeof value === 'object' && !Array.isArray(value)
@@ -16,11 +20,32 @@ const canonical = body => JSON.stringify(body, (_, value) =>
 // Tests can set a response for additional endpoints without changing defaults.
 export async function startController(assets) {
   const log = [];
+  const violations = [];
   const responses = new Map();
   const submissions = new Map();
   const fingerprints = new Map();
   let data = scenario('live-shaped', hgnCatalog.catalog_sha256);
   let seq = 0;
+  // The change feed. While a test overrides a followed read, its answers can
+  // change at any time, so the feed reports a change of that subject.
+  const streams = new Set();
+  const FOLLOWED = { 'GET /api/state': 'job.updated', 'GET /api/conversions': 'conversion.updated', 'GET /api/scratch': 'scratch.updated' };
+  const send = (kind, entity_id = 'fixture') => {
+    data.eventCursor += 1;
+    for (const stream of streams) stream.write(`event: change\nid: ${data.eventCursor}\ndata: ${JSON.stringify({ id: data.eventCursor, kind, entity_id })}\n\n`);
+  };
+  const closeStreams = () => {
+    for (const stream of streams) stream.end(`event: resync\ndata: ${JSON.stringify({ reason: 'stale', event_cursor: data.eventCursor })}\n\n`);
+  };
+  function events(req, res, after) {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    res.write(': heartbeat\n\n');
+    streams.add(res);
+    // Changes between the snapshot and this request.
+    if (after < data.eventCursor) res.write(`event: change\nid: ${data.eventCursor}\ndata: ${JSON.stringify({ id: data.eventCursor, kind: 'job.updated', entity_id: 'fixture' })}\n\n`);
+    const timer = setInterval(() => { for (const [path, kind] of Object.entries(FOLLOWED)) if (responses.has(path)) send(kind); }, 500);
+    res.on('close', () => { clearInterval(timer); streams.delete(res); });
+  }
   const id = (prefix) => `${prefix}-mock-${++seq}`;
   const key = (method, path) => `${method} ${path}`;
   function submit(path, body, headers, create) {
@@ -52,29 +77,51 @@ export async function startController(assets) {
     if (header !== undefined) submissions.set(scope, { fingerprint, record });
     return json(record, 201);
   }
-  const api = async (method, path, body, headers) => {
+  const admin = () => ({ workers: [], audit: data.audit ?? [], unavailable: {}, hosts: data.hosts.map((host) => {
+    const jobs = Object.keys(data.capabilities).filter((kind) => host.capabilities[kind]);
+    const { directories, lanes } = data.workers[host.id];
+    return {
+      id: host.id, name: host.name, revision: 1, paused: false, draining: false,
+      installed_jobs: jobs, allowed_jobs: jobs, disabled_jobs: [], resources: {}, effective_resources: {}, resource_bounds: null,
+      weight_editor: { available: host.capabilities.weight_inspect, enabled: false, capabilities: host.capabilities },
+      model_directories: directories, lanes: lanes.map((lane) => withOutside(data, host.id, lane)),
+    };
+  }) });
+  const api = async (method, path, body, headers, search) => {
     switch (key(method, path)) {
       case 'GET /api/state':
         return json({ hosts: data.hosts, models: data.models, prompts: data.prompts,
-          jobs: data.jobs.map(summary), capabilities: data.capabilities, eligibility: data.eligibility, event_cursor: data.eventCursor });
-      case 'GET /api/conversions': return json(data.conversions);
+          jobs: snapshot(data.jobs, row => row.finished_at ?? row.updated_at ?? 0).map(summary), ended_jobs_total: endedTotal(data.jobs), capabilities: data.capabilities, eligibility: data.eligibility, event_cursor: data.eventCursor });
+      case 'GET /api/jobs': {
+        const found = page(data.jobs, search, {
+          kind: (row, kind) => row.kind === kind, host: (row, host) => row.host === host,
+          input_id: (row, input) => row.input_ids.includes(input),
+        });
+        return found.error ? error(400, found.error)
+          : json({ jobs: found.rows.map(summary), next_cursor: found.next, ended_jobs_total: endedTotal(data.jobs) });
+      }
+      case 'GET /api/conversions': return json(snapshot(data.conversions, row => row.updated_at ?? 0));
+      case 'GET /api/conversions/history': {
+        const found = page(data.conversions, search, {
+          format: (row, format) => (row.format ?? 'hgn') === format, host: (row, host) => row.host === host,
+        });
+        return found.error ? error(400, found.error)
+          : json({ conversions: found.rows, next_cursor: found.next, ended_conversions_total: endedTotal(data.conversions) });
+      }
       case 'GET /api/profiles': return json(data.profiles);
       case 'GET /api/profiles/catalog': return json(hgnCatalog);
       case 'GET /api/profiles/gguf-catalog': return json(gguf);
-      case 'GET /api/settings': return json({ hosts: data.settings });
+      case 'GET /api/settings': return json({ hosts: data.settings, trace: { default_byte_cap: 2097152, max_byte_cap: 16777216, retain_jobs: 8 } });
       case 'GET /api/settings/hf-tokens': return json({ hosts: [] });
       case 'GET /api/settings/agent-provider': return json({ provider: null, key_configured: false });
       case 'GET /api/agent/sessions': return json([]);
-      case 'GET /api/admin/state':
-        return json({ workers: [], audit: [], unavailable: {}, hosts: data.hosts.map((host) => {
-          const jobs = Object.keys(host.capabilities).filter((kind) => host.capabilities[kind]);
-          return {
-            id: host.id, name: host.name, revision: 1, paused: false, draining: false,
-            installed_jobs: jobs, allowed_jobs: jobs, disabled_jobs: [], resources: {},
-            weight_editor: { available: host.capabilities.weight_inspect, enabled: false, capabilities: host.capabilities },
-            model_directories: { available: true, configured: ['/fixtures'], granted: ['/fixtures'] },
-          };
-        }) });
+      case 'GET /api/interventions': return json([]);
+      case 'GET /api/scratch': return json([]);
+      case 'GET /api/admin/state': return json(admin());
+      case 'POST /api/admin/actions': {
+        return laneAction(data, body) ?? json(admin());
+      }
+      case 'POST /api/admin/weight-prepare': return prepareWeights(data, body, (fields) => detail(job(id('job'), 'weight_prepare', { created_at: Date.now(), ...fields })));
       case 'GET /api/admin/ssh-hosts': return json({ hosts: [], available: true });
       case 'GET /api/admin/ssh-identities': return json({ identities: [], default_configured: false });
       case 'POST /api/suggestions/paths': {
@@ -105,7 +152,9 @@ export async function startController(assets) {
       });
       case 'POST /api/conversions/eligibility': return json(conversionEligibility(data, body));
       case 'POST /api/conversions': return submit(path, body, headers, () => {
-        const entry = conversion(id('conversion'), body);
+        const { format, ...rest } = body;
+        // Like the controller, name only a format other than HGN.
+        const entry = conversion(id('conversion'), format && format !== 'hgn' ? body : rest);
         const child = detail(job(id('job'), 'inspect', { host: entry.host, input_ids: entry.input_ids }));
         entry.job_ids.inspect = child.id;
         data.conversions.push(entry);
@@ -114,6 +163,9 @@ export async function startController(assets) {
       });
       case 'POST /api/profiles': {
         const profile = { ...body, revision: (++seq).toString(16).padStart(64, '0'), created_at: Date.now() };
+        Object.assign(profile, body.format === 'gguf'
+          ? { overrides: body.overrides ?? {}, encoder_revision: 'fixture-encoder', requires_imatrix: false }
+          : { overrides: body.overrides ?? {}, size: { base_bytes: 2048, predicted_bytes: 2048, delta_bytes: 0 }, architecture: 'qwen4' });
         data.profiles.push(profile);
         return json(profile, 201);
       }
@@ -162,13 +214,24 @@ export async function startController(assets) {
       try { body = raw ? JSON.parse(raw) : undefined; } catch { body = raw; }
       const request = { method, path, search, body, headers: { ...req.headers } };
       log.push(request);
+      if (path === '/api/events' && !data.down && !data.status && !responses.has(key(method, path))) {
+        events(req, res, Number(new URLSearchParams(search).get('after') ?? data.eventCursor));
+        return;
+      }
       try {
         const override = responses.get(key(method, path));
         const answer = override
           ? (typeof override === 'function' ? await override(request) : override)
           : data.down ? { down: true }
           : data.status ? error(data.status, `Fixture HTTP ${data.status}`)
-          : await api(method, path, body, request.headers);
+          : await api(method, path, body, request.headers, search);
+        // The mock's own replies must fit the contract. A reply that a test
+        // sets, or an injected fault, is that test's partial or broken fake.
+        if (!override && !data.down && !data.status) {
+          const sent = answer.json === undefined ? undefined : JSON.parse(JSON.stringify(answer.json));
+          violations.push(...check(method, path, answer.status ?? 200, sent));
+        }
+        if (method !== 'GET' && !data.down) send(path.startsWith('/api/conversions') ? 'conversion.updated' : 'job.updated');
         if (answer.down) req.socket.destroy();
         else if (answer.status === 204) res.writeHead(204).end();
         else res.writeHead(answer.status ?? 200, {
@@ -187,13 +250,29 @@ export async function startController(assets) {
   const origin = `http://127.0.0.1:${server.address().port}`;
   return {
     origin,
+    violations,
     open: (page, route = 'library') => page.goto(`${origin}/#/${route}`),
     load(name) {
       data = scenario(name, hgnCatalog.catalog_sha256);
+      closeStreams();
       responses.clear();
       submissions.clear();
       fingerprints.clear();
     },
+    /** Put rows before the rows of the scenario: they are older. */
+    seed({ jobs = [], conversions = [] }) {
+      data.jobs.unshift(...structuredClone(jobs));
+      data.conversions.unshift(...structuredClone(conversions));
+      send('job.created');
+      send('conversion.created');
+    },
+    /** Change the records and report it on the feed. */
+    change(update, kind = 'job.updated') {
+      update(data);
+      send(kind);
+    },
+    /** Change something that the feed does not cover. */
+    silent: (update) => update(data),
     respond: (method, path, response) => responses.set(key(method, path), response),
     requests: (method, path) => structuredClone(log.filter((r) => (!method || r.method === method) && (!path || r.path === path))),
     close: () => new Promise((resolve, reject) => {

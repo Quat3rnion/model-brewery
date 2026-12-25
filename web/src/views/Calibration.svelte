@@ -107,7 +107,7 @@
         {:else if l.parsed.kind === 'expertMap'}
           <div class="stack">
             <div><Badge tone="muted" label="Not applied" /></div>
-            <Ids title="Map details" compact={false} items={[
+            <Ids title="Map details" items={[
               ['Source checkpoint SHA-256', l.parsed.report.source],
               ['Map file SHA-256', l.parsed.fileSha ?? 'Unavailable'],
               ['Ranking method', l.parsed.report.method],

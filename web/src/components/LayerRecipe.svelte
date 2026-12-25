@@ -25,8 +25,12 @@
   import { brewery } from '../lib/store.svelte';
   import type { JobDetail, JobSummary, Model } from '../lib/types';
   import { inventoryJob, readInventory, supersededInventory, walkInventory } from '../lib/weightmap';
+  import { JobHistory } from '../lib/job-history.svelte';
+  import OlderJobs from './OlderJobs.svelte';
   import JobState from './JobState.svelte';
   import Blockers from './Blockers.svelte';
+  import InventoryReadAll from './InventoryReadAll.svelte';
+  import LayerRange from './LayerRange.svelte';
   import Submit from './Submit.svelte';
   import SubmitStatus from './SubmitStatus.svelte';
   import { acceptedJobSummary, guardReadLink, jobRequestKey, ReadVisit, Submitter } from '../lib/submit.svelte';
@@ -52,15 +56,17 @@
     ? validSha(source.bundle_sha256) ?? validSha(source.sha256)
     : validSha(source.sha256));
   const ignored = $derived(restarts.get(source.id));
+  // Saved pages of the tensor list can be older than the snapshot.
+  const history = new JobHistory(() => [{ kind: 'weight_inspect', input_id: source.id, host: source.host, state: 'ended' }], { all: true });
   const currentJobs = $derived([...acceptedReads.values()]
     .filter(job => job.host === source.host && job.input_ids[0] === source.id)
-    .map(job => brewery.state?.jobs.find(j => j.id === job.id) ?? brewery.details[job.id] ?? job)
+    .map(job => history.jobs.find(j => j.id === job.id) ?? brewery.details[job.id] ?? job)
     .filter(job => readVisit.shows(job)));
   // Terminal inventory jobs may be reused only after their receipts have been
   // checked. The exporter verifies those bytes again before it writes.
   const jobs = $derived([
     ...currentJobs,
-    ...(brewery.state?.jobs ?? []).filter(job => job.kind === 'weight_inspect' &&
+    ...history.jobs.filter(job => job.kind === 'weight_inspect' &&
       job.host === source.host && job.input_ids[0] === source.id &&
       (readVisit.shows(job) && (job.state !== 'succeeded' || job.has_result !== false)) &&
       !currentJobs.some(current => current.id === job.id)),
@@ -73,6 +79,7 @@
     (expectedSha === flashDigest || inventory.pages[0]?.source_sha256 === flashDigest));
 
   const readPending = $derived(reads.busy);
+  let readingAll = $state(false);
   const canRead = $derived(!flash && !blocked && !!inventory.need);
   const canRestart = $derived(!flash && !blocked && inventory.pages.length > 0 && (!!inventory.need || !!inventory.error));
   const readJob = $derived(inventory.job ?? currentJobs.filter(job => !ignored?.has(job.id)).at(-1));
@@ -95,7 +102,7 @@
         acceptedReads.set(key, job);
       }
       if (restart) restarts.set(request.input_ids[0], supersededInventory(
-        [...(brewery.state?.jobs ?? []), ...acceptedReads.values()], request.input_ids[0], id));
+        [...history.jobs, ...acceptedReads.values()], request.input_ids[0], id));
       record(acceptedJobSummary(accepted, request));
       void focus?.(() => readLink);
       // A match can return only the ID. A state poll can replace the placeholder.
@@ -173,6 +180,35 @@
     default_type: draft.defaultType,
     layers: layerTypes,
   } : null);
+
+  const overrideCount = $derived(Object.keys(layerTypes).length);
+  const typeCounts = $derived.by(() => {
+    const counts = new Map<string, number>();
+    for (const n of layers) {
+      const type = draft.overrides[n] || draft.defaultType;
+      counts.set(type, (counts.get(type) ?? 0) + 1);
+    }
+    return [...counts].map(([type, n]) => `${type} ${n}`).join(' · ');
+  });
+  const count = (n: number) => `${n} ${n === 1 ? 'layer' : 'layers'}`;
+  // HT3 and HT4 need a supported layer shape. Skip the other layers and say how many.
+  const accepts = (layer: number, type: string) => !(trellis as readonly string[]).includes(type) || !trellisIssues[layer];
+  function rangeSummary(range: number[], type: string) {
+    const set = range.filter((n) => draft.overrides[n]).length;
+    if (!type) return `${count(range.length)}, ${set} with an override. Choose a type, or clear the overrides.`;
+    const usable = range.filter((n) => accepts(n, type));
+    const skipped = range.length - usable.length;
+    const change = usable.filter((n) => draft.overrides[n] !== type).length;
+    return `${change ? `Changes ${count(change)} to ${type}.` : usable.length ? `${count(usable.length)} already set to ${type}.` : ''}${skipped ? ` ${count(skipped)} cannot use ${type} and stay unchanged.` : ''}`.trim();
+  }
+  function applyRange(range: number[], type: string | null) {
+    const next = { ...draft.overrides };
+    for (const n of range) {
+      if (type === null) delete next[n];
+      else if (accepts(n, type)) next[n] = type as OutputType;
+    }
+    draft.overrides = next;
+  }
 
   const standalone = $derived(source.kind === 'safetensors');
   const assets = $derived((brewery.state?.models ?? []).filter(m => m.kind === 'assets' && m.host === source.host && m.available !== false));
@@ -253,13 +289,15 @@
 {#if reads.error || reads.replayed}<SubmitStatus s={reads} allowRepeat={!blocked && !flash} />{/if}
 {#if readError}<p class="note bad" role="alert">{readError}</p>{/if}
 {#if detailError}<p class="note bad" role="alert">{detailError} The workbench will retry the job details.</p>{/if}
+{#if history.error}<OlderJobs {history} what="tensor reads" />{/if}
 {#if problem}<p class="note bad" role="alert">{problem}</p>{/if}
+{#if !flash && !blocked}<InventoryReadAll walk={inventory} busy={readPending} error={reads.error || readError || detailError} bind:running={readingAll} onread={(event) => readLayers(event)} />{/if}
 {#if canRead || canRestart}
   <div class="row">
-    {#if canRead}<button type="button" class="btn" onclick={(event) => readLayers(event)} disabled={readPending}>
+    {#if canRead}<button type="button" class="btn" onclick={(event) => readLayers(event)} disabled={readPending || readingAll}>
       {inventory.pages.length ? 'Read next layers' : 'Read layers'}
     </button>{/if}
-    {#if canRestart}<button type="button" class="btn" onclick={(event) => readLayers(event, true)} disabled={readPending}>Read from page 1</button>{/if}
+    {#if canRestart}<button type="button" class="btn" onclick={(event) => readLayers(event, true)} disabled={readPending || readingAll}>Read from page 1</button>{/if}
     <span class="hint">This queues a <code>weight_inspect</code> job on {hostName(brewery.state?.hosts ?? [], source.host)}.</span>
   </div>
   {#if readPending}<p class="hint" role="status">Submitting the layer read.</p>{/if}
@@ -278,16 +316,28 @@
         {@render typeOptions(draft.defaultType)}
       </select>
     </label>
-    {#each layers as layer (layer)}
-      <div class="field">
-        <label for="recipe-layer-{layer}">Layer {layer} type</label>
-        <select id="recipe-layer-{layer}" class="input" aria-describedby={trellisIssues[layer] ? 'recipe-ht-help' : undefined} bind:value={draft.overrides[layer]}>
-          <option value="">Default ({draft.defaultType})</option>
-          {@render typeOptions(draft.overrides[layer] ?? '', layer)}
-        </select>
-      </div>
-    {/each}
   </div>
+  <LayerRange {layers} summary={rangeSummary} onapply={applyRange}>
+    {#snippet types()}
+      {#each [...formatTypes, ...(format === 'hgn' ? trellis : [])] as type (type)}<option value={type}>{type}</option>{/each}
+    {/snippet}
+  </LayerRange>
+  <p class="small" id="recipe-summary"><strong>{count(layers.length)}:</strong> <span class="num">{typeCounts}</span>. {overrideCount} {overrideCount === 1 ? 'override' : 'overrides'}.</p>
+  <!-- A short recipe shows each layer. A long one keeps the page short. -->
+  <details class="disclosure" open={layers.length <= 12}>
+    <summary><span class="small">Type of each layer</span></summary>
+    <div class="grid-3 each">
+      {#each layers as layer (layer)}
+        <div class="field">
+          <label for="recipe-layer-{layer}">Layer {layer} type</label>
+          <select id="recipe-layer-{layer}" class="input" aria-describedby={trellisIssues[layer] ? 'recipe-ht-help' : undefined} bind:value={draft.overrides[layer]}>
+            <option value="">Default ({draft.defaultType})</option>
+            {@render typeOptions(draft.overrides[layer] ?? '', layer)}
+          </select>
+        </div>
+      {/each}
+    </div>
+  </details>
   {#if incompatible.length}
     <p id="recipe-codec-warning" class="note warn small" role="alert">{incompatible.join(', ')} cannot be used for {format.toUpperCase()}. Change the incompatible types or switch formats.</p>
   {/if}
@@ -321,3 +371,9 @@
   {/if}
   {#if currentAttempt && starter.repeat}<button type="button" class="btn small" disabled={starter.busy} onclick={starter.repeat}>Queue another</button>{/if}
 </div>
+
+<style>
+  .each {
+    padding: var(--s-1) 0 var(--s-3);
+  }
+</style>

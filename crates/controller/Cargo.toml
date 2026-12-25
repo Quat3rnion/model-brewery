@@ -25,9 +25,10 @@ sha2 = "0.10"
 subtle = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "process", "io-util", "sync", "time"] }
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = ["fs"] }
+tower-http = { version = "0.6", features = ["compression-gzip", "fs"] }
 uuid = { version = "1", features = ["serde", "v4"] }
 
 [dev-dependencies]
+jsonschema = { version = "0.60", default-features = false }
 tempfile = "3"
 zstd = { version = "=0.13.3", default-features = false }

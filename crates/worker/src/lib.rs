@@ -19,9 +19,11 @@ pub mod resources;
 pub mod scratch_eval;
 pub mod sensitivity;
 pub mod source_grants;
+pub mod supervised;
 pub mod trace;
 pub mod weight_source;
 pub mod weight_spectra;
+pub mod worker_settings;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -31,8 +33,15 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+/// The transfer chunk that every worker accepts.
 pub const CHUNK: usize = 8 * 1024 * 1024;
+/// The larger chunk that a newer source and target can agree on.
+pub const MAX_CHUNK: usize = 32 * 1024 * 1024;
+/// The limit of a message that carries one chunk as base64.
+pub const CHUNK_LIMIT: u64 = 48 * 1024 * 1024;
 pub const LIMIT: u64 = 16 * 1024 * 1024;
+/// The version of the worker protocol that the probe reply reports.
+pub const PROTOCOL: u32 = 3;
 pub const SUGGEST_PREFIX_BYTES: usize = 4096;
 pub const SUGGEST_ITEMS: usize = 32;
 pub const SUGGEST_PATH_BYTES: usize = 16 * 1024;
@@ -82,6 +91,9 @@ pub struct Reply {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub resources_enforced: bool,
+    /// One of the job error codes of the API, when the failure has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
 }
 
 impl Reply {
@@ -93,6 +105,7 @@ impl Reply {
             result: None,
             error: None,
             resources_enforced: false,
+            error_code: None,
         }
     }
     pub fn success(result: Value) -> Self {
@@ -101,9 +114,24 @@ impl Reply {
             ..Self::new("succeeded", "complete")
         }
     }
+    /// A message that starts with `code:` also sets [`Reply::error_code`].
     pub fn error(error: impl ToString) -> Self {
+        let error = error.to_string();
+        let code = [
+            weight_source::PREPARE_REQUIRED,
+            weight_source::SOURCE_CHANGED,
+            weight_source::PROOF_INVALID,
+            "setting_unavailable",
+        ]
+        .into_iter()
+        .find(|code| {
+            error
+                .strip_prefix(code)
+                .is_some_and(|rest| rest.starts_with(':'))
+        });
         Self {
-            error: Some(error.to_string()),
+            error_code: code.map(str::to_owned),
+            error: Some(error),
             ..Self::new("failed", "failed")
         }
     }
@@ -316,6 +344,8 @@ pub struct Bundle {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Rpc {
+    /// Report [`PROTOCOL`]. A worker that does not know it is older than it.
+    Protocol,
     QsaProbe,
     HfToken(hf_download::TokenRequest),
     OfflineInferenceProbe {
@@ -327,6 +357,17 @@ pub enum Rpc {
         id: String,
         action: String,
         job: Job,
+    },
+    /// Protocol 3: check settings. Read-only and never starts a job.
+    SettingsProbe {
+        settings: Box<worker_settings::Settings>,
+    },
+    /// Protocol 3: [`Rpc::Prepare`] with settings.
+    PrepareConfigured {
+        id: String,
+        action: String,
+        job: Job,
+        settings: Box<worker_settings::Settings>,
     },
     Status {
         id: String,
@@ -375,6 +416,9 @@ pub enum Rpc {
         root: PathBuf,
         entry: Entry,
         offset: u64,
+        /// The largest chunk that the target accepts. Older workers ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max: Option<usize>,
     },
     Plan {
         id: String,
@@ -406,6 +450,9 @@ pub struct Plan {
     pub cached: bool,
     pub available_bytes: u64,
     pub offsets: Vec<u64>,
+    /// The largest chunk this target accepts. Older workers do not send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_chunk: Option<usize>,
 }
 
 impl Bundle {
@@ -486,7 +533,13 @@ pub fn is_digest(s: &str) -> bool {
 // RPC errors can include paths or arbitrary error text. Only closed categories
 // may enter the job's externally visible error field.
 pub fn staging_error(detail: &str) -> &'static str {
-    if detail.contains("Worker does not support requested resource controls") {
+    if detail.contains(weight_source::PREPARE_REQUIRED) {
+        "weight_prepare_required: prepare this source on the worker before weight reading"
+    } else if detail.contains(weight_source::SOURCE_CHANGED) {
+        "weight_source_changed: the source differs from its preparation record; prepare it again"
+    } else if detail.contains(weight_source::PROOF_INVALID) {
+        "weight_proof_invalid: the preparation record failed its check; prepare the source again"
+    } else if detail.contains("Worker does not support requested resource controls") {
         "Worker does not support requested resource controls"
     } else if detail.contains("SafeTensors immutable publication invalid") {
         "SafeTensors immutable publication could not be verified"
@@ -501,7 +554,9 @@ pub fn staging_error(detail: &str) -> &'static str {
         "Pinned publication manifest unavailable; check the configured receipt and source inventory"
     } else if detail.contains("QSA training and held-out corpus must have different content") {
         "QSA training and held-out corpus must have different content"
-    } else if detail.contains("QSA training requires an HF directory and bounded regular corpus files") {
+    } else if detail
+        .contains("QSA training requires an HF directory and bounded regular corpus files")
+    {
         "QSA training requires an HF directory and nonempty regular corpus files, at most 64 MiB each"
     } else if detail.contains("QSA source changed while resolving") {
         "QSA source changed while resolving; submit a new job with a stable checkpoint"

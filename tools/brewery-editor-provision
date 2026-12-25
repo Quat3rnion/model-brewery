@@ -20,24 +20,34 @@ PROVISION = runpy.run_path(str(Path(__file__).with_name("brewery-provision")))
 capture = PROVISION["capture"]
 need = PROVISION["need"]
 MAX_PACKAGE = 512 << 20
-REMOTE = r"""
-import hashlib, json, os, pathlib, pwd, re, shutil, stat, subprocess, sys, tarfile, tempfile
+REMOTE = PROVISION["REMOTE_UPDATE"] + r"""
+import hashlib, json, os, pathlib, pwd, re, shutil, signal, stat, subprocess, sys, tarfile, tempfile
 os.umask(0o077)
 uid = os.geteuid()
 home = pathlib.Path(pwd.getpwuid(uid).pw_dir)
 request = json.loads(sys.stdin.buffer.readline(8193))
-model = pathlib.Path(request["model_directory"])
+def expired(*_):
+    raise TimeoutError("editor setup deadline")
+# The controller side stops waiting after 115 s and this program continues
+# without it. Stop first, so that no editor appears after a reported failure.
+signal.signal(signal.SIGALRM, expired)
+signal.alarm(request.get("deadline", 105))
+# An update names the configuration that the lane uses now. It stays inside the
+# same generation and never moves or changes what is already there.
+current = request.get("current")
+model = None if current else pathlib.Path(request["model_directory"])
 assert uid != 0 and sys.platform == "linux"
 assert re.fullmatch(r"/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", str(home)) and home.resolve() == home
-assert model.is_absolute() and model != pathlib.Path("/") and model.resolve(strict=True) == model
-assert model.is_dir() and os.access(model, os.R_OK | os.X_OK)
+if not current:
+    assert model.is_absolute() and model != pathlib.Path("/") and model.resolve(strict=True) == model
+    assert model.is_dir() and os.access(model, os.R_OK | os.X_OK)
 assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", request["worker"])
 assert re.fullmatch(r"[0-9a-f-]{36}", request["generation"])
 assert type(request["size"]) is int and 1 <= request["size"] <= 512 << 20
 assert re.fullmatch(r"[0-9a-f]{64}", request["sha256"])
 parent = home / ".local/share/model-brewery/editors" / request["worker"]
 dest = parent / request["generation"]
-assert not (model.is_relative_to(parent) or parent.is_relative_to(model))
+assert current or not (model.is_relative_to(parent) or parent.is_relative_to(model))
 def check_dir(p):
     md = p.lstat()
     assert stat.S_ISDIR(md.st_mode) and md.st_uid == uid and not md.st_mode & 0o022
@@ -47,6 +57,16 @@ for part in parent.relative_to(home).parts:
     folder = folder / part
     folder.mkdir(mode=0o700, exist_ok=True)
     check_dir(folder)
+if current:
+    check_dir(dest)
+    previous = operator_config(current["config"], uid)
+    olds = [os.path.dirname(current["worker"]), os.path.dirname(current["config"]), str(dest)]
+    parent = dest / "releases"
+    parent.mkdir(mode=0o700, exist_ok=True)
+    check_dir(parent)
+    dest = parent / request["sha256"]
+    if dest.exists():
+        dest = parent / (request["sha256"] + "." + os.urandom(4).hex())
 with tempfile.TemporaryDirectory(prefix=".install-", dir=parent) as stage_name:
     stage = pathlib.Path(stage_name)
     with tempfile.TemporaryFile(dir=stage) as archive:
@@ -103,29 +123,46 @@ with tempfile.TemporaryDirectory(prefix=".install-", dir=parent) as stage_name:
     env.update(dict.fromkeys(("BREWERY_WEIGHT_VISUAL", "BREWERY_WEIGHT_PACKED", "BREWERY_WEIGHT_HGN", "BREWERY_WEIGHT_SAFETENSORS", "PYTHONNOUSERSITE"), "1"))
     env.update(BREWERY_ALLOW_GPU_LOAD="0", BREWERY_WEIGHT_SAFETENSORS_VERIFY_BYTES="67108864",
                BREWERY_WEIGHT_EDIT=str(dest / "brewery-weight-edit"), BREWERY_WEIGHT_TUNE=str(dest / "brewery-weight-tune"))
-    config = {"root":str(dest / "state"), "engine":str(dest / "brewery-engine"), "source_roots":[str(model)],
-              "engine_env":env, "weight_editor_host":request["worker"]}
-    if model.stat().st_dev != parent.stat().st_dev and os.access(model.parent, os.W_OK | os.X_OK):
-        # The editor package lives in HOME, but scratch must share the model's
-        # filesystem. Use a private sibling outside the approved source root.
-        scratch_parent = model.parent / "brewery-private-hf-scratch"
-        scratch_parent.mkdir(mode=0o700, exist_ok=True)
-        check_dir(scratch_parent)
-        assert stat.S_IMODE(scratch_parent.lstat().st_mode) == 0o700
-        scratch = scratch_parent / request["generation"]
-        scratch.mkdir(mode=0o700)
-        config["indexed_scratch_root"] = str(scratch)
-    with (stage / "worker.json").open("x") as out:
-        json.dump(config, out)
-        out.flush()
-        os.fchmod(out.fileno(), 0o600)
-        os.fsync(out.fileno())
-    (stage / "state").mkdir(mode=0o700)
-    assert not dest.exists() and not dest.is_symlink()
-    stage.rename(dest)
-    fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    os.fsync(fd)
-    os.close(fd)
+    if current:
+        # Root, scratch, folders, limits and every other operator value stay.
+        shipped = seen | {str(p) for name in seen for p in pathlib.PurePosixPath(name).parents[:-1]}
+        config = {key: value if key in ("root", "indexed_scratch_root") else
+                  rebind(value, olds, str(dest), shipped) for key, value in previous.items()}
+    else:
+        config = {"root":str(dest / "state"), "engine":str(dest / "brewery-engine"), "source_roots":[str(model)],
+                  "engine_env":env, "weight_editor_host":request["worker"]}
+    made = None
+    try:
+        if (not current and model.stat().st_dev != parent.stat().st_dev
+                and os.access(model.parent, os.W_OK | os.X_OK)):
+            # The editor package lives in HOME, but scratch must share the model's
+            # filesystem. Use a private sibling outside the approved source root.
+            scratch_parent = model.parent / "brewery-private-hf-scratch"
+            scratch_parent.mkdir(mode=0o700, exist_ok=True)
+            check_dir(scratch_parent)
+            assert stat.S_IMODE(scratch_parent.lstat().st_mode) == 0o700
+            scratch = scratch_parent / request["generation"]
+            scratch.mkdir(mode=0o700)
+            made = scratch
+            config["indexed_scratch_root"] = str(scratch)
+        with (stage / "worker.json").open("x") as out:
+            json.dump(config, out)
+            out.flush()
+            os.fchmod(out.fileno(), 0o600)
+            os.fsync(out.fileno())
+        if not current:
+            (stage / "state").mkdir(mode=0o700)
+        assert not dest.exists() and not dest.is_symlink()
+        signal.alarm(0)
+        stage.rename(dest)
+        fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        os.fsync(fd)
+        os.close(fd)
+    except BaseException:
+        if made is not None:
+            # Nothing has written to it: the editor was not published.
+            made.rmdir()
+        raise
 print(json.dumps({"root":str(dest)}))
 """
 
@@ -216,8 +253,69 @@ def inspect_aliases():
     print(json.dumps(result))
 
 
+def send(argv, scratch, header):
+    """Run the installer with the pinned package after its header."""
+    package = os.environ["BREWERY_REMOTE_EDITOR_PACKAGE"]
+    pin = os.environ["BREWERY_REMOTE_EDITOR_PACKAGE_SHA256"]
+    need(PROVISION["safe_home"](package) and PROVISION["matches"](PROVISION["DIGEST"], pin),
+         "A pinned editor package is required")
+    with os.fdopen(os.open(package, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as incoming, \
+            tempfile.TemporaryFile(dir=scratch) as frame:
+        md = os.fstat(incoming.fileno())
+        size = md.st_size
+        need(stat.S_ISREG(md.st_mode) and 0 < size <= MAX_PACKAGE, "Invalid editor package file")
+        frame.write(json.dumps(dict(header, size=size, sha256=pin)).encode() + b"\n")
+        calculated = hashlib.sha256()
+        left = size
+        while left:
+            data = incoming.read(min(left, 1 << 20))
+            need(data, "Editor archive changed")
+            frame.write(data)
+            calculated.update(data)
+            left -= len(data)
+        need(not incoming.read(1) and calculated.hexdigest() == pin, "Editor archive pin does not match")
+        frame.seek(0)
+        return json.loads(capture(argv, 115, "Editor install failed", stdin=frame))
+
+
+# The lane's own pinned SSH configuration selects the host, key and login.
+def lane_ssh(request, command):
+    need(PROVISION["matches"](PROVISION["ID"], request["alias"]), "Invalid SSH alias")
+    need(Path(request["ssh_config"]).is_absolute(), "Invalid lane SSH configuration")
+    options = ("BatchMode=yes", "StrictHostKeyChecking=yes", "UpdateHostKeys=no", "ConnectTimeout=10",
+               "ServerAliveInterval=15", "ServerAliveCountMax=2", "ClearAllForwardings=yes",
+               "ForwardAgent=no", "ForwardX11=no", "PermitLocalCommand=no", "ControlMaster=no",
+               "ControlPath=none", "RequestTTY=no")
+    return ["/usr/bin/ssh", "-T", "-F", request["ssh_config"],
+            *(part for option in options for part in ("-o", option)), "--", request["alias"], command]
+
+
+def update(request):
+    need(set(request) == {"op", "worker", "generation", "alias", "ssh_config", "current"}
+         and set(request["current"]) == {"worker", "config"}, "Invalid editor update request")
+    check = "exec /usr/bin/python3 -I -B -c " + shlex.quote("print('brewery-install-ready')")
+    try:
+        ready = capture(lane_ssh(request, check), 20, "") == b"brewery-install-ready\n"
+    except PROVISION["Problem"]:
+        ready = False
+    need(ready, "Could not run the install program over this SSH login. Check that the host answers. "
+         "A login with a forced command cannot install.")
+    with tempfile.TemporaryDirectory(prefix="brewery-editor-") as scratch:
+        command = "exec /usr/bin/python3 -I -B -c " + shlex.quote(REMOTE)
+        answer = send(lane_ssh(request, command), scratch,
+                      {k: request[k] for k in ("worker", "generation", "current")})
+    print(json.dumps({"state": "updated", "root": answer["root"]}))
+
+
 def main():
     request = PROVISION["parse"](sys.stdin.buffer.read(8193))
+    if request.get("op") == "update":
+        try:
+            update(request)
+        except PROVISION["Problem"] as failure:
+            # Fixed texts of this program only.
+            print(json.dumps({"state": "failed", "error": str(failure)}))
+        return
     required = {"worker", "transport", "model_directory", "generation", "identity", "user", "fingerprint"}
     need(required <= request.keys() <= required | {"expected_endpoint"}, "Invalid editor setup request")
     host, port, key = target(request)
@@ -225,36 +323,14 @@ def main():
     need(PROVISION["matches"](PROVISION["USER"], req["user"]) and req["user"] != "root",
          "Invalid provision login")
     need(PROVISION["pinned_key"](req) == key, "SSH host key does not match the existing pin")
-    package = os.environ["BREWERY_REMOTE_EDITOR_PACKAGE"]
-    pin = os.environ["BREWERY_REMOTE_EDITOR_PACKAGE_SHA256"]
-    need(PROVISION["safe_home"](package) and PROVISION["matches"](PROVISION["DIGEST"], pin),
-         "A pinned editor package is required")
-    with tempfile.TemporaryDirectory(prefix="brewery-editor-") as root, os.fdopen(
-        os.open(package, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb"
-    ) as incoming:
-        md = os.fstat(incoming.fileno())
-        size = md.st_size
-        need(stat.S_ISREG(md.st_mode) and 0 < size <= MAX_PACKAGE, "Invalid editor package file")
+    with tempfile.TemporaryDirectory(prefix="brewery-editor-") as root:
         known = Path(root) / "known_hosts"
         need(PROVISION["safe_home"](str(known)), "Invalid SSH scratch directory")
         known.write_text(f"brewery-provision {key}\n")
         os.environ["BREWERY_PROVISION_IDENTITY"] = request["identity"]
         argv = PROVISION["ssh"](req, known)
         argv[-1] = "exec /usr/bin/python3 -I -B -c " + shlex.quote(REMOTE)
-        with tempfile.TemporaryFile(dir=root) as frame:
-            header = {k: request[k] for k in ("worker", "model_directory", "generation")}
-            frame.write(json.dumps(dict(header, size=size, sha256=pin)).encode() + b"\n")
-            calculated = hashlib.sha256()
-            left = size
-            while left:
-                data = incoming.read(min(left, 1 << 20))
-                need(data, "Editor archive changed")
-                frame.write(data)
-                calculated.update(data)
-                left -= len(data)
-            need(not incoming.read(1) and calculated.hexdigest() == pin, "Editor archive pin does not match")
-            frame.seek(0)
-            answer = json.loads(capture(argv, 115, "Editor install failed", stdin=frame))
+        answer = send(argv, root, {k: request[k] for k in ("worker", "model_directory", "generation")})
     print(json.dumps({"host":host,"port":port,"key":key,"root":answer["root"]}))
 
 

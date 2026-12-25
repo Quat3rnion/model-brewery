@@ -13,8 +13,55 @@ operator control.
 
 Contract: `tools/brewery-agent describe` (same as `GET /api/openapi.json`;
 source `api/openapi.json`). Help: `tools/brewery-agent COMMAND --help`.
-Job kinds, inputs, and options: `OPERATOR.md`, "Job rules".
+Job kinds, inputs, and options: `OPERATOR.md`, "Job rules", and the lists
+under [Kinds](#kinds).
 For weight-space experiments, use `brewery-weight-space`.
+
+## Kinds
+
+<!-- contract:kinds -->
+Job kinds that you can submit (`JobKind`):
+
+| Kind | Options schema |
+| --- | --- |
+| `compare` | `CompareOptions` |
+| `trace` | `TraceOptions` |
+| `inspect` | `InspectOptions` |
+| `plan` | `PlanOptions` |
+| `convert` | `ConvertJobOptions` |
+| `verify` | `VerifyOptions` |
+| `generate` | `GenerateOptions` |
+| `evaluate` | `EvaluateOptions` |
+| `baseline` | `BaselineOptions` |
+| `benchmark` | `BenchmarkOptions` |
+| `transfer` | `EmptyOptions` |
+| `transfer_preview` | `EmptyOptions` |
+| `cache_cleanup` | `CacheCleanupOptions` |
+| `hf_download` | `HfDownloadOptions` |
+| `hf_register` | `HfRegisterOptions` |
+| `publish_hf` | Not through `createJob`; it has its own route. |
+| `weight_inspect` | `WeightInspectOptions` |
+| `weight_propose` | `WeightProposeOptions` |
+| `weight_tune` | `WeightTuneOptions` |
+| `weight_apply` | `WeightApplyOptions` |
+| `portable_inspect` | `PortableInspectOptions` |
+| `exl3_layer` | `Exl3LayerOptions` |
+| `sensitivity` | `SensitivityOptions` |
+| `circuit` | `CircuitOptions` |
+| `quantization_damage` | `QuantizationDamageOptions` |
+| `behavior_direction` | `BehaviorDirectionOptions` |
+| `qsa_train` | `QsaTrainOptions` |
+| `imatrix` | `ImatrixOptions` |
+| `gguf_quality` | `GgufQualityOptions` |
+| `strata_inspect` | see `NewJob` |
+| `strata_verify` | `StrataVerifyOptions` |
+
+Job kinds that only the controller makes: `scratch_gguf`, `scratch_checks`, `scratch_locate_edit`, `scratch_hgn_ablation`, `scratch_hgn_checks`, `scratch_indexed_hf`, `weight_spectra`, `search_ablation`, `screen_ablation`, `screen_hgn_ablation`, `qwen4_ablation_screen`, `heretic`, `heretic_reproduce`, `imported_direction`, `runtime`, `weight_prepare`.
+
+Model and input kinds (`ModelKind`): `gguf`, `hf`, `safetensors`, `weights`, `hgn`, `hgn-archive`, `brewery-bundle`, `hgn-v2`, `ht43`, `gsm8k-baseline`, `gsm8k-predictions`, `gsm8k-evaluation`, `assets`, `imatrix`, `imatrix-calibration`, `ngram`, `vision`, `mtp`, `weight-calibration`, `qsa-corpus`, `qsa-indexer`, `strata`.
+
+Change feed kinds (`ChangeEvent`): `job.created`, `job.updated`, `model.created`, `model.updated`, `model.deleted`, `prompt.created`, `prompt.updated`, `prompt.deleted`, `conversion.created`, `conversion.updated`, `scratch.created`, `scratch.updated`, `finding.created`, `finding.updated`, `hosts.changed`.
+<!-- /contract:kinds -->
 
 ## Loop
 
@@ -25,13 +72,17 @@ Finish each step before the next.
    returns `409` with the reason. Stop and report; do not work around it.
 2. **Snapshot.** In the `state` output, save `event_cursor` with the models,
    prompts, and jobs you read. Everything after the snapshot arrives as events.
+   `jobs` holds only the active jobs and the 200 ended jobs that finished
+   last (`ended_jobs_total` counts all of them). Find older jobs with
+   `tools/brewery-agent jobs` (`--state`, `--kind`, `--host`, `--prefix`,
+   `--input-id` with `--kind`, `--cursor`, `--limit`), or MCP `list_jobs`.
 3. **Suggest paths.** `tools/brewery-agent paths HOST /abs/prefix/`. The worker
    lists existing files and directories only inside its configured
    suggestion roots (at most 32 items; `truncated` tells if more exist; an
    empty list is a valid answer). It reads no file contents and starts no
    job. Use it to find model paths.
 4. **Register inputs.** Create models and prompts (step 5 form). A model needs
-   `name`, `host`, absolute `path`, and `kind`. Registering does not hash or
+   `host`, absolute `path`, and `kind`; without `name` it takes the file name. Registering does not hash or
    check the file; the worker checks when a job uses it.
 5. **Submit with a key.** Choose a new `Idempotency-Key` per intended
    creation before you send it. Allowed: `[A-Za-z0-9._-]{1,128}`. Save the
@@ -41,15 +92,20 @@ Finish each step before the next.
    tools/brewery-agent create jobs --key NAME.v1 --file job.json
    ```
 
-   - `201` new object. `200 {id}` replay of the same key and same body.
+   - `201` new object. A replay of the same key and body is `200`: `{id}`
+     for `models`, `prompts` and `jobs`; the current row for `conversions`.
    - `409` same key, different body. `400` bad or duplicate key header.
+   - An error is `{"error": "...", "code": "..."}`. Match `code`; the text can
+     change.
    - If the response is lost, send the same request with the same key. Never
      use a new key to retry; that queues a second job.
-   - Routes: `models`, `prompts`, `jobs`. Keys are scoped per route.
+   - Routes: `models`, `prompts`, `jobs`, `conversions`. Keys are scoped per
+     route. Profiles take no key.
 6. **Follow.** `tools/brewery-agent events --after "$CURSOR"` prints one JSON
-   line per change (`job.created`, `job.updated`, `model.created`,
-   `model.deleted`, `prompt.created`; job events carry `state`). Events say
-   what changed, not the data: use `progress ID` for a compact phase sample
+   line per change (`job.*`, `model.*`, `prompt.*`, `conversion.*`,
+   `scratch.*`, `finding.*`, `hosts.changed`; job, conversion and scratch
+   events carry `state`). `OPERATOR.md`, "Change feed", lists what the cursor
+   does not cover. Events say what changed, not the data: use `progress ID` for a compact phase sample
    or `job ID` for the full record and results. A hash-pass percentage is
    not a whole-job percentage. The optional legacy sample names its source.
    Save the last **processed** event ID and resume with it after a
@@ -137,7 +193,8 @@ a requested custom profile.
 4. Poll. `tools/brewery-agent conversion ID` shows `state` (`running`,
    `succeeded`, `failed`, `cancelled`), `stage`, `job_ids`, `error`, and
    `artifact_model_id`. `running` includes a queued child job.
-   `tools/brewery-agent conversions` lists all workflows. Read each stage with
+   `tools/brewery-agent conversions` returns one page of all workflows, newest
+   first; pass `next_cursor` back as `--cursor`. Read each stage with
    `job` or `progress` and its ID from `job_ids`. The workflow adds no event
    kind; the child jobs emit the normal job events.
 5. Stop on failure. The first failed or cancelled child ends the workflow and

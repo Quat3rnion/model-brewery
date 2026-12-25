@@ -1,14 +1,17 @@
 <script lang="ts">
   import { api, errorText } from '../lib/api';
   import { brewery } from '../lib/store.svelte';
+  import { focusWhenRemoved, pageHeading } from '../lib/focus';
   import { basename } from '../lib/format';
 
   let { host, path, kind }: { host: string; path: string; kind: string } = $props();
   let busy = $state(false);
   let error = $state<string | null>(null);
-  const exists = $derived((brewery.state?.models ?? []).some((m) => m.host === host && m.path === path));
+  const entry = $derived((brewery.state?.models ?? []).find((m) => m.host === host && m.path === path));
+  let link: HTMLElement | undefined = $state();
 
   async function add() {
+    if (busy) return;
     busy = true;
     error = null;
     try {
@@ -22,9 +25,9 @@
   }
 </script>
 
-{#if exists}
-  <span class="xs muted">In library</span>
+{#if entry}
+  <a class="xs" bind:this={link} href="#/library?entry={encodeURIComponent(entry.id)}">View in Library</a>
 {:else}
-  <button type="button" class="btn small" disabled={busy} onclick={add}>{busy ? 'Adding…' : 'Add copy to library'}</button>
+  <button type="button" class="btn small" aria-disabled={busy} onclick={add} {@attach focusWhenRemoved(() => link ?? pageHeading())}>{busy ? 'Adding…' : 'Add copy to library'}</button>
   {#if error}<span class="xs" style="color:var(--bad)" role="alert">{error}</span>{/if}
 {/if}

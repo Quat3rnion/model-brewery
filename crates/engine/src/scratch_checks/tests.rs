@@ -43,6 +43,11 @@ fn scratch_checks_run_offline_and_bind_the_native_report() {
             job.inputs[3].sha256.as_deref()
         );
         assert_eq!(report["metrics"][0]["child"], 2.0);
+        let digest = |path: &Path| format!("{:x}", Sha256::digest(fs::read(path).unwrap()));
+        let script = env::var_os("BREWERY_SCRATCH_CHECKS_SCRIPT").unwrap();
+        assert_eq!(report["script_sha256"], digest(Path::new(&script)));
+        let interpreter = Path::new("/usr/bin/python3").canonicalize().unwrap();
+        assert_eq!(report["interpreter_sha256"], digest(&interpreter));
         return;
     }
 
@@ -113,7 +118,8 @@ print(json.dumps(dict(schema="brewery.scratch-behavior.v1", qualification="not r
     runner_sha256=sha(a.runner), revision_sha256=digest, parent_sha256=sha(a.parent_safetensors),
     parent_gguf_sha256=sha(a.parent_gguf), revision_gguf_sha256=sha(a.child_gguf),
     fixture_sha256=pins, parent_generation=" parent", child_generation=" child",
-    metrics=[dict(name="perplexity", parent=1., child=2., better="lower")])))
+    metrics=[] if pathlib.Path(a.cache, "empty").exists()
+        else [dict(name="perplexity", parent=1., child=2., better="lower")])))
 "#,
     )
     .unwrap();
@@ -181,6 +187,10 @@ print(json.dumps(dict(schema="brewery.scratch-behavior.v1", qualification="not r
         String::from_utf8_lossy(&output.stderr),
         fs::read_to_string(root.join("verified/scratch-checks.log")).unwrap_or_default(),
     );
+    fs::write(root.join("empty"), b"").unwrap();
+    let output = run("no-metrics", digest(&runner), Some(&configured));
+    assert!(!output.status.success(), "an empty metric list is not a report");
+    fs::remove_file(root.join("empty")).unwrap();
     fs::write(root.join("bad"), b"").unwrap();
     let output = run("wrong-report", digest(&runner), Some(&configured));
     assert!(!output.status.success());

@@ -23,6 +23,10 @@
   --fs-title: 0.9375rem; /* panel titles */
   --fs-lg: 1.125rem;
 
+  /* Height of the header part that stays in view; the part above it scrolls away. */
+  --pinned: 64px;
+  --brand-row: 2.75rem;
+
   --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
 }
 
@@ -97,11 +101,16 @@ html {
   font-size: 100%;
   -webkit-text-size-adjust: 100%;
   /* The sticky header must not cover the focused element. */
-  scroll-padding-top: 72px;
+  scroll-padding-top: calc(var(--pinned) + 8px);
 }
-@media (max-width: 760px) {
-  html {
-    scroll-padding-top: 0;
+@media (max-width: 1560px) {
+  :root {
+    --pinned: 53px;
+  }
+}
+@media (max-width: 1120px) {
+  :root {
+    --pinned: 0px;
   }
 }
 body {
@@ -171,14 +180,15 @@ textarea {
   touch-action: manipulation;
   white-space: nowrap;
 }
-.btn:hover:not(:disabled) {
+.btn:hover:not(:disabled, [aria-disabled='true']) {
   background: var(--accent-soft);
   border-color: var(--accent);
 }
-.btn:active:not(:disabled) {
+.btn:active:not(:disabled, [aria-disabled='true']) {
   transform: translateY(1px);
 }
-.btn:disabled {
+.btn:disabled,
+.btn[aria-disabled='true'] {
   opacity: 0.5;
   cursor: not-allowed;
 }
@@ -187,7 +197,7 @@ textarea {
   border-color: var(--accent);
   color: var(--accent-text);
 }
-.btn.primary:hover:not(:disabled) {
+.btn.primary:hover:not(:disabled, [aria-disabled='true']) {
   background: var(--accent);
   filter: brightness(1.08);
 }
@@ -196,7 +206,7 @@ textarea {
   border-color: var(--crit-line);
   background: transparent;
 }
-.btn.danger:hover:not(:disabled) {
+.btn.danger:hover:not(:disabled, [aria-disabled='true']) {
   background: var(--crit-bg);
   border-color: var(--bad);
 }
@@ -204,7 +214,7 @@ textarea {
   background: transparent;
   border-color: transparent;
 }
-.btn.ghost:hover:not(:disabled) {
+.btn.ghost:hover:not(:disabled, [aria-disabled='true']) {
   border-color: var(--line);
 }
 .btn.small {
@@ -239,6 +249,10 @@ textarea {
   background: var(--bg);
   color: var(--text);
   font-size: var(--fs-md);
+}
+.input::placeholder {
+  color: var(--muted);
+  opacity: 1;
 }
 .input:hover:not(:disabled) {
   border-color: var(--accent);
@@ -356,6 +370,55 @@ input[type='checkbox'] {
   }
 }
 
+/* Radio group drawn as one control. Put "on" on the chosen label. */
+.segmented {
+  display: inline-flex;
+  flex-wrap: wrap;
+  max-width: 100%;
+  padding: 2px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  background: var(--surface);
+}
+.segmented label {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: var(--r-sm);
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.segmented label:hover {
+  color: var(--text);
+  background: var(--accent-soft);
+}
+.segmented label.on {
+  background: var(--accent);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+.segmented input {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  margin: 0;
+  cursor: inherit;
+}
+.segmented label:has(input:focus-visible) {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+.segmented label:has(input:disabled) {
+  opacity: 0.5;
+  color: var(--text-2);
+  background: transparent;
+  cursor: not-allowed;
+}
+
 .table-wrap {
   overflow-x: auto;
 }
@@ -436,6 +499,28 @@ pre.block {
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
+  }
+}
+
+/* Progress without a known end. Without motion, a moving bar would look like
+   a fixed share of the work, so fill the track with stripes. */
+.track.indeterminate .fill {
+  width: 30%;
+  animation: track-slide 1.4s ease-in-out infinite;
+}
+@keyframes track-slide {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(340%);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .track.indeterminate .fill {
+    width: 100%;
+    animation: none;
+    background: repeating-linear-gradient(135deg, var(--muted) 0 6px, transparent 6px 12px);
   }
 }
 

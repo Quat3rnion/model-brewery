@@ -1,11 +1,17 @@
 [Unit]
 Description=Model Brewery private live-controller bridge
+OnFailure=model-brewery-failure@%N.service
+StartLimitIntervalSec=300
+StartLimitBurst=20
 
 [Service]
 RuntimeDirectory=model-brewery-lan
 RuntimeDirectoryMode=0700
+# A host with another data directory sets BREWERY_DATA in a drop-in.
+Environment=BREWERY_DATA=%h/.local/share/model-brewery/state
 ExecStart=/usr/bin/python3 -B %h/.local/lib/model-brewery/lan-supervise.py serve --socket %t/model-brewery-lan/upstream.sock --exe %h/.local/lib/model-brewery/lan-controller
 UMask=0077
 NoNewPrivileges=true
 Restart=on-failure
+RestartMode=direct
 RestartSec=3

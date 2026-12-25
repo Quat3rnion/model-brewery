@@ -93,6 +93,5 @@
   {/if}
 </section>
 <style>
-  .directories {padding-bottom:var(--s-4);border-bottom:1px solid var(--line-soft);}
   .path {overflow-wrap:anywhere;white-space:pre-wrap;min-width:0;}
 </style>

@@ -13,6 +13,8 @@ import tempfile
 import time
 import urllib.request
 
+from acceptance_common import clean_env, require, stop
+
 TRAINER = r'''
 import argparse
 import fcntl
@@ -62,7 +64,7 @@ score = {
 }
 metrics = dict(status="passed", steps=args.steps, seq_len=args.seq_len,
                seed=args.seed, lr=args.lr, indexer_update_l2=1.0,
-               train_loss=0.04, heldout_loss=0.05, before=score, after=score,
+               train_loss=0.04, heldout_loss=0.04, before=score, after=dict(score, kl=0.04),
                full_attention_layers=layers, budget=2048, source_config_sha256=teacher,
                train_data_sha256=digest(args.train_data), eval_data_sha256=digest(args.eval_data))
 args.output_dir.mkdir(mode=0o700)
@@ -119,17 +121,17 @@ def smoke(root, bins, queue):
     dist.mkdir()
     app = subprocess.Popen(
         [bins / "brewery"],
-        env={**os.environ, "BREWERY_LISTEN": "127.0.0.1:0", "BREWERY_DATA": str(root / "state"),
-             "BREWERY_WEB_DIST": str(dist), "BREWERY_DISPATCH": str(bins / "brewery-dispatch"),
-             "BREWERY_DISPATCH_CONFIG": str(dispatch), "BREWERY_POLL_MS": "25"},
+        env=clean_env(root, BREWERY_LISTEN="127.0.0.1:0", BREWERY_DATA=root / "state",
+                      BREWERY_WEB_DIST=dist, BREWERY_DISPATCH=bins / "brewery-dispatch",
+                      BREWERY_DISPATCH_CONFIG=dispatch, BREWERY_POLL_MS="25"),
         stdout=subprocess.PIPE, text=True,
     )
     try:
         with selectors.DefaultSelector() as selector:
             selector.register(app.stdout, selectors.EVENT_READ)
-            assert selector.select(15), "controller did not start"
+            require(selector.select(15), "controller did not start")
         line = app.stdout.readline().strip()
-        assert line.startswith("brewery listening on "), line
+        require(line.startswith("brewery listening on "), line)
         url = line.removeprefix("brewery listening on ")
 
         def request(path, data=None):
@@ -167,31 +169,30 @@ def smoke(root, bins, queue):
             raise AssertionError(completed)
         result = completed["result"]
         models = library()
-        assert len(models) == 1 and models[0]["id"] == result["library_model_id"]
-        assert models[0]["qsa_provenance"]["teacher_model_id"] == teacher
-        assert result["metrics"]["after"]["queries"] == 80
-        assert result["metrics"]["after"]["capture"] is None
+        require(len(models) == 1 and models[0]["id"] == result["library_model_id"])
+        require(models[0]["qsa_provenance"]["teacher_model_id"] == teacher)
+        require(result["metrics"]["after"]["queries"] == 80)
+        require(result["metrics"]["after"]["capture"] is None)
         with Path(result["artifact"]["path"]).open("rb") as stream:
-            assert hashlib.file_digest(stream, "sha256").hexdigest() == result["artifact"]["sha256"]
+            require(hashlib.file_digest(stream, "sha256").hexdigest() == result["artifact"]["sha256"])
         heldout.write_bytes(train.read_bytes())
         rejected = run_job()
-        assert rejected["state"] == "failed" and "different content" in rejected["error"], rejected
-        assert len(library()) == 1
+        require(rejected["state"] == "failed" and "different content" in rejected["error"], rejected)
+        require(len(library()) == 1)
         heldout.write_text("held-out example")
         weights = source / "model.safetensors"
         shard = source / "model-00001-of-00001.safetensors"
         weights.unlink()
         write_json(source / "model.safetensors.index.json", {"weight_map": {"weight": shard.name}})
         missing = run_job()
-        assert missing["state"] == "failed", f"missing teacher shard was accepted: {missing['state']}"
-        assert len(library()) == 1
+        require(missing["state"] == "failed", f"missing teacher shard was accepted: {missing['state']}")
+        require(len(library()) == 1)
         shard.write_text("synthetic teacher shard identity")
-        assert run_job()["state"] == "succeeded", "valid teacher shard was rejected"
-        assert len(library()) == 2
+        require(run_job()["state"] == "succeeded", "valid teacher shard was rejected")
+        require(len(library()) == 2)
         print("QSA smoke passed: verified publication, separate corpora and teacher shard membership")
     finally:
-        app.terminate()
-        app.wait(timeout=5)
+        stop(app, 5)
 
 
 def main():

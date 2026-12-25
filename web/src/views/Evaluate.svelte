@@ -1,9 +1,9 @@
 <script lang="ts">
   import { brewery } from '../lib/store.svelte';
   import { Submitter } from '../lib/submit.svelte';
-  import { BUNDLE_KINDS, capability, hostName, isTerminal, modelLabel } from '../lib/format';
-  import { benchmarkLine, generationLine, latestJobFor, lineTone, verificationLine, type ReportLine } from '../lib/reports';
-  import { fieldError, visibleBlockers, type Blocker } from '../lib/blockers';
+  import { BUNDLE_KINDS, capability, hostName, kindLabel, modelLabel } from '../lib/format';
+  import { benchmarkLine, bundleLine, generationLine, latestVerdictJob, lineTone, verificationLine, type ReportLine } from '../lib/reports';
+  import { blockerText, fieldError, visibleBlockers, type Blocker } from '../lib/blockers';
   import { hostWorkflowEligibility } from '../lib/eligibility';
   import { unsavedChanges } from '../lib/unsaved-changes.svelte';
   import HostSelect from '../components/HostSelect.svelte';
@@ -13,14 +13,16 @@
   import WorkflowGate from '../components/WorkflowGate.svelte';
   import Blockers from '../components/Blockers.svelte';
   import FieldError from '../components/FieldError.svelte';
+  import Submit from '../components/Submit.svelte';
   import SubmitStatus from '../components/SubmitStatus.svelte';
+  import { JobHistory } from '../lib/job-history.svelte';
+  import OlderJobs from '../components/OlderJobs.svelte';
   import RecentJobs from '../components/RecentJobs.svelte';
   import Badge from '../components/Badge.svelte';
-  import type { Host, JobSummary, NewJob, Workflow } from '../lib/types';
+  import type { Host, NewJob, Workflow } from '../lib/types';
 
   const hosts = $derived(brewery.state?.hosts ?? []);
   const models = $derived(brewery.state?.models ?? []);
-  const jobs = $derived(brewery.state?.jobs ?? []);
   const prompts = $derived(brewery.state?.prompts ?? []);
   const bundles = $derived(models.filter((m) => BUNDLE_KINDS.has(m.kind)));
 
@@ -48,24 +50,24 @@
   const refResults = ['gsm8k-predictions', 'gsm8k-baseline', 'gsm8k-evaluation'];
 
   // ---- Report status per bundle (three separate lines) ----
+  const REPORT_KINDS = ['verify', 'generate', 'evaluate'];
+  // The last report of a bundle can be older than the snapshot. Without it, "Not run" would be wrong.
+  const history = new JobHistory(() => bundles.flatMap((b) => REPORT_KINDS.map((kind) => ({ kind, input_id: b.id }))), {
+    limit: 20, skip: ({ kind, input_id }, known) => !!latestVerdictJob(known, kind!, input_id!),
+  });
+  const jobs = $derived(history.jobs);
   // Load terminal detail records for the latest verify/generate/evaluate job of each bundle.
   $effect(() => {
-    for (const b of bundles) {
-      for (const kind of ['verify', 'generate', 'evaluate']) {
-        const j = latestJobFor(jobs, kind, b.id);
-        if (j && isTerminal(j.state) && !brewery.details[j.id]) void brewery.loadJob(j.id).catch(() => {});
-      }
+    for (const b of bundles) for (const kind of REPORT_KINDS) {
+      const j = latestVerdictJob(jobs, kind, b.id);
+      if (j) brewery.ensureJob(j.id);
     }
   });
   function lines(id: string): { name: string; line: ReportLine }[] {
-    const pick = (kind: string) => {
-      const j: JobSummary | null = latestJobFor(jobs, kind, id);
-      return [j, j ? brewery.details[j.id] : undefined] as const;
-    };
     return [
-      { name: 'File verification', line: verificationLine(...pick('verify')) },
-      { name: 'Generation', line: generationLine(...pick('generate')) },
-      { name: 'GSM8K score', line: benchmarkLine(...pick('evaluate')) },
+      { name: 'File verification', line: bundleLine(jobs, brewery.details, 'verify', id, verificationLine) },
+      { name: 'Generation', line: bundleLine(jobs, brewery.details, 'generate', id, generationLine) },
+      { name: 'GSM8K score', line: bundleLine(jobs, brewery.details, 'evaluate', id, benchmarkLine) },
     ];
   }
 
@@ -153,6 +155,8 @@
     {#if bundles.length === 0}
       <p class="empty">No bundles in the <a href="#/library">Library</a>. Convert a checkpoint, or register a bundle directory.</p>
     {:else}
+      {#if history.error}<div style="margin:12px 16px"><OlderJobs {history} what="reports" /></div>
+      {:else if history.busy}<p class="xs muted" style="margin:12px 16px 0" role="status">Reading older jobs. A bundle can have an older report.</p>{/if}
       <div class="table-wrap">
         <table class="data status stackable">
           <caption class="sr-only">Latest file verification, generation and GSM8K score for each bundle</caption>
@@ -169,13 +173,20 @@
               <tr>
                 <th scope="row">
                   <div class="break">{modelLabel(b)}</div>
-                  <div class="xs muted">{b.kind} · {hostName(hosts, b.host)}</div>
+                  <div class="xs muted">{kindLabel(b.kind)} · {hostName(hosts, b.host)}</div>
                 </th>
                 {#each lines(b.id) as { name, line } (name)}
                   <td data-label={name}>
                     <Badge tone={lineTone(line.status)} label={line.label} />
+                    {#if line.at}<span class="xs muted num">{line.at}</span>{/if}
                     <div class="xs muted break" style="margin-top:4px">{line.detail}</div>
                     {#if line.jobId}<a class="xs" href="#/jobs/{encodeURIComponent(line.jobId)}" aria-label="{name} job for {modelLabel(b)}">Job</a>{/if}
+                    {#if line.previous}
+                      <div class="xs muted break previous">
+                        Previous: <strong>{line.previous.label}</strong>{#if line.previous.at}, {line.previous.at}{/if}. {line.previous.detail}
+                        {#if line.previous.jobId}<a href="#/jobs/{encodeURIComponent(line.previous.jobId)}" aria-label="Previous {name} job for {modelLabel(b)}">Job</a>{/if}
+                      </div>
+                    {/if}
                   </td>
                 {/each}
               </tr>
@@ -308,9 +319,7 @@
 </div>
 
 {#snippet queue(label: string, fields: Blocker[], hosts: Blocker[], s: Submitter, submit: (event: MouseEvent) => Promise<unknown>)}
-  <div>
-    <button type="button" class="btn primary" disabled={s.busy || fields.length > 0 || hosts.length > 0} aria-busy={s.busy} onclick={submit}>{s.busy ? 'Submitting…' : label}</button>
-  </div>
+  <Submit blockers={[...fields, ...hosts].map(blockerText)} busy={s.busy} onclick={submit}>{label}</Submit>
   <SubmitStatus {s} />
 {/snippet}
 
@@ -337,6 +346,11 @@
   }
   .status td {
     min-width: 170px;
+  }
+  .previous {
+    margin-top: var(--s-1);
+    padding-top: var(--s-1);
+    border-top: 1px solid var(--line-soft);
   }
   .seg {
     display: flex;

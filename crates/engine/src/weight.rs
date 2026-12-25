@@ -1,4 +1,6 @@
-use crate::{bounded, child_budget, child_threads, converter, integrity, progress::Progress, Job};
+use crate::{
+    bounded, child_budget, child_threads, finalise, integrity, progress::Progress, supervise, Job,
+};
 use anyhow::{bail, ensure, Context, Result};
 use brewery_worker::weight_source;
 use serde::Deserialize;
@@ -92,6 +94,9 @@ enum Mode {
     Apply(Apply),
 }
 
+// The SafeTensors helper's own inventory limit (tools/weight_safetensors.py).
+const MAX_TENSORS: u64 = 100_000;
+
 fn rank_ok(index: &[u64]) -> bool {
     (1..=4).contains(&index.len())
 }
@@ -114,7 +119,7 @@ impl Mode {
                     Some("inventory") => {
                         let v: Inventory = serde_json::from_value(options)?;
                         ensure!(
-                            v.offset <= 16384 && (1..=128).contains(&v.limit),
+                            v.offset <= MAX_TENSORS && (1..=128).contains(&v.limit),
                             "invalid inventory page"
                         );
                         Self::Inventory(v)
@@ -418,7 +423,7 @@ pub(crate) fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         .env("CUDA_VISIBLE_DEVICES", "")
         .env("HIP_VISIBLE_DEVICES", "")
         .env("ROCR_VISIBLE_DEVICES", "");
-    child_budget(&mut cmd, child_threads(None)?.min(4));
+    child_budget(&mut cmd, child_threads(None)?);
     let source_path = if let Some(source) = &safe_source {
         if source.has_proof() && supports_source_pins(&executable, work, &stamp)? {
             source.pin_for_sandbox(&mut cmd, &ids[0], source_kind == "hf")?
@@ -650,9 +655,8 @@ pub(crate) fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
                     Ok(())
                 })?;
             result["verified"] = json!(true);
-            if packed || native_safe {
-                result["proposal_sha256"] = json!(ids[1].sha256);
-            }
+            // The controller binds each apply receipt to the reviewed proposal.
+            result["proposal_sha256"] = json!(ids[1].sha256);
             report["verified"] = json!(true);
         }
     }
@@ -698,7 +702,7 @@ fn dimensions(value: &Value) -> Option<Vec<u64>> {
 fn check_inventory(report: &Value, request: &Inventory, policy: CodecPolicy) -> Result<()> {
     let total = report["total"]
         .as_u64()
-        .filter(|n| (1..=16384).contains(n))
+        .filter(|n| (1..=MAX_TENSORS).contains(n))
         .context("invalid weight inventory total")?;
     let tensors = report["tensors"]
         .as_array()
@@ -888,7 +892,7 @@ fn publish(
     validate(&id)?;
     id.check()?;
     let mut phase = progress.start("publish_output", "items", Some(1));
-    converter::publish_directory(path, target)?;
+    finalise::publish(path, target)?;
     phase.advance(1);
     phase.finish();
     Ok(id.artifact(target, kind))
@@ -957,6 +961,7 @@ fn capture(
         .stdin(Stdio::null())
         .stdout(stdout.try_clone()?)
         .stderr(stderr.try_clone()?)
+        .process_group(0)
         .spawn()?;
     let start = Instant::now();
     let seconds = if native_safe && apply {
@@ -972,11 +977,20 @@ fn capture(
         if !size.is_ok_and(|(a, b)| a <= JSON && b <= JSON)
             || start.elapsed() >= Duration::from_secs(seconds)
         {
-            let _ = child.kill();
-            let _ = child.wait();
+            supervise::kill_group(&mut child);
             bail!("weight helper exceeded output or time limit");
         }
         if let Some(status) = child.try_wait()? {
+            if !status.success() && native_safe {
+                // The helper checks each chunk that it consumes.
+                stderr.rewind()?;
+                let text = bounded(&mut stderr, JSON)?;
+                ensure!(
+                    !String::from_utf8_lossy(&text).contains("chunk SHA-256 mismatch"),
+                    "{}: a consumed chunk differs from the preparation record",
+                    weight_source::SOURCE_CHANGED
+                );
+            }
             ensure!(
                 status.success(),
                 "weight helper rejected the job ({status})"

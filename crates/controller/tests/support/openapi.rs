@@ -22,8 +22,19 @@ fn discovery_serves_json_under_the_loopback_guard() {
     assert!(
         headers
             .lines()
-            .any(|line| line == "cache-control: no-store")
+            .any(|line| line == "cache-control: no-cache")
     );
+    let tag = head
+        .lines()
+        .find_map(|line| line.strip_prefix("etag: "))
+        .expect("a fixed document has an ETag");
+    let (status, empty) = app.request(
+        "GET",
+        "/api/openapi.json",
+        None,
+        &format!("If-None-Match: {tag}\r\n"),
+    );
+    assert_eq!((status, empty.as_str()), (304, ""));
     assert_eq!(body, CONTRACT);
     let (status, _) = app.request(
         "GET",
@@ -97,231 +108,17 @@ fn contract_covers_the_controller_operations_and_resolves_local_refs() {
                 })
         })
         .collect::<BTreeSet<_>>();
-    let expected = BTreeSet::from([
-        ("get", "/api/openapi.json", "getOpenApi"),
-        ("get", "/api/interp/benchmark", "getInterpBenchmark"),
-        ("get", "/api/findings", "listFindings"),
-        ("post", "/api/findings", "createFinding"),
-        ("get", "/api/findings/{id}", "getFinding"),
-        ("post", "/api/findings/{id}/evidence", "addFindingEvidence"),
-        ("post", "/api/findings/{id}/replay", "replayFinding"),
-        ("get", "/api/state", "getState"),
-        ("get", "/api/releases/activation", "getReleaseActivation"),
-        ("get", "/api/evaluation-sets", "listEvaluationSets"),
-        ("get", "/api/directions", "listDirections"),
-        ("get", "/api/directions/export", "exportDirection"),
-        ("post", "/api/admin/directions/import", "importDirection"),
-        ("post", "/api/admin/hf-publish", "publishHf"),
-        (
-            "post",
-            "/api/admin/directions/{id}/versions/{version}/annotations",
-            "appendDirectionAnnotation",
-        ),
-        (
-            "post",
-            "/api/admin/evaluation-sets",
-            "registerEvaluationSet",
-        ),
-        ("get", "/api/events", "streamEvents"),
-        ("get", "/api/settings/agent-provider", "getAgentProvider"),
-        ("put", "/api/settings/agent-provider", "putAgentProvider"),
-        (
-            "put",
-            "/api/settings/agent-provider/key",
-            "setAgentProviderKey",
-        ),
-        (
-            "delete",
-            "/api/settings/agent-provider/key",
-            "removeAgentProviderKey",
-        ),
-        ("get", "/api/agent/sessions", "listAgentSessions"),
-        ("post", "/api/agent/sessions", "startAgentSession"),
-        ("get", "/api/agent/sessions/{id}", "getAgentSession"),
-        (
-            "post",
-            "/api/agent/sessions/{id}/cancel",
-            "cancelAgentSession",
-        ),
-        ("post", "/api/suggestions/paths", "suggestPaths"),
-        ("get", "/mcp", "getMcpStream"),
-        ("post", "/mcp", "sendMcpMessage"),
-        ("get", "/api/models", "listModels"),
-        ("get", "/api/models/{id}/lineage", "readLineage"),
-        (
-            "get",
-            "/api/directions/{id}/versions/{version}",
-            "getDirection",
-        ),
-        ("post", "/api/models", "createModel"),
-        (
-            "post",
-            "/api/models/weight-calibration",
-            "registerWeightCalibration",
-        ),
-        ("delete", "/api/models/{id}", "deleteModel"),
-        ("get", "/api/scratch", "listScratch"),
-        ("post", "/api/weight-spectra", "queueWeightSpectra"),
-        ("get", "/api/diff/tensors", "diffTensors"),
-        ("get", "/api/diff/traces", "diffTraces"),
-        ("get", "/api/diff/behavior", "diffBehavior"),
-        ("get", "/api/diff/token-loss", "diffTokenLoss"),
-        ("post", "/api/scratch", "createScratch"),
-        ("post", "/api/scratch/merge", "mergeModels"),
-        ("post", "/api/scratch/heretic", "runHeretic"),
-        ("post", "/api/scratch/heretic_reproduce", "reproduceHeretic"),
-        ("post", "/api/scratch/compile_program", "compileProgram"),
-        ("post", "/api/scratch/{id}/run_program", "runProgram"),
-        ("get", "/api/scratch/{id}", "getScratch"),
-        ("post", "/api/scratch/{id}/edits", "editScratch"),
-        (
-            "post",
-            "/api/scratch/{id}/ablate_direction",
-            "ablateScratchDirection",
-        ),
-        (
-            "post",
-            "/api/scratch/{id}/search_ablation",
-            "searchAblation",
-        ),
-        ("post", "/api/scratch/{id}/rome", "romeEdit"),
-        ("post", "/api/scratch/{id}/memit", "memitEdit"),
-        ("post", "/api/scratch/{id}/alphaedit", "alphaEdit"),
-        ("post", "/api/scratch/{id}/prune", "pruneScratch"),
-        (
-            "post",
-            "/api/scratch/experts/{id}/plan",
-            "planScratchExperts",
-        ),
-        (
-            "post",
-            "/api/scratch/experts/{id}/prune",
-            "pruneScratchExperts",
-        ),
-        ("get", "/api/scratch/{id}/delta", "getScratchDelta"),
-        ("post", "/api/scratch/{id}/revert_indexed", "revertIndexedScratch"),
-        ("post", "/api/scratch/{id}/gguf", "convertScratchGguf"),
-        ("get", "/api/scratch/{id}/checks", "getScratchChecks"),
-        ("post", "/api/scratch/{id}/checks", "runScratchChecks"),
-        ("post", "/api/scratch/{id}/discard", "discardScratch"),
-        (
-            "post",
-            "/api/scratch/{id}/publish-request",
-            "requestScratchPublish",
-        ),
-        ("post", "/api/admin/scratch/{id}/approve", "approveScratch"),
-        ("post", "/api/prompts", "createPrompt"),
-        ("put", "/api/prompts/{id}", "updatePrompt"),
-        ("delete", "/api/prompts/{id}", "deletePrompt"),
-        ("post", "/api/jobs", "createJob"),
-        ("get", "/api/jobs/{id}", "getJob"),
-        ("get", "/api/jobs/{id}/trace", "getTraceManifest"),
-        ("get", "/api/jobs/{id}/sensitivity", "getTensorSensitivity"),
-        ("get", "/api/jobs/{id}/circuit", "getCircuit"),
-        (
-            "get",
-            "/api/jobs/{id}/quantization-damage",
-            "getQuantizationDamage",
-        ),
-        ("get", "/api/jobs/{id}/trace/tensor", "getTraceTensor"),
-        ("get", "/api/jobs/{id}/trace/features", "readFeatureTrace"),
-        (
-            "get",
-            "/api/jobs/{id}/trace/logit-lens",
-            "getTraceLogitLens",
-        ),
-        (
-            "get",
-            "/api/jobs/{id}/trace/model-logits",
-            "getTraceModelLogits",
-        ),
-        (
-            "get",
-            "/api/jobs/{id}/trace/routing-atlas",
-            "getRoutingAtlas",
-        ),
-        ("get", "/api/interventions", "listInterventions"),
-        ("get", "/api/saes", "listSaes"),
-        ("post", "/api/saes", "createSae"),
-        ("post", "/api/crosscoders", "importCrosscoder"),
-        ("get", "/api/crosscoders/{id}", "getCrosscoderDiff"),
-        (
-            "get",
-            "/api/crosscoders/{id}/safetensors",
-            "exportCrosscoderWeights",
-        ),
-        ("post", "/api/saes/{id}/versions", "createSaeVersion"),
-        ("get", "/api/saes/{id}/versions/{version}", "getSaeVersion"),
-        (
-            "get",
-            "/api/saes/{id}/versions/{version}/safetensors",
-            "exportSaeWeights",
-        ),
-        ("post", "/api/interventions", "createIntervention"),
-        (
-            "post",
-            "/api/interventions/{id}/versions",
-            "createInterventionVersion",
-        ),
-        (
-            "get",
-            "/api/interventions/{id}/versions/{version}",
-            "getInterventionVersion",
-        ),
-        (
-            "get",
-            "/api/interventions/{id}/versions/{version}/gguf",
-            "exportInterventionGguf",
-        ),
-        ("post", "/api/jobs/{id}/cancel", "cancelJob"),
-        ("post", "/api/conversions", "createConversion"),
-        (
-            "post",
-            "/api/conversions/eligibility",
-            "checkConversionEligibility",
-        ),
-        ("get", "/api/conversions", "listConversions"),
-        ("get", "/api/conversions/{id}", "getConversion"),
-        ("post", "/api/conversions/{id}/cancel", "cancelConversion"),
-        ("get", "/api/settings", "getSettings"),
-        ("put", "/api/settings/{host}", "putSettings"),
-        ("get", "/api/settings/hf-tokens", "getHfTokenStatus"),
-        ("put", "/api/settings/{host}/hf-token", "setHfToken"),
-        ("delete", "/api/settings/{host}/hf-token", "removeHfToken"),
-        ("get", "/api/admin/state", "getAdminState"),
-        (
-            "post",
-            "/api/admin/model-directories/plan",
-            "planModelDirectory",
-        ),
-        (
-            "post",
-            "/api/admin/model-directories/confirm",
-            "confirmModelDirectory",
-        ),
-        ("post", "/api/admin/actions", "applyAdminAction"),
-        ("get", "/api/admin/ssh-identities", "listSshIdentities"),
-        ("post", "/api/admin/ssh-host-key", "probeSshHostKey"),
-        ("get", "/api/admin/ssh-hosts", "listSshHosts"),
-        ("post", "/api/admin/ssh-hosts", "createSshHost"),
-        ("put", "/api/admin/ssh-hosts/{id}", "updateSshHost"),
-        ("delete", "/api/admin/ssh-hosts/{id}", "removeSshHost"),
-        (
-            "post",
-            "/api/admin/ssh-hosts/{id}/action",
-            "provisionSshHost",
-        ),
-        ("get", "/api/profiles/catalog", "getProfileCatalog"),
-        ("get", "/api/profiles/gguf-catalog", "getGgufCatalog"),
-        (
-            "get",
-            "/api/profiles/{revision}/export-options",
-            "getProfileExportOptions",
-        ),
-        ("get", "/api/profiles", "listProfiles"),
-        ("post", "/api/profiles", "saveProfile"),
-    ]);
-    assert_eq!(operations, expected);
+    let served = served_routes();
+    let documented: BTreeSet<_> = operations
+        .iter()
+        .map(|(method, path, _)| (method.to_string(), unnamed_parameters(path)))
+        .collect();
+    let missing: Vec<_> = served.difference(&documented).collect();
+    let unserved: Vec<_> = documented.difference(&served).collect();
+    assert!(
+        missing.is_empty() && unserved.is_empty(),
+        "served and not documented: {missing:?}; documented and not served: {unserved:?}"
+    );
     for (route, schema) in [
         ("/api/interventions", "CreateIntervention"),
         ("/api/interventions/{id}/versions", "NewInterventionVersion"),
@@ -363,7 +160,8 @@ fn contract_covers_the_controller_operations_and_resolves_local_refs() {
             "heretic",
             "heretic_reproduce",
             "imported_direction",
-            "runtime"
+            "runtime",
+            "weight_prepare"
         ])
     );
     assert_eq!(
@@ -374,6 +172,84 @@ fn contract_covers_the_controller_operations_and_resolves_local_refs() {
     let ids: BTreeSet<_> = operations.iter().map(|entry| entry.2).collect();
     assert_eq!(ids.len(), operations.len());
     walk_refs(&contract, &contract);
+}
+
+fn unnamed_parameters(path: &str) -> String {
+    path.split('/')
+        .map(|part| if part.starts_with('{') { "{}" } else { part })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn sources(directory: &std::path::Path, found: &mut Vec<String>) {
+    for entry in std::fs::read_dir(directory).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            sources(&path, found);
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            found.push(std::fs::read_to_string(path).unwrap());
+        }
+    }
+}
+
+/// Each method and path that a `.route(` call of the controller serves. All
+/// routers are nested under /api, apart from /mcp.
+fn served_routes() -> BTreeSet<(String, String)> {
+    let mut files = Vec::new();
+    sources(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut files,
+    );
+    let mut routes = BTreeSet::new();
+    for source in &files {
+        // Another way to add a route would escape this list.
+        for other in [".route_service(", ".nest_service("] {
+            assert!(!source.contains(other), "list the routes of {other}");
+        }
+        assert_eq!(
+            source.matches(".nest(").count(),
+            source.matches(".nest(\"/api\",").count(),
+            "list the routes of a new nest"
+        );
+        for call in source.split(".route(").skip(1) {
+            let mut depth = 1;
+            let end = call
+                .find(|c| {
+                    depth += i32::from(c == '(') - i32::from(c == ')');
+                    depth == 0
+                })
+                .expect("a closed .route( call");
+            let call = &call[..end];
+            let (path, handlers) = call
+                .trim_start()
+                .strip_prefix('"')
+                .and_then(|call| call.split_once('"'))
+                .expect("a literal route path");
+            let path = match path {
+                "/mcp" => path.to_owned(),
+                _ => format!("/api{}", unnamed_parameters(path)),
+            };
+            let before = routes.len();
+            for (handler, methods) in [
+                ("get", &["get"][..]),
+                ("post", &["post"]),
+                ("put", &["put"]),
+                ("delete", &["delete"]),
+                ("patch", &["patch"]),
+                // /mcp answers each other method with 405.
+                ("any", &["get", "post"]),
+            ] {
+                let used = handlers.match_indices(&format!("{handler}(")).any(|(at, _)| {
+                    !handlers[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_')
+                });
+                if used {
+                    routes.extend(methods.iter().map(|m| (m.to_string(), path.clone())));
+                }
+            }
+            assert!(routes.len() > before, "no method found for {path}");
+        }
+    }
+    routes
 }
 
 fn walk_refs(document: &Value, node: &Value) {

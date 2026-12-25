@@ -12,13 +12,15 @@ import torch
 from mergekit.merge_methods.base import TensorBatch, TensorGroup
 from mergekit.merge_methods.registry import get
 
+from acceptance_common import require
+
 
 FIXTURE = Path(__file__).resolve().parents[1] / "crates/worker/src/weight_source/scratch/merge/reference.json"
 
 
 def reference():
-    assert importlib.metadata.version("mergekit") == "0.1.5"
-    assert torch.__version__ == "2.9.1+cpu"
+    require(importlib.metadata.version("mergekit") == "0.1.5")
+    require(torch.__version__ == "2.9.1+cpu")
     torch.set_num_threads(1)
     torch.manual_seed(2026)
     base = [0.5, -0.5, 1, -1, 1, 2, 0, 0, 2, -2]

@@ -13,7 +13,8 @@ const MAX_TOKENS: usize = 512;
 const MAX_SCALARS: usize = 16_777_216;
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
 const HELP: &str = "\
-Usage: trace-parity [--require-moe] [--require-shared-gate] [--atol N] [--rtol N] CPU.json GPU.json
+Usage: trace-parity [--require-moe] [--require-shared-gate] [--require-full-offload]
+                    [--atol N] [--rtol N] CPU.json GPU.json
 
 Compare two Lanternfish replay v1 JSON files of the same GGUF and fixed tokens.
 The CPU file is the reference. Both prefill and singleton decode are required,
@@ -22,10 +23,14 @@ Each position needs attention and FFN RMS coverage. A null layer signal declares
 an omission, which must match the CPU; omitted keys are invalid.
 MoE traces need routing IDs and weights on at least one layer at each position.
 Routing IDs and order must match exactly. Each step needs observed matmul on
-its requested backend. CPU traces must have zero GPU compute.
+its requested backend. CPU traces must have zero GPU compute. A logit row,
+residual, RMS or routing weight row that is zero is not evidence. The result
+shows the GPU placement; a mixed placement can pass without the flag below.
 
   --require-moe          Reject a dense model for a MoE test.
   --require-shared-gate  Require shared-gate coverage at each position.
+  --require-full-offload Require all layers plus the output layer on the GPU
+                         and no CPU matmul in the GPU trace. For release use.
   --atol N, --rtol N     Override one tolerance column for all numeric signals.
                          Diagnostic only; not valid for release evidence.
 
@@ -47,6 +52,7 @@ Record device/driver inventory and build provenance independently for release.
 struct Options {
     require_moe: bool,
     require_shared_gate: bool,
+    require_full_offload: bool,
     atol: Option<f32>,
     rtol: Option<f32>,
 }
@@ -67,6 +73,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<(Options, Path
             (true, Some("--")) => flags = false,
             (true, Some("--require-moe")) => options.require_moe = true,
             (true, Some("--require-shared-gate")) => options.require_shared_gate = true,
+            (true, Some("--require-full-offload")) => options.require_full_offload = true,
             (true, Some(flag @ ("--atol" | "--rtol"))) => {
                 let value = args
                     .next()
@@ -340,6 +347,14 @@ fn validate_trace(run: &Trace, backend: Backend, options: &Options) -> Result<()
         })?;
     }
     validate_execution(run, backend)?;
+    if options.require_full_offload && backend == Backend::Gpu {
+        let layers = run.execution.requested_gpu_layers;
+        require(
+            (layers == -1 || usize::try_from(layers).is_ok_and(|n| n > m.n_layers))
+                && run.execution.steps.iter().all(|s| s.cpu_matmul_nodes == 0),
+            || "--require-full-offload: the GPU trace is not a full offload".into(),
+        )?;
+    }
     require(run.positions.len() == count, || {
         "positions must cover every prefill and decode token".into()
     })?;
@@ -356,11 +371,27 @@ fn validate_trace(run: &Trace, backend: Backend, options: &Options) -> Result<()
             p.logits.len() == m.vocab && p.layers.len() == m.n_layers,
             || format!("position {i}: logits or layer count does not match model dimensions"),
         )?;
+        require(!zero(&p.logits), || {
+            format!("position {i}: logits are all zero")
+        })?;
         let (mut attn, mut ffn, mut routed, mut shared) = (false, false, false, false);
         for (j, layer) in p.layers.iter().enumerate() {
             require(layer.layer == j && layer.residual.len() == m.hidden, || {
                 format!("position {i} layer {j}: incorrect layer index or residual width")
             })?;
+            for (name, row) in [
+                ("residual", Some(layer.residual.as_slice())),
+                (
+                    "attn_rms",
+                    layer.attn_rms.as_ref().map(std::slice::from_ref),
+                ),
+                ("ffn_rms", layer.ffn_rms.as_ref().map(std::slice::from_ref)),
+                ("expert_weights", layer.expert_weights.as_deref()),
+            ] {
+                require(!row.is_some_and(zero), || {
+                    format!("position {i} layer {j}: {name} is all zero")
+                })?;
+            }
             attn |= layer.attn_rms.is_some();
             ffn |= layer.ffn_rms.is_some();
             shared |= layer.shared_gate.is_some();
@@ -395,6 +426,10 @@ fn validate_trace(run: &Trace, backend: Backend, options: &Options) -> Result<()
         })?;
     }
     Ok(())
+}
+
+fn zero(values: &[f32]) -> bool {
+    !values.is_empty() && values.iter().all(|&v| v == 0.0)
 }
 
 #[derive(Clone, Copy)]
@@ -600,6 +635,13 @@ fn run(options: Options, cpu_path: &Path, gpu_path: &Path) -> Result<()> {
         cpu.prefill_tokens.len(),
         cpu.decode_tokens.len(),
         cpu.model.n_layers,
+    );
+    let steps = &gpu.execution.steps;
+    println!(
+        "GPU placement: requested_gpu_layers={}, gpu_matmul_nodes={}, cpu_matmul_nodes={}",
+        gpu.execution.requested_gpu_layers,
+        steps.iter().map(|s| s.gpu_matmul_nodes).sum::<usize>(),
+        steps.iter().map(|s| s.cpu_matmul_nodes).sum::<usize>(),
     );
     println!(
         "Layer-position coverage: residual={slots}/{slots}, attn_rms={}/{slots}, ffn_rms={}/{slots}, routing={}/{slots}, shared_gate={}/{slots} (remaining slots explicitly null)",

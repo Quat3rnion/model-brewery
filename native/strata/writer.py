@@ -1,6 +1,7 @@
 """Write a derived, text-only Qwen4 Balanced STRATA v1.2 prototype."""
 
 import argparse
+from collections import namedtuple
 from contextlib import ExitStack
 import ctypes as c
 import fcntl
@@ -12,6 +13,7 @@ import mmap
 import os
 from pathlib import Path
 import re
+import signal
 import stat
 import struct
 import subprocess
@@ -41,6 +43,9 @@ BASE = "Qwen/Qwen4-35B-A3B@c06f0c19d9411aba77f8d5948f69ae825c7161cb"
 TEMPLATE = "strata-engine/Qwen4-35B-A3B-Strata@e41f3637798568c4e0f7844bf14c217bbbe0f69e"
 RUNTIME = "Niko1221/Strata@209be8e612f987e3f1ccb76f74e2dd16368106eb"
 ROOT = "model.language_model.layers."
+# The Balanced text geometry. The tests run the same path on a smaller one.
+Geometry = namedtuple("Geometry", "hidden ffn layers experts lookup trunk")
+BALANCED = Geometry(2048, 512, 40, 256, 891, 894)
 PLE_VERIFIER = EVIDENCE / "native-ple"
 PLE_PROFILE_SCRIPT_SHA256 = "29453c15bf571a93d83bd35c83d40b5441921a96ececebc8f0407bd8ab69c634"
 PLE_SCRIPT_SHA256 = "e3b8eab58e9f5bf1e12644761718dfa1387cb230f7113691dbc3d8e6f37c7536"
@@ -314,6 +319,13 @@ def verify_ple(stack, paths, manifest=None):
     ple, plestamp = held(ple_path, os.O_DIRECT)
     donor, donorstamp = held(donor_path, os.O_DIRECT)
     publication = dict(zip(("dev", "ino", "bytes", "mtime_ns"), plestamp[:4]))
+    record = rec.get("publication")
+    if record != publication:
+        stale = sorted(key for key, value in publication.items()
+                       if not isinstance(record, dict) or record.get(key) != value)
+        require(False, "native PLE receipt publication record does not match the held companion "
+                       f"(differs: {', '.join(stale) or 'extra fields'}). Btrfs can change the device "
+                       "number at a mount; publish the companion receipt again")
     want = {"schema_version": 1, "mode": "native", "source": spec["source"], "donor": spec["donor"],
             "coverage": spec["coverage"], "format": native, "evidence": spec.get("evidence", {}),
             "publication": publication,
@@ -571,12 +583,12 @@ def provenance(mock, manifest=None):
               "mock": mock, "release_qualified": False, "official_equivalence": False}
     if not mock:
         common.update({
-            "base": BASE, "published_source_tree_sha256": TREE,
+            "published_source_tree_sha256": TREE,
             "source_binding": "all 33 LFS files plus index/config/edit-record verified by SHA-256",
             "layout_assignment": TEMPLATE, "official_calibration_reused": False,
             "runtime_qualified": False, "generation_and_release_gated": True,
             "text_trunk_tensors_reencoded": 891, "fused_routed_tensors_reencoded": 80,
-            "edited_source_tensors_covered": 120, "expert_slabs_reencoded": 10240,
+            "expert_slabs_reencoded": 10240,
             "wsp": "generated unit FP16 scales; no calibrated scales reused",
             "expert_profile": "generated uniform prior; identity rank fallback",
             "runtime_scope": "ONLY pinned strata-q4-lite CUDA/HIP --ids/--jobs, non-draft text; "
@@ -585,7 +597,9 @@ def provenance(mock, manifest=None):
             "section5": {"role": "reused standalone codec/FWHT golden vectors only", "sha256": PIN["s5"]},
         })
         if manifest is None:
-            common["source"] = f"{SOURCE}@{REV}"
+            # A manifest source has no edit record to support these two claims.
+            common.update({"base": BASE, "edited_source_tensors_covered": 120,
+                           "source": f"{SOURCE}@{REV}"})
         else:
             source = manifest["source"]
             common.update({
@@ -672,6 +686,20 @@ class Section:
             self.add(bytes(min(n - self.size, CHUNK)))
 
 
+def probe_output(directory):
+    """Write one page first: an unusable output file system fails before hours of work."""
+    fd, tmp = tempfile.mkstemp(prefix=".probe.", dir=directory)
+    try:
+        with ExitStack() as stack:
+            stack.callback(os.close, fd)
+            buffer = direct_buffer(stack)
+            DirectOutput(fd, buffer).finish(bytes(PAGE))
+            # Requires ownership, direct I/O, FIEMAP and plain extents.
+            DirectReader(stack, fd, Path(tmp), buffer).read_at(0, PAGE, cold=True)
+    finally:
+        os.unlink(tmp)
+
+
 def emit(path, parts, pro, check=lambda: None):
     """Emit the six page-aligned sections, then audit actual bytes before publishing."""
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
@@ -744,27 +772,29 @@ def layout(path, source):
     return d, s3, s5, size
 
 
-def prepare(source, layout_dir, companion=None, manifest_record=None):
+def prepare(source, layout_dir, companion=None, manifest_record=None, geometry=BALANCED):
+    g = geometry
     if manifest_record is not None:
         check_ple_constants(source, companion)
     man, directory, selfcheck, sizes = layout(layout_dir, source)
-    items, physical = expert_layout(directory, 2048, 512, 40, 256, sizes[4])
-    aux = auxiliary(items, 40, 256)
+    items, physical = expert_layout(directory, g.hidden, g.ffn, g.layers, g.experts, sizes[4])
+    aux = auxiliary(items, g.layers, g.experts)
     trunk = sorted(man["trunk_tensors"], key=lambda t: t["offset"])
     lookup = {t["name"]: source.tensor(t["name"], t["shape"]) for t in trunk if t["name"] not in aux}
     experts = [
-        (source.tensor(f"{ROOT}{l}.mlp.experts.gate_up_proj", (256, 1024, 2048)),
-         source.tensor(f"{ROOT}{l}.mlp.experts.down_proj", (256, 2048, 512))) for l in range(40)
+        (source.tensor(f"{ROOT}{l}.mlp.experts.gate_up_proj", (g.experts, 2 * g.ffn, g.hidden)),
+         source.tensor(f"{ROOT}{l}.mlp.experts.down_proj", (g.experts, g.hidden, g.ffn)))
+        for l in range(g.layers)
     ]
-    touched = [f"{ROOT}{i}.{suffix}" for i in range(40) for suffix in (
+    touched = [f"{ROOT}{i}.{suffix}" for i in range(g.layers) for suffix in (
         "self_attn.o_proj.weight" if (i + 1) % 4 == 0 else "linear_attn.out_proj.weight",
         "mlp.shared_expert.down_proj.weight")]
-    require(len(lookup) == 891 and len(trunk) == 894 and all(name in lookup for name in touched),
+    require(len(lookup) == g.lookup and len(trunk) == g.trunk and all(name in lookup for name in touched),
             "missing text or edited tensors")
-    require(all(lookup[name][2] == (2048, 4096) for name in touched[::2])
-            and all(lookup[name][2] == (2048, 512) for name in touched[1::2]),
+    require(all(lookup[name][2] == (g.hidden, 2 * g.hidden) for name in touched[::2])
+            and all(lookup[name][2] == (g.hidden, g.ffn) for name in touched[1::2]),
             "unexpected orientation for edited projections")
-    scales = np.ones(512, dtype="<f2")
+    scales = np.ones(g.ffn, dtype="<f2")
     pro = provenance(False, manifest=manifest_record)
     if companion is not None:
         pro["native_ple"] = companion
@@ -772,6 +802,8 @@ def prepare(source, layout_dir, companion=None, manifest_record=None):
                 "source_model": SOURCE if manifest_record is None else manifest_record["source"]["repo"],
                 "expert_ordering": "inherited slab layout; logical expert IDs",
                 "qwen4_balanced_writer": pro})
+    # The predicted pack size is exact only when the manifest fills section 0.
+    require(len(manifest_bytes(man)) == sizes[0], "manifest section differs from the template extent")
 
     def write_trunk(out):
         for t in trunk:
@@ -788,11 +820,11 @@ def prepare(source, layout_dir, companion=None, manifest_record=None):
     def write_experts(out):
         for logical, ent in physical:
             eid, gu, dn, _, _, off, length, down, _, _ = ent
-            g, d = experts[logical // 256]
+            gu_desc, dn_desc = experts[logical // g.experts]
             require(out.size == off, "expert write offset mismatch")
-            for b in slab(bfrows(g, eid), bfrows(d, eid), (gu, dn), scales):
+            for b in slab(bfrows(gu_desc, eid), bfrows(dn_desc, eid), (gu, dn), scales):
                 out.add(b)
-            require(out.size == off + down + (2048 * 512 // 256) * SB[dn], "wrong slab write size")
+            require(out.size == off + down + (g.hidden * g.ffn // 256) * SB[dn], "wrong slab write size")
             out.pad_to(off + length)
 
     return {0: lambda out: out.add(manifest_bytes(man)), 1: write_trunk,
@@ -924,6 +956,12 @@ def main():
     check.add_argument("--source-manifest", type=Path, default=None,
                        help="opt-in per-source manifest pinning one compatible edited source and its PLE evidence")
     a = p.parse_args()
+
+    def terminate(number, _):
+        # A cancel must run the cleanup that removes the partial pack.
+        raise SystemExit(128 + number)
+
+    signal.signal(signal.SIGTERM, terminate)
     try:
         require(sys.byteorder == "little", "writer needs a little-endian host")
         manifest = manifest_sha = None
@@ -941,6 +979,7 @@ def main():
             if a.command == "fixture":
                 receipt = emit(a.out, *example())
             else:
+                probe_output(a.out.parent)
                 with ExitStack() as stack:
                     companion, check_ple = verify_ple(stack, (a.ple, a.ple_donor, a.ple_receipt), manifest)
                     src = Safetensors(a.source_dir, stack, manifest)

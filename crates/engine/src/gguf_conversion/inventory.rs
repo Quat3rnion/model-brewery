@@ -1,5 +1,5 @@
 use crate::gguf::{number, read_string, scalar_width, skip};
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -261,8 +261,11 @@ impl Model {
                         alignment = v;
                     }
                 }
-                "split.count" | "split.no" | "split.tensors.count" => {
-                    bail!("split GGUF is not supported")
+                // A merged file keeps `split.count` with 0 parts.
+                "split.count" | "split.no" => {
+                    ensure!(ty == 2, "invalid GGUF split metadata");
+                    let limit = u64::from(key == "split.count");
+                    ensure!(number(&mut r, 2)? <= limit, "split GGUF is not supported");
                 }
                 _ if ty == 9 => {
                     let ty = number(&mut r, 4)?;
@@ -525,6 +528,21 @@ impl Model {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_merged_file_with_split_count_zero_opens() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/hf-publish/merged.gguf");
+        Model::open(&path, Namespace::Stock).unwrap();
+        let part = path.with_file_name("tiny-00002-of-00002.gguf");
+        let error = Model::open(&part, Namespace::Stock).err().unwrap();
+        assert!(error.to_string().contains("split"), "{error}");
     }
 }
 

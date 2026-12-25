@@ -1,7 +1,11 @@
 [Unit]
-Description=Model Brewery authenticated LAN HTTPS
+Description=Model Brewery LAN HTTPS (no login)
 Requires=model-brewery-lan-bridge.service
-After=model-brewery-lan-bridge.service network-online.target
+After=model-brewery-lan-bridge.service
+OnFailure=model-brewery-failure@%N.service
+# The LAN address can appear late at boot: retry for about five minutes.
+StartLimitIntervalSec=600
+StartLimitBurst=60
 
 [Service]
 WorkingDirectory=%h/.local/state/model-brewery-lan
@@ -10,7 +14,8 @@ ExecStart=%h/.local/lib/model-brewery/caddy run --config Caddyfile --adapter cad
 UMask=0077
 NoNewPrivileges=true
 Restart=on-failure
-RestartSec=4
+RestartMode=direct
+RestartSec=5
 
 [Install]
 WantedBy=default.target

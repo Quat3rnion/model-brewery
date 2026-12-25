@@ -5,6 +5,7 @@ mod compare;
 mod converter;
 mod damage;
 mod exl3_layer;
+mod finalise;
 mod gguf;
 mod gguf_conversion;
 mod gguf_quality;
@@ -28,6 +29,7 @@ mod scratch_locate;
 mod sensitivity;
 mod strata;
 mod strata_conversion;
+mod supervise;
 mod trace;
 mod w0_libraries;
 mod weight;
@@ -109,6 +111,7 @@ fn write_json(path: &Path, value: &Value) -> Result<()> {
     let mut file = create_file(path)?;
     serde_json::to_writer(&mut file, value)?;
     file.write_all(b"\n")?;
+    file.sync_all()?;
     Ok(())
 }
 
@@ -530,7 +533,8 @@ fn main() {
             println!("{result}");
             Ok(0)
         })(),
-        _ => run(),
+        [] => run(),
+        _ => Err(anyhow::anyhow!("unknown argument or argument list")),
     };
     let code = match result {
         Ok(code) => code,

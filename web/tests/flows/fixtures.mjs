@@ -1,4 +1,4 @@
-import { test as base } from '@playwright/test';
+import { expect, test as base } from '@playwright/test';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'vite';
@@ -25,6 +25,7 @@ export const test = base.extend({
     const controller = await startController(assets);
     try {
       await use(controller);
+      expect(controller.violations, 'mock replies that do not fit api/openapi.json').toEqual([]);
     } finally {
       await controller.close();
     }

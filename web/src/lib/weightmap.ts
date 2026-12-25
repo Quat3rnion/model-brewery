@@ -286,6 +286,22 @@ export function findRead(jobs: readonly JobSummary[], source: string, options: R
   return best;
 }
 
+const optionsKey = (options: Record<string, unknown>) => JSON.stringify(Object.keys(options).sort().map((k) => [k, options[k]]));
+
+/** findRead for many requests of one source: reads every job once. */
+export function readIndex(jobs: readonly JobSummary[], source: string): (options: Record<string, unknown>) => JobSummary | null {
+  const groups = new Map<string, JobSummary[]>();
+  for (const j of jobs) {
+    const o = obj(j.options);
+    if (j.kind !== 'weight_inspect' || j.input_ids.length !== 1 || j.input_ids[0] !== source || !o) continue;
+    const key = optionsKey(o);
+    const group = groups.get(key);
+    if (group) group.push(j);
+    else groups.set(key, [j]);
+  }
+  return (options) => findRead(groups.get(optionsKey(options)) ?? [], source, options);
+}
+
 export interface InventoryWalk {
   pages: InventoryPage[];
   job?: JobSummary;

@@ -1,4 +1,7 @@
-//! Provision only a separate, immutable editor lane for a defined SSH host.
+//! Provision a separate editor lane for a defined SSH host, and update its
+//! worker code inside the same generation.
+mod update;
+
 use crate::{
     Error,
     domain::Host,
@@ -39,6 +42,9 @@ pub(crate) struct Installer {
     helper: Option<PathBuf>,
     credentials: BTreeMap<String, Credential>,
     inspect: tokio::sync::Semaphore,
+    updates: tokio::sync::Semaphore,
+    /// The pin of the editor package that this release installs.
+    package: Option<String>,
 }
 
 pub(crate) const NO_LOGIN: &str =
@@ -132,6 +138,10 @@ impl Installer {
             helper,
             credentials,
             inspect: tokio::sync::Semaphore::new(1),
+            updates: tokio::sync::Semaphore::new(1),
+            package: env::var("BREWERY_REMOTE_EDITOR_PACKAGE_SHA256")
+                .ok()
+                .filter(|pin| brewery_worker::is_digest(pin)),
         })
     }
 
@@ -308,7 +318,7 @@ impl Installer {
             private_write(&config, &serde_json::to_vec(&json!({"hosts":{(id):{
                 "ssh":id,"ssh_config":ssh,"remote_worker":format!("{}/brewery-worker",installed.root),
                 "remote_config":format!("{}/worker.json",installed.root)
-            }}}))?)?;
+            }},"brewery":{"package":self.package}}))?)?;
             let status = run(dispatcher, &["status", id, &generation.to_string()], &[("BREWERY_DISPATCH_CONFIG", &config)], b"", 20).await?;
             let status: Value = serde_json::from_slice(&status)?;
             if status["state"] != "missing" {
@@ -343,7 +353,7 @@ fn trusted(path: &Path, forbidden: u32) -> bool {
     })
 }
 
-async fn run(
+pub(crate) async fn run(
     path: &Path,
     args: &[&str],
     vars: &[(&str, &PathBuf)],

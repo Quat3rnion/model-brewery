@@ -1,0 +1,4 @@
+# SHA-256 of the evidence reports that circuit_acceptance.md relies on.
+# Paths are relative to the scratch root of the qualification host, which is not
+# durable storage. A digest identifies a report; it does not recreate it.
+81975b83a987a08ba9b0d9cb2f5fb8ca04237752eb86a95e643f07b5d3e62c62  brewery-x5-evidence/report.json

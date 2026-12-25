@@ -1,10 +1,13 @@
+from http.client import BadStatusLine, IncompleteRead
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import time
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 import local_sm120
 from local_sm120 import HOST, controller, reconcile, request, save, stage
@@ -36,6 +39,72 @@ class LocalInstall(unittest.TestCase):
             })
             self.assertEqual(config["engine_env"]["BREWERY_EXPECTED_SOURCE_SHA256"],
                              local_sm120.SOURCE_SHA)
+            # The worker runs a pinned copy of the gate, not the working tree.
+            launcher = (run / "bin/admit-converter").read_text()
+            self.assertIn(str(run / "bin/local_sm120.py"), launcher)
+            self.assertNotIn(str(Path(local_sm120.__file__).resolve()), launcher)
+            guard = launcher.splitlines()[1]
+            self.assertEqual(subprocess.run(["sh", "-c", guard]).returncode, 0)
+            with (run / "bin/release_check.py").open("a") as script:
+                script.write("# changed\n")
+            self.assertNotEqual(subprocess.run(["sh", "-c", guard], capture_output=True).returncode, 0)
+
+
+class Polling(unittest.TestCase):
+    """record_job against a stub controller that answers badly."""
+
+    def poll(self, *replies):
+        done = ({"state": "succeeded", "has_result": True, "progress": ""}, b"{}")
+        self.calls = []
+
+        def stub(url, path, body=None):
+            self.calls.append(path)
+            reply = replies[len(self.calls) - 1] if len(self.calls) <= len(replies) else done
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        with tempfile.TemporaryDirectory() as folder:
+            run = Path(folder)
+            (run / "exports").mkdir()
+            with patch.multiple(local_sm120, request=stub, submit=lambda *_: "job"), \
+                    patch.object(local_sm120.time, "sleep", lambda _: None):
+                return local_sm120.record_job("url", run, "v2-convert", "convert", [], {}, seconds=30)
+
+    def test_truncated_and_single_undecodable_replies_keep_the_job(self):
+        self.poll(IncompleteRead(b""), BadStatusLine("x"), ValueError("half a body"))
+        self.assertNotIn("jobs/job/cancel", self.calls)
+
+    def test_a_missing_job_is_terminal(self):
+        missing = HTTPError("url", 404, "gone", {}, None)
+        with self.assertRaisesRegex(ValueError, "no job"):
+            self.poll(*[missing] * 3)
+        self.assertLessEqual(len(self.calls), 2)
+
+    def test_repeated_undecodable_replies_cancel_the_job(self):
+        running = ({"state": "running", "progress": ""}, b"{}")
+        replies = [ValueError("garbage")] * 5 + [running, running, ({"state": "cancelled"}, b"{}")]
+        with self.assertRaisesRegex(ValueError, "5 undecodable"):
+            self.poll(*replies)
+        self.assertIn("jobs/job/cancel", self.calls)
+
+
+class Evidence(unittest.TestCase):
+    def test_a_missing_required_file_blocks_the_evidence(self):
+        with tempfile.TemporaryDirectory() as folder:
+            run = Path(folder).resolve()
+            work = run / "worker/jobs/one/work"
+            (work / "converted").mkdir(parents=True)
+            (run / "artifacts").mkdir()
+            (work / "stderr.log").write_text("log")
+            job = {"id": "one", "kind": "convert", "result": {
+                "backend_receipt": {"processes": [{"stderr_log": str(work / "stderr.log")}]},
+                "artifact": {"path": str(work / "converted")}}}
+            source = run / "source"
+            source.mkdir()
+            (source / "model.safetensors.index.json").write_text("{}")
+            with self.assertRaisesRegex(ValueError, "required evidence file is missing"):
+                local_sm120.evidence(run, job, source)
 
 
 class SubmissionRecovery(unittest.TestCase):

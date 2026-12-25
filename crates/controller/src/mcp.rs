@@ -1,8 +1,13 @@
 //! Stateless MCP Streamable HTTP. Only fixed Brewery operations are exposed.
+mod page;
 mod tools;
 pub(crate) use tools::Server;
 
-use crate::web::{has_json, single};
+use crate::{
+    App,
+    domain::KINDS,
+    web::{ApiError, has_json, single},
+};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, FromRequest, Request, State},
@@ -11,7 +16,35 @@ use axum::{
     routing::any,
 };
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
+
+/// The worker capabilities of the snapshot, without the job, model and prompt
+/// lists. Those grow with use, so this route does not read them.
+pub(crate) async fn capabilities(State(app): State<Arc<App>>) -> Result<Json<Value>, ApiError> {
+    // The cursor first, as for the state snapshot.
+    let event_cursor = app
+        .read_store(|store| store.feed_cursor())
+        .map_err(ApiError::storage)?;
+    let mut hosts = crate::blocking(|| app.effective_hosts()).map_err(ApiError::storage)?;
+    for host in &mut hosts {
+        host.refresh_capability_reasons();
+    }
+    let capabilities: BTreeMap<_, _> = KINDS
+        .iter()
+        .map(|&kind| (kind, hosts.iter().any(|host| host.capabilities[kind])))
+        .collect();
+    let mut hosts = serde_json::to_value(hosts).map_err(ApiError::storage)?;
+    for host in hosts.as_array_mut().into_iter().flatten() {
+        if let Some(host) = host.as_object_mut() {
+            host.remove("capability_reasons");
+        }
+    }
+    Ok(Json(json!({
+        "hosts": hosts,
+        "capabilities": capabilities,
+        "event_cursor": event_cursor,
+    })))
+}
 
 const VERSION: &str = "2025-06-18";
 const RESPONSE_MAX: usize = 8 * 1024 * 1024;
@@ -36,7 +69,16 @@ async fn message(State(server): State<Arc<tools::Server>>, request: Request) -> 
         }
     }
     if request.method() != Method::POST {
-        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")]).into_response();
+        let mut reply = error(
+            StatusCode::METHOD_NOT_ALLOWED,
+            Value::Null,
+            -32600,
+            "use POST for MCP",
+        );
+        reply
+            .headers_mut()
+            .insert(header::ALLOW, header::HeaderValue::from_static("POST"));
+        return reply;
     }
     if !has_json(request.headers()) {
         return error(

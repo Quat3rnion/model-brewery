@@ -11,6 +11,8 @@ import subprocess
 import time
 from urllib.request import ProxyHandler, Request, build_opener
 
+from acceptance_common import require, stop
+
 
 def save(root, name, value):
     (root / name).write_text(json.dumps(value, indent=2) + "\n")
@@ -127,7 +129,7 @@ def exercise(args):
                           prompt="The first prime number is", options={
                               "layers": sorted({0, last}), "roles": ["l_out", "final_norm"],
                               "positions": [position], "top_k": top_k, "byte_cap": 1 << 20})
-            assert queued["host"] == host
+            require(queued["host"] == host)
             job = queued["id"]
             active_job = job
             deadline = time.monotonic() + args.timeout
@@ -143,19 +145,19 @@ def exercise(args):
                 raise TimeoutError(f"trace {job} did not finish")
             summary = read(job, "manifest")
             result = detail["result"]
-            assert result["model_sha256"] == model_sha and summary["runtime"] == "hgn_cpu"
-            assert summary["model"]["l_out_axes"] == ["stream", "hidden"]
-            assert result["assets_sha256"] == {name: pin["sha256"] for name, pin in assets.items()}
+            require(result["model_sha256"] == model_sha and summary["runtime"] == "hgn_cpu")
+            require(summary["model"]["l_out_axes"] == ["stream", "hidden"])
+            require(result["assets_sha256"] == {name: pin["sha256"] for name, pin in assets.items()})
             for role, shape in [("l_out", [4, config["hidden_size"]]), ("final_norm", [config["hidden_size"]])]:
                 row, = read(job, "tensor", layer=last, role=role)["rows"]
-                assert row["shape"] == shape and row["position"] == position
+                require(row["shape"] == shape and row["position"] == position)
                 raw = base64.b64decode(row["data_base64"], validate=True)
-                assert hashlib.sha256(raw).hexdigest() == row["sha256"]
+                require(hashlib.sha256(raw).hexdigest() == row["sha256"])
             logits, = read(job, "model_logits")["rows"]
             lens, = read(job, "logit_lens", layer=last)["rows"]
-            assert logits["top"] == lens["top"] and len(logits["top"]) == top_k
+            require(logits["top"] == lens["top"] and len(logits["top"]) == top_k)
             diff = call("diff_traces", a=job, b=job)
-            assert any(row["l2"] == 0 for row in diff["activations"])
+            require(any(row["l2"] == 0 for row in diff["activations"]))
             report = {"job": job, "qualification": "not release-qualified",
                       "mcp": init, "host": host, "model": registered,
                       "summary": summary, "result": result, "self_diff": diff,
@@ -170,8 +172,7 @@ def exercise(args):
                 if active_job is not None:
                     stop_job(bins, env, host, active_job)
             finally:
-                proc.terminate()
-                proc.wait(timeout=5)
+                stop(proc, 5)
 
 
 def terminate(*_):

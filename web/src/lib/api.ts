@@ -12,10 +12,23 @@ export class ApiError extends Error {
     message: string,
     readonly status: number,
     readonly controllerError = false,
+    /** The controller refused the write before any handler saw it: a release is being installed. */
+    readonly draining = false,
+    /** Stable machine code of the controller. */
+    readonly code?: string,
+    /** With invalid_setting: the name of the refused setting. */
+    readonly field?: string,
   ) {
     super(message);
   }
 }
+
+/** Length of the response text for a parsed body, so a cache can limit its size. */
+export const bodyChars = new WeakMap<object, number>();
+
+/** Called when the controller refuses a write because it installs a release. */
+export const writeRefused = new Set<() => void>();
+const DRAINING = 'The controller is installing a release and accepts no new work now. It did not accept this request. Send it again after the update ends.';
 
 export type JobReceipt = JobSummary | { id: string; duplicate_of?: true };
 
@@ -24,8 +37,9 @@ const submitHeaders = (key: string, allowDuplicate: boolean) => ({
   ...(allowDuplicate ? { 'Brewery-Allow-Duplicate': '1' } : {}),
 });
 
-async function requestWithStatus<T>(method: string, path: string, body?: unknown, signal?: AbortSignal, extra?: Record<string, string>): Promise<{ data: T; status: number }> {
+async function requestWithStatus<T>(method: string, path: string, body?: unknown, signal?: AbortSignal, extra?: Record<string, string>): Promise<{ data: T; status: number; next: string | null }> {
   let response: Response;
+  let text: string;
   const headers: Record<string, string> = { Accept: 'application/json' };
   // The controller requires JSON content type on POST as CSRF protection.
   if (body !== undefined) headers['Content-Type'] = 'application/json';
@@ -38,40 +52,68 @@ async function requestWithStatus<T>(method: string, path: string, body?: unknown
       credentials: 'same-origin',
       body: body === undefined ? undefined : JSON.stringify(body),
     });
+    text = await response.text();
   } catch (cause) {
     if (cause instanceof DOMException && cause.name === 'AbortError') throw cause;
+    if (cause instanceof DOMException && cause.name === 'TimeoutError') throw new ApiError('The controller did not answer in time.', 0);
     throw new ApiError('The controller is not reachable.', 0);
   }
-  const text = await response.text();
   let data: unknown = undefined;
   if (text) {
     try {
       data = JSON.parse(text);
     } catch {
-      if (!response.ok) throw new ApiError(text.slice(0, 500), response.status);
+      // A proxy answers with an HTML page. Do not print its source.
+      if (!response.ok) throw new ApiError(/^\s*</.test(text)
+        ? `The gateway answered with HTTP ${response.status}. This is not a reply from the controller.`
+        : text.slice(0, 500), response.status);
       throw new ApiError('The controller sent a response that is not JSON.', response.status);
     }
   }
   if (!response.ok) {
     const error = data && typeof data === 'object' ? (data as { error?: unknown }).error : undefined;
     // Controller ApiError (including JSON extractor errors) is a JSON object
-    // with exactly one field. Do not use a proxy's status code as provenance.
-    const controllerError = typeof error === 'string' && Object.keys(data as object).length === 1 &&
+    // with `error` and, from this release, `code` and sometimes `field`. Do not
+    // use a proxy's status code as provenance.
+    const controllerError = typeof error === 'string' && Object.keys(data as object).every((key) => ['error', 'code', 'field'].includes(key)) &&
       response.headers.get('content-type') === 'application/json' && response.headers.get('brewery-error') === '1';
+    if (response.status === 503 && controllerError && method !== 'GET' && /release activation/i.test(error as string)) {
+      for (const notify of writeRefused) notify();
+      throw new ApiError(DRAINING, response.status, true, true);
+    }
     const message = typeof error === 'string' ? error : `Request failed with HTTP ${response.status}.`;
-    throw new ApiError(message, response.status, controllerError);
+    const { code, field } = (data && typeof data === 'object' ? data : {}) as Record<string, unknown>;
+    throw new ApiError(message, response.status, controllerError, false,
+      typeof code === 'string' ? code : undefined, typeof field === 'string' ? field : undefined);
   }
-  return { data: data as T, status: response.status };
+  if (data && typeof data === 'object') bodyChars.set(data, text.length);
+  return { data: data as T, status: response.status, next: response.headers.get('brewery-next-cursor') };
 }
 
 async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal, extra?: Record<string, string>): Promise<T> {
   return (await requestWithStatus<T>(method, path, body, signal, extra)).data;
 }
 
+/** One page of a list, newest first. `next` is the cursor of the older page, or null on the last page. */
+export interface Page { rows: unknown; next: string | null }
+async function page(path: string, { cursor, limit }: { cursor?: string; limit?: number } = {}, signal?: AbortSignal): Promise<Page> {
+  const query = new URLSearchParams({ ...(cursor ? { cursor } : {}), ...(limit ? { limit: String(limit) } : {}) }).toString();
+  const { data, next } = await requestWithStatus<unknown>('GET', query ? `${path}?${query}` : path, undefined, signal);
+  return { rows: data, next };
+}
+
+/** Filters of the job history. `state` is a job state, `active` or `ended`. `input_id` needs `kind`. */
+export interface JobQuery { state?: string; kind?: string; host?: string; prefix?: string; input_id?: string }
+export type HistoryPage = { next_cursor: string | null } & Record<string, unknown>;
+const history = (path: string, query: object, signal?: AbortSignal) => request<HistoryPage>('GET',
+  `${path}?${new URLSearchParams(Object.entries(query).flatMap(([k, v]) => v === undefined || v === null || v === '' ? [] : [[k, String(v)]]))}`, undefined, signal);
+
 export const api = {
   state: (signal?: AbortSignal) => request<BrewState>('GET', '/api/state', undefined, signal),
+  jobs: (query: JobQuery & { cursor?: string | null; limit?: number }, signal?: AbortSignal) => history('/api/jobs', query, signal),
   // Only job detail includes the submission-time prompt_text.
   job: (id: string, signal?: AbortSignal) => request<JobDetail>('GET', `/api/jobs/${encodeURIComponent(id)}`, undefined, signal),
+  releaseActivation: (signal?: AbortSignal) => request<unknown>('GET', '/api/releases/activation', undefined, signal),
   addModel: (model: NewModel) => request<Model>('POST', '/api/models', model),
   lineage: (id: string, candidates: string[], signal?: AbortSignal) => {
     const query = new URLSearchParams(candidates.map((candidate, i) => [`candidate_${i + 1}`, candidate]));
@@ -87,10 +129,13 @@ export const api = {
   conversionEligibility: (body: unknown, signal?: AbortSignal) => request<EligibilityEntry>('POST', '/api/conversions/eligibility', body, signal),
   startConversion: (body: unknown, key: string, allowDuplicate = false) => requestWithStatus<unknown>('POST', '/api/conversions', body, undefined, submitHeaders(key, allowDuplicate)),
   conversions: (signal?: AbortSignal) => request<unknown>('GET', '/api/conversions', undefined, signal),
+  conversionHistory: (query: { cursor?: string | null; limit?: number }, signal?: AbortSignal) => history('/api/conversions/history', query, signal),
+  conversion: (id: string, signal?: AbortSignal) => request<unknown>('GET', `/api/conversions/${encodeURIComponent(id)}`, undefined, signal),
   cancelConversion: (id: string) => request<unknown>('POST', `/api/conversions/${encodeURIComponent(id)}/cancel`, {}),
   settings: (signal?: AbortSignal) => request<{ hosts: HostReadiness[] }>('GET', '/api/settings', undefined, signal),
   saveSettings: (host: string, body: unknown) => request<HostReadiness>('PUT', `/api/settings/${encodeURIComponent(host)}`, body),
-  adminState: () => request<unknown>('GET', '/api/admin/state'),
+  adminState: (signal?: AbortSignal) => request<unknown>('GET', '/api/admin/state', undefined, signal),
+  prepareWeights: (body: import('./contract.gen').NewWeightPrepare) => request<{ job_id: string }>('POST', '/api/admin/weight-prepare', body),
   planDirectory: (body: import('./model-directories').DirectoryChange) => request<unknown>('POST', '/api/admin/model-directories/plan', body),
   confirmDirectory: (body: {worker:string; revision:number; confirmation:string}) => request<unknown>('POST', '/api/admin/model-directories/confirm', body),
   adminAction: (action: unknown) => request<unknown>('POST', '/api/admin/actions', action),
@@ -105,28 +150,46 @@ export const api = {
   interventions: (signal?: AbortSignal) => request<unknown>('GET', '/api/interventions', undefined, signal),
   scratch: (signal?: AbortSignal) => request<unknown>('GET', '/api/scratch', undefined, signal),
   // Findings (X10): read only.
-  findings: (signal?: AbortSignal) => request<unknown>('GET', '/api/findings', undefined, signal),
+  findings: (signal?: AbortSignal, at?: { cursor?: string; limit?: number }) => page('/api/findings', at, signal),
   finding: (id: string, signal?: AbortSignal) => request<unknown>('GET', `/api/findings/${encodeURIComponent(id)}`, undefined, signal),
   crosscoder: (id: string, signal?: AbortSignal) => request<unknown>('GET', `/api/crosscoders/${encodeURIComponent(id)}`, undefined, signal),
+  /** Removes the report and its weight file. */
+  removeCrosscoder: (id: string) => request<void>('DELETE', `/api/crosscoders/${encodeURIComponent(id)}`),
+  // The list has the latest version of each SAE.
+  saes: (signal?: AbortSignal) => request<unknown>('GET', '/api/saes', undefined, signal),
+  saeVersion: (id: string, version: number, signal?: AbortSignal) =>
+    request<unknown>('GET', `/api/saes/${encodeURIComponent(id)}/versions/${version}`, undefined, signal),
+  /** Removes the weight file of one version. The record stays. */
+  removeSaeWeights: (id: string, version: number) =>
+    request<unknown>('DELETE', `/api/saes/${encodeURIComponent(id)}/versions/${version}`),
   diff: (kind: 'tensors' | 'traces' | 'behavior' | 'token-loss', query: string, signal?: AbortSignal) => request<unknown>('GET', `/api/diff/${kind}?${query}`, undefined, signal),
   // Spectral weight health (X2). The controller answers 202 with the job ID.
   weightSpectra: (body: import('./spectra').SpectraRequest, key: string) =>
     request<{ id: string }>('POST', '/api/weight-spectra', body, undefined, { 'Idempotency-Key': key }),
   scratchRevision: (id: string, signal?: AbortSignal) =>
-    request<import('./weightspace').ScratchRevision>('GET', `/api/scratch/${encodeURIComponent(id)}`, undefined, signal),
+    request<unknown>('GET', `/api/scratch/${encodeURIComponent(id)}`, undefined, signal),
   direction: (id: string, version: number, signal?: AbortSignal) =>
-    request<import('./abliteration').DirectionArtifact>('GET', `/api/directions/${encodeURIComponent(id)}/versions/${version}`, undefined, signal),
+    request<unknown>('GET', `/api/directions/${encodeURIComponent(id)}/versions/${version}`, undefined, signal),
   // Built-in agent (W15). The provider API key has its own write-only calls in AgentProviderSettings.
   agentProvider: (signal?: AbortSignal) => request<unknown>('GET', '/api/settings/agent-provider', undefined, signal),
   saveAgentProvider: (body: unknown) => request<unknown>('PUT', '/api/settings/agent-provider', body),
-  agentSessions: (signal?: AbortSignal) => request<unknown>('GET', '/api/agent/sessions', undefined, signal),
+  agentSessions: (signal?: AbortSignal, cursor?: string) => page('/api/agent/sessions', { cursor }, signal),
   agentSession: (id: string, signal?: AbortSignal) => request<unknown>('GET', `/api/agent/sessions/${encodeURIComponent(id)}`, undefined, signal),
   startAgentSession: (body: { goal: string; model_id: string }, key: string) =>
     request<unknown>('POST', '/api/agent/sessions', body, undefined, { 'Idempotency-Key': key }),
   cancelAgentSession: (id: string) => request<unknown>('POST', `/api/agent/sessions/${encodeURIComponent(id)}/cancel`, {}),
   // Operator only. The agent MCP interface has no route to this action.
-  approveScratch: (id: string, sha256: string, key: string) =>
-    request<unknown>('POST', `/api/admin/scratch/${encodeURIComponent(id)}/approve`, { sha256 }, undefined, { 'Idempotency-Key': key }),
+  approveScratch: (id: string, body: { sha256: string; acknowledge_bundle?: string }, key: string) =>
+    request<unknown>('POST', `/api/admin/scratch/${encodeURIComponent(id)}/approve`, body, undefined, { 'Idempotency-Key': key }),
+  /** Remove a revision that was not published and has no children. This is also the way to decline a publish request. */
+  discardScratch: (id: string, key: string) =>
+    request<unknown>('POST', `/api/scratch/${encodeURIComponent(id)}/discard`, {}, undefined, { 'Idempotency-Key': key }),
+  // Operator only: remove the files of published lineage. The record stays.
+  discardScratchFiles: (id: string, body: { sha256: string }, key: string) =>
+    request<unknown>('POST', `/api/admin/scratch/${encodeURIComponent(id)}/discard-files`, body, undefined, { 'Idempotency-Key': key }),
+  // 202 with a job, or 200 with the revision when the controller can finish the checks itself.
+  checkScratch: (id: string, body: { sha256: string; thresholds?: import('./scratch').Thresholds }, key: string) =>
+    request<unknown>('POST', `/api/scratch/${encodeURIComponent(id)}/checks`, body, undefined, { 'Idempotency-Key': key }),
 };
 
 export function errorText(error: unknown): string {
@@ -134,9 +197,9 @@ export function errorText(error: unknown): string {
   return String(error);
 }
 
-/** Only a controller rejection tells us it did not accept the POST. */
+/** Only a controller rejection, or a refusal during a release update, tells us it did not accept the POST. */
 export function rejectedSubmission(error: unknown): boolean {
-  return error instanceof ApiError && error.controllerError && error.status >= 400 && error.status < 500;
+  return error instanceof ApiError && (error.draining || error.controllerError && error.status >= 400 && error.status < 500);
 }
 
 export function submissionError(error: unknown): string {

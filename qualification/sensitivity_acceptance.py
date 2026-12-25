@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import time
 from urllib.request import Request, urlopen
+from acceptance_common import MANIFESTS, check_manifest, new_evidence, stop
 
 ARB = Path("/arboretum")
 MODEL = ARB / "models/qwen2.5-0.5b-instruct-w0/Qwen2.5-0.5B-Instruct.bf16.gguf"
@@ -76,7 +77,7 @@ def accept(args, run):
         "engine": str(args.bins / "brewery-engine"), "admission": str(admission), "disk_reserve_bytes": 0,
         "engine_env": {
             "BREWERY_LANTERNFISH_SENSITIVITY_PIN": str(args.pin),
-            "BREWERY_LANTERNFISH_SENSITIVITY_MANIFEST_SHA256": args.manifest_sha,
+            "BREWERY_LANTERNFISH_SENSITIVITY_MANIFEST_SHA256": MANIFESTS["lanternfish-x3-fa0e8c5"],
             "BREWERY_ALLOW_GPU_LOAD": "1", "BREWERY_CPU_THREADS": "4",
             "CUDA_VISIBLE_DEVICES": args.cuda_device,
         },
@@ -138,8 +139,7 @@ def accept(args, run):
             receipts[backend] = receipt
         return receipts
     finally:
-        controller.terminate()
-        controller.wait(timeout=10)
+        stop(controller, 10)
 
 
 def compare(args, run, receipts):
@@ -193,13 +193,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ("bins", "pin", "evidence", "queue", "queue-dir"):
         parser.add_argument(f"--{flag}", type=Path, required=True)
-    parser.add_argument("--manifest-sha", required=True)
     parser.add_argument("--cuda-device", default="0")
     args = parser.parse_args()
-    args.evidence.mkdir(parents=True, exist_ok=True)
+    new_evidence(args.evidence)
     require(sha(MODEL) == MODEL_SHA and sha(CORPUS) == CORPUS_SHA, "Input pin mismatch")
-    require(sha(args.pin / "SHA256SUMS") == args.manifest_sha, "Runtime manifest pin mismatch")
-    subprocess.run(["sha256sum", "--check", "--quiet", "SHA256SUMS"], cwd=args.pin, check=True)
+    check_manifest(args.pin / "SHA256SUMS", MANIFESTS["lanternfish-x3-fa0e8c5"])
     with tempfile.TemporaryDirectory(prefix="x3-run-", dir=args.evidence) as tmp:
         run = Path(tmp)
         receipts = accept(args, run)

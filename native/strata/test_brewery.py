@@ -11,8 +11,8 @@ import json
 import os
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
+import unittest
 
 import writer as w
 
@@ -47,9 +47,6 @@ class Buffer:
 
 
 def run():
-    if ENGINE is None or not ENGINE.is_file():
-        print("skipped: set BREWERY_ENGINE to a brewery-engine built from this branch", flush=True)
-        return
     parts, _ = w.prepare(Headers(), ROOT)
     metadata = {}
     for sid in (0, 3, 5):
@@ -120,5 +117,11 @@ def run():
         print("tampered manifest rejected before parsing", flush=True)
 
 
+class Engine(unittest.TestCase):
+    @unittest.skipUnless(ENGINE.is_file(), "set BREWERY_ENGINE to a brewery-engine built from this tree")
+    def test_structural_reader_accepts_the_writer_plan(self):
+        run()
+
+
 if __name__ == "__main__":
-    run()
+    unittest.main()

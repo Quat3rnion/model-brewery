@@ -74,6 +74,29 @@ class TestSupervise(unittest.TestCase):
             proc.kill()
         proc.wait(timeout=5)
 
+    def test_bridge_closes_a_connection_that_stays_idle(self):
+        _, port = self.fixture()
+        self.args += ["--idle-timeout", "0.5"]
+        shim = self.serve()
+        self.wait_port(port, shim)
+        with self.dial() as client:
+            for _ in range(4):  # Traffic restarts the idle clock.
+                client.sendall(b"x")
+                self.assertEqual(client.recv(1), b"x")
+                time.sleep(0.2)
+            self.assertEqual(client.recv(1), b"", "an idle relay slot was not freed")
+
+    def test_the_data_directory_comes_from_the_environment_or_the_user_install(self):
+        self.args = ["--exe", str(self.exe)]
+        self.data = self.root / ".local/share/model-brewery/state"
+        self.data.mkdir(mode=0o700, parents=True)
+        _, port = self.fixture()
+        for env in ({"HOME": str(self.root)}, {"BREWERY_DATA": str(self.data)}):
+            env = {k: v for k, v in os.environ.items() if k != "BREWERY_DATA"} | env
+            result = subprocess.run([sys.executable, "-B", SHIM, "status", *self.args],
+                                    capture_output=True, text=True, timeout=5, env=env)
+            self.assertEqual(result.stdout.strip(), f"127.0.0.1:{port}", result.stderr)
+
     def status(self):
         return subprocess.run([sys.executable, "-B", SHIM, "status", *self.args],
                               capture_output=True, text=True, timeout=5)

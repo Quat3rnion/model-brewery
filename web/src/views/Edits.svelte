@@ -4,22 +4,36 @@
   // The list polls GET /api/scratch so an agent's edit loop shows live.
   import { api, errorText } from '../lib/api';
   import { brewery } from '../lib/store.svelte';
-  import { hashParam } from '../lib/route.svelte';
+  import { DetailFocus } from '../lib/detail.svelte';
+  import { focusWhenRemoved } from '../lib/focus';
+  import { hashParam, route } from '../lib/route.svelte';
   import { formatBytes, formatTime, modelLabel, newestFirst, shortHash } from '../lib/format';
+  import { JobHistory } from '../lib/job-history.svelte';
+  import OlderJobs from '../components/OlderJobs.svelte';
+  import { feed } from '../lib/feed';
+  import { keyed } from '../lib/keyed.svelte';
+  import { Poller } from '../lib/poller';
   import { obj } from '../lib/reports';
+  import { reuse } from '../lib/reuse';
+  import { discardBlock, editFields, formatSteps, methodLabel, parseScratchList, publishedLineage } from '../lib/scratch';
   import {
-    SCRATCH_STATE,
+    approvalState,
+    scratchState,
     checkRows,
     flatten,
     fmt,
     lineage,
-    operationText,
     traceDiffQuery,
-    type LineageNode,
     type ScratchRevision,
   } from '../lib/weightspace';
   import Badge from '../components/Badge.svelte';
   import JobLink from '../components/JobLink.svelte';
+  import CheckMetrics from '../components/trace/CheckMetrics.svelte';
+  import RegisteredMarker from '../components/trace/RegisteredMarker.svelte';
+  import RunChecks from '../components/trace/RunChecks.svelte';
+  import DiscardFiles from '../components/trace/DiscardFiles.svelte';
+  import DiscardRevision from '../components/trace/DiscardRevision.svelte';
+  import LineageTree from '../components/trace/LineageTree.svelte';
   import ApproveScratch from '../components/trace/ApproveScratch.svelte';
   import TokenLossDiff from '../components/trace/TokenLossDiff.svelte';
   import WeightHealth from '../components/spectra/WeightHealth.svelte';
@@ -28,90 +42,113 @@
 
   const POLL_MS = 3000;
   const models = $derived(brewery.state?.models ?? []);
-  const jobs = $derived(brewery.state?.jobs ?? []);
-  const traces = $derived(newestFirst((brewery.state?.jobs ?? []).filter((j) => j.kind === 'trace' && j.state === 'succeeded')));
+  const traceHistory = new JobHistory(() => [{ kind: 'trace', state: 'succeeded' }]);
+  const traces = $derived(newestFirst(traceHistory.jobs.filter((j) => j.kind === 'trace' && j.state === 'succeeded')));
 
-  let list = $state<ScratchRevision[] | null>(null);
+  let list = $state.raw<ScratchRevision[] | null>(null);
+  let unreadable = $state<string[]>([]);
   let listError = $state<string | null>(null);
   let updated = $state<Date | null>(null);
   let seen = new Set<string>();
-  let fresh = $state<Set<string>>(new Set());
+  let fresh = $state.raw<Set<string>>(new Set());
+  /** What changed in the list. Screen readers read it, so it must not change on each poll. */
+  let news = $state('');
 
-  async function load(signal?: AbortSignal) {
-    try {
-      const data = await api.scratch(signal);
-      const next = Array.isArray(data) ? (data as ScratchRevision[]).filter((r) => r && typeof r.id === 'string' && r.provenance) : [];
+  const poll = new Poller<unknown>({
+    load: feed.follow('scratch', (signal) => api.scratch(signal)),
+    done: (raw) => {
+      if (raw === null) {
+        updated = new Date();
+        return;
+      }
+      const read = parseScratchList(raw);
+      const next = read.rows;
       // Mark revisions that appeared after the first load, so new agent steps stand out.
-      if (list !== null) fresh = new Set([...fresh, ...next.filter((r) => !seen.has(r.id)).map((r) => r.id)]);
+      if (list !== null) {
+        const added = next.filter((r) => !seen.has(r.id)).map((r) => r.id);
+        const waited = new Set(list.filter((r) => r.state === 'publish_requested').map((r) => r.id));
+        const asked = next.filter((r) => r.state === 'publish_requested' && !waited.has(r.id)).map((r) => r.id);
+        const names = (ids: string[]) => ids.map((id) => id.slice(0, 8)).join(', ');
+        const text = [added.length && `New: ${names(added)}.`, asked.length && `Waits for approval: ${names(asked)}.`].filter(Boolean).join(' ');
+        if (text) news = text;
+        if (added.length) fresh = new Set([...fresh, ...added]);
+      }
       seen = new Set(next.map((r) => r.id));
-      list = next;
+      list = reuse(list, next);
+      unreadable = read.unreadable;
       listError = null;
       updated = new Date();
-    } catch (e) {
-      if (!signal?.aborted) listError = errorText(e);
-    }
-  }
+    },
+    failed: (e) => { listError = errorText(e); },
+    every: () => POLL_MS,
+  });
   $effect(() => {
-    const ac = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const tick = async () => {
-      await load(ac.signal);
-      if (!ac.signal.aborted) timer = setTimeout(tick, document.visibilityState === 'hidden' ? 15000 : POLL_MS);
-    };
-    void tick();
-    return () => {
-      ac.abort();
-      if (timer) clearTimeout(timer);
-    };
+    poll.start();
+    return () => poll.stop();
   });
 
   const forest = $derived(lineage(list ?? []));
   const all = $derived(forest.flatMap((t) => flatten(t.nodes)));
+  const chained = $derived(all.some((n) => n.children.length));
   const pending = $derived(all.filter((n) => n.rev.state === 'publish_requested').length);
 
-  let hash = $state(typeof window === 'undefined' ? '' : window.location.hash);
-  $effect(() => {
-    const on = () => (hash = window.location.hash);
-    window.addEventListener('hashchange', on);
-    return () => window.removeEventListener('hashchange', on);
-  });
-  const selectedId = $derived(hashParam(hash, 'rev'));
+  const selectedId = $derived(hashParam(route.hash, 'rev'));
+  const stepHistory = new JobHistory(() => selectedId
+    ? ['scratch_gguf', 'scratch_checks', 'scratch_hgn_checks'].map((kind) => ({ kind, input_id: selectedId })) : []);
+  const jobs = $derived(stepHistory.jobs);
+  let heading: HTMLElement | undefined = $state();
+  const detailFocus = new DetailFocus(() => selectedId, () => heading);
   const selected = $derived(all.find((n) => n.rev.id === selectedId)?.rev ?? null);
   const byId = $derived(new Map(all.map((n) => [n.rev.id, n.rev])));
   const sourceName = (id: string) => {
     const m = models.find((x) => x.id === id);
     return m ? modelLabel(m) : id;
   };
+  const nameOf = (id: string) => (byId.has(id) ? `scratch ${id.slice(0, 8)}` : sourceName(id));
+  const published = $derived(publishedLineage(list ?? []));
+  // The controller measures a revision only with a private GGUF file of both sides.
+  // A copy has the weights of its parent. For Heretic it can use a copy of the source.
+  const measurable = $derived(!!selected?.gguf && (selected.sha256 === selected.provenance.parent_sha256
+    || !!byId.get(selected.provenance.parent_id)?.gguf || !!selected.provenance.heretic));
   const parentLabel = (r: ScratchRevision) => (byId.has(r.provenance.parent_id) ? `scratch ${r.provenance.parent_id.slice(0, 8)}` : sourceName(r.provenance.parent_id));
 
   // ---- Diffs of the selected revision against its parent (GET only) ----
-  let tensorDiff = $state<Record<string, unknown> | null>(null);
-  let behaviorDiff = $state<Record<string, unknown> | null>(null);
-  let diffBusy = $state<'' | 'tensors' | 'behavior'>('');
+  // Each result keeps the revision and check bundle it is for. A reply that
+  // arrives after the selection changed is dropped.
+  type DiffKind = 'tensors' | 'behavior';
+  let diffs = $state.raw<{ key: string; rows: Partial<Record<DiffKind, Record<string, unknown>[]>> }>({ key: '', rows: {} });
+  let diffBusy = $state<'' | DiffKind>('');
   let diffError = $state<string | null>(null);
-  $effect(() => {
-    void selectedId;
-    tensorDiff = null;
-    behaviorDiff = null;
+  let diffRequest: AbortController | undefined;
+  const diffKey = $derived(selected ? `${selected.id}\u0000${selected.sha256}\u0000${selected.check_bundle?.id ?? ''}` : '');
+  keyed(() => diffKey, (key) => {
+    diffs = { key, rows: {} };
+    diffBusy = '';
     diffError = null;
+    return () => diffRequest?.abort();
   });
-  async function runDiff(kind: 'tensors' | 'behavior') {
-    if (!selected) return;
+  async function runDiff(kind: DiffKind) {
+    if (!selected || diffBusy) return;
+    const key = diffKey;
+    const a = selected.provenance.parent_id, b = selected.id;
+    const request = new AbortController();
+    diffRequest = request;
     diffBusy = kind;
     diffError = null;
     try {
-      const q = new URLSearchParams({ a: selected.provenance.parent_id, b: selected.id }).toString();
-      const r = obj(await api.diff(kind, q));
-      if (kind === 'tensors') tensorDiff = r;
-      else behaviorDiff = r;
+      const reply = obj(await api.diff(kind, new URLSearchParams({ a, b }).toString(), request.signal));
+      if (key !== diffKey) return;
+      if (reply?.a !== a || reply.b !== b) throw new Error('The controller returned a comparison of other revisions.');
+      const rows = kind === 'tensors' ? reply.tensors : reply.metrics;
+      diffs = { key, rows: { ...diffs.rows, [kind]: Array.isArray(rows) ? rows.map(obj).filter((row) => !!row) : [] } };
     } catch (e) {
-      diffError = errorText(e);
+      if (key === diffKey) diffError = errorText(e);
     } finally {
-      diffBusy = '';
+      if (key === diffKey) diffBusy = '';
     }
   }
-  const tensorRows = $derived((tensorDiff?.tensors as Record<string, unknown>[] | undefined) ?? []);
-  const metricRows = $derived((behaviorDiff?.metrics as Record<string, unknown>[] | undefined) ?? []);
+  const tensorRows = $derived(diffs.key === diffKey ? diffs.rows.tensors : undefined);
+  const metricRows = $derived(diffs.key === diffKey ? diffs.rows.behavior : undefined);
   const FLAG: Record<string, { label: string; tone: 'ok' | 'bad' | 'warn' | 'info' | 'muted' }> = {
     unchanged: { label: 'Unchanged', tone: 'muted' },
     missing: { label: 'Missing', tone: 'warn' },
@@ -124,77 +161,70 @@
   // ---- Trace diff ----
   let ta = $state('');
   let tb = $state('');
-  let tPrompt = $state(0);
+  /** Counted from 1, as in Trace. The controller counts from 0. */
+  let tPrompt = $state(1);
   let tLayer = $state('');
-  let traceDiff = $state<Record<string, unknown> | null>(null);
+  let traceDiff = $state.raw<Record<string, unknown> | null>(null);
   let traceBusy = $state(false);
   let traceError = $state<string | null>(null);
-  const traceBlock = $derived(!ta || !tb ? 'Select two traces.' : ta === tb ? 'Select two different traces.' : tLayer.trim() && !/^\d{1,4}$/.test(tLayer.trim()) ? 'The layer must be a whole number.' : '');
+  const traceBlock = $derived(!ta || !tb ? 'Select two traces.' : ta === tb ? 'Select two different traces.' : !Number.isInteger(tPrompt) || tPrompt < 1 || tPrompt > 4 ? 'The prompt must be 1 to 4.' : tLayer.trim() && !/^\d{1,4}$/.test(tLayer.trim()) ? 'The layer must be a whole number.' : '');
+  let traceRequest: AbortController | undefined;
+  keyed(() => JSON.stringify([ta, tb, tPrompt, tLayer.trim()]), () => {
+    // A result is for the exact inputs that produced it.
+    traceDiff = null;
+    traceError = null;
+    traceBusy = false;
+    return () => traceRequest?.abort();
+  });
   async function runTraceDiff() {
+    if (traceBusy) return;
+    const request = new AbortController();
+    traceRequest = request;
     traceBusy = true;
     traceError = null;
     traceDiff = null;
+    const [a, b] = [ta, tb];
     try {
-      traceDiff = obj(await api.diff('traces', traceDiffQuery(ta, tb, tPrompt, tLayer)));
+      const reply = obj(await api.diff('traces', traceDiffQuery(a, b, tPrompt - 1, tLayer), request.signal));
+      if (request.signal.aborted) return;
+      if (reply?.a !== a || reply.b !== b) throw new Error('The controller returned a comparison of other traces.');
+      traceDiff = reply;
     } catch (e) {
-      traceError = errorText(e);
+      if (!request.signal.aborted) traceError = errorText(e);
     } finally {
-      traceBusy = false;
+      if (!request.signal.aborted) traceBusy = false;
     }
   }
   const activations = $derived((traceDiff?.activations as Record<string, unknown>[] | undefined) ?? []);
   const logitShifts = $derived([...((traceDiff?.logit_lens as Record<string, unknown>[] | undefined) ?? []), ...((traceDiff?.model_logits as Record<string, unknown>[] | undefined) ?? [])]);
 
+  // ---- Approval and discard ----
+  /** The revision in the approval dialog. The dialog stays open when the revision changes under it. */
+  let reviewing = $state.raw<ScratchRevision | null>(null);
+  let discarded = $state.raw<ScratchRevision | null>(null);
+  let noteElement: HTMLElement | undefined = $state();
+  let discardedElement: HTMLElement | undefined = $state();
+  /** Focus target when a control of the revision goes away. */
+  const afterAction = () => noteElement ?? discardedElement ?? heading;
+  function wasDiscarded(r: ScratchRevision) {
+    discarded = r;
+    list = (list ?? []).filter((x) => x.id !== r.id);
+    void poll.refresh();
+  }
   function approved(r: ScratchRevision) {
     list = (list ?? []).map((x) => (x.id === r.id ? r : x));
     approvedNote = r.library_model_id ? `Approved. Library entry ${r.library_model_id}. It is not release-qualified and not deployed.` : 'Approved.';
     void brewery.refresh();
   }
   let approvedNote = $state<string | null>(null);
-  $effect(() => {
-    void selectedId;
-    approvedNote = null;
-  });
+  keyed(() => selectedId, () => { approvedNote = null; });
   const traceLabel = (id: string) => {
     const j = traces.find((x) => x.id === id);
     return j ? `${id.slice(0, 8)} · ${sourceName(j.input_ids[0])} · ${formatTime(j.created_at)}` : id;
   };
   const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
-  const methodLabel = (method: string) => ({
-    copy: 'Copy', direct: 'Direct edit', linear: 'Linear merge', task_arithmetic: 'Task arithmetic',
-    ties: 'TIES', dare_linear: 'DARE-linear', dare_ties: 'DARE-TIES',
-  } as Record<string, string>)[method] ?? method;
   const vec = (v: unknown) => (Array.isArray(v) ? `[${v.join(', ')}]` : '—');
 </script>
-
-{#snippet node(n: LineageNode)}
-  {@const st = SCRATCH_STATE[n.rev.state] ?? { label: n.rev.state, tone: 'muted' as const }}
-  {@const checks = checkRows(n.rev.check_bundle, n.rev.kind === 'scratch_hgn')}
-  <li>
-    <a class="node" href="#/edits?rev={encodeURIComponent(n.rev.id)}" aria-current={n.rev.id === selectedId ? 'true' : undefined}>
-      <span class="line1">
-        <span class="mono">{n.rev.id.slice(0, 8)}</span>
-        <Badge tone={st.tone} label={st.label} />
-        {#if fresh.has(n.rev.id)}<span class="new xs">New</span>{/if}
-      </span>
-      <span class="line2 xs muted">
-        {#if n.rev.provenance.compiled_program}
-          {n.rev.provenance.compiled_program.program}
-        {:else if n.rev.provenance.method === 'copy'}
-          Copy of the parent
-        {:else if n.rev.provenance.method === 'direct'}
-          {plural(n.rev.provenance.operations.length, 'edit')}, {plural(n.rev.delta.changed_tensors, 'tensor')}
-        {:else}
-          {methodLabel(n.rev.provenance.method)}, {plural(n.rev.delta.changed_tensors, 'tensor')}
-        {/if}
-        · {checks.length ? checks.map((c) => `${c.name} ${c.label.toLowerCase()}`).join(', ') : 'No checks'}
-      </span>
-    </a>
-    {#if n.children.length}
-      <ul>{#each n.children as c (c.rev.id)}{@render node(c)}{/each}</ul>
-    {/if}
-  </li>
-{/snippet}
 
 <div class="stack">
   <div class="head">
@@ -204,11 +234,15 @@
     </p>
   </div>
 
-  <p class="xs muted live" aria-live="polite">
-    {#if listError}<span class="err">Could not read scratch revisions: {listError}</span>
-    {:else if updated}Updates every {POLL_MS / 1000} seconds. Last update {updated.toLocaleTimeString()}.{#if pending}{` ${pending} publish ${pending === 1 ? 'request waits' : 'requests wait'} for approval.`}{/if}
-    {:else}Loading…{/if}
-  </p>
+  <!-- The clock is outside the live region: it changes on each poll. -->
+  <div class="xs muted status">
+    {#if updated}<p>Updates every {POLL_MS / 1000} seconds. Last update {updated.toLocaleTimeString()}.{#if pending}{` ${pending} publish ${pending === 1 ? 'request waits' : 'requests wait'} for approval.`}{/if}</p>
+    {:else if !listError}<p>Loading…</p>{/if}
+    <p aria-live="polite" class:sr-only={!listError}>{#if listError}<span class="err">Could not read scratch revisions: {listError}</span>{:else}{news}{/if}</p>
+  </div>
+  {#if unreadable.length}
+    <p class="note warn small break">{plural(unreadable.length, 'scratch revision')} cannot be shown, because the record has an unknown shape: {unreadable.join(', ')}.</p>
+  {/if}
 
   <div class="layout">
     <section class="panel tree-panel" aria-labelledby="ed-tree-h">
@@ -217,33 +251,41 @@
         {#if list && !forest.length}
           <p class="empty">No scratch revisions. An agent or the API creates them from a SafeTensors model.</p>
         {/if}
-        {#each forest as tree (tree.source)}
-          {@const source = tree.nodes.every((n) => n.rev.provenance.compiled_program) ? 'Compiled programs' : sourceName(tree.source)}
-          <nav class="tree" aria-label="Revisions of {source}">
-            <p class="src small"><span class="muted xs">Source</span> <span class="break">{source}</span></p>
-            <ul>{#each tree.nodes as n (n.rev.id)}{@render node(n)}{/each}</ul>
-          </nav>
-        {/each}
+        {#if chained}<p class="xs muted tree-hint">Each revision is a child of the one above it. A new level starts where a revision has two or more children.</p>{/if}
+        <LineageTree {forest} {selectedId} {fresh} {sourceName} onpick={detailFocus.pick} />
       </div>
     </section>
 
     <section class="panel detail" aria-labelledby="ed-rev-h">
       {#if !selected}
-        <header><h2 id="ed-rev-h">Revision</h2></header>
-        <p class="empty">{selectedId && list ? 'This revision is not in the list. It can be discarded.' : 'Select a revision in the lineage.'}</p>
+        <header><h2 id="ed-rev-h" tabindex="-1" bind:this={heading}>Revision</h2></header>
+        {#if discarded && discarded.id === selectedId}
+          <div class="body">
+            <p class="note info small" role="status" tabindex="-1" bind:this={discardedElement}>
+              You discarded revision <span class="mono">{discarded.id.slice(0, 8)}</span>.
+              {#if byId.has(discarded.provenance.parent_id)}<a href="#/edits?rev={encodeURIComponent(discarded.provenance.parent_id)}">Open its parent</a>{:else}Select another revision in the lineage.{/if}
+            </p>
+          </div>
+        {:else}
+          <p class="empty">{selectedId && list ? 'This revision is not in the list. An operator or an agent discarded it, or the link is wrong.' : 'Select a revision in the lineage.'}</p>
+        {/if}
       {:else}
-        {@const st = SCRATCH_STATE[selected.state] ?? { label: selected.state, tone: 'muted' as const }}
+        {@const st = scratchState(selected)}
+        {@const removed = selected.files_discarded_at_ms !== undefined}
         {@const p = selected.provenance}
         {@const program = p.compiled_program}
+        {@const steps = formatSteps(selected)}
+        {@const fields = editFields(selected, nameOf)}
         {@const conversion = newestFirst(jobs.filter((j) => j.kind === 'scratch_gguf' && j.input_ids[0] === selectedId))[0]}
         {@const workerChecks = newestFirst(jobs.filter((j) => (j.kind === 'scratch_checks' && j.input_ids[3] === selectedId)
           || (j.kind === 'scratch_hgn_checks' && j.input_ids[1] === selectedId)))[0]}
         <header>
-          <h2 id="ed-rev-h">Revision <span class="mono">{selected.id.slice(0, 8)}</span></h2>
+          <h2 id="ed-rev-h" tabindex="-1" bind:this={heading}>Revision <span class="mono">{selected.id.slice(0, 8)}</span></h2>
           <div class="row"><Badge tone={st.tone} label={st.label} /><Badge tone="warn" label="Not release-qualified" /></div>
         </header>
         <div class="body stack">
-          {#if approvedNote}<p class="note info small" role="status">{approvedNote}</p>{/if}
+          {#if approvedNote}<p class="note info small break" role="status" tabindex="-1" bind:this={noteElement}>{approvedNote}</p>{/if}
+          {#if steps.note}<p class="note small">{steps.note}</p>{/if}
           <dl class="kv small">
             <dt>ID</dt><dd class="mono break">{selected.id}</dd>
             <dt>SHA-256</dt><dd class="mono break">{selected.sha256}</dd>
@@ -263,12 +305,12 @@
             {#if selected.library_model_id}<dt>Library entry</dt><dd class="mono break">{selected.library_model_id}</dd>{/if}
           </dl>
 
-          {#if p.operations.length}
+          {#if fields.length}
             <div>
-              <h3>Edits</h3>
-              <ol class="ops small">
-                {#each p.operations as op, i (i)}<li><span class="mono">{op.tensor}</span>: {operationText(op)}</li>{/each}
-              </ol>
+              <h3>Edit</h3>
+              <dl class="kv small">
+                {#each fields as f, i (i)}<dt>{f.label}</dt><dd class="break" class:mono={f.mono}>{f.value}</dd>{/each}
+              </dl>
             </div>
           {/if}
 
@@ -283,7 +325,10 @@
 
           <div>
             <h3>Checks</h3>
-            {#if program}
+            {#if stepHistory.error}<OlderJobs history={stepHistory} what="jobs of this revision" />{/if}
+            {#if !steps.checks}
+              <p class="small muted">This format has no checks.</p>
+            {:else if program}
               <p class="small muted">GGUF does not support this program.</p>
             {:else if selected.kind === 'scratch_hgn'}
               <p class="small muted">These checks read the stored HGN files on the source worker.</p>
@@ -298,7 +343,7 @@
               <p class="small">Worker check job: <JobLink id={workerChecks.id} label={workerChecks.state} /></p>
             {/if}
             {#if !selected.check_bundle}
-              <p class="small muted">No check bundle. An agent runs checks before a publish request.</p>
+              {#if steps.checks}<p class="small muted">No check bundle.{selected.kind === 'scratch_hgn' ? ' An agent or the API runs these checks.' : ' An agent or an operator runs checks before a publish request.'}</p>{/if}
             {:else}
               {@const b = selected.check_bundle}
               <ul class="checklist">
@@ -306,6 +351,10 @@
                   <li><Badge tone={c.tone} label="{c.name}: {c.label}" />{#if c.reason}<span class="xs muted">{c.reason}</span>{/if}</li>
                 {/each}
               </ul>
+              {#if b.revision_sha256 === selected.sha256}
+                {#if selected.kind === 'scratch'}<CheckMetrics bundle={b} />{/if}
+                {#if b.registered_marker}<RegisteredMarker report={b.registered_marker} />{/if}
+              {/if}
               {#if b.program_cases !== undefined}
                 <p class="small">Exact program outputs: {b.program_cases}</p>
               {/if}
@@ -357,26 +406,44 @@
             {/if}
           </div>
 
+          {#if selected.state === 'scratch' && selected.kind === 'scratch'}
+            {#key selected.id}<RunChecks rev={selected} {measurable} onchecked={() => void poll.refresh()} />{/key}
+          {/if}
+
           {#if selected.state === 'publish_requested'}
+            {@const gate = approvalState(selected)}
             <div class="approval">
               <h3>Publish request</h3>
               <p class="small">An agent asks to publish this exact hash. Approval is an operator action. Agents cannot approve through MCP.</p>
-              <ApproveScratch rev={selected} onapproved={approved} />
+              <div class="row">
+                {#if !gate.can}<span class="xs muted" id="ed-gate">{gate.reason}</span>{/if}
+                <button type="button" class="btn primary" disabled={!gate.can} aria-describedby={gate.can ? undefined : 'ed-gate'}
+                  onclick={() => { reviewing = selected; }} {@attach focusWhenRemoved(afterAction)}>Approve publication…</button>
+                {#key selected.id}<DiscardRevision rev={selected} block={discardBlock(selected, list ?? [])} ondiscarded={wasDiscarded} next={afterAction} />{/key}
+              </div>
+              <p class="xs muted">You cannot send a request back. To decline it, discard the revision.</p>
             </div>
           {/if}
 
-          {#if !program}
+          {#if removed}
+            <p class="note info small">The files of this revision were removed on {formatTime(selected.files_discarded_at_ms)}. The record stays. You cannot edit, check or compare it.</p>
+          {:else if published.has(selected.id)}
+            {#key selected.id}<DiscardFiles rev={selected} ondiscarded={() => poll.refresh()} next={() => heading} />{/key}
+          {/if}
+
+          {#if steps.compare && !removed}
           <div class="diffs">
             <h3>Compare with the parent</h3>
             <div class="row">
-              <button type="button" class="btn small" disabled={diffBusy !== ''} aria-busy={diffBusy === 'tensors'} onclick={() => runDiff('tensors')}>{diffBusy === 'tensors' ? 'Reading…' : 'Tensor diff'}</button>
-              <button type="button" class="btn small" disabled={diffBusy !== '' || p.method === 'copy'} aria-busy={diffBusy === 'behavior'} onclick={() => runDiff('behavior')}>{diffBusy === 'behavior' ? 'Reading…' : 'Behavior diff'}</button>
+              <button type="button" class="btn small" aria-disabled={diffBusy !== ''} aria-busy={diffBusy === 'tensors'} onclick={() => runDiff('tensors')}>{diffBusy === 'tensors' ? 'Reading…' : 'Tensor diff'}</button>
+              <button type="button" class="btn small" disabled={p.method === 'copy'} aria-disabled={diffBusy !== ''} aria-busy={diffBusy === 'behavior'} onclick={() => runDiff('behavior')}>{diffBusy === 'behavior' ? 'Reading…' : 'Behavior diff'}</button>
             </div>
             {#key selected.check_bundle?.id}
               <TokenLossDiff parent={p.parent_id} child={selected.id} available={!!selected.check_bundle?.token_loss} />
             {/key}
             {#if diffError}<p class="note bad small" role="alert">{diffError}</p>{/if}
-            {#if tensorDiff}
+            {#if tensorRows}
+              <p class="small muted">Tensor diff of <span class="mono">{selected.id.slice(0, 8)}</span> ({shortHash(selected.sha256)}) against {parentLabel(selected)}</p>
               {#if !tensorRows.length}
                 <p class="empty">No tensor changed.</p>
               {:else}
@@ -403,7 +470,8 @@
                 </div>
               {/if}
             {/if}
-            {#if behaviorDiff}
+            {#if metricRows}
+              <p class="small muted">Behavior diff of <span class="mono">{selected.id.slice(0, 8)}</span> ({shortHash(selected.sha256)}) against {parentLabel(selected)}</p>
               {#if !metricRows.length}
                 <p class="empty">No behavior metrics.</p>
               {:else}
@@ -430,12 +498,18 @@
           </div>
           <OpenCrosscoder rev={selected.id} />
           {/if}
+          {#if selected.state === 'scratch' && !published.has(selected.id)}
+            <div class="discard">
+              <h3>Discard</h3>
+              {#key selected.id}<DiscardRevision rev={selected} block={discardBlock(selected, list ?? [])} ondiscarded={wasDiscarded} next={afterAction} />{/key}
+            </div>
+          {/if}
         </div>
       {/if}
     </section>
   </div>
 
-  {#if selected}<WeightHealth rev={selected} revisions={all.map((n) => n.rev)} />{/if}
+  {#if selected && selected.files_discarded_at_ms === undefined && formatSteps(selected).spectra}<WeightHealth rev={selected} revisions={all.map((n) => n.rev)} />{/if}
 
   <section class="panel" aria-labelledby="ed-td-h">
     <header><h2 id="ed-td-h">Trace diff</h2></header>
@@ -457,10 +531,11 @@
           </select>
         </div>
       </div>
+      <OlderJobs history={traceHistory} what="traces" />
       <div class="grid-3">
         <div class="field">
-          <label for="ed-tp">Prompt index</label>
-          <input id="ed-tp" class="input num" type="number" min="0" max="3" step="1" bind:value={tPrompt} inputmode="numeric" />
+          <label for="ed-tp">Prompt</label>
+          <input id="ed-tp" class="input num" type="number" min="1" max="4" step="1" bind:value={tPrompt} inputmode="numeric" />
         </div>
         <div class="field">
           <label for="ed-tl">Layer <span class="muted">(optional)</span></label>
@@ -469,12 +544,12 @@
         </div>
       </div>
       <div class="row">
-        <button type="button" class="btn primary" disabled={!!traceBlock || traceBusy} aria-busy={traceBusy} aria-describedby={traceBlock ? 'ed-td-why' : undefined} onclick={runTraceDiff}>{traceBusy ? 'Comparing…' : 'Compare traces'}</button>
+        <button type="button" class="btn primary" disabled={!!traceBlock} aria-disabled={traceBusy} aria-busy={traceBusy} aria-describedby={traceBlock ? 'ed-td-why' : undefined} onclick={runTraceDiff}>{traceBusy ? 'Comparing…' : 'Compare traces'}</button>
         {#if traceBlock}<span class="xs muted" id="ed-td-why">{traceBlock}</span>{/if}
       </div>
       {#if traceError}<p class="note bad small" role="alert">{traceError}</p>{/if}
       {#if traceDiff}
-        <p class="xs muted"><Badge tone="warn" label="Not release-qualified" /> Prompt {String(traceDiff.prompt)}. {activations.length} activation rows, {logitShifts.length} logit rows.</p>
+        <p class="xs muted break"><Badge tone="warn" label="Not release-qualified" /> A: {traceLabel(ta)}. B: {traceLabel(tb)}. Prompt {tPrompt}. {activations.length} activation rows, {logitShifts.length} logit rows.</p>
         {#if activations.length}
           <div class="table-wrap tall">
             <table class="data num stackable">
@@ -521,14 +596,15 @@
   </section>
 </div>
 
+{#if reviewing}
+  <ApproveScratch rev={reviewing} live={byId.get(reviewing.id) ?? null} name={nameOf} onapproved={approved} onclose={() => { reviewing = null; }} next={afterAction} />
+{/if}
+
 <style>
   .head {
     display: flex;
     flex-direction: column;
     gap: 4px;
-  }
-  .live {
-    margin-top: calc(-1 * var(--s-2));
   }
   .err {
     color: var(--bad);
@@ -543,58 +619,6 @@
     .layout {
       grid-template-columns: minmax(0, 1fr);
     }
-  }
-  .tree-panel .body {
-    display: flex;
-    flex-direction: column;
-    gap: var(--s-3);
-    max-height: 640px;
-    overflow: auto;
-  }
-  .src {
-    margin-bottom: var(--s-1);
-  }
-  .tree ul {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-  }
-  .tree ul ul {
-    margin-left: 10px;
-    padding-left: 10px;
-    border-left: 1px solid var(--line);
-  }
-  .node {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    padding: 6px 8px;
-    margin: 2px 0;
-    border-radius: var(--r-md);
-    border: 1px solid transparent;
-    color: var(--text);
-    text-decoration: none;
-  }
-  .node:hover {
-    background: var(--accent-soft);
-  }
-  .node:hover :global(.badge.muted) {
-    color: var(--text-2);
-  }
-  /* Border and bar only: status badges keep their contrast on the plain surface. */
-  .node[aria-current='true'] {
-    border-color: var(--accent);
-    box-shadow: inset 3px 0 0 var(--accent);
-  }
-  .line1 {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px;
-  }
-  .new {
-    color: var(--info);
-    font-weight: 600;
   }
   h3 {
     font-size: var(--fs-md);
@@ -641,6 +665,15 @@
     display: flex;
     flex-direction: column;
     gap: var(--s-2);
+  }
+  .status {
+    margin-top: calc(-1 * var(--s-2));
+  }
+  .tree-hint {
+    margin-bottom: var(--s-2);
+  }
+  h2:focus {
+    outline: none;
   }
   .diffs {
     display: flex;

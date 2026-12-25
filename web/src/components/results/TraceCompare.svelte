@@ -1,4 +1,6 @@
 <script lang="ts">
+  import RawJson from '../RawJson.svelte';
+  import { focusAfterRemoval } from '../../lib/focus';
   import KeyValues from '../KeyValues.svelte';
   import Badge from '../Badge.svelte';
   import SignalPanel from './SignalPanel.svelte';
@@ -8,6 +10,10 @@
   let { result }: { result: Record<string, unknown> } = $props();
   const traces = $derived(Array.isArray(result.traces) ? (result.traces as unknown[]).map((t) => obj(t) ?? {}) : []);
   const alignment = $derived(result.alignment);
+  // A long trace has thousands of rows. Show them in pages.
+  const PAGE = 100;
+  let limits = $state<Record<number, number>>({});
+  const limit = (i: number) => limits[i] ?? PAGE;
   const verdict = $derived(comparability(alignment));
 </script>
 
@@ -60,12 +66,13 @@
           <div>
             <h4 class="sub">Tokens by position</h4>
             {#if rows.length}
-              <div class="table-wrap tokens">
+              <!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard users must be able to scroll this table.) -->
+              <div class="table-wrap tokens" id="tokens-{i}" role="region" aria-label="Tokens of {i === 0 ? 'model A' : i === 1 ? 'model B' : `model ${i + 1}`}" tabindex="0">
                 <table class="data">
                   <caption class="sr-only">Tokens by position for this model</caption>
                   <thead><tr><th scope="col">Pos</th><th scope="col"><span class="sr-only">Same input as other model</span></th><th scope="col">Phase</th><th scope="col">ID</th><th scope="col">Token</th><th scope="col">Next candidates</th></tr></thead>
                   <tbody>
-                    {#each rows as r, ri (r.key)}
+                    {#each rows.slice(0, limit(i)) as r, ri (r.key)}
                       {@const paired = verdict.status === 'aligned' || (verdict.status === 'prefix_only' && verdict.prefix !== null && ri < verdict.prefix)}
                       <tr class:paired>
                         <td class="num mono">{r.pos}</td>
@@ -79,6 +86,12 @@
                   </tbody>
                 </table>
               </div>
+              {#if rows.length > limit(i)}
+                <div class="row more">
+                  <button type="button" class="btn small" onclick={() => focusAfterRemoval(() => { limits[i] = limit(i) + PAGE; }, () => document.getElementById(`tokens-${i}`))}>Show {Math.min(PAGE, rows.length - limit(i))} more tokens</button>
+                  <span class="xs muted num">{limit(i)} of {rows.length.toLocaleString()} shown</span>
+                </div>
+              {/if}
             {:else}
               <p class="muted small">No tokens in this trace.</p>
             {/if}
@@ -96,7 +109,7 @@
   </div>
 
   {#if alignment !== undefined && alignment !== null}
-    <details><summary class="small">Alignment record</summary><pre class="block">{JSON.stringify(alignment, null, 2)}</pre></details>
+    <RawJson data={alignment} label="Alignment record" />
   {/if}
 </div>
 
@@ -126,6 +139,9 @@
     background: var(--bg);
     border-radius: var(--r-sm);
     border: 1px solid var(--line);
+  }
+  .more {
+    margin-top: var(--s-2);
   }
   .tokens {
     max-height: 360px;

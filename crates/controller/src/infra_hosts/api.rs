@@ -6,7 +6,7 @@ use crate::{App, store::Store, web::ApiError};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, State, rejection::JsonRejection},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     routing::{get, post, put},
 };
 use serde::Deserialize;
@@ -111,6 +111,32 @@ fn ssh_body<T: serde::de::DeserializeOwned>(payload: Payload, message: &'static 
     serde_json::from_str(raw.get()).map_err(|_| invalid(StatusCode::UNPROCESSABLE_ENTITY))
 }
 
+/// The revision that the operator saw: `If-Match: "3"`, or the older JSON body.
+fn removal_revision(
+    headers: &HeaderMap,
+    payload: std::result::Result<Option<Json<Box<RawValue>>>, JsonRejection>,
+) -> Result<u64> {
+    let invalid = || ApiError::bad("invalid If-Match revision");
+    let matched = match crate::web::single(headers, "if-match").map_err(|()| invalid())? {
+        Some(tag) => Some(
+            tag.trim_matches('"')
+                .parse::<u64>()
+                .map_err(|_| invalid())?,
+        ),
+        None => None,
+    };
+    let sent = payload
+        .transpose()
+        .map(|payload| body::<Revision>(payload).map(|body| body.revision))
+        .transpose()?;
+    match (matched, sent) {
+        (Some(matched), Some(sent)) if matched != sent => Err(invalid()),
+        (matched, sent) => matched
+            .or(sent)
+            .ok_or_else(|| ApiError::bad("send the revision in If-Match")),
+    }
+}
+
 async fn discover_key(State(app): State<Shared>, payload: Payload) -> Result<Json<Value>> {
     let Endpoint { host, port } = ssh_body(payload, "invalid SSH host key discovery request")?;
     if !endpoint_valid(&host, port) {
@@ -144,16 +170,16 @@ async fn discover_key(State(app): State<Shared>, payload: Payload) -> Result<Jso
     })))
 }
 
-fn conflict(message: &'static str) -> ApiError {
+pub(super) fn conflict(message: &'static str) -> ApiError {
     ApiError(StatusCode::CONFLICT, message.into())
 }
-fn unavailable() -> ApiError {
+pub(super) fn unavailable() -> ApiError {
     ApiError(
         StatusCode::SERVICE_UNAVAILABLE,
         "SSH provisioning helper unavailable".into(),
     )
 }
-fn refused() -> ApiError {
+pub(super) fn refused() -> ApiError {
     ApiError(
         StatusCode::BAD_GATEWAY,
         "SSH verification or provisioning failed".into(),
@@ -161,17 +187,22 @@ fn refused() -> ApiError {
 }
 
 impl Registry {
-    fn mutate(&self) -> Result<tokio::sync::SemaphorePermit<'_>> {
+    pub(super) fn mutate(&self) -> Result<tokio::sync::SemaphorePermit<'_>> {
         self.changes
             .try_acquire()
             .map_err(|_| conflict("another SSH definition change is in progress"))
     }
 
-    fn lock(&self) -> Result<MutexGuard<'_, RegistryState>> {
+    pub(super) fn lock(&self) -> Result<MutexGuard<'_, RegistryState>> {
         self.state.lock().map_err(ApiError::storage)
     }
 
-    fn row<'a>(&self, state: &'a RegistryState, id: &str, revision: u64) -> Result<&'a Row> {
+    pub(super) fn row<'a>(
+        &self,
+        state: &'a RegistryState,
+        id: &str,
+        revision: u64,
+    ) -> Result<&'a Row> {
         let row = state
             .rows
             .get(id)
@@ -184,7 +215,7 @@ impl Registry {
     }
 }
 
-fn busy(store: &Store, id: &str) -> Result<()> {
+pub(super) fn busy(store: &Store, id: &str) -> Result<()> {
     if store.ssh_host_in_use(id).map_err(ApiError::storage)? {
         return Err(conflict(
             "worker has queued or running jobs or active conversions",
@@ -193,7 +224,7 @@ fn busy(store: &Store, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn next_revision(revision: u64) -> Result<u64> {
+pub(super) fn next_revision(revision: u64) -> Result<u64> {
     revision
         .checked_add(1)
         .ok_or_else(|| conflict("SSH revision limit reached"))
@@ -252,10 +283,16 @@ async fn create(State(app): State<Shared>, payload: Payload) -> Result<(StatusCo
         checked_identity: None,
         revision: 1,
         provision: Provision::Defined,
+        previous: None,
+        bound: None,
     };
     let mut next = state.clone();
     next.rows.insert(id, row.clone());
     ssh.commit(&mut state, next).map_err(ApiError::storage)?;
+    drop(state);
+    store
+        .record_hosts_changed(&row.id)
+        .map_err(ApiError::storage)?;
     Ok((StatusCode::CREATED, Json(row.view())))
 }
 
@@ -294,21 +331,27 @@ async fn update(
         row.target = target;
         row.checked_identity = None;
         row.provision = Provision::Defined;
+        (row.previous, row.bound) = (None, None);
     }
     row.name = definition.name;
     row.revision = next_revision(revision)?;
     let mut next = state.clone();
     next.rows.insert(id, row.clone());
     ssh.commit(&mut state, next).map_err(ApiError::storage)?;
+    drop(state);
+    store
+        .record_hosts_changed(&row.id)
+        .map_err(ApiError::storage)?;
     Ok(Json(row.view()))
 }
 
 async fn remove(
     State(app): State<Shared>,
     Path(id): Path<String>,
-    payload: Payload,
+    headers: HeaderMap,
+    payload: std::result::Result<Option<Json<Box<RawValue>>>, JsonRejection>,
 ) -> Result<StatusCode> {
-    let Revision { revision } = body(payload)?;
+    let revision = removal_revision(&headers, payload)?;
     let ssh = &app.ssh_hosts;
     let _change = ssh.mutate()?;
     let store = app.store.lock().map_err(ApiError::storage)?;
@@ -319,6 +362,9 @@ async fn remove(
     next.rows.remove(&id);
     next.retired.insert(id.to_ascii_lowercase());
     ssh.commit(&mut state, next).map_err(ApiError::storage)?;
+    ssh.remove_retired_files(&state.retired);
+    drop(state);
+    store.record_hosts_changed(&id).map_err(ApiError::storage)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -382,7 +428,7 @@ async fn action(
     }
     let helper = ssh.helper.as_ref().ok_or_else(unavailable)?;
     let reply = helper
-        .call(&row, operation, confirmation.as_deref(), identity)
+        .call(&row, operation, confirmation.as_deref(), identity, None)
         .await
         .ok_or_else(refused)?;
     let key = reply
@@ -425,5 +471,9 @@ async fn action(
     let mut next = state.clone();
     next.rows.insert(id, row.clone());
     ssh.commit(&mut state, next).map_err(ApiError::storage)?;
+    drop(state);
+    store
+        .record_hosts_changed(&row.id)
+        .map_err(ApiError::storage)?;
     Ok(Json(row.view()))
 }

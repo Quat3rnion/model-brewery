@@ -12,6 +12,8 @@ import time
 from urllib.request import ProxyHandler, Request, build_opener
 
 import weight_space_acceptance as w8
+from acceptance_effects import check_merge
+from acceptance_common import binary_hashes
 
 
 def exercise(base, args, run):
@@ -94,10 +96,11 @@ def exercise(base, args, run):
         name = algorithm["method"]
         # Recreate the two inputs so the conversion does not need disk space
         # for them or for other merged outputs at the same time.
-        parents = []
+        parents, edits = [], []
         for i in (0, 1):
             values = [(((j * (3 + i) + i) % 17) - 8) / 128 for j in range(640)]
             op = {"op": "add", "tensor": w8.TENSOR, "origin": [i * 64], "shape": [640], "values": values}
+            edits.append((i * 64, values))
             parent = submit("apply_edit", f"{name}-input-{i}", id=root["id"], operations=[op])
             parents.append({"id": parent["id"], "sha256": parent["sha256"], "weight": (0.5, 0.75)[i]})
         hashes = [p["sha256"] for p in parents]
@@ -117,6 +120,9 @@ def exercise(base, args, run):
         w8.require(len(tensors) == 1 and tensors[0]["name"] == w8.TENSOR
                    and tensors[0]["l2"] > 0, f"{name}: unexpected diff")
         w8.save(args.evidence, name + "-tensor-diff", diff)
+        scratch = run / "state" / "scratch"
+        check_merge(scratch / root["id"] / "model.safetensors", scratch / merged["id"] / "model.safetensors",
+                    w8.TENSOR, edits, [p["weight"] for p in parents], algorithm)
         gguf = convert(merged, name)
         wait(submit("run_checks", "checks-" + name, id=merged["id"], sha256=merged["sha256"]))
         checks = call("get_checks", id=merged["id"])
@@ -157,9 +163,7 @@ def main():
     pins.update({str(w8.HF / name): w8.sha(w8.HF / name) for name in w8.ASSETS})
     manifest = "".join(f"{pins[str(w8.HF / name)]}  {name}\n" for name in sorted((*w8.ASSETS, w8.SAFE.name)))
     w8.require(hashlib.sha256(manifest.encode()).hexdigest() == w8.SNAPSHOT_PIN, "HF snapshot pin mismatch")
-    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=w8.REPO, text=True).strip()
-    bins = {name: w8.sha(args.bins / name) for name in ("brewery", "brewery-dispatch", "brewery-engine", "brewery-worker")}
-    w8.save(args.evidence, "input-pins", {"brewery_commit": commit, "files": pins, "bin_sha256": bins})
+    w8.save(args.evidence, "input-pins", {"files": pins, "bin_sha256": binary_hashes(args.bins)})
     with tempfile.TemporaryDirectory(dir=args.root, prefix="isolated-") as isolated:
         run = Path(isolated)
         env = w8.setup(args, run)

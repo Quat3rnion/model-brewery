@@ -1,8 +1,8 @@
 // Option lists for the searchable host, model and name pickers.
 
 import { disambiguate, normalize, type ComboOption } from './combobox';
-import { basename, capability, hostName, kindLabel, modelLabel } from './format';
-import type { EligibilityEntry, Host, Model } from './types';
+import { basename, capability, hostName, kindLabel, entryLabel } from './format';
+import type { EligibilityEntry, Host, JobSummary, Model } from './types';
 
 /** Show available hosts first and disable hosts rejected by workflow eligibility. */
 export function hostOptions(hosts: Host[], kind?: string, eligibility?: (host: Host) => EligibilityEntry | undefined): ComboOption[] {
@@ -22,7 +22,7 @@ export function hostOptions(hosts: Host[], kind?: string, eligibility?: (host: H
 }
 
 /** Library entries of the given kinds; the value is the model ID. */
-export function modelOptions(models: Model[], hosts: Host[], kinds: ReadonlySet<string>, exclude: string[], unavailable?: (model: Model) => string | null): ComboOption[] {
+export function modelOptions(models: Model[], hosts: Host[], kinds: ReadonlySet<string>, exclude: string[], unavailable?: (model: Model) => string | null, jobs: readonly JobSummary[] = []): ComboOption[] {
   return disambiguate(
     models
       .filter((m) => kinds.has(m.kind) && !exclude.includes(m.id))
@@ -31,7 +31,7 @@ export function modelOptions(models: Model[], hosts: Host[], kinds: ReadonlySet<
         const status = reason ? ` · Unavailable: ${reason}` : m.available === false ? ' · unavailable' : '';
         return {
           value: m.id,
-          label: modelLabel(m),
+          label: entryLabel(m, jobs),
           detail: `${kindLabel(m.kind)} · ${hostName(hosts, m.host)} · ${m.path}${status}`,
           keywords: [m.id, m.host, m.kind, m.path],
           ...(reason ? { disabled: true } : {}),

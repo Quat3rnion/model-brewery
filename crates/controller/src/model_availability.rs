@@ -1,7 +1,7 @@
 use crate::{
     backend_hf,
     dispatch::Dispatcher,
-    domain::{Host, Job, Model},
+    domain::{Host, Model},
     infra_hosts, local_edit, remote_edit,
     suggestions::read_only_dispatch,
 };
@@ -54,7 +54,8 @@ struct Probe {
 
 enum Entry {
     Waiting(Instant),
-    Pending,
+    /// A probe is running. The last result stays visible until it returns.
+    Pending(Option<(Instant, Check)>),
     Checked(Instant, Check),
 }
 
@@ -67,6 +68,15 @@ enum Check {
 }
 
 impl Check {
+    fn apply_last(self, at: Instant, now: Instant, model: &mut Model) {
+        self.apply(model);
+        let age = now.saturating_duration_since(at);
+        if age >= CACHE_TTL {
+            let reason = model.reason.take().map_or_else(String::new, |r| r + " ");
+            model.reason = Some(format!("{reason}Last checked {} s ago.", age.as_secs()));
+        }
+    }
+
     fn apply(self, model: &mut Model) {
         let (available, reason) = match self {
             Self::State(PathState::File { bytes }) => {
@@ -121,12 +131,19 @@ enum Editor {
     Remote(uuid::Uuid),
 }
 
+/// What chooses the executor, from the job that made a model.
+pub(crate) struct Producer {
+    pub local_edit: bool,
+    pub remote_editor: Option<uuid::Uuid>,
+    pub weight_apply: bool,
+}
+
 impl Executor {
-    fn for_model(host: &Host, model: &Model, producer: Option<&Job>) -> Self {
+    fn for_model(host: &Host, model: &Model, producer: Option<&Producer>) -> Self {
         if model.host == backend_hf::ID {
             return Self::Backend {
                 editor: model.kind == "weight-calibration"
-                    || producer.is_some_and(|job| job.kind == "weight_apply"),
+                    || producer.is_some_and(|job| job.weight_apply),
             };
         }
         if let Some(job) = producer {
@@ -172,9 +189,22 @@ impl ModelAvailability {
         }
     }
 
-    pub fn refresh(self: &Arc<Self>, hosts: &[Host], jobs: &[Job], models: &mut [Model]) {
+    /// Check the paths of a host again, after its worker changed.
+    pub(crate) fn invalidate(&self, host: &str) {
+        self.cache
+            .lock()
+            .expect("model state cache")
+            .paths
+            .retain(|probe, entry| probe.host != host || matches!(entry, Entry::Pending(_)));
+    }
+
+    pub fn refresh(
+        self: &Arc<Self>,
+        hosts: &[Host],
+        producers: &HashMap<String, Producer>,
+        models: &mut [Model],
+    ) {
         let hosts: HashMap<_, _> = hosts.iter().map(|host| (host.id.as_str(), host)).collect();
-        let jobs: HashMap<_, _> = jobs.iter().map(|job| (job.id.as_str(), job)).collect();
         let now = Instant::now();
         let mut cache = self.cache.lock().expect("model state cache");
         let mut registered = HashSet::new();
@@ -185,7 +215,7 @@ impl ModelAvailability {
                 model.reason = Some("The owning worker is not configured or is disabled.".into());
                 continue;
             };
-            let producer = model.job_id.as_deref().and_then(|id| jobs.get(id).copied());
+            let producer = model.job_id.as_deref().and_then(|id| producers.get(id));
             let probe = Probe {
                 executor: Executor::for_model(host, model, producer),
                 generation: host.provision_binding.clone(),
@@ -209,12 +239,19 @@ impl ModelAvailability {
                 .entry(probe.clone())
                 .or_insert(Entry::Waiting(now))
             {
-                Entry::Pending => continue,
-                Entry::Checked(at, check) if now.saturating_duration_since(at) < CACHE_TTL => {
-                    check.apply(model);
+                Entry::Pending(last) => {
+                    if let Some((at, check)) = last {
+                        check.apply_last(at, now, model);
+                    }
                     continue;
                 }
-                Entry::Checked(at, _) => at + CACHE_TTL,
+                Entry::Checked(at, check) => {
+                    check.apply_last(at, now, model);
+                    if now.saturating_duration_since(at) < CACHE_TTL {
+                        continue;
+                    }
+                    at + CACHE_TTL
+                }
                 Entry::Waiting(at) => at,
             };
             if cache.workers.get(&host.id).is_some_and(|worker| {
@@ -232,7 +269,7 @@ impl ModelAvailability {
         }
         cache
             .paths
-            .retain(|probe, entry| matches!(entry, Entry::Pending) || registered.contains(probe));
+            .retain(|probe, entry| matches!(entry, Entry::Pending(_)) || registered.contains(probe));
         cache.workers.retain(|host, worker| {
             worker.in_flight
                 || worker.config_gate.available_permits() == 0
@@ -257,7 +294,11 @@ impl ModelAvailability {
             worker.started = now;
             worker.in_flight = true;
             let config_gate = worker.config_gate.clone();
-            cache.paths.insert(probe.clone(), Entry::Pending);
+            let last = match cache.paths.get(&probe) {
+                Some(Entry::Checked(at, check)) => Some((*at, *check)),
+                _ => None,
+            };
+            cache.paths.insert(probe.clone(), Entry::Pending(last));
             let this = self.clone();
             tokio::spawn(async move {
                 let _permit = permit;
@@ -357,5 +398,24 @@ impl ModelAvailability {
         } else {
             Check::Unknown
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_old_result_stays_visible_with_its_age() {
+        let mut model: Model = serde_json::from_value(serde_json::json!({
+            "id":"m","name":"m","host":"a","path":"/m.gguf","kind":"gguf"
+        }))
+        .unwrap();
+        let now = Instant::now() + CACHE_TTL * 3;
+        Check::State(PathState::Missing).apply_last(now - CACHE_TTL * 2, now, &mut model);
+        assert_eq!(model.available, Some(false));
+        assert!(model.reason.as_deref().unwrap().contains("Last checked 60 s ago"));
+        Check::State(PathState::Missing).apply_last(now, now, &mut model);
+        assert!(!model.reason.as_deref().unwrap().contains("Last checked"));
     }
 }

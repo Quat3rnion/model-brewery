@@ -441,3 +441,54 @@ fn resumes_verified_payloads_and_replaces_a_corrupt_cache_entry() {
     assert_eq!(fs::read(a).unwrap(), good);
     assert_eq!(fs::metadata(b).unwrap().modified().unwrap(), atime);
 }
+
+#[test]
+fn audit_rejects_a_changed_tensor_that_was_not_selected() {
+    use std::io::{Seek, SeekFrom, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("stock.hgn");
+    let child = dir.path().join("child.hgn");
+    write_bf16_model(&source);
+    let sha = file_sha256(&mut File::open(&source).unwrap()).unwrap();
+    let mut report = hgn_ablation::build(
+        &source,
+        &sha,
+        &child,
+        &dir.path().join("cache"),
+        0..=0,
+        &[1., 0.],
+        0,
+    )
+    .unwrap();
+    let audit = |report: &hgn_ablation::Report| {
+        hgn_ablation::audit(
+            &source,
+            &child,
+            &sha,
+            &report.revision_sha256,
+            0..=0,
+            report,
+        )
+    };
+    audit(&report).unwrap();
+
+    // Change the gate and keep its stored checksum and the file pin true.
+    let mut reader = Reader::open(&child).unwrap();
+    let entry = reader.layout.entries[2].clone();
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&child)
+        .unwrap();
+    file.seek(SeekFrom::Start(entry.offset)).unwrap();
+    file.write_all(&[0xff]).unwrap();
+    let checksum = Reader::open(&child).unwrap().fingerprint(2).unwrap().xor32;
+    file.seek(SeekFrom::Start(
+        bf16_to_hgn::container::HEADER_SIZE + 2 * bf16_to_hgn::container::ENTRY_SIZE + 152,
+    ))
+    .unwrap();
+    file.write_all(&checksum.to_le_bytes()).unwrap();
+    assert_ne!(reader.fingerprint(2).unwrap().xor32, entry.checksum);
+    report.revision_sha256 = file_sha256(&mut File::open(&child).unwrap()).unwrap();
+    let error = audit(&report).unwrap_err().to_string();
+    assert!(error.contains("unselected"), "{error}");
+}

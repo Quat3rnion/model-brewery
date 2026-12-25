@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api, errorText } from '../../lib/api';
   import { shortHash } from '../../lib/format';
+  import { keyed } from '../../lib/keyed.svelte';
 
   interface Sentence {
     index: number;
@@ -43,10 +44,7 @@
   const label = (token: Token) => token.piece.trim() ? token.piece : token.piece ? 'Space' : `Token ${token.id}`;
   const lossLabel = (n: number) => n < 0 ? 'Lower loss' : n > 0 ? 'Higher loss' : 'No change';
 
-  $effect(() => {
-    void child;
-    return () => active?.abort();
-  });
+  keyed(() => child, () => () => active?.abort());
 
   async function load(sentence?: number, start?: number) {
     active?.abort();
@@ -70,14 +68,14 @@
 
 {#if available}
   <section class="stack" aria-label="Token loss diff" aria-busy={busy}>
-    <div><button type="button" class="btn small" disabled={busy} onclick={() => load()}>Token loss diff</button></div>
+    <div><button type="button" class="btn small" aria-disabled={busy} onclick={() => { if (!busy) void load(); }}>Token loss diff</button></div>
     {#if busy}<p class="small muted" role="status">Reading token scores…</p>{/if}
     {#if error}<p class="note bad small" role="alert">{error}</p>{/if}
     {#if report && current}
       <p class="small num">{signed(report.total_logprob_gain)} net log-probability gain across {report.total_tokens} predicted tokens. Not release-qualified.</p>
       <label class="field">
         <span>Heldout sentence</span>
-        <select class="input" disabled={busy} value={report.sentence} onchange={(event) => {
+        <select class="input" value={report.sentence} onchange={(event) => {
           const select = event.currentTarget;
           const next = Number(select.value);
           select.value = String(report?.sentence);
@@ -102,9 +100,9 @@
         </div>
         {#if report.start > 0 || report.end < current.token_count}
           <div class="row small">
-            <button class="btn small" disabled={busy || report.start === 0} onclick={() => load(report?.sentence, Math.max(0, (report?.start ?? 0) - 128))}>Previous tokens</button>
+            <button class="btn small" aria-disabled={busy || report.start === 0} onclick={() => busy || report?.start === 0 || load(report?.sentence, Math.max(0, (report?.start ?? 0) - 128))}>Previous tokens</button>
             <span class="num">{report.start + 1}–{report.end} of {current.token_count}</span>
-            <button class="btn small" disabled={busy || report.end >= current.token_count} onclick={() => load(report?.sentence, report?.end)}>Next tokens</button>
+            <button class="btn small" aria-disabled={busy || report.end >= current.token_count} onclick={() => busy || (report?.end ?? 0) >= (current?.token_count ?? 0) || load(report?.sentence, report?.end)}>Next tokens</button>
           </div>
         {/if}
       </div>

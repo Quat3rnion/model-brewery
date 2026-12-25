@@ -3,6 +3,8 @@
   import { modelLabel, hostName } from '../lib/format';
   import { COMPONENT_ROLES, defaultText, type RoleSelection } from '../lib/components';
   import { resolveSourceComponents, sourceComponentJobs } from '../lib/sourceComponents';
+  import { JobHistory } from '../lib/job-history.svelte';
+  import OlderJobs from './OlderJobs.svelte';
   import type { Model } from '../lib/types';
 
   let { value = $bindable(), source, idPrefix, gguf = false, linkedIndexer }: {
@@ -18,7 +20,10 @@
   }));
   let selection = $state<{ teacher: string; id: string } | null>(null);
   const indexer = $derived(indexers.find(m => m.id === (selection?.teacher === source.id ? selection.id : linkedIndexer)));
-  const candidates = $derived(sourceComponentJobs(source, brewery.state?.jobs ?? [], models));
+  // The last reports of this source can be older than the snapshot. Each candidate costs one full record, so read few.
+  const history = new JobHistory(() => source.kind === 'hf'
+    ? ['inspect', 'plan', 'weight_inspect'].map(kind => ({ kind, input_id: source.id, state: 'succeeded' })) : [], { limit: 5 });
+  const candidates = $derived(sourceComponentJobs(source, history.jobs, models));
   const evidence = $derived(resolveSourceComponents(source,
     candidates.flatMap(j=>brewery.details[j.id] ? [brewery.details[j.id]] : []), models));
   const attempted = new Set<string>();
@@ -36,7 +41,7 @@
     }
   });
   const failed = $derived(candidates.some(j=>failures.includes(j.id)));
-  const loading = $derived(candidates.some(j=>!brewery.details[j.id] && !failures.includes(j.id)));
+  const loading = $derived(history.busy || candidates.some(j=>!brewery.details[j.id] && !failures.includes(j.id)));
   function retry() {
     for (const id of failures) attempted.delete(id);
     failures=[];
@@ -51,6 +56,7 @@
     : value ? 'Use the checkpoint defaults, or select a registered replacement. The conversion job reports what it used.'
     : 'Inspect the source evidence and select a trained indexer for reference.'}</p>
   {#if failed}<div class="small" role="status">Some saved job details could not be loaded. <button type="button" class="btn small" onclick={retry}>Retry</button></div>{/if}
+  {#if history.error}<OlderJobs {history} what="source reports" />{/if}
   <div class="roles">
     {#each COMPONENT_ROLES as r (r.kind)}
       {@const fact=evidence[r.kind]}
@@ -73,7 +79,7 @@
         {/if}
         <span class="hint" id="{idPrefix}-{r.kind}-hint">
           {loading && fact.status==='unknown' ? 'Reading saved job evidence…' : fact.summary}
-          {#if fact.jobId}<a href="#/jobs/{encodeURIComponent(fact.jobId)}" aria-label="{r.label} evidence job">Job evidence</a>{/if}
+          {#if fact.jobId}<a href="#/jobs/{encodeURIComponent(fact.jobId)}" aria-label="Job evidence: {r.label}">Job evidence</a>{/if}
         </span>
       </div>
     {/each}

@@ -1,3 +1,6 @@
+#[path = "support/contract.rs"]
+mod contract;
+
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -90,6 +93,9 @@ impl Test {
         command
             .env("BREWERY_COMPILED_PROGRAM_PYTHON", "/usr/bin/python3")
             .env("BREWERY_COMPILED_PROGRAM_SCRIPT", root.join("program.py"));
+        if root.join("activation").exists() {
+            command.env("BREWERY_RELEASE_ACTIVATION", "1");
+        }
         let mut child = command.spawn().unwrap();
         let until = Instant::now() + Duration::from_secs(4);
         self.addr = loop {
@@ -134,7 +140,9 @@ impl Test {
             .unwrap();
         write!(stream,"{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: {media_type}\r\nContent-Length: {}\r\n{headers}\r\n{body}",self.addr,body.len()).unwrap();
         let mut raw = String::new();
-        stream.read_to_string(&mut raw).unwrap();
+        contract::Checked::new(stream, method, path)
+            .read_to_string(&mut raw)
+            .unwrap();
         let (head, body) = raw.split_once("\r\n\r\n").unwrap();
         (
             head.split_whitespace().nth(1).unwrap().parse().unwrap(),
@@ -383,7 +391,12 @@ printf '%s\n' '{"schema":"brewery.weight-runtime.v1","jobs":["weight_inspect","w
     assert_eq!(status, 201, "{source}");
     let req = json!({"kind":"weight_inspect","input_ids":[source["id"]],"options":{"mode":"inventory","offset":0,"limit":4}});
     assert_eq!(t.request("/api/jobs", "", Some(req.clone())).0, 409);
-    let (status, enabled) = t.admin(Some(toggle(0, true)));
+    // Host limits that would hold back a conversion do not stop the local editor.
+    let (status, limited) = t.admin(Some(json!({"action":"set_host_resources",
+        "worker":"existing","revision":0,"resources":{"cpu_threads":3,
+        "min_free_ram_bytes":8796093022208u64,"disk_reserve_bytes":1125899906842624u64}})));
+    assert_eq!(status, 200, "{limited}");
+    let (status, enabled) = t.admin(Some(toggle(1, true)));
     assert_eq!(status, 200, "{enabled}");
     assert_eq!(
         enabled["hosts"][0]["weight_editor"]["capabilities"]["weight_tune"],
@@ -394,9 +407,22 @@ printf '%s\n' '{"schema":"brewery.weight-runtime.v1","jobs":["weight_inspect","w
         true
     );
     assert_eq!(enabled["audit"][0]["action"], "set_weight_editor");
+    // The local editor is a lane with its own settings.
+    fs::write(t.root.path().join("protocol"), "3").unwrap();
+    let (status, state) = t.admin(Some(json!({"action":"set_worker_settings","worker":"existing",
+        "lane":"editor","revision":0,"overrides":{"cpu_threads":6,"formats":{"visual":false}}})));
+    assert_eq!(status, 200, "{state}");
+    let lane = &state["hosts"][0]["lanes"][0];
+    assert_eq!(lane["id"], "editor");
+    assert_eq!(lane["status"], "verified", "{lane}");
+    assert_eq!(state["hosts"][0]["weight_editor"]["capabilities"]["weight_visual"], false);
+    let (status, _) = t.admin(Some(json!({"action":"set_worker_settings","worker":"existing",
+        "lane":"editor","revision":1,"overrides":{"cpu_threads":6}})));
+    assert_eq!(status, 200);
     let (status, job) = t.request("/api/jobs", "", Some(req.clone()));
     assert_eq!(status, 201, "{job}");
     let path = format!("/api/jobs/{}", job["id"].as_str().unwrap());
+    let snapshot = t.root.path().join(format!("{}.settings", job["id"].as_str().unwrap()));
     let wait = |progress: &str| {
         let until = Instant::now() + Duration::from_secs(4);
         loop {
@@ -409,11 +435,17 @@ printf '%s\n' '{"schema":"brewery.weight-runtime.v1","jobs":["weight_inspect","w
         }
     };
     wait("worker progress");
-    assert_eq!(t.admin(Some(toggle(0, false))).0, 409);
-    assert_eq!(t.admin(Some(toggle(1, false))).0, 200);
+    let settings: Value = serde_json::from_slice(&fs::read(snapshot).unwrap()).unwrap();
+    assert_eq!(settings["lane"], "editor");
+    assert_eq!(settings["overrides"], json!({"cpu_threads":6}));
+    assert_eq!(t.admin(Some(toggle(1, false))).0, 409);
+    assert_eq!(t.admin(Some(toggle(2, false))).0, 200);
     assert_eq!(t.request("/api/jobs", NEW_WORK, Some(req.clone())).0, 409);
     fs::remove_file(t.root.path().join("hold")).unwrap();
-    assert_eq!(wait("succeeded")["result"]["source_format"], "hf");
+    let done = wait("succeeded");
+    assert_eq!(done["result"]["source_format"], "hf");
+    // The lane sets the CPU threads, and host memory and disk limits stay out.
+    assert_eq!(done["result"]["envelope"].get("resources"), None);
     assert_eq!(
         serde_json::from_slice::<Value>(&fs::read(config).unwrap()).unwrap(),
         original
@@ -523,7 +555,20 @@ printf '%s\n' '{"schema":"brewery.weight-runtime.v1","jobs":["weight_inspect","w
     let (status, queued) = t.request("/api/jobs", NEW_WORK, Some(request.clone()));
     assert_eq!(status, 201, "{queued}");
     assert_eq!(queued["state"], "queued");
-    let (status, revoke) = grant("remove", 2, &sources);
+    // A policy change that leaves the directory grants alone keeps queued work.
+    let (status, changed) = t.admin(Some(json!({"action":"set_host_resources",
+        "worker":"local-eval","revision":2,"resources":{}})));
+    assert_eq!(status, 200, "{changed}");
+    fs::remove_file(t.root.path().join("hold")).unwrap();
+    poll(&running["id"], "state", "succeeded");
+    poll(&queued["id"], "state", "succeeded");
+    fs::write(t.root.path().join("hold"), "").unwrap();
+    let (status, running) = t.request("/api/jobs", NEW_WORK, Some(request.clone()));
+    assert_eq!(status, 201, "{running}");
+    poll(&running["id"], "progress", "worker progress");
+    let (status, queued) = t.request("/api/jobs", NEW_WORK, Some(request.clone()));
+    assert_eq!(status, 201, "{queued}");
+    let (status, revoke) = grant("remove", 3, &sources);
     assert_eq!(status, 200, "{revoke}");
     assert_eq!(confirm(&revoke).0, 200);
     assert_eq!(
@@ -868,4 +913,166 @@ fn explicitly_cataloged_local_worker_can_be_deactivated_and_readmitted() {
         t.request("/api/state", "", None).1["hosts"][0]["capabilities"]["evaluate"],
         true
     );
+}
+
+fn host_row(value: &Value, id: &str) -> Value {
+    value["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|host| host["id"] == id)
+        .unwrap_or_else(|| panic!("no host {id}: {value}"))
+        .clone()
+}
+
+#[test]
+fn a_saved_policy_that_no_longer_fits_excludes_its_host_and_does_not_stop_the_controller() {
+    let mut t = Test::new();
+    let root = t.root.path().to_owned();
+    fs::remove_file(root.join("catalog.json")).unwrap();
+    fs::write(root.join("dispatch"), include_str!("support/dispatch.py")).unwrap();
+    let dispatch = |max: u64| {
+        fs::write(
+            root.join("dispatch.json"),
+            json!({"hosts":{
+                "capped":{"local":true,"capabilities":{"cache_cleanup":true},
+                    "resource_bounds":{"cpu_threads":{"min":1,"max":max}}},
+                "existing":{"local":true,"capabilities":{"cache_cleanup":true}}}})
+            .to_string(),
+        )
+        .unwrap()
+    };
+    dispatch(8);
+    t.launch();
+    let (status, saved) = t.admin(Some(json!({"action":"set_host_resources","worker":"capped",
+        "revision":0,"resources":{"cpu_threads":4}})));
+    assert_eq!(status, 200, "{saved}");
+    t.stop();
+    dispatch(2);
+    t.launch();
+    let (status, state) = t.request("/api/state", "", None);
+    assert_eq!(status, 200, "{state}");
+    let reason = host_row(&state, "capped")["excluded_reason"].clone();
+    assert!(reason.as_str().unwrap().contains("cpu_threads"), "{reason}");
+    assert_eq!(host_row(&state, "capped")["capabilities"]["cache_cleanup"], false);
+    assert!(host_row(&state, "existing").get("excluded_reason").is_none());
+    let (status, admin) = t.admin(None);
+    assert_eq!(status, 200, "{admin}");
+    assert_eq!(host_row(&admin, "capped")["excluded_reason"], reason);
+
+    let (status, job) = t.request(
+        "/api/jobs",
+        "",
+        Some(json!({"kind":"cache_cleanup","host":"existing","input_ids":[],"options":{}})),
+    );
+    assert_eq!(status, 201, "{job}");
+    let path = format!("/api/jobs/{}", job["id"].as_str().unwrap());
+    let until = Instant::now() + Duration::from_secs(8);
+    loop {
+        let row = t.request(&path, "", None).1;
+        if row["state"] == "succeeded" {
+            break;
+        }
+        assert!(Instant::now() < until, "{row}");
+        sleep(Duration::from_millis(25));
+    }
+
+    let (status, repaired) = t.admin(Some(json!({"action":"set_host_resources","worker":"capped",
+        "revision":1,"resources":{}})));
+    assert_eq!(status, 200, "{repaired}");
+    assert!(host_row(&repaired, "capped").get("excluded_reason").is_none());
+}
+
+#[test]
+fn a_changed_catalog_alias_excludes_only_that_worker() {
+    let mut t = Test::new();
+    t.launch();
+    let (status, state) = t.admin(Some(json!({"action":"enroll","worker":"candidate"})));
+    assert_eq!(status, 200, "{state}");
+    t.stop();
+    for name in ["catalog.json", "dispatch.json"] {
+        let file = t.root.path().join(name);
+        let text = fs::read_to_string(&file).unwrap().replace("fixture-ssh", "other-ssh");
+        fs::write(file, text).unwrap();
+    }
+    t.launch();
+    let (status, state) = t.request("/api/state", "", None);
+    assert_eq!(status, 200, "{state}");
+    let reason = host_row(&state, "candidate")["excluded_reason"].clone();
+    assert!(reason.as_str().unwrap().contains("alias"), "{reason}");
+    assert!(host_row(&state, "existing").get("excluded_reason").is_none());
+    let (status, admin) = t.admin(None);
+    assert_eq!(status, 200, "{admin}");
+    assert_eq!(host_row(&admin, "candidate")["excluded_reason"], reason);
+}
+
+// The activator holds this exclusive lock for its whole life.
+fn activator(t: &Test) -> fs::File {
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(t.root.path().join("state/release-activation.lock"))
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&file).unwrap();
+    file
+}
+
+fn drain(t: &Test) {
+    fs::write(
+        t.root.path().join("state/release-activation.json"),
+        json!({"id":"00000000-0000-4000-8000-000000000000","release":"r",
+            "state":"draining","message":"Waiting"})
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_drain_without_a_live_activator_counts_as_aborted() {
+    let mut t = Test::new();
+    fs::write(t.root.path().join("activation"), "").unwrap();
+    t.launch();
+    let lock = activator(&t);
+    drain(&t);
+    let status = t.request("/api/releases/activation", "", None).1;
+    assert_eq!(status["state"], "ready", "{status}");
+    let prompt = json!({"name":"p","text":"t"});
+    assert_eq!(t.request("/api/prompts", "", Some(prompt.clone())).0, 503);
+    drop(lock);
+    let status = t.request("/api/releases/activation", "", None).1;
+    assert_eq!(status["state"], "aborted", "{status}");
+    let (status, reply) = t.request("/api/prompts", "", Some(prompt));
+    assert_eq!(status, 201, "{reply}");
+}
+
+#[test]
+fn a_status_read_does_not_hold_back_a_cancel_behind_a_long_mutation() {
+    let mut t = Test::new();
+    let root = t.root.path().to_owned();
+    fs::write(root.join("activation"), "").unwrap();
+    fs::write(
+        root.join("dispatch"),
+        "#!/bin/sh\ncat >/dev/null\ntouch \"$0.started\"\nsleep 4\nprintf '{\"items\":[],\"truncated\":false}\\n'\n",
+    )
+    .unwrap();
+    t.launch();
+    assert_eq!(t.admin(Some(json!({"action":"enroll","worker":"candidate"}))).0, 200);
+    let lock = activator(&t);
+    std::thread::scope(|scope| {
+        let slow = scope.spawn(|| t.admin(Some(json!({"action":"approve","worker":"candidate"}))));
+        let until = Instant::now() + Duration::from_secs(4);
+        while !root.join("dispatch.started").exists() {
+            assert!(Instant::now() < until);
+            sleep(Duration::from_millis(10));
+        }
+        drain(&t);
+        let begun = Instant::now();
+        let status = t.request("/api/releases/activation", "", None).1;
+        assert_eq!((&status["state"], &status["busy"]), (&json!("draining"), &json!(true)));
+        assert_eq!(t.request("/api/jobs/none/cancel", "", Some(json!({}))).0, 404);
+        assert!(begun.elapsed() < Duration::from_secs(2), "{:?}", begun.elapsed());
+        assert_eq!(slow.join().unwrap().0, 200);
+    });
+    drop(lock);
 }

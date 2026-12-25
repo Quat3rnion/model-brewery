@@ -11,6 +11,8 @@ from urllib.error import HTTPError
 
 from managed_weight_smoke import HOST, TENSOR, checksum, controller, request, save, setup
 
+from acceptance_common import require
+
 CODECS = {"Q4_0": (2, 32, 16), "Q8_0": (8, 32, 32), "Q8G64": (7, 64, 64)}
 
 
@@ -43,13 +45,13 @@ def decode(oracle, codec, path):
         # Independent affine decode of this one-row fixture; scale .5 and bias
         # 0 are exactly representable. The outer HGN bytes are checked too.
         raw = path.read_bytes()[320:]
-        assert len(raw) == 68 and raw[-4:] == b"\x00\x38\x00\x00"
+        require(len(raw) == 68 and raw[-4:] == b"\x00\x38\x00\x00")
         return struct.pack("<64f", *(code / 2 for code in raw[:64]))
     raw = subprocess.check_output([oracle, path], timeout=10)
     header, values = raw.split(b"\n", 1)
     type_id, _, count, name = header.decode().split()
-    assert bytes.fromhex(name).decode() == TENSOR
-    assert (int(type_id), int(count), len(values)) == (CODECS[codec][0], 32, 128)
+    require(bytes.fromhex(name).decode() == TENSOR)
+    require((int(type_id), int(count), len(values)) == (CODECS[codec][0], 32, 128))
     return values
 
 
@@ -76,7 +78,7 @@ def run(root, args, codec):
     save(inputs / "held.json", {"activations": [[a + b for a, b in zip(first, second)]], "targets": [[0]]})
 
     with controller(root, 0) as url:
-        assert url.startswith("http://127.0.0.1:") and not url.endswith(":4141")
+        require(url.startswith("http://127.0.0.1:") and not url.endswith(":4141"))
 
         def http(route, body=None):
             return request(url, route, body)[0]
@@ -92,51 +94,51 @@ def run(root, args, codec):
                 job_id = http("jobs", req)["id"]
             except HTTPError as error:
                 save(root / f"{label}.json", {"status": error.code, "error": error.read().decode()})
-                assert error.code == expected or (expected == "legacy-refusal" and error.code in (400, 409)), label
+                require(error.code == expected or (expected == "legacy-refusal" and error.code in (400, 409)), label)
                 return error.code
-            assert not isinstance(expected, int), (label, "unexpectedly accepted", job_id)
+            require(not isinstance(expected, int), (label, "unexpectedly accepted", job_id))
             deadline = time.monotonic() + 20
             while True:
                 job = http(f"jobs/{job_id}")
                 if job["state"] in ("failed", "succeeded", "cancelled"):
                     break
-                assert time.monotonic() < deadline, (label, "job timed out")
+                require(time.monotonic() < deadline, (label, "job timed out"))
                 time.sleep(0.1)
             save(root / f"{label}.json", job)
-            assert job["state"] == ("failed" if expected == "legacy-refusal" else expected), (label, job)
+            require(job["state"] == ("failed" if expected == "legacy-refusal" else expected), (label, job))
             return job
 
         state = http("state")
-        assert not state["models"] and not state["jobs"]
+        require(not state["models"] and not state["jobs"])
         cap = state["hosts"][0]["capabilities"].get("weight_packed", False)
-        assert cap == (not (args.expect_old or args.no_cap)), state["hosts"]
+        require(cap == (not (args.expect_old or args.no_cap)), state["hosts"])
         sid = register(source, fmt)
         inventory_req = payload("weight_inspect", [sid],
                                 {"mode": "inventory", "offset": 0, "limit": 4, "packed": True})
         if args.expect_old or args.no_cap:
             denied = submit("packed-refused", inventory_req, 409 if args.no_cap else "legacy-refusal")
-            assert len(http("state")["models"]) == 1 and source.read_bytes() == original
-            assert not list((root / "worker").glob("jobs/*/work/edited.*"))
+            require(len(http("state")["models"]) == 1 and source.read_bytes() == original)
+            require(not list((root / "worker").glob("jobs/*/work/edited.*")))
             return {"codec": codec, "refused": denied if isinstance(denied, int) else denied["state"]}
         if args.no_runtime:
             denied = submit("packed-runtime-refused", inventory_req, "failed")
-            assert "packed" in str(denied.get("error", "")).lower(), denied
-            assert len(http("state")["models"]) == 1 and source.read_bytes() == original
-            assert not list((root / "worker").glob("jobs/*/work/edited.*"))
+            require("packed" in str(denied.get("error", "")).lower(), denied)
+            require(len(http("state")["models"]) == 1 and source.read_bytes() == original)
+            require(not list((root / "worker").glob("jobs/*/work/edited.*")))
             return {"codec": codec, "refused": "worker runtime gate"}
 
         inventory = submit("inventory", inventory_req)["result"]
-        assert inventory["packed"] is True
+        require(inventory["packed"] is True)
         row, = inventory["report"]["tensors"]
-        assert (row["name"], row["dtype"], row["shape"], row["editable"]) == (TENSOR, codec, [1, width], True)
-        assert inventory["report"]["source_sha256"] == pin
+        require((row["name"], row["dtype"], row["shape"], row["editable"]) == (TENSOR, codec, [1, width], True))
+        require(inventory["report"]["source_sha256"] == pin)
         tile = submit("tile", payload("weight_inspect", [sid], {
             "mode": "tile", "tensor": TENSOR, "origin": [0, 0], "shape": [1, 17],
             "source_sha256": pin, "packed": True,
         }))["result"]
-        assert tile["packed"] is True and tile["report"]["values"] == [[0] * 17]
+        require(tile["packed"] is True and tile["report"]["values"] == [[0] * 17])
         for idx in (0, 16):
-            assert tile["report"]["packed_steps"][0][idx]["upper"] == 0.5
+            require(tile["report"]["packed_steps"][0][idx]["upper"] == 0.5)
         manual = submit("manual-review", payload("weight_propose", [sid], {
             "packed": True, "source_sha256": pin, "edits": [
                 {"tensor": TENSOR, "index": [0, c], "op": "set", "value": value}
@@ -148,37 +150,37 @@ def run(root, args, codec):
             "max_update": 1.5,
         }))
         tune = automatic["result"]["report"]["tune"]
-        assert tune["calibration"] == {"before_mse": 1.625, "after_mse": 0}
-        assert tune["held_out"] == {"before_mse": 0, "after_mse": 6.25, "regression": True}
-        assert len(http("state")["models"]) == 3 and source.read_bytes() == original
+        require(tune["calibration"] == {"before_mse": 1.625, "after_mse": 0})
+        require(tune["held_out"] == {"before_mse": 0, "after_mse": 6.25, "regression": True})
+        require(len(http("state")["models"]) == 3 and source.read_bytes() == original)
         submit("unreviewed", payload("weight_apply", [sid],
                {"proposal_job_id": manual["id"], "reviewed": False}), 400)
         old_values = decode(args.oracle, codec, source)
         artifacts = {}
         for label, review, codes in (("manual", manual, (1, 2)), ("tune", automatic, (2, 3))):
             result = review["result"]
-            assert result["packed"] is True
+            require(result["packed"] is True)
             proposal = result["report"]["proposal"]
-            assert proposal["source_sha256"] == pin
-            assert [(e["dtype"], e["index"], e["before"], e["after"]) for e in proposal["edits"]] == [
-                (codec, [0, 0], 0, codes[0] / 2), (codec, [0, 16], 0, codes[1] / 2)]
+            require(proposal["source_sha256"] == pin)
+            require([(e["dtype"], e["index"], e["before"], e["after"]) for e in proposal["edits"]] == [
+                (codec, [0, 0], 0, codes[0] / 2), (codec, [0, 16], 0, codes[1] / 2)])
             final = submit(label + "-apply", payload("weight_apply", [sid],
                            {"proposal_job_id": review["id"], "reviewed": True}))
             result = final["result"]
-            assert result["verified"] is True and result["packed"] is True
-            assert result["source_sha256"] == pin and result["report"]["output_sha256"] == result["artifact"]["sha256"]
+            require(result["verified"] is True and result["packed"] is True)
+            require(result["source_sha256"] == pin and result["report"]["output_sha256"] == result["artifact"]["sha256"])
             model = next(m for m in http("state")["models"] if m["id"] == result["library_model_id"])
-            assert (model["kind"], model["host"]) == (fmt, HOST)
+            require((model["kind"], model["host"]) == (fmt, HOST))
             path = Path(model["path"])
-            assert path == root / "worker/jobs" / final["id"] / f"work/edited.{fmt}"
-            assert path.read_bytes() == fixture(codec, codes)
+            require(path == root / "worker/jobs" / final["id"] / f"work/edited.{fmt}")
+            require(path.read_bytes() == fixture(codec, codes))
             expected = bytearray(old_values)
             struct.pack_into("<f", expected, 0, codes[0] / 2)
             struct.pack_into("<f", expected, 16 * 4, codes[1] / 2)
-            assert decode(args.oracle, codec, path) == expected
+            require(decode(args.oracle, codec, path) == expected)
             changes = [i for i, (a, b) in enumerate(zip(original, path.read_bytes())) if a != b]
             artifacts[label] = {"path": str(path), "sha256": checksum(path), "changed_byte_offsets": changes}
-        assert source.read_bytes() == original and len(http("state")["models"]) == 5
+        require(source.read_bytes() == original and len(http("state")["models"]) == 5)
         return {"codec": codec, "source": str(source), "source_sha256": pin, "outputs": artifacts}
 
 

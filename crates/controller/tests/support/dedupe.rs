@@ -158,3 +158,21 @@ fn conversion_dedupes_without_enqueuing_another_stage() {
         id(&first)
     );
 }
+
+#[test]
+fn an_edited_prompt_is_not_a_duplicate_of_the_queued_job() {
+    let mut app = Fixture::new();
+    app.launch();
+    app.touch("hold");
+    let base = app.register("alpha", "gguf", "/models/base.gguf");
+    let edited = app.register("alpha", "gguf", "/models/edited.gguf");
+    let prompt = app.json("POST", "/api/prompts", Some(json!({"name":"p","text":"first"})), 201);
+    let path = format!("/api/prompts/{}", prompt["id"].as_str().unwrap());
+    let body = json!({"kind":"compare","input_ids":[base, edited],"prompt_id":prompt["id"],"options":{}});
+    let first = app.json("POST", "/api/jobs", Some(body.clone()), 201);
+    let again = app.json("POST", "/api/jobs", Some(body.clone()), 200);
+    assert_eq!(again["duplicate_of"], true, "{again}");
+    app.json("PUT", &path, Some(json!({"name":"p","text":"second"})), 200);
+    let changed = app.json("POST", "/api/jobs", Some(body), 201);
+    assert_ne!(changed["id"], first["id"]);
+}

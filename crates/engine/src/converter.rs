@@ -1,6 +1,6 @@
 use crate::{
-    check_inputs, integrity, native_json_admitted, progress::Progress, read_json, recipe::Recipe,
-    tool, write_json, Job,
+    check_inputs, finalise, integrity, native_json, native_json_admitted, progress::Progress,
+    read_json, recipe::Recipe, tool, write_json, Job,
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
@@ -212,6 +212,16 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     if let (true, Some(recipe), Some(output)) = (verify, &recipe, &output) {
         check_recipe_manifest(recipe, output)?;
     }
+    if convert {
+        preflight(
+            cwd,
+            &evidence,
+            &cmd,
+            &source.kind,
+            threads,
+            recipe_file.as_ref(),
+        )?;
+    }
     let capture = encoder_activity::Capture::configure(cuda_convert, &mut cmd, &exe, &evidence);
     ids.iter().try_for_each(integrity::Identity::check)?;
     let phase = match kind {
@@ -302,10 +312,6 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
                 identity
             };
             identity.check()?;
-            let mut phase = progress.start("publish_output", "items", Some(1));
-            publish_directory(&publish, &destination)?;
-            phase.advance(1);
-            phase.finish();
             report["manifest"] = json!("native/conversion-manifest.json");
             report["encoder_source_sha256"] = manifest["encoder_sha256"].clone();
             report["native_directory"] = json!(destination.join("native"));
@@ -360,7 +366,51 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         result["encoder_activity"] = activity;
     }
     write_json(&evidence.join("result.json"), &result)?;
+    if convert {
+        // Last, so that a failed job leaves no converted directory.
+        let mut phase = progress.start("publish_output", "items", Some(1));
+        finalise::publish(&publish, &destination)?;
+        phase.advance(1);
+        phase.finish();
+    }
     Ok(result)
+}
+
+/// Stop a conversion that cannot fit before it runs for hours. The converter's
+/// own summary of the same source and options gives the output size.
+fn preflight(
+    cwd: &Path,
+    evidence: &Path,
+    convert: &Command,
+    source_kind: &str,
+    threads: usize,
+    recipe: Option<&tempfile::NamedTempFile>,
+) -> Result<()> {
+    let mut summary = Command::new(convert.get_program());
+    crate::child_budget(&mut summary, threads);
+    summary.arg("inspect");
+    let mut args = convert.get_args().skip(1);
+    while let Some(arg) = args.next() {
+        // Inspect takes no output and no encoding settings.
+        if ["--output", "--seed", "--threads", "--ht-beam", "--recipe"]
+            .iter()
+            .any(|flag| arg == *flag)
+        {
+            args.next();
+        } else {
+            summary.arg(arg);
+        }
+    }
+    if let Some(recipe) = recipe {
+        summary.arg("--recipe").arg(recipe.path());
+    }
+    let (report, _) = native_json(&mut summary, &evidence.join("preflight-stderr.log"))?;
+    let payload = check_summary(&report, source_kind)?;
+    ensure!(
+        disk_preflight(cwd, payload)?["fits"] == true,
+        "the converted output does not fit on the output filesystem"
+    );
+    Ok(())
 }
 
 fn dedicated_converter(var: &str) -> Result<PathBuf> {
@@ -422,26 +472,6 @@ fn native_subtree(root: &Path) -> PathBuf {
     } else {
         root.to_owned()
     }
-}
-
-pub(crate) fn publish_directory(src: &Path, dest: &Path) -> Result<()> {
-    let src = CString::new(src.as_os_str().as_bytes())?;
-    let dest = CString::new(dest.as_os_str().as_bytes())?;
-    // SAFETY: Both path arguments are valid C strings for this call.
-    if unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            src.as_ptr(),
-            libc::AT_FDCWD,
-            dest.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    } != 0
-    {
-        return Err(std::io::Error::last_os_error())
-            .context("cannot publish fresh conversion bundle");
-    }
-    Ok(())
 }
 
 fn component_format(role: &str, path: &Path, composite: bool) -> Result<&'static str> {

@@ -13,6 +13,10 @@ None of these kernels needs Python or PyTorch to run.
 | `trellis-ref/glq*` | GLQ 3INST, 2 through 8 bits per weight, with a batch of three 32-by-64 products per rate and one 96-by-96 case at 5 bits. Maximum absolute GPU error: `1.05e-5`. |
 | `trellis-ref/qtip*` | 31 Cornell QTIP cases, including reference and swizzled layouts. Maximum absolute error: `4.77e-7`. The public interface specifies the supported axes, scale and sidecars. |
 
+`bash native/test-cpu.sh` builds and runs each CPU check that needs no
+external source. It prints `SKIP` with the variables to set for the others.
+CI runs it, and `python3 qualification/run_python_tests.py` for the Python tests.
+
 The `gfx1151` builds for these operations were cross-compiled, not run.
 Use a matching device for an execution check. From the repository root, for
 example, run `make -C native/hgn cpu` then `native/hgn/.build/probe-cpu cpu`.

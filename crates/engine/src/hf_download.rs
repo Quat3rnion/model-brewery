@@ -1,7 +1,7 @@
 //! Fetch public model snapshots with a provisioned, pinned hfr executable.
 pub(crate) mod auth;
 
-use crate::{Job, progress::Progress};
+use crate::{Job, progress::Progress, supervise};
 use anyhow::{Context, Result, ensure};
 use brewery_worker::{
     Entry, absolute, available, decode_limited,
@@ -99,10 +99,12 @@ pub(super) fn page<T: DeserializeOwned>(
         bearer.set_sensitive(true);
         request = request.header("Authorization", bearer);
     }
-    let mut response = request
-        .call()
-        .map_err(|_| anyhow::anyhow!("Hub metadata request failed"))?;
-    ensure!(response.status() == 200, "unexpected Hub metadata status");
+    let mut response = request.call().map_err(hub_error)?;
+    ensure!(
+        response.status() == 200,
+        "{}",
+        hub_status(response.status().as_u16())
+    );
     let next = response
         .headers()
         .get("link")
@@ -116,6 +118,25 @@ pub(super) fn page<T: DeserializeOwned>(
         .transpose()?;
     let body = metadata_body(&mut response)?;
     Ok((body, next))
+}
+
+/// A closed set of categories: the operator acts differently on each one.
+fn hub_status(code: u16) -> &'static str {
+    match code {
+        300..=399 => "Hub repository or file moved; use its current name",
+        401 | 403 => "Hub refused access; check the token and the repository access",
+        404 => "Hub repository, revision or file was not found",
+        429 => "Hub rate limit reached; retry later",
+        500..=599 => "Hub server error; retry later",
+        _ => "unexpected Hub metadata status",
+    }
+}
+
+fn hub_error(error: ureq::Error) -> anyhow::Error {
+    match error {
+        ureq::Error::StatusCode(code) => anyhow::anyhow!(hub_status(code)),
+        _ => anyhow::anyhow!("Hub metadata request failed: cannot reach the Hub"),
+    }
 }
 
 fn metadata_body<T: DeserializeOwned>(
@@ -190,10 +211,11 @@ pub(super) fn committed_paths(
                     .map(|name| ("paths", *name))
                     .chain([("expand", "false")]),
             )
-            .map_err(|_| anyhow::anyhow!("Hub path metadata request failed"))?;
+            .map_err(hub_error)?;
         ensure!(
             response.status() == 200,
-            "unexpected Hub path metadata status"
+            "{}",
+            hub_status(response.status().as_u16())
         );
         let rows: Vec<Row> = metadata_body(&mut response)?;
         for row in rows {
@@ -264,11 +286,17 @@ pub(super) fn inventory(
                 }
             }
             ensure!(
-                listed.len() < MAX_ENTRIES
-                    && safe_tree_path(&row.path)
-                    && listed.insert(row.path.clone()),
-                "unsafe, duplicate or oversized Hub tree"
+                listed.len() < MAX_ENTRIES && listed.insert(row.path.clone()),
+                "duplicate or oversized Hub tree"
             );
+            // A skipped name never reaches the file system.
+            if skippable(&row.path) {
+                if row.kind != "directory" {
+                    eprintln!("skipped a Hub file with an unsupported name");
+                }
+                continue;
+            }
+            ensure!(safe_tree_path(&row.path), "unsafe Hub tree");
             if row.kind == "directory" {
                 continue;
             }
@@ -300,6 +328,22 @@ pub(super) fn inventory(
         }
     }
     anyhow::bail!("Hub tree pagination limit exceeded")
+}
+
+/// A name outside the path rule that is not a weight file. Traversal and
+/// reserved names stay errors.
+fn skippable(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    !safe_tree_path(path)
+        && path.split('/').all(|part| {
+            !matches!(part, "" | "." | "..") && !part.eq_ignore_ascii_case(".git")
+        })
+        && ![
+            ".safetensors", ".gguf", ".bin", ".pt", ".pth", ".ckpt", ".h5", ".msgpack", ".onnx",
+            ".npz",
+        ]
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
 }
 
 impl Inventory {
@@ -478,6 +522,26 @@ fn check_xet_scratch(home: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Space for the files that are not complete yet: payload, partial and
+/// journal. A finished file already has its space.
+fn transfer_budget(inv: &Inventory, data: &Path) -> Result<u64> {
+    inv.files.iter().try_fold(0u64, |budget, (name, f)| {
+        let done = match fs::symlink_metadata(data.join(name)) {
+            Ok(meta) => meta.is_file() && meta.len() == f.bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        if done {
+            return Ok(budget);
+        }
+        f.bytes
+            .max(SIDECAR_FLOOR)
+            .checked_mul(3)
+            .and_then(|need| budget.checked_add(need))
+            .context("stage size overflow")
+    })
+}
+
 fn transfer(
     cfg: &Config,
     inv: &Inventory,
@@ -490,14 +554,11 @@ fn transfer(
     // Group only equal-size files: RLIMIT_FSIZE then caps total payload growth
     // even if a repeated tree request unexpectedly returns different sizes.
     let mut groups: BTreeMap<(bool, u64), Vec<&str>> = BTreeMap::new();
-    let mut budget = 0u64;
     for (name, f) in &inv.files {
         let cap = f.bytes.max(SIDECAR_FLOOR);
         groups.entry((f.xet.is_some(), cap)).or_default().push(name);
-        budget = budget
-            .checked_add(cap.checked_mul(3).context("stage size overflow")?)
-            .context("stage size overflow")?;
     }
+    let mut budget = transfer_budget(inv, data)?;
     if inv.has_xet() {
         budget = budget
             .checked_add(XET_SCRATCH_BYTES)
@@ -584,7 +645,9 @@ fn transfer(
                         Ok(())
                     });
                 }
-                let mut child = command.spawn().context("cannot run pinned hfr")?;
+                let mut child = supervise::spawn(&mut command).context("cannot run pinned hfr")?;
+                // Bytes on disk and the CPU and I/O of the client both count.
+                let (mut last, mut moved) = (0, Instant::now());
                 let result = loop {
                     let poll = (|| -> Result<Option<bool>> {
                         if xet {
@@ -596,6 +659,14 @@ fn transfer(
                             phase.file_done();
                         }
                         files_done = files;
+                        let now = bytes.wrapping_add(supervise::activity(child.id()));
+                        if now != last {
+                            (last, moved) = (now, Instant::now());
+                        }
+                        ensure!(
+                            moved.elapsed() < supervise::STALL,
+                            "Hugging Face download stalled"
+                        );
                         ensure!(
                             Instant::now() < deadline,
                             "Hugging Face download deadline exceeded"
@@ -609,8 +680,7 @@ fn transfer(
                     }
                 };
                 if result.is_err() {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    supervise::kill_group(&mut child);
                 }
                 if result? {
                     break;
@@ -917,4 +987,43 @@ pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
     // Leave the verified bytes in the private stage. The worker checks them
     // again and commits the rename against cancellation.
     Ok(receipt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_resume_budgets_only_for_incomplete_files() {
+        let data = tempfile::tempdir().unwrap();
+        let file = |bytes| Expected {
+            bytes,
+            blob: "a".repeat(40),
+            lfs: None,
+            xet: None,
+        };
+        let inv = Inventory {
+            origin: String::new(),
+            repo: "owner/model".into(),
+            commit: "b".repeat(40),
+            files: [("done".into(), file(1 << 20)), ("next".into(), file(100_000))].into(),
+            policy: POLICY,
+            fixture_xet_cas_port: None,
+        };
+        assert_eq!(transfer_budget(&inv, data.path()).unwrap(), 3 * ((1 << 20) + 100_000));
+        fs::write(data.path().join("done"), vec![0; 1 << 20]).unwrap();
+        assert_eq!(transfer_budget(&inv, data.path()).unwrap(), 300_000);
+    }
+
+    #[test]
+    fn only_harmless_names_are_skipped_and_errors_are_distinct() {
+        for name in ["figure (1).png", "R\u{e9}sum\u{e9}.md", "-notes.txt"] {
+            assert!(skippable(name), "{name}");
+        }
+        for name in ["config.json", "../x.png", "a/.git/x(1)", "model (1).safetensors"] {
+            assert!(!skippable(name), "{name}");
+        }
+        let codes = [302, 401, 404, 429, 503].map(hub_status);
+        assert_eq!(BTreeSet::from(codes).len(), codes.len());
+    }
 }

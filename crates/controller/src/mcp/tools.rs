@@ -1,3 +1,4 @@
+use super::page::{MAX_LIMIT, Select, fitting};
 use crate::idempotency;
 use axum::{
     Router,
@@ -31,7 +32,8 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("create_prompt", "post", "/api/prompts"),
     ("update_prompt", "put", "/api/prompts/{id}"),
     ("delete_prompt", "delete", "/api/prompts/{id}"),
-    ("list_conversions", "get", "/api/conversions"),
+    ("list_conversions", "get", "/api/conversions/history"),
+    ("list_jobs", "get", "/api/jobs"),
     ("get_conversion", "get", "/api/conversions/{id}"),
     ("create_conversion", "post", "/api/conversions"),
     ("cancel_conversion", "post", "/api/conversions/{id}/cancel"),
@@ -178,6 +180,65 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// List tools and the key of their page.
+const LISTS: &[(&str, &str)] = &[
+    ("list_models", "models"),
+    ("list_profiles", "profiles"),
+    ("list_saes", "saes"),
+    ("list_scratch", "revisions"),
+    ("list_interventions", "interventions"),
+];
+
+/// Reads that can return more than one agent turn holds. They take `pointer`.
+const PARTIAL: &[&str] = &[
+    "crosscoder_diff",
+    "diff_behavior",
+    "diff_tensors",
+    "diff_traces",
+    "get_checks",
+    "get_conversion",
+    "get_finding",
+    "get_gguf_catalog",
+    "get_job",
+    "get_profile_catalog",
+    "get_scratch",
+    "get_scratch_delta",
+    "get_state",
+    "interp_benchmark",
+    "list_directions",
+    "list_evaluation_sets",
+    "read_circuit",
+    "read_quantization_damage",
+    "read_tensor_sensitivity",
+];
+
+const FINDINGS_PAGE: u64 = 20;
+
+/// History tools page with the cursor of the controller, and the key of their
+/// rows.
+const HISTORY: &[(&str, &str)] = &[("list_jobs", "jobs"), ("list_conversions", "conversions")];
+const HISTORY_PAGE: u64 = 20;
+
+/// The controller pages findings with a cursor. Keep what fits one turn and
+/// name the next cursor when the page can have more.
+fn findings_page(result: Value, limit: Option<u64>) -> Value {
+    let Value::Array(mut items) = result else {
+        return json!({"findings":result});
+    };
+    let count = items.len();
+    items.truncate(fitting(items.iter()));
+    let more = items.len() < count || Some(count as u64) == limit;
+    let next = items.last().map(|item| item["id"].clone()).filter(|_| more);
+    let mut page = json!({"findings":items});
+    if let Some(next) = next {
+        page["next_cursor"] = next;
+    }
+    page
+}
+
+/// `get_state` with `capabilities_only` reads this route instead.
+const CAPABILITIES: &str = "/api/state/capabilities";
+
 const TRACE_VIEWS: &[(&str, &str)] = &[
     ("manifest", "/api/jobs/{id}/trace"),
     ("tensor", "/api/jobs/{id}/trace/tensor"),
@@ -196,6 +257,12 @@ fn every_http_operation_has_an_mcp_tool_or_an_exclusion() {
             .unwrap();
         expected.entry(operation).or_default().push(name);
     }
+    expected.insert(
+        contract["paths"][CAPABILITIES]["get"]["operationId"]
+            .as_str()
+            .unwrap(),
+        vec!["get_state"],
+    );
     for &(_, path) in TRACE_VIEWS {
         let operation = contract["paths"][path]["get"]["operationId"]
             .as_str()
@@ -259,7 +326,9 @@ pub(crate) struct Server {
     api: Router,
     routes: BTreeMap<&'static str, Route>,
     trace_views: BTreeMap<&'static str, Route>,
+    capabilities: Route,
     catalog: Value,
+    job_kinds: BTreeMap<String, Value>,
 }
 
 impl Server {
@@ -383,7 +452,7 @@ impl Server {
                     "Apply selected tensor operations to a private SafeTensors scratch child. For native HGN projection, use ablate_direction."
                 }
                 "search_ablation" => {
-                    "Screen reviewed directions. For indexed Qwen4 MoE set qwen4 to true and supply source_layer and marker_token; the forward screen uses the fitted holdout and returns marker rate and KL. The usual weight_edit mode predicts plain flat projection, including optional embeddings. ple_output_reference is a proxy. GGUF uses disjoint confirmation pins and checks selected children. HGN accepts rank two and returns scores and a Pareto front only. Read the receipt with get_job."
+                    "Screen reviewed directions. For indexed Qwen4 MoE set qwen4 to true and supply source_layer and marker_token; the forward screen uses the fitted holdout and returns marker rate and KL. The usual weight_edit mode predicts plain flat projection, including optional embeddings. ple_output_reference is a proxy. GGUF uses disjoint confirmation pins and checks selected children. HGN accepts rank two, returns scores and a Pareto front only, and does not support registered contrasts yet. A registered GGUF search needs a marker set, marker and marker_tokens. A child is confirmed only when thresholds pass both smoke and behavior. Read the receipt with get_job."
                 }
                 "run_heretic" => {
                     "Queue an offline Heretic GPU job on a Library SafeTensors file, indexed HF Library tree, or local indexed Heretic scratch revision. Use the file or tree SHA-256 as base_sha256. Indexed inputs supply their own assets. Read get_job for scratch_id and get_scratch for the journal."
@@ -392,7 +461,7 @@ impl Server {
                     "Import a verified community Heretic v4 manifest using a matching pinned Library SafeTensors download. A Brewery journal is not a v4 manifest. Read get_job for the scratch child and use run_checks after conversion."
                 }
                 "run_checks" => {
-                    "Check the exact scratch child. For native HGN, pass id and sha256 without behavior_direction or registered_marker. The source worker audits the stored writers and compares CPU forward scores with the immediate parent. For SafeTensors, convert both revisions with identical GGUF assets. Use behavior_direction.prompt_sets for held-out behavior scores or registered_marker to score one evaluation partition listed by list_evaluation_sets. Reserve final_gate for final evaluation. Poll get_job if queued and read get_checks."
+                    "Check the exact scratch child. For native HGN, pass id and sha256 without behavior_direction or registered_marker. The source worker audits the stored writers and compares CPU forward scores with the immediate parent. For SafeTensors, convert both revisions with identical GGUF assets. Use behavior_direction.prompt_sets for held-out behavior scores or registered_marker to score one evaluation partition listed by list_evaluation_sets. Reserve final_gate for final evaluation. thresholds sets operator limits on measured metrics: smoke and behavior pass or fail against them and report measured without them. Poll get_job if queued and read get_checks."
                 }
                 "get_checks" => {
                     "Read the current check bundle. direction_import identifies the operator and manifest when this edit used an imported direction. For HGN, hgn_stored lists decoded writer metrics and per-prompt CPU forward scores without generated text. GGUF registered_marker lists the partition pin, rates, class counts and per-row flags, not full replies."
@@ -409,6 +478,29 @@ impl Server {
                 }
                 _ => &route.description,
             };
+            let listed = LISTS.iter().any(|&(list, _)| list == name);
+            if listed || PARTIAL.contains(&name) {
+                let props = schema["properties"]
+                    .as_object_mut()
+                    .expect("tool properties");
+                let mut add = |key: &str, rules: Value| {
+                    assert!(props.insert(key.into(), rules).is_none(), "{name}: {key}");
+                };
+                add(
+                    "offset",
+                    json!({"type":"integer","minimum":0,"description":"First item of the page. Use next_offset from the previous page."}),
+                );
+                add(
+                    "limit",
+                    json!({"type":"integer","minimum":1,"maximum":MAX_LIMIT}),
+                );
+                if !listed {
+                    add(
+                        "pointer",
+                        json!({"type":"string","description":"JSON Pointer to one part of the result, such as /result. offset and limit page an array."}),
+                    );
+                }
+            }
             tools.push(tool(name, description, schema, route.read_only));
         }
         let variants: Vec<_> = trace_views
@@ -430,16 +522,43 @@ impl Server {
         trace_props.insert("view".into(), json!({"type":"string","enum":TRACE_VIEWS.iter().map(|(view, _)| view).collect::<Vec<_>>()}));
         tools.push(tool("read_trace", "Read a trace manifest, tensor slice, logit lens or model logits. Limit large reads with the layer and token range filters.",
             json!({"type":"object","properties":trace_props,"required":["id","view"],"oneOf":variants}), true));
+        let job_kinds = routes["create_job"].schema["oneOf"]
+            .as_array()
+            .expect("job variants")
+            .iter()
+            .flat_map(|variant| {
+                let mut rules = variant.clone();
+                // The fields of every kind are in the tool declaration already.
+                if let Some(parts) = rules["allOf"].as_array_mut() {
+                    parts.retain(|part| part["properties"]["kind"]["enum"].as_array().is_none());
+                }
+                kinds(variant)
+                    .into_iter()
+                    .map(move |kind| (kind, rules.clone()))
+            })
+            .collect();
         Self {
             api,
+            capabilities: Route::new(&contract, "get", CAPABILITIES, None),
             routes,
             trace_views,
             catalog: json!({"tools":tools}),
+            job_kinds,
         }
     }
 
     pub(crate) fn list(&self) -> Value {
         self.catalog.clone()
+    }
+
+    /// Whether a call of this tool writes to the workbench.
+    pub(crate) fn changes_state(&self, name: &str) -> bool {
+        self.routes.get(name).is_some_and(|route| !route.read_only)
+    }
+
+    /// The argument rules of each `create_job` kind.
+    pub(crate) fn job_kinds(&self) -> &BTreeMap<String, Value> {
+        &self.job_kinds
     }
 
     pub(crate) async fn call(&self, params: &Value) -> Result<Value, &'static str> {
@@ -460,19 +579,21 @@ impl Server {
                 .clone(),
             None => Map::new(),
         };
-        let route = if name == "read_trace" {
-            args.remove("view")
-                .and_then(|v| self.trace_views.get(v.as_str()?))
-                .ok_or("read_trace requires a supported view")?
-        } else {
-            self.routes.get(name).ok_or("unknown tool")?
-        };
         let capabilities_only = if name == "get_state" {
             args.remove("capabilities_only").map_or(Ok(false), |flag| {
                 flag.as_bool().ok_or("capabilities_only must be a boolean")
             })?
         } else {
             false
+        };
+        let route = if capabilities_only {
+            &self.capabilities
+        } else if name == "read_trace" {
+            args.remove("view")
+                .and_then(|v| self.trace_views.get(v.as_str()?))
+                .ok_or("read_trace requires a supported view")?
+        } else {
+            self.routes.get(name).ok_or("unknown tool")?
         };
         let wait_ms = if name == "get_job" {
             args.remove("wait_ms").map_or(Ok(0), |ms| {
@@ -499,7 +620,28 @@ impl Server {
         {
             return Err("create_direction_intervention requires nonempty direction_rules");
         }
-        let (path, key, allow_duplicate, body) = route.request(args)?;
+        let list = LISTS.iter().find(|&&(list, _)| list == name);
+        let select = if list.is_some() || PARTIAL.contains(&name) {
+            Select::take(&mut args)?
+        } else {
+            Select::default()
+        };
+        // External clients have the larger MCP limit and get the whole part.
+        let fit = matches!(caller, crate::findings::Caller::Builtin(_));
+        let findings_limit = (name == "list_findings").then(|| {
+            args.entry("limit")
+                .or_insert(json!(FINDINGS_PAGE))
+                .as_u64()
+                .unwrap_or_default()
+        });
+        let history = HISTORY.iter().find(|&&(tool, _)| tool == name);
+        if history.is_some() {
+            args.entry("limit").or_insert(json!(HISTORY_PAGE));
+        }
+        // A row too large for one agent turn needs a shorter page, whose
+        // cursor only the controller can give.
+        let mut again = history.map(|&(_, key)| (key, args.clone()));
+        let (mut path, key, allow_duplicate, body) = route.request(args)?;
         let deadline = Instant::now() + Duration::from_millis(wait_ms);
         let result = loop {
             let result = match self
@@ -524,16 +666,35 @@ impl Server {
             }
             sleep_until(deadline.min(Instant::now() + Duration::from_millis(250))).await;
         };
+        let mut result = result;
+        if fit && let Some((rows, mut args)) = again.take() {
+            let all = result[rows].as_array().map_or(0, Vec::len);
+            let fits = result[rows]
+                .as_array()
+                .map_or(0, |found| fitting(found.iter()));
+            if fits < all {
+                args.insert("limit".into(), json!(fits));
+                path = route.request(args)?.0;
+                result = match self
+                    .send(route, &path, None, false, Vec::new(), caller.clone())
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(result) => return Ok(result),
+                };
+            }
+        }
         let data = match name {
-            "get_state" if capabilities_only => compact_capabilities(result),
-            "list_models" => json!({"models":result}),
-            "list_conversions" => json!({"conversions":result}),
-            "list_profiles" => json!({"profiles":result}),
-            "list_saes" => json!({"saes":result}),
-            "list_scratch" => json!({"revisions":result}),
-            "list_interventions" => json!({"interventions":result}),
-            "list_findings" => json!({"findings":result}),
-            _ => result,
+            "list_findings" => findings_page(result, findings_limit),
+            _ => match list {
+                Some(&(_, key)) => select.list(key, result, fit),
+                None => result,
+            },
+        };
+        let data = if list.is_some() {
+            data
+        } else {
+            select.apply(data, fit)?
         };
         Ok(content(data, false))
     }
@@ -829,14 +990,6 @@ impl Route {
     }
 }
 
-fn compact_capabilities(mut state: Value) -> Value {
-    let mut hosts = state["hosts"].take();
-    for host in hosts.as_array_mut().expect("workbench hosts") {
-        object_mut(host).remove("capability_reasons");
-    }
-    json!({"hosts":hosts,"capabilities":state["capabilities"].take(),"event_cursor":state["event_cursor"].take()})
-}
-
 fn multipart(body: &[u8]) -> Result<(String, Vec<u8>), Value> {
     let value: Value = serde_json::from_slice(body).expect("serialized multipart arguments");
     let weights = value["weights"]
@@ -881,6 +1034,27 @@ fn job_schema(contract: &Value, schema: &Value) -> Value {
     }
     result["oneOf"] = variants;
     result
+}
+
+/// The `kind` values that one job variant accepts.
+fn kinds(variant: &Value) -> Vec<String> {
+    let kind = &variant["properties"]["kind"];
+    let mut found: Vec<String> = kind["const"]
+        .as_str()
+        .into_iter()
+        .chain(
+            kind["enum"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str),
+        )
+        .map(str::to_owned)
+        .collect();
+    for part in variant["allOf"].as_array().into_iter().flatten() {
+        found.extend(kinds(part));
+    }
+    found
 }
 
 fn profile_schema(contract: &Value, schema: &Value) -> Value {

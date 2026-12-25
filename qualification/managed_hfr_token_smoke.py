@@ -18,6 +18,7 @@ from managed_hfr_smoke import (
 FAKE = "hf_fixture_NotARealCredential"
 UNTRUSTED = "brewery-smoke/redirect"
 PAGINATE = "brewery-smoke/paginate"
+PAGED = "brewery-smoke/paged"
 BAD_CAS = "brewery-smoke/bad-cas"
 
 
@@ -30,7 +31,7 @@ class TokenHub(Hub):
 
     def do_GET(self):
         url = urlsplit(self.path)
-        repo = next((repo for repo in (REPO, UNTRUSTED, PAGINATE, BAD_CAS)
+        repo = next((repo for repo in (REPO, UNTRUSTED, PAGINATE, PAGED, BAD_CAS)
                      if url.path.startswith((f"/api/models/{repo}/", f"/{repo}/resolve/",
                                              f"/api/resolve-cache/models/{repo}/"))), None)
         auth = self.headers.get("Authorization") == f"Bearer {FAKE}"
@@ -44,6 +45,13 @@ class TokenHub(Hub):
             if repo == PAGINATE:
                 return self.respond(200, b"[]", "application/json",
                                     Link=f"<{self.server.other}/tree>; rel=\"next\"")
+            if repo == PAGED:
+                # The wanted file is only on page 2, on the same origin.
+                second = "cursor=2" in url.query
+                body = [row for row in tree() if (row["path"] == FIRST) == second]
+                link = f"<http://{self.headers['Host']}{url.path}?cursor=2>; rel=\"next\""
+                return self.respond(200, json.dumps(body).encode(), "application/json",
+                                    **({} if second else {"Link": link}))
             body = tree()
             if repo == BAD_CAS:
                 for row in body:
@@ -103,13 +111,22 @@ def run(bin_dir, hfr):
                 smoke = Smoke(root, url, hub)
                 for label, repo, expected in (("gated", REPO, "succeeded"),
                                               ("redirect", UNTRUSTED, "failed"),
+                                              ("paged", PAGED, "succeeded"),
                                               ("pagination", PAGINATE, "failed"),
                                               ("cas-origin", BAD_CAS, "failed")):
                     job = smoke.submit(label, {"repo_id": repo, "filename": FIRST})
                     result = smoke.wait(label, job, expected)
-                    if expected == "succeeded":
+                    if label == "pagination":
+                        # A client that never follows Link fails as "file not found".
+                        log, = (root / HOST / "jobs" / job).rglob("engine-stderr.log")
+                        need("invalid Hub pagination" in log.read_text(),
+                             "the cross-origin next page was not the reason for the refusal")
+                    if repo == REPO:
                         smoke.verified(result, {}, FIRST)
                     need(FAKE not in json.dumps(result), f"credential in response for {label}")
+                need(("GET", f"/api/models/{PAGED}/tree/{COMMIT}", True) in hub.requests
+                     and any(f"/{PAGED}/resolve/" in path for _, path, _ in hub.requests),
+                     "the same-origin second page was not followed")
                 need(("GET", f"/api/models/{BAD_CAS}/xet-read-token/{COMMIT}", True) in hub.requests
                      and not any(f"/{BAD_CAS}/resolve/" in path for _, path, _ in hub.requests),
                      "native Xet did not obtain a scoped ticket or fell back to range")
@@ -128,7 +145,7 @@ def run(bin_dir, hfr):
         finally:
             hub.shutdown()
             other.shutdown()
-    print(f"PASS: gated model, redirect and pagination denied, token removal and mode checks; {root}")
+    print(f"PASS: gated model, same-origin pagination followed, redirect and cross-origin pagination denied, token removal and mode checks; {root}")
 
 
 if __name__ == "__main__":

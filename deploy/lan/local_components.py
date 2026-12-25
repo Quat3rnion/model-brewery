@@ -203,8 +203,28 @@ def validate_job(job):
     return kind
 
 
+def cpu_threads():
+    # The worker sets the thread count of this job. Everything else is fixed here.
+    text = os.environ.get("BREWERY_CPU_THREADS", "4")
+    require(text.isascii() and text.isdigit() and 1 <= int(text) <= 1024, "invalid CPU thread count")
+    return str(int(text))
+
+
+def configured(req):
+    """Check the settings that travel with a request; return it as a plain one."""
+    require(not req["settings"].get("overrides", {}).get("tools"),
+            "local-components uses the tools of its installation; its tool paths cannot change")
+    return {**req, "op": "prepare"} if req["op"] == "prepare_configured" else req
+
+
 def precheck(req):
+    if req["op"] == "protocol":
+        return
+    if req["op"] in {"settings_probe", "prepare_configured"}:
+        req = configured(req)
     op = req["op"]
+    if op == "settings_probe":
+        return
     if op == "prepare":
         require(req["action"] == "start", "local-components permits only direct local conversion stages")
         validate_job(req["job"])
@@ -245,7 +265,7 @@ def admit():
     # A private device namespace contains no GPU; keep sources read-only and
     # permit writes only to this job's own directory.
     env = {"PATH": "/usr/bin", "LC_ALL": "C.UTF-8", "HOME": "/nonexistent",
-           **configs({"hosts": {}})[0]["engine_env"]}
+           **configs({"hosts": {}})[0]["engine_env"], "BREWERY_CPU_THREADS": cpu_threads()}
     sandbox = "/usr/bin/bwrap"
     args = [sandbox, "--die-with-parent", "--unshare-user", "--unshare-net", "--unshare-pid",
             "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",

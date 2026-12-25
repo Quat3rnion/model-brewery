@@ -1,4 +1,4 @@
-use brewery_worker::source_grants::{revalidate, validate};
+use brewery_worker::source_grants::{editor_input, revalidate, validate};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -169,4 +169,41 @@ fn rpc(config: &Path, request: Value) -> Value {
     let output = worker.wait_with_output().unwrap();
     assert!(output.status.success(), "{output:?}");
     serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn a_normal_hugging_face_folder_opens_through_a_grant() {
+    let fixture = fixture();
+    let root = fixture.path().join("models");
+    let model = root.join("model");
+    fs::create_dir_all(model.join(".cache/huggingface")).unwrap();
+    for name in [
+        "model.safetensors",
+        "model.safetensors.index.json",
+        "config.json",
+        "preprocessor_config.json",
+        "modeling_fixture.py",
+        "README.md",
+        "chat_template.jinja",
+        "tokenizer.model",
+        "merges.txt",
+        "LICENSE",
+        "NOTICE",
+        ".gitattributes",
+    ] {
+        fs::write(model.join(name), "data").unwrap();
+    }
+    let grant = validate("local-eval", &root, &[]).unwrap();
+    let open = || editor_input("local-eval", &grant, &model, "hf", &[]);
+    open().unwrap();
+    fs::create_dir(model.join("mtp")).unwrap();
+    let error = open().unwrap_err().to_string();
+    assert!(error.contains("subfolder `mtp`"), "{error}");
+    fs::remove_dir(model.join("mtp")).unwrap();
+    for refused in ["run.sh", "weights.bin", ".env"] {
+        fs::write(model.join(refused), "data").unwrap();
+        let error = open().unwrap_err().to_string();
+        assert!(error.contains(refused), "{error}");
+        fs::remove_file(model.join(refused)).unwrap();
+    }
 }

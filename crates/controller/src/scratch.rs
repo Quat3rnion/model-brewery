@@ -19,6 +19,7 @@ use brewery_worker::weight_source::{
     scratch::{self, Operation, Summary, TensorInfo},
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
     fs::{self, File},
     os::unix::fs::{DirBuilderExt, MetadataExt},
@@ -86,6 +87,9 @@ pub struct Revision {
     pub(crate) sha256: String,
     qualification: String,
     pub(crate) library_model_id: Option<String>,
+    /// Set when the operator removed the files of published lineage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    files_discarded_at_ms: Option<u64>,
     pub provenance: Provenance,
     pub(crate) delta: Summary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -321,6 +325,14 @@ struct Review {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+struct Approve {
+    sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    acknowledge_bundle: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct PublishRequest {
     sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -359,6 +371,7 @@ pub fn router() -> Router<Arc<App>> {
         .route("/scratch/{id}/discard", post(discard))
         .route("/scratch/{id}/publish-request", post(request_publish))
         .route("/admin/scratch/{id}/approve", post(approve))
+        .route("/admin/scratch/{id}/discard-files", post(discard_files))
 }
 
 async fn list(State(app): State<Arc<App>>) -> Result<Json<Vec<Revision>>> {
@@ -371,12 +384,12 @@ async fn get_revision(
     Path(id): Path<String>,
 ) -> Result<Json<Revision>> {
     let store = app.store.lock().map_err(ApiError::storage)?;
-    Ok(Json(visible(&store, &id)?))
+    Ok(Json(record(&store, &id)?))
 }
 
 async fn delta(State(app): State<Arc<App>>, Path(id): Path<String>) -> Result<Json<Summary>> {
     let store = app.store.lock().map_err(ApiError::storage)?;
-    Ok(Json(visible(&store, &id)?.delta))
+    Ok(Json(record(&store, &id)?.delta))
 }
 
 async fn create(
@@ -488,7 +501,7 @@ async fn approve(
     State(app): State<Arc<App>>,
     Path(id): Path<String>,
     headers: HeaderMap,
-    payload: Payload<Review>,
+    payload: Payload<Approve>,
 ) -> Mutation {
     mutate(
         app,
@@ -502,9 +515,64 @@ async fn approve(
                 target,
                 RevisionState::Approved,
                 Some(request.sha256),
-                None,
+                request.acknowledge_bundle,
                 key,
             )
+        },
+    )
+    .await
+}
+
+// Operator only, like approve. It removes files that the revision limit no
+// longer counts. The record stays readable.
+async fn discard_files(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    payload: Payload<Review>,
+) -> Mutation {
+    mutate(
+        app,
+        headers,
+        "scratch-discard-files",
+        Some(id),
+        read(payload)?,
+        |app, target, request, key| {
+            let id = request_id(target)?;
+            let mut store = app.store.lock().map_err(ApiError::storage)?;
+            let mut row = record(&store, &id)?;
+            if row.sha256 != request.sha256 {
+                return Err(conflict("review hash does not match this scratch revision"));
+            }
+            if !store
+                .scratch_is_published_lineage(&id)
+                .map_err(ApiError::storage)?
+            {
+                return Err(conflict("use discard for a revision that was not published"));
+            }
+            let root = store.scratch_root().to_owned();
+            let directory = root
+                .join(&id)
+                .to_str()
+                .ok_or_else(|| ApiError::storage("non-UTF-8 scratch path"))?
+                .to_owned();
+            if store
+                .scratch_has_jobs(&id, None)
+                .map_err(ApiError::storage)?
+                || store
+                    .scratch_files_in_use(&directory, row.library_model_id.as_deref())
+                    .map_err(ApiError::storage)?
+            {
+                return Err(conflict("wait for the jobs that use these files to finish"));
+            }
+            let old = row.state;
+            row.state = RevisionState::Discarded;
+            row.files_discarded_at_ms.get_or_insert_with(now);
+            store
+                .update_scratch(&row, old, None, key)
+                .map_err(ApiError::storage)?;
+            remove(&root, &id)?;
+            Ok((StatusCode::OK, Json(row)))
         },
     )
     .await
@@ -554,7 +622,7 @@ async fn mutate<T: Serialize + Send + 'static>(
                         .ok_or_else(|| {
                             ApiError::storage("idempotent scratch revision is missing")
                         })?;
-                    if scope == "scratch-discard" {
+                    if scope == "scratch-discard" || scope == "scratch-discard-files" {
                         remove(store.scratch_root(), &id)?;
                     }
                     return Ok((StatusCode::OK, Json(row)));
@@ -576,6 +644,17 @@ fn visible(store: &Store, id: &str) -> Result<Revision> {
         .scratch(id)
         .map_err(ApiError::storage)?
         .filter(|row| row.state != RevisionState::Discarded)
+        .ok_or_else(|| ApiError::not_found("scratch revision"))
+}
+
+/// A revision that can be read: live, or published lineage without files.
+fn record(store: &Store, id: &str) -> Result<Revision> {
+    store
+        .scratch(id)
+        .map_err(ApiError::storage)?
+        .filter(|row| {
+            row.state != RevisionState::Discarded || row.files_discarded_at_ms.is_some()
+        })
         .ok_or_else(|| ApiError::not_found("scratch revision"))
 }
 
@@ -638,7 +717,7 @@ fn build_special(
 ) -> Mutation {
     let (root, worker, source, expected, library_source, reserve, merge_paths) = {
         let store = app.store.lock().map_err(ApiError::storage)?;
-        if store.scratch_count().map_err(ApiError::storage)? >= LIMIT {
+        if store.scratch_reserved().map_err(ApiError::storage)? >= LIMIT {
             return Err(conflict("scratch revision limit reached"));
         }
         let root = store.scratch_root().to_owned();
@@ -819,6 +898,7 @@ fn build_special(
         sha256: result.sha256,
         qualification: "not release-qualified".into(),
         library_model_id: None,
+        files_discarded_at_ms: None,
         provenance,
         delta: result.delta,
         check_bundle: None,
@@ -910,6 +990,13 @@ fn change(
         if checks::require_publishable(&row, new, acknowledgement.as_deref())? {
             checks::acknowledge(&mut row);
         }
+    } else if store
+        .scratch_is_published_lineage(&id)
+        .map_err(ApiError::storage)?
+    {
+        return Err(conflict(
+            "this revision is published lineage; the operator can discard its files",
+        ));
     } else if store.has_scratch_children(&id).map_err(ApiError::storage)? {
         return Err(conflict("discard the child scratch revisions first"));
     }
@@ -963,6 +1050,88 @@ fn remove(root: &FsPath, id: &str) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(ApiError::storage(e)),
     }
+}
+
+/// File work of a finished job, done before the store commits the result.
+pub(crate) enum Work {
+    Locate(locate::Built),
+    Heretic(heretic::Built),
+    Gguf(jobs::Verified),
+}
+
+pub(crate) type Prepared = std::result::Result<Work, crate::Error>;
+
+/// Hash and copy large files on the blocking pool without the store lock.
+/// The commit checks every row again. A dropped result removes its files.
+pub(crate) async fn prepare(app: &Arc<App>, job: &crate::domain::Job, result: Value) -> Option<Prepared> {
+    let locate = job.kind == brewery_worker::locate_edit::JOB;
+    let heretic = brewery_worker::heretic::job(&job.kind);
+    if !job.scratch_job || !(locate || heretic || job.kind == jobs::CONVERT) {
+        return None;
+    }
+    let (app, id) = (app.clone(), job.id.clone());
+    let work = tokio::task::spawn_blocking(move || -> std::result::Result<_, crate::Error> {
+        let lock = || app.store.lock().map_err(|_| "store lock");
+        let job = lock()?.job(&id)?.ok_or("scratch job disappeared")?;
+        if job.kind == jobs::CONVERT {
+            return Ok(jobs::verify_output(&app.store, &job, &result)?.map(Work::Gguf));
+        }
+        Ok(Some(if locate {
+            let (root, plan) = {
+                let store = lock()?;
+                (store.scratch_root().to_owned(), locate::plan(&store, &job, &result)?)
+            };
+            Work::Locate(locate::build(&root, &job.id, &plan)?)
+        } else {
+            let (root, plan) = {
+                let store = lock()?;
+                (store.scratch_root().to_owned(), heretic::plan(&store, &job, &result)?)
+            };
+            Work::Heretic(heretic::build(&root, &job.id, &plan, &result)?)
+        }))
+    });
+    match work.await {
+        Ok(work) => work.transpose(),
+        Err(error) => Some(Err(error.into())),
+    }
+}
+
+/// Remove directories in the scratch root that no revision and no active job
+/// owns: leftovers of a controller exit or of a failed removal.
+pub(crate) fn reconcile(store: &Store) -> std::result::Result<(), crate::Error> {
+    let root = store.scratch_root();
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let library = store.models()?;
+    for entry in entries {
+        let entry = entry?;
+        let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        // Only directories that this controller names. Links are not followed.
+        if !entry.file_type()?.is_dir() || uuid::Uuid::parse_str(&id).is_err() {
+            continue;
+        }
+        let active = store.job(&id)?.is_some_and(|job| !job.state.terminal());
+        let owned = match store.scratch(&id)? {
+            Some(row) => row.state != RevisionState::Discarded,
+            // Without a row, a Library entry can still point here.
+            None => library
+                .iter()
+                .any(|model| FsPath::new(&model.path).starts_with(entry.path())),
+        };
+        if active || owned {
+            continue;
+        }
+        match remove(root, &id) {
+            Ok(()) => eprintln!("Removed unowned scratch directory {id}"),
+            Err(error) => eprintln!("Could not remove scratch directory {id}: {}", error.1),
+        }
+    }
+    Ok(())
 }
 
 pub(crate) struct Uncommitted {

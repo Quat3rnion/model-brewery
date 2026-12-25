@@ -9,9 +9,60 @@ import time
 from pathlib import Path
 
 root = Path(__file__).parent
+if sys.argv[1] == "protocol":
+    # An older worker does not know the request.
+    if (root / "old-worker").exists():
+        print(json.dumps({"error":"alpha: unknown variant `protocol`, expected one of `status` or `start`"}))
+        sys.exit(2)
+    version = root / "protocol"
+    print(json.dumps({"protocol": int(version.read_text()) if version.exists() else 2}))
+    sys.exit(0)
+
+def worker_build():
+    build = root / "build"
+    return build.read_text() if build.exists() else "test-build"
+
+
+if sys.argv[1] == "settings-probe":
+    if (root / "old-dispatcher").exists():
+        print(json.dumps({"error":"invalid dispatcher action"}))
+        sys.exit(2)
+    settings = json.load(sys.stdin)
+    with (root / "probe-calls").open("a") as calls:
+        print(json.dumps(settings), file=calls)
+    while (root / "probe-delay").exists():
+        time.sleep(.01)
+    if (root / "probe-invalid").exists():
+        print(json.dumps({"error":"beta: cpu_threads: the role refuses this value"}))
+        sys.exit(2)
+    if (root / "probe-fail").exists():
+        print(json.dumps({"error":"alpha: the worker refused the check"}))
+        sys.exit(1)
+    overrides = settings["overrides"]
+    values = {name: {"value": overrides.get(name, 4),
+                     "source": "override" if name in overrides else "baseline"}
+              for name in ("cpu_threads", "verify_bytes")}
+    tools = {name: {"requested_path": choice["path"], "resolved_path": choice["path"],
+                    "ok": not choice["path"].endswith("/missing"),
+                    **({"reason": "not found"} if choice["path"].endswith("/missing")
+                       else {"sha256": "a" * 64})}
+             for name, choice in overrides.get("tools", {}).items()}
+    print(json.dumps({"digest": settings["digest"], "effective": {
+        "values": values, "tools": tools, "bounds": {"cpu_threads": {"min": 1, "max": 32}},
+        "supported": ["cpu_threads", "verify_bytes", "directories", "formats.safetensors",
+                      "tools.weight_edit"],
+        "directories": [{"path": path, "ok": True} for path in overrides.get("directories", [])],
+        "worker_build": worker_build(), "protocol": 3}}))
+    sys.exit(0)
+
 if sys.argv[1] == "hf-token":
-    assert json.load(sys.stdin) == {"action": "slot"}
-    print(json.dumps("a" * 64))
+    if json.load(sys.stdin)["action"] == "slot":
+        print(json.dumps("a" * 64))
+        sys.exit(0)
+    (root / "token-started").touch()
+    while (root / "token-hold").exists():
+        time.sleep(.01)
+    print("true")
     sys.exit(0)
 if sys.argv[1] == "stat":
     if not (root / "model-stat-fixture").exists():
@@ -35,6 +86,8 @@ if sys.argv[1] == "stat":
     sys.exit(0)
 
 if sys.argv[1] == "qsa-probe":
+    while (root / "qsa-probe-delay").exists():
+        time.sleep(.01)
     with (root / "qsa-probe-calls").open("a") as f:
         print(sys.argv[2], file=f)
     if (root / "qsa-runtime-ready").exists():
@@ -99,6 +152,14 @@ if sys.argv[1] == "suggest-paths":
     sys.exit(0)
 
 action, host, job_id = sys.argv[1:]
+configured = None
+if action == "start-configured":
+    if (root / "old-dispatcher").exists():
+        print(json.dumps({"error":"invalid dispatcher action"}))
+        sys.exit(2)
+    configured = json.load(sys.stdin)
+    (root / f"{job_id}.settings").write_text(json.dumps(configured["settings"]))
+    action = "start"
 job = root / f"{job_id}.json"
 partial = {"artifact": "/not-published/artifact"}
 
@@ -210,9 +271,18 @@ if action == "trace-read":
         assert query == {"view": "tensor", "prompt": 0, "layer": 0,
                          "role": "l_out", "start": 0, "end": 1}
         out({"status": "ok", "data": {"rows": [{"data_base64": "AACAPw=="}]}})
+elif action == "status" and (root / "unreadable-status").exists():
+    # A state that this controller does not know.
+    print(json.dumps({"state":"paused","progress":"paused"}))
 elif action == "status":
+    with (root / f"{job_id}.status-calls").open("a") as calls:
+        print(time.time(), file=calls)
     sampling = root / f"{job_id}.sampling"
-    if sampling.exists() and prior and prior["state"] == "queued":
+    staging = root / "slow-staging"
+    if staging.exists() and prior and prior["state"] == "queued":
+        step = time.time_ns() if staging.read_text() == "advance" else 0
+        out(state("queued", f"Copying: step {step}"))
+    elif sampling.exists() and prior and prior["state"] == "queued":
         polls = root / f"{job_id}.polls"
         number = int(polls.read_text()) + 1 if polls.exists() else 1
         polls.write_text(str(number))
@@ -235,7 +305,9 @@ elif action == "status":
     elif prior["state"] == "running" and (root / "progress-reply.json").exists():
         print((root / "progress-reply.json").read_text())
     elif prior["state"] == "running" and not (root / "hold").exists():
-        if (root / "fail").exists():
+        if (root / "fail-code").exists():
+            out(write(state("failed", "failed", error=(root / "fail-code").read_text() + ": no")))
+        elif (root / "fail").exists():
             out(write(state("failed", "failed validation", result=partial, error="validation failed")))
         else:
             payload = prior["payload"]
@@ -257,11 +329,18 @@ elif action == "cancel":
         out(write(state("cancelled", "confirmed cancelled", result=partial)))
 else:
     with (root / "launches").open("a") as f:
-        print(job_id, action, host, file=f)
+        print(job_id, "start-configured" if configured else action, host, file=f)
     if prior is not None:
         out({k: v for k, v in prior.items() if k != "payload"})
         sys.exit(0)
-    envelope = json.load(sys.stdin)
+    envelope = configured["job"] if configured else json.load(sys.stdin)
+    refused = root / "refuse-start"
+    if refused.exists() and envelope["kind"] == refused.read_text():
+        print(json.dumps({"error": "STRATA inputs are not supported"}))
+        sys.exit(2)
+    if (root / "lost-launch").exists():
+        print("test transport failure", file=sys.stderr)
+        sys.exit(1)
     if (root / "failstart").exists():
         (root / "failstart").unlink()
         print("test interrupted launch", file=sys.stderr)
@@ -293,8 +372,9 @@ else:
                           dict(layer=0, position=0, role="l_out", attribution=2, patched_delta=2),
                       ],
                       top_k=options["top_k"], sample_lower=options.get("sample_lower", 0),
-                      pearson_r=-1 if (root / "circuit-wrong-correlation").exists() else 1,
-                      spearman_rho=1,
+                      # Two measured pairs give no correlation; claiming one is wrong.
+                      pearson_r=1 if (root / "circuit-wrong-correlation").exists() else None,
+                      spearman_rho=None,
                       executable_sha256="a" * 64, manifest_sha256="a" * 64)
     if envelope["kind"] == "trace" and (root / "crosscoder-trace").exists():
         model = envelope["inputs"][0]
@@ -542,8 +622,7 @@ else:
             expected = {"source_sha256": source_sha, "proposal_sha256": "b" * 64}
             if packed:
                 expected["packed"] = True
-            if packed or source_format in ("safetensors", "hf"):
-                result["proposal_sha256"] = ("d" if (root / "wrong-approved-weight-digest").exists() else "b") * 64
+            result["proposal_sha256"] = ("d" if (root / "wrong-approved-weight-digest").exists() else "b") * 64
             assert options == expected
             assert envelope["inputs"][1]["kind"] == "weight-edit-proposal"
             verified = not (root / "bad-weight-verify").exists()
@@ -567,7 +646,8 @@ else:
     if (action == "start" and envelope["kind"] in {"inspect", "plan", "convert", "verify", "runtime"}
             and (root / "conversion-fixture").exists()):
         kind = envelope["kind"]
-        result.update(kind=kind, source_sha256="a" * 64)
+        source = ("f" if (root / f"changed-source-{kind}").exists() else "a") * 64
+        result.update(kind=kind, source_sha256=source)
         if kind == "runtime":
             gate = envelope["options"]
             ratio = 24.0 if (root / "quality-collapse").exists() else 1.2
@@ -625,6 +705,8 @@ else:
             result.update(output_format="strata", tier="balanced", release_qualified=False)
             if kind in ("inspect", "plan"):
                 result["disk_preflight"] = {"fits": not (root / f"no-fit-{kind}").exists()}
+                changed = (root / f"changed-writer-{kind}").exists()
+                result["writer"] = {"script_sha256": ("e" if changed else "c") * 64}
                 if kind == "inspect":
                     result["coverage"] = "inputs_verified"
                     result["writer_receipt"] = {
@@ -645,7 +727,7 @@ else:
                              "sha256": "b" * 64} for sid in range(6)]
                 result["sections"] = sections
                 result["writer"] = {
-                    "script_sha256": "c" * 64,
+                    "script_sha256": ("e" if (root / "changed-writer-convert").exists() else "c") * 64,
                     "receipt": {"bytes": 22636199936, "sha256": "b" * 64,
                                 "sections": {str(sid): [16384 * (sid + 1), 16384, "b" * 64]
                                              for sid in range(6)}},
@@ -661,8 +743,11 @@ else:
                 if (root / "bad-strata-path").exists():
                     result["artifact"]["path"] = result["artifact"]["path"].replace(
                         "converted.strata", "converted")
-            elif kind == "verify":
+            if kind != "verify":
+                result["inputs"] = [dict(envelope["inputs"][0], bytes=17, sha256=source)]
+            else:
                 result["inputs"] = list(envelope["inputs"])
+                result["inputs"][0] = dict(result["inputs"][0], bytes=17, sha256=source)
                 result["inputs"][1].update(bytes=22636199936, sha256="b" * 64)
                 sections = [{"id": sid, "offset": 16384 * (sid + 1), "bytes": 16384,
                              "sha256": "b" * 64} for sid in range(6)]
@@ -674,13 +759,22 @@ else:
                               provenance_status="not_established")
                 if (root / "bad-strata-whole").exists():
                     result["sha256"] = "d" * 64
+    if action == "start" and envelope["kind"] == "weight_prepare":
+        result = dict(kind="weight_prepare", basis="operator_local", bundle_sha256="b" * 64,
+                      index_sha256="c" * 64, index_bytes=64, bytes=112000000000, members=33,
+                      completed_at_ms=1)
     if action == "start":
         if (root / "blocking_start").exists():
             write(state("queued", "resolving inputs"))
             time.sleep(20)
-        out(write(state("running", "worker progress", result=partial, payload=result)))
+        running = write(state("running", "worker progress", result=partial, payload=result))
+        if configured:
+            settings = configured["settings"]
+            running = dict(running, settings={"revision": settings["revision"],
+                "digest": settings["digest"], "effective": {"worker_build": worker_build()}})
+        out(running)
     elif action in ("transfer", "preview_transfer"):
-        if (root / "sample_launch").exists():
+        if (root / "sample_launch").exists() or (root / "slow-staging").exists():
             (root / f"{job_id}.sampling").write_text(str(os.getpid()))
             write(state("queued", "resolving inputs"))
             for _ in range(3000):

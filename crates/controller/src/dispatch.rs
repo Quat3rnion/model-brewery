@@ -1,17 +1,21 @@
 use crate::{
-    App, Error, backend_hf,
+    App, Error,
+    admin::worker_lanes::{self, PREPARE, SETTINGS_PROTOCOL},
+    backend_hf, blocking,
     domain::{
         Envelope, GGUF_QUALITY_READY, Host, INDEXED_GGUF_GENERATE, INDEXED_GGUF_QUALITY_READY,
         INDEXED_HF_GENERATE, Job, ProgressDetail, State, candidates,
     },
+    store::{Store, store_fatal},
 };
-use serde::Deserialize;
+use brewery_worker::worker_settings::{ProbeReply, Settings};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, value::RawValue};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
 };
 use tokio::{
@@ -21,6 +25,16 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 
+/// The latest progress and detail of each job that has a sample to write.
+pub(crate) type Batch = BTreeMap<String, (Option<String>, Option<ProgressDetail>)>;
+/// Samples wait here for the next turn of the dispatcher loop.
+pub(crate) type Samples = Mutex<Batch>;
+
+// Each relaunch resumes staging. Without any staging advance, this many
+// launches that never reach a running worker job show that none will.
+const MAX_RELAUNCHES: u32 = 20;
+/// The oldest worker protocol that reports all that this controller checks.
+const MIN_PROTOCOL: u32 = 2;
 const RESULT_LIMIT: usize = 32 * 1024 * 1024;
 const SHORT_RPC: Duration = Duration::from_secs(30);
 const OFFLINE_PROBE_FAILED: &str =
@@ -30,6 +44,37 @@ pub(crate) const HF_OPT_IN_REQUIRED: &str =
     "HF generation is not enabled on this host; opt in with hf_generate.";
 pub(crate) const HF_PROBE_TIMEOUT_SETTING: &str = "BREWERY_HF_PROBE_TIMEOUT_SECS";
 
+/// A launch failure that a retry cannot change: nothing was sent, or the
+/// worker refused the request (dispatcher exit code 2). Every other dispatch
+/// error can be a transport fault, so the job stays `running`.
+#[derive(Debug)]
+struct LaunchError {
+    sent: bool,
+    text: String,
+}
+
+impl std::fmt::Display for LaunchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for LaunchError {}
+
+/// True when the worker answered and refused the request.
+pub(crate) fn refused(error: &Error) -> bool {
+    error
+        .downcast_ref::<LaunchError>()
+        .is_some_and(|error| error.sent)
+}
+
+fn not_sent(error: impl std::fmt::Display) -> Error {
+    Box::new(LaunchError {
+        sent: false,
+        text: error.to_string(),
+    })
+}
+
 type Readiness = Result<String, String>;
 enum ProbeState {
     Pending,
@@ -38,7 +83,11 @@ enum ProbeState {
 pub(crate) type EditorReadiness = [Readiness; 2];
 type ProbeResult = Arc<Mutex<ProbeState>>;
 #[derive(Default)]
-pub(crate) struct HfProbes(Mutex<BTreeMap<(String, Option<uuid::Uuid>), ProbeResult>>);
+pub(crate) struct HfProbes(
+    Mutex<BTreeMap<(String, Option<uuid::Uuid>), ProbeResult>>,
+    // Completed probes, so that the dispatcher loop can report them.
+    Arc<std::sync::atomic::AtomicU64>,
+);
 
 fn describe_readiness(host: &mut Host, capability: &str, result: &Readiness) {
     host.capabilities.insert(capability.into(), result.is_ok());
@@ -66,6 +115,13 @@ pub(crate) fn describe_editor_readiness(host: &mut Host, readiness: Option<&Edit
     describe_readiness(host, INDEXED_HF_GENERATE, &unprobed);
 }
 
+/// The input of `start-configured`.
+#[derive(Serialize)]
+struct Configured<'a> {
+    job: &'a RawValue,
+    settings: &'a Settings,
+}
+
 pub struct Dispatcher {
     pub command: PathBuf,
     pub backend: Option<backend_hf::Lane>,
@@ -89,6 +145,20 @@ enum WorkerState {
     Missing,
 }
 
+const ERROR_CODES: &[&str] = &[
+    "weight_prepare_required",
+    "weight_source_changed",
+    "weight_proof_invalid",
+    "setting_unavailable",
+];
+
+/// The job code of a worker failure: named by the reply, or in its message.
+fn error_code(named: Option<&str>, message: Option<&str>) -> Option<&'static str> {
+    let known = |found: &dyn Fn(&str) -> bool| ERROR_CODES.iter().copied().find(|c| found(c));
+    known(&|code| named == Some(code))
+        .or_else(|| known(&|code| message.is_some_and(|message| message.contains(code))))
+}
+
 #[derive(Deserialize)]
 struct WorkerReply {
     state: WorkerState,
@@ -96,6 +166,11 @@ struct WorkerReply {
     progress_detail: Option<Box<RawValue>>,
     result: Option<Map<String, Value>>,
     error: Option<String>,
+    #[serde(default)]
+    error_code: Option<String>,
+    /// The settings receipt of a configured start.
+    #[serde(default)]
+    settings: Option<Value>,
 }
 
 impl Dispatcher {
@@ -255,14 +330,23 @@ impl Dispatcher {
             });
         }
         let mut verified = BTreeMap::new();
-        while let Some(Ok((index, ready))) = probes.join_next().await {
+        // A host stays disabled unless its own probe succeeds, also when a
+        // probe task fails.
+        for host in hosts.iter_mut() {
+            if host.capabilities.get(JOB) == Some(&true) {
+                host.capabilities.insert(JOB.into(), false);
+                host.reasons.insert(
+                    JOB.into(),
+                    "QSA GPU runtime probe failed; check the worker configuration, GPU availability, and Python dependencies".into(),
+                );
+            }
+        }
+        while let Some(result) = probes.join_next().await {
+            let Ok((index, ready)) = result else { continue };
             if let Some(host) = hosts.get_mut(index) {
-                if !ready {
-                    host.capabilities.insert(JOB.into(), false);
-                    host.reasons.insert(
-                        JOB.into(),
-                        "QSA GPU runtime probe failed; check the worker configuration, GPU availability, and Python dependencies".into(),
-                    );
+                if ready {
+                    host.capabilities.insert(JOB.into(), true);
+                    host.reasons.remove(JOB);
                 }
             } else if ready {
                 let host = &enrolled[index - hosts.len()];
@@ -308,12 +392,12 @@ impl Dispatcher {
         while let Some(Ok((index, capability, result))) = probes.join_next().await {
             describe_readiness(&mut hosts[index], capability, &result);
         }
-        for host in hosts {
-            if host.hf_generate_enabled {
-                let config = self.ssh_hosts.config_for(&[&host.id]);
-                self.start_hf_probe(host.id.clone(), None, config.map_err(|_| ()));
-                self.describe_hf_probe(host, None);
-            }
+    }
+
+    pub(crate) fn start_hf_probes(&self, hosts: &[Host]) {
+        for host in hosts.iter().filter(|host| host.hf_generate_enabled) {
+            let config = self.ssh_hosts.config_for(&[&host.id]);
+            self.start_hf_probe(host.id.clone(), None, config.map_err(|_| ()));
         }
     }
 
@@ -346,6 +430,7 @@ impl Dispatcher {
         }
         let dispatch = self.command.clone();
         let deadline = self.hf_probe_timeout;
+        let completed = self.hf_probes.1.clone();
         tokio::spawn(async move {
             let ready = match config {
                 Ok(config) => {
@@ -354,6 +439,7 @@ impl Dispatcher {
                 Err(()) => Err(OFFLINE_PROBE_FAILED.into()),
             };
             *result.lock().expect("HF probe result lock") = ProbeState::Complete(ready);
+            completed.fetch_add(1, Ordering::Release);
         });
     }
 
@@ -390,6 +476,7 @@ impl Dispatcher {
         action: &str,
         job: &Job,
         envelope: Option<&Envelope>,
+        settings: Option<&Settings>,
     ) -> Result<WorkerReply, Error> {
         if action == "start"
             && job.kind == brewery_worker::hf_download::PUBLISH
@@ -405,10 +492,18 @@ impl Dispatcher {
                 progress_detail: None,
                 result: None,
                 error: Some("The worker and its editor generation must share the same Hugging Face token slot".into()),
+                error_code: None,
+                settings: None,
             });
         }
         let duration = if envelope.is_some() {
-            self.launch_timeout
+            // `drive` ends a launch that stops making progress. Cleanup has no
+            // progress samples, so it keeps a total limit.
+            if action == "cleanup" {
+                self.launch_timeout
+            } else {
+                Duration::MAX
+            }
         } else {
             SHORT_RPC
         };
@@ -492,9 +587,42 @@ impl Dispatcher {
                     Ok(serde_json::to_vec(&wire)?)
                 }
             })
-            .transpose()?;
+            .transpose()
+            .map_err(not_sent)?;
+        // Settings go around the finished wire job, whatever built it.
+        let (action, payload) = match (action, settings, payload) {
+            ("start", Some(settings), Some(job)) => {
+                let job: Box<RawValue> = serde_json::from_slice(&job).map_err(not_sent)?;
+                let request = Configured {
+                    job: &job,
+                    settings,
+                };
+                (
+                    "start-configured",
+                    Some(serde_json::to_vec(&request).map_err(not_sent)?),
+                )
+            }
+            (action, _, payload) => (action, payload),
+        };
         self.invoke(action, job, envelope, payload, duration, RESULT_LIMIT)
             .await
+    }
+
+    pub(crate) async fn settings_probe(
+        &self,
+        job: &Job,
+        settings: &Settings,
+        limit: Duration,
+    ) -> Result<ProbeReply, Error> {
+        self.invoke(
+            "settings-probe",
+            job,
+            None,
+            Some(serde_json::to_vec(settings)?),
+            limit,
+            1024 * 1024,
+        )
+        .await
     }
 
     pub async fn trace_read(
@@ -513,6 +641,25 @@ impl Dispatcher {
         .await
     }
 
+    /// The protocol of the worker that would run this job. A worker that does
+    /// not know the request is older than the report. `None`: no answer.
+    pub(crate) async fn worker_protocol(&self, job: &Job) -> Option<u32> {
+        #[derive(Deserialize)]
+        struct Reply {
+            protocol: u32,
+        }
+        match self
+            .invoke::<Reply>("protocol", job, None, None, SHORT_RPC, 256)
+            .await
+        {
+            Ok(reply) => Some(reply.protocol),
+            Err(error) => error
+                .to_string()
+                .contains("unknown variant `protocol`")
+                .then_some(0),
+        }
+    }
+
     async fn invoke<T: serde::de::DeserializeOwned>(
         &self,
         action: &str,
@@ -526,7 +673,7 @@ impl Dispatcher {
             Some(
                 self.backend
                     .as_ref()
-                    .ok_or("Backend downloader is unavailable")?,
+                    .ok_or_else(|| not_sent("Backend downloader is unavailable"))?,
             )
         } else {
             None
@@ -535,7 +682,7 @@ impl Dispatcher {
             Some(
                 self.local_edit
                     .get(&job.host)
-                    .ok_or("Local CPU editor is unavailable")?,
+                    .ok_or_else(|| not_sent("Local CPU editor is unavailable"))?,
             )
         } else {
             None
@@ -563,14 +710,14 @@ impl Dispatcher {
             command.env_clear().env(
                 "BREWERY_DISPATCH_CONFIG",
                 lane.config_for(&job.kind)
-                    .ok_or("Backend executor unavailable for this operation")?,
+                    .ok_or_else(|| not_sent("Backend executor unavailable for this operation"))?,
             );
         } else {
             let mut ids = vec![job.host.as_str()];
             if let Some(envelope) = envelope {
                 ids.extend(envelope.inputs.iter().map(|model| model.host.as_str()));
             }
-            if let Some(config) = self.ssh_hosts.config_for(&ids)? {
+            if let Some(config) = self.ssh_hosts.config_for(&ids).map_err(not_sent)? {
                 command.env("BREWERY_DISPATCH_CONFIG", config);
             }
         }
@@ -583,8 +730,11 @@ impl Dispatcher {
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .process_group(0)
             .kill_on_drop(true)
-            .spawn()?;
+            .spawn()
+            .map_err(not_sent)?;
+        let mut group = Group(child.id().unwrap_or(0));
         let mut stdin = child.stdin.take();
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
@@ -605,16 +755,26 @@ impl Dispatcher {
             tokio::try_join!(
                 write,
                 read_limited(stdout, limit),
-                read_limited(stderr, 1024 * 1024),
+                read_tail(stderr, 64 * 1024),
                 child.wait()
             )
         };
         let (_, stdout, stderr, status) = timeout(duration, io)
             .await
             .map_err(|_| format!("{action} timed out"))??;
+        // Reaped: the group ID can now belong to another process.
+        group.0 = 0;
         if !status.success() {
-            if backend.is_some() || local.is_some() {
-                return Err(format!("Independent executor {action} failed ({status})").into());
+            let refused = status.code() == Some(2);
+            let fail = |text: String| -> Error {
+                if refused {
+                    Box::new(LaunchError { sent: true, text })
+                } else {
+                    text.into()
+                }
+            };
+            if (backend.is_some() || local.is_some()) && action != "settings-probe" {
+                return Err(fail(format!("Independent executor {action} failed ({status})")));
             }
             let text = serde_json::from_slice::<Value>(&stdout)
                 .ok()
@@ -625,7 +785,7 @@ impl Dispatcher {
                         .map(str::to_owned)
                 })
                 .unwrap_or_else(|| String::from_utf8_lossy(&stderr).trim().to_owned());
-            return Err(format!("{action} exited {status}: {}", bounded(&text, 2048)).into());
+            return Err(fail(format!("{action} exited {status}: {}", bounded(&text, 2048))));
         }
         Ok(serde_json::from_slice(&stdout)?)
     }
@@ -651,10 +811,13 @@ async fn offline_probe(
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .process_group(0)
             .kill_on_drop(true)
             .spawn()?;
+        let mut group = Group(child.id().unwrap_or(0));
         let stdout = child.stdout.take().expect("piped stdout");
         let (bytes, status) = tokio::try_join!(read_limited(stdout, 4096), child.wait())?;
+        group.0 = 0;
         Ok::<_, std::io::Error>(
             status
                 .success()
@@ -733,6 +896,33 @@ fn validate_offline_receipt(reply: &Value, kind: &str) -> Readiness {
     Ok(version.to_owned())
 }
 
+/// The process group of a dispatcher child. A drop before the child is reaped
+/// (a timeout, a cancel or an output limit) also kills what it started, such as
+/// `ssh`. A local worker starts its own session and is not a member.
+struct Group(u32);
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        brewery_worker::supervised::signal_group(self.0, libc::SIGKILL);
+    }
+}
+
+/// Read a pipe to its end and keep its last `max` bytes.
+async fn read_tail(mut pipe: impl AsyncRead + Unpin, max: usize) -> std::io::Result<Vec<u8>> {
+    let mut tail = Vec::new();
+    let mut chunk = [0; 8192];
+    loop {
+        let read = pipe.read(&mut chunk).await?;
+        if read == 0 {
+            return Ok(tail);
+        }
+        tail.extend_from_slice(&chunk[..read]);
+        if tail.len() > max {
+            tail.drain(..tail.len() - max);
+        }
+    }
+}
+
 pub(crate) async fn read_limited(
     pipe: impl AsyncRead + Unpin,
     max: usize,
@@ -750,8 +940,7 @@ pub(crate) async fn read_limited(
 pub async fn run(app: Arc<App>, dispatch: Arc<Dispatcher>) -> Result<(), Error> {
     let mut jobs = JoinSet::new();
     let mut searches = JoinSet::new();
-    let recovered = {
-        let mut store = app.store.lock().expect("store lock");
+    let recovered = app.with_store(|store| -> Result<_, Error> {
         let mut running = store.by_state(State::Running)?;
         for job in &mut running {
             if job.kind == brewery_worker::ablation_search::JOB {
@@ -763,7 +952,13 @@ pub async fn run(app: Arc<App>, dispatch: Arc<Dispatcher>) -> Result<(), Error> 
                     .as_ref()
                     .and_then(|lane| lane.config_for(&job.kind))
                     .is_none())
-                || (job.local_edit && dispatch.local_edit.get(&job.host).is_none())
+                || (job.local_edit
+                    && !dispatch.local_edit.get(&job.host).is_some_and(|lane| {
+                        // Without its grant config the job cannot have started.
+                        job.scratch_job
+                            || job.directory_revision.is_none()
+                            || lane.job_config(&job.id).is_file()
+                    }))
             {
                 job.state = if job.cancel_requested {
                     State::Cancelled
@@ -784,22 +979,29 @@ pub async fn run(app: Arc<App>, dispatch: Arc<Dispatcher>) -> Result<(), Error> 
         running.retain(|job| {
             job.state == State::Running && job.kind != brewery_worker::ablation_search::JOB
         });
-        running
-    };
+        Ok(running)
+    })?;
     for job in recovered {
         let (app, dispatch) = (app.clone(), dispatch.clone());
-        jobs.spawn(async move { drive(&app, &dispatch, job, true).await });
+        jobs.spawn(async move { run_job(&app, &dispatch, job, true).await });
     }
+    let mut probed = 0;
     loop {
+        let completed = dispatch.hf_probes.1.load(Ordering::Acquire);
+        if completed != probed {
+            probed = completed;
+            app.hosts_changed("*");
+        }
         if searches.is_empty()
-            && let Some(job) = crate::scratch::ablation_search::allocate(&app)?
+            && let Some(job) = blocking(|| crate::scratch::ablation_search::allocate(&app))?
         {
             let app = app.clone();
             searches.spawn(async move { crate::scratch::ablation_search::drive(app, job).await });
         }
-        for job in allocate(&app)? {
+        flush_samples(&app)?;
+        for job in blocking(|| allocate(&app))? {
             let (app, dispatch) = (app.clone(), dispatch.clone());
-            jobs.spawn(async move { drive(&app, &dispatch, job, false).await });
+            jobs.spawn(async move { run_job(&app, &dispatch, job, false).await });
         }
         tokio::select! {
             Some(completed) = jobs.join_next() => completed??,
@@ -809,7 +1011,83 @@ pub async fn run(app: Arc<App>, dispatch: Arc<Dispatcher>) -> Result<(), Error> 
     }
 }
 
+/// An error that is not store-fatal ends only the job that raised it.
+async fn run_job(
+    app: &Arc<App>,
+    dispatch: &Dispatcher,
+    job: Job,
+    recovered: bool,
+) -> Result<(), Error> {
+    let done = match drive(app, dispatch, &job, recovered).await {
+        Err(error) if !store_fatal(&*error) => update(
+            app,
+            &job,
+            State::Failed,
+            "The controller could not run this job",
+            Some(error.to_string()),
+            None,
+        ),
+        done => done,
+    };
+    if job.local_edit && done.is_ok() {
+        app.read_store(|store| app.local_edit.forget_job(store, &job.id, false));
+    }
+    done
+}
+
+fn fail_queued(
+    store: &mut Store,
+    job: &mut Job,
+    progress: &str,
+    error: impl Into<String>,
+) -> Result<(), Error> {
+    job.state = State::Failed;
+    job.progress = progress.into();
+    job.error = Some(bounded(&error.into(), 4096));
+    store.update(job, None)
+}
+
+fn resumed(hosts: &[Host]) -> Vec<Host> {
+    let mut hosts = hosts.to_vec();
+    for host in &mut hosts {
+        host.scheduling_paused = false;
+    }
+    hosts
+}
+
+/// The source grants that a new local edit must find in its own config.
+type Snapshot = (String, Vec<brewery_worker::source_grants::SourceGrant>);
+
 fn allocate(app: &App) -> Result<Vec<Job>, Error> {
+    let (mut launch, snapshots) = allocate_locked(app)?;
+    // The config files need fsyncs, so write them without the store lock. The
+    // job is already `running`, and nothing launches it before this returns.
+    for (id, grants) in snapshots {
+        let Some(index) = launch.iter().position(|job| job.id == id) else {
+            continue;
+        };
+        let job = &launch[index];
+        let written = app.local_edit.get(&job.host).is_some_and(|lane| {
+            lane.snapshot(&job.host, &job.id, &grants, &app.local_edit.protected)
+                .is_ok()
+        });
+        if !written {
+            let job = launch.remove(index);
+            update(
+                app,
+                &job,
+                State::Failed,
+                "Cannot pin model directory access for this job",
+                None,
+                None,
+            )?;
+        }
+    }
+    Ok(launch)
+}
+
+fn allocate_locked(app: &App) -> Result<(Vec<Job>, Vec<Snapshot>), Error> {
+    let mut snapshots = Vec::new();
     let mut store = app.store.lock().expect("store lock");
     let hosts = app.effective_hosts()?;
     store.advance_conversions()?;
@@ -829,15 +1107,29 @@ fn allocate(app: &App) -> Result<Vec<Job>, Error> {
                 .iter()
                 .any(|host| host.id == job.host && host.quantization_pool)
     }) {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), snapshots));
     }
     let mut launch = Vec::new();
     for mut job in store.by_state(State::Queued)? {
         if job.kind == brewery_worker::ablation_search::JOB {
             continue;
         }
-        let envelope = store.envelope(&job.id)?;
-        let eligible = candidates(&job, &envelope, &hosts);
+        let envelope = match store.envelope(&job.id) {
+            Ok(envelope) => envelope,
+            Err(error) if !store_fatal(&*error) => {
+                fail_queued(&mut store, &mut job, "Stored job request is unreadable", error.to_string())?;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let unpaused;
+        let hosts = if store.is_conversion_stage(&job.id)? {
+            unpaused = resumed(&hosts);
+            &unpaused
+        } else {
+            &hosts
+        };
+        let eligible = candidates(&job, &envelope, hosts);
         let readiness_reason = if eligible.is_empty()
             && envelope
                 .inputs
@@ -864,24 +1156,31 @@ fn allocate(app: &App) -> Result<Vec<Job>, Error> {
             // Offline inference is a global task; preserve its place in the queue.
             break;
         }
-        if eligible.is_empty()
-            || !envelope
-                .inputs
+        let usable = |id: &str| {
+            hosts
                 .iter()
-                .all(|input| hosts.iter().any(|host| host.id == input.host))
-        {
-            job.state = State::Failed;
-            job.progress = if readiness_reason.is_some() {
-                "HF runtime is not ready".into()
+                .any(|host| host.id == id && host.excluded_reason.is_none())
+        };
+        if eligible.is_empty() || !envelope.inputs.iter().all(|input| usable(&input.host)) {
+            let progress = if readiness_reason.is_some() {
+                "HF runtime is not ready"
             } else {
-                "Worker configuration changed before dispatch".into()
+                "Worker configuration changed before dispatch"
             };
-            job.error = Some(readiness_reason.map_or_else(
-                || "No eligible destination or input host remains".into(),
-                |(_, reason)| reason,
-            ));
-            store.update(&mut job, None)?;
+            let excluded = hosts.iter().find_map(|host| {
+                (host.id == job.host || envelope.inputs.iter().any(|i| i.host == host.id))
+                    .then(|| host.excluded_reason.clone())
+                    .flatten()
+            });
+            let error = excluded
+                .or(readiness_reason.map(|(_, reason)| reason))
+                .unwrap_or_else(|| "No eligible destination or input host remains".into());
+            fail_queued(&mut store, &mut job, progress, error)?;
             continue;
+        }
+        if worker_lanes::updating(app, &job) {
+            // An update replaces the executables; the job waits for it.
+            break;
         }
         let pool_slot = job.kind == "convert" && eligible.iter().all(|host| host.quantization_pool);
         // A global task is a barrier: never skip it to start work behind it.
@@ -893,7 +1192,8 @@ fn allocate(app: &App) -> Result<Vec<Job>, Error> {
                 return None;
             }
             let cap = if pool_slot {
-                host.effective_resources().concurrency.unwrap_or(1)
+                worker_lanes::concurrency(app, &host.id)
+                    .unwrap_or_else(|| host.effective_resources().concurrency.unwrap_or(1))
             } else {
                 1
             };
@@ -905,14 +1205,26 @@ fn allocate(app: &App) -> Result<Vec<Job>, Error> {
                 .find(|slot| occupied.is_none_or(|slots| !slots.contains(slot)))
                 .map(|slot| (host, slot))
         }) else {
+            // A global task is a barrier, also when a token change holds its
+            // only worker.
+            if !pool_slot {
+                break;
+            }
             // A pinned, busy pool worker need not block another idle worker.
             continue;
         };
         job.host = host.id.clone();
+        let mut grants = None;
         if job.local_edit && !job.scratch_job {
-            let Some(access) = app
-                .editor_grants(&job, &envelope)?
-                .filter(|access| access.revision == job.directory_revision)
+            let access = match app.editor_grants(&job, &envelope) {
+                Ok(access) => access,
+                Err(error) if !store_fatal(&*error) => {
+                    fail_queued(&mut store, &mut job, "Local editor is unavailable", error.to_string())?;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let Some(access) = access.filter(|access| access.revision == job.directory_revision)
             else {
                 job.state = State::Failed;
                 job.progress = "Model directory access changed before dispatch".into();
@@ -922,62 +1234,86 @@ fn allocate(app: &App) -> Result<Vec<Job>, Error> {
                 continue;
             };
             if access.revision.is_some() {
-                let lane = app
-                    .local_edit
-                    .get(&job.host)
-                    .ok_or("local editor unavailable")?;
-                if lane
-                    .snapshot(
-                        &job.host,
-                        &job.id,
-                        &access.grants,
-                        &app.local_edit.protected,
-                    )
-                    .is_err()
-                {
-                    job.state = State::Failed;
-                    job.progress = "Cannot pin model directory access for this job".into();
-                    store.update(&mut job, None)?;
+                if app.local_edit.get(&job.host).is_none() {
+                    fail_queued(&mut store, &mut job, "Local editor is unavailable", "local editor unavailable")?;
                     continue;
                 }
+                grants = Some(access.grants);
             }
         }
         job.pool_slot = pool_slot;
         job.host_slot = pool_slot.then_some(slot);
-        job.dispatch_resources = if job.local_edit {
-            Default::default()
-        } else {
-            host.resources.for_job(&job.kind)
-        };
+        job.dispatch_resources = host.resources.for_job(&job.kind);
+        if job.local_edit {
+            // A memory or disk limit for this host's other work must not stop
+            // the local editor. Its lane settings set those.
+            job.dispatch_resources.min_free_ram_bytes = None;
+            job.dispatch_resources.disk_reserve_bytes = None;
+        }
         if !pool_slot {
             job.dispatch_resources.concurrency = None;
         }
+        let settings = match worker_lanes::snapshot(app, &store, &job, &envelope) {
+            Ok(settings) => settings,
+            Err(error) if !store_fatal(&*error) => {
+                job.error_code = Some("setting_unavailable".into());
+                fail_queued(
+                    &mut store,
+                    &mut job,
+                    "The worker settings cannot be applied",
+                    error.to_string(),
+                )?;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        if let Some(settings) = &settings {
+            // The lane setting is more specific than the host limit.
+            let resources = &mut job.dispatch_resources;
+            let overrides = &settings.overrides;
+            if overrides.cpu_threads.is_some() {
+                resources.cpu_threads = None;
+            }
+            if overrides.concurrency.is_some() {
+                resources.concurrency = None;
+            }
+            if overrides.min_free_ram_bytes.is_some() {
+                resources.min_free_ram_bytes = None;
+            }
+            if overrides.disk_reserve_bytes.is_some() {
+                resources.disk_reserve_bytes = None;
+            }
+        }
+        store.save_job_settings(&job.id, settings.as_ref())?;
         job.state = State::Running;
         job.progress = "Dispatching to worker".into();
         store.update(&mut job, None)?;
         busy.entry(job.host.clone()).or_default().insert(slot);
+        if let Some(grants) = grants {
+            snapshots.push((job.id.clone(), grants));
+        }
         launch.push(job);
         if !pool_slot {
             break;
         }
     }
-    Ok(launch)
+    Ok((launch, snapshots))
 }
 
 async fn drive(
     app: &Arc<App>,
     dispatch: &Dispatcher,
-    job: Job,
+    job: &Job,
     recovered: bool,
 ) -> Result<(), Error> {
-    let envelope = app.store.lock().expect("store lock").envelope(&job.id)?;
+    let envelope = app.with_store(|store| store.envelope(&job.id))?;
     if job.kind == brewery_worker::weight_spectra::JOB {
         let result = if recovered {
             Err("Controller interrupted the spectral job; submit a new job".into())
         } else {
             crate::spectra::run(app, &job, envelope).await
         };
-        let mut store = app.store.lock().expect("store lock");
+        return app.with_store(|store| -> Result<(), Error> {
         let mut current = store.job(&job.id)?.ok_or("active job disappeared")?;
         let report = match result {
             _ if current.cancel_requested => {
@@ -999,7 +1335,8 @@ async fn drive(
         };
         current.has_result = report.is_some();
         store.update(&mut current, report)?;
-        return Ok(());
+        Ok(())
+        });
     }
     let action = match job.kind.as_str() {
         "transfer" => "transfer",
@@ -1007,17 +1344,25 @@ async fn drive(
         "cache_cleanup" => "cleanup",
         _ => "start",
     };
+    let settings = app.with_store(|store| store.job_settings(&job.id))?;
     let mut launch = !recovered;
     let mut established = false;
     let mut interrupt = false;
+    let mut relaunches = 0;
+    let mut unreadable = 0;
+    let mut staged = None;
     let cadence = dispatch.poll.max(Duration::from_millis(250));
     let mut next_sample = Instant::now();
+    // Each status call is a dispatcher process, and an SSH handshake for a
+    // remote worker. Ask an established job less often.
+    let slowest = dispatch
+        .poll
+        .saturating_mul(5)
+        .min(dispatch.poll.max(Duration::from_secs(10)));
+    let mut interval = dispatch.poll;
     loop {
         let current = app
-            .store
-            .lock()
-            .expect("store lock")
-            .job(&job.id)?
+            .with_store(|store| store.job(&job.id))?
             .ok_or("active job disappeared")?;
         if launch && !current.cancel_requested && !interrupt {
             let mut hosts = app.effective_hosts_for_allocated()?;
@@ -1039,6 +1384,14 @@ async fn drive(
                 }
                 dispatch.describe_hf_probe(host, Some(generation));
             }
+            if let Some(settings) = &settings
+                && let Some(host) = hosts.iter_mut().find(|h| h.id == job.host)
+            {
+                worker_lanes::switch_formats(host, &settings.overrides);
+            }
+            if app.with_store(|store| store.is_conversion_stage(&job.id))? {
+                hosts = resumed(&hosts);
+            }
             let allowed = candidates(&job, &envelope, &hosts)
                 .iter()
                 .any(|h| h.id == job.host)
@@ -1051,27 +1404,87 @@ async fn drive(
             }
         }
         let cancelling = current.cancel_requested || interrupt;
+        // Refuse before the work, not after it at the receipt check. Without
+        // an answer the launch goes on, and the receipt check still applies.
+        if launch && !cancelling && (settings.is_some() || needs_current_worker(job, &envelope)) {
+            let protocol = dispatch.worker_protocol(job).await;
+            if settings.is_some() && protocol.is_some_and(|p| p < SETTINGS_PROTOCOL) {
+                return update_coded(
+                    app,
+                    job,
+                    "The worker is too old for this job",
+                    Some(format!(
+                        "worker_update_required: the saved settings or weight preparation need a newer worker. {}",
+                        update_worker(job)
+                    )),
+                    Some("setting_unavailable"),
+                );
+            }
+            if needs_current_worker(job, &envelope) && protocol.is_some_and(|p| p < MIN_PROTOCOL) {
+                return update(
+                    app,
+                    job,
+                    State::Failed,
+                    "The worker is too old for this job",
+                    Some(update_worker(job)),
+                    None,
+                );
+            }
+        }
         let (op, reply) = if cancelling {
-            ("cancel", dispatch.call("cancel", &job, None).await)
+            ("cancel", dispatch.call("cancel", &job, None, None).await)
         } else if launch {
             // Transfer staging can be long. Cancel intent is durable and the
             // worker's tombstone prevents a racing or abandoned launch. Both
             // dispatcher futures are scoped to this select and kill on drop.
             tokio::select! {
-                reply = dispatch.call(action, &job, Some(&envelope)) => (action, reply),
+                reply = dispatch.call(action, &job, Some(&envelope), settings.as_ref()) => (action, reply),
                 result = wait_for_cancel(app, &job.id, dispatch.poll) => {
                     result?;
                     launch = false;
                     continue;
                 },
-                result = sample_launch_progress(app, dispatch, &job), if action != "cleanup" => return result,
+                stalled = sample_launch_progress(app, dispatch, &job), if action != "cleanup" => {
+                    stalled?;
+                    let limit = dispatch.launch_timeout.as_secs();
+                    (action, Err(format!("{action} made no progress for {limit} s").into()))
+                },
             }
         } else {
-            ("status", dispatch.call("status", &job, None).await)
+            ("status", dispatch.call("status", &job, None, None).await)
         };
+        let launching = launch && op == action;
         launch = false;
+        let previous = std::mem::replace(&mut interval, dispatch.poll);
         match reply {
             Err(err) => {
+                if launching && let Some(refusal) = err.downcast_ref::<LaunchError>() {
+                    let progress = if refusal.sent {
+                        "The worker refused this job"
+                    } else {
+                        "The job could not be sent to the worker"
+                    };
+                    let code = error_code(None, Some(&refusal.text)).or_else(|| {
+                        (settings.is_some() && refusal.sent).then_some("setting_unavailable")
+                    });
+                    let _ = dispatch.call("cancel", job, None, None).await;
+                    return update_coded(app, job, progress, Some(refusal.text.clone()), code);
+                }
+                // A reply that does not decode will not decode next time.
+                if err.is::<serde_json::Error>() {
+                    unreadable += 1;
+                    if unreadable > MAX_RELAUNCHES {
+                        let error = format!("{} Last error: {err}", update_worker(job));
+                        return abandon(
+                            app,
+                            dispatch,
+                            job,
+                            "The controller cannot read the worker reply",
+                            error,
+                        )
+                        .await;
+                    }
+                }
                 update(
                     app,
                     &job,
@@ -1082,6 +1495,12 @@ async fn drive(
                 )?;
             }
             Ok(reply) => {
+                unreadable = 0;
+                if let Some(receipt) = &reply.settings
+                    && let Some(build) = receipt["effective"]["worker_build"].as_str()
+                {
+                    worker_lanes::observed_build(app, job, build);
+                }
                 use WorkerState::*;
                 match reply.state {
                     Succeeded => {
@@ -1123,13 +1542,44 @@ async fn drive(
                             )?;
                             return Ok(());
                         }
-                        update(
+                        if job.kind == PREPARE
+                            && let Err(error) = worker_lanes::store_record(
+                                app,
+                                job,
+                                &envelope,
+                                reply.result.as_ref(),
+                            )
+                        {
+                            if store_fatal(&*error) {
+                                return Err(error);
+                            }
+                            update(
+                                app,
+                                job,
+                                State::Failed,
+                                "The weight preparation was not recorded",
+                                Some(error.to_string()),
+                                None,
+                            )?;
+                            return Ok(());
+                        }
+                        let result = reply.result.map(Value::Object);
+                        // Large file work must not run under the store lock.
+                        let prepared = match &result {
+                            Some(result) if !current.cancel_requested => {
+                                crate::scratch::prepare(app, &job, result.clone()).await
+                            }
+                            _ => None,
+                        };
+                        update_prepared(
                             app,
                             &job,
                             State::Succeeded,
                             &reply.progress,
                             None,
-                            reply.result.map(Value::Object),
+                            result,
+                            prepared,
+                            None,
                         )?;
                         return Ok(());
                     }
@@ -1140,19 +1590,32 @@ async fn drive(
                         } else {
                             State::Failed
                         };
-                        let error = if was_interrupted {
+                        // A recorded failure explains itself, also for a
+                        // job that never ran.
+                        let error = if was_interrupted && matches!(reply.state, Cancelled) {
                             Some("Interrupted job was not running on its worker; not restarted automatically".into())
                         } else {
                             reply.error
                         };
+                        let code = (state == State::Failed)
+                            .then(|| error_code(reply.error_code.as_deref(), error.as_deref()))
+                            .flatten();
+                        if matches!(code, Some("weight_source_changed" | "weight_proof_invalid"))
+                            && let Some(proof) = settings.as_ref().and_then(|s| s.proof.as_ref())
+                        {
+                            worker_lanes::source_changed(app, job, &envelope, proof)?;
+                        }
                         // Running/failed/cancelled replies cannot publish partials.
-                        update(app, &job, state, &reply.progress, error, None)?;
+                        update_prepared(app, job, state, &reply.progress, error, None, None, code)?;
                         return Ok(());
                     }
                     Running => {
+                        if established && !cancelling {
+                            interval = previous.saturating_mul(2).min(slowest);
+                        }
                         established = true;
                         if !cancelling && Instant::now() >= next_sample {
-                            record_sample(app, &job, Some(&reply.progress), reply.progress_detail)?;
+                            record_sample(app, &job, Some(&reply.progress), reply.progress_detail);
                             next_sample = Instant::now() + cadence;
                         }
                     }
@@ -1184,13 +1647,45 @@ async fn drive(
                             // Live reconnect only. Status=queued means resumable
                             // staging until the worker has reported running.
                             launch = op == "status" && !established;
+                            if launch {
+                                let position = reply
+                                    .progress_detail
+                                    .as_deref()
+                                    .and_then(ProgressDetail::from_worker)
+                                    .map(|detail| detail.position());
+                                if position > staged {
+                                    staged = position;
+                                    relaunches = 0;
+                                }
+                                relaunches += 1;
+                                // An older worker also answers `queued` while the job
+                                // waits for a conversion slot, so its count proves nothing.
+                                if relaunches > MAX_RELAUNCHES
+                                    && dispatch.worker_protocol(job).await == Some(0)
+                                {
+                                    relaunches = 0;
+                                }
+                                if relaunches > MAX_RELAUNCHES {
+                                    return abandon(
+                                        app,
+                                        dispatch,
+                                        job,
+                                        "The worker did not start this job",
+                                        format!(
+                                            "No running state after {MAX_RELAUNCHES} launches. Last worker progress: {}",
+                                            reply.progress
+                                        ),
+                                    )
+                                    .await;
+                                }
+                            }
                             if Instant::now() >= next_sample {
                                 let detail = if matches!(reply.state, Queued) {
                                     reply.progress_detail
                                 } else {
                                     None
                                 };
-                                record_sample(app, &job, Some(&reply.progress), detail)?;
+                                record_sample(app, &job, Some(&reply.progress), detail);
                                 next_sample = Instant::now() + cadence;
                             }
                         }
@@ -1198,50 +1693,122 @@ async fn drive(
                 }
             }
         }
-        sleep(dispatch.poll).await;
+        if interval > dispatch.poll {
+            // A cancel request must not wait out the backoff.
+            tokio::select! {
+                () = sleep(interval) => {},
+                result = wait_for_cancel(app, &job.id, dispatch.poll) => result?,
+            }
+        } else {
+            sleep(dispatch.poll).await;
+        }
     }
 }
 
+/// True for a job whose reply from an older worker this controller rejects.
+fn needs_current_worker(job: &Job, envelope: &Envelope) -> bool {
+    match job.kind.as_str() {
+        // Only a SafeTensors apply named its proposal before protocol 2.
+        "weight_apply" => envelope
+            .inputs
+            .first()
+            .is_some_and(|input| matches!(input.kind.as_str(), "gguf" | "hgn")),
+        // The behavior report names its script and interpreter.
+        crate::scratch::jobs::CHECK => true,
+        // Each STRATA conversion stage names the writer script.
+        "inspect" | "convert" | "verify" => job.format == crate::gguf::Format::Strata,
+        // Older workers correlate fewer than four patched sites.
+        brewery_worker::circuit::JOB => {
+            brewery_worker::circuit::Request::parse(&Value::Object(envelope.options.clone()))
+                .is_ok_and(|request| (2..4).contains(&(request.top_k + request.sample_lower)))
+        }
+        _ => false,
+    }
+}
+
+fn update_worker(job: &Job) -> String {
+    if job.remote_editor.is_some() {
+        "Update the weight editor on this host in Settings > Infrastructure.".into()
+    } else {
+        "Update the worker on this host. An installed SSH worker can be updated in Settings > Infrastructure.".into()
+    }
+}
+
+/// Fail a job that will not start. The cancel is best effort: it leaves a
+/// worker tombstone so that a delayed request cannot start the job later.
+async fn abandon(
+    app: &App,
+    dispatch: &Dispatcher,
+    job: &Job,
+    progress: &str,
+    error: String,
+) -> Result<(), Error> {
+    let _ = dispatch.call("cancel", job, None, None).await;
+    update(app, job, State::Failed, progress, Some(error), None)
+}
+
+/// Sample a launch in progress. Returns when the worker showed no advance for
+/// the launch limit.
 async fn sample_launch_progress(app: &App, dispatch: &Dispatcher, job: &Job) -> Result<(), Error> {
     let cadence = dispatch
         .poll
         .saturating_mul(5)
         .max(Duration::from_millis(250));
+    let mut advanced = Instant::now();
+    let mut seen = None;
     loop {
+        let idle = dispatch.launch_timeout.saturating_sub(advanced.elapsed());
+        if idle.is_zero() {
+            return Ok(());
+        }
         // At most one sample in flight per job. Slow RPCs don't produce bursts.
-        sleep(cadence).await;
+        sleep(cadence.min(idle)).await;
         // A sample cannot publish results, release a slot, or trigger a
         // retry. Missing, terminal, and offline replies only clear stale detail.
-        match dispatch.call("status", job, None).await {
+        match dispatch.call("status", job, None, None).await {
             Ok(reply) if matches!(reply.state, WorkerState::Queued | WorkerState::Running) => {
-                record_sample(app, job, Some(&reply.progress), reply.progress_detail)?;
+                let position = reply
+                    .progress_detail
+                    .as_deref()
+                    .and_then(ProgressDetail::from_worker)
+                    .map(|detail| detail.position());
+                let now = (reply.progress.clone(), position);
+                if seen.replace(now.clone()) != Some(now) {
+                    advanced = Instant::now();
+                }
+                record_sample(app, job, Some(&reply.progress), reply.progress_detail);
             }
-            _ => record_sample(app, job, None, None)?,
+            _ => record_sample(app, job, None, None),
         }
     }
 }
 
-fn record_sample(
-    app: &App,
-    job: &Job,
-    progress: Option<&str>,
-    raw: Option<Box<RawValue>>,
-) -> Result<(), Error> {
+fn record_sample(app: &App, job: &Job, progress: Option<&str>, raw: Option<Box<RawValue>>) {
     let detail = raw.as_deref().and_then(ProgressDetail::from_worker);
     let progress = progress.map(|text| bounded(text, 2048));
-    app.store
-        .lock()
-        .expect("store lock")
-        .sample_progress(&job.id, progress.as_deref(), detail)
+    let mut samples = app.samples.lock().expect("sample lock");
+    let pending = samples.entry(job.id.clone()).or_default();
+    // A sample without text only replaces the detail.
+    pending.0 = progress.or(pending.0.take());
+    pending.1 = detail;
+}
+
+fn flush_samples(app: &App) -> Result<(), Error> {
+    if app.samples.lock().expect("sample lock").is_empty() {
+        return Ok(());
+    }
+    // Drain under the store lock: an update of a job under the same lock then
+    // cannot be overwritten by an older sample.
+    app.with_store(|store| {
+        let samples = std::mem::take(&mut *app.samples.lock().expect("sample lock"));
+        store.sample_all(samples)
+    })
 }
 
 async fn wait_for_cancel(app: &App, id: &str, poll: Duration) -> Result<(), Error> {
     loop {
         if app
-            .store
-            .lock()
-            .expect("store lock")
-            .job(id)?
+            .read_store(|store| store.job(id))?
             .is_some_and(|job| job.cancel_requested)
         {
             return Ok(());
@@ -1258,7 +1825,32 @@ fn update(
     error: Option<String>,
     result: Option<Value>,
 ) -> Result<(), Error> {
-    let mut store = app.store.lock().expect("store lock");
+    update_prepared(app, job, state, progress, error, result, None, None)
+}
+
+fn update_coded(
+    app: &App,
+    job: &Job,
+    progress: &str,
+    error: Option<String>,
+    code: Option<&str>,
+) -> Result<(), Error> {
+    update_prepared(app, job, State::Failed, progress, error, None, None, code)
+}
+
+fn update_prepared(
+    app: &App,
+    job: &Job,
+    state: State,
+    progress: &str,
+    error: Option<String>,
+    result: Option<Value>,
+    prepared: Option<crate::scratch::Prepared>,
+    code: Option<&str>,
+) -> Result<(), Error> {
+    app.with_store(|store| {
+    // This update is newer than a sample that still waits.
+    app.samples.lock().expect("sample lock").remove(&job.id);
     let mut current = store.job(&job.id)?.ok_or("active job disappeared")?;
     let progress = if state == State::Running && current.cancel_requested {
         "Cancellation requested; waiting for the worker"
@@ -1275,13 +1867,92 @@ fn update(
         current.state = state;
         current.progress = progress;
         current.error = error;
+        current.error_code = code.map(str::to_owned);
         current.progress_detail = None;
         current.has_result = result.is_some();
-        store.update(&mut current, result)?;
+        store.update_prepared(&mut current, result, prepared)?;
     }
     Ok(())
+    })
 }
 
 fn bounded(s: &str, max: usize) -> String {
     s[..s.floor_char_boundary(max)].to_owned()
+}
+
+#[cfg(test)]
+mod child_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fn dispatcher(dir: &std::path::Path, script: &str) -> (Dispatcher, Job) {
+        let command = dir.join("dispatch");
+        std::fs::write(&command, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let dispatcher = Dispatcher {
+            command,
+            backend: None,
+            local_edit: Default::default(),
+            ssh_hosts: Arc::new(crate::infra_hosts::Registry::open(dir, None).unwrap()),
+            remote_edit: Arc::new(crate::remote_edit::Installer::open(dir).unwrap()),
+            launch_timeout: Duration::from_secs(1),
+            poll: Duration::from_millis(25),
+            hf_probe_timeout: Duration::from_secs(1),
+            hf_probes: Default::default(),
+        };
+        let job = serde_json::from_value(serde_json::json!({
+            "id":"j", "kind":"inspect", "host":"a", "state":"running", "progress":"",
+            "input_ids":[], "options":{}, "cancel_requested":false, "has_result":false,
+            "created_at":0, "updated_at":0,
+        }))
+        .unwrap();
+        (dispatcher, job)
+    }
+
+    #[tokio::test]
+    async fn a_dispatcher_timeout_kills_its_whole_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = dir.path().join("pid");
+        let (dispatch, job) = dispatcher(
+            dir.path(),
+            &format!("sleep 30 >/dev/null 2>&1 &\necho $! > {}\nwait", pid.display()),
+        );
+        let reply: Result<Value, _> = dispatch
+            .invoke("status", &job, None, None, Duration::from_millis(500), 1024)
+            .await;
+        assert!(reply.unwrap_err().to_string().contains("timed out"));
+        let pid: u32 = std::fs::read_to_string(pid).unwrap().trim().parse().unwrap();
+        // The orphan is a zombie until its new parent reaps it.
+        let alive = || {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .is_ok_and(|stat| !stat.contains(") Z "))
+        };
+        for _ in 0..100 {
+            if !alive() {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!alive(), "the dispatcher's child survived");
+    }
+
+    #[tokio::test]
+    async fn much_dispatcher_stderr_is_truncated_and_does_not_end_the_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let (dispatch, job) = dispatcher(
+            dir.path(),
+            "head -c 3000000 /dev/zero >&2\necho '{\"ok\":true}'",
+        );
+        let reply: Value = dispatch
+            .invoke("status", &job, None, None, Duration::from_secs(20), 1024)
+            .await
+            .unwrap();
+        assert_eq!(reply["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn stderr_keeps_its_last_bytes() {
+        let tail = read_tail(&b"0123456789"[..], 4).await.unwrap();
+        assert_eq!(tail, b"6789");
+    }
 }

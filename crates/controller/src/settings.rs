@@ -165,6 +165,32 @@ impl Managed {
         }
     }
 
+    /// The dispatch route of a configured host. Null for other hosts.
+    pub(crate) fn dispatch_route(&self, id: &str) -> Value {
+        let Some(entry) = self.entries.get(id) else {
+            return Value::Null;
+        };
+        [
+            "local",
+            "worker",
+            "config",
+            "ssh",
+            "ssh_config",
+            "remote_worker",
+            "remote_config",
+        ]
+        .into_iter()
+        .map(|field| (field.to_owned(), entry[field].clone()))
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+    }
+
+    /// The limits that the dispatch configuration sets itself. The standard
+    /// limits of a host without them are not explicit.
+    pub(crate) fn explicit_bounds(&self, id: &str) -> Option<brewery_worker::resources::Bounds> {
+        serde_json::from_value(self.entries.get(id)?.get("resource_bounds")?.clone()).ok()
+    }
+
     pub fn native(&self, id: &str) -> Native {
         let explicit = self
             .entries
@@ -327,7 +353,7 @@ impl Managed {
             .iter()
             .map(|&kind| {
                 let reason = match effective {
-                    None => Some(Reason::settings(host, "policy", "Activate this worker")),
+                    None => Some(Reason::settings(host, "runtimes", "Approve this worker")),
                     Some(host) => standard_job_host_blocker(host, kind),
                 };
                 (
@@ -485,10 +511,12 @@ impl Managed {
                         if self.entries.get(&host.id).is_some_and(|entry| {
                             entry["capabilities"][kind].as_bool() == Some(false)
                         }) {
-                            Some(Reason::settings(
+                            Some(Reason::host_link(
                                 &host,
-                                "policy",
-                                &format!("Enable {kind} in the controller worker policy"),
+                                &format!(
+                                    "Set capabilities.{kind} to true for {} in the controller configuration. This page cannot change it.",
+                                    host.name
+                                ),
                             ))
                         } else if let Native::Managed(profile) = &native {
                             profile.reason(&host, kind, &validation)
@@ -516,14 +544,14 @@ impl Profile {
     fn reason(&self, host: &Host, kind: &str, validation: &Result<(), String>) -> Option<Reason> {
         let (section, action) = match kind {
             "evaluate" | "generate" if !self.policy.evaluation_allowed => {
-                ("policy", "Allow evaluation in the worker policy")
+                ("config", "Allow evaluation in the worker policy")
             }
             "evaluate" | "generate" if !self.eval_ready => (
-                "policy",
+                "config",
                 "Allow GPU loading and pin a Halogen runtime image",
             ),
             "baseline" if !self.policy.baseline_allowed => {
-                ("policy", "Allow baseline endpoints in the worker policy")
+                ("config", "Allow baseline endpoints in the worker policy")
             }
             _ if validation.is_err() => {
                 return validation
@@ -537,7 +565,7 @@ impl Profile {
             "benchmark" if self.settings.enabled_suites.is_empty() => {
                 if self.catalog.adapters.is_empty() {
                     (
-                        "policy",
+                        "config",
                         "Add an approved benchmark suite to the worker catalog",
                     )
                 } else {
@@ -552,6 +580,15 @@ impl Profile {
             }
             _ => return None,
         };
+        if section == "config" {
+            return Some(Reason::host_link(
+                host,
+                &format!(
+                    "{action} for {} in the controller configuration. This page cannot change it.",
+                    host.name
+                ),
+            ));
+        }
         Some(Reason::settings(host, section, action))
     }
 }

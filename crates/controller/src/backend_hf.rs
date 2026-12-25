@@ -192,7 +192,10 @@ impl Lane {
     pub fn config_for(&self, kind: &str) -> Option<&Path> {
         match kind {
             "hf_download" => Some(&self.dispatch_config),
-            "weight_inspect" | "weight_propose" | "weight_apply" => self.edit_config.as_deref(),
+            "weight_inspect"
+            | "weight_propose"
+            | "weight_apply"
+            | brewery_worker::weight_source::PREPARE => self.edit_config.as_deref(),
             "weight_tune" if self.calibration.is_some() => self.edit_config.as_deref(),
             _ => None,
         }

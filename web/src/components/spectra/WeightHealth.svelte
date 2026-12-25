@@ -3,7 +3,7 @@
   // weight_spectra job with POST /api/weight-spectra (shared Submission helper,
   // with an idempotency key). By default the controller compares with the
   // parent. The panel then reads the job (GET only) until it is terminal.
-  import { untrack } from 'svelte';
+  import WeightFix from '../worker/WeightFix.svelte';
   import { api } from '../../lib/api';
   import { brewery } from '../../lib/store.svelte';
   import { Submission } from '../../lib/submit.svelte';
@@ -16,11 +16,16 @@
     parseSpectra,
     spectraBlocker,
     spectraRequest,
+    tensorDelta,
+    tensorGroup,
     tensorGroups,
     type SpectraForm,
     type SpectraTensor,
   } from '../../lib/spectra';
-  import type { JobDetail } from '../../lib/types';
+  import { JobHistory } from '../../lib/job-history.svelte';
+  import OlderJobs from '../OlderJobs.svelte';
+  import { JobReader } from '../../lib/job-reader.svelte';
+  import { keyed } from '../../lib/keyed.svelte';
   import Advanced from '../Advanced.svelte';
   import Badge from '../Badge.svelte';
   import JobLink from '../JobLink.svelte';
@@ -42,55 +47,28 @@
   const blocker = $derived(spectraBlocker(form));
   const submission = new Submission();
   let jobId = $state<string | null>(null);
-  let job = $state<JobDetail | null>(null);
-  let readError = $state<string | null>(null);
 
   // A new revision starts clean, and shows its newest earlier spectra job if any.
   // Key on the ID: the list poll replaces the revision object every few seconds.
-  const revId = $derived(rev.id);
-  $effect(() => {
-    const id = revId;
-    untrack(() => {
-      form = { compare: '', representation: 'safetensors', compareRepresentation: 'safetensors', layer: '', tensor: '' };
-      submission.error = null;
-      job = null;
-      readError = null;
-      const prior = newestFirst((brewery.state?.jobs ?? []).filter((j) => j.kind === 'weight_spectra' && j.input_ids[0] === id))[0];
-      jobId = prior?.id ?? null;
-    });
+  keyed(() => rev.id, (id) => {
+    form = { compare: '', representation: 'safetensors', compareRepresentation: 'safetensors', layer: '', tensor: '' };
+    submission.error = null;
+    void id;
+    jobId = null;
   });
+  // The earlier job can be older than the snapshot. A job that starts later does not replace it.
+  const history = new JobHistory(() => [{ kind: 'weight_spectra', input_id: rev.id }], { limit: 5 });
+  const priorId = $derived(newestFirst(history.jobs.filter((j) => j.kind === 'weight_spectra' && j.input_ids[0] === rev.id))[0]?.id);
+  keyed(() => !jobId && !history.busy && priorId ? priorId : '', (id) => { if (id) jobId = id; });
 
-  $effect(() => {
-    const id = jobId;
-    if (!id) return;
-    let stop = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const tick = async () => {
-      try {
-        // untrack: loadJob reads and writes brewery.details, which would restart this effect.
-        const d = await untrack(() => brewery.loadJob(id, true));
-        if (stop) return;
-        job = d;
-        readError = null;
-        if (isTerminal(d.state)) return;
-      } catch (e) {
-        if (stop) return;
-        readError = e instanceof Error ? e.message : String(e);
-      }
-      timer = setTimeout(tick, document.visibilityState === 'hidden' ? 10000 : POLL_MS);
-    };
-    void tick();
-    return () => {
-      stop = true;
-      if (timer) clearTimeout(timer);
-    };
-  });
+  const reader = new JobReader(() => jobId ? { id: jobId, state: brewery.jobs.find((j) => j.id === jobId)?.state } : null, { follow: POLL_MS });
+  const job = $derived(reader.detail);
+  const readError = $derived(reader.error);
 
   async function measure(event: MouseEvent) {
     const body = spectraRequest(rev.id, form);
     const r = await submission.send('edits.spectra', body, (b, key) => api.weightSpectra(b, key), event);
     if (r && typeof r.id === 'string') {
-      job = null;
       jobId = r.id;
       void brewery.refresh();
     }
@@ -104,6 +82,13 @@
     if (group && !groups.includes(group)) group = '';
   });
   const series = $derived(result ? METRICS.map((m) => ({ ...m, points: layerSeries(result, m.key, group) })) : []);
+  /** Tensors of a layer that changed in any metric. The layer mean can hide them. */
+  function changedInLayer(layer: number) {
+    const tensors = (result?.tensors ?? []).filter((t) => t.layer === layer && (!group || tensorGroup(t) === group));
+    const moved = (t: SpectraTensor) => METRICS.map((m) => ({ delta: tensorDelta(t, m.key), reference: t.reference?.[m.key] ?? null }));
+    const compared = tensors.map(moved).filter((ms) => ms.some((m) => m.delta !== null));
+    return { compared: compared.length, changed: compared.filter((ms) => ms.some((m) => changed(m.delta, m.reference))).length };
+  }
   const layers = $derived(series[0]?.points.map((p) => p.layer) ?? []);
 
   const withSpectrum = $derived(result?.tensors.filter((t) => t.source?.singular_values.length || t.reference?.singular_values.length) ?? []);
@@ -125,6 +110,7 @@
     form.layer.trim() && `Layer ${form.layer.trim()}`,
     form.tensor.trim() && 'Tensor',
   ].filter((x): x is string => !!x));
+  const energyText = (side: SpectraTensor['source']) => side?.captured_energy_fraction == null ? '—' : `${(side.captured_energy_fraction * 100).toFixed(1)}%`;
   const signed = (v: number | null) => (v !== null && v > 0 ? `+${fmt(v)}` : fmt(v));
   const shapeText = (t: SpectraTensor) => (t.source?.shape.length ? `[${t.source.shape.join(', ')}]` : '—');
 </script>
@@ -179,7 +165,7 @@
     </Advanced>
 
     <div class="row action">
-      <button type="button" class="btn primary" disabled={!!blocker || submission.busy} aria-busy={submission.busy} aria-describedby={blocker ? 'wh-why' : undefined} onclick={measure}>
+      <button type="button" class="btn primary" disabled={!!blocker} aria-disabled={submission.busy} aria-busy={submission.busy} aria-describedby={blocker ? 'wh-why' : undefined} onclick={measure}>
         {submission.busy ? 'Queuing…' : 'Measure spectra'}
       </button>
       {#if blocker}<span class="xs err" id="wh-why">{blocker}</span>{/if}
@@ -187,6 +173,7 @@
         <span class="xs muted job">Job <JobLink id={jobId} label={jobId.length > 12 ? jobId.slice(0, 8) : jobId} />{#if job}{' '}<JobState {job} />{/if}</span>
       {/if}
     </div>
+    {#if history.error}<OlderJobs {history} what="spectra jobs" />{/if}
     {#if submission.error}<p class="note bad small" role="alert">{submission.error}</p>{/if}
     <div aria-live="polite" class="xs muted">
       {#if readError}<span class="err">Could not read the job: {readError}</span>
@@ -194,6 +181,7 @@
       {:else if job && job.state !== 'succeeded'}The job ended as {job.state}.{#if job.error}{` ${job.error}`}{/if}
       {:else if job && !result}The job result is not a weight_spectra result.{/if}
     </div>
+    <WeightFix {job} />
 
     {#if result}
       <dl class="prov xs">
@@ -240,13 +228,13 @@
               <tr>
                 {#each METRICS as m (m.key)}
                   <th scope="col">Source</th>
-                  {#if hasReference}<th scope="col">Reference</th><th scope="col">Change</th>{/if}
+                  {#if hasReference}<th scope="col">Reference</th><th scope="col">{group ? 'Change' : 'Mean change'}</th>{/if}
                 {/each}
               </tr>
             </thead>
             <tbody>
               {#each layers as layer, i (layer)}
-                {@const any = series.some((s) => changed(s.points[i].delta, s.points[i].reference))}
+                {@const count = changedInLayer(layer)}
                 <tr>
                   <th scope="row"><span class="narrow">Layer</span> {layer}</th>
                   {#each series as s (s.key)}
@@ -254,11 +242,11 @@
                     <td data-label="{s.label}, source">{fmt(p.source)}</td>
                     {#if hasReference}
                       <td data-label="{s.label}, reference">{fmt(p.reference)}</td>
-                      <td data-label="{s.label}, change" class:hot={changed(p.delta, p.reference)}>{signed(p.delta)}</td>
+                      <td data-label="{s.label}, {group ? 'change' : 'mean change'}" class:hot={p.changedTensors > 0}>{signed(p.delta)}</td>
                     {/if}
                   {/each}
                   {#if hasReference}
-                    <td data-label="Result">{#if any}<Badge tone="warn" label="Changed" />{:else if series.some((s) => s.points[i].delta !== null)}<Badge tone="muted" label="Unchanged" />{:else}<Badge tone="muted" label="No comparison" />{/if}</td>
+                    <td data-label="Result">{#if count.changed}<Badge tone="warn" label="Changed" /> <span class="xs muted">{count.changed} of {count.compared} {count.compared === 1 ? 'tensor' : 'tensors'}</span>{:else if count.compared}<Badge tone="muted" label="Unchanged" />{:else}<Badge tone="muted" label="No comparison" />{/if}</td>
                   {/if}
                 </tr>
               {/each}
@@ -294,6 +282,7 @@
               <tr>
                 <th scope="col">Tensor</th><th scope="col">Shape</th><th scope="col">Method</th>
                 <th scope="col">Effective rank</th><th scope="col">Stable rank</th><th scope="col">Alpha</th>
+                <th scope="col">Energy captured</th><th scope="col">Alpha tail values</th><th scope="col">Alpha KS distance</th>
                 {#if hasReference}<th scope="col">σmax change</th>{/if}
                 <th scope="col">Status</th>
               </tr>
@@ -307,6 +296,9 @@
                   {#each METRICS as m (m.key)}
                     <td data-label={m.label}>{fmt(t.source?.[m.key] ?? null)}{#if hasReference && t.delta?.[m.key]}<span class="xs" class:hot={changed(t.delta[m.key] ?? null, t.reference?.[m.key] ?? null)}> ({signed(t.delta[m.key] ?? null)})</span>{/if}</td>
                   {/each}
+                  <td data-label="Energy captured">{energyText(t.source)}</td>
+                  <td data-label="Alpha tail values">{fmt(t.source?.alpha_tail_count ?? null)}</td>
+                  <td data-label="Alpha KS distance">{fmt(t.source?.alpha_ks ?? null)}</td>
                   {#if hasReference}<td data-label="σmax change">{signed(t.delta?.sigma_max ?? null)}</td>{/if}
                   <td data-label="Status" class="mono">{t.status ?? 'ok'}</td>
                 </tr>
@@ -315,7 +307,7 @@
           </table>
         </div>
       </details>
-      <p class="xs muted">Alpha follows the WeightWatcher power-law fit (Martin and Mahoney, 2021). For large matrices, randomized SVD estimates the leading singular values. Effective rank and alpha use only those values.</p>
+      <p class="xs muted">Alpha follows the WeightWatcher power-law fit (Martin and Mahoney, 2021). For large matrices, randomized SVD estimates the leading singular values. Effective rank and alpha use only those values. Energy captured is the share of the squared norm in the computed values: a low share means that a randomized effective rank is too low. Alpha is only the exponent of a fit. It does not show that the tail follows a power law; a large KS distance or few tail values mean a poor fit.</p>
     {/if}
   </div>
 </section>

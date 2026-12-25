@@ -128,7 +128,7 @@ fn hgn_ablation_queues_private_child_and_pinned_descendant_through_mcp() {
     assert_eq!(done["state"], "succeeded", "{done}");
     let bundle = app.json("GET", &format!("{route}/checks"), None, 200);
     assert_eq!(bundle["integrity"]["status"], "passed");
-    assert_eq!(bundle["smoke"]["status"], "passed");
+    assert_eq!(bundle["smoke"]["status"], "measured");
     assert_eq!(bundle["behavior"]["status"], "not_run");
     assert_eq!(bundle["qualification"], "not release-qualified");
     assert_eq!(
@@ -176,7 +176,7 @@ fn hgn_ablation_queues_private_child_and_pinned_descendant_through_mcp() {
     assert_eq!(done["state"], "succeeded", "{done}");
     let bundle = call("get_checks", json!({"id":descendant}));
     assert_eq!(bundle["integrity"]["status"], "failed");
-    assert_eq!(bundle["smoke"]["status"], "passed");
+    assert_eq!(bundle["smoke"]["status"], "measured");
     assert_eq!(bundle["hgn_stored"]["parent_sha256"], child_sha);
     app.touch("bad-hgn-check");
     let check = call(

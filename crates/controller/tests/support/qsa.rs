@@ -183,3 +183,20 @@ fn qsa_training_requires_separate_inputs_and_verified_publication() {
         400,
     );
 }
+
+#[test]
+fn a_slow_startup_probe_does_not_hold_back_the_listener() {
+    let mut fx = Fixture::new();
+    let mut config: Value =
+        serde_json::from_str(&fs::read_to_string(fx.path("dispatch.json")).unwrap()).unwrap();
+    config["hosts"]["alpha"]["capabilities"]["qsa_train"] = json!(true);
+    fs::write(fx.path("dispatch.json"), config.to_string()).unwrap();
+    fs::write(fx.path("qsa-runtime-ready"), "").unwrap();
+    fs::write(fx.path("qsa-probe-delay"), "").unwrap();
+    fx.launch();
+    let qsa = || fx.json("GET", "/api/state", None, 200)["hosts"][0].clone();
+    let host = qsa();
+    assert_eq!(host["capabilities"]["qsa_train"], false, "unprobed: {host}");
+    fs::remove_file(fx.path("qsa-probe-delay")).unwrap();
+    wait_for(|| (qsa()["capabilities"]["qsa_train"] == true).then_some(()));
+}

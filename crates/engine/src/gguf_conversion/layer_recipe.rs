@@ -1,7 +1,7 @@
 use super::{
     Model, Namespace, Tool, child_threads, converter, integrity, report_artifact, write_json,
 };
-use crate::{Job, progress::Progress};
+use crate::{Job, finalise, progress::Progress};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -232,6 +232,7 @@ pub(super) fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     let mut report = json!({"architecture":architecture,"output_gguf_bytes_estimate":estimated,
         "planned_tensors":tensors});
     let mut file_verification = Value::Null;
+    let mut pending = None;
     let artifact = if job.kind == "convert" || verify {
         let staging = work.join("staged");
         let path = if verify {
@@ -297,8 +298,9 @@ pub(super) fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         pinned_output.check()?;
         if let Some(output) = identified {
             let destination = cwd.join("converted.gguf");
-            converter::publish_directory(&path, &destination)?;
-            output.artifact(&destination, "gguf")
+            let artifact = output.artifact(&destination, "gguf");
+            pending = Some((path.clone(), destination));
+            artifact
         } else {
             report_artifact(cwd, progress, &report, &job.kind)?
         }
@@ -306,6 +308,10 @@ pub(super) fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         report_artifact(cwd, progress, &report, &job.kind)?
     };
     ids.iter().try_for_each(integrity::Identity::check)?;
+    if let Some((path, destination)) = pending {
+        // Last, so that a failed job leaves no output.
+        finalise::publish(&path, &destination)?;
+    }
     Ok(
         json!({"kind":job.kind,"host":source.host,"output_format":"gguf","source_sha256":source_sha,
         "source_digest_scope":"role-qualified physical source bundles",

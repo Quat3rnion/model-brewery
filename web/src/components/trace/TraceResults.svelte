@@ -11,7 +11,12 @@
     fmt,
     lensGrid,
     normMatrix,
+    parseFeatureRows,
+    parseLogitRows,
+    parseTraceSummary,
+    parseTraceTensor,
     routingRole,
+    type FeatureRow,
     type Matrix,
     type TopLogit,
     type TraceSummary,
@@ -21,11 +26,16 @@
   import MatrixHeat from './MatrixHeat.svelte';
   import RoutingAtlas from './RoutingAtlas.svelte';
 
-  let { jobId, result, hasSae = false }: { jobId: string; result: unknown; hasSae?: boolean } = $props();
+  let props: { jobId: string; result: unknown; hasSae?: boolean; prompts?: string[]; modelName?: string } = $props();
+  // Derived: the parent reads these from job objects that polls replace. The
+  // effects below must run only when the values change.
+  const jobId = $derived(props.jobId);
+  const result = $derived(props.result);
+  const hasSae = $derived(props.hasSae ?? false);
 
   const promptCount = $derived(Math.max(1, (obj(result)?.prompts as unknown[] | undefined)?.length ?? 1));
   let prompt = $state(0);
-  let summary = $state<TraceSummary | null>(null);
+  let summary = $state.raw<TraceSummary | null>(null);
   let summaryError = $state<string | null>(null);
 
   $effect(() => {
@@ -36,7 +46,7 @@
     const ac = new AbortController();
     api
       .trace(id, { prompt: p }, '', ac.signal)
-      .then((s) => (summary = s as TraceSummary))
+      .then((s) => (summary = parseTraceSummary(s)))
       .catch((e) => {
         if (!ac.signal.aborted) summaryError = errorText(e);
       });
@@ -48,7 +58,6 @@
   const plainRoles = $derived((summary?.spec.roles ?? []).filter((r) => r !== 'kq_soft_max' && !routingRole(r)) as TraceRole[]);
   const hasAttention = $derived(summary?.spec.roles.includes('kq_soft_max') ?? false);
 
-  type FeatureRow = { position: number; top: { feature: number; activation: number }[] };
   let featurePosition = $state<number | undefined>(undefined);
   let featureRow = $state<FeatureRow | undefined>(undefined);
   let featureError = $state<string | null>(null);
@@ -67,7 +76,7 @@
     featureBusy = true;
     api.trace(id, { prompt: s.prompt, start: position, end: position + 1 }, 'features', ac.signal)
       .then((data) => {
-        if (!ac.signal.aborted) featureRow = (data as { rows: FeatureRow[] }).rows[0];
+        if (!ac.signal.aborted) featureRow = parseFeatureRows(data)[0];
       })
       .catch((e) => {
         if (!ac.signal.aborted) featureError = errorText(e);
@@ -83,7 +92,7 @@
   $effect(() => {
     if (plainRoles.length && (!role || !plainRoles.includes(role))) role = plainRoles[0];
   });
-  let norms = $state<Matrix | null>(null);
+  let norms = $state.raw<Matrix | null>(null);
   let normsBusy = $state(false);
   let normsError = $state<string | null>(null);
   let normCell = $state<{ r: number; c: number; row: number; col: number; value: number | null } | null>(null);
@@ -93,7 +102,7 @@
     // At most four requests at a time: each one reads files on the worker.
     for (let i = 0; i < layers.length; i += 4) {
       const part = await Promise.all(
-        layers.slice(i, i + 4).map(async (layer) => ({ ...((await api.trace(jobId, { prompt, layer, role: r }, 'tensor', signal)) as TraceTensor), layer })),
+        layers.slice(i, i + 4).map(async (layer) => ({ ...parseTraceTensor(await api.trace(jobId, { prompt, layer, role: r }, 'tensor', signal)), layer })),
       );
       out.push(...part);
     }
@@ -122,7 +131,7 @@
 
   // ---- Logit lens and model logits ----
   let lens = $state<ReturnType<typeof lensGrid> | null>(null);
-  let logits = $state<{ position: number; top: TopLogit[] }[] | null>(null);
+  let logits = $state.raw<{ position: number; top: TopLogit[] }[] | null>(null);
   let logitError = $state<string | null>(null);
   let lensPick = $state<{ layer: number; position: number } | null>(null);
   $effect(() => {
@@ -139,8 +148,8 @@
       s.model_logits_count ? api.trace(jobId, q, 'model-logits', ac.signal) : Promise.resolve({ rows: [] }),
     ])
       .then(([l, m]) => {
-        lens = lensGrid(((obj(l)?.rows as unknown[]) ?? []) as { layer: number; position: number; top: TopLogit[] }[]);
-        logits = ((obj(m)?.rows as unknown[]) ?? []) as { position: number; top: TopLogit[] }[];
+        lens = lensGrid(parseLogitRows<{ layer: number; position: number; top: TopLogit[] }>(l, true));
+        logits = parseLogitRows(m, false);
       })
       .catch((e) => {
         if (!ac.signal.aborted) logitError = errorText(e);
@@ -152,7 +161,7 @@
   // ---- Attention ----
   let attnLayer = $state<number | null>(null);
   let head = $state(0);
-  let attn = $state<TraceTensor | null>(null);
+  let attn = $state.raw<TraceTensor | null>(null);
   let attnError = $state<string | null>(null);
   $effect(() => {
     if (summary && hasAttention && (attnLayer === null || !summary.spec.layers.includes(attnLayer))) attnLayer = summary.spec.layers[0] ?? null;
@@ -166,7 +175,7 @@
     const ac = new AbortController();
     api
       .trace(jobId, { prompt: s.prompt, layer, role: 'kq_soft_max' }, 'tensor', ac.signal)
-      .then((t) => (attn = t as TraceTensor))
+      .then((t) => (attn = parseTraceTensor(t)))
       .catch((e) => {
         if (!ac.signal.aborted) attnError = errorText(e);
       });
@@ -186,13 +195,21 @@
     </div>
   {/if}
 
+  {#if props.prompts?.[prompt] !== undefined}
+    <div class="field">
+      <span id="{uid}-text-h">{promptCount > 1 ? `Text of prompt ${prompt + 1}` : 'Prompt text'}</span>
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard users must be able to scroll a long prompt.) -->
+      <pre class="block prompt" tabindex="0" role="region" aria-labelledby="{uid}-text-h">{props.prompts[prompt]}</pre>
+    </div>
+  {/if}
+
   {#if summaryError}
     <p class="note bad" role="alert">{summaryError}</p>
   {:else if !summary}
     <p class="muted small" aria-live="polite">Loading trace summary…</p>
   {:else}
     <dl class="facts small">
-      <div><dt>Model</dt><dd class="mono break">{summary.model_id}</dd></div>
+      <div><dt>Model</dt><dd class="break">{#if props.modelName}{props.modelName}{' '}{/if}<span class="mono" class:muted={!!props.modelName}>{summary.model_id}</span></dd></div>
       <div><dt>Model SHA-256</dt><dd class="mono" title={summary.model_sha256}>{shortHash(summary.model_sha256)}</dd></div>
       {#if summary.runtime === 'hgn_cpu'}
         <div><dt>HGN CPU</dt><dd class="mono" title={summary.runtime_sha256}>{shortHash(summary.runtime_sha256 ?? '')}</dd></div>
@@ -363,6 +380,9 @@
 </div>
 
 <style>
+  .prompt {
+    max-height: 8em;
+  }
   .facts {
     display: flex;
     flex-wrap: wrap;

@@ -1,12 +1,32 @@
 use super::*;
 use std::{
     io::Read,
-    os::fd::{AsRawFd, FromRawFd},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::process::CommandExt,
+    },
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
 
-pub fn detach(config: &Path, path: &Path, id: &str) -> Result<()> {
+const LOCK_FD: &str = "BREWERY_SUPERVISOR_LOCK_FD";
+/// A descendant can still be exiting when the engine has already ended.
+const EXIT_GRACE: Duration = Duration::from_secs(5);
+/// Consecutive unreadable state polls (100 ms each) before the engine stops.
+const STATE_READ_FAILURES: u32 = 50;
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn request_stop(_: libc::c_int) {
+    STOP.store(true, Ordering::Relaxed);
+}
+
+pub fn stop_requested() -> bool {
+    STOP.load(Ordering::Relaxed)
+}
+
+pub fn detach(config: &Path, path: &Path, id: &str, claim: &File) -> Result<()> {
     let stderr = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -17,9 +37,11 @@ pub fn detach(config: &Path, path: &Path, id: &str) -> Result<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr);
+    let lock = claim.as_raw_fd();
+    c.env(LOCK_FD, lock.to_string());
     unsafe {
-        c.pre_exec(|| {
-            if libc::setsid() < 0 {
+        c.pre_exec(move || {
+            if libc::setsid() < 0 || libc::fcntl(lock, libc::F_SETFD, 0) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
             libc::signal(libc::SIGHUP, libc::SIG_IGN);
@@ -36,59 +58,61 @@ pub fn supervise(w: &Worker, id: &str) -> Result<()> {
         unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } == 0,
         "could not become child subreaper"
     );
+    ensure!(
+        Path::new("/proc/thread-self/children").exists(),
+        "the worker kernel must list child processes (CONFIG_PROC_CHILDREN)"
+    );
+    let handler = request_stop as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    unsafe {
+        libc::signal(libc::SIGTERM, handler);
+        libc::signal(libc::SIGINT, handler);
+    }
+    // Hold the supervisor lock until this process ends, but never give it to
+    // an engine.
+    let _claim = match env::var(LOCK_FD) {
+        Ok(fd) => {
+            let fd: i32 = fd.parse().context("invalid supervisor lock")?;
+            ensure!(
+                unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == 0,
+                "invalid supervisor lock"
+            );
+            // SAFETY: the supervisor has one thread here.
+            unsafe { env::remove_var(LOCK_FD) };
+            None
+        }
+        Err(_) => match w.claim_supervisor(id)? {
+            Some(claim) => Some(claim),
+            None => return Ok(()),
+        },
+    };
     let base = w.directory(id)?;
-    let job = {
-        let _guard = w.state_lock()?;
-        let mut r = w.require(id)?;
-        if r.reply.state != "queued" {
-            return Ok(());
-        }
-        ensure!(r.action == "start", "invalid detached action");
-        let mut job = r.job.clone().context("job disappeared")?;
-        ensure!(
-            r.inputs.len() == job.inputs.len(),
-            "unresolved worker inputs"
-        );
-        if strata::job(&job.kind)
-            && (!w.cfg.strata_allowed(&r.action, &job)
-                || !w.supports_resources(&r.action, &job)
-                || !r.inputs.values().all(|input| w.cfg.strata_source_allowed(input)))
-        {
-            r.reply = Reply::error("Source input unavailable: the STRATA source root or worker policy changed");
-            return w.put(id, &r);
-        }
-        if !w.conversion_slot(&job)? {
-            return Ok(());
-        }
-        if w.resource_enabled() && resources::engine_job(&job.kind) {
-            let bounds = w.cfg.resource_bounds.unwrap_or_default();
-            let ram = job
-                .resources
-                .min_free_ram_bytes
-                .unwrap_or(0)
-                .max(bounds.min_free_ram_bytes.map_or(0, |b| b.min));
-            // Preserve legacy launch behavior unless a reserve policy applies.
-            let disk = if job.resources.disk_reserve_bytes.is_some()
-                || bounds.disk_reserve_bytes.is_some()
-            {
-                w.resource_floor(&r)
-            } else {
-                0
-            };
-            if let Err(error) =
-                resources::ram_check(ram).and_then(|_| resources::disk_check(&w.cfg.root, disk))
-            {
-                r.reply = Reply::error(error);
-                return w.put(id, &r);
+    let configured;
+    let record = w.record(id)?;
+    let job = record.as_ref().and_then(|r| r.job.as_ref());
+    let (w, ready) = match record.as_ref().and_then(|r| r.snapshot.as_ref()) {
+        Some(snapshot) => match w.configured(&snapshot.settings, job) {
+            Ok(worker) => {
+                configured = worker;
+                (&configured, Ok(()))
             }
+            // Never run a configured job without its settings.
+            Err(error) => (w, Err(error)),
+        },
+        None => (w, Ok(())),
+    };
+    let job = match ready.and_then(|()| begin(w, id)) {
+        Ok(Some(job)) => job,
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            // A job left queued here would be launched again without end.
+            let _guard = w.state_lock()?;
+            let mut r = w.require(id)?;
+            if r.reply.state == "queued" {
+                r.reply = Reply::error(public_error(&error));
+                w.put(id, &r)?;
+            }
+            return Err(error);
         }
-        job.inputs = r.inputs.values().cloned().collect();
-        r.boot = Some(boot_id()?);
-        r.started = Some(report::now());
-        r.started_ms = Some(progress::now_ms());
-        r.reply = Reply::new("running", "executing on worker");
-        w.put(id, &r)?;
-        job
     };
     let download = job.kind == "hf_download";
     let hy4_encode = w.cfg.hy4_plan.as_ref().is_some_and(|p| p.encode.is_some());
@@ -101,7 +125,16 @@ pub fn supervise(w: &Worker, id: &str) -> Result<()> {
     };
     let mut created_work = false;
     let result = match &held {
-        Ok(_) => execute(w, id, &base, &job, &mut created_work),
+        // All waits are over: this is what starts now.
+        Ok(_) => recheck(w, record.as_ref()).and_then(|fresh| {
+            execute(
+                fresh.as_ref().unwrap_or(w),
+                id,
+                &base,
+                &job,
+                &mut created_work,
+            )
+        }),
         Err(e) => Err(anyhow::anyhow!("{e}")),
     };
     let mut _trace_lock = None;
@@ -114,56 +147,6 @@ pub fn supervise(w: &Worker, id: &str) -> Result<()> {
     let _guard = w.state_lock()?;
     let mut r = w.require(id)?;
     // The state lock orders cancellation against the durable terminal reply.
-    // A failed create_dir never gives this run ownership of existing output.
-    if matches!(job.kind.as_str(), exl3_layer::JOB | qsa::JOB | hf_download::PUBLISH)
-        && created_work
-        && (r.cancel || result.is_err())
-        && let Err(error) =
-            fs::remove_dir_all(base.join("work")).and_then(|()| File::open(&base)?.sync_all())
-    {
-        eprintln!("{} work directory cleanup failed: {error}", job.kind);
-        r.reply = Reply::error(match job.kind.as_str() {
-            qsa::JOB => "QSA work directory cleanup failed",
-            hf_download::PUBLISH => "Hugging Face publication staging cleanup failed",
-            _ => "EXL3 work directory cleanup failed",
-        });
-        return w.put(id, &r);
-    }
-    if hy4_encode && held.is_ok() && (r.cancel || result.is_err()) {
-        for name in [hy4::FILE, hy4::RECEIPT, ".gate.partial"] {
-            if let Err(e) = fs::remove_file(base.join("work").join(name))
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                eprintln!("Hy4 scratch cleanup failed: {e}");
-            }
-        }
-    }
-    if (r.cancel || result.is_err())
-        && weight_source::job(&job.kind)
-        && job
-            .inputs
-            .first()
-            .is_some_and(|i| weight_source::supports(&i.kind))
-    {
-        let work = base.join("work");
-        // The engine may have been killed before its scratch guard ran.
-        if let Ok(entries) = fs::read_dir(&work) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                if name
-                    .to_str()
-                    .is_some_and(|s| s.starts_with(".weight-safetensors-") || s == "edited.hf")
-                {
-                    let _ = fs::remove_dir_all(entry.path());
-                } else if matches!(
-                    name.to_str(),
-                    Some("edited.safetensors" | "weight-proposal.json")
-                ) {
-                    let _ = fs::remove_file(entry.path());
-                }
-            }
-        }
-    }
     let result = result.and_then(|value| {
         if !r.cancel {
             if download {
@@ -175,25 +158,32 @@ pub fn supervise(w: &Worker, id: &str) -> Result<()> {
         }
         Ok(value)
     });
+    if heretic::job(&job.kind)
+        && (r.cancel || result.is_err())
+        && let Some(runtime) = w.cfg.engine_env.get(heretic::RUNTIME)
+        && let Err(error) = heretic::discard_run(&base.join("work"), Path::new(runtime))
+    {
+        eprintln!("Heretic run directory cleanup failed: {error}");
+    }
     let private_work = if job.kind == weight_source::scratch::indexed::JOB {
         w.indexed_work(id)?
     } else {
         base.join("work")
     };
-    if (matches!(
-        job.kind.as_str(),
-        trace::JOB | behavior_direction::JOB | qwen4_direction::SCREEN | sensitivity::JOB | circuit::JOB | damage::JOB
-    ) || matches!(job.kind.as_str(), gguf_quality::STAGE | gguf_quality::JOB)
-        || runtime_eval::requested(&job.kind, &job.options)
-        || scratch_eval::private_output(&job.kind)
-        || job.kind == weight_source::scratch::indexed::JOB)
-        && created_work
+    // No work directory survives an unsuccessful job; logs and receipts stay.
+    // A failed create_dir never gives this run ownership of existing output.
+    if created_work
         && (r.cancel || result.is_err())
         && let Err(error) = fs::remove_dir_all(&private_work)
             .and_then(|()| File::open(private_work.parent().unwrap())?.sync_all())
     {
-        eprintln!("Private work directory cleanup failed: {error}");
-        r.reply = Reply::error("Private work directory cleanup failed");
+        eprintln!("{} work directory cleanup failed: {error}", job.kind);
+        r.reply = Reply::error(match job.kind.as_str() {
+            qsa::JOB => "QSA work directory cleanup failed",
+            hf_download::PUBLISH => "Hugging Face publication staging cleanup failed",
+            exl3_layer::JOB => "EXL3 work directory cleanup failed",
+            _ => "Private work directory cleanup failed",
+        });
         return w.put(id, &r);
     }
     r.reply = if r.cancel {
@@ -201,10 +191,133 @@ pub fn supervise(w: &Worker, id: &str) -> Result<()> {
     } else {
         match result {
             Ok(value) => Reply::success(value),
-            Err(e) => Reply::error(e.to_string()),
+            Err(e) => {
+                let mut reply = Reply::error(e.to_string());
+                if reply.error_code.is_none() && w.applied.as_ref().is_some_and(|a| a.unavailable())
+                {
+                    reply.error_code = Some("setting_unavailable".into());
+                }
+                reply
+            }
         }
     };
     w.put(id, &r)
+}
+
+/// Check the chosen tools again. A job can wait a long time for its slot, and
+/// a tool that changed since the job was prepared must not run.
+fn recheck(w: &Worker, record: Option<&Record>) -> Result<Option<Worker>> {
+    let Some(record) = record else {
+        return Ok(None);
+    };
+    let Some(prepared) = &record.snapshot else {
+        return Ok(None);
+    };
+    let Some(tools) = &prepared.settings.overrides.tools else {
+        return Ok(None);
+    };
+    let fresh = w.configured(&prepared.settings, record.job.as_ref())?;
+    let now = &fresh
+        .applied
+        .as_ref()
+        .context("job settings are missing")?
+        .snapshot
+        .effective
+        .tools;
+    for id in tools.keys() {
+        let was = prepared.effective.tools.get(id).filter(|state| state.ok);
+        ensure!(
+            was.is_none_or(|was| now.get(id).is_some_and(|now| now.ok
+                && now.sha256 == was.sha256
+                && now.resolved_path == was.resolved_path)),
+            "setting_unavailable: {} changed after the job was prepared",
+            worker_settings::tool_name(*id)
+        );
+    }
+    Ok(Some(fresh))
+}
+
+/// Mark the job as running. Waits for a conversion slot; returns nothing when
+/// the job is no longer queued.
+fn begin(w: &Worker, id: &str) -> Result<Option<Job>> {
+    loop {
+        {
+            let _guard = w.state_lock()?;
+            let mut r = w.require(id)?;
+            if r.reply.state != "queued" {
+                return Ok(None);
+            }
+            ensure!(!stop_requested(), "worker supervisor was asked to stop");
+            ensure!(r.action == "start", "invalid detached action");
+            let mut job = r.job.clone().context("job disappeared")?;
+            ensure!(
+                r.inputs.len() == job.inputs.len(),
+                "unresolved worker inputs"
+            );
+            if strata::job(&job.kind)
+                && (!w.cfg.strata_allowed(&r.action, &job)
+                    || !w.supports_resources(&r.action, &job)
+                    || !r
+                        .inputs
+                        .values()
+                        .all(|input| w.cfg.strata_source_allowed(input)))
+            {
+                r.reply = Reply::error(
+                    "Source input unavailable: the STRATA source root or worker policy changed",
+                );
+                w.put(id, &r)?;
+                return Ok(None);
+            }
+            r.supervised = true;
+            if w.conversion_slot(&job)? {
+                if (w.resource_enabled() || w.applied.is_some()) && resources::engine_job(&job.kind)
+                {
+                    let bounds = w.cfg.resource_bounds.unwrap_or_default();
+                    let ram = job
+                        .resources
+                        .min_free_ram_bytes
+                        .unwrap_or(0)
+                        .max(bounds.min_free_ram_bytes.map_or(0, |b| b.min))
+                        .max(w.setting("min_free_ram_bytes").unwrap_or(0));
+                    // Preserve legacy launch behavior unless a reserve policy applies.
+                    let disk = if job.resources.disk_reserve_bytes.is_some()
+                        || bounds.disk_reserve_bytes.is_some()
+                        || w.setting("disk_reserve_bytes").is_some()
+                    {
+                        w.resource_floor(&r)
+                    } else {
+                        0
+                    };
+                    if let Err(error) = resources::ram_check(ram)
+                        .and_then(|_| resources::disk_check(&w.cfg.root, disk))
+                    {
+                        r.reply = Reply::error(error);
+                        w.put(id, &r)?;
+                        return Ok(None);
+                    }
+                    let used: BTreeSet<u64> = w
+                        .active_records()?
+                        .into_iter()
+                        .filter(|other| other.reply.state == "running")
+                        .filter_map(|other| other.cpu_slot)
+                        .collect();
+                    r.cpu_slot = (0..).find(|slot| !used.contains(slot));
+                }
+                job.inputs = r.inputs.values().cloned().collect();
+                r.boot = Some(boot_id()?);
+                r.started = Some(report::now());
+                r.started_ms = Some(progress::now_ms());
+                r.reply = Reply::new("running", "executing on worker");
+                w.put(id, &r)?;
+                return Ok(Some(job));
+            }
+            if r.reply.progress != WAITING_FOR_SLOT {
+                r.reply.progress = WAITING_FOR_SLOT.into();
+                w.put(id, &r)?;
+            }
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
 }
 
 fn publish_trace(w: &Worker, id: &str, base: &Path, retain: usize) -> Result<()> {
@@ -280,6 +393,7 @@ fn download_lock(w: &Worker, id: &str) -> Result<File> {
         .open(w.cfg.root.join("hf-download.lock"))?;
     loop {
         ensure!(!w.require(id)?.cancel, "cancel requested");
+        ensure!(!stop_requested(), "worker supervisor was asked to stop");
         match fs2::FileExt::try_lock_exclusive(&lock) {
             Ok(()) => return Ok(lock),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -310,8 +424,78 @@ fn publish_download(w: &Worker, base: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Read the source in this process. No engine and no GPU are involved.
+fn prepare_weights(w: &Worker, id: &str, job: &Job) -> Result<Value> {
+    let input = job.inputs.first().context("missing preparation source")?;
+    let (expected, _guard) = w.prepare_source(job, input)?;
+    let configured = w
+        .cfg
+        .engine_env
+        .get("BREWERY_CPU_THREADS")
+        .cloned()
+        .or_else(|| env::var("BREWERY_CPU_THREADS").ok());
+    let mut threads = configured.map_or(Ok(4), |v| v.parse::<u64>())?;
+    if let Some(requested) = job.resources.cpu_threads {
+        threads = threads.min(requested);
+    }
+    let available = thread::available_parallelism().map_or(1, usize::from);
+    let threads = (threads.clamp(1, 64) as usize).min(available);
+    resources::disk_check(
+        &w.cfg.root,
+        w.disk_floor(job.resources.disk_reserve_bytes)
+            .saturating_add(weight_source::CHUNK_INDEX_LIMIT),
+    )?;
+    let started = Instant::now();
+    let deadline = Duration::from_secs(w.cfg.engine_deadline_secs);
+    let mut emit = w.progress_callback(id)?;
+    let mut report = progress::Reporter::new(
+        &mut emit as &mut dyn FnMut(&ProgressDetail) -> Result<()>,
+        None,
+    );
+    report.reset("hash_input", ProgressUnit::Bytes, None);
+    let base = w.directory(id)?;
+    weight_source::prepare::prepare(
+        &weight_source::prepare::Options {
+            root: &w.cfg.root,
+            source: &input.path,
+            kind: &input.kind,
+            expected: expected.as_deref(),
+            threads,
+            stall: Duration::from_secs(w.cfg.engine_stall_secs),
+        },
+        &mut |now| {
+            ensure!(!base.join("cancelled").exists(), "cancel requested");
+            ensure!(!stop_requested(), "worker supervisor was asked to stop");
+            ensure!(
+                started.elapsed() < deadline,
+                "Preparation exceeded the worker deadline of {} s (engine_deadline_secs)",
+                deadline.as_secs()
+            );
+            report.detail.total = Some(now.total);
+            report.detail.completed = now.bytes.min(now.total);
+            report.detail.files_completed = Some(now.files);
+            report.detail.files_total = Some(now.files_total);
+            report.tick(false)
+        },
+    )
+}
+
 fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool) -> Result<Value> {
     use weight_source::scratch::indexed;
+    if job.kind == weight_source::PREPARE {
+        return prepare_weights(w, id, job);
+    }
+    // The source can change between resolution and this process.
+    if let Some(proof) = w
+        .applied
+        .as_ref()
+        .and_then(|a| a.snapshot.settings.proof.as_ref())
+        && weight_source::job(&job.kind)
+        && let Some(input) = job.inputs.first()
+        && weight_source::supports(&input.kind)
+    {
+        weight_source::prepare::check(&w.cfg.root, proof, &input.path, &input.kind)?;
+    }
     if job.kind == indexed::JOB {
         let req: indexed::Request = serde_json::from_value(job.options.clone())?;
         let (source, previous) = w.indexed_parent(&job.inputs[0], &req)?;
@@ -342,13 +526,24 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         File::open(work.parent().unwrap())?.sync_all()?;
         return Ok(json!({"kind":indexed::JOB,"report":report}));
     }
-    let hf_source = matches!(job.kind.as_str(), hf_download::DOWNLOAD | hf_download::REGISTER);
+    let hf_source = matches!(
+        job.kind.as_str(),
+        hf_download::DOWNLOAD | hf_download::REGISTER
+    );
     let download = w.cfg.hf_download.as_ref().filter(|_| hf_source);
-    let publish = w.cfg.hf_publish.as_ref().filter(|_| job.kind == hf_download::PUBLISH);
+    let publish = w
+        .cfg
+        .hf_publish
+        .as_ref()
+        .filter(|_| job.kind == hf_download::PUBLISH);
     ensure!(
         hf_source == download.is_some()
             && (job.kind == hf_download::PUBLISH) == publish.is_some()
-            && (download.is_some() || w.cfg.hf_download.as_ref().is_none_or(|cfg| cfg.allow_other_jobs)),
+            && (download.is_some()
+                || w.cfg
+                    .hf_download
+                    .as_ref()
+                    .is_none_or(|cfg| cfg.allow_other_jobs)),
         "Worker is not configured for this operation"
     );
     let scratch_job =
@@ -532,7 +727,10 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         None
     };
     let hgn_direction = job.kind == behavior_direction::JOB && trace::is_hgn(&job.inputs[0].kind);
-    let qwen4_direction = job.inputs.first().is_some_and(|i| qwen4_direction::job(&job.kind, &i.kind));
+    let qwen4_direction = job
+        .inputs
+        .first()
+        .is_some_and(|i| qwen4_direction::job(&job.kind, &i.kind));
     if job.kind == behavior_direction::JOB && !qwen4_direction {
         resources::disk_check(
             &w.cfg.root,
@@ -615,7 +813,11 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         ensure!(!r.cancel, "cancel requested");
     }
     let mut command = if job.kind == qsa::JOB {
-        let qsa = w.cfg.qsa_training.as_ref().context("QSA runtime is not configured")?;
+        let qsa = w
+            .cfg
+            .qsa_training
+            .as_ref()
+            .context("QSA runtime is not configured")?;
         let mut command = qsa.command(
             &format!("brewery-qsa-{}-{id}", std::process::id()),
             "QSA indexer training",
@@ -713,7 +915,10 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
                 gpu_edit
                     || (!matches!(
                         job.kind.as_str(),
-                        trace::JOB | behavior_direction::JOB | ablation_search::hgn::JOB | qwen4_direction::SCREEN
+                        trace::JOB
+                            | behavior_direction::JOB
+                            | ablation_search::hgn::JOB
+                            | qwen4_direction::SCREEN
                     ) && !scratch_job),
                 |b| b.is_gpu(),
             )
@@ -737,7 +942,10 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
             || gradient_backend.is_some()
             || matches!(
                 job.kind.as_str(),
-                trace::JOB | behavior_direction::JOB | ablation_search::hgn::JOB | qwen4_direction::SCREEN
+                trace::JOB
+                    | behavior_direction::JOB
+                    | ablation_search::hgn::JOB
+                    | qwen4_direction::SCREEN
             ))
     {
         let trace_keys = if job.kind == trace::JOB {
@@ -750,7 +958,10 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
             [trace::EXECUTABLE, trace::LIB_DIR]
         };
         let keys: &[&str] = match job.kind.as_str() {
-            _ if qwen4_direction => &[qwen4_direction::RUNTIME_ENV, scratch_eval::registered::CACHE],
+            _ if qwen4_direction => &[
+                qwen4_direction::RUNTIME_ENV,
+                scratch_eval::registered::CACHE,
+            ],
             scratch_eval::GGUF => &[
                 "BREWERY_GGUF_SAFETENSORS",
                 "BREWERY_GGUF_QUANTIZER",
@@ -841,22 +1052,26 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
             command.env("PATH", "/usr/bin:/bin");
         }
     } else {
-        command
-            .env_remove(scratch_eval::registered::CACHE)
-            .envs(w.cfg.engine_env.iter().filter(|(key, _)| {
-                key.as_str() != scratch_eval::registered::CACHE
-            }));
+        command.env_remove(scratch_eval::registered::CACHE).envs(
+            w.cfg
+                .engine_env
+                .iter()
+                .filter(|(key, _)| key.as_str() != scratch_eval::registered::CACHE),
+        );
     }
     command
         .current_dir(&work)
         .stdin(File::open(jobfile)?)
-        .stdout(File::create(&output)?)
-        .stderr(File::create(stderr)?);
+        .stdout(File::create(&output)?);
+    // Append mode lets the supervisor cut a log that grows past its cap.
+    File::create(&stderr)?;
+    command.stderr(fs::OpenOptions::new().append(true).open(&stderr)?);
     // The worker's state and the source checkpoint can be on different
     // filesystems. Hold the private staging directory until the engine and
     // all of its descendants exit, even when the job is cancelled.
-    let _qwen4_stage = if qwen4_direction {
-        w.cfg.engine_env.get(qwen4_direction::STAGING_ROOT_ENV).map(Path::new)
+    let _qwen4_stage =
+        if qwen4_direction {
+            w.cfg.engine_env.get(qwen4_direction::STAGING_ROOT_ENV).map(Path::new)
             .or(w.cfg.indexed_scratch_root.as_deref())
             .map(|root| {
                 let md = fs::symlink_metadata(root)?;
@@ -873,11 +1088,15 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
                 command.env(qwen4_direction::STAGE_ENV, stage.path());
                 Ok::<_, anyhow::Error>(stage)
             }).transpose()?
-    } else {
-        None
-    };
+        } else {
+            None
+        };
     if job.kind == qsa::JOB {
-        w.cfg.qsa_training.as_ref().expect("configured QSA runtime").configure(&mut command);
+        w.cfg
+            .qsa_training
+            .as_ref()
+            .expect("configured QSA runtime")
+            .configure(&mut command);
         resources::disk_check(
             &work,
             w.disk_floor(job.resources.disk_reserve_bytes)
@@ -887,10 +1106,12 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
     }
     if w.resource_enabled() && resources::engine_job(&job.kind) {
         let bounds = w.cfg.resource_bounds.unwrap_or_default();
+        let set = w.setting("cpu_threads");
         if let Some(requested) = job
             .resources
             .cpu_threads
             .or(bounds.cpu_threads.map(|range| range.max))
+            .or(set)
         {
             let configured = w
                 .cfg
@@ -903,14 +1124,22 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
                     } else {
                         env::var("BREWERY_CPU_THREADS").ok()
                     }
-                });
+                })
+                // The default of 4 does not limit a configured job.
+                .or_else(|| w.applied.as_ref().map(|_| requested.to_string()));
             let ceiling = bounds.cpu_threads.map_or(64, |range| range.max);
-            resources::cap_cpu(&mut command, requested.min(ceiling), configured.as_deref())?;
+            let slot = w.require(id)?.cpu_slot.unwrap_or(0);
+            resources::cap_cpu(
+                &mut command,
+                requested.min(ceiling),
+                configured.as_deref(),
+                slot,
+            )?;
         }
-        if matches!(
-            job.kind.as_str(),
-            gguf_quality::JOB | gguf_quality::STAGE
-        ) || runtime_eval::requested(&job.kind, &job.options) {
+        let reserve_set = w.setting("disk_reserve_bytes").is_some();
+        if matches!(job.kind.as_str(), gguf_quality::JOB | gguf_quality::STAGE)
+            || runtime_eval::requested(&job.kind, &job.options)
+        {
             command.env(
                 "BREWERY_CONVERTER_DISK_RESERVE_BYTES",
                 w.disk_floor(job.resources.disk_reserve_bytes).to_string(),
@@ -921,6 +1150,7 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         ) {
             let reserve = if bounds.disk_reserve_bytes.is_some()
                 || job.resources.disk_reserve_bytes.is_some()
+                || reserve_set
             {
                 Some(w.disk_floor(job.resources.disk_reserve_bytes))
             } else {
@@ -1040,6 +1270,8 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         }
     }
     // Redirected regular files avoid pipe backpressure and keep remote login FDs closed.
+    supervised::isolate(&mut command);
+    let wrapped = command.get_program() != w.cfg.engine.as_os_str();
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(e) => {
@@ -1049,14 +1281,38 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
             );
         }
     };
+    let group = child.id();
     let mut stopping = None;
     let mut child_status = None;
-    let mut monitor_error = None;
+    let mut exited = None;
+    let mut empty_snapshots = 0;
+    let mut read_failures = 0;
+    let mut monitor_error: Option<String> = None;
     let started = Instant::now();
+    let deadline = Duration::from_secs(w.cfg.engine_deadline_secs);
+    let stall = Duration::from_secs(w.cfg.engine_stall_secs);
+    let interval = (stall / 4).min(Duration::from_secs(1));
+    let mut next_sample = started + interval;
+    let mut activity = supervised::Activity::default();
+    let progress_file = work.join("progress.json");
     loop {
-        if qwen4_direction && started.elapsed() >= Duration::from_secs(6 * 3600) {
-            monitor_error = Some("Qwen4 direction exceeded its six-hour runtime limit");
-            stopping.get_or_insert(Instant::now());
+        let limit = if qwen4_direction && started.elapsed() >= Duration::from_secs(6 * 3600) {
+            Some("Qwen4 direction exceeded its six-hour runtime limit".to_owned())
+        } else if started.elapsed() >= deadline {
+            Some(format!(
+                "Engine exceeded the worker deadline of {} s (engine_deadline_secs)",
+                deadline.as_secs()
+            ))
+        } else if stop_requested() {
+            Some("Worker supervisor was asked to stop".to_owned())
+        } else {
+            None
+        };
+        if let Some(reason) = limit
+            && stopping.is_none()
+        {
+            monitor_error = Some(reason);
+            stopping = Some(Instant::now());
         }
         if child_status.is_none() {
             match child.try_wait() {
@@ -1064,36 +1320,80 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
                 Err(e) => {
                     eprintln!("Engine wait failed: {e}");
                     monitor_error = Some(
-                        "Worker could not read engine exit status; check private supervisor.log",
+                        "Worker could not read engine exit status; check private supervisor.log"
+                            .into(),
                     );
                     stopping.get_or_insert(Instant::now());
                 }
             }
         }
         if child_status.is_some() {
+            exited.get_or_insert(Instant::now());
             reap_adopted();
         }
+        // The marker file still works when the record cannot be read.
+        if base.join("cancelled").exists() {
+            stopping.get_or_insert(Instant::now());
+        }
         match w.require(id) {
-            Ok(r) if r.cancel => {
-                stopping.get_or_insert(Instant::now());
+            Ok(r) => {
+                read_failures = 0;
+                if r.cancel {
+                    stopping.get_or_insert(Instant::now());
+                }
             }
-            Ok(_) => {}
             Err(e) => {
-                eprintln!("Engine state monitor failed: {e:#}");
-                monitor_error =
-                    Some("Worker could not read job state; check private supervisor.log");
-                stopping.get_or_insert(Instant::now());
+                read_failures += 1;
+                if read_failures == STATE_READ_FAILURES {
+                    eprintln!("Engine state monitor failed: {e:#}");
+                    monitor_error = Some(
+                        "Worker could not read job state; check private supervisor.log".into(),
+                    );
+                    stopping.get_or_insert(Instant::now());
+                }
             }
         }
-        let descendants = descendants(std::process::id());
-        if child_status.is_some() && descendants.is_empty() {
-            break;
+        let descendants = supervised::descendants(std::process::id());
+        // The group check covers a member that a children snapshot misses.
+        let group_alive = child_status.is_some() && supervised::signal_group(group, 0);
+        if child_status.is_some() && descendants.is_empty() && !group_alive {
+            empty_snapshots += 1;
+            if empty_snapshots == 3 {
+                break;
+            }
+        } else {
+            empty_snapshots = 0;
+            if stopping.is_none() && exited.is_some_and(|at: Instant| at.elapsed() >= EXIT_GRACE) {
+                monitor_error = Some(
+                    "Engine exited with child processes still active; check private supervisor.log"
+                        .into(),
+                );
+                stopping = Some(Instant::now());
+            }
         }
-        if child_status.is_some() && stopping.is_none() {
-            monitor_error = Some(
-                "Engine exited with child processes still active; check private supervisor.log",
-            );
-            stopping = Some(Instant::now());
+        if Instant::now() >= next_sample {
+            next_sample = Instant::now() + interval;
+            if let Err(e) = supervised::trim_log(&stderr, w.cfg.engine_log_cap_bytes) {
+                eprintln!("Engine log could not be cut: {e:#}");
+            }
+            if stopping.is_none() && child_status.is_none() {
+                if fs::metadata(&output).is_ok_and(|m| m.len() > LIMIT) {
+                    monitor_error = Some("Engine output exceeded its limit".into());
+                    stopping = Some(Instant::now());
+                }
+                let idle = activity.idle(&descendants, &[&stderr, &output, &progress_file]);
+                // Waiting in an admission queue uses no CPU and is not a stall.
+                let state = report::live(base, &job.kind, wrapped, report::now());
+                if state.starts_with("Waiting") || state.starts_with("Starting admission") {
+                    activity.reset();
+                } else if idle >= stall {
+                    monitor_error = Some(format!(
+                        "Engine made no progress for {} s (engine_stall_secs)",
+                        stall.as_secs()
+                    ));
+                    stopping = Some(Instant::now());
+                }
+            }
         }
         if let Some(start) = stopping {
             let signal = if start.elapsed() < Duration::from_secs(2) {
@@ -1101,12 +1401,17 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
             } else {
                 libc::SIGKILL
             };
+            // Signal the group only while it still belongs to this engine.
+            if child_status.is_none() || group_alive {
+                supervised::signal_group(group, signal);
+            }
             for pid in descendants.into_iter().rev() {
                 signal_descendant(pid, signal);
             }
         }
         thread::sleep(Duration::from_millis(100));
     }
+    let _ = supervised::trim_log(&stderr, w.cfg.engine_log_cap_bytes);
     if let Some(e) = monitor_error {
         bail!("{e}");
     }
@@ -1177,8 +1482,14 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
     }
     if job.kind == qwen4_direction::SCREEN {
         let req = qwen4_direction::Screen::parse(&job.options)?;
-        ensure!(job.inputs[0].extra["sha256"] == req.model_sha256, "Qwen4 screen input hash mismatch");
-        req.verify(&value, job.inputs[0].extra["id"].as_str().unwrap_or_default())?;
+        ensure!(
+            job.inputs[0].extra["sha256"] == req.model_sha256,
+            "Qwen4 screen input hash mismatch"
+        );
+        req.verify(
+            &value,
+            job.inputs[0].extra["id"].as_str().unwrap_or_default(),
+        )?;
         return Ok(value);
     }
     if job.kind == ablation_search::SCREEN {
@@ -1431,10 +1742,16 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
     }
     if let Some(download) = download {
         let existing = job.kind == hf_download::REGISTER;
-        let spec = if existing { hf_download::Spec::registration(&job.options)? } else {
+        let spec = if existing {
+            hf_download::Spec::registration(&job.options)?
+        } else {
             hf_download::Spec::parse(&job.options)?
         };
-        let mut path = if existing { job.inputs[0].path.clone() } else { work.join("download") };
+        let mut path = if existing {
+            job.inputs[0].path.clone()
+        } else {
+            work.join("download")
+        };
         if let Some(filename) = &spec.filename {
             path.push(filename);
         }
@@ -1457,7 +1774,10 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         );
         hf_download::validate_files(&spec, &value)?;
         if existing {
-            ensure!(value["library_model_id"] == job.inputs[0].extra["id"], "snapshot receipt has the wrong Library ID");
+            ensure!(
+                value["library_model_id"] == job.inputs[0].extra["id"],
+                "snapshot receipt has the wrong Library ID"
+            );
             return Ok(value);
         }
         let data = download_stage(w).join("data");
@@ -1483,7 +1803,8 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
     if publish.is_some() {
         hf_download::verify_publication(
             &hf_download::PublishSpec::parse(&job.options)?,
-            &job.inputs[0].extra["id"], &value,
+            &job.inputs[0].extra["id"],
+            &value,
         )?;
         return Ok(value);
     }
@@ -1501,7 +1822,11 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         );
     }
     if job.kind == qsa::JOB {
-        qsa::check_receipt(&qsa::Spec::parse(&job.options)?, &job.inputs[0].host, &value)?;
+        qsa::check_receipt(
+            &qsa::Spec::parse(&job.options)?,
+            &job.inputs[0].host,
+            &value,
+        )?;
         qsa::check_teacher_digest(
             &job.inputs[0],
             value["teacher"]["sha256"]
@@ -1523,25 +1848,32 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
             &mut emit as &mut dyn FnMut(&ProgressDetail) -> Result<()>,
             None,
         );
-        ensure!(fs::read_dir(&output)?.count() == 2, "unexpected QSA outputs");
+        ensure!(
+            fs::read_dir(&output)?.count() == 2,
+            "unexpected QSA outputs"
+        );
         for (key, leaf) in [("artifact", qsa::FILE), ("metrics_file", qsa::METRICS)] {
             let path = output.join(leaf);
             let metadata = fs::symlink_metadata(&path)?;
             ensure!(
                 value[key]["path"].as_str().map(Path::new) == Some(&path)
-                    && metadata.is_file() && metadata.nlink() == 1
+                    && metadata.is_file()
+                    && metadata.nlink() == 1
                     && Some(metadata.len()) == value[key]["bytes"].as_u64(),
                 "invalid QSA output file"
             );
             verify_artifact(&work, &json!({"artifact":value[key]}), &mut reporter)?;
         }
         ensure!(
-            decode_limited::<Value>(File::open(output.join(qsa::METRICS))?, qsa::METRICS_LIMIT)? == value["metrics"],
+            decode_limited::<Value>(File::open(output.join(qsa::METRICS))?, qsa::METRICS_LIMIT)?
+                == value["metrics"],
             "QSA metrics file does not match the result"
         );
         qsa::check_indexer(
             &mut File::open(output.join(qsa::FILE))?,
-            value["metrics"]["source_config_sha256"].as_str().context("QSA config SHA-256 missing")?,
+            value["metrics"]["source_config_sha256"]
+                .as_str()
+                .context("QSA config SHA-256 missing")?,
         )?;
         return Ok(value);
     }
@@ -1654,34 +1986,6 @@ fn verify_artifact(work: &Path, result: &Value, reporter: &mut progress::Notify<
         );
     }
     Ok(())
-}
-
-fn children(pid: u32) -> Vec<u32> {
-    let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
-        return Vec::new();
-    };
-    let mut pids = Vec::new();
-    for task in tasks.flatten() {
-        let list = fs::read_to_string(task.path().join("children")).unwrap_or_default();
-        pids.extend(
-            list.split_ascii_whitespace()
-                .filter_map(|s| s.parse::<u32>().ok()),
-        );
-    }
-    pids
-}
-
-fn descendants(root: u32) -> Vec<u32> {
-    let mut seen = BTreeSet::new();
-    let mut remaining = children(root);
-    let mut ordered = Vec::new();
-    while let Some(pid) = remaining.pop() {
-        if seen.insert(pid) {
-            ordered.push(pid);
-            remaining.extend(children(pid));
-        }
-    }
-    ordered
 }
 
 fn ppid(pid: u32) -> Option<u32> {

@@ -16,6 +16,8 @@ from qualification.test_layer_recipe_hgn import (
     decode_trellis, indexed_digest, llama_fixture, read_hgn_v2, sha, snapshot, write_safetensors,
 )
 
+from acceptance_common import require
+
 
 def wait(url, body, expected, worker):
     try:
@@ -24,7 +26,7 @@ def wait(url, body, expected, worker):
         raise AssertionError((error.code, error.read().decode())) from error
     until = time.monotonic() + 90
     while flow["state"] == "running" and time.monotonic() < until:
-        assert "artifact_model_id" not in flow
+        require("artifact_model_id" not in flow)
         time.sleep(.15)
         flow, _ = request(url, "conversions/" + flow["id"])
     jobs = {stage: request(url, "jobs/" + ident)[0] for stage, ident in flow["job_ids"].items()}
@@ -44,7 +46,7 @@ def check_pins(bins, root, config, engine_job, mode):
         env.update(config["engine_env"], **{PIN: "0" * 64})
         proc = subprocess.run([bins / "brewery-engine"], input=json.dumps(engine_job), capture_output=True,
                               text=True, cwd=root / "worker", env=env, timeout=10)
-        assert proc.returncode != 0 and not proc.stdout and "source-pinned" in proc.stderr, proc
+        require(proc.returncode != 0 and not proc.stdout and "source-pinned" in proc.stderr, proc)
         return
     env.update(BREWERY_WORKER_CONFIG=str(root / "worker.json"))
     env[PIN] = "0" * 64
@@ -57,8 +59,8 @@ def check_pins(bins, root, config, engine_job, mode):
         proc = subprocess.run([bins / "brewery-worker", "rpc"], input=json.dumps(rpc), capture_output=True,
                               check=True, text=True, cwd=root, env=env, timeout=10)
         reply = json.loads(proc.stdout)["ok"]
-        assert reply["state"] != "queued", (variant, reply)
-        assert "source-pinned" in reply["error"], (variant, reply)
+        require(reply["state"] != "queued", (variant, reply))
+        require("source-pinned" in reply["error"], (variant, reply))
 
 
 def run(bins, helper, indexed, mode, weight_edit):
@@ -112,7 +114,7 @@ def run(bins, helper, indexed, mode, weight_edit):
             "config": str(root / "worker.json"), "capabilities": caps,
         }}})
         with controller(root, 0) as url:
-            assert request(url, "state")[0]["hosts"][0]["capabilities"]["hgn_layer_recipe"]
+            require(request(url, "state")[0]["hosts"][0]["capabilities"]["hgn_layer_recipe"])
             def register(kind, path):
                 return request(url, "models", {"kind": kind, "path": str(path), "host": "tiny"})[0]["id"]
 
@@ -126,11 +128,11 @@ def run(bins, helper, indexed, mode, weight_edit):
                 while job["state"] in ("queued", "running") and time.monotonic() < until:
                     time.sleep(.15)
                     job, _ = request(url, route)
-                assert job["state"] == "succeeded", job.get("error")
+                require(job["state"] == "succeeded", job.get("error"))
                 inventory = job["result"]["report"]
-                assert inventory["source_sha256"] == source_digest
-                assert inventory["next_offset"] is None
-                assert {t["name"] for t in inventory["tensors"]} == tensors.keys()
+                require(inventory["source_sha256"] == source_digest)
+                require(inventory["next_offset"] is None)
+                require({t["name"] for t in inventory["tensors"]} == tensors.keys())
                 recipe["source_sha256"] = inventory["source_sha256"]
             body = {"format": "hgn", "input_ids": ids, "options": {"layer_recipe": recipe}}
             # Direct jobs must not be able to select the managed adapter.
@@ -138,64 +140,64 @@ def run(bins, helper, indexed, mode, weight_edit):
                 request(url, "jobs", {"kind": "inspect", "host": "tiny", "input_ids": ids,
                                       "options": {"layer_recipe": recipe, "output_format": "hgn-layer-recipe"}})
             except HTTPError as error:
-                assert error.code == 400
+                require(error.code == 400)
             else:
                 raise AssertionError("direct jobs accepted managed HGN")
 
             bad = {**body, "options": {"layer_recipe": {**recipe, "source_sha256": "0" * 64}}}
             rejected, jobs = wait(url, bad, "failed", root / "worker")
-            assert set(jobs) == {"inspect"} and "artifact_model_id" not in rejected
-            assert len(request(url, "state")[0]["models"]) == len(ids)
+            require(set(jobs) == {"inspect"} and "artifact_model_id" not in rejected)
+            require(len(request(url, "state")[0]["models"]) == len(ids))
 
             def check(flow, jobs, expected):
-                assert set(jobs) == {"inspect", "plan", "convert", "verify"}
-                assert all(j["state"] == "succeeded" for j in jobs.values())
+                require(set(jobs) == {"inspect", "plan", "convert", "verify"})
+                require(all(j["state"] == "succeeded" for j in jobs.values()))
                 reports = {stage: job["result"] for stage, job in jobs.items()}
-                assert all(r["layer_plan_sha256"] == reports["inspect"]["layer_plan_sha256"]
+                require(all(r["layer_plan_sha256"] == reports["inspect"]["layer_plan_sha256"]
                            and r["layer_recipe_plan"]["recipe"] == expected
                            and r["runtime_load_verified"] is False
-                           and r["release_qualified"] is False for r in reports.values())
+                           and r["release_qualified"] is False for r in reports.values()))
                 verify = reports["verify"]
                 receipt = verify["layer_recipe_receipt"]
-                assert receipt["structural_reader_verified"] is True and receipt["runtime_load_verified"] is False
+                require(receipt["structural_reader_verified"] is True and receipt["runtime_load_verified"] is False)
                 models = request(url, "state")[0]["models"]
                 output = next(m for m in models if m["id"] == flow["artifact_model_id"])
-                assert output["kind"] == "hgn-archive" and output["host"] == "tiny"
+                require(output["kind"] == "hgn-archive" and output["host"] == "tiny")
                 path = Path(output["path"])
                 archive = snapshot(path)
-                assert indexed_digest(archive) == verify["inputs"][1]["sha256"]
+                require(indexed_digest(archive) == verify["inputs"][1]["sha256"])
                 raw = (path / "model.hgn").read_bytes()
-                assert sha(raw) == receipt["model"]["sha256"]
+                require(sha(raw) == receipt["model"]["sha256"])
                 published_bytes = sum(map(len, archive.values()))
                 asset_bytes = published_bytes - len(raw) - len(archive["layer-recipe.receipt.json"])
                 preflight = reports["plan"]["report"]["disk"]
                 encode = reports["convert"]["report"]["disk"]
                 verify_disk = verify["report"]["disk"]
-                assert preflight["phase"] == "preflight", preflight
-                assert preflight["retained_archive_bytes"] >= published_bytes
-                assert preflight["verify_copy_bytes"] == len(raw) + asset_bytes
-                assert preflight["payload_bytes"] == max(encode["payload_bytes"],
-                    preflight["retained_archive_bytes"] + preflight["verify_copy_bytes"])
-                assert encode["phase"] == "convert" and encode["source_stream_bytes"] > 0
-                assert encode["payload_bytes"] >= encode["source_stream_bytes"] + len(raw) + asset_bytes
-                assert verify_disk["phase"] == "verify" and verify_disk["retained_archive_bytes"] == published_bytes
-                assert verify_disk["payload_bytes"] == verify_disk["verify_copy_bytes"] == len(raw) + asset_bytes
-                assert verify_disk["payload_bytes"] < encode["payload_bytes"]
-                assert verify["file_verification"] == {"status": "passed", "scope": "structure_only",
-                    "archive_sha256": verify["inputs"][1]["sha256"], "model_sha256": sha(raw)}
+                require(preflight["phase"] == "preflight", preflight)
+                require(preflight["retained_archive_bytes"] >= published_bytes)
+                require(preflight["verify_copy_bytes"] == len(raw) + asset_bytes)
+                require(preflight["payload_bytes"] == max(encode["payload_bytes"],
+                    preflight["retained_archive_bytes"] + preflight["verify_copy_bytes"]))
+                require(encode["phase"] == "convert" and encode["source_stream_bytes"] > 0)
+                require(encode["payload_bytes"] >= encode["source_stream_bytes"] + len(raw) + asset_bytes)
+                require(verify_disk["phase"] == "verify" and verify_disk["retained_archive_bytes"] == published_bytes)
+                require(verify_disk["payload_bytes"] == verify_disk["verify_copy_bytes"] == len(raw) + asset_bytes)
+                require(verify_disk["payload_bytes"] < encode["payload_bytes"])
+                require(verify["file_verification"] == {"status": "passed", "scope": "structure_only",
+                    "archive_sha256": verify["inputs"][1]["sha256"], "model_sha256": sha(raw)})
                 table = read_hgn_v2(raw)
                 for layer, kind in expected["layers"].items():
                     bits = int(kind[-1])
                     name = f"model.layers.{layer}.self_attn.q_proj"
                     code, variant, shape, payload, _ = table[name + ".weight"]
-                    assert (code, variant, shape) == (16, 0x1200 + 2 * bits, [128, 128])
+                    require((code, variant, shape) == (16, 0x1200 + 2 * bits, [128, 128]))
                     su, sv = [struct.unpack("<128e", table[name + "." + tag][3]) for tag in ("suh", "svh")]
                     decoded = [v for row in decode_trellis(payload, 128, 128, bits, su, sv) for v in row]
                     source = tensors[name + ".weight"][2]
                     values = struct.unpack("<16384f", b"".join(b"\0\0" + source[i:i+2] for i in range(0, len(source), 2)))
                     nrmse = math.sqrt(sum((a-b)**2 for a,b in zip(decoded, values)) / sum(b*b for b in values))
-                    assert nrmse < .35, (layer, kind, nrmse)
-                assert weights.read_bytes() == original and snapshot(assets) == original_assets
+                    require(nrmse < .35, (layer, kind, nrmse))
+                require(weights.read_bytes() == original and snapshot(assets) == original_assets)
                 return {"workflow": flow["id"], "archive_sha256": verify["inputs"][1]["sha256"],
                         "plan_sha256": verify["layer_plan_sha256"], "jobs": flow["job_ids"]}
 
@@ -204,9 +206,9 @@ def run(bins, helper, indexed, mode, weight_edit):
             first_archive = snapshot(first_path)
             revised = {**recipe, "layers": {"0": "HT4", "1": "HT3"}}
             second = check(*wait(url, {**body, "options": {"layer_recipe": revised}}, "succeeded", root / "worker"), revised)
-            assert all(first[key] != second[key] for key in ("workflow", "archive_sha256", "plan_sha256"))
-            assert snapshot(first_path) == first_archive
-            assert len(request(url, "state")[0]["models"]) == len(ids) + 2
+            require(all(first[key] != second[key] for key in ("workflow", "archive_sha256", "plan_sha256")))
+            require(snapshot(first_path) == first_archive)
+            require(len(request(url, "state")[0]["models"]) == len(ids) + 2)
             print(json.dumps({"layout": "indexed" if indexed else "standalone",
                               "original_preserved": True, "first": first, "revised": second}), flush=True)
 
