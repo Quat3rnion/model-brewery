@@ -170,16 +170,16 @@ async fn discover_key(State(app): State<Shared>, payload: Payload) -> Result<Jso
     })))
 }
 
-fn conflict(message: &'static str) -> ApiError {
+pub(super) fn conflict(message: &'static str) -> ApiError {
     ApiError(StatusCode::CONFLICT, message.into())
 }
-fn unavailable() -> ApiError {
+pub(super) fn unavailable() -> ApiError {
     ApiError(
         StatusCode::SERVICE_UNAVAILABLE,
         "SSH provisioning helper unavailable".into(),
     )
 }
-fn refused() -> ApiError {
+pub(super) fn refused() -> ApiError {
     ApiError(
         StatusCode::BAD_GATEWAY,
         "SSH verification or provisioning failed".into(),
@@ -187,17 +187,22 @@ fn refused() -> ApiError {
 }
 
 impl Registry {
-    fn mutate(&self) -> Result<tokio::sync::SemaphorePermit<'_>> {
+    pub(super) fn mutate(&self) -> Result<tokio::sync::SemaphorePermit<'_>> {
         self.changes
             .try_acquire()
             .map_err(|_| conflict("another SSH definition change is in progress"))
     }
 
-    fn lock(&self) -> Result<MutexGuard<'_, RegistryState>> {
+    pub(super) fn lock(&self) -> Result<MutexGuard<'_, RegistryState>> {
         self.state.lock().map_err(ApiError::storage)
     }
 
-    fn row<'a>(&self, state: &'a RegistryState, id: &str, revision: u64) -> Result<&'a Row> {
+    pub(super) fn row<'a>(
+        &self,
+        state: &'a RegistryState,
+        id: &str,
+        revision: u64,
+    ) -> Result<&'a Row> {
         let row = state
             .rows
             .get(id)
@@ -210,7 +215,7 @@ impl Registry {
     }
 }
 
-fn busy(store: &Store, id: &str) -> Result<()> {
+pub(super) fn busy(store: &Store, id: &str) -> Result<()> {
     if store.ssh_host_in_use(id).map_err(ApiError::storage)? {
         return Err(conflict(
             "worker has queued or running jobs or active conversions",
@@ -219,7 +224,7 @@ fn busy(store: &Store, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn next_revision(revision: u64) -> Result<u64> {
+pub(super) fn next_revision(revision: u64) -> Result<u64> {
     revision
         .checked_add(1)
         .ok_or_else(|| conflict("SSH revision limit reached"))
@@ -278,6 +283,8 @@ async fn create(State(app): State<Shared>, payload: Payload) -> Result<(StatusCo
         checked_identity: None,
         revision: 1,
         provision: Provision::Defined,
+        previous: None,
+        bound: None,
     };
     let mut next = state.clone();
     next.rows.insert(id, row.clone());
@@ -324,6 +331,7 @@ async fn update(
         row.target = target;
         row.checked_identity = None;
         row.provision = Provision::Defined;
+        (row.previous, row.bound) = (None, None);
     }
     row.name = definition.name;
     row.revision = next_revision(revision)?;
@@ -420,7 +428,7 @@ async fn action(
     }
     let helper = ssh.helper.as_ref().ok_or_else(unavailable)?;
     let reply = helper
-        .call(&row, operation, confirmation.as_deref(), identity)
+        .call(&row, operation, confirmation.as_deref(), identity, None)
         .await
         .ok_or_else(refused)?;
     let key = reply

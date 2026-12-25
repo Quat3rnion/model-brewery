@@ -1,6 +1,9 @@
 mod api;
 pub(crate) mod identity;
 pub(crate) mod transport;
+mod update;
+#[cfg(test)]
+pub(crate) use update::tests as update_tests;
 
 use crate::{
     Error,
@@ -18,6 +21,8 @@ use std::{
     sync::Mutex,
 };
 use tokio::sync::Semaphore;
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use update::{UpdateReport, UpdateStatus, WORKER_BUSY, probe};
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -99,6 +104,13 @@ struct Row {
     checked_identity: Option<String>,
     revision: u64,
     provision: Provision,
+    /// The install that the last update or rollback replaced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous: Option<transport::Install>,
+    /// The first install. Saved evaluation profiles bind to it, so that an
+    /// update keeps them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bound: Option<transport::Install>,
 }
 
 pub(crate) const SAVED_LOGIN_PREFIX: &str = "saved-ssh:";
@@ -168,6 +180,8 @@ pub struct Registry {
     state: Mutex<State>,
     helper: Option<transport::Helper>,
     default_identity: Option<String>,
+    /// The manifest pin of the worker bundle that this release installs.
+    bundle: Option<String>,
     changes: Semaphore,
     discovery: Semaphore,
     #[cfg(test)]
@@ -211,6 +225,9 @@ impl Registry {
             helper,
             default_identity: identity::configured_default()
                 .filter(|path| identity::safe_path(path)),
+            bundle: std::env::var("BREWERY_PROVISION_MANIFEST_SHA256")
+                .ok()
+                .filter(|pin| brewery_worker::is_digest(pin)),
             changes: Semaphore::new(1),
             discovery: Semaphore::new(1),
             #[cfg(test)]
@@ -256,7 +273,7 @@ impl Registry {
                         "provisioned",
                         row.id,
                         row.target,
-                        install
+                        row.bound.as_ref().unwrap_or(install)
                     ])));
                 }
                 Ok(host)
@@ -535,6 +552,8 @@ mod tests {
                 identity_file: Some("/fixture-key".into()),
                 checked_identity: None,
                 revision: 1,
+                previous: None,
+                bound: None,
                 provision: Provision::Installed {
                     key: String::new(),
                     install: transport::Install {
