@@ -1,6 +1,6 @@
 // Worker settings of one lane: names, units, drafts and the state of a weight
 // preparation. The controller owns the values; this file only edits a draft.
-import type { JobErrorCode, WorkerEffectiveValue, WorkerLane, WorkerOverrides, WorkerToolChoice, WorkerToolState, WorkerWeightProof } from './contract.gen';
+import type { JobErrorCode, WorkerDraftCheck, WorkerEffectiveValue, WorkerLane, WorkerOverrides, WorkerToolChoice, WorkerToolState, WorkerWeightProof } from './contract.gen';
 import { isActive, isSafeSource, newestFirst, type Tone } from './format';
 import { obj } from './reports';
 import type { JobSummary, Model } from './types';
@@ -113,12 +113,8 @@ export function laneForSection(lanes: WorkerLane[], section: string, current: st
 }
 /** The last check covers the saved settings of this worker. */
 export const isCurrent = (lane: WorkerLane) => lane.status === 'verified' && lane.verified?.revision === lane.revision;
-/** The controller offers the field, but the worker did not list it in its last answer. */
-export function tooOld(lane: WorkerLane, name: string): boolean {
-  if (lane.status === 'unsupported') return true;
-  const supported = lane.verified?.effective.supported;
-  return !!supported && !supported.includes(name);
-}
+/** The worker takes no settings at all. The controller lists a single unsupported field as not editable. */
+export const tooOld = (lane: WorkerLane) => lane.status === 'unsupported';
 export function verifiedText(s: Setting, v: WorkerEffectiveValue | undefined, asked?: number | boolean): string {
   if (!v) return 'Not reported';
   const shown = showValue(s, v.value);
@@ -205,7 +201,11 @@ export function editValue(lane: WorkerLane, name: string, edit: Edit): { value?:
   return value === null || value < min || value > max
     ? { error: `Enter ${s.units ? 'a value' : 'a whole number'} from ${rangeText(lane, s)}.` } : { value };
 }
-const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+const sorted = (v: unknown): unknown => Array.isArray(v) ? v.map(sorted)
+  : obj(v) ? Object.fromEntries(Object.entries(v as object).sort(([a], [b]) => a < b ? -1 : 1).map(([k, x]) => [k, sorted(x)])) : v;
+const same = (a: unknown, b: unknown) => JSON.stringify(sorted(a)) === JSON.stringify(sorted(b));
+/** The controller keeps one draft check for a lane. This one is about exactly these overrides. */
+export const isCheckOf = (check: WorkerDraftCheck | undefined, overrides: WorkerOverrides) => !!check && same(check.overrides, overrides);
 /** Fields whose draft is not the saved value. An invalid text is a change too. */
 export function changedFields(lane: WorkerLane, edits: Edits): string[] {
   return Object.keys(edits).filter((name) => {
@@ -236,8 +236,8 @@ export const uncheckedTools = (lane: WorkerLane, edits: Edits) => changedFields(
   return !!edit && typeof edit === 'object' && 'path' in edit && !!edit.path && !edit.sha256;
 });
 /** The answer of a check for exactly this path. Null when the reply does not cover it. */
-export function toolAnswer(lane: WorkerLane | undefined, name: string, path: string): WorkerToolState | null {
-  const state = lane?.verified?.effective.tools[toolId(name)];
+export function toolAnswer(check: WorkerDraftCheck | undefined, name: string, path: string): WorkerToolState | null {
+  const state = check?.effective?.tools[toolId(name)];
   return state && state.requested_path === path ? state : null;
 }
 export const settingLabel = (name: string) => known.get(name)?.label ?? (name === 'directories' ? 'Model directories' : name.startsWith('tools.') ? toolLabel(toolId(name)) : name);

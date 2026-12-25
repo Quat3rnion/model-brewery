@@ -17,7 +17,7 @@
   let input = $state<HTMLInputElement>();
   const id = $derived(toolId(name));
   const saved = $derived(savedValue(lane.requested, name) as WorkerToolChoice | undefined);
-  const old = $derived(tooOld(lane, name));
+  const old = $derived(tooOld(lane));
   const now = $derived(lane.verified?.effective.tools[id]);
   const shown = $derived(answer ?? now);
   const path = $derived(edit === undefined ? saved?.path ?? '' : (edit as WorkerToolChoice | null)?.path ?? '');

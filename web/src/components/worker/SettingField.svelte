@@ -20,7 +20,7 @@
   let input = $state<HTMLInputElement>();
   const saved = $derived(savedValue(lane.requested, s.name) as number | boolean | undefined);
   const seen = $derived(lane.verified?.effective.values[s.name]);
-  const old = $derived(tooOld(lane, s.name));
+  const old = $derived(tooOld(lane));
   const base = $derived(typeof saved === 'number' && edit !== null ? saved : typeof seen?.value === 'number' ? seen.value : undefined);
   const typed = $derived(edit && typeof edit === 'object' && 'text' in edit ? edit : undefined);
   const unit = $derived(typed?.unit ?? picked ?? (base === undefined ? s.unit : toQuantity(s, base).unit) ?? '');

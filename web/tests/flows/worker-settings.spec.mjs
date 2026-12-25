@@ -188,6 +188,44 @@ test('a wrong tool path shows its error and saves nothing', async ({ page, contr
     overrides: { cpu_threads: 8, tools: { gguf_quantizer: { path: '/opt/new/quantize', sha256: TOOL_SHA } } } });
 });
 
+test('a save waits for a check that ends after its reply', async ({ page, controller }) => {
+  controller.silent((data) => { data.slowChecks = true; });
+  await controller.open(page, link('frame', 'tools'));
+  await page.getByText('GGUF and llama.cpp', { exact: true }).click();
+  await row(page, 'GGUF quantizer').getByRole('textbox').fill('/opt/new/quantize');
+  await save(page).click();
+  await expect(page.getByRole('button', { name: 'Saving…' })).toBeVisible();
+  await expect(page.getByRole('status').filter({ hasText: 'Saved and verified.' })).toBeVisible();
+  expect(actions(controller).at(-1).overrides).toEqual({ tools: { gguf_quantizer: { path: '/opt/new/quantize', sha256: TOOL_SHA } } });
+});
+
+test('an update that fails after its reply says so', async ({ page, controller }) => {
+  await controller.open(page, link('frame-old', 'worker-status'));
+  controller.silent((data) => { Object.assign(workerLane(data, 'frame-old'), { status: 'checking', reason: 'The worker update is running.' }); });
+  controller.respond('POST', '/api/admin/actions', async () => ({ json: await (await fetch(`${controller.origin}/api/admin/state`)).json() }));
+  const status = page.getByRole('region', { name: 'Worker status and update' });
+  await status.getByRole('button', { name: 'Update worker' }).click();
+  await expect(status.getByText('The worker update is running.')).toBeVisible();
+  controller.silent((data) => {
+    workerLane(data, 'frame-old').status = 'unsupported';
+    data.audit = [{ id: 7, at_ms: 1, action: 'update_worker', worker: 'frame-old', lane: 'editor', outcome: 'failed' }];
+  });
+  await expect(status.getByRole('alert')).toContainText('The update failed.');
+});
+
+test('a worker that this page cannot update says why', async ({ page, controller }) => {
+  controller.silent((data) => {
+    workerLane(data, 'frame').update = { available: false, can_update: false, reason: 'This worker was not installed by this controller. Update it on the host.', rollback_available: false };
+    delete workerLane(data, 'local-new').update;
+  });
+  await controller.open(page, link('frame', 'worker-status'));
+  const status = page.getByRole('region', { name: 'Worker status and update' });
+  await expect(status.getByText('This worker was not installed by this controller.', { exact: false })).toBeVisible();
+  await expect(status.getByText('No newer build is available.')).toHaveCount(0);
+  await page.getByLabel('Defined host').selectOption('local-new');
+  await expect(status.getByText('It updates with the controller.', { exact: false })).toBeVisible();
+});
+
 test('a folder of a remote editor can be added and removed', async ({ page, controller }) => {
   await controller.open(page, link('frame', 'directories'));
   await expect(heading(page, 'Model directories')).toBeFocused();

@@ -2,15 +2,16 @@
   // All settings of one worker, in one order: status, weights, folders, resources, limits, tools, admission.
   import { tick, untrack, type Snippet } from 'svelte';
   import { ApiError, errorText } from '../../lib/api';
-  import type { AdminAction, WorkerDirectoryState, WorkerLane, WorkerToolChoice, WorkerToolState } from '../../lib/contract.gen';
+  import type { AdminAction, WorkerDirectoryState, WorkerDraftCheck, WorkerLane, WorkerOverrides, WorkerToolChoice, WorkerToolState } from '../../lib/contract.gen';
   import { focusAfterRemoval, keepFocus } from '../../lib/focus';
   import { formatTime, kindLabel, modelLabel } from '../../lib/format';
+  import type { AdminState } from '../../lib/admin';
   import type { HostPolicy } from '../../lib/host-policy';
   import { hashParam, route } from '../../lib/route.svelte';
   import { brewery } from '../../lib/store.svelte';
   import { drafts } from '../../lib/worker-drafts.svelte';
   import {
-    changedFields, compose, isPreparable, laneForSection, LANE_STATUS, lanesOf, matches, PREPARATION, preparation, savedValue, SETTINGS, settingLabel, tooOld, TOO_OLD,
+    changedFields, compose, isCheckOf, isPreparable, laneForSection, LANE_STATUS, lanesOf, matches, PREPARATION, preparation, savedValue, SETTINGS, settingLabel, tooOld, TOO_OLD,
     toolAnswer, toolFamilies, toolId, toolLabel, uncheckedTools, weightLane, type Edit, type SettingSection,
   } from '../../lib/worker-settings';
   import Badge from '../Badge.svelte';
@@ -19,12 +20,12 @@
   import ToolField from './ToolField.svelte';
   import WeightPreparation from './WeightPreparation.svelte';
 
-  let { host, active, busy, send, reload, editor, directories, policy }: {
+  let { host, active, busy, send, reload, audit, editor, directories, policy }: {
     host: HostPolicy; active: boolean;
     /** Another change on this page is in progress. */
     busy: boolean;
-    /** Send one action. A draft check does not change the state of the page. */
-    send: (action: AdminAction, draft?: boolean) => Promise<unknown>;
+    send: (action: AdminAction) => Promise<unknown>;
+    audit: AdminState['audit'];
     reload: () => Promise<unknown>;
     editor: Snippet; directories: Snippet; policy: Snippet;
   } = $props();
@@ -103,17 +104,32 @@
   }
   let root = $state<HTMLElement>();
 
+  // A check can end after its reply. Then the answer comes with a later read of the state.
+  let waiting: { lane: string; overrides: WorkerOverrides; done: (check: WorkerDraftCheck | undefined) => void } | null = null;
+  function follow() {
+    if (!waiting) return;
+    const check = lanes.find((l) => l.id === waiting!.lane)?.draft;
+    const mine = isCheckOf(check, waiting.overrides);
+    if (mine && check!.status === 'checking') return;
+    waiting.done(mine ? check : undefined);
+    waiting = null;
+  }
+  $effect(() => { void lanes; follow(); });
   function refuse(name: string, text: string) { refusals[name] = { text, about: about(name) }; }
   /** Ask the worker about the draft of these fields. False when it refuses one of them. */
   async function ask(names: string[]): Promise<boolean> {
     const subject = Object.fromEntries(names.map((name) => [name, edits[name]]));
-    const reply = await send({ action: 'probe_worker_settings', worker: host.id, lane: lane.id, revision: lane.revision, overrides: compose(lane, subject).overrides }, true);
-    const answer = lanesOf(reply, host.id).find((l) => l.id === lane.id);
+    const { overrides } = compose(lane, subject);
+    await send({ action: 'probe_worker_settings', worker: host.id, lane: lane.id, revision: lane.revision, overrides });
+    await tick();
+    const answer = await new Promise<WorkerDraftCheck | undefined>((done) => { waiting = { lane: lane.id, overrides, done }; follow(); });
+    // Without an answer about the paths, a save could store a path that does not work.
+    if (!answer?.effective) throw new Error(answer?.reason ?? 'The controller did not keep the answer of the worker. Try again.');
     let ok = true;
     for (const name of names) {
       const edit = subject[name];
       if (name === 'directories' && Array.isArray(edit)) {
-        folderAnswers = answer?.verified?.effective.directories ?? [];
+        folderAnswers = answer.effective.directories;
         const wrong = folderAnswers.find((d) => !d.ok && (edit as string[]).includes(d.path));
         if (wrong) { ok = false; refuse(name, `${wrong.path}: ${wrong.reason ?? 'the worker cannot read this folder.'}`); }
       }
@@ -185,16 +201,31 @@
   }
 
   // ---- Status and update. ----
+  // A long update ends after its reply. Only the audit log then has the result.
+  let updating = $state.raw<{ lane: string; after: string | undefined; place: string } | null>(null);
+  const lastUpdate = $derived(audit.find((a) => a.worker === host.id && ['update_worker', 'rollback_worker'].includes(a.action)));
+  $effect(() => {
+    if (!updating || lanes.find((l) => l.id === updating!.lane)?.status === 'checking') return;
+    if (lastUpdate && lastUpdate.id !== updating.after && lastUpdate.outcome === 'failed') {
+      statusNote = { place: updating.place, text: 'The update failed. The worker keeps the programs that it had.' };
+    }
+    updating = null;
+  });
   async function operate(action: 'probe_worker_settings' | 'update_worker' | 'rollback_worker', place = 'status') {
     if (blocked) return;
     working = `${action} ${place}`;
     statusNote = null;
-    try { await send({ action, worker: host.id, lane: lane.id, revision: lane.revision }); }
+    const after = lastUpdate?.id;
+    try {
+      await send({ action, worker: host.id, lane: lane.id, revision: lane.revision });
+      if (action !== 'probe_worker_settings') updating = { lane: lane.id, after, place };
+    }
     catch (e) {
       if (e instanceof ApiError && e.code === 'revision_conflict') await reload();
       statusNote = { place, text: errorText(e) };
     } finally { working = null; }
   }
+  const BUNDLED = 'This part of the worker belongs to the controller release. It updates with the controller.';
   const canUpdate = $derived(!!lane?.update?.can_update && (lane.update.available || lane.status === 'unsupported'));
 
   // ---- Weight preparation. ----
@@ -227,13 +258,13 @@
   const found = $derived(q ? [showStatus && lane, showEditor, showPrepare && lane, showFolders, showPolicy].filter(Boolean).length + reading.length + resources.length + limits.length + tools.length + fixed.length : 0);
 </script>
 
-{#snippet oldNote(names: string[], place: string)}
-  {#if lane && names.some((name) => tooOld(lane, name))}
+{#snippet oldNote(place: string)}
+  {#if lane && tooOld(lane)}
     <div class="note warn old">
       <p>{TOO_OLD}</p>
       {#if canUpdate}<button id={place === 'weights' ? id('weights-update') : undefined} type="button" class="btn small" disabled={blocked && working !== `update_worker ${place}`} aria-busy={working === `update_worker ${place}`}
         onclick={() => keepFocus(() => operate('update_worker', place), () => el(place === 'weights' ? 'weight-reading-h' : `${place}-h`))}>{working === `update_worker ${place}` ? 'Updating…' : 'Update worker'}</button>
-      {:else}<p class="small">{lane.update?.reason ?? 'This page cannot update this worker. Install the worker again.'}</p>{/if}
+      {:else}<p class="small">{lane.update ? lane.update.reason ?? 'This page cannot update this worker. Install the worker again.' : BUNDLED}</p>{/if}
     </div>
     {@render note(place)}
   {/if}
@@ -289,8 +320,10 @@
       </div>
       {#if canUpdate || lane.update?.rollback_available}
         <p class="xs muted">An update or a roll back changes only the programs. Scratch edits, preparation records, settings and state stay on the worker.</p>
-      {:else if lane.update?.available && lane.update.reason}<p class="small">A new build is available, but this page cannot install it. {lane.update.reason}</p>
-      {:else if lane.update && !lane.update.available && lane.status !== 'unsupported'}<p class="xs muted">No newer build is available.</p>{/if}
+      {/if}
+      {#if !lane.update}<p class="xs muted">{BUNDLED}</p>
+      {:else if lane.update.reason && !lane.update.can_update}<p class="small">{lane.update.available ? 'A newer build is available. ' : ''}{lane.update.reason}</p>
+      {:else if !lane.update.available && lane.status !== 'unsupported'}<p class="xs muted">No newer build is available.</p>{/if}
       {@render note('status')}
     </section>
   {/if}
@@ -299,9 +332,9 @@
     <h4 id={id('weight-reading-h')} tabindex="-1">{SECTIONS['weight-reading']}</h4>
     <div hidden={!showEditor}>{@render editor()}</div>
     {#if lane}
-      {@render oldNote(lane.fields.filter((f) => /^formats\.|^verify_bytes$/.test(f.name)).map((f) => f.name), 'weights')}
+      {@render oldNote('weights')}
       {#if reading.length}{@render fields(reading)}{/if}
-      {#if showPrepare && editable.has('formats.safetensors')}
+      {#if showPrepare && lane.id !== 'download'}
         <section class="prepare" aria-labelledby={id('prepare-h')}>
           <h5 id={id('prepare-h')} tabindex="-1">Prepare a model for weight reading</h5>
           {#if models.length}
@@ -329,7 +362,7 @@
   {#if laneFolders && showFolders}
     <section aria-labelledby={id(grantFolders ? 'lane-directories-h' : 'model-directories-h')}>
       <h4 id={id(grantFolders ? 'lane-directories-h' : 'model-directories-h')} tabindex="-1">Model directories</h4>
-      {@render oldNote(['directories'], 'model-directories')}
+      {@render oldNote('model-directories')}
       {#key lane.id}
         <DirectoryField {lane} edit={edits.directories} dirty={changed.includes('directories')} refused={refused('directories')} answers={folderAnswers} disabled={blocked}
           set={(edit) => { change('directories', edit); settle(); }} heading={() => el(grantFolders ? 'lane-directories-h' : 'model-directories-h')} />
@@ -343,7 +376,7 @@
       {#if list.length}
         <section aria-labelledby={id(`${section}-h`)}>
           <h4 id={id(`${section}-h`)} tabindex="-1">{SECTIONS[section]}</h4>
-          {@render oldNote(list.map((s) => s.name), section)}
+          {@render oldNote(section)}
           {@render fields(list)}
         </section>
       {/if}
@@ -352,7 +385,7 @@
       <section aria-labelledby={id('tools-h')}>
         <h4 id={id('tools-h')} tabindex="-1">Tools and runtimes</h4>
         <p class="small">Programs and folders that the jobs of this worker use. The worker checks a new path and measures its hash before the change is saved.</p>
-        {@render oldNote(toolNames, 'tools')}
+        {@render oldNote('tools')}
         {#each families as { family, tools: names } (family)}
           {@const wrong = names.filter((name) => lane.verified?.effective.tools[toolId(name)]?.ok === false).length}
           {@const unsaved = names.filter((name) => changed.includes(name)).length}

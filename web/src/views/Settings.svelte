@@ -532,6 +532,11 @@
     .layout {
       grid-template-columns: minmax(0, 1fr);
     }
+    /* Many hosts must not push the settings of the selected host off the first screen. */
+    .hosts {
+      max-height: 15rem;
+      overflow-y: auto;
+    }
     .ep {
       grid-template-columns: minmax(0, 1fr);
     }

@@ -18,7 +18,7 @@
   let input = $state<HTMLInputElement>();
   const saved = $derived(savedValue(lane.requested, 'directories') as string[] | undefined);
   const seen = $derived(lane.verified?.effective.directories);
-  const old = $derived(tooOld(lane, 'directories'));
+  const old = $derived(tooOld(lane));
   /** Null while the present list is not known: a change would then drop folders without a word. */
   const list = $derived(Array.isArray(edit) ? edit as string[] : edit === null ? null : saved ?? seen?.map((d) => d.path) ?? null);
   const stateOf = (p: string) => answers.find((d) => d.path === p) ?? seen?.find((d) => d.path === p);

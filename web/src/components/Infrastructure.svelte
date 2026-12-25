@@ -125,8 +125,8 @@
   });
 
   // ---- Worker settings. ----
-  const checking = $derived(!!st?.hosts?.some(h => h.lanes?.some(l => l.status === 'checking')));
-  // Follow a check that the controller started. Nothing else on this page needs a loop.
+  const checking = $derived(!!st?.hosts?.some(h => h.lanes?.some(l => l.status === 'checking' || l.draft?.status === 'checking')));
+  // The controller answers before a long check or update ends. Follow it. Nothing else on this page needs a loop.
   const poll = new Poller<unknown>({
     load: (signal) => api.adminState(signal),
     done: (raw) => { if (!busy) st = parseAdminState(raw) ?? st; },
@@ -141,14 +141,13 @@
       if (next && mounted && !busy) st = next;
     } catch { /* The page keeps the last values. Refresh infrastructure shows the error. */ }
   }
-  async function sendLane(action: LaneAction, draft = false): Promise<unknown> {
+  async function sendLane(action: LaneAction): Promise<unknown> {
     if (blocked) throw new Error('Another change is in progress. Try again.');
     busy = action.action;
     try {
       const raw = await api.adminAction(action);
       const next = parseAdminState(raw);
       if (!next) throw new Error('Invalid infrastructure settings response. Refresh to check the outcome.');
-      if (draft) return raw;
       st = next;
       void brewery.refresh();
       void refreshReadiness();
@@ -238,7 +237,7 @@
             {#each st.hosts.filter(h => visitedHosts.includes(h.id)) as host (host.id)}
               {@const active = host.id === policy?.id}
               <div class:stack={active} hidden={!active}>
-                <WorkerSettings {host} {active} busy={blocked} send={sendLane} reload={reread}>
+                <WorkerSettings {host} {active} busy={blocked} send={sendLane} reload={reread} audit={st?.audit ?? []}>
                   {#snippet editor()}
                     <WeightEditorSettings {host} {active} policies={st?.hosts ?? []} busy={blocked} save={act} formatsBelow={!!host.lanes?.some(l => l.fields.some(f => f.name.startsWith('formats.')))}
                       onDirty={(dirty) => trackDraft(`editor:${host.id}`, host.id, dirty)} />

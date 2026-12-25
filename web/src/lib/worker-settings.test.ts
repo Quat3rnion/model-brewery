@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { WorkerLane } from './contract.gen';
 import { ApiError, api, rejectedSubmission } from './api';
-import { SETTINGS, changedFields, compose, convert, fromQuantity, laneForSection, matches, needsRecord, preparation, readLanes, showValue, toQuantity, tooOld, toolAnswer, toolFamilies, toolLabel, uncheckedTools, verifiedText, weightFix } from './worker-settings';
+import { SETTINGS, changedFields, compose, convert, fromQuantity, isCheckOf, laneForSection, matches, needsRecord, preparation, readLanes, showValue, toQuantity, tooOld, toolAnswer, toolFamilies, toolLabel, uncheckedTools, verifiedText, weightFix } from './worker-settings';
 
 const GiB = 1024 ** 3;
 const setting = (name: string) => SETTINGS.find((s) => s.name === name)!;
@@ -54,8 +54,10 @@ describe('drafts', () => {
     expect(uncheckedTools(saved, { 'tools.gguf_quantizer': { path: '/opt/q' }, 'tools.weight_edit': { path: '/opt/e' }, 'tools.eval': null })).toEqual(['tools.weight_edit']);
   });
   it('does not take an answer for another path', () => {
-    const answered = lane({ verified: { revision: 2, checked_at_ms: 1, effective: { values: {}, bounds: {}, supported: [], directories: [], worker_build: '1', protocol: 3,
-      tools: { eval: { requested_path: '/opt/old', ok: true } } } } });
+    const answered = { overrides: { cpu_threads: 2, tools: { eval: { path: '/opt/old' } } }, status: 'verified' as const, effective: { values: {}, bounds: {}, supported: [], directories: [], worker_build: '1', protocol: 3,
+      tools: { eval: { requested_path: '/opt/old', ok: true } } } };
+    expect(isCheckOf(answered, { tools: { eval: { path: '/opt/old' } }, cpu_threads: 2 })).toBe(true);
+    expect(isCheckOf(answered, { cpu_threads: 2 })).toBe(false);
     expect(toolAnswer(answered, 'tools.eval', '/opt/new')).toBeNull();
     expect(toolAnswer(answered, 'tools.eval', '/opt/old')?.ok).toBe(true);
   });
@@ -77,8 +79,8 @@ it('opens the lane that reads weights, and tells an old worker from a new one', 
   const worker = lane({ id: 'worker', fields: [{ name: 'cpu_threads', group: 'resources', editable: true }] });
   expect(laneForSection([worker, lane()], 'weight-reading', 'worker')?.id).toBe('editor');
   expect(laneForSection([worker, lane()], 'resources', 'editor')?.id).toBe('editor');
-  expect(tooOld(lane({ status: 'unsupported' }), 'cpu_threads')).toBe(true);
-  expect(tooOld(lane(), 'cpu_threads')).toBe(false);
+  expect(tooOld(lane({ status: 'unsupported' }))).toBe(true);
+  expect(tooOld(lane())).toBe(false);
   expect(readLanes(undefined)).toBeNull();
   expect(readLanes([{ id: 'editor' }, lane()])).toHaveLength(1);
 });

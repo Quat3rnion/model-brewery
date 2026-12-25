@@ -19,7 +19,7 @@ const TOOLS = {
   gguf_quantizer: '/opt/llama.cpp/bin/llama-quantize', gguf_llama_server: '/opt/llama.cpp/bin/llama-server',
   exl3_gpu_queue: null, qwen4_quantizer: '/opt/qwen4/bin/llama-quantize',
 };
-const group = (name) => (/^formats|^verify/.test(name) ? 'weights' : /^engine/.test(name) ? 'limits' : 'resources');
+const group = (name) => (/^formats/.test(name) ? 'formats' : /^engine|^verify/.test(name) ? 'limits' : 'resources');
 const FIXED = [
   { name: 'root', group: 'installation', editable: false, reason: 'Private state location. A change means a new installation.' },
   { name: 'BREWERY_HALOGEN_IMAGE_ID', group: 'installation', editable: false, reason: 'Mandated runtime pin.' },
@@ -109,11 +109,15 @@ export function laneAction(data, body) {
     entry.requested = structuredClone(body.overrides);
     entry.revision += 1;
   } else if (body.overrides) {
-    // The answer about a draft is in the reply only.
-    const draft = { ...structuredClone(entry), requested: entry.requested };
-    draft.verified = { revision: entry.revision, checked_at_ms: checkedAt, effective: effective(body.overrides, entry.verified?.effective.supported ?? []) };
-    return { draft };
+    // Like the controller, keep the answer beside the saved settings. A slow worker answers later.
+    const answer = effective(body.overrides, []);
+    const wrong = [...Object.values(answer.tools), ...answer.directories].find((state) => !state.ok);
+    const draft = { overrides: structuredClone(body.overrides), status: wrong ? 'failed' : 'verified', ...(wrong ? { reason: wrong.reason } : {}), checked_at_ms: checkedAt, effective: answer };
+    entry.draft = data.slowChecks ? { overrides: draft.overrides, status: 'checking' } : draft;
+    if (data.slowChecks) setTimeout(() => { entry.draft = draft; }, 500);
+    return null;
   }
+  delete entry.draft;
   settle(entry);
   return null;
 }

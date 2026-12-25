@@ -43,6 +43,22 @@ Keep a review step before destructive actions. Use `web/src/components/Confirm.s
 
 Show unsaved changes and their available actions. `web/src/views/Settings.svelte` provides Save and Discard changes. `web/src/views/Profiles.svelte` saves a new immutable revision. `web/src/views/Weights.svelte` puts visual and typed GGUF edits in one manual proposal. It shows the proposed values and requires confirmation before it applies a separate revision.
 
+### Worker settings
+
+`web/src/components/worker/WorkerSettings.svelte` shows the settings of one host in this order: status and update, weight reading and editing, model directories, resources, job limits, tools, admission. `web/src/lib/worker-settings.ts` has the names, the units and the draft rules. Add a setting there, not in the view.
+
+- Show the requested value beside the value that the worker verified. If the last check does not cover the saved revision, say "At the last check", not "Worker uses".
+- An empty field means the worker's default. "Use the worker's default" empties it.
+- Use units of a person: GiB, MiB, hours, minutes. Do not show bytes or seconds alone.
+- A draft holds only the changed fields. It lives in `web/src/lib/worker-drafts.svelte.ts`, so it stays after a revision conflict, a change of host and a change of page. A save puts it on top of the latest saved values.
+- A save with a new path checks the path first. If the worker cannot use it, the save changes nothing, and the message is at the field.
+- The controller can answer before a check or an update ends. Follow the lane status, the `draft` check and the audit log.
+- Show the lane selector only when a host has more than one lane. Put the fields that are not editable in one collapsed list with their reasons.
+
+Link to a section with `settingsLink(host, section, model)`. A link with `section=weight-reading` and a model selects the model and focuses the action. Put `web/src/components/worker/WeightFix.svelte` beside each error of a weight job. `WeightPreparation.svelte` is the one control that prepares a model; Weights and Settings use it. Say what the record proves: the bytes that this worker read at that time.
+
+### Other settings
+
 Keep optional settings in disclosures. `web/src/components/Advanced.svelte` and the Convert view use `details.disclosure` for advanced or diagnostic controls.
 
 Jobs lists running jobs, then waiting jobs in start order with their position, then ended jobs with the newest first. A waiting job shows text, not a progress bar. The group, kind, host and text filters are in the address. The controller applies the group, kind and host to older jobs, and finds a job by the start of its ID. Other text covers only the rows on the page. `App.svelte` restores the scroll position and the focused link on Back and Forward.
@@ -136,7 +152,7 @@ From `web/`, run `npm ci`, `npx playwright install chromium`, and `npm run test:
 
 Run `npm run test:browser` from `web/` to run the standalone browser checks. CI runs these checks after the flow tests with the same Playwright Chromium.
 
-Import `test` and `expect` from `web/tests/flows/fixtures.mjs`. Each test gets a new local mock controller. The browser cannot reach the live controller. Use `controller.seed({ jobs: oldJobs(5000) })` to add older jobs, and `controller.change((data) => …)` to change a record and report it on the change feed. Call `controller.load('active-jobs')` to select a scenario, then `await controller.open(page, 'queue')` to open the Jobs view. The default is `live-shaped`, which uses only synthetic data. See `web/tests/flows/mock/scenarios.mjs` for the other scenarios.
+Import `test` and `expect` from `web/tests/flows/fixtures.mjs`. Each test gets a new local mock controller. The browser cannot reach the live controller. Use `controller.seed({ jobs: oldJobs(5000) })` to add older jobs, and `controller.change((data) => …)` to change a record and report it on the change feed. Call `controller.load('active-jobs')` to select a scenario, then `await controller.open(page, 'queue')` to open the Jobs view. The default is `live-shaped`, which uses only synthetic data. See `web/tests/flows/mock/scenarios.mjs` for the other scenarios. `fleet` has 12 hosts with each state of a worker lane.
 
 Use `controller.requests('POST', '/api/jobs')` to check the number of requests and their JSON bodies. Use `controller.respond('GET', '/api/state', { status: 503, json: { error: 'Unavailable' } })` to change one response. `load()` clears response overrides but keeps the request log. The mock does not run native tools or jobs.
 
