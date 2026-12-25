@@ -121,6 +121,7 @@ impl Reply {
             weight_source::PREPARE_REQUIRED,
             weight_source::SOURCE_CHANGED,
             weight_source::PROOF_INVALID,
+            "setting_unavailable",
         ]
         .into_iter()
         .find(|code| {
