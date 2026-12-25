@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Print the path of a pinned tool. Download it first, and check its SHA-256,
 # when the cache does not have it. Linux x86_64 only.
-# Usage: ci/tool.sh gitleaks|cargo-deny|cargo-llvm-cov
+# Usage: ci/tool.sh gitleaks|cargo-deny|cargo-llvm-cov|cargo-about
 set -euo pipefail
 
 name=${1:?tool name}
@@ -20,6 +20,11 @@ case $name in
     version=0.9.4
     sha=d01fe75620737e7319bedcee93cd3a44d312ed0c0702cff6d4ea3e1a1f98b482
     url=https://github.com/taiki-e/cargo-llvm-cov/releases/download/v$version/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz
+    ;;
+  cargo-about)
+    version=0.9.3
+    sha=3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4
+    url=https://github.com/EmbarkStudios/cargo-about/releases/download/$version/cargo-about-$version-x86_64-unknown-linux-musl.tar.gz
     ;;
   *)
     echo "unknown tool: $name" >&2
