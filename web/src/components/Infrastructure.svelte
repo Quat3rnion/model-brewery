@@ -3,10 +3,16 @@
   import { onMount, tick } from 'svelte';
   import { adminActionAllowed, parseAdminState, type AdminAction, type AdminState } from '../lib/admin';
   import { focusAfterRemoval, keepFocus } from '../lib/focus';
-  import { route } from '../lib/route.svelte';
   import { formatTime } from '../lib/format';
   import { brewery } from '../lib/store.svelte';
   import type { PolicyAction } from '../lib/host-policy';
+  import type { AdminAction as LaneAction } from '../lib/contract.gen';
+  import { keyed } from '../lib/keyed.svelte';
+  import { Poller } from '../lib/poller';
+  import { hashParam, route } from '../lib/route.svelte';
+  import { drafts } from '../lib/worker-drafts.svelte';
+  import { settingsLink } from '../lib/worker-settings';
+  import WorkerSettings from './worker/WorkerSettings.svelte';
   import WeightEditorSettings from './WeightEditorSettings.svelte';
   import ModelDirectories from './ModelDirectories.svelte';
   import { directoryReceipt, type DirectoryChange } from '../lib/model-directories';
@@ -31,8 +37,15 @@
   type Section = 'policy' | 'weights' | 'enrollment' | 'runtimes';
   const SECTION: Record<string, Section> = { set_host_policy: 'policy', set_host_resources: 'policy', set_weight_editor: 'weights', setup_weight_editor: 'weights',
     install_runtime: 'runtimes', enable_runtime: 'runtimes', disable_runtime: 'runtimes' };
-  const sections: Record<string, string> = { infrastructure: 'infrastructure', weights: 'weight-settings-h',
-    policy: 'host-policy-h', directories: 'model-directories-h', runtimes: 'wk-h' };
+  /** The focus target of each section link. The first one that is there and enabled gets focus. */
+  const sections: Record<string, string[]> = { infrastructure: ['infrastructure'], weights: ['weight-settings-h'],
+    policy: ['host-policy-h'], directories: ['model-directories-h'], runtimes: ['wk-h'],
+    'worker-status': ['worker-status-h'], resources: ['resources-h'], 'job-limits': ['job-limits-h'], tools: ['tools-h'],
+    'weight-reading': ['weight-reading-h'] };
+  function destination(section: string) {
+    const ids = section === 'weight-reading' && hashParam(route.hash, 'model') ? ['prepare-weights', 'weights-update', 'prepare-h', ...sections[section]] : sections[section];
+    return ids.map(id => document.getElementById(id)).find(el => el && !el.matches(':disabled')) ?? null;
+  }
   const policy = $derived(hostId ? st?.hosts?.find(h => h.id === hostId) : st?.hosts?.[0]);
   $effect(() => {
     if (settingsLoaded && !hostId && st) {
@@ -47,9 +60,9 @@
       deferredRequest = undefined;
       return;
     }
-    const id = sections[focusRequest];
+    const section = focusRequest;
     const hash = route.hash;
-    const request = `${hash}\n${id}`;
+    const request = `${hash}\n${section}`;
     const deferred = deferredRequest === request;
     const initialFocus = document.activeElement;
     const allowed = (el: Element | null) => el === document.body || (el instanceof HTMLAnchorElement && el.hash === hash);
@@ -61,12 +74,16 @@
     };
     document.addEventListener('focusin', cancel);
     void tick().then(() => {
-      if (!visit.current() || sections[focusRequest] !== id) return;
-      const heading = document.getElementById(id) ?? (ready ? document.getElementById('infrastructure') : null);
+      if (!visit.current() || focusRequest !== section) return;
+      const heading = destination(section) ?? (ready ? document.getElementById('infrastructure') : null);
       const focused = document.activeElement;
       if (heading) {
         clearFocus();
-        if (allowed(focused) || (!deferred && focused === initialFocus)) heading.focus();
+        if (allowed(focused) || (!deferred && focused === initialFocus)) {
+          // A button alone at the edge of the window has no context.
+          if (heading.matches('button')) heading.scrollIntoView({ block: 'center' });
+          heading.focus({ preventScroll: heading.matches('button') });
+        }
       } else if (allowed(focused)) {
         deferredRequest = request;
       } else {
@@ -104,8 +121,41 @@
   onMount(() => {
     mounted = true;
     void load();
-    return () => { mounted = false; };
+    return () => { mounted = false; poll.stop(); };
   });
+
+  // ---- Worker settings. ----
+  const checking = $derived(!!st?.hosts?.some(h => h.lanes?.some(l => l.status === 'checking')));
+  // Follow a check that the controller started. Nothing else on this page needs a loop.
+  const poll = new Poller<unknown>({
+    load: (signal) => api.adminState(signal),
+    done: (raw) => { if (!busy) st = parseAdminState(raw) ?? st; },
+    every: () => checking && !busy ? 2000 : null,
+  });
+  keyed(() => checking && !busy, (on) => { if (on) poll.start(); else poll.stop(); });
+  /** Read the state again without a change of the page around it. */
+  async function reread() {
+    if (busy) return;
+    try {
+      const next = parseAdminState(await api.adminState());
+      if (next && mounted && !busy) st = next;
+    } catch { /* The page keeps the last values. Refresh infrastructure shows the error. */ }
+  }
+  async function sendLane(action: LaneAction, draft = false): Promise<unknown> {
+    if (blocked) throw new Error('Another change is in progress. Try again.');
+    busy = action.action;
+    try {
+      const raw = await api.adminAction(action);
+      const next = parseAdminState(raw);
+      if (!next) throw new Error('Invalid infrastructure settings response. Refresh to check the outcome.');
+      if (draft) return raw;
+      st = next;
+      void brewery.refresh();
+      void refreshReadiness();
+      return raw;
+    } finally { busy = null; }
+  }
+  const drafted = $derived(st?.hosts?.filter(h => h.id !== policy?.id && drafts.hosts().includes(h.id)) ?? []);
 
   async function saveDirectory(change:DirectoryChange) {
     if (blocked || !policy?.directories?.available || policy.id !== change.worker || policy.revision !== change.revision) return false;
@@ -161,7 +211,7 @@
 <section class="stack" aria-labelledby="infrastructure">
   <div class="head">
     <h2 id="infrastructure" tabindex="-1">Infrastructure</h2>
-    <p class="muted small">Review admission and resource limits for each host. Manage worker enrollment, runtimes and conversion pool membership. The audit log records changes.</p>
+    <p class="muted small">Change how each worker reads weights, its folders, limits, tools and job types. Manage worker enrollment, runtimes and conversion pool membership. The audit log records changes.</p>
   </div>
   <SshHosts {confirmRefresh} onDirty={(dirty) => trackDraft('ssh', '', dirty)} />
   <div><button id="refresh-infrastructure" type="button" class="btn small" onclick={refresh} disabled={!!busy || status === 'loading'}>Refresh infrastructure</button></div>
@@ -181,18 +231,30 @@
                 {#each st.hosts as h (h.id)}<option value={h.id}>{h.name === h.id ? h.id : `${h.name} · ${h.id}`}</option>{/each}
               </select>
             </div>
+            {#if drafted.length}
+              <p class="note warn small">{#each drafted as h, i (h.id)}{i ? ', ' : ''}<a href={settingsLink(h.id, 'resources')}
+                onclick={(e) => { if (e.currentTarget.hash === route.hash) void focusAfterRemoval(() => selectHost(h.id), () => document.getElementById('resources-h')); }}>Unsaved settings of {h.name}</a>{/each}</p>
+            {/if}
             {#each st.hosts.filter(h => visitedHosts.includes(h.id)) as host (host.id)}
               {@const active = host.id === policy?.id}
               <div class:stack={active} hidden={!active}>
-                <HostPolicy {host} {active} busy={blocked} save={act}
-                  onDirty={(dirty) => trackDraft(`policy:${host.id}`, host.id, dirty)} />
-                {@render result('policy', host.id)}
-                <WeightEditorSettings {host} {active} policies={st.hosts} busy={blocked} save={act}
-                  onDirty={(dirty) => trackDraft(`editor:${host.id}`, host.id, dirty)} />
-                {@render result('weights', host.id)}
-                <ModelDirectories {host} {active} busy={blocked} save={saveDirectory}
-                  onDirty={(dirty) => trackDraft(`directory:${host.id}`, host.id, dirty)} />
-                {#if directoryStatus?.host===host.id}<p class="note small" class:bad={directoryStatus.error} role={directoryStatus.error?'alert':'status'}>{directoryStatus.message}</p>{/if}
+                <WorkerSettings {host} {active} busy={blocked} send={sendLane} reload={reread}>
+                  {#snippet editor()}
+                    <WeightEditorSettings {host} {active} policies={st?.hosts ?? []} busy={blocked} save={act} formatsBelow={!!host.lanes?.some(l => l.fields.some(f => f.name.startsWith('formats.')))}
+                      onDirty={(dirty) => trackDraft(`editor:${host.id}`, host.id, dirty)} />
+                    {@render result('weights', host.id)}
+                  {/snippet}
+                  {#snippet directories()}
+                    <ModelDirectories {host} {active} busy={blocked} save={saveDirectory}
+                      onDirty={(dirty) => trackDraft(`directory:${host.id}`, host.id, dirty)} />
+                    {#if directoryStatus?.host===host.id}<p class="note small" class:bad={directoryStatus.error} role={directoryStatus.error?'alert':'status'}>{directoryStatus.message}</p>{/if}
+                  {/snippet}
+                  {#snippet policy()}
+                    <HostPolicy {host} {active} busy={blocked} save={act} resourcesAbove={!!host.lanes?.some(l => l.fields.some(f => f.name === 'cpu_threads'))}
+                      onDirty={(dirty) => trackDraft(`policy:${host.id}`, host.id, dirty)} />
+                    {@render result('policy', host.id)}
+                  {/snippet}
+                </WorkerSettings>
               </div>
             {/each}
           {/if}

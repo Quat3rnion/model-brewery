@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { endedTotal, page, snapshot } from './history.mjs';
 import { check } from './validate.mjs';
+import { laneAction, prepareWeights } from './worker-settings.mjs';
 import { catalog, ggufCatalog, conversion, conversionEligibility, detail, job, scenario, weightRead } from './scenarios.mjs';
 
 const hgnCatalog = JSON.parse(readFileSync(catalog, 'utf8'));
@@ -76,6 +77,16 @@ export async function startController(assets) {
     if (header !== undefined) submissions.set(scope, { fingerprint, record });
     return json(record, 201);
   }
+  const admin = (drafts = {}) => ({ workers: [], audit: [], unavailable: {}, hosts: data.hosts.map((host) => {
+    const jobs = Object.keys(data.capabilities).filter((kind) => host.capabilities[kind]);
+    const { directories, lanes } = data.workers[host.id];
+    return {
+      id: host.id, name: host.name, revision: 1, paused: false, draining: false,
+      installed_jobs: jobs, allowed_jobs: jobs, disabled_jobs: [], resources: {}, effective_resources: {}, resource_bounds: null,
+      weight_editor: { available: host.capabilities.weight_inspect, enabled: false, capabilities: host.capabilities },
+      model_directories: directories, lanes: lanes.map((lane) => drafts[host.id]?.id === lane.id ? drafts[host.id] : lane),
+    };
+  }) });
   const api = async (method, path, body, headers, search) => {
     switch (key(method, path)) {
       case 'GET /api/state':
@@ -106,16 +117,12 @@ export async function startController(assets) {
       case 'GET /api/agent/sessions': return json([]);
       case 'GET /api/interventions': return json([]);
       case 'GET /api/scratch': return json([]);
-      case 'GET /api/admin/state':
-        return json({ workers: [], audit: [], unavailable: {}, hosts: data.hosts.map((host) => {
-          const jobs = Object.keys(data.capabilities).filter((kind) => host.capabilities[kind]);
-          return {
-            id: host.id, name: host.name, revision: 1, paused: false, draining: false,
-            installed_jobs: jobs, allowed_jobs: jobs, disabled_jobs: [], resources: {}, effective_resources: {}, resource_bounds: null,
-            weight_editor: { available: host.capabilities.weight_inspect, enabled: false, capabilities: host.capabilities },
-            model_directories: { available: true, configured: ['/fixtures'], granted: ['/fixtures'] },
-          };
-        }) });
+      case 'GET /api/admin/state': return json(admin());
+      case 'POST /api/admin/actions': {
+        const answer = laneAction(data, body);
+        return answer?.draft ? json(admin({ [body.worker]: answer.draft })) : answer ?? json(admin());
+      }
+      case 'POST /api/admin/weight-prepare': return prepareWeights(data, body, (fields) => detail(job(id('job'), 'weight_prepare', { created_at: Date.now(), ...fields })));
       case 'GET /api/admin/ssh-hosts': return json({ hosts: [], available: true });
       case 'GET /api/admin/ssh-identities': return json({ identities: [], default_configured: false });
       case 'POST /api/suggestions/paths': {

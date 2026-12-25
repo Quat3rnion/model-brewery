@@ -1,5 +1,6 @@
 // Synthetic controller records. Use the wire shape, not data from a live host.
 import { readFileSync } from 'node:fs';
+import { fleet, fleetModels, workerSettings } from './worker-settings.mjs';
 
 const time = Date.UTC(2026, 0, 1);
 const sha = 'a'.repeat(64);
@@ -258,6 +259,7 @@ export function scenario(name, catalogSha) {
       data = { ...base, finishWeightReads: true, hosts: workers.map((host) => host.id === 'worker-a'
         ? { ...host, capabilities: { ...host.capabilities, weight_visual: true, weight_safetensors: true } } : host) };
       break;
+    case 'fleet': data = { ...base, finishWeightReads: true, hosts: fleet(workers[0]), models: fleetModels }; break;
     case 'results': data = { ...base, jobs: results }; break;
     case 'full-split':
       data = { ...base, jobs: [finished('full-split-result', 'evaluate', { input_ids: ['bundle-a'] }, {
@@ -280,7 +282,7 @@ export function scenario(name, catalogSha) {
     case 'controller-down': data = { ...base, down: true }; break;
     default: throw new Error(`Unknown controller scenario: ${name}`);
   }
-  const hosts = data.hosts.map((host) => ({
+  const hosts = data.hosts.map(({ lanes, admin, ...host }) => ({
     ...host,
     capability_reasons: Object.fromEntries(Object.entries(host.reasons).map(([kind, text]) => [
       kind, reason(host, `${text}${name === 'capabilities-off' ? ` ${kind} is not configured.` : ''}`, ['evaluate', 'generate', 'baseline', 'benchmark'].includes(kind)),
@@ -288,7 +290,7 @@ export function scenario(name, catalogSha) {
   }));
   return structuredClone({
     jobs: [], conversions: [], profiles: [], eventCursor: 10,
-    settings: settings(data.hosts),
+    settings: settings(data.hosts), workers: workerSettings(data.hosts),
     capabilities: Object.fromEntries(jobKinds.map((kind) => [kind, data.hosts.some((host) => host.capabilities[kind])])),
     ...data,
     hosts,

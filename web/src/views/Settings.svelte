@@ -10,6 +10,7 @@
   import { focusAfterRemoval, keepFocus } from '../lib/focus';
   import { hashParam, route } from '../lib/route.svelte';
   import { brewery } from '../lib/store.svelte';
+  import { settingsLink } from '../lib/worker-settings';
   import { buildPut, effectiveReadiness, evaluationBlockers, hostDirty, parseHost, parseSettings, type Endpoint, type HostSettings } from '../lib/settings';
   import { unsavedChanges } from '../lib/unsaved-changes.svelte';
   import Badge from '../components/Badge.svelte';
@@ -44,6 +45,15 @@
     return !unsaved || window.confirm(message);
   }
 
+  const GROUPS = [
+    ['weight-reading', 'Weight reading and editing', 'Formats, verification limit, preparation of large models'],
+    ['worker-status', 'Worker status and update', 'Build, last check, update and roll back'],
+    ['directories', 'Model directories', 'Folders that the worker can read'],
+    ['resources', 'Resources', 'CPU threads, free RAM, disk reserve'],
+    ['job-limits', 'Job limits', 'Longest run, longest stall, log size'],
+    ['tools', 'Tools and runtimes', 'Paths and hashes of the programs'],
+    ['policy', 'Admission and resource limits', 'Pause, permitted job types'],
+  ] as const;
   const hosts = $derived(brewery.state?.hosts ?? []);
   const savedHost = $derived(saved.find((h) => h.id === selectedId));
   const edit = $derived(edits[key(selectedId)]);
@@ -265,7 +275,7 @@
   <div class="head">
     <h1 tabindex="-1" bind:this={settingsHeading}>Settings</h1>
     <p class="muted small">
-      Select a host to manage weight editing, admission policy and resource limits. Evaluation settings are separate.
+      Select a host to change how it reads weights, its folders, limits, tools and job types. Evaluation settings are separate.
       <a href="#/settings/infrastructure">Infrastructure controls and audit log</a>
     </p>
   </div>
@@ -299,10 +309,11 @@
             <header><h2 id="host-mgmt-h">Manage {savedHost.name ?? savedHost.id}</h2></header>
             <div class="body stack">
               {#if savedHost.managementAvailable === false}<p class="note warn">{savedHost.managementReason ?? 'The controller does not permit changes on this host.'}</p>{/if}
-              <div class="row"><a class="btn" href="#/settings/infrastructure?host={encodeURIComponent(savedHost.id)}&section=weights"
-                  onclick={(e) => { if (e.currentTarget.hash === route.hash) focusRequest = 'weights'; }}>Weight editing settings</a>
-                <a class="btn" href="#/settings/infrastructure?host={encodeURIComponent(savedHost.id)}&section=policy"
-                  onclick={(e) => { if (e.currentTarget.hash === route.hash) focusRequest = 'policy'; }}>Admission and resource limits</a></div>
+              <ul class="find">
+                {#each GROUPS as [section, name, what] (section)}
+                  <li><a href={settingsLink(savedHost.id, section)} onclick={(e) => { if (e.currentTarget.hash === route.hash) focusRequest = section; }}>{name}</a> <span class="xs muted">{what}</span></li>
+                {/each}
+              </ul>
             </div>
           </section>
           <section class="panel" aria-labelledby="rd-h">
@@ -412,6 +423,19 @@
     grid-template-columns: 220px minmax(0, 1fr);
     gap: var(--s-4);
     align-items: start;
+  }
+  .find {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 17rem), 1fr));
+    gap: var(--s-3) var(--s-5);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .find a {
+    display: block;
+    width: fit-content;
+    font-weight: 600;
   }
   .hosts ul {
     list-style: none;

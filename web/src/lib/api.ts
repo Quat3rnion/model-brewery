@@ -14,6 +14,10 @@ export class ApiError extends Error {
     readonly controllerError = false,
     /** The controller refused the write before any handler saw it: a release is being installed. */
     readonly draining = false,
+    /** Stable machine code of the controller. */
+    readonly code?: string,
+    /** With invalid_setting: the name of the refused setting. */
+    readonly field?: string,
   ) {
     super(message);
   }
@@ -69,16 +73,18 @@ async function requestWithStatus<T>(method: string, path: string, body?: unknown
   if (!response.ok) {
     const error = data && typeof data === 'object' ? (data as { error?: unknown }).error : undefined;
     // Controller ApiError (including JSON extractor errors) is a JSON object
-    // with `error` and, from this release, `code`. Do not use a proxy's status
-    // code as provenance.
-    const controllerError = typeof error === 'string' && Object.keys(data as object).every((key) => key === 'error' || key === 'code') &&
+    // with `error` and, from this release, `code` and sometimes `field`. Do not
+    // use a proxy's status code as provenance.
+    const controllerError = typeof error === 'string' && Object.keys(data as object).every((key) => ['error', 'code', 'field'].includes(key)) &&
       response.headers.get('content-type') === 'application/json' && response.headers.get('brewery-error') === '1';
     if (response.status === 503 && controllerError && method !== 'GET' && /release activation/i.test(error as string)) {
       for (const notify of writeRefused) notify();
       throw new ApiError(DRAINING, response.status, true, true);
     }
     const message = typeof error === 'string' ? error : `Request failed with HTTP ${response.status}.`;
-    throw new ApiError(message, response.status, controllerError);
+    const { code, field } = (data && typeof data === 'object' ? data : {}) as Record<string, unknown>;
+    throw new ApiError(message, response.status, controllerError, false,
+      typeof code === 'string' ? code : undefined, typeof field === 'string' ? field : undefined);
   }
   if (data && typeof data === 'object') bodyChars.set(data, text.length);
   return { data: data as T, status: response.status, next: response.headers.get('brewery-next-cursor') };
@@ -128,7 +134,8 @@ export const api = {
   cancelConversion: (id: string) => request<unknown>('POST', `/api/conversions/${encodeURIComponent(id)}/cancel`, {}),
   settings: (signal?: AbortSignal) => request<{ hosts: HostReadiness[] }>('GET', '/api/settings', undefined, signal),
   saveSettings: (host: string, body: unknown) => request<HostReadiness>('PUT', `/api/settings/${encodeURIComponent(host)}`, body),
-  adminState: () => request<unknown>('GET', '/api/admin/state'),
+  adminState: (signal?: AbortSignal) => request<unknown>('GET', '/api/admin/state', undefined, signal),
+  prepareWeights: (body: import('./contract.gen').NewWeightPrepare) => request<{ job_id: string }>('POST', '/api/admin/weight-prepare', body),
   planDirectory: (body: import('./model-directories').DirectoryChange) => request<unknown>('POST', '/api/admin/model-directories/plan', body),
   confirmDirectory: (body: {worker:string; revision:number; confirmation:string}) => request<unknown>('POST', '/api/admin/model-directories/confirm', body),
   adminAction: (action: unknown) => request<unknown>('POST', '/api/admin/actions', action),
