@@ -4,6 +4,7 @@
 //! BREWERY_TEST_GGUF_PY=<gguf-py> cargo test -p brewery-worker --test weight_prepare -- --ignored
 use brewery_worker::worker_settings::{Lane, Overrides, Proof, Settings};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::Write,
@@ -118,23 +119,26 @@ fn a_prepared_large_source_can_be_read_proposed_and_applied() {
         .join("../../tools")
         .canonicalize()
         .unwrap();
-    let helper = root.join("edit");
-    fs::write(
-        &helper,
-        format!(
-            "#!/bin/sh\nexport PYTHONPATH='{gguf}'\nexec /usr/bin/python3 -B '{}/weight_edit.py' \"$@\"\n",
-            tools.display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    let [helper, tuner] = ["edit", "tune"].map(|name| {
+        let path = root.join(name);
+        fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\nexport PYTHONPATH='{gguf}'\nexec /usr/bin/python3 -B '{}/weight_{name}.py' \"$@\"\n",
+                tools.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    });
     let src = root.join("source");
     fs::create_dir(&src).unwrap();
     let config = root.join("worker.json");
     fs::write(
         &config,
         json!({"root":root.join("state"),"source_roots":[src],"engine":engine,
-            "disk_reserve_bytes":0,"engine_env":{"BREWERY_WEIGHT_EDIT":helper,
+            "disk_reserve_bytes":0,"engine_env":{"BREWERY_WEIGHT_EDIT":helper,"BREWERY_WEIGHT_TUNE":tuner,
             "BREWERY_WEIGHT_SAFETENSORS":"1","BREWERY_WEIGHT_VISUAL":"1",
             "BREWERY_WEIGHT_SAFETENSORS_VERIFY_BYTES":"67108864"}})
         .to_string(),
@@ -175,6 +179,23 @@ fn a_prepared_large_source_can_be_read_proposed_and_applied() {
         .to_string(),
     )
     .unwrap();
+
+    // The shape of a Hub download: a client cache and code beside the model.
+    fs::create_dir_all(hf.join(".cache/huggingface/download")).unwrap();
+    let cache = hf.join(".cache/huggingface/download/config.json.metadata");
+    fs::write(&cache, "commit").unwrap();
+    for name in ["config.json", "tokenizer.json", "tokenizer_config.json"] {
+        fs::write(hf.join(name), "{}").unwrap();
+    }
+    fs::write(hf.join("modeling_fixture.py"), "pass").unwrap();
+    let calibration = src.join("calibration.json");
+    let held_out = src.join("held-out.json");
+    fs::write(
+        &calibration,
+        br#"{"activations":[[0,1]],"targets":[[3,4]]}"#,
+    )
+    .unwrap();
+    fs::write(&held_out, br#"{"activations":[[1,0]],"targets":[[1,3]]}"#).unwrap();
 
     for (kind, source, member) in [
         ("safetensors", &standalone, standalone.clone()),
@@ -218,6 +239,18 @@ fn a_prepared_large_source_can_be_read_proposed_and_applied() {
             ),
             &proof,
         );
+        if kind == "hf" {
+            fs::write(hf.join(".cache/huggingface/download/later.lock"), "x").unwrap();
+        }
+        let weights = |path: &Path| json!({"host":"b","kind":"weight-calibration","path":path});
+        let tuned = rig.succeed(
+            &format!("{kind}-tune"),
+            json!({"kind":"weight_tune",
+                "inputs":[input, weights(&calibration), weights(&held_out)],
+                "options":{"tensor":"layer.weight","indices":[[0,1]],"max_update":1.0,"source_sha256":sha}}),
+            &proof,
+        );
+        assert_eq!(tuned["proposal"]["edits"][0]["after"], 3.0);
         let artifact = &proposed["artifact"];
         let proposal = json!({"host":"b","kind":"weight-edit-proposal","path":artifact["path"]});
         // The proposal is an output of this worker, outside the model folders.
@@ -231,6 +264,25 @@ fn a_prepared_large_source_can_be_read_proposed_and_applied() {
             &proof,
         );
         assert_eq!(applied["verified"], true);
+        if kind == "hf" {
+            let output = Path::new(applied["artifact"]["path"].as_str().unwrap());
+            let mut names: Vec<_> = fs::read_dir(output)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            assert_eq!(
+                names,
+                [
+                    "config.json",
+                    first,
+                    second,
+                    "model.safetensors.index.json",
+                    "tokenizer.json",
+                    "tokenizer_config.json"
+                ]
+            );
+        }
 
         // A same-size change that keeps the recorded stamps: only the chunk
         // check of the consumed bytes can find it.
@@ -244,6 +296,7 @@ fn a_prepared_large_source_can_be_read_proposed_and_applied() {
             .root
             .join("state/weight-proofs")
             .join(&proof.bundle_sha256)
+            .join(format!("{:x}", Sha256::digest(source.to_str().unwrap())))
             .join("record.json");
         let mut stored: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
         for row in stored["members"].as_array_mut().unwrap() {

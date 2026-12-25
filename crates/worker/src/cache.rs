@@ -153,6 +153,9 @@ pub fn describe_bounded(
     describe_inner(p, kind, boundary, phase, progress, max_bytes, false)
 }
 
+/// The kind of an indexed source of a weight job: only its members are read.
+pub const WEIGHT_MEMBERS: &str = "weight-members";
+
 pub fn describe_exact_file(p: &Path, progress: &mut Notify) -> Result<Description> {
     let boundary = p.parent().context("source has no parent")?;
     describe_inner(p, "", boundary, "hash_input", progress, u64::MAX, true)
@@ -187,7 +190,13 @@ fn describe_inner(
             root.starts_with(boundary),
             "bundle outside the configured source root"
         );
-        walk(&root, &root, &mut files, 0, progress)?;
+        if kind == WEIGHT_MEMBERS {
+            for (name, _) in brewery_worker::weight_source::inventory(&root, "hf")? {
+                push(&root, &root.join(name), &mut files, progress)?;
+            }
+        } else {
+            walk(&root, &root, &mut files, 0, progress)?;
+        }
     } else {
         root = p.parent().context("source has no parent")?.to_owned();
         ensure!(

@@ -3,6 +3,7 @@ use crate::{Bundle, Entry, absolute, decode_limited, is_digest, relative, tree_d
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     ffi::CString,
     fs,
     os::{
@@ -73,6 +74,51 @@ pub fn verify_limit(value: Option<&str>) -> Result<u64> {
     Ok(limit)
 }
 
+/// The small files of a checkpoint that are not weights.
+pub fn metadata_file(name: &str) -> bool {
+    matches!(
+        name,
+        "config.json"
+            | "generation_config.json"
+            | "tokenizer.json"
+            | "tokenizer_config.json"
+            | "special_tokens_map.json"
+            | "added_tokens.json"
+            | "vocab.json"
+            | "chat_template.json"
+            | "merges.txt"
+            | "vocab.txt"
+            | "tokenizer.model"
+            | "spiece.model"
+            | "sentencepiece.bpe.model"
+            | "chat_template.jinja"
+            | INDEX
+    )
+}
+
+/// The shard files that the index names.
+fn indexed_shards(path: &Path) -> Result<BTreeSet<String>> {
+    #[derive(Deserialize)]
+    struct Index {
+        weight_map: BTreeMap<String, String>,
+    }
+    let index: Index = decode_limited(open_regular(&path.join(INDEX))?, LIMIT)
+        .context("invalid SafeTensors index")?;
+    let shards: BTreeSet<_> = index.weight_map.into_values().collect();
+    ensure!(
+        !shards.is_empty()
+            && shards
+                .iter()
+                .all(|name| name.ends_with(".safetensors") && !name.contains('/')),
+        "unsafe shard name in the SafeTensors index"
+    );
+    Ok(shards)
+}
+
+/// The members of a source. A directory without subdirectories is its own list
+/// of members. With subdirectories, such as the `.cache` of a Hub client, only
+/// the index, the shards that it names and the metadata files are members;
+/// nothing else is followed or read.
 pub fn inventory(path: &Path, kind: &str) -> Result<Vec<(String, fs::Metadata)>> {
     absolute(path)?;
     ensure!(
@@ -85,21 +131,45 @@ pub fn inventory(path: &Path, kind: &str) -> Result<Vec<(String, fs::Metadata)>>
             path.is_dir(),
             "HF weight source must be an indexed directory"
         );
+        let mut nested = false;
+        let mut children = Vec::new();
         for child in fs::read_dir(path)? {
-            ensure!(members.len() < 4096, "too many HF bundle members");
             let child = child?;
-            let name = child
-                .file_name()
+            let meta = fs::symlink_metadata(child.path())?;
+            if meta.is_dir() {
+                nested = true;
+                continue;
+            }
+            ensure!(children.len() < 4096, "too many HF bundle members");
+            children.push((child.file_name(), meta));
+        }
+        let shards = if nested {
+            let shards = indexed_shards(path)?;
+            children.retain(|(name, _)| {
+                name.to_str()
+                    .is_some_and(|name| metadata_file(name) || shards.contains(name))
+            });
+            shards
+        } else {
+            BTreeSet::new()
+        };
+        for (name, meta) in children {
+            let name = name
                 .into_string()
                 .map_err(|_| anyhow::anyhow!("invalid HF member name"))?;
             relative(&name)?;
-            let meta = fs::symlink_metadata(child.path())?;
             ensure!(
                 meta.is_file() && meta.nlink() == 1,
                 "HF requires flat regular files without links"
             );
             members.push((name, meta));
         }
+        ensure!(
+            shards
+                .iter()
+                .all(|shard| members.iter().any(|(name, _)| name == shard)),
+            "a shard that the SafeTensors index names is missing"
+        );
         ensure!(
             members.iter().any(|(name, _)| name == INDEX)
                 && members

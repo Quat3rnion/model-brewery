@@ -455,7 +455,11 @@ fn preparation_makes_a_large_source_readable_without_hashing_it_again() {
         result["bytes"],
         members.iter().map(|m| m.bytes).sum::<u64>()
     );
-    let store = rig.root.join("state/weight-proofs").join(&bundle);
+    let store = rig
+        .root
+        .join("state/weight-proofs")
+        .join(&bundle)
+        .join(sha(source.to_str().unwrap().as_bytes()));
     let index = fs::read(store.join("index.json")).unwrap();
     assert_eq!(result["index_sha256"], sha(&index));
     assert_eq!(result["index_bytes"], index.len());
@@ -620,6 +624,119 @@ fn folders_are_the_full_list_and_never_the_backend_download_area() {
     let effective = backend.probe(Overrides::default());
     let supported = effective["supported"].as_array().unwrap();
     assert!(!supported.contains(&json!("directories")), "{supported:?}");
+}
+
+fn proof_of(done: &Value) -> Proof {
+    Proof {
+        bundle_sha256: done["result"]["bundle_sha256"].as_str().unwrap().into(),
+        index_sha256: done["result"]["index_sha256"].as_str().unwrap().into(),
+    }
+}
+
+/// An indexed checkpoint with a Hub client cache beside it.
+fn snapshot(dir: &Path) {
+    fs::create_dir_all(dir.join(".cache/huggingface/download")).unwrap();
+    for (name, text) in [
+        ("model-00001-of-00001.safetensors", "shard"),
+        (
+            "model.safetensors.index.json",
+            r#"{"weight_map":{"layer.weight":"model-00001-of-00001.safetensors"}}"#,
+        ),
+        ("config.json", "{}"),
+        ("tokenizer.json", "{}"),
+        ("modeling_fixture.py", "pass"),
+        (".cache/huggingface/download/config.json.metadata", "commit"),
+    ] {
+        fs::write(dir.join(name), text).unwrap();
+    }
+}
+
+#[test]
+fn only_the_checkpoint_members_of_a_snapshot_with_a_cache_are_bound() {
+    let rig = Rig::new(|_, _| {});
+    let dir = rig.src.join("snapshot");
+    snapshot(&dir);
+    std::os::unix::fs::symlink("/etc/hostname", dir.join("unrelated-link")).unwrap();
+    let none = settings(Overrides::default(), None);
+    // The bounded fallback and a preparation see the same members.
+    rig.start("fallback", &inspect(&dir, "hf"), &none);
+    assert_eq!(rig.finish("fallback")["state"], "succeeded");
+    rig.dispatcher(&["start", "b", "prep"], Some(&prepare(&dir, "hf")));
+    let done = rig.finish("prep");
+    assert_eq!(done["result"]["members"], 4, "{done}");
+    let state = |id: &str| -> Value {
+        let path = rig.root.join("state/jobs").join(id).join("state.json");
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    };
+    assert_eq!(
+        state("fallback")["inputs"]["0"]["bundle_sha256"],
+        done["result"]["bundle_sha256"]
+    );
+    let proven = settings(Overrides::default(), Some(proof_of(&done)));
+    fs::write(dir.join(".cache/huggingface/download/more.lock"), "x").unwrap();
+    fs::create_dir(dir.join(".cache/new")).unwrap();
+    rig.start("cached", &inspect(&dir, "hf"), &proven);
+    let cached = rig.finish("cached");
+    assert_eq!(cached["state"], "succeeded", "{cached}");
+
+    // A link among the bound members is still refused.
+    fs::remove_file(dir.join("config.json")).unwrap();
+    std::os::unix::fs::symlink(dir.join("tokenizer.json"), dir.join("config.json")).unwrap();
+    let denied = rig.dispatcher(&["start", "b", "linked"], Some(&prepare(&dir, "hf")));
+    assert_eq!(denied["state"], "failed", "{denied}");
+    fs::remove_file(dir.join("config.json")).unwrap();
+    fs::hard_link(dir.join("tokenizer.json"), dir.join("config.json")).unwrap();
+    let denied = rig.dispatcher(&["start", "b", "hard"], Some(&prepare(&dir, "hf")));
+    assert_eq!(denied["state"], "failed", "{denied}");
+}
+
+#[test]
+fn a_remote_editor_accepts_several_folders_from_the_settings() {
+    let rig = Rig::new(|_, config| config["weight_editor_host"] = json!("b"));
+    let other = rig.root.join("other");
+    fs::create_dir(&other).unwrap();
+    let chosen = settings(
+        Overrides {
+            directories: Some(vec![rig.src.clone(), other.clone()]),
+            ..Overrides::default()
+        },
+        None,
+    );
+    for (id, directory) in [("first", &rig.src), ("second", &other)] {
+        let model = directory.join("model.safetensors");
+        fs::write(&model, id).unwrap();
+        let reply = rig.start(id, &inspect(&model, "safetensors"), &chosen);
+        assert_eq!(reply["state"], "queued", "{reply}");
+        assert_eq!(rig.finish(id)["state"], "succeeded");
+    }
+}
+
+#[test]
+fn two_copies_of_one_source_each_keep_a_record() {
+    let rig = Rig::new(|_, _| {});
+    let copies: Vec<_> = ["one", "two"]
+        .iter()
+        .map(|name| {
+            let dir = rig.src.join(name);
+            fs::create_dir(&dir).unwrap();
+            let model = dir.join("model.safetensors");
+            fs::write(&model, b"the same bytes").unwrap();
+            let id = format!("prep-{name}");
+            rig.dispatcher(&["start", "b", &id], Some(&prepare(&model, "safetensors")));
+            (model, proof_of(&rig.finish(&id)))
+        })
+        .collect();
+    assert_eq!(copies[0].1.bundle_sha256, copies[1].1.bundle_sha256);
+    for (index, (model, proof)) in copies.iter().enumerate() {
+        let id = format!("read-{index}");
+        rig.start(
+            &id,
+            &inspect(model, "safetensors"),
+            &settings(Overrides::default(), Some(proof.clone())),
+        );
+        let done = rig.finish(&id);
+        assert_eq!(done["state"], "succeeded", "{done}");
+    }
 }
 
 #[test]

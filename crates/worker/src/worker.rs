@@ -300,13 +300,13 @@ impl Config {
             .context("set BREWERY_WORKER_CONFIG")?
             .canonicalize()?;
         let cfg: Config = load(&path)?;
-        cfg.validate(&path)?;
+        cfg.validate(&path, false)?;
         Ok((cfg, path))
     }
 
     /// The role and safety checks of a configuration. Settings repeat them on
-    /// their result.
-    fn validate(&self, path: &Path) -> Result<()> {
+    /// their result, and `listed` says that they replaced the model folders.
+    fn validate(&self, path: &Path, listed: bool) -> Result<()> {
         let cfg = self;
         if let Some(queue) = &cfg.hf_gguf_build_queue {
             absolute(queue)?;
@@ -465,7 +465,8 @@ impl Config {
         if let Some(host) = &cfg.weight_editor_host {
             token(host)?;
             ensure!(
-                cfg.source_roots.len() == 1
+                // The installation has one directory; settings can list more.
+                (cfg.source_roots.len() == 1 || listed && !cfg.source_roots.is_empty())
                     && cfg.source_grants.is_empty()
                     && cfg.admission.is_none()
                     && cfg.hy4_plan.is_none()
@@ -760,8 +761,11 @@ impl Worker {
     }
 
     /// The same worker with the settings of one job.
-    fn configured(&self, settings: &worker_settings::Settings) -> Result<Self> {
-        let (cfg, cfg_path, applied) = configure::build(settings, false)?;
+    fn configured(&self, settings: &worker_settings::Settings, job: Option<&Job>) -> Result<Self> {
+        let source = job
+            .and_then(|job| job.inputs.first())
+            .map(|input| input.path.as_path());
+        let (cfg, cfg_path, applied) = configure::build(settings, false, source)?;
         Ok(Self {
             cache: Cache {
                 complete: self.cache.complete.clone(),
@@ -3232,6 +3236,8 @@ impl Worker {
                     // its name resembles a split GGUF; never open siblings.
                     let describe_kind = if expected.is_some() && input.kind == "gguf" {
                         "safetensors"
+                    } else if native_safe && input.kind == "hf" {
+                        cache::WEIGHT_MEMBERS
                     } else {
                         &input.kind
                     };
@@ -3520,7 +3526,7 @@ impl Worker {
                 settings: receipt(snapshot),
             });
         }
-        let configured = self.configured(settings)?;
+        let configured = self.configured(settings, None)?;
         let _state = self.state_lock()?;
         let reply = configured.prepare(id, action, job)?;
         let snapshot = &configured.applied.as_ref().expect("configured").snapshot;
@@ -3539,9 +3545,12 @@ impl Worker {
             | Rpc::Plan { id, .. }
             | Rpc::Write { id, .. }
             | Rpc::Seal { id, .. } = &request
-            && let Some(snapshot) = self.record(id)?.and_then(|r| r.snapshot)
+            && let Some(record) = self.record(id)?
+            && let Some(snapshot) = record.snapshot
         {
-            return self.configured(&snapshot.settings)?.handle(request);
+            return self
+                .configured(&snapshot.settings, record.job.as_ref())?
+                .handle(request);
         }
         ensure!(
             self.cfg.scratch_access.is_none()
@@ -3781,9 +3790,9 @@ impl Worker {
                                 .filter(|p| {
                                     matches!(p.phase.as_str(), "inventory_output" | "verify_output")
                                         || p.phase == "hash_input"
-                                            && r.job.as_ref().is_some_and(|j| {
-                                                j.kind == weight_source::PREPARE
-                                            })
+                                            && r.job
+                                                .as_ref()
+                                                .is_some_and(|j| j.kind == weight_source::PREPARE)
                                 })
                                 .or_else(|| progress::engine(&base, started))
                         }
@@ -4111,7 +4120,7 @@ fn main() {
                     Rpc::Protocol => json!({"protocol": PROTOCOL}),
                     // Read-only: it creates no state and starts no job.
                     Rpc::SettingsProbe { settings } => {
-                        let (_, _, applied) = configure::build(&settings, true)?;
+                        let (_, _, applied) = configure::build(&settings, true, None)?;
                         to_value(worker_settings::ProbeReply {
                             digest: settings.digest.clone(),
                             effective: applied.snapshot.effective,

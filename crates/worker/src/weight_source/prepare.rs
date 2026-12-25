@@ -9,7 +9,10 @@ use serde_json::{Value, json};
 use std::{
     fs,
     io::{Read, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{DirBuilderExt, MetadataExt},
+    },
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -69,10 +72,18 @@ struct Record {
     completed_at_ms: u64,
 }
 
+/// The directory of one record. Two copies of the same content have different
+/// paths, so each keeps its own record.
+fn record_directory(root: &Path, bundle_sha256: &str, source: &Path) -> PathBuf {
+    root.join(DIRECTORY)
+        .join(bundle_sha256)
+        .join(chunks::sha(source.as_os_str().as_bytes()))
+}
+
 /// The index file of a record. Settings name a record only by digest, so the
-/// worker always derives the path itself.
-pub fn index_path(root: &Path, proof: &Proof) -> PathBuf {
-    root.join(DIRECTORY).join(&proof.bundle_sha256).join(INDEX)
+/// worker always derives the path itself from them and the job input.
+pub fn index_path(root: &Path, proof: &Proof, source: &Path) -> PathBuf {
+    record_directory(root, &proof.bundle_sha256, source).join(INDEX)
 }
 
 fn members(path: &Path, kind: &str) -> Result<Vec<Member>> {
@@ -110,7 +121,7 @@ pub fn check(root: &Path, proof: &Proof, source: &Path, kind: &str) -> Result<()
             is_digest(&proof.bundle_sha256) && is_digest(&proof.index_sha256),
             "invalid proof"
         );
-        let index = index_path(root, proof);
+        let index = index_path(root, proof, source);
         let record: Record = serde_json::from_slice(&read(&index.with_file_name(RECORD))?)?;
         ensure!(
             record.schema == SCHEMA
@@ -343,7 +354,7 @@ pub fn prepare(options: &Options, tick: &mut dyn FnMut(Progress) -> Result<()>) 
 /// The record is written last, so a partial publication selects nothing.
 fn publish(root: &Path, record: &Record, index: &[u8]) -> Result<()> {
     let store = root.join(DIRECTORY);
-    let directory = store.join(&record.bundle_sha256);
+    let directory = record_directory(root, &record.bundle_sha256, &record.source);
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true).mode(0o700).create(&directory)?;
     ensure!(
@@ -355,6 +366,7 @@ fn publish(root: &Path, record: &Record, index: &[u8]) -> Result<()> {
     temp.as_file().sync_all()?;
     temp.persist(directory.join(INDEX))?;
     atomic(&directory.join(RECORD), record)?;
+    fs::File::open(store.join(&record.bundle_sha256))?.sync_all()?;
     fs::File::open(&store)?.sync_all()?;
     fs::File::open(root)?.sync_all()?;
     Ok(())

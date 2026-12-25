@@ -411,33 +411,18 @@ pub fn editor_input(
         let mut has_shard = false;
         for (i, child) in fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))?.enumerate() {
             ensure!(i < 4096, "Too many HF model files");
-            let name = child?.file_name();
+            let child = child?;
+            // A subdirectory, such as a Hub client cache, is never a member.
+            if child.file_type()?.is_dir() {
+                continue;
+            }
+            let name = child.file_name();
             let name = name.to_str().context("Invalid HF model filename")?;
             ensure!(
                 crate::valid_basename(name)
                     && !name.starts_with('.')
                     && (name.ends_with(".safetensors")
-                        || matches!(
-                            name,
-                            "config.json"
-                                | "generation_config.json"
-                                | "tokenizer.json"
-                                | "tokenizer_config.json"
-                                | "special_tokens_map.json"
-                                | "added_tokens.json"
-                                | "vocab.json"
-                                | "chat_template.json"
-                                | crate::weight_source::INDEX
-                        )
-                        || matches!(
-                            name,
-                            "merges.txt"
-                                | "vocab.txt"
-                                | "tokenizer.model"
-                                | "spiece.model"
-                                | "sentencepiece.bpe.model"
-                                | "chat_template.jinja"
-                        )),
+                        || crate::weight_source::metadata_file(name)),
                 "The HF model directory contains a non-model file"
             );
             regular_member(&dir, Path::new(name))?;

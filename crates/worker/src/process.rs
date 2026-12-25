@@ -87,8 +87,10 @@ pub fn supervise(w: &Worker, id: &str) -> Result<()> {
     };
     let base = w.directory(id)?;
     let configured;
-    let (w, ready) = match w.record(id)?.and_then(|r| r.snapshot) {
-        Some(snapshot) => match w.configured(&snapshot.settings) {
+    let record = w.record(id)?;
+    let job = record.as_ref().and_then(|r| r.job.as_ref());
+    let (w, ready) = match record.as_ref().and_then(|r| r.snapshot.as_ref()) {
+        Some(snapshot) => match w.configured(&snapshot.settings, job) {
             Ok(worker) => {
                 configured = worker;
                 (&configured, Ok(()))
@@ -182,8 +184,7 @@ pub fn supervise(w: &Worker, id: &str) -> Result<()> {
             Ok(value) => Reply::success(value),
             Err(e) => {
                 let mut reply = Reply::error(e.to_string());
-                if reply.error_code.is_none()
-                    && w.applied.as_ref().is_some_and(|a| a.unavailable())
+                if reply.error_code.is_none() && w.applied.as_ref().is_some_and(|a| a.unavailable())
                 {
                     reply.error_code = Some("setting_unavailable".into());
                 }

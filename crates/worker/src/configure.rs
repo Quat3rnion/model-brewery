@@ -145,9 +145,7 @@ fn overlay(cfg: &mut Config, out: &Baseline) {
         set_field(cfg, id, path.clone());
     }
     if let Some(publish) = cfg.hf_publish.as_mut() {
-        publish
-            .gguf_split_sha256
-            .clone_from(&out.gguf_split_sha256);
+        publish.gguf_split_sha256.clone_from(&out.gguf_split_sha256);
     }
 }
 
@@ -156,8 +154,14 @@ fn set_field(cfg: &mut Config, id: ToolId, path: PathBuf) {
         ToolId::Admission => cfg.admission = Some(path),
         ToolId::HfGgufBuildQueue => cfg.hf_gguf_build_queue = Some(path),
         ToolId::Exl3GpuQueue => cfg.exl3_gpu_queue = Some(path),
-        ToolId::QsaPython => cfg.qsa_training.iter_mut().for_each(|q| q.python = path.clone()),
-        ToolId::QsaTrainer => cfg.qsa_training.iter_mut().for_each(|q| q.trainer = path.clone()),
+        ToolId::QsaPython => cfg
+            .qsa_training
+            .iter_mut()
+            .for_each(|q| q.python = path.clone()),
+        ToolId::QsaTrainer => cfg
+            .qsa_training
+            .iter_mut()
+            .for_each(|q| q.trainer = path.clone()),
         ToolId::QsaGpuQueue => cfg
             .qsa_training
             .iter_mut()
@@ -166,7 +170,10 @@ fn set_field(cfg: &mut Config, id: ToolId, path: PathBuf) {
             .hgn_edit
             .iter_mut()
             .for_each(|e| e.build_admission = path.clone()),
-        ToolId::Hfr => cfg.hf_download.iter_mut().for_each(|d| d.hfr = path.clone()),
+        ToolId::Hfr => cfg
+            .hf_download
+            .iter_mut()
+            .for_each(|d| d.hfr = path.clone()),
         ToolId::PublishPython => cfg
             .hf_publish
             .iter_mut()
@@ -368,7 +375,11 @@ fn check_tool(id: ToolId, state: &mut ToolState, forbidden: &[PathBuf]) {
         }
         let sha = file_sha256(&path).map_err(|_| "the file cannot be read or is too large")?;
         state.sha256 = Some(sha.clone());
-        if state.required_sha256.as_ref().is_some_and(|pin| *pin != sha) {
+        if state
+            .required_sha256
+            .as_ref()
+            .is_some_and(|pin| *pin != sha)
+        {
             return Err("SHA-256 differs from the required pin");
         }
         Ok(())
@@ -381,13 +392,17 @@ fn check_tool(id: ToolId, state: &mut ToolState, forbidden: &[PathBuf]) {
 fn role_allows(edit: impl FnOnce(&mut Config)) -> bool {
     Config::load().is_ok_and(|(mut cfg, path)| {
         edit(&mut cfg);
-        cfg.validate(&path).is_ok()
+        cfg.validate(&path, false).is_ok()
     })
 }
 
 /// The configuration of one request. A probe checks all tools and reports
 /// their versions; a job checks only what the settings replace.
-pub fn build(settings: &Settings, probe: bool) -> Result<(Config, PathBuf, Applied)> {
+pub fn build(
+    settings: &Settings,
+    probe: bool,
+    source: Option<&Path>,
+) -> Result<(Config, PathBuf, Applied)> {
     settings.verify()?;
     let (mut cfg, path) = Config::load()?;
     let limits = machine(&cfg);
@@ -403,7 +418,7 @@ pub fn build(settings: &Settings, probe: bool) -> Result<(Config, PathBuf, Appli
         }
     }
     overlay(&mut cfg, &out);
-    cfg.validate(&path)
+    cfg.validate(&path, overrides.directories.is_some())
         .context("settings are not valid for this worker installation")?;
 
     let requested_directories = overrides.directories.as_deref().unwrap_or_default();
@@ -432,16 +447,11 @@ pub fn build(settings: &Settings, probe: bool) -> Result<(Config, PathBuf, Appli
         };
         // A probe measures the hash of a new tool; the caller saves both.
         if probe
-            && choice
-                .is_some_and(|c| c.sha256.is_none() && installed.as_deref() != Some(&c.path))
+            && choice.is_some_and(|c| c.sha256.is_none() && installed.as_deref() != Some(&c.path))
         {
             state.required_sha256 = None;
         }
-        check_tool(
-            id,
-            state,
-            if choice.is_some() { &forbidden } else { &[] },
-        );
+        check_tool(id, state, if choice.is_some() { &forbidden } else { &[] });
         // The configured path can be a link that selects the behaviour.
         let started = choice.map(|c| c.path.as_path()).or(installed.as_deref());
         if state.ok && probe && is_program(id) {
@@ -469,8 +479,8 @@ pub fn build(settings: &Settings, probe: bool) -> Result<(Config, PathBuf, Appli
     }
     debug_assert!(!choices.contains_key(&NOT_A_PATH));
     effective.worker_build = file_sha256(Path::new("/proc/self/exe"))?;
-    if let Some(proof) = &settings.proof {
-        let index = weight_source::prepare::index_path(&cfg.root, proof);
+    if let (Some(proof), Some(source)) = (&settings.proof, source) {
+        let index = weight_source::prepare::index_path(&cfg.root, proof, source);
         cfg.engine_env.insert(
             weight_source::CHUNK_INDEX.into(),
             index
