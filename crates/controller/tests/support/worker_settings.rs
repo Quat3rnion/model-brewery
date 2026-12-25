@@ -66,6 +66,9 @@ fn settings_are_saved_verified_and_kept_over_a_failed_check_and_a_restart() {
     assert_eq!(before["revision"], 0);
     assert_eq!(field(&before, "root")["editable"], false);
     assert_eq!(field(&before, "directories")["editable"], false);
+    for name in ["tools.admission", "tools.exl3_gpu_queue", "tools.hf_gguf_build_queue"] {
+        assert_eq!(field(&before, name)["editable"], true, "{name}");
+    }
 
     save(&app, 0, json!({"cpu_threads":12}));
     let saved = lane(&app, "beta");
@@ -76,6 +79,8 @@ fn settings_are_saved_verified_and_kept_over_a_failed_check_and_a_restart() {
     assert_eq!(saved["build"], "test-build");
     assert_eq!(field(&saved, "cpu_threads")["max"], 32);
     assert_eq!(field(&saved, "formats.hgn")["editable"], false);
+    // A tool that stands alone can be added after a check too.
+    assert_eq!(field(&saved, "tools.admission")["editable"], true);
 
     let stale = action(&app, "set_worker_settings", 0, json!({}), 409);
     assert_eq!(stale["code"], "revision_conflict");
@@ -276,54 +281,36 @@ fn an_update_needs_an_installed_worker_and_the_current_revision() {
 }
 
 #[test]
-fn a_backend_editor_folder_admits_a_file_without_a_download_receipt() {
+fn the_backend_editor_takes_no_directories_and_lists_every_tool_it_can_have() {
     let mut app = Fixture::new();
     fs::write(app.path("protocol"), "3").unwrap();
     super::hf_download::launch_backend(&mut app);
-    let model = json!({"host":"backend-hf","kind":"hf","path":"/srv/models/qwen"});
-    app.json("POST", "/api/models", Some(model.clone()), 400);
-    app.json(
+    let refused = app.json(
         "POST",
         "/api/admin/actions",
         Some(json!({"action":"set_worker_settings","worker":"backend-hf","lane":"editor",
             "revision":0,"overrides":{"directories":["/srv/models"]}})),
-        200,
+        422,
     );
-    for path in ["/srv/elsewhere/qwen", "/srv/models/../qwen"] {
-        let mut outside = model.clone();
-        outside["path"] = json!(path);
-        app.json("POST", "/api/models", Some(outside), 400);
-    }
-    let id = app.json("POST", "/api/models", Some(model), 201)["id"].clone();
-    app.touch("weight-fixture");
-    let job = app.enqueue(json!({"kind":"weight_inspect","input_ids":[id],
-        "options":{"mode":"inventory","offset":0,"limit":4}}));
-    app.await_job(&job, |job| job["state"] == "succeeded");
-    assert_eq!(app.launches(), [format!("{job} start-configured backend-hf")]);
-
-    // The list is the whole list: a model outside it is named, and its jobs fail.
-    let state = app.json(
-        "POST",
-        "/api/admin/actions",
-        Some(json!({"action":"set_worker_settings","worker":"backend-hf","lane":"editor",
-            "revision":1,"overrides":{"directories":["/srv/other"]}})),
-        200,
-    );
+    assert_eq!(refused["field"], "directories");
+    let state = app.json("GET", "/api/admin/state", None, 200);
     let backend = state["hosts"]
         .as_array()
         .unwrap()
         .iter()
         .find(|row| row["id"] == "backend-hf")
         .unwrap();
-    assert_eq!(backend["lanes"][0]["outside_models"], json!(["qwen"]), "{backend}");
-    let refused = app.json(
-        "POST",
-        "/api/jobs",
-        Some(json!({"kind":"weight_inspect","input_ids":[id],
-            "options":{"mode":"inventory","offset":0,"limit":8}})),
-        400,
+    let editor = &backend["lanes"][0];
+    let directories = field(editor, "directories");
+    assert_eq!(directories["editable"], false);
+    assert_eq!(
+        directories["reason"],
+        "This worker reads only the files that it downloaded and verified. \
+         Add a folder on a local worker instead."
     );
-    assert!(refused["error"].as_str().unwrap().contains("qwen is outside"));
+    for name in ["tools.weight_edit", "tools.weight_tune", "tools.exl3_gpu_queue"] {
+        assert_eq!(field(editor, name)["editable"], true, "{name}");
+    }
 }
 
 #[test]

@@ -151,9 +151,20 @@ impl Target {
         }
     }
 
-    /// Editors that are not controller-local accept additional directories.
-    fn takes_directories(&self) -> bool {
-        self.lane == Lane::Editor && !self.local_edit
+    /// Why this lane takes no model directory list. Only a remote editor does.
+    fn no_directories(&self) -> Option<&'static str> {
+        if self.host == crate::backend_hf::ID {
+            Some(
+                "This worker reads only the files that it downloaded and verified. \
+                 Add a folder on a local worker instead.",
+            )
+        } else if self.local_edit {
+            Some("Use Model directories for this editor.")
+        } else if self.remote_editor.is_none() {
+            Some("This lane does not take model directories.")
+        } else {
+            None
+        }
     }
 
     /// The job that routes a dispatcher call to this lane.
@@ -634,11 +645,10 @@ fn check_overrides(app: &App, target: &Target, overrides: &Overrides) -> Result<
     overrides
         .validate()
         .map_err(|error| Fail::setting(error.field, error.reason))?;
-    if overrides.directories.is_some() && !target.takes_directories() {
-        return Err(Fail::setting(
-            "directories",
-            "this lane does not take additional directories",
-        ));
+    if overrides.directories.is_some()
+        && let Some(reason) = target.no_directories()
+    {
+        return Err(Fail::setting("directories", reason));
     }
     let Some(bounds) = app.settings.explicit_bounds(&target.host) else {
         return Ok(());
@@ -1074,22 +1084,6 @@ pub(crate) fn concurrency(app: &App, host: &str) -> Option<u64> {
     row.parsed().ok()?.concurrency.map(u64::from)
 }
 
-/// The additional directories of the backend editor.
-pub(crate) fn backend_directory(app: &App, path: &Path) -> bool {
-    let Some(admin) = &app.admin else {
-        return false;
-    };
-    let Ok(db) = admin.db.lock() else {
-        return false;
-    };
-    Policy::load(&db, crate::backend_hf::ID)
-        .ok()
-        .and_then(|mut policy| policy.lanes.remove(lane_key(Lane::Editor)))
-        .and_then(|row| row.parsed().ok())
-        .and_then(|overrides| overrides.directories)
-        .is_some_and(|directories| listed(&directories, path))
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct WeightPrepare {
@@ -1306,22 +1300,21 @@ fn fields(app: &App, target: &Target, effective: Option<&Value>) -> Vec<Value> {
     add(
         "directories",
         "directories",
-        if target.takes_directories() {
-            unsupported("directories")
-        } else if target.local_edit {
-            Some("Use Model directories for this editor.")
-        } else {
-            Some("This lane does not take additional directories.")
-        },
+        target.no_directories().or_else(|| unsupported("directories")),
     );
     for &id in ToolId::ALL {
-        if download && id != ToolId::Hfr {
+        // `gguf_safetensors` is an installation switch, not a path.
+        if download && id != ToolId::Hfr || id == ToolId::GgufSafetensors {
             continue;
         }
         let name = wire::tool_name(id);
-        let reason = unsupported(&name)
-            .filter(|_| !standalone(id))
-            .map(|_| "This worker installation does not use this tool.");
+        let reason = if id == ToolId::Admission && target.host == crate::backend_hf::ID {
+            Some("The editor of downloaded files takes no admission tool.")
+        } else {
+            unsupported(&name)
+                .filter(|_| !standalone(id))
+                .map(|_| "This worker installation does not use this tool.")
+        };
         add(&name, "tools", reason);
     }
     for (name, reason) in INSTALLATION {
@@ -1423,7 +1416,7 @@ pub(super) fn view(
         }
         let outside: Vec<String> = match requested.as_ref().ok().and_then(|r| r.directories.as_ref())
         {
-            Some(directories) if target.takes_directories() => store
+            Some(directories) if target.no_directories().is_none() => store
                 .models()?
                 .into_iter()
                 .filter(|model| {

@@ -4990,8 +4990,9 @@ the same host removes them.
   configuration sets, gets 422 `invalid_setting` with `field`.
 - `directories` is the full list of model folders of the lane. It replaces the
   installed list. An absent value keeps the installed list, and the verified
-  result shows that list. Only a remote editor and the backend editor take it.
-  The local editor uses Model directories.
+  result shows that list. Only a remote editor takes it. The local editor uses
+  Model directories. The backend worker reads only the files that it downloaded
+  and verified: add a folder on a local worker instead.
 - The change is not refused when it removes a folder that holds registered
   models. `outside_models` of the lane names them. A weight job on one of them
   fails and names the model.
@@ -5020,9 +5021,6 @@ relaunch and a recovery use the same snapshot. A job with settings starts only
 through `start-configured`. An older worker or dispatcher fails that job with
 `error_code` `setting_unavailable`. A job without settings runs as before, so
 an older worker stays usable. Transfers and cache cleanup take no settings.
-
-A backend model in a listed folder can be registered in the Library and read by
-weight jobs. It is not a download receipt: it cannot be published as one.
 
 ### Weight preparation
 
