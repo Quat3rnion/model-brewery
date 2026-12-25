@@ -7,7 +7,6 @@ planes. Q6G64(24) has no decoder yet (hyper-connection mixers only).
 from __future__ import annotations
 
 import functools
-import os
 import sys
 from pathlib import Path
 
@@ -22,11 +21,6 @@ import hgnenc as C  # noqa: E402
 import hgnht as T  # noqa: E402
 
 STORE_NAMES = {0: "Bf16", 5: "Q4Cp", 7: "Q8G64", 16: "Ht", 23: "I4r", 24: "Q6G64"}
-DEFAULT = os.environ.get(
-    "WSP_CHECKPOINT",
-    "/home/quaternion/models/Signal-3.8-Flash-Next-HGN-v2-abliterated-4d30467d-20261014T203725Z/model.hgn",
-)
-PLAIN = "/home/quaternion/models/Signal-3.8-Flash-Next-HGN-v2-4d30467d-20261014T203725Z/model.hgn"
 
 
 def _raw_plane(buf: bytes, shape, nbytes_per: int):
@@ -41,7 +35,7 @@ def _raw_plane(buf: bytes, shape, nbytes_per: int):
 
 
 class Checkpoint:
-    def __init__(self, path: str = DEFAULT):
+    def __init__(self, path: str):
         self.path = path
         self.version, self.ident, self.data_offset, entries = H.read(path)
         self.entries = {e.name: e for e in entries}
@@ -115,6 +109,6 @@ class Checkpoint:
 
 
 @functools.lru_cache(maxsize=1)
-def tokenizer(path: str = "/home/quaternion/models/Signal-3.8-Flash-Next-HGN-v2-abliterated-4d30467d-20261014T203725Z/tokenizer"):
+def tokenizer(path: str):
     from tokenizers import Tokenizer
     return Tokenizer.from_file(str(Path(path) / "tokenizer.json"))
