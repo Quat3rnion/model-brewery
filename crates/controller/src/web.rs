@@ -1232,7 +1232,7 @@ fn prepare_job(
         && request.options.get("registered").is_some()
     {
         let options =
-            crate::registered_evaluation::resolve_registered_pin(&store, request.options.clone())
+            crate::registered_evaluation::resolve_registered_pin(store, request.options.clone())
                 .map_err(ApiError::bad)?;
         request.with_options(options)
     } else {

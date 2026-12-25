@@ -10,7 +10,7 @@ const MAX_PASSES: usize = 32;
 const DEAD_BAND_AXIS: [f64; 7] = [2., 1., 1., -1., -1., -1., -1.];
 
 fn sign(i: usize, j: usize) -> f64 {
-    if (i & j).count_ones() % 2 == 0 {
+    if (i & j).count_ones().is_multiple_of(2) {
         1.
     } else {
         -1.

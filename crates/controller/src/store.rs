@@ -846,14 +846,14 @@ impl Store {
             }
             let (stage, artifact) = match job.kind.as_str() {
                 "inspect" => {
-                    conversion::preflight(&result, "inspect")?;
+                    conversion::preflight(result, "inspect")?;
                     ("plan", None)
                 }
                 "plan" => {
-                    conversion::preflight(&result, "plan")?;
+                    conversion::preflight(result, "plan")?;
                     ("convert", None)
                 }
-                "convert" => ("verify", Some(conversion::strata_artifact(&result, job)?)),
+                "convert" => ("verify", Some(conversion::strata_artifact(result, job)?)),
                 _ => return Err("unexpected STRATA workflow stage".into()),
             };
             // Like the GGUF artifact, the pack is registered only after

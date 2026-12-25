@@ -701,6 +701,8 @@ fn build(
     build_special(app, parent_id, supplied_pin, operations, merge, None, key)
 }
 
+// One short-lived value for each request. A box would not save useful memory.
+#[allow(clippy::large_enum_variant)]
 enum NativeEdit {
     Prune(prune::Params),
     Ablate(scratch::ablation::Plan, ablation::Evidence),

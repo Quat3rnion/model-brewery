@@ -34,3 +34,6 @@ uuid = { version = "1", features = ["serde", "v4"] }
 jsonschema = { version = "0.60", default-features = false }
 tempfile = "3"
 zstd = { version = "0.13.4", default-features = false }
+
+[lints]
+workspace = true

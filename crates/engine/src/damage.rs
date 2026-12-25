@@ -482,10 +482,8 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     let expanded_bytes = entries
         .values()
         .try_fold(reference.data, |n, entry| -> Result<u64> {
-            Ok(
-                n.checked_add(align(entry.tensor.bytes(0, STOCK)?, reference.align)?)
-                    .context("F32 GGUF size overflow")?,
-            )
+            n.checked_add(align(entry.tensor.bytes(0, STOCK)?, reference.align)?)
+                    .context("F32 GGUF size overflow")
         })?;
     let is_corpus = req.objective == Objective::CorpusNll;
     let gradient_bytes = if is_corpus { total } else { largest };

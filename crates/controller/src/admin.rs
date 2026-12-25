@@ -965,7 +965,7 @@ async fn change(
         _ => None,
     };
     if let Some((worker, lane, revision, change)) = lanes {
-        return Ok(tokio::spawn(async move {
+        return tokio::spawn(async move {
             let _lease = lease;
             let done = match change {
                 Lanes::Configure(overrides, save) => {
@@ -979,7 +979,7 @@ async fn change(
             done.unwrap_or_else(IntoResponse::into_response)
         })
         .await
-        .map_err(ApiError::storage)?);
+        .map_err(ApiError::storage);
     }
     // Keep an accepted management action scoped to the controller, not to the
     // browser connection. A disconnect cannot cause two helpers to overlap.

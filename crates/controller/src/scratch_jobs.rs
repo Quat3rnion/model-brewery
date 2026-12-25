@@ -72,7 +72,7 @@ pub(super) fn submit_convert(
             "this revision already has a private GGUF or conversion",
         ));
     }
-    let lane = admit(&app, &row.provenance.worker)?;
+    let lane = admit(app, &row.provenance.worker)?;
     let assets = store
         .model(&request.assets_id)
         .map_err(ApiError::storage)?

@@ -13,3 +13,6 @@ serde_json = "1"
 sha2 = "0.10.9"
 tempfile = "3.27"
 ureq = { version = "3.4.2", default-features = false, features = ["rustls", "json"] }
+
+[lints]
+workspace = true

@@ -59,7 +59,7 @@ fn head_and_body(app: &Fixture, path: &str, headers: &str) -> (String, Vec<u8>) 
     (String::from_utf8(data).unwrap().to_ascii_lowercase(), body)
 }
 
-fn ids<'a>(rows: &'a Value) -> Vec<&'a str> {
+fn ids(rows: &Value) -> Vec<&str> {
     rows.as_array()
         .unwrap()
         .iter()

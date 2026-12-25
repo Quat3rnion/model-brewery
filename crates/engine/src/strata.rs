@@ -83,8 +83,8 @@ fn sections(header: &[u8; PAGE as usize], file_bytes: u64) -> Result<Vec<Section
                 && le64(&entry[56..]) == 0
                 && sha256 != [0; 32]
                 && start >= PAGE
-                && start % PAGE == 0
-                && bytes % PAGE == 0,
+                && start.is_multiple_of(PAGE)
+                && bytes.is_multiple_of(PAGE),
             "unknown or misaligned Section {id}"
         );
         sections.push(Section {
@@ -346,7 +346,7 @@ fn trunk_geometry(name: &str, tier: &Tier) -> Option<(&'static [u64], &'static s
                     _ => return None,
                 });
             }
-            let full = (i + 1) % 4 == 0;
+            let full = (i + 1).is_multiple_of(4);
             let linear_in = if matches!(tier, Tier::Compact) {
                 "S6_K"
             } else {
@@ -486,7 +486,7 @@ fn directory(data: &[u8], section: &Section) -> Result<BTreeMap<&'static str, us
         let down = 2 * MOE + (2 * MOE * HIDDEN / 256) * CODE_BYTES[gu];
         let raw = down + (MOE * HIDDEN / 256) * CODE_BYTES[dn];
         ensure!(
-            start % PAGE == 0
+            start.is_multiple_of(PAGE)
                 && u64::from(le32(&entry[20..])) == down
                 && bytes == raw.div_ceil(PAGE) * PAGE,
             "misaligned WSP slab or invalid down offset at entry {i}"
@@ -639,8 +639,8 @@ pub fn verify_pack(path: &Path, progress: &Progress) -> Result<Value> {
     let sha256 = verify(&mut file, &header, &sections, stamp.bytes, progress)?;
     let current = open_regular(path).context("STRATA source changed")?;
     ensure!(
-        &wire::Stamp::new(&file.metadata()?) == &stamp
-            && &wire::Stamp::new(&current.metadata()?) == &stamp,
+        wire::Stamp::new(&file.metadata()?) == stamp
+            && wire::Stamp::new(&current.metadata()?) == stamp,
         "STRATA source changed"
     );
     let section_values: Vec<Value> = sections

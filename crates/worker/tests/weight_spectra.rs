@@ -105,7 +105,7 @@ fn alpha_minimum_ks_and_seeded_rank_one_spectrum_match_numpy() {
     let row = &result["tensors"][0]["source"];
     assert_eq!(row["method"], "randomized_top_32");
     assert_eq!(row["singular_values"].as_array().unwrap().len(), 32);
-    close(&row["singular_values"][0], 1540.181_807_450_016_5);
+    close(&row["singular_values"][0], 1_540.181_807_450_016_5);
     close(&row["singular_values"][1], 0.);
     close(&row["effective_rank"], 1.);
     close(&row["stable_rank"], 1.);

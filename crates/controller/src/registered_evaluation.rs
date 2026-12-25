@@ -227,6 +227,8 @@ impl LocalContrast {
     }
 }
 
+// One short-lived value for each request. A box would not save useful memory.
+#[allow(clippy::large_enum_variant)]
 #[derive(Deserialize, Serialize)]
 #[serde(untagged)]
 enum Registration {

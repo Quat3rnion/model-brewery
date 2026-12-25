@@ -296,7 +296,7 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
             .join(" ")
             .to_lowercase()
     };
-    if let None = &req.registered {
+    if req.registered.is_none() {
         let used: std::collections::BTreeSet<_> = pairs
             .iter()
             .map(|p| normalized(p.positive.user()))

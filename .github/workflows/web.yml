@@ -45,6 +45,7 @@ jobs:
       # Installs the toolchain of rust-toolchain.toml.
       - run: rustup toolchain install
       # The runtime tests that need native tools or hardware are ignored by default.
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - name: Test Hugging Face jobs through the real dispatcher and workers
         run: |

@@ -1311,7 +1311,7 @@ async fn drive(
         let result = if recovered {
             Err("Controller interrupted the spectral job; submit a new job".into())
         } else {
-            crate::spectra::run(app, &job, envelope).await
+            crate::spectra::run(app, job, envelope).await
         };
         return app.with_store(|store| -> Result<(), Error> {
         let mut current = store.job(&job.id)?.ok_or("active job disappeared")?;
@@ -1392,7 +1392,7 @@ async fn drive(
             if app.with_store(|store| store.is_conversion_stage(&job.id))? {
                 hosts = resumed(&hosts);
             }
-            let allowed = candidates(&job, &envelope, &hosts)
+            let allowed = candidates(job, &envelope, &hosts)
                 .iter()
                 .any(|h| h.id == job.host)
                 && envelope
@@ -1432,26 +1432,26 @@ async fn drive(
             }
         }
         let (op, reply) = if cancelling {
-            ("cancel", dispatch.call("cancel", &job, None, None).await)
+            ("cancel", dispatch.call("cancel", job, None, None).await)
         } else if launch {
             // Transfer staging can be long. Cancel intent is durable and the
             // worker's tombstone prevents a racing or abandoned launch. Both
             // dispatcher futures are scoped to this select and kill on drop.
             tokio::select! {
-                reply = dispatch.call(action, &job, Some(&envelope), settings.as_ref()) => (action, reply),
+                reply = dispatch.call(action, job, Some(&envelope), settings.as_ref()) => (action, reply),
                 result = wait_for_cancel(app, &job.id, dispatch.poll) => {
                     result?;
                     launch = false;
                     continue;
                 },
-                stalled = sample_launch_progress(app, dispatch, &job), if action != "cleanup" => {
+                stalled = sample_launch_progress(app, dispatch, job), if action != "cleanup" => {
                     stalled?;
                     let limit = dispatch.launch_timeout.as_secs();
                     (action, Err(format!("{action} made no progress for {limit} s").into()))
                 },
             }
         } else {
-            ("status", dispatch.call("status", &job, None, None).await)
+            ("status", dispatch.call("status", job, None, None).await)
         };
         let launching = launch && op == action;
         launch = false;
@@ -1487,7 +1487,7 @@ async fn drive(
                 }
                 update(
                     app,
-                    &job,
+                    job,
                     State::Running,
                     "Worker unavailable; keeping the compute slot",
                     Some(err.to_string()),
@@ -1516,7 +1516,7 @@ async fn drive(
                         {
                             update(
                                 app,
-                                &job,
+                                job,
                                 State::Failed,
                                 "Invalid STRATA receipt",
                                 Some("The worker did not return the expected STRATA structural receipt".into()),
@@ -1530,7 +1530,7 @@ async fn drive(
                         {
                             update(
                                 app,
-                                &job,
+                                job,
                                 State::Failed,
                                 if job.kind != brewery_worker::qsa::JOB {
                                     "Interrupted Hugging Face job was not registered"
@@ -1567,13 +1567,13 @@ async fn drive(
                         // Large file work must not run under the store lock.
                         let prepared = match &result {
                             Some(result) if !current.cancel_requested => {
-                                crate::scratch::prepare(app, &job, result.clone()).await
+                                crate::scratch::prepare(app, job, result.clone()).await
                             }
                             _ => None,
                         };
                         update_prepared(
                             app,
-                            &job,
+                            job,
                             State::Succeeded,
                             &reply.progress,
                             None,
@@ -1615,7 +1615,7 @@ async fn drive(
                         }
                         established = true;
                         if !cancelling && Instant::now() >= next_sample {
-                            record_sample(app, &job, Some(&reply.progress), reply.progress_detail);
+                            record_sample(app, job, Some(&reply.progress), reply.progress_detail);
                             next_sample = Instant::now() + cadence;
                         }
                     }
@@ -1623,7 +1623,7 @@ async fn drive(
                         if cancelling {
                             update(
                                 app,
-                                &job,
+                                job,
                                 State::Running,
                                 "Waiting for cancellation confirmation",
                                 None,
@@ -1637,7 +1637,7 @@ async fn drive(
                             interrupt = true;
                             update(
                                 app,
-                                &job,
+                                job,
                                 State::Running,
                                 "Interrupted; securing a worker cancellation before releasing the slot",
                                 None,
@@ -1685,7 +1685,7 @@ async fn drive(
                                 } else {
                                     None
                                 };
-                                record_sample(app, &job, Some(&reply.progress), detail);
+                                record_sample(app, job, Some(&reply.progress), detail);
                                 next_sample = Instant::now() + cadence;
                             }
                         }

@@ -534,7 +534,7 @@ fn encode_to_cache(
 
     let mut total = Metrics::default();
     let threads = if ht {
-        thread::available_parallelism().map_or(1, |n| ((n.get() + 1) / 2).clamp(1, 8))
+        thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2).clamp(1, 8))
     } else {
         1
     };

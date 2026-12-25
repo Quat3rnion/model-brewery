@@ -159,7 +159,7 @@ pub(crate) fn shard(file: File) -> Result<Shard> {
             43 => Some((1, 1)),     // F8_E4M3
             _ => None,
         } {
-            ensure!(tensor.shape[0] % block == 0, "invalid GGUF tensor row size");
+            ensure!(tensor.shape[0].is_multiple_of(block), "invalid GGUF tensor row size");
             tensor.shape[1..].iter().try_fold(
                 (tensor.shape[0] / block)
                     .checked_mul(width)

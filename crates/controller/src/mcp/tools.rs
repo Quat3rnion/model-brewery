@@ -890,6 +890,8 @@ impl Route {
         }
     }
 
+    // Method, query, write flag and body of one call, used in one place.
+    #[allow(clippy::type_complexity)]
     fn request(
         &self,
         mut args: Map<String, Value>,

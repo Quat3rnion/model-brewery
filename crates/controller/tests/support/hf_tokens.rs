@@ -514,7 +514,7 @@ fn indexed_token_removal(removal: Removal) {
         bytes: bytes.len() as u64,
         sha256: format!("{:x}", Sha256::digest(bytes)),
     };
-    let pin = brewery_worker::tree_digest(&[entry.clone()]);
+    let pin = brewery_worker::tree_digest(std::slice::from_ref(&entry));
     super::hf_download::seed_hf_scratch(
         &app,
         scratch,

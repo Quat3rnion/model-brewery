@@ -21,3 +21,6 @@ ureq = { version = "3.4.2", default-features = false, features = ["rustls"] }
 tiny_http = "0.12"
 url = "2"
 zstd = { version = "0.13.4", default-features = false }
+
+[lints]
+workspace = true
