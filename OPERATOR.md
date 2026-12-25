@@ -4971,7 +4971,7 @@ The worker enforces the resource limits it receives.
 | `set_host_policy` | Saves the pause state and restricted job types for a defined host. It needs the current host `revision`. |
 | `set_host_resources` | Replaces the resource overrides for a defined host. Use `{}` to inherit all worker settings. |
 | `set_worker_settings`, `probe_worker_settings` | Saves or checks the settings of one worker lane. See [Worker settings for each lane](#worker-settings-for-each-lane). |
-| `update_worker`, `rollback_worker` | Updates an installed SSH worker or remote editor in place, or goes back. It needs the current lane `revision`. It answers 409 `worker_busy` while the worker has queued or running jobs. |
+| `update_worker`, `rollback_worker` | Updates an installed SSH worker or remote editor in place, or goes back. It needs the current lane `revision`. An editor that already has the package of this release does not change. A rollback goes to the replaced install, or to the install that the lane had before its first update. It answers 409 `worker_busy` while the worker has queued or running jobs. |
 
 ### Worker settings for each lane
 
