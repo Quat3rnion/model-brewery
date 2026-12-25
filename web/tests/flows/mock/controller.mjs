@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { endedTotal, page, snapshot } from './history.mjs';
 import { check } from './validate.mjs';
-import { laneAction, prepareWeights } from './worker-settings.mjs';
+import { laneAction, prepareWeights, withOutside } from './worker-settings.mjs';
 import { catalog, ggufCatalog, conversion, conversionEligibility, detail, job, scenario, weightRead } from './scenarios.mjs';
 
 const hgnCatalog = JSON.parse(readFileSync(catalog, 'utf8'));
@@ -84,7 +84,7 @@ export async function startController(assets) {
       id: host.id, name: host.name, revision: 1, paused: false, draining: false,
       installed_jobs: jobs, allowed_jobs: jobs, disabled_jobs: [], resources: {}, effective_resources: {}, resource_bounds: null,
       weight_editor: { available: host.capabilities.weight_inspect, enabled: false, capabilities: host.capabilities },
-      model_directories: directories, lanes,
+      model_directories: directories, lanes: lanes.map((lane) => withOutside(data, host.id, lane)),
     };
   }) });
   const api = async (method, path, body, headers, search) => {

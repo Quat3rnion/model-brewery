@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { WorkerLane } from './contract.gen';
 import { ApiError, api, rejectedSubmission } from './api';
-import { SETTINGS, changedFields, compose, convert, fromQuantity, isCheckOf, laneForSection, matches, needsRecord, preparation, readLanes, showValue, toQuantity, tooOld, toolAnswer, toolFamilies, toolLabel, uncheckedTools, verifiedText, weightFix } from './worker-settings';
+import { SETTINGS, changedFields, compose, convert, fromQuantity, isCheckOf, laneForSection, matches, needsRecord, outsideModels, preparation, readLanes, showValue, toQuantity, tooOld, toolAnswer, toolFamilies, toolLabel, uncheckedTools, verifiedText, weightFix } from './worker-settings';
 
 const GiB = 1024 ** 3;
 const setting = (name: string) => SETTINGS.find((s) => s.name === name)!;
@@ -83,6 +83,14 @@ it('opens the lane that reads weights, and tells an old worker from a new one', 
   expect(tooOld(lane())).toBe(false);
   expect(readLanes(undefined)).toBeNull();
   expect(readLanes([{ id: 'editor' }, lane()])).toHaveLength(1);
+});
+
+it('names the registered models that a folder list leaves out, by the rule of the controller', () => {
+  const model = (id: string, path: string, over = {}) => ({ id, name: id, host: 'frame', kind: 'hf', path, ...over });
+  const models = [model('in', '/models/a'), model('root', '/models'), model('near', '/models-old/a'), model('up', '/models/../etc/a'),
+    model('output', '/state/a', { job_id: 'j' }), model('other', '/x', { host: 'b' }), model('kind', '/x', { kind: 'imatrix' })];
+  expect(outsideModels(models, 'frame', ['/models/']).map((m) => m.id)).toEqual(['near', 'up']);
+  expect(outsideModels(models, 'frame', []).map((m) => m.id)).toEqual(['in', 'root', 'near', 'up']);
 });
 
 it('search needs each word', () => {

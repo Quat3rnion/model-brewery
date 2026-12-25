@@ -237,7 +237,7 @@
             {#each st.hosts.filter(h => visitedHosts.includes(h.id)) as host (host.id)}
               {@const active = host.id === policy?.id}
               <div class:stack={active} hidden={!active}>
-                <WorkerSettings {host} {active} busy={blocked} send={sendLane} reload={reread} audit={st?.audit ?? []}>
+                <WorkerSettings {host} {active} busy={blocked} send={sendLane} reload={reread}>
                   {#snippet editor()}
                     <WeightEditorSettings {host} {active} policies={st?.hosts ?? []} busy={blocked} save={act} formatsBelow={!!host.lanes?.some(l => l.fields.some(f => f.name.startsWith('formats.')))}
                       onDirty={(dirty) => trackDraft(`editor:${host.id}`, host.id, dirty)} />

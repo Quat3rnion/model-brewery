@@ -30,7 +30,7 @@
     <label id="{uid}-name" for={uid}>{toolLabel(id)}</label>
     {#if answer}<Badge tone={answer.ok ? 'ok' : 'bad'} label={answer.ok ? 'New path checked' : 'New path has a problem'} />
     {:else if now}<Badge tone={now.ok ? isCurrent(lane) ? 'ok' : 'muted' : 'bad'} label={now.ok ? isCurrent(lane) ? 'Works' : 'Worked at the last check' : 'Problem'} />
-    {:else}<Badge tone="muted" label={lane.verified ? 'Not set' : 'Not checked'} />{/if}
+    {:else}<Badge tone="muted" label={lane.verified ? 'Not configured' : 'Not checked'} />{/if}
     {#if dirty}<Badge tone="warn" label="Unsaved" />{/if}
   </div>
   <div class="path">

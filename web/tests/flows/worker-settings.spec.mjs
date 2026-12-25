@@ -199,18 +199,89 @@ test('a save waits for a check that ends after its reply', async ({ page, contro
   expect(actions(controller).at(-1).overrides).toEqual({ tools: { gguf_quantizer: { path: '/opt/new/quantize', sha256: TOOL_SHA } } });
 });
 
-test('an update that fails after its reply says so', async ({ page, controller }) => {
+for (const [place, region, section] of [['status', 'Worker status and update', 'worker-status'], ['weight settings', 'Weight reading and editing', 'weight-reading']]) {
+  test(`an update that fails after its reply gives the cause at the button: ${place}`, async ({ page, controller }) => {
+    await controller.open(page, link('frame-old', section));
+    controller.respond('POST', '/api/admin/actions', async () => {
+      controller.silent((data) => { Object.assign(workerLane(data, 'frame-old'), { status: 'checking', reason: 'The worker update is running.' }); });
+      return { json: await (await fetch(`${controller.origin}/api/admin/state`)).json() };
+    });
+    const at = page.getByRole('region', { name: region });
+    await at.getByRole('button', { name: 'Update worker' }).click();
+    await expect(page.getByText('The worker update is running.')).toBeVisible();
+    const reason = 'The last update failed: the package needs 300 MB of free space.';
+    controller.silent((data) => {
+      const lane = workerLane(data, 'frame-old');
+      Object.assign(lane, { status: 'unsupported', reason: undefined, update: { ...lane.update, reason } });
+    });
+    await expect(at.getByRole('alert')).toHaveText(reason);
+    await expect(at.getByRole('button', { name: 'Update worker' })).toBeEnabled();
+  });
+}
+
+test('an update that fails in its reply gives the cause one time', async ({ page, controller }) => {
   await controller.open(page, link('frame-old', 'worker-status'));
-  controller.silent((data) => { Object.assign(workerLane(data, 'frame-old'), { status: 'checking', reason: 'The worker update is running.' }); });
-  controller.respond('POST', '/api/admin/actions', async () => ({ json: await (await fetch(`${controller.origin}/api/admin/state`)).json() }));
+  controller.respond('POST', '/api/admin/actions', () => {
+    controller.silent((data) => { workerLane(data, 'frame-old').update.reason = 'The last update failed: The host does not answer.'; });
+    return { status: 503, json: { error: 'The host does not answer.', code: 'worker_unavailable' } };
+  });
   const status = page.getByRole('region', { name: 'Worker status and update' });
   await status.getByRole('button', { name: 'Update worker' }).click();
-  await expect(status.getByText('The worker update is running.')).toBeVisible();
-  controller.silent((data) => {
-    workerLane(data, 'frame-old').status = 'unsupported';
-    data.audit = [{ id: 7, at_ms: 1, action: 'update_worker', worker: 'frame-old', lane: 'editor', outcome: 'failed' }];
-  });
-  await expect(status.getByRole('alert')).toContainText('The update failed.');
+  await expect(status.getByRole('alert')).toHaveText('The last update failed: The host does not answer.');
+  await expect(status.getByText('The host does not answer.')).toHaveCount(1);
+});
+
+test('a dropped folder names the models that the worker loses, before and after the save', async ({ page, controller }) => {
+  await controller.open(page, link('frame', 'directories'));
+  const dirs = page.getByRole('region', { name: 'Model directories' });
+  await dirs.getByLabel('Add a directory').fill('/arboretum');
+  await dirs.getByRole('button', { name: 'Add', exact: true }).click();
+  await expect(dirs.getByRole('group', { name: 'Models outside these folders' })).toHaveCount(0);
+  await dirs.getByRole('button', { name: 'Remove /models' }).click();
+  const warning = dirs.getByRole('group', { name: 'Models outside these folders' });
+  await expect(warning).toContainText('After you save, the worker cannot read 2 registered models');
+  await expect(warning.getByRole('listitem')).toHaveText(['Small adapter', 'Frame GGUF']);
+  // The way back is in the warning, and focus stays in the section.
+  await warning.getByRole('button', { name: 'Add /models' }).click();
+  await expect(warning).toHaveCount(0);
+  await expect(heading(page, 'Model directories')).toBeFocused();
+  await dirs.getByRole('button', { name: 'Remove /models' }).click();
+  await save(page).click();
+  await expect(page.getByRole('status').filter({ hasText: 'Saved and verified.' })).toBeVisible();
+  await expect(warning).toContainText('The worker cannot read 2 registered models');
+  await warning.getByRole('button', { name: 'Add /models' }).click();
+  await save(page).click();
+  await expect(warning).toHaveCount(0);
+  expect(actions(controller).at(-1)).toMatchObject({ action: 'set_worker_settings', overrides: { directories: ['/arboretum', '/models'] } });
+});
+
+test('a reset is a way back from a saved list that leaves out a model', async ({ page, controller }) => {
+  controller.silent((data) => { workerLane(data, 'frame').requested = { directories: ['/models'] }; });
+  await controller.open(page, link('frame', 'directories'));
+  const dirs = page.getByRole('region', { name: 'Model directories' });
+  const warning = dirs.getByRole('group', { name: 'Models outside these folders' });
+  await expect(warning.getByRole('listitem')).toHaveText(['Qwen4-35B-A3B c06f0c19']);
+  await expect(warning.getByRole('button', { name: 'Add /arboretum/qwen4-35b-a3b/snapshot' })).toBeVisible();
+  await dirs.getByRole('button', { name: 'Use the worker’s default' }).click();
+  await expect(warning).toHaveCount(0);
+  await save(page).click();
+  await expect(page.getByRole('status').filter({ hasText: 'Saved and verified.' })).toBeVisible();
+  expect(actions(controller).at(-1).overrides).toEqual({});
+});
+
+test('a tool that is not configured has an empty field and can be added', async ({ page, controller }) => {
+  await controller.open(page, link('frame', 'tools'));
+  const family = page.locator('#worker-settings details').filter({ hasText: 'EXL3' });
+  await expect(family.locator('summary')).toContainText('1 path, 0 configured');
+  await family.locator('summary').click();
+  const tool = row(page, 'EXL3 GPU queue');
+  await expect(tool.getByText('Not configured', { exact: true })).toBeVisible();
+  await expect(tool.getByRole('textbox')).toHaveValue('');
+  await tool.getByRole('textbox').fill('/opt/queue');
+  await save(page).click();
+  await expect(tool.getByText('Works', { exact: true })).toBeVisible();
+  await expect(family.locator('summary')).toContainText('1 path, 1 configured');
+  expect(actions(controller).at(-1).overrides).toEqual({ tools: { exl3_gpu_queue: { path: '/opt/queue', sha256: TOOL_SHA } } });
 });
 
 test('a worker that this page cannot update says why', async ({ page, controller }) => {

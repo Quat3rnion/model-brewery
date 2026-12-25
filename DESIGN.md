@@ -52,7 +52,9 @@ Show unsaved changes and their available actions. `web/src/views/Settings.svelte
 - Use units of a person: GiB, MiB, hours, minutes. Do not show bytes or seconds alone.
 - A draft holds only the changed fields. It lives in `web/src/lib/worker-drafts.svelte.ts`, so it stays after a revision conflict, a change of host and a change of page. A save puts it on top of the latest saved values.
 - A save with a new path checks the path first. If the worker cannot use it, the save changes nothing, and the message is at the field.
-- The controller can answer before a check or an update ends. Follow the lane status, the `draft` check and the audit log.
+- The controller can answer before a check or an update ends. Follow the lane status and the `draft` check. `update.reason` has the cause of a failed update: show it at the Update button.
+- A folder list replaces the list of the worker. Name the registered models that it leaves out, before and after the save, and offer the folder that brings them back. The controller reports `outside_models` for the saved list only, so `outsideModels` applies the same rule to a draft.
+- Show a tool that is not configured with an empty path and "Not configured".
 - Show the lane selector only when a host has more than one lane. Put the fields that are not editable in one collapsed list with their reasons.
 
 Link to a section with `settingsLink(host, section, model)`. A link with `section=weight-reading` and a model selects the model and focuses the action. Put `web/src/components/worker/WeightFix.svelte` beside each error of a weight job. `WeightPreparation.svelte` is the one control that prepares a model; Weights and Settings use it. Say what the record proves: the bytes that this worker read at that time.

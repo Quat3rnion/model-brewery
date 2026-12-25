@@ -86,6 +86,14 @@ export function workerSettings(hosts) {
   }]));
 }
 
+/** The lane with the names of the registered models that its saved folders leave out. */
+export function withOutside(data, host, entry) {
+  const roots = entry.requested.directories;
+  if (!roots) return entry;
+  const names = data.models.filter((m) => m.host === host && !m.job_id && !roots.some((root) => m.path === root || m.path.startsWith(`${root}/`))).map((m) => m.name);
+  return names.length ? { ...entry, outside_models: names } : entry;
+}
+
 const refuse = (status, code, message, field) => ({ status, json: { error: message, code, ...(field ? { field } : {}) } });
 
 /** Apply one lane action. Returns an error reply, or null after a change. */

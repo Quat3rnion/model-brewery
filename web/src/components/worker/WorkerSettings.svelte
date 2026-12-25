@@ -5,7 +5,6 @@
   import type { AdminAction, WorkerDirectoryState, WorkerDraftCheck, WorkerLane, WorkerOverrides, WorkerToolChoice, WorkerToolState } from '../../lib/contract.gen';
   import { focusAfterRemoval, keepFocus } from '../../lib/focus';
   import { formatTime, kindLabel, modelLabel } from '../../lib/format';
-  import type { AdminState } from '../../lib/admin';
   import type { HostPolicy } from '../../lib/host-policy';
   import { hashParam, route } from '../../lib/route.svelte';
   import { brewery } from '../../lib/store.svelte';
@@ -20,12 +19,11 @@
   import ToolField from './ToolField.svelte';
   import WeightPreparation from './WeightPreparation.svelte';
 
-  let { host, active, busy, send, reload, audit, editor, directories, policy }: {
+  let { host, active, busy, send, reload, editor, directories, policy }: {
     host: HostPolicy; active: boolean;
     /** Another change on this page is in progress. */
     busy: boolean;
     send: (action: AdminAction) => Promise<unknown>;
-    audit: AdminState['audit'];
     reload: () => Promise<unknown>;
     editor: Snippet; directories: Snippet; policy: Snippet;
   } = $props();
@@ -201,28 +199,21 @@
   }
 
   // ---- Status and update. ----
-  // A long update ends after its reply. Only the audit log then has the result.
-  let updating = $state.raw<{ lane: string; after: string | undefined; place: string } | null>(null);
-  const lastUpdate = $derived(audit.find((a) => a.worker === host.id && ['update_worker', 'rollback_worker'].includes(a.action)));
-  $effect(() => {
-    if (!updating || lanes.find((l) => l.id === updating!.lane)?.status === 'checking') return;
-    if (lastUpdate && lastUpdate.id !== updating.after && lastUpdate.outcome === 'failed') {
-      statusNote = { place: updating.place, text: 'The update failed. The worker keeps the programs that it had.' };
-    }
-    updating = null;
-  });
+  /** The section of the last update click. The cause of a failure belongs there too. */
+  let updatePlace = $state('status');
+  const updateFailure = $derived(lane?.update?.can_update ? lane.update.reason : undefined);
   async function operate(action: 'probe_worker_settings' | 'update_worker' | 'rollback_worker', place = 'status') {
     if (blocked) return;
     working = `${action} ${place}`;
     statusNote = null;
-    const after = lastUpdate?.id;
-    try {
-      await send({ action, worker: host.id, lane: lane.id, revision: lane.revision });
-      if (action !== 'probe_worker_settings') updating = { lane: lane.id, after, place };
-    }
+    const update = action !== 'probe_worker_settings';
+    if (update) updatePlace = place;
+    try { await send({ action, worker: host.id, lane: lane.id, revision: lane.revision }); }
     catch (e) {
-      if (e instanceof ApiError && e.code === 'revision_conflict') await reload();
-      statusNote = { place, text: errorText(e) };
+      if (update || (e instanceof ApiError && e.code === 'revision_conflict')) await reload();
+      // The lane keeps the cause of a failed update. Do not show it two times.
+      const text = errorText(e);
+      if (!update || !lane.update?.reason?.includes(text)) statusNote = { place, text };
     } finally { working = null; }
   }
   const BUNDLED = 'This part of the worker belongs to the controller release. It updates with the controller.';
@@ -266,8 +257,12 @@
         onclick={() => keepFocus(() => operate('update_worker', place), () => el(place === 'weights' ? 'weight-reading-h' : `${place}-h`))}>{working === `update_worker ${place}` ? 'Updating…' : 'Update worker'}</button>
       {:else}<p class="small">{lane.update ? lane.update.reason ?? 'This page cannot update this worker. Install the worker again.' : BUNDLED}</p>{/if}
     </div>
+    {#if updatePlace === place}{@render cause()}{/if}
     {@render note(place)}
   {/if}
+{/snippet}
+{#snippet cause()}
+  {#if updateFailure && !blocked && lane?.status !== 'checking'}<p class="note bad small break" role="alert">{updateFailure}</p>{/if}
 {/snippet}
 {#snippet note(place: string)}
   {#if statusNote?.place === place}<p class="note bad small break" role="alert">{statusNote.text}</p>{/if}
@@ -318,6 +313,7 @@
         {#if lane.update?.rollback_available}<button type="button" class="btn" disabled={blocked && working !== 'rollback_worker status'} aria-busy={working === 'rollback_worker status'}
           onclick={() => keepFocus(() => operate('rollback_worker'), () => el('worker-status-h'))}>{working === 'rollback_worker status' ? 'Rolling back…' : 'Roll back'}</button>{/if}
       </div>
+      {@render cause()}
       {#if canUpdate || lane.update?.rollback_available}
         <p class="xs muted">An update or a roll back changes only the programs. Scratch edits, preparation records, settings and state stay on the worker.</p>
       {/if}
@@ -364,7 +360,7 @@
       <h4 id={id(grantFolders ? 'lane-directories-h' : 'model-directories-h')} tabindex="-1">Model directories</h4>
       {@render oldNote('model-directories')}
       {#key lane.id}
-        <DirectoryField {lane} edit={edits.directories} dirty={changed.includes('directories')} refused={refused('directories')} answers={folderAnswers} disabled={blocked}
+        <DirectoryField host={host.id} {lane} edit={edits.directories} dirty={changed.includes('directories')} refused={refused('directories')} answers={folderAnswers} disabled={blocked}
           set={(edit) => { change('directories', edit); settle(); }} heading={() => el(grantFolders ? 'lane-directories-h' : 'model-directories-h')} />
       {/key}
     </section>
@@ -384,13 +380,14 @@
     {#if families.length}
       <section aria-labelledby={id('tools-h')}>
         <h4 id={id('tools-h')} tabindex="-1">Tools and runtimes</h4>
-        <p class="small">Programs and folders that the jobs of this worker use. The worker checks a new path and measures its hash before the change is saved.</p>
+        <p class="small">Programs and folders that the jobs of this worker use. The worker checks a new path and measures its hash before the change is saved. To add a program that is not configured, enter its path.</p>
         {@render oldNote('tools')}
         {#each families as { family, tools: names } (family)}
           {@const wrong = names.filter((name) => lane.verified?.effective.tools[toolId(name)]?.ok === false).length}
+          {@const configured = names.filter((name) => lane.verified?.effective.tools[toolId(name)]?.resolved_path).length}
           {@const unsaved = names.filter((name) => changed.includes(name)).length}
           <details class="disclosure" open={!!q || !!openFamilies[family]} ontoggle={(e) => { if (!q) openFamilies[family] = e.currentTarget.open; }}>
-            <summary><strong class="small">{family}</strong><span class="xs muted">{names.length} {names.length === 1 ? 'path' : 'paths'}</span>
+            <summary><strong class="small">{family}</strong><span class="xs muted">{names.length} {names.length === 1 ? 'path' : 'paths'}{lane.verified ? `, ${configured} configured` : ''}</span>
               {#if wrong}<Badge tone="bad" label="{wrong} {wrong === 1 ? 'problem' : 'problems'}" />{/if}{#if unsaved}<Badge tone="warn" label="{unsaved} unsaved" />{/if}</summary>
             {#if q || openFamilies[family]}
               {#each names as name (`${lane.id} ${name}`)}

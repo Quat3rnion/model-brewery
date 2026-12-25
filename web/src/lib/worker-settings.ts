@@ -242,6 +242,16 @@ export function toolAnswer(check: WorkerDraftCheck | undefined, name: string, pa
 }
 export const settingLabel = (name: string) => known.get(name)?.label ?? (name === 'directories' ? 'Model directories' : name.startsWith('tools.') ? toolLabel(toolId(name)) : name);
 
+const below = (root: string, path: string) => path === root || path.startsWith(`${root}/`);
+export const holds = (folder: string, path: string) => !path.split('/').includes('..') && below(folder.replace(/\/+$/, ''), path);
+/**
+ * Registered models of a host that a list of folders leaves out. The controller
+ * reports them for the saved list only, so a draft uses its rule here. A job
+ * output is not in a model folder, and the worker reads it anyway.
+ */
+export const outsideModels = (models: readonly Model[], host: string, folders: readonly string[]) => models.filter((m) =>
+  m.host === host && !m.job_id && ['gguf', 'hf', 'safetensors', 'hgn'].includes(m.kind) && !folders.some((f) => holds(f, m.path)));
+
 /** All words of the query are in one of the texts of a setting. */
 export function matches(query: string, ...texts: (string | undefined)[]): boolean {
   const text = texts.join(' ').toLowerCase();
