@@ -1567,7 +1567,7 @@ fn update_worker(job: &Job) -> String {
     if job.remote_editor.is_some() {
         "Update the worker on this host. Set up the weight editor again in Settings > Infrastructure > Weight editing.".into()
     } else {
-        "Update the worker on this host. For an SSH host, plan and install the worker again in Settings > Infrastructure.".into()
+        "Update the worker on this host. An installed SSH host cannot be updated in place: add it under a new ID in Settings > Infrastructure and install the worker there.".into()
     }
 }
 
