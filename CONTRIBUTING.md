@@ -38,7 +38,7 @@ It runs clippy, the Rust tests, the web checks and browser tests, the Python and
 
 The Python runner prints a SKIP line for each file whose packages your host does not have. In CI, a skipped file that [`ci/python-skips.txt`](ci/python-skips.txt) does not name fails the run. The Strata writer test uses `/usr/bin/python3`, or the interpreter in `BREWERY_TEST_PYTHON`, with `numpy` and `zstandard`.
 
-The format check (`cargo fmt --all --check`) is not required yet.
+Format the Rust code with `cargo fmt --all`. The check refuses unformatted code.
 
 ## Changes
 
