@@ -9,10 +9,11 @@ Model Brewery is not release-qualified. Do not claim otherwise in code, document
 [INSTALL.md](INSTALL.md) has the requirements and the build steps. For development, you need:
 
 - Linux.
-- Rust 1.89 or later. CI uses the current stable toolchain.
+- Rust through rustup. [`rust-toolchain.toml`](rust-toolchain.toml) pins 1.99.1 with rustfmt and clippy, for your host and for CI.
 - Node.js 22.12 or later and npm. CI uses Node.js 24.
 - Python 3. CI uses Python 3.14 for the Python tools.
 - A C compiler and linker, `pkg-config`, and SQLite development headers.
+- For the full check: `curl`, `sshd`, `make`, and the json-c development files.
 
 [`.github/workflows/web.yml`](.github/workflows/web.yml) lists the system packages, the pinned Python packages, and the pinned Caddy version that CI installs.
 
@@ -30,7 +31,14 @@ Run one command from the repository root before you open a pull request:
 ./check
 ```
 
-For the quick part only, run `./check --fast`.
+It runs clippy, the Rust tests, the web checks and browser tests, the Python and native tests, the security scans, and the coverage measurement. It is slow. It downloads pinned versions of gitleaks, cargo-deny and cargo-llvm-cov into your cache directory and checks their SHA-256. It adds the `llvm-tools-preview` component to the toolchain.
+
+- `./check --fast` leaves out the flow and browser tests, the Hugging Face job tests, the native tests and coverage.
+- `./check rust`, `./check web`, `./check tools` or `./check security` runs the checks of one CI job. A part name, such as `./check clippy` or `./check coverage`, runs that part only.
+
+The Python runner prints a SKIP line for each file whose packages your host does not have. In CI, a skipped file that [`ci/python-skips.txt`](ci/python-skips.txt) does not name fails the run. The Strata writer test uses `/usr/bin/python3`, or the interpreter in `BREWERY_TEST_PYTHON`, with `numpy` and `zstandard`.
+
+The format check (`cargo fmt --all --check`) is not required yet.
 
 ## Changes
 
@@ -40,7 +48,7 @@ For the quick part only, run `./check --fast`.
 
 Tests must not need paths that exist only on your host.
 
-Coverage floors are in one tracked policy file. Do not lower a floor without approval.
+[`coverage-policy.json`](coverage-policy.json) holds the coverage floors for each Rust crate and for the web app, and the goal of 90% lines and 80% branches. Do not lower a floor without approval.
 
 For web interface changes, follow [DESIGN.md](DESIGN.md).
 

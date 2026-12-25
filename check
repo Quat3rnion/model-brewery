@@ -6,6 +6,9 @@
 #   ./check --fast          without the slow checks
 #   ./check rust tools      the named jobs or parts
 #
+# CI splits the web job: `web-checks`, and `web-flows` in shards with
+# FLOWS_SHARD=1/5. Locally, FLOWS_SHARD is not set and all flow tests run.
+#
 # Before the first run: `npm ci` in web/, and `npx playwright install chromium`
 # for the browser checks. INSTALL.md and .github/workflows/web.yml name the
 # system packages.
@@ -13,7 +16,10 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 # One list for each CI job.
-web=(contract types web-test web-build flows browser)
+web_checks=(contract types web-test web-build browser)
+# The flow tests use a build of the web app.
+web_flows=(web-build flows)
+web=("${web_checks[@]}" flows)
 # TODO: put `fmt` first in this list when the tree is formatted. This is the
 # only place that leaves `cargo fmt --all --check` out of the required checks.
 rust=(clippy rust-test rust-hf)
@@ -47,8 +53,7 @@ run_part() {
     types) (cd web && npm run check) ;;
     web-test) (cd web && npm test) ;;
     web-build) (cd web && npm run build) ;;
-    # The flow and browser tests use the build of web-build.
-    flows) (cd web && npm run test:flows) ;;
+    flows) (cd web && npm run test:flows -- ${FLOWS_SHARD:+"--shard=$FLOWS_SHARD"}) ;;
     browser) (cd web && npm run test:browser) ;;
     python) python3 qualification/run_python_tests.py ;;
     native) bash native/test-cpu.sh ;;
@@ -68,6 +73,8 @@ for argument in "$@"; do
   case $argument in
     --fast) fast=1 ;;
     web) selected+=("${web[@]}") ;;
+    web-checks) selected+=("${web_checks[@]}") ;;
+    web-flows) selected+=("${web_flows[@]}") ;;
     rust) selected+=("${rust[@]}") ;;
     tools) selected+=("${tools[@]}") ;;
     security) selected+=("${security[@]}") ;;

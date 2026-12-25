@@ -24,6 +24,7 @@ This file records the notable changes to Model Brewery. The format follows [Keep
 - Update and rollback of an installed worker and editor from the web app ([#13]).
 - Paged job and conversion history, and a change feed ([#13]).
 - A CI job for the Python tools and the native CPU tests ([#13]).
+- One command, `./check`, that runs the checks of CI, with security scans and coverage floors.
 
 ### Changed
 
