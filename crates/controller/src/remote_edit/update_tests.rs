@@ -93,6 +93,18 @@ impl Fixture {
             .await
     }
 
+    async fn rollback(&self) -> Result<crate::infra_hosts::UpdateReport, crate::web::ApiError> {
+        self.editors
+            .rollback(
+                &self.store,
+                &self.dispatcher,
+                "gpu",
+                &self.receipt,
+                Some(&self.transport),
+            )
+            .await
+    }
+
     fn status(&self) -> crate::infra_hosts::UpdateStatus {
         self.editors
             .update_status("gpu", &self.receipt, Some(&self.transport))
@@ -147,6 +159,43 @@ async fn an_update_stays_in_the_generation_and_a_rollback_returns() {
         .unwrap();
     assert_eq!(fixture.active(), hand);
     assert!(fixture.status().available);
+}
+
+#[tokio::test]
+async fn the_hand_placed_install_stays_reachable_over_later_updates() {
+    let mut fixture = fixture();
+    let hand = "/home/b/hand/brewery-worker";
+    fixture.update().await.map_err(|e| e.1).unwrap();
+    let first = fixture.active();
+    fs::remove_file(fixture.dir.path().join("request")).unwrap();
+    // The same package again has nothing to do.
+    fixture.update().await.map_err(|e| e.1).unwrap();
+    assert!(!fixture.dir.path().join("request").exists(), "no SSH");
+    assert_eq!(fixture.active(), first);
+
+    // A later release.
+    let second = format!(
+        "/home/b/.local/share/model-brewery/editors/gpu/{GENERATION}/releases/{}",
+        "c".repeat(64)
+    );
+    fixture.editors.helper = Some(script(
+        &fixture.dir.path().join("editor-provision-2"),
+        &format!(
+            r#"import json
+print(json.dumps({{"state": "updated", "root": "{second}"}}))
+"#
+        ),
+    ));
+    fixture.editors.package = Some("c".repeat(64));
+    fixture.update().await.map_err(|e| e.1).unwrap();
+    // Back to the replaced install, then past it to the original.
+    for expected in [first.as_str(), hand] {
+        fixture.rollback().await.map_err(|e| e.1).unwrap();
+        assert_eq!(fixture.active(), expected);
+    }
+    // The original is not the release, so the replaced install is kept.
+    fixture.rollback().await.map_err(|e| e.1).unwrap();
+    assert_eq!(fixture.active(), first);
 }
 
 #[tokio::test]

@@ -5018,6 +5018,10 @@ When that differs from the verified result, the lane becomes `stale` and is
 checked again. After an update or a rollback the same happens; the saved
 settings and preparation records stay.
 
+When the worker refuses saved settings, the lane is `failed` and jobs keep the
+last verified settings, or the installation settings. An unreachable worker does
+not do this.
+
 A failed check never excludes a host. `probe_worker_settings` with `overrides`
 checks a draft. The result is in `draft` of the lane, and nothing is saved.
 

@@ -61,6 +61,13 @@ impl std::fmt::Display for LaunchError {
 
 impl std::error::Error for LaunchError {}
 
+/// True when the worker answered and refused the request.
+pub(crate) fn refused(error: &Error) -> bool {
+    error
+        .downcast_ref::<LaunchError>()
+        .is_some_and(|error| error.sent)
+}
+
 fn not_sent(error: impl std::fmt::Display) -> Error {
     Box::new(LaunchError {
         sent: false,
@@ -1237,6 +1244,12 @@ fn allocate_locked(app: &App) -> Result<(Vec<Job>, Vec<Snapshot>), Error> {
         job.pool_slot = pool_slot;
         job.host_slot = pool_slot.then_some(slot);
         job.dispatch_resources = host.resources.for_job(&job.kind);
+        if job.local_edit {
+            // A memory or disk limit for this host's other work must not stop
+            // the local editor. Its lane settings set those.
+            job.dispatch_resources.min_free_ram_bytes = None;
+            job.dispatch_resources.disk_reserve_bytes = None;
+        }
         if !pool_slot {
             job.dispatch_resources.concurrency = None;
         }
@@ -1587,8 +1600,10 @@ async fn drive(
                         let code = (state == State::Failed)
                             .then(|| error_code(reply.error_code.as_deref(), error.as_deref()))
                             .flatten();
-                        if code == Some("weight_source_changed") {
-                            worker_lanes::source_changed(app, job, &envelope)?;
+                        if matches!(code, Some("weight_source_changed" | "weight_proof_invalid"))
+                            && let Some(proof) = settings.as_ref().and_then(|s| s.proof.as_ref())
+                        {
+                            worker_lanes::source_changed(app, job, &envelope, proof)?;
                         }
                         // Running/failed/cancelled replies cannot publish partials.
                         update_prepared(app, job, state, &reply.progress, error, None, None, code)?;
