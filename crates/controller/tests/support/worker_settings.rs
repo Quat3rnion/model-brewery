@@ -66,7 +66,11 @@ fn settings_are_saved_verified_and_kept_over_a_failed_check_and_a_restart() {
     assert_eq!(before["revision"], 0);
     assert_eq!(field(&before, "root")["editable"], false);
     assert_eq!(field(&before, "directories")["editable"], false);
-    for name in ["tools.admission", "tools.exl3_gpu_queue", "tools.hf_gguf_build_queue"] {
+    for name in [
+        "tools.admission",
+        "tools.exl3_gpu_queue",
+        "tools.hf_gguf_build_queue",
+    ] {
         assert_eq!(field(&before, name)["editable"], true, "{name}");
     }
 
@@ -97,7 +101,12 @@ fn settings_are_saved_verified_and_kept_over_a_failed_check_and_a_restart() {
     save(&app, 1, json!({"cpu_threads":8}));
     let failed = lane(&app, "beta");
     assert_eq!(failed["status"], "failed", "{failed}");
-    assert!(failed["reason"].as_str().unwrap().contains("refused the check"));
+    assert!(
+        failed["reason"]
+            .as_str()
+            .unwrap()
+            .contains("refused the check")
+    );
     assert_eq!(failed["verified"]["revision"], 1);
     app.stop();
     app.launch();
@@ -139,14 +148,25 @@ fn a_draft_check_returns_the_result_and_saves_nothing() {
     );
     let draft = lane(&app, "beta")["draft"].clone();
     assert_eq!(draft["status"], "failed");
-    assert!(draft["reason"].as_str().unwrap().contains("tools.weight_edit: not found"));
+    assert!(
+        draft["reason"]
+            .as_str()
+            .unwrap()
+            .contains("tools.weight_edit: not found")
+    );
 }
 
 #[test]
 fn a_slow_check_answers_checking_and_finishes_in_the_background() {
     let app = fixture();
     app.touch("probe-delay");
-    let state = action(&app, "set_worker_settings", 0, json!({"cpu_threads":2}), 200);
+    let state = action(
+        &app,
+        "set_worker_settings",
+        0,
+        json!({"cpu_threads":2}),
+        200,
+    );
     let beta = state["hosts"]
         .as_array()
         .unwrap()
@@ -192,10 +212,9 @@ fn a_job_starts_with_its_settings_snapshot_and_never_without_it() {
     wait_for(|| app.path(&format!("{held}.settings")).exists().then_some(()));
     // A later change does not touch the snapshot of an allocated job.
     save(&app, 1, json!({"cpu_threads":3}));
-    let settings: Value = serde_json::from_str(
-        &fs::read_to_string(app.path(&format!("{held}.settings"))).unwrap(),
-    )
-    .unwrap();
+    let settings: Value =
+        serde_json::from_str(&fs::read_to_string(app.path(&format!("{held}.settings"))).unwrap())
+            .unwrap();
     assert_eq!(settings["overrides"], json!({"cpu_threads":12}));
     assert_eq!(settings["revision"], 1);
     assert_eq!(settings["lane"], "worker");
@@ -207,7 +226,12 @@ fn a_job_starts_with_its_settings_snapshot_and_never_without_it() {
     let refused = app.enqueue(inspect.clone());
     let job = app.await_job(&refused, |job| job["state"] == "failed");
     assert_eq!(job["error_code"], "setting_unavailable");
-    assert!(job["error"].as_str().unwrap().contains("worker_update_required"));
+    assert!(
+        job["error"]
+            .as_str()
+            .unwrap()
+            .contains("worker_update_required")
+    );
     assert_eq!(app.launches().len(), 2);
 
     fs::write(app.path("protocol"), "3").unwrap();
@@ -232,11 +256,21 @@ fn a_preparation_is_internal_deduplicated_and_selected_for_weight_reading() {
     );
     let request = json!({"worker":"beta","lane":"worker","model_id":model});
     fs::write(app.path("protocol"), "2").unwrap();
-    let old = app.json("POST", "/api/admin/weight-prepare", Some(request.clone()), 409);
+    let old = app.json(
+        "POST",
+        "/api/admin/weight-prepare",
+        Some(request.clone()),
+        409,
+    );
     assert_eq!(old["code"], "worker_update_required");
     fs::write(app.path("protocol"), "3").unwrap();
 
-    let job = app.json("POST", "/api/admin/weight-prepare", Some(request.clone()), 202);
+    let job = app.json(
+        "POST",
+        "/api/admin/weight-prepare",
+        Some(request.clone()),
+        202,
+    );
     let again = app.json("POST", "/api/admin/weight-prepare", Some(request), 202);
     assert_eq!(job, again);
     let job = job["job_id"].as_str().unwrap().to_owned();
@@ -254,10 +288,9 @@ fn a_preparation_is_internal_deduplicated_and_selected_for_weight_reading() {
     let read = app.enqueue(inspect.clone());
     let failed = app.await_job(&read, |job| job["state"] == "failed");
     assert_eq!(failed["error_code"], "weight_source_changed");
-    let settings: Value = serde_json::from_str(
-        &fs::read_to_string(app.path(&format!("{read}.settings"))).unwrap(),
-    )
-    .unwrap();
+    let settings: Value =
+        serde_json::from_str(&fs::read_to_string(app.path(&format!("{read}.settings"))).unwrap())
+            .unwrap();
     assert_eq!(
         settings["proof"],
         json!({"bundle_sha256":"b".repeat(64),"index_sha256":"c".repeat(64)})
@@ -288,8 +321,10 @@ fn the_backend_editor_takes_no_directories_and_lists_every_tool_it_can_have() {
     let refused = app.json(
         "POST",
         "/api/admin/actions",
-        Some(json!({"action":"set_worker_settings","worker":"backend-hf","lane":"editor",
-            "revision":0,"overrides":{"directories":["/srv/models"]}})),
+        Some(
+            json!({"action":"set_worker_settings","worker":"backend-hf","lane":"editor",
+            "revision":0,"overrides":{"directories":["/srv/models"]}}),
+        ),
         422,
     );
     assert_eq!(refused["field"], "directories");
@@ -308,7 +343,11 @@ fn the_backend_editor_takes_no_directories_and_lists_every_tool_it_can_have() {
         "This worker reads only the files that it downloaded and verified. \
          Add a folder on a local worker instead."
     );
-    for name in ["tools.weight_edit", "tools.weight_tune", "tools.exl3_gpu_queue"] {
+    for name in [
+        "tools.weight_edit",
+        "tools.weight_tune",
+        "tools.exl3_gpu_queue",
+    ] {
         assert_eq!(field(editor, name)["editable"], true, "{name}");
     }
 }
@@ -323,8 +362,8 @@ fn a_failed_update_leaves_its_reason_on_the_lane() {
     let mut blob = b"\0\0\0\x0bssh-ed25519\0\0\0\x20".to_vec();
     blob.extend([7; 32]);
     let base64 = base64::engine::general_purpose::STANDARD;
-    let fingerprint = base64::engine::general_purpose::STANDARD_NO_PAD
-        .encode(sha2::Sha256::digest(&blob));
+    let fingerprint =
+        base64::engine::general_purpose::STANDARD_NO_PAD.encode(sha2::Sha256::digest(&blob));
     let bundle = "a".repeat(64);
     let root = format!("/home/u/.local/share/model-brewery/workers/gamma/{bundle}");
     fs::DirBuilder::new()
@@ -362,7 +401,10 @@ fn a_failed_update_leaves_its_reason_on_the_lane() {
     let reason = lane(&app, "gamma")["update"]["reason"].clone();
     assert_eq!(
         reason,
-        format!("The last update failed: {}", error["error"].as_str().unwrap())
+        format!(
+            "The last update failed: {}",
+            error["error"].as_str().unwrap()
+        )
     );
 }
 
@@ -383,8 +425,10 @@ fn explicit_limits_refuse_a_value_and_null_limits_show_the_reported_ones() {
     let refused = app.json(
         "POST",
         "/api/admin/actions",
-        Some(json!({"action":"set_worker_settings","worker":"alpha","lane":"worker",
-            "revision":0,"overrides":{"cpu_threads":7}})),
+        Some(
+            json!({"action":"set_worker_settings","worker":"alpha","lane":"worker",
+            "revision":0,"overrides":{"cpu_threads":7}}),
+        ),
         422,
     );
     assert_eq!(refused["field"], "cpu_threads");

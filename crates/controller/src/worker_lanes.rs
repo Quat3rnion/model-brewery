@@ -794,7 +794,10 @@ fn start_check(
     overrides: Overrides,
     draft: bool,
 ) -> Result<tokio::task::JoinHandle<()>, Fail> {
-    let admin = app.admin.as_ref().ok_or_else(|| Fail::storage("no admin"))?;
+    let admin = app
+        .admin
+        .as_ref()
+        .ok_or_else(|| Fail::storage("no admin"))?;
     let key = (target.host.clone(), lane_key(target.lane));
     let token = {
         let mut memory = admin.lanes.lock().map_err(Fail::storage)?;
@@ -891,7 +894,10 @@ fn start_check(
 }
 
 async fn reply(app: &App) -> Result<Response, Fail> {
-    let admin = app.admin.as_ref().ok_or_else(|| Fail::storage("no admin"))?;
+    let admin = app
+        .admin
+        .as_ref()
+        .ok_or_else(|| Fail::storage("no admin"))?;
     let view = admin.view(app).await.map_err(Fail::storage)?;
     Ok(Json(view).into_response())
 }
@@ -906,7 +912,10 @@ pub(super) async fn configure(
     save: bool,
     audit: Value,
 ) -> Result<Response, Fail> {
-    let admin = app.admin.as_ref().ok_or_else(|| Fail::storage("no admin"))?;
+    let admin = app
+        .admin
+        .as_ref()
+        .ok_or_else(|| Fail::storage("no admin"))?;
     let (target, revision, overrides, draft) = {
         // Serialize against allocation, which snapshots the saved settings.
         let _store = app.store.lock().map_err(Fail::storage)?;
@@ -960,7 +969,10 @@ pub(super) async fn update(
     rollback: bool,
     audit: Value,
 ) -> Result<Response, Fail> {
-    let admin = app.admin.as_ref().ok_or_else(|| Fail::storage("no admin"))?;
+    let admin = app
+        .admin
+        .as_ref()
+        .ok_or_else(|| Fail::storage("no admin"))?;
     let key = (worker.to_owned(), lane_key(lane));
     let (target, row) = {
         let store = app.store.lock().map_err(Fail::storage)?;
@@ -991,7 +1003,10 @@ pub(super) async fn update(
             .updates
             .insert(key.clone())
         {
-            return Err(Fail::conflict("worker_busy", "An update is already running"));
+            return Err(Fail::conflict(
+                "worker_busy",
+                "An update is already running",
+            ));
         }
         admin
             .lanes
@@ -1032,10 +1047,7 @@ pub(super) async fn update(
             if result.is_ok() {
                 // The installation changed: verify the settings on it.
                 let hosts = app.defined_hosts().ok();
-                let host = hosts
-                    .iter()
-                    .flatten()
-                    .find(|host| host.id == target.host);
+                let host = hosts.iter().flatten().find(|host| host.id == target.host);
                 if let (Some(host), Ok(overrides)) = (host, row.parsed()) {
                     let next = self::target(
                         &app,
@@ -1215,10 +1227,16 @@ fn active(store: &Store, target: &Target, model: &str) -> Result<Option<String>,
 
 /// Settings that the installation fixes, shown read-only.
 const INSTALLATION: &[(&str, &str)] = &[
-    ("root", "private state location; a change means a new installation"),
+    (
+        "root",
+        "private state location; a change means a new installation",
+    ),
     ("indexed_scratch_root", "private state location"),
     ("weight_editor_host", "installation identity"),
-    ("ssh_identity", "SSH identity of this worker; define a new host to change it"),
+    (
+        "ssh_identity",
+        "SSH identity of this worker; define a new host to change it",
+    ),
     ("host_key", "pinned SSH host key"),
     ("forced_command", "limits of the SSH forced command"),
     ("runtime_pins", "mandated runtime pins of the installation"),
@@ -1259,7 +1277,12 @@ fn fields(app: &App, target: &Target, effective: Option<&Value>) -> Vec<Value> {
     };
     let download = target.lane == Lane::Download;
     if !download {
-        for name in ["formats.visual", "formats.packed", "formats.hgn", "formats.safetensors"] {
+        for name in [
+            "formats.visual",
+            "formats.packed",
+            "formats.hgn",
+            "formats.safetensors",
+        ] {
             add(name, "formats", unsupported(name));
         }
     }
@@ -1270,8 +1293,20 @@ fn fields(app: &App, target: &Target, effective: Option<&Value>) -> Vec<Value> {
         ("min_free_ram_bytes", "resources", "bytes", 0, 16 << 40),
         ("disk_reserve_bytes", "resources", "bytes", 0, 1 << 50),
         ("verify_bytes", "limits", "bytes", 1, wire::MAX_VERIFY_BYTES),
-        ("engine_deadline_secs", "limits", "seconds", 1, wire::MAX_SECONDS),
-        ("engine_stall_secs", "limits", "seconds", 1, wire::MAX_SECONDS),
+        (
+            "engine_deadline_secs",
+            "limits",
+            "seconds",
+            1,
+            wire::MAX_SECONDS,
+        ),
+        (
+            "engine_stall_secs",
+            "limits",
+            "seconds",
+            1,
+            wire::MAX_SECONDS,
+        ),
         (
             "engine_log_cap_bytes",
             "limits",
@@ -1284,12 +1319,9 @@ fn fields(app: &App, target: &Target, effective: Option<&Value>) -> Vec<Value> {
         // The worker reports the limits of the machine or the installation;
         // explicit controller limits also apply.
         let mut range: (u64, u64) = (min, max);
-        for limit in [
-            effective.map(|e| &e["bounds"][name]),
-            Some(&explicit[name]),
-        ]
-        .into_iter()
-        .flatten()
+        for limit in [effective.map(|e| &e["bounds"][name]), Some(&explicit[name])]
+            .into_iter()
+            .flatten()
         {
             if let (Some(low), Some(high)) = (limit["min"].as_u64(), limit["max"].as_u64()) {
                 range = (range.0.max(low), range.1.min(high));
@@ -1300,7 +1332,9 @@ fn fields(app: &App, target: &Target, effective: Option<&Value>) -> Vec<Value> {
     add(
         "directories",
         "directories",
-        target.no_directories().or_else(|| unsupported("directories")),
+        target
+            .no_directories()
+            .or_else(|| unsupported("directories")),
     );
     for &id in ToolId::ALL {
         // `gguf_safetensors` is an installation switch, not a path.
@@ -1348,9 +1382,8 @@ pub(super) fn view(
             .unwrap_or_default();
         let evidence = load_evidence(db, &host.id, target.lane)?;
         let requested = row.parsed();
-        let current = |revision: u64, binding: &str| {
-            revision == row.revision && binding == target.binding
-        };
+        let current =
+            |revision: u64, binding: &str| revision == row.revision && binding == target.binding;
         let (checking, updating, draft, update_error) = {
             let memory = admin.lanes.lock().map_err(|_| "lane state")?;
             (
@@ -1409,25 +1442,27 @@ pub(super) fn view(
             {
                 continue;
             }
-            proofs.push(json!({"model_id":model,"bundle_sha256":record.result.bundle_sha256,
+            proofs.push(
+                json!({"model_id":model,"bundle_sha256":record.result.bundle_sha256,
                 "bytes":record.result.bytes,"members":record.result.members,
                 "completed_at_ms":record.result.completed_at_ms,
-                "state":if record.changed { "changed" } else { "ready" }}));
+                "state":if record.changed { "changed" } else { "ready" }}),
+            );
         }
-        let outside: Vec<String> = match requested.as_ref().ok().and_then(|r| r.directories.as_ref())
-        {
-            Some(directories) if target.no_directories().is_none() => store
-                .models()?
-                .into_iter()
-                .filter(|model| {
-                    model.host == host.id
-                        && needs_directory(model)
-                        && !listed(directories, Path::new(&model.path))
-                })
-                .map(|model| model.name)
-                .collect(),
-            _ => Vec::new(),
-        };
+        let outside: Vec<String> =
+            match requested.as_ref().ok().and_then(|r| r.directories.as_ref()) {
+                Some(directories) if target.no_directories().is_none() => store
+                    .models()?
+                    .into_iter()
+                    .filter(|model| {
+                        model.host == host.id
+                            && needs_directory(model)
+                            && !listed(directories, Path::new(&model.path))
+                    })
+                    .map(|model| model.name)
+                    .collect(),
+                _ => Vec::new(),
+            };
         let mut lane = json!({
             "id":lane_key(target.lane), "label":target.label(), "revision":row.revision,
             "status":status, "requested":requested.unwrap_or_default(),
