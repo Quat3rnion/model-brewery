@@ -205,6 +205,8 @@ def npm_packages(modules, names):
 def third_party(source, scratch, npm):
     about = scratch / "rust.txt"
     tool = output([source / "ci/tool.sh", "cargo-about"])
+    # --frozen reads only local files, so the crates of every target must be there.
+    run(["cargo", "fetch", "--locked"], cwd=source)
     run([tool, "generate", "--workspace", "--frozen", "--fail", "-o", about, "deploy/about.hbs"],
         cwd=source)
     text = about.read_text().rstrip() + "\n\nnpm packages in the web page\n============================\n"
