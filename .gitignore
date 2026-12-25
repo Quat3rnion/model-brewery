@@ -1,0 +1,47 @@
+# Build output
+target/
+build/
+.build/
+dist/
+node_modules/
+
+# Python caches and environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+
+# Coverage and test output
+coverage/
+htmlcov/
+.coverage
+.coverage.*
+lcov.info
+*.profraw
+*.profdata
+test-results/
+playwright-report/
+
+# Editor and OS files
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Local environment files
+.env
+.env.*
+!.env.example
+
+# Local tool directories. The project skills stay tracked.
+.opencode/*
+!.opencode/skills/
+.claude/
+.codex/
+.cursor/
+.aider*
