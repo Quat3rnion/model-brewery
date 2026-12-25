@@ -120,7 +120,7 @@ impl Check {
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 enum Executor {
     Default { editor: Option<Editor> },
-    Backend { editor: bool },
+    Backend { editor: bool, granted: bool },
     LocalEdit,
     RemoteEdit(uuid::Uuid),
 }
@@ -141,9 +141,13 @@ pub(crate) struct Producer {
 impl Executor {
     fn for_model(host: &Host, model: &Model, producer: Option<&Producer>) -> Self {
         if model.host == backend_hf::ID {
+            // Only an editor folder grant registers a file without a job.
+            let granted = model.job_id.is_none() && model.kind != "weight-calibration";
             return Self::Backend {
-                editor: model.kind == "weight-calibration"
+                editor: granted
+                    || model.kind == "weight-calibration"
                     || producer.is_some_and(|job| job.weight_apply),
+                granted,
             };
         }
         if let Some(job) = producer {
@@ -330,7 +334,7 @@ impl ModelAvailability {
                 .ok()?
             }
             Executor::Default { .. } => None,
-            Executor::Backend { editor } => {
+            Executor::Backend { editor, .. } => {
                 let (dispatch, primary, edit) = self.backend.as_ref()?;
                 command = Command::new(dispatch);
                 command.env_clear();
@@ -366,7 +370,11 @@ impl ModelAvailability {
         if status.success() {
             return match serde_json::from_slice(&output) {
                 Ok(PathState::Missing | PathState::OutsideRoots)
-                    if matches!(probe.executor, Executor::Default { editor: Some(_) }) =>
+                    if matches!(
+                        probe.executor,
+                        Executor::Default { editor: Some(_) }
+                            | Executor::Backend { granted: true, .. }
+                    ) =>
                 {
                     // Read-only Stat on the ordinary lane cannot attest
                     // approval on a remote editor or under a per-job local grant.

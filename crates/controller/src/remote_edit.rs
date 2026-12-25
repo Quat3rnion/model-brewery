@@ -145,6 +145,26 @@ impl Installer {
         })
     }
 
+    pub(crate) fn update_state(&self, _generation: Uuid) -> Option<crate::infra_hosts::UpdateState> {
+        None
+    }
+
+    pub(crate) async fn update(
+        &self,
+        _app: &crate::App,
+        _generation: Uuid,
+    ) -> Result<crate::infra_hosts::UpdateReport, crate::web::ApiError> {
+        Err(crate::infra_hosts::update_unavailable())
+    }
+
+    pub(crate) async fn rollback(
+        &self,
+        _app: &crate::App,
+        _generation: Uuid,
+    ) -> Result<crate::infra_hosts::UpdateReport, crate::web::ApiError> {
+        Err(crate::infra_hosts::update_unavailable())
+    }
+
     pub fn choices(&self, id: &str) -> Vec<Value> {
         self.credentials
             .iter()

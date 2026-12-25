@@ -456,6 +456,48 @@ pub(crate) fn same_hostname(left: &str, right: &str) -> bool {
     }
 }
 
+/// Whether an installation can be updated in place or rolled back.
+#[derive(Serialize)]
+pub(crate) struct UpdateState {
+    pub available: bool,
+    pub can_update: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub rollback_available: bool,
+}
+
+/// What an update or a rollback installed.
+pub(crate) struct UpdateReport {}
+
+pub(crate) fn update_unavailable() -> crate::web::ApiError {
+    crate::web::ApiError(
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "This controller build cannot update a worker in place".into(),
+    )
+}
+
+impl Registry {
+    pub(crate) fn update_state(&self, _host: &str) -> Option<UpdateState> {
+        None
+    }
+
+    pub(crate) async fn update(
+        &self,
+        _app: &crate::App,
+        _host: &str,
+    ) -> Result<UpdateReport, crate::web::ApiError> {
+        Err(update_unavailable())
+    }
+
+    pub(crate) async fn rollback(
+        &self,
+        _app: &crate::App,
+        _host: &str,
+    ) -> Result<UpdateReport, crate::web::ApiError> {
+        Err(update_unavailable())
+    }
+}
+
 pub(super) fn id_valid(id: &str) -> bool {
     !crate::domain::reserved_host_id(id)
         && id.len() <= 64

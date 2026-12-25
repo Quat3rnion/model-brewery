@@ -482,6 +482,18 @@ impl Lane {
             .unwrap_or(1 << 30)
     }
 
+    /// What identifies this installation: its configuration and executable.
+    pub(crate) fn identity(&self) -> Value {
+        let meta = self.worker.metadata().ok();
+        json!([
+            self.worker_config,
+            self.worker,
+            meta.as_ref().map(MetadataExt::size),
+            meta.as_ref().map(MetadataExt::mtime_nsec),
+            meta.as_ref().map(MetadataExt::mtime),
+        ])
+    }
+
     pub fn job_config(&self, id: &str) -> PathBuf {
         self.config
             .with_file_name(format!("grant-{id}-dispatch.json"))

@@ -1,12 +1,15 @@
 use crate::{
-    App, Error, backend_hf, blocking,
+    App, Error,
+    admin::worker_lanes::{self, PREPARE, SETTINGS_PROTOCOL},
+    backend_hf, blocking,
     domain::{
         Envelope, GGUF_QUALITY_READY, Host, INDEXED_GGUF_GENERATE, INDEXED_GGUF_QUALITY_READY,
         INDEXED_HF_GENERATE, Job, ProgressDetail, State, candidates,
     },
     store::{Store, store_fatal},
 };
-use serde::Deserialize;
+use brewery_worker::worker_settings::{ProbeReply, Settings};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, value::RawValue};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -105,6 +108,13 @@ pub(crate) fn describe_editor_readiness(host: &mut Host, readiness: Option<&Edit
     describe_readiness(host, INDEXED_HF_GENERATE, &unprobed);
 }
 
+/// The input of `start-configured`.
+#[derive(Serialize)]
+struct Configured<'a> {
+    job: &'a RawValue,
+    settings: &'a Settings,
+}
+
 pub struct Dispatcher {
     pub command: PathBuf,
     pub backend: Option<backend_hf::Lane>,
@@ -128,6 +138,20 @@ enum WorkerState {
     Missing,
 }
 
+const ERROR_CODES: &[&str] = &[
+    "weight_prepare_required",
+    "weight_source_changed",
+    "weight_proof_invalid",
+    "setting_unavailable",
+];
+
+/// The job code of a worker failure: named by the reply, or in its message.
+fn error_code(named: Option<&str>, message: Option<&str>) -> Option<&'static str> {
+    ERROR_CODES.iter().copied().find(|code| {
+        named == Some(*code) || message.is_some_and(|message| message.contains(code))
+    })
+}
+
 #[derive(Deserialize)]
 struct WorkerReply {
     state: WorkerState,
@@ -135,6 +159,8 @@ struct WorkerReply {
     progress_detail: Option<Box<RawValue>>,
     result: Option<Map<String, Value>>,
     error: Option<String>,
+    #[serde(default)]
+    error_code: Option<String>,
 }
 
 impl Dispatcher {
@@ -440,6 +466,7 @@ impl Dispatcher {
         action: &str,
         job: &Job,
         envelope: Option<&Envelope>,
+        settings: Option<&Settings>,
     ) -> Result<WorkerReply, Error> {
         if action == "start"
             && job.kind == brewery_worker::hf_download::PUBLISH
@@ -455,6 +482,7 @@ impl Dispatcher {
                 progress_detail: None,
                 result: None,
                 error: Some("The worker and its editor generation must share the same Hugging Face token slot".into()),
+                error_code: None,
             });
         }
         let duration = if envelope.is_some() {
@@ -550,8 +578,40 @@ impl Dispatcher {
             })
             .transpose()
             .map_err(not_sent)?;
+        // Settings go around the finished wire job, whatever built it.
+        let (action, payload) = match (action, settings, payload) {
+            ("start", Some(settings), Some(job)) => {
+                let job: Box<RawValue> = serde_json::from_slice(&job).map_err(not_sent)?;
+                let request = Configured {
+                    job: &job,
+                    settings,
+                };
+                (
+                    "start-configured",
+                    Some(serde_json::to_vec(&request).map_err(not_sent)?),
+                )
+            }
+            (action, _, payload) => (action, payload),
+        };
         self.invoke(action, job, envelope, payload, duration, RESULT_LIMIT)
             .await
+    }
+
+    pub(crate) async fn settings_probe(
+        &self,
+        job: &Job,
+        settings: &Settings,
+        limit: Duration,
+    ) -> Result<ProbeReply, Error> {
+        self.invoke(
+            "settings-probe",
+            job,
+            None,
+            Some(serde_json::to_vec(settings)?),
+            limit,
+            1024 * 1024,
+        )
+        .await
     }
 
     pub async fn trace_read(
@@ -572,7 +632,7 @@ impl Dispatcher {
 
     /// The protocol of the worker that would run this job. A worker that does
     /// not know the request is older than the report. `None`: no answer.
-    async fn worker_protocol(&self, job: &Job) -> Option<u32> {
+    pub(crate) async fn worker_protocol(&self, job: &Job) -> Option<u32> {
         #[derive(Deserialize)]
         struct Reply {
             protocol: u32,
@@ -702,7 +762,7 @@ impl Dispatcher {
                     text.into()
                 }
             };
-            if backend.is_some() || local.is_some() {
+            if (backend.is_some() || local.is_some()) && action != "settings-probe" {
                 return Err(fail(format!("Independent executor {action} failed ({status})")));
             }
             let text = serde_json::from_slice::<Value>(&stdout)
@@ -1107,6 +1167,10 @@ fn allocate_locked(app: &App) -> Result<(Vec<Job>, Vec<Snapshot>), Error> {
             fail_queued(&mut store, &mut job, progress, error)?;
             continue;
         }
+        if worker_lanes::updating(app, &job) {
+            // An update replaces the executables; the job waits for it.
+            break;
+        }
         let pool_slot = job.kind == "convert" && eligible.iter().all(|host| host.quantization_pool);
         // A global task is a barrier: never skip it to start work behind it.
         if !pool_slot && !busy.is_empty() {
@@ -1117,7 +1181,8 @@ fn allocate_locked(app: &App) -> Result<(Vec<Job>, Vec<Snapshot>), Error> {
                 return None;
             }
             let cap = if pool_slot {
-                host.effective_resources().concurrency.unwrap_or(1)
+                worker_lanes::concurrency(app, &host.id)
+                    .unwrap_or_else(|| host.effective_resources().concurrency.unwrap_or(1))
             } else {
                 1
             };
@@ -1167,14 +1232,42 @@ fn allocate_locked(app: &App) -> Result<(Vec<Job>, Vec<Snapshot>), Error> {
         }
         job.pool_slot = pool_slot;
         job.host_slot = pool_slot.then_some(slot);
-        job.dispatch_resources = if job.local_edit {
-            Default::default()
-        } else {
-            host.resources.for_job(&job.kind)
-        };
+        job.dispatch_resources = host.resources.for_job(&job.kind);
         if !pool_slot {
             job.dispatch_resources.concurrency = None;
         }
+        let settings = match worker_lanes::snapshot(app, &job, &envelope) {
+            Ok(settings) => settings,
+            Err(error) if !store_fatal(&*error) => {
+                job.error_code = Some("setting_unavailable".into());
+                fail_queued(
+                    &mut store,
+                    &mut job,
+                    "The worker settings cannot be applied",
+                    error.to_string(),
+                )?;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        if let Some(settings) = &settings {
+            // The lane setting is more specific than the host limit.
+            let resources = &mut job.dispatch_resources;
+            let overrides = &settings.overrides;
+            if overrides.cpu_threads.is_some() {
+                resources.cpu_threads = None;
+            }
+            if overrides.concurrency.is_some() {
+                resources.concurrency = None;
+            }
+            if overrides.min_free_ram_bytes.is_some() {
+                resources.min_free_ram_bytes = None;
+            }
+            if overrides.disk_reserve_bytes.is_some() {
+                resources.disk_reserve_bytes = None;
+            }
+        }
+        store.save_job_settings(&job.id, settings.as_ref())?;
         job.state = State::Running;
         job.progress = "Dispatching to worker".into();
         store.update(&mut job, None)?;
@@ -1234,6 +1327,7 @@ async fn drive(
         "cache_cleanup" => "cleanup",
         _ => "start",
     };
+    let settings = app.with_store(|store| store.job_settings(&job.id))?;
     let mut launch = !recovered;
     let mut established = false;
     let mut interrupt = false;
@@ -1273,6 +1367,11 @@ async fn drive(
                 }
                 dispatch.describe_hf_probe(host, Some(generation));
             }
+            if let Some(settings) = &settings
+                && let Some(host) = hosts.iter_mut().find(|h| h.id == job.host)
+            {
+                worker_lanes::switch_formats(host, &settings.overrides);
+            }
             if app.with_store(|store| store.is_conversion_stage(&job.id))? {
                 hosts = resumed(&hosts);
             }
@@ -1290,31 +1389,39 @@ async fn drive(
         let cancelling = current.cancel_requested || interrupt;
         // Refuse before the work, not after it at the receipt check. Without
         // an answer the launch goes on, and the receipt check still applies.
-        if launch
-            && !cancelling
-            && needs_current_worker(job, &envelope)
-            && dispatch
-                .worker_protocol(job)
-                .await
-                .is_some_and(|protocol| protocol < MIN_PROTOCOL)
-        {
-            return update(
-                app,
-                job,
-                State::Failed,
-                "The worker is too old for this job",
-                Some(update_worker(job)),
-                None,
-            );
+        if launch && !cancelling && (settings.is_some() || needs_current_worker(job, &envelope)) {
+            let protocol = dispatch.worker_protocol(job).await;
+            if settings.is_some() && protocol.is_some_and(|p| p < SETTINGS_PROTOCOL) {
+                return update_coded(
+                    app,
+                    job,
+                    "The worker is too old for this job",
+                    Some(format!(
+                        "worker_update_required: the saved settings or weight preparation need a newer worker. {}",
+                        update_worker(job)
+                    )),
+                    Some("setting_unavailable"),
+                );
+            }
+            if needs_current_worker(job, &envelope) && protocol.is_some_and(|p| p < MIN_PROTOCOL) {
+                return update(
+                    app,
+                    job,
+                    State::Failed,
+                    "The worker is too old for this job",
+                    Some(update_worker(job)),
+                    None,
+                );
+            }
         }
         let (op, reply) = if cancelling {
-            ("cancel", dispatch.call("cancel", &job, None).await)
+            ("cancel", dispatch.call("cancel", &job, None, None).await)
         } else if launch {
             // Transfer staging can be long. Cancel intent is durable and the
             // worker's tombstone prevents a racing or abandoned launch. Both
             // dispatcher futures are scoped to this select and kill on drop.
             tokio::select! {
-                reply = dispatch.call(action, &job, Some(&envelope)) => (action, reply),
+                reply = dispatch.call(action, &job, Some(&envelope), settings.as_ref()) => (action, reply),
                 result = wait_for_cancel(app, &job.id, dispatch.poll) => {
                     result?;
                     launch = false;
@@ -1327,7 +1434,7 @@ async fn drive(
                 },
             }
         } else {
-            ("status", dispatch.call("status", &job, None).await)
+            ("status", dispatch.call("status", &job, None, None).await)
         };
         let launching = launch && op == action;
         launch = false;
@@ -1340,7 +1447,11 @@ async fn drive(
                     } else {
                         "The job could not be sent to the worker"
                     };
-                    return abandon(app, dispatch, job, progress, refusal.text.clone()).await;
+                    let code = error_code(None, Some(&refusal.text)).or_else(|| {
+                        (settings.is_some() && refusal.sent).then_some("setting_unavailable")
+                    });
+                    let _ = dispatch.call("cancel", job, None, None).await;
+                    return update_coded(app, job, progress, Some(refusal.text.clone()), code);
                 }
                 // A reply that does not decode will not decode next time.
                 if err.is::<serde_json::Error>() {
@@ -1409,6 +1520,27 @@ async fn drive(
                             )?;
                             return Ok(());
                         }
+                        if job.kind == PREPARE
+                            && let Err(error) = worker_lanes::store_record(
+                                app,
+                                job,
+                                &envelope,
+                                reply.result.as_ref(),
+                            )
+                        {
+                            if store_fatal(&*error) {
+                                return Err(error);
+                            }
+                            update(
+                                app,
+                                job,
+                                State::Failed,
+                                "The weight preparation was not recorded",
+                                Some(error.to_string()),
+                                None,
+                            )?;
+                            return Ok(());
+                        }
                         let result = reply.result.map(Value::Object);
                         // Large file work must not run under the store lock.
                         let prepared = match &result {
@@ -1425,6 +1557,7 @@ async fn drive(
                             None,
                             result,
                             prepared,
+                            None,
                         )?;
                         return Ok(());
                     }
@@ -1442,8 +1575,14 @@ async fn drive(
                         } else {
                             reply.error
                         };
+                        let code = (state == State::Failed)
+                            .then(|| error_code(reply.error_code.as_deref(), error.as_deref()))
+                            .flatten();
+                        if code == Some("weight_source_changed") {
+                            worker_lanes::source_changed(app, job, &envelope)?;
+                        }
                         // Running/failed/cancelled replies cannot publish partials.
-                        update(app, &job, state, &reply.progress, error, None)?;
+                        update_prepared(app, job, state, &reply.progress, error, None, None, code)?;
                         return Ok(());
                     }
                     Running => {
@@ -1565,9 +1704,9 @@ fn needs_current_worker(job: &Job, envelope: &Envelope) -> bool {
 
 fn update_worker(job: &Job) -> String {
     if job.remote_editor.is_some() {
-        "Update the worker on this host. Set up the weight editor again in Settings > Infrastructure > Weight editing.".into()
+        "Update the weight editor on this host in Settings > Infrastructure.".into()
     } else {
-        "Update the worker on this host. An installed SSH host cannot be updated in place: add it under a new ID in Settings > Infrastructure and install the worker there.".into()
+        "Update the worker on this host. An installed SSH worker can be updated in Settings > Infrastructure.".into()
     }
 }
 
@@ -1580,7 +1719,7 @@ async fn abandon(
     progress: &str,
     error: String,
 ) -> Result<(), Error> {
-    let _ = dispatch.call("cancel", job, None).await;
+    let _ = dispatch.call("cancel", job, None, None).await;
     update(app, job, State::Failed, progress, Some(error), None)
 }
 
@@ -1602,7 +1741,7 @@ async fn sample_launch_progress(app: &App, dispatch: &Dispatcher, job: &Job) -> 
         sleep(cadence.min(idle)).await;
         // A sample cannot publish results, release a slot, or trigger a
         // retry. Missing, terminal, and offline replies only clear stale detail.
-        match dispatch.call("status", job, None).await {
+        match dispatch.call("status", job, None, None).await {
             Ok(reply) if matches!(reply.state, WorkerState::Queued | WorkerState::Running) => {
                 let position = reply
                     .progress_detail
@@ -1662,7 +1801,17 @@ fn update(
     error: Option<String>,
     result: Option<Value>,
 ) -> Result<(), Error> {
-    update_prepared(app, job, state, progress, error, result, None)
+    update_prepared(app, job, state, progress, error, result, None, None)
+}
+
+fn update_coded(
+    app: &App,
+    job: &Job,
+    progress: &str,
+    error: Option<String>,
+    code: Option<&str>,
+) -> Result<(), Error> {
+    update_prepared(app, job, State::Failed, progress, error, None, None, code)
 }
 
 fn update_prepared(
@@ -1673,6 +1822,7 @@ fn update_prepared(
     error: Option<String>,
     result: Option<Value>,
     prepared: Option<crate::scratch::Prepared>,
+    code: Option<&str>,
 ) -> Result<(), Error> {
     app.with_store(|store| {
     // This update is newer than a sample that still waits.
@@ -1693,6 +1843,7 @@ fn update_prepared(
         current.state = state;
         current.progress = progress;
         current.error = error;
+        current.error_code = code.map(str::to_owned);
         current.progress_detail = None;
         current.has_result = result.is_some();
         store.update_prepared(&mut current, result, prepared)?;

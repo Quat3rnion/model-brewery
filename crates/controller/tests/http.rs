@@ -42,6 +42,8 @@ mod findings;
 #[path = "support/damage.rs"]
 mod damage;
 
+#[path = "support/worker_settings.rs"]
+mod worker_settings;
 #[path = "support/weights.rs"]
 mod weights;
 

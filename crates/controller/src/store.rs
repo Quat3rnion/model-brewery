@@ -161,7 +161,8 @@ impl Store {
              CREATE TABLE IF NOT EXISTS events(
                seq INTEGER PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs(id), body TEXT NOT NULL
              );
-             CREATE INDEX IF NOT EXISTS job_events ON events(job_id, seq);",
+             CREATE INDEX IF NOT EXISTS job_events ON events(job_id, seq);
+             CREATE TABLE IF NOT EXISTS job_settings(job_id TEXT PRIMARY KEY, body TEXT NOT NULL);",
         )?;
         idempotency::install(&conn)?;
         interventions::install(&conn)?;
@@ -1358,6 +1359,32 @@ impl Store {
         )?);
         Ok(Some(data))
     }
+    /// Keep the settings that a job was allocated with, or none.
+    pub(crate) fn save_job_settings(
+        &self,
+        id: &str,
+        settings: Option<&brewery_worker::worker_settings::Settings>,
+    ) -> Result<()> {
+        match settings {
+            Some(settings) => self.conn.execute(
+                "INSERT INTO job_settings(job_id,body) VALUES(?,?)
+                 ON CONFLICT(job_id) DO UPDATE SET body=excluded.body",
+                params![id, encode(settings)?],
+            )?,
+            None => self
+                .conn
+                .execute("DELETE FROM job_settings WHERE job_id=?", [id])?,
+        };
+        Ok(())
+    }
+
+    pub(crate) fn job_settings(
+        &self,
+        id: &str,
+    ) -> Result<Option<brewery_worker::worker_settings::Settings>> {
+        read_one(&self.conn, "SELECT body FROM job_settings WHERE job_id = ?", id)
+    }
+
     pub fn envelope(&self, id: &str) -> Result<Envelope> {
         Ok(
             read_one(&self.conn, "SELECT envelope FROM jobs WHERE id = ?", id)?

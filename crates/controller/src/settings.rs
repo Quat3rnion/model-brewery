@@ -165,6 +165,32 @@ impl Managed {
         }
     }
 
+    /// The dispatch route of a configured host. Null for other hosts.
+    pub(crate) fn route(&self, id: &str) -> Value {
+        let Some(entry) = self.entries.get(id) else {
+            return Value::Null;
+        };
+        [
+            "local",
+            "worker",
+            "config",
+            "ssh",
+            "ssh_config",
+            "remote_worker",
+            "remote_config",
+        ]
+        .into_iter()
+        .map(|field| (field.to_owned(), entry[field].clone()))
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+    }
+
+    /// The limits that the dispatch configuration sets itself. The standard
+    /// limits of a host without them are not explicit.
+    pub(crate) fn explicit_bounds(&self, id: &str) -> Option<brewery_worker::resources::Bounds> {
+        serde_json::from_value(self.entries.get(id)?.get("resource_bounds")?.clone()).ok()
+    }
+
     pub fn native(&self, id: &str) -> Native {
         let explicit = self
             .entries
