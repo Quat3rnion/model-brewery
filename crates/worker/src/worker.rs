@@ -3791,6 +3791,8 @@ impl Worker {
             | Rpc::OfflineInferenceProbe { .. }
             | Rpc::QsaProbe
             | Rpc::Protocol
+            | Rpc::SettingsProbe { .. }
+            | Rpc::PrepareConfigured { .. }
             | Rpc::DescribeProgress { .. }
             | Rpc::StageProgress { .. } => unreachable!(),
         }
@@ -3898,6 +3900,9 @@ fn main() {
                 );
                 let value = match request {
                     Rpc::Protocol => json!({"protocol": PROTOCOL}),
+                    Rpc::SettingsProbe { .. } | Rpc::PrepareConfigured { .. } => {
+                        bail!("worker settings are not implemented on this worker yet")
+                    }
                     Rpc::OfflineInferenceProbe { kind, timeout_secs } => {
                         offline_inference_probe(&kind, timeout_secs)?
                     }

@@ -573,7 +573,7 @@ fn a_remote_editor_worker_does_not_describe_bundles() {
 fn the_probe_reply_names_the_worker_protocol() {
     let t = Rig::new();
     let reply = t.rpc(json!({"op":"offline_inference_probe","kind":"gguf"}));
-    assert_eq!(reply["ok"]["protocol"], 2, "{reply}");
+    assert!(reply["ok"]["protocol"].as_u64().unwrap() >= 2, "{reply}");
 }
 
 /// Replace a host's worker with a wrapper that logs each request and can

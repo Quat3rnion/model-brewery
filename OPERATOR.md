@@ -2577,18 +2577,24 @@ plain local worker.
 
 `brewery-dispatch ACTION HOST JOB_ID` where `ACTION` is `start`, `status`,
 `cancel`, `preview_transfer`, `transfer`, `cleanup`, `trace-read`,
-`direction-model`, `gguf-eligibility` or `protocol`. Host actions without a job
-ID are `hf-token HOST`, `qsa-probe HOST`, `suggest-paths HOST`, `stat HOST` and
+`direction-model`, `gguf-eligibility`, `protocol` or `start-configured`. Host
+actions without a job ID are `settings-probe HOST`, `hf-token HOST`, `qsa-probe HOST`, `suggest-paths HOST`, `stat HOST` and
 `offline-inference-probe HOST KIND [SECONDS]`.
 
 `protocol` asks the worker for its protocol number and prints
-`{"protocol":2}`. A worker that does not know the request is older than the
+`{"protocol":3}`. A worker that does not know the request is older than the
 number. Before the controller starts a job of these kinds, it asks, and fails
 the job on an older worker with "Update the worker on this host": a
 `weight_apply` of a `gguf` or `hgn` source, `scratch_checks`, each stage of a
 STRATA conversion, and a `circuit` with 2 or 3 patched sites. Other kinds run on
 an older worker as before. A status reply that the controller cannot read 21
 times in a row fails the job.
+
+Protocol 3 adds worker settings. `settings-probe` reads a settings envelope on
+stdin and changes nothing. `start-configured` reads `{"job":...,"settings":...}`
+and starts only when the worker answers with the same settings digest. An older
+dispatcher or worker fails on both. This worker build answers them with "not
+implemented" for now.
 
 The dispatch binary reads the dispatch file from `BREWERY_DISPATCH_CONFIG`,
 or from `~/.config/model-brewery/dispatch.json` when that variable is unset.

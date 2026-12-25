@@ -1,5 +1,8 @@
 use anyhow::{Context, Result, bail, ensure};
 use brewery_hash_pool::ProgressEvent;
+use brewery_worker::worker_settings::{
+    ConfiguredReply, ProbeReply, SETTINGS_LIMIT, Settings, StartConfigured,
+};
 use brewery_worker::*;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -718,6 +721,29 @@ fn run() -> Wire<Value> {
             let reply: PathState = cfg.rpc(dest, Rpc::Stat(request))?;
             Ok(serde_json::to_value(reply).context("serialize path state")?)
         }
+        [action, dest, ..] if action == "settings-probe" && args.len() <= 3 => {
+            let cfg = config(dest)?;
+            let settings: Settings =
+                decode_limited(std::io::stdin().lock(), SETTINGS_LIMIT as u64)?;
+            settings.verify()?;
+            let reply: ProbeReply = cfg.rpc(
+                dest,
+                Rpc::SettingsProbe {
+                    settings: Box::new(settings.clone()),
+                },
+            )?;
+            ensure_wire(
+                reply.digest == settings.digest,
+                "worker checked different settings",
+            )?;
+            Ok(serde_json::to_value(reply).context("serialize settings reply")?)
+        }
+        [action, dest, id] if action == "start-configured" => {
+            token(id)?;
+            let cfg = config(dest)?;
+            let request: StartConfigured = decode(std::io::stdin().lock())?;
+            start_configured(&cfg, dest, id, request)
+        }
         [action, dest, id] if !matches!(action.as_str(), "suggest-paths" | "stat") => {
             token(id)?;
             let cfg = config(dest)?;
@@ -768,33 +794,79 @@ fn run_job(cfg: &Config, action: &str, dest: &str, id: &str) -> Wire<Reply> {
                     job: job.clone(),
                 },
             )?;
-            if reply.state != "queued" {
-                return Ok(reply);
-            }
-            if resource_request && !reply.resources_enforced {
-                return cfg.rpc(
-                    dest,
-                    Rpc::Finish {
-                        id: id.into(),
-                        failure: Some("Worker does not support requested resource controls".into()),
-                        result: None,
-                    },
-                );
-            }
-            match stage(cfg, action, dest, id, job) {
-                Err(Error::Remote(e)) => cfg.rpc(
-                    dest,
-                    Rpc::Finish {
-                        id: id.into(),
-                        failure: Some(format!("{e:#}")),
-                        result: None,
-                    },
-                ),
-                result => result,
-            }
+            continue_job(cfg, action, dest, id, job, reply, resource_request)
         }
         _ => Err(anyhow::anyhow!("invalid dispatcher action").into()),
     }
+}
+
+/// Stage and start a job that the worker accepted.
+fn continue_job(
+    cfg: &Config,
+    action: &str,
+    dest: &str,
+    id: &str,
+    job: Job,
+    reply: Reply,
+    resource_request: bool,
+) -> Wire<Reply> {
+    if reply.state != "queued" {
+        return Ok(reply);
+    }
+    if resource_request && !reply.resources_enforced {
+        return cfg.rpc(
+            dest,
+            Rpc::Finish {
+                id: id.into(),
+                failure: Some("Worker does not support requested resource controls".into()),
+                result: None,
+            },
+        );
+    }
+    match stage(cfg, action, dest, id, job) {
+        Err(Error::Remote(e)) => cfg.rpc(
+            dest,
+            Rpc::Finish {
+                id: id.into(),
+                failure: Some(format!("{e:#}")),
+                result: None,
+            },
+        ),
+        result => result,
+    }
+}
+
+/// `start` with settings. The worker must name the same digest before any
+/// input is resolved.
+fn start_configured(cfg: &Config, dest: &str, id: &str, request: StartConfigured) -> Wire<Value> {
+    let StartConfigured { job, settings } = request;
+    settings.verify()?;
+    let resource_request = !job.resources.is_empty();
+    let digest = settings.digest.clone();
+    let prepared: ConfiguredReply = cfg.rpc(
+        dest,
+        Rpc::PrepareConfigured {
+            id: id.into(),
+            action: "start".into(),
+            job: job.clone(),
+            settings: Box::new(settings),
+        },
+    )?;
+    let ConfiguredReply { reply, settings } = prepared;
+    let reply = if settings.digest != digest {
+        cfg.rpc(
+            dest,
+            Rpc::Finish {
+                id: id.into(),
+                failure: Some("Worker applied different settings".into()),
+                result: None,
+            },
+        )?
+    } else {
+        continue_job(cfg, "start", dest, id, job, reply, resource_request)?
+    };
+    Ok(serde_json::to_value(ConfiguredReply { reply, settings })
+        .context("serialize configured reply")?)
 }
 
 use std::io::IsTerminal;
