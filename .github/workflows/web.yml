@@ -43,8 +43,15 @@ jobs:
       - uses: actions/checkout@v6
       - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev pkg-config openssh-server
       - run: rustup toolchain install stable --profile minimal
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+      - name: Install the packages of the Strata writer test
+        run: |
+          python -m pip install numpy==2.5.5 zstandard==0.25.0
+          echo "BREWERY_TEST_PYTHON=$(python -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
       # The runtime tests that need native tools or hardware are ignored by default.
-      - run: cargo +stable test --workspace --locked
+      - run: cargo +stable test --workspace --locked --no-fail-fast
       - name: Test Hugging Face jobs through the real dispatcher and workers
         run: |
           sudo install -d -m 0755 /run/sshd
