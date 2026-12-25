@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Run the project checks. The CI jobs call this script, so that the local
+# checks and CI cannot differ.
+#
+#   ./check                 every check of CI
+#   ./check --fast          without the slow checks
+#   ./check rust tools      the named jobs or parts
+#
+# Before the first run: `npm ci` in web/, and `npx playwright install chromium`
+# for the browser checks. INSTALL.md and .github/workflows/web.yml name the
+# system packages.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+# One list for each CI job.
+web=(contract types web-test web-build flows browser)
+# TODO: put `fmt` first in this list when the tree is formatted. This is the
+# only place that leaves `cargo fmt --all --check` out of the required checks.
+rust=(clippy rust-test rust-hf)
+tools=(python native kernel-trace)
+security=(scans)
+coverage=(coverage)
+slow=" flows browser rust-hf native kernel-trace coverage "
+
+run_part() {
+  case $1 in
+    fmt) cargo fmt --all --check ;;
+    clippy) cargo clippy --workspace --all-targets --locked -- -D warnings ;;
+    rust-test) cargo test --workspace --locked ;;
+    rust-hf)
+      # Hugging Face jobs through the real dispatcher and workers. They are
+      # ignored by default. They need sshd and, on Ubuntu, /run/sshd.
+      cargo build --locked -p brewery-worker -p brewery-engine
+      cargo test --locked -p brewery-controller --test http -- --ignored \
+        removing_token_reaches_indexed_publication_executor \
+        indexed_publication_cannot_commit_with_a_token_being_removed \
+        timed_out_ssh_delete_cannot_remove_the_token_read_by_an_active_upload \
+        timed_out_ssh_delete_cannot_remove_the_token_during_staging \
+        timed_out_ssh_delete_cannot_remove_a_replacement_token \
+        download_only_ssh_settings_do_not_require_a_token_slot_on_the_editor \
+        worker_managed_token_cannot_be_written_below_web_dist_or_another_source \
+        static_token_aliases_are_not_served_and_do_not_block_removal \
+        re_registering_a_pinned_snapshot_preserves_its_library_identity \
+        scratch_discard_waits_for_a_running_hub_publication
+      ;;
+    contract) (cd web && npm run contract -- --check) ;;
+    types) (cd web && npm run check) ;;
+    web-test) (cd web && npm test) ;;
+    web-build) (cd web && npm run build) ;;
+    # The flow and browser tests use the build of web-build.
+    flows) (cd web && npm run test:flows) ;;
+    browser) (cd web && npm run test:browser) ;;
+    python) python3 qualification/run_python_tests.py ;;
+    native) bash native/test-cpu.sh ;;
+    kernel-trace) bash qualification/conversion-kernel-trace-test.sh ;;
+    scans) ci/security.sh ;;
+    coverage) ci/coverage.sh ;;
+    *)
+      echo "unknown job or part: $1" >&2
+      exit 2
+      ;;
+  esac
+}
+
+fast=0
+selected=()
+for argument in "$@"; do
+  case $argument in
+    --fast) fast=1 ;;
+    web) selected+=("${web[@]}") ;;
+    rust) selected+=("${rust[@]}") ;;
+    tools) selected+=("${tools[@]}") ;;
+    security) selected+=("${security[@]}") ;;
+    *) selected+=("$argument") ;;
+  esac
+done
+if [ ${#selected[@]} -eq 0 ]; then
+  selected=("${rust[@]}" "${web[@]}" "${tools[@]}" "${security[@]}" "${coverage[@]}")
+fi
+
+for part in "${selected[@]}"; do
+  if [ "$fast" = 1 ] && [[ $slow == *" $part "* ]]; then
+    continue
+  fi
+  printf '\n== %s\n' "$part"
+  run_part "$part"
+done
+printf '\nAll selected checks passed.\n'

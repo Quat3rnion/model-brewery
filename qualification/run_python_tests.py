@@ -5,6 +5,9 @@ Each file runs in its own process. A file that needs a third-party package, a
 program or a host artifact is listed in NEEDS. It is reported as SKIP with the
 missing item when the host does not have it. A file that is not listed must run
 and pass with the standard library only.
+
+In CI (the CI environment variable is set), a skipped file that
+ci/python-skips.txt does not name fails the run.
 """
 
 import importlib.util
@@ -62,6 +65,15 @@ def missing(need):
     return None if importlib.util.find_spec(need) else f"Python package {need}"
 
 
+def unexpected_skips(skipped, environ):
+    """The skipped files that CI does not expect. Empty outside CI."""
+    if not environ.get("CI"):
+        return []
+    lines = (ROOT / "ci/python-skips.txt").read_text().splitlines()
+    expected = {line.strip() for line in lines if line.strip() and not line.startswith("#")}
+    return sorted(set(skipped) - expected)
+
+
 def test_files():
     found = set()
     for directory in DIRECTORIES:
@@ -111,7 +123,10 @@ def main():
             print(done.stdout[-4000:], done.stderr[-12000:], sep="\n")
     print(f"\n{total} tests in {len(files) - len(skipped)} files; "
           f"{len(skipped)} files skipped; {len(failed)} files failed")
-    sys.exit(1 if failed else 0)
+    unexpected = unexpected_skips(skipped, os.environ)
+    for name in unexpected:
+        print(f"unexpected skip in CI: {name} (see ci/python-skips.txt)")
+    sys.exit(1 if failed or unexpected else 0)
 
 
 if __name__ == "__main__":
