@@ -15,10 +15,10 @@ encoder is used.
 ## Provenance
 
 `writer.py` is vendored from the production Balanced writer that wrote the
-published pack: `Frame:/arboretum/qwen4-balanced-requal-t7bdc3384/writer.py`,
+published pack: `qwen4-balanced-requal-t7bdc3384/writer.py`,
 SHA-256 `618d4973a0e5497bfe82fd4205af0430df52f5290a3bd2dfbd43cfafc78771f6`.
 It is the direct-I/O hardened requalification writer of the same prototype
-lineage developed at `/arboretum/qwen4-balanced-writer`. The vendored copy is
+lineage developed in `qwen4-balanced-writer`. The vendored copy is
 not that file. These parts differ:
 
 - the added read-only subcommands `plan` and `check`;
@@ -50,7 +50,7 @@ ranges from `strata-engine/Qwen4-35B-A3B-Strata` at
 independent public reader used as the test oracle.
 
 The production receipt for the published Balanced pack is
-`Frame:/arboretum/qwen4-balanced-requal-t7bdc3384/PRODUCTION.md`:
+`qwen4-balanced-requal-t7bdc3384/PRODUCTION.md`:
 `Qwen4-35B-A3B-Balanced-derived.strata`, 22,636,199,936 bytes, SHA-256
 `b88db27a6cf32561d47610f9dd87ac88ef3ff6aac804eafaaeb92d85cd09a9ab`. The
 `plan` subcommand predicts that size from the pinned layout. `write` refuses a

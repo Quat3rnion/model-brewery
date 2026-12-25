@@ -10,7 +10,7 @@ tools/heretic/qwen4_bridge.py
   License: AGPL-3.0-or-later (SPDX line in the file).
   The file is a separate program. Only the Heretic runtime executes it.
   The engine binary embeds a copy of the file. The engine compares that copy
-  with the installed file.
+  with the installed file. See licenses/AGPL-3.0.txt.
 
 tools/hgn_trace/wsp/vendor/
   License: Apache-2.0. See tools/hgn_trace/wsp/vendor/LICENSE.
@@ -25,23 +25,25 @@ IBM Plex Sans (in the built web page)
   License: SIL Open Font License 1.1.
   See web/public/fonts/IBM-Plex-Sans-OFL-1.1.txt.
 
-Material without a license statement in this repository
-=======================================================
-
-The following files come from, or derive from, other projects or models.
-This repository does not state the license of that source material.
-
 native/gguf/llama-perplexity-measurement.patch
   A patch for llama.cpp. It contains lines of the llama.cpp source.
+  License of these lines: MIT. See licenses/llama.cpp-MIT.txt.
 
-native/strata/
-  See native/strata/README.md for the origin of the writer, the layout ranges
-  and the evidence files.
+native/strata/qwen4_strata_reader.py
+  Derived from a reference reader of the Strata engine
+  (https://github.com/Niko1221/Strata).
+  License of the source: MIT. See licenses/Strata-MIT.txt.
 
-native/trellis-ref/glq_vectors.bin
-native/trellis-ref/qtip_vectors.inc
-  Test vectors made with the pinned GLQ and Cornell QTIP sources.
+native/strata/layout/, native/strata/evidence/official.Balanced.s5
+  Metadata ranges of the pack strata-engine/Qwen4-35B-A3B-Strata on
+  Hugging Face. License: Apache-2.0.
 
-tools/hgn_trace/forward.py
-tools/hgn_trace/wsp/hgn.py
-  See tools/hgn_trace/NOTICE.md.
+Reference implementations that are not included
+===============================================
+
+native/trellis-ref/ and tools/ read the weight formats of two projects under
+GPL-3.0: Cornell-RelaxML/qtip and cnygaard/glq. This repository does not
+contain a copy of their source. The files qtip_vectors.inc and glq_vectors.bin
+hold numeric output of these projects, for tests only. The scripts
+qtip_oracle.py, glq_oracle.py, tools/qtip_ref.py and tools/glq_ref.py load a
+separate copy of the source that the user supplies.
