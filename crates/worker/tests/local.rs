@@ -1527,12 +1527,7 @@ fn unproven_large_safetensors_is_refused_before_engine_start() {
     });
     let denied = t.dispatch("start", "st-unproven", Some(&job));
     assert_eq!(denied["state"], "failed");
-    assert!(
-        denied["error"]
-            .as_str()
-            .unwrap()
-            .contains("valid immutable publication")
-    );
+    assert_eq!(denied["error_code"], "weight_prepare_required", "{denied}");
     assert!(denied.get("result").is_none());
     assert!(!t.root.join("b/jobs/st-unproven/work").exists());
 }
