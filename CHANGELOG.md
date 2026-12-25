@@ -43,6 +43,7 @@ This file records the notable changes to Model Brewery. The format follows [Keep
 - Conversion and download outputs are synced before publication, and publication is the last step ([#13]).
 - The web page keeps weight edits and typed values, and finds jobs that are older than the snapshot ([#13]).
 - Deployment units survive a late disk, a down network, and a restart ([#13]).
+- Weight preparation, weight jobs, edited copies and folder grants keep the files in the subfolders of an indexed Hugging Face source. A source with such subfolders needs a new preparation.
 
 ### Security
 

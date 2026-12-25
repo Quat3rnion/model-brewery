@@ -1487,14 +1487,9 @@ impl Worker {
                 .filter(|p| p.is_absolute()),
         );
         let dir = source_grants::editor_input(host, grant, &input.path, &input.kind, &protected)
-            .map_err(
-                |error| match weight_source::subfolder_error(&error.to_string()) {
-                    Some(refusal) => anyhow::anyhow!(refusal),
-                    None => {
-                        anyhow::anyhow!("Source input unavailable; check the model directory grant")
-                    }
-                },
-            )?;
+            .map_err(|_| {
+                anyhow::anyhow!("Source input unavailable; check the model directory grant")
+            })?;
         Ok(Some((&grant.path, dir)))
     }
 
@@ -3964,10 +3959,7 @@ impl Worker {
                 let mut r = self.require(&id)?;
                 if r.reply.state == "queued" {
                     if let Some(err) = failure {
-                        r.reply = match weight_source::subfolder_error(&err) {
-                            Some(refusal) => Reply::error(refusal),
-                            None => Reply::error(staging_error(&err)),
-                        };
+                        r.reply = Reply::error(staging_error(&err));
                     } else {
                         ensure!(
                             matches!(r.action.as_str(), "preview_transfer" | "transfer")

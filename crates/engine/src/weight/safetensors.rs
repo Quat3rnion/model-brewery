@@ -116,6 +116,10 @@ impl Source {
                     } else {
                         (input.path.clone(), path.clone())
                     };
+                    brewery_worker::relative(&member.path)?;
+                    if let Some(folder) = to.parent().filter(|_| hf) {
+                        fs::create_dir_all(folder)?;
+                    }
                     let mut source = weight_source::open_regular(&from)?;
                     ensure!(
                         source.metadata()?.len() == member.bytes,
@@ -226,7 +230,9 @@ pub(super) fn check_output(
                 || source.files.iter().zip(&output.files).all(|(a, b)| {
                     a.path == b.path
                         && a.bytes == b.bytes
-                        && (a.path.ends_with(".safetensors") || a.sha256 == b.sha256)
+                        // Only a top-level shard can change.
+                        && (a.path.ends_with(".safetensors") && !a.path.contains('/')
+                            || a.sha256 == b.sha256)
                 })),
         "edited SafeTensors output did not preserve complete source membership and assets"
     );

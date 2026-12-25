@@ -118,10 +118,13 @@ def prepare(helper, work, *argv):
     mounts = ["--tmpfs", root]
     if hf:
         mounts.extend(("--dir", source))
+    folders = set()
     for fd_text, name, row in zip(fields[::2], fields[1::2], rows, strict=True):
+        parts = name.split("/")
         require(re.fullmatch(r"[1-9][0-9]{0,9}", fd_text)
-                and name not in ("", ".", "..") and name.isprintable()
-                and "/" not in name and "\\" not in name and len(os.fsencode(name)) <= 255)
+                and len(parts) <= (16 if hf else 1)
+                and all(part not in ("", ".", "..") and part.isprintable()
+                        and "\\" not in part and len(os.fsencode(part)) <= 255 for part in parts))
         fd = int(fd_text)
         require(3 <= fd <= 2147483647 and fd not in fds and name not in names
                 and row["path"] == name)
@@ -137,6 +140,11 @@ def prepare(helper, work, *argv):
         else:
             require("chunk_sha256" in row)
         require(info.st_ino != before.st_ino or info.st_dev != before.st_dev)
+        for end in range(1, len(parts)):
+            folder = "/".join(parts[:end])
+            if folder not in folders:
+                folders.add(folder)
+                mounts.extend(("--dir", source + "/" + folder))
         mounts.extend(("--ro-bind-fd", fd_text, source + "/" + name if hf else source))
     mounts.extend(("--remount-ro", root))
     split = argv.index("--")

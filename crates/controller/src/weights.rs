@@ -517,17 +517,16 @@ fn verified_safetensors_output(source: &Model, result: &Value) -> bool {
     let Some(output_members) = manifest(output) else {
         return false;
     };
+    let shard = |path: &str| path.ends_with(".safetensors") && !path.contains('/');
     output["sha256"] == output["bundle_sha256"]
         && output_members.contains_key("model.safetensors.index.json")
-        && output_members
-            .keys()
-            .any(|path| path.ends_with(".safetensors"))
+        && output_members.keys().any(|path| shard(path))
         && output_members.len() == input.len()
         && input.iter().all(|(path, (bytes, sha))| {
             output_members
                 .get(path)
                 .is_some_and(|(new_bytes, new_sha)| {
-                    bytes == new_bytes && (path.ends_with(".safetensors") || sha == new_sha)
+                    bytes == new_bytes && (shard(path) || sha == new_sha)
                 })
         })
 }
@@ -553,4 +552,59 @@ fn artifact_path<'a>(job: &Job, artifact: &'a Value, kind: &str, leaf: &str) -> 
             .split('/')
             .all(|part| !matches!(part, "" | "." | "..")))
     .then_some(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A bundle receipt with 4 bytes per member.
+    fn bundle(members: &[(&str, char)]) -> Value {
+        let mut hash = Sha256::new();
+        let mut members = members.to_vec();
+        members.sort();
+        let files: Vec<_> = members
+            .iter()
+            .map(|(path, digit)| {
+                let sha = digit.to_string().repeat(64);
+                hash.update(format!("{path}\x004\0{sha}\n"));
+                json!({"path":path,"bytes":4,"sha256":sha})
+            })
+            .collect();
+        let digest = format!("{:x}", hash.finalize());
+        json!({"sha256":digest,"bundle_sha256":digest,"bytes":4 * members.len(),"files":files})
+    }
+
+    #[test]
+    fn only_a_top_level_shard_of_a_bundle_can_change() {
+        let source: Model =
+            serde_json::from_value(json!({"id":"m","name":"m","host":"h","path":"/m","kind":"hf"}))
+                .unwrap();
+        let verified = |input: &[(&str, char)], output: &[(&str, char)]| {
+            let mut input = bundle(input);
+            for (key, value) in [("id", "m"), ("kind", "hf"), ("host", "h")] {
+                input[key] = json!(value);
+            }
+            let result = json!({"source_sha256":input["sha256"],"inputs":[input],
+                "artifact":bundle(output)});
+            verified_safetensors_output(&source, &result)
+        };
+        let index = ("model.safetensors.index.json", 'a');
+        let nested = ("mtp/overlay.safetensors", 'c');
+        let source_files = [index, ("model.safetensors", 'b'), nested];
+        assert!(verified(
+            &source_files,
+            &[index, ("model.safetensors", 'd'), nested]
+        ));
+        assert!(!verified(
+            &source_files,
+            &[
+                index,
+                ("model.safetensors", 'b'),
+                ("mtp/overlay.safetensors", 'd')
+            ]
+        ));
+        // A nested file is not a shard.
+        assert!(!verified(&[index, nested], &[index, nested]));
+    }
 }

@@ -1016,30 +1016,97 @@ fn a_probe_never_runs_a_wrapper_and_shows_no_gpu_to_a_version_probe() {
     assert_eq!(effective["tools"]["weight_edit"]["version"], "cuda= hip=");
 }
 
+/// Visible subfolders like those of a real Hub snapshot.
+fn nest(dir: &Path) {
+    for (name, text) in [
+        ("tokenizer-compat/tokenizer.json", "{}"),
+        ("tokenizer-compat/chat_template.jinja", "template"),
+        ("mtp/overlay.safetensors", "overlay"),
+        ("vision/.hidden/processor.json", "{}"),
+        ("__pycache__/modeling.cpython-312.pyc", "compiled"),
+        ("tokenizer-compat/__pycache__/x.pyc", "compiled"),
+    ] {
+        let path = dir.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    fs::create_dir(dir.join("empty")).unwrap();
+}
+
 #[test]
-fn a_visible_subfolder_is_refused_by_name_and_never_dropped() {
+fn files_in_visible_subfolders_are_members() {
     let rig = Rig::new(|_, _| {});
     let dir = rig.src.join("snapshot");
     snapshot(&dir);
-    rig.dispatcher(&["start", "b", "prep"], Some(&prepare(&dir, "hf")));
-    let proof = proof_of(&rig.finish("prep"));
-    fs::create_dir(dir.join("vision")).unwrap();
-    fs::write(dir.join("vision/processor.json"), "{}").unwrap();
-    let denied = rig.start(
+    rig.dispatcher(&["start", "b", "flat"], Some(&prepare(&dir, "hf")));
+    let flat = rig.finish("flat");
+    let old = settings(Overrides::default(), Some(proof_of(&flat)));
+    nest(&dir);
+    // A record that lacks the nested files is never accepted.
+    let denied = rig.start("stale", &inspect(&dir, "hf"), &old);
+    assert_eq!(denied["error_code"], "weight_source_changed", "{denied}");
+
+    rig.dispatcher(&["start", "b", "nested"], Some(&prepare(&dir, "hf")));
+    let done = rig.finish("nested");
+    let members: Vec<_> = [
+        "config.json",
+        "mtp/overlay.safetensors",
+        "model-00001-of-00001.safetensors",
+        "model.safetensors.index.json",
+        "modeling_fixture.py",
+        "tokenizer-compat/chat_template.jinja",
+        "tokenizer-compat/tokenizer.json",
+        "tokenizer.json",
+        "vision/.hidden/processor.json",
+    ]
+    .iter()
+    .map(|name| {
+        let bytes = fs::read(dir.join(name)).unwrap();
+        brewery_worker::Entry {
+            path: (*name).into(),
+            bytes: bytes.len() as u64,
+            sha256: sha(&bytes),
+        }
+    })
+    .collect();
+    let mut sorted = members.clone();
+    sorted.sort_by(|a, b| a.path.cmp(&b.path));
+    assert_eq!(done["result"]["members"], 9, "{done}");
+    assert_eq!(
+        done["result"]["bundle_sha256"],
+        brewery_worker::tree_digest(&sorted)
+    );
+    // The bounded fallback reads the same members.
+    rig.start(
+        "fallback",
+        &inspect(&dir, "hf"),
+        &settings(Overrides::default(), None),
+    );
+    let fallback = rig.finish("fallback");
+    assert_eq!(fallback["state"], "succeeded", "{fallback}");
+    rig.start(
         "proven",
         &inspect(&dir, "hf"),
-        &settings(Overrides::default(), Some(proof)),
+        &settings(Overrides::default(), Some(proof_of(&done))),
     );
-    assert_eq!(denied["error_code"], "weight_source_changed", "{denied}");
-    for (id, job) in [
-        ("prepare", prepare(&dir, "hf")),
-        ("inspect", inspect(&dir, "hf")),
-    ] {
-        let denied = rig.dispatcher(&["start", "b", id], Some(&job));
-        assert_eq!(denied["state"], "failed", "{denied}");
-        let error = denied["error"].as_str().unwrap();
-        assert!(error.contains("subfolder `vision`"), "{error}");
-    }
+    assert_eq!(rig.finish("proven")["state"], "succeeded");
+
+    // A link at any level, and a folder that is too deep, are refused.
+    let refused = |id: &str| {
+        let denied = rig.dispatcher(&["start", "b", id], Some(&prepare(&dir, "hf")));
+        assert_eq!(denied["state"], "failed", "{id} {denied}");
+    };
+    let link = dir.join("mtp/link");
+    std::os::unix::fs::symlink(dir.join("config.json"), &link).unwrap();
+    refused("file-link");
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&rig.src, &link).unwrap();
+    refused("folder-link");
+    fs::remove_file(&link).unwrap();
+    let deep = dir.join(["d"; 16].join("/"));
+    fs::create_dir_all(&deep).unwrap();
+    fs::write(deep.join("file.json"), "{}").unwrap();
+    refused("deep");
 }
 
 #[test]

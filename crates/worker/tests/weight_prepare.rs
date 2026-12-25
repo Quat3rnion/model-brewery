@@ -88,6 +88,28 @@ impl Rig {
     }
 }
 
+fn tree(root: &Path) -> Vec<String> {
+    let mut pending = vec![root.to_path_buf()];
+    let mut names = Vec::new();
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                names.push(
+                    path.strip_prefix(root)
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    names
+}
+
 fn shard(name: &str, values: &[f32], padding: usize) -> Vec<u8> {
     let bytes = values.len() * 4;
     let mut header = json!({
@@ -119,7 +141,13 @@ fn a_prepared_large_source_can_be_read_proposed_and_applied() {
         .join("../../tools")
         .canonicalize()
         .unwrap();
+    // With BREWERY_TEST_PACKAGED_WEIGHT_RUNTIME, the installed launcher and
+    // its Bubblewrap sandbox run instead of the source helpers.
+    let packaged = std::env::var_os("BREWERY_TEST_PACKAGED_WEIGHT_RUNTIME").map(PathBuf::from);
     let [helper, tuner] = ["edit", "tune"].map(|name| {
+        if let Some(packaged) = &packaged {
+            return packaged.join(format!("brewery-weight-{name}"));
+        }
         let path = root.join(name);
         fs::write(
             &path,
@@ -198,6 +226,45 @@ fn a_prepared_large_source_can_be_read_proposed_and_applied() {
     for name in extras {
         fs::write(hf.join(name), format!("{name}\n")).unwrap();
     }
+    // Subfolders of a real snapshot, and the compiled files that are ignored.
+    let nested = [
+        "tokenizer-compat/chat_template.jinja",
+        "tokenizer-compat/merges.txt",
+        "tokenizer-compat/tokenizer.json",
+        "tokenizer-compat/tokenizer_config.json",
+        "tokenizer-compat/vocab.json",
+        "mtp/deeper/overlay.safetensors",
+    ];
+    for name in nested
+        .iter()
+        .chain(&["__pycache__/modeling.cpython-312.pyc"])
+    {
+        let path = hf.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, format!("{name}\n")).unwrap();
+    }
+    // A source below the fallback limit takes the copy instead of the record.
+    let small = src.join("small.hf");
+    fs::create_dir_all(small.join("tokenizer-compat")).unwrap();
+    fs::write(
+        small.join(first),
+        shard("layer.weight", &[1., 2., 3., 4.], 16),
+    )
+    .unwrap();
+    fs::write(
+        small.join("model.safetensors.index.json"),
+        json!({"weight_map":{"layer.weight":first,"layer.weight.padding":first}}).to_string(),
+    )
+    .unwrap();
+    fs::write(small.join("tokenizer-compat/vocab.json"), "{}").unwrap();
+    let unproven = rig.run(
+        "small",
+        json!({"kind":"weight_inspect","inputs":[{"host":"b","kind":"hf","path":small}],
+            "options":{"tensor":"layer.weight","index":[0,1]}}),
+        None,
+    );
+    assert_eq!(unproven["result"]["report"]["value"], 2.0, "{unproven}");
+
     let calibration = src.join("calibration.json");
     let held_out = src.join("held-out.json");
     fs::write(
@@ -235,6 +302,15 @@ fn a_prepared_large_source_can_be_read_proposed_and_applied() {
         let inspected = rig.succeed(&format!("{kind}-inspect"), inspect.clone(), &proof);
         assert_eq!(inspected["report"]["value"], 2.0);
         let sha = inspected["source_sha256"].clone();
+        let listed = rig.succeed(
+            &format!("{kind}-list"),
+            job(
+                "weight_inspect",
+                json!({"mode":"inventory","offset":0,"limit":16,"source_sha256":sha}),
+            ),
+            &proof,
+        );
+        assert!(listed["report"]["tensors"].as_array().unwrap().len() >= 2);
         let tile = job(
             "weight_inspect",
             json!({"mode":"tile","tensor":"layer.weight","origin":[0,0],"shape":[2,2],"source_sha256":sha}),
@@ -289,13 +365,18 @@ fn a_prepared_large_source_can_be_read_proposed_and_applied() {
                     "{name}"
                 );
             }
-            let mut names: Vec<_> = fs::read_dir(output)
-                .unwrap()
-                .map(|e| e.unwrap().file_name().into_string().unwrap())
-                .collect();
+            for name in nested {
+                assert_eq!(
+                    fs::read(output.join(name)).unwrap(),
+                    fs::read(hf.join(name)).unwrap(),
+                    "{name}"
+                );
+            }
+            let mut names = tree(output);
             names.sort();
             let mut expected: Vec<_> = extras
                 .iter()
+                .chain(&nested)
                 .chain(&[
                     "config.json",
                     first,
@@ -308,6 +389,11 @@ fn a_prepared_large_source_can_be_read_proposed_and_applied() {
                 .collect();
             expected.sort();
             assert_eq!(names, expected);
+            // Only the edited value differs.
+            let mut edited = fs::read(hf.join(first)).unwrap();
+            let at = 12 + u64::from_le_bytes(edited[..8].try_into().unwrap()) as usize;
+            edited[at..at + 4].copy_from_slice(&6f32.to_le_bytes());
+            assert_eq!(fs::read(output.join(first)).unwrap(), edited);
         }
 
         // A same-size change that keeps the recorded stamps: only the chunk
