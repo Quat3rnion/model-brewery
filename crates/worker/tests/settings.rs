@@ -497,6 +497,62 @@ fn a_cancelled_or_refused_preparation_leaves_nothing_selectable() {
 }
 
 #[test]
+fn a_remote_editor_can_prepare_its_own_source_only() {
+    let rig = Rig::new(|_, config| config["weight_editor_host"] = json!("b"));
+    let source = rig.src.join("model.safetensors");
+    fs::write(&source, b"prepared bytes").unwrap();
+    rig.dispatcher(&["start", "b", "prep"], Some(&prepare(&source, "safetensors")));
+    let done = rig.finish("prep");
+    assert_eq!(done["result"]["members"], 1, "{done}");
+    let mut other = prepare(&source, "safetensors");
+    other["options"] = json!({"extra":true});
+    let denied = rig.dispatcher(&["start", "b", "options"], Some(&other));
+    assert_eq!(denied["state"], "failed", "{denied}");
+}
+
+#[test]
+fn folders_are_the_full_list_and_never_the_backend_download_area() {
+    let rig = Rig::new(|_, _| {});
+    let other = rig.root.join("other");
+    fs::create_dir(&other).unwrap();
+    let source = rig.src.join("model.safetensors");
+    fs::write(&source, b"prepared bytes").unwrap();
+    let only = |directories: Vec<PathBuf>| {
+        settings(
+            Overrides {
+                directories: Some(directories),
+                ..Overrides::default()
+            },
+            None,
+        )
+    };
+    let denied = rig.start(
+        "removed",
+        &prepare(&source, "safetensors"),
+        &only(vec![other.clone()]),
+    );
+    assert_eq!(denied["state"], "failed", "{denied}");
+    rig.start(
+        "kept",
+        &prepare(&source, "safetensors"),
+        &only(vec![other, rig.src.clone()]),
+    );
+    assert_eq!(rig.finish("kept")["state"], "succeeded");
+
+    // The backend editor reads its verified download area, not model folders.
+    let backend = Rig::new(|root, config| {
+        let downloads = root.join("downloads");
+        fs::create_dir(&downloads).unwrap();
+        fs::set_permissions(&downloads, fs::Permissions::from_mode(0o700)).unwrap();
+        config["source_roots"] = json!([]);
+        config["backend_weight_download_root"] = json!(downloads);
+    });
+    let effective = backend.probe(Overrides::default());
+    let supported = effective["supported"].as_array().unwrap();
+    assert!(!supported.contains(&json!("directories")), "{supported:?}");
+}
+
+#[test]
 fn settings_change_nothing_for_a_worker_without_them() {
     let rig = Rig::new(|_, _| {});
     let reply = rig.dispatcher(&["start", "b", "plain"], Some(&fixture("env")));
