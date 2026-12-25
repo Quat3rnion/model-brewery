@@ -4,17 +4,21 @@ The opt-in test uses throw-away units and data. No live paths or workers.
 """
 
 import contextlib
+from contextlib import closing
 import fcntl
 import hashlib
 import http.server
+import io
 import json
 import os
 from pathlib import Path
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -192,6 +196,51 @@ class Releases(unittest.TestCase):
             old, [{"id": "a", "state": "succeeded", "stages": [{"n": 1, "new": None}], "new": 2}]))
         self.assertFalse(release_activation.kept(old, [dict(old[0], state="failed")]))
         self.assertFalse(release_activation.kept(old, []))
+
+
+class EditorPackage(unittest.TestCase):
+    """editor.tar delivers the worker of an update, so it must be this release's."""
+
+    def release(self, worker, listed=True):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        make_release(root, NEW)
+        with tarfile.open(root / "editor.tar", "w:") as tar:
+            for name, data in (("brewery-worker", worker), ("brewery-engine", b"bin/brewery-engine")):
+                member = tarfile.TarInfo(name)
+                member.size = len(data)
+                tar.addfile(member, io.BytesIO(data))
+        if listed:
+            checksums(root)
+        return root
+
+    def test_the_package_is_bound_from_the_release(self):
+        root = self.release(b"bin/brewery-worker")
+        _, checks = release_plan.release_identity(root)
+        self.assertIn("editor.tar", checks)
+
+    def test_a_package_that_is_unlisted_or_stale_is_refused(self):
+        for root, reason in ((self.release(b"bin/brewery-worker", listed=False), "not listed"),
+                             (self.release(b"an older worker"), "other brewery-worker")):
+            with self.assertRaisesRegex(RuntimeError, reason):
+                release_plan.release_identity(root)
+
+
+class SavedSettings(unittest.TestCase):
+    def test_an_activation_that_loses_worker_settings_fails(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+        def database(path, body):
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("CREATE TABLE IF NOT EXISTS infra_host_policy(worker TEXT PRIMARY KEY, body TEXT)")
+                db.execute("INSERT OR REPLACE INTO infra_host_policy VALUES('gpu', ?)", (json.dumps(body),))
+
+        saved = {"lanes": {"editor": {"revision": 2, "overrides": {"cpu_threads": 8}}}}
+        database(directory / "admin.before.db", saved)
+        database(directory / "admin.db", dict(saved, revision=3))
+        release_activation.settings_kept(directory / "admin.before.db", directory / "admin.db")
+        database(directory / "admin.db", {"revision": 3})
+        with self.assertRaisesRegex(RuntimeError, "gpu"):
+            release_activation.settings_kept(directory / "admin.before.db", directory / "admin.db")
 
 
 class Snapshots(unittest.TestCase):

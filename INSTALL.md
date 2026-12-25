@@ -172,10 +172,14 @@ CPU runtime as described in [OPERATOR.md](OPERATOR.md#package-the-local-cpu-weig
 Record the worker, engine and runtime manifest digests in the release record.
 Then stage the archive and its two controller-side helpers:
 
+Each release needs its own archive: the app updates an editor worker from it.
+Build it again for every new source revision, before you write `SHA256SUMS`.
+
 ```sh
 install -m 755 target/release/brewery-worker target/release/brewery-engine "$release/bin"
 install -m 755 tools/brewery-editor-provision tools/brewery-provision "$release/bin"
 # Install the pinned CPU runtime in "$release/bin" before this command.
+# Use the digests that the release record holds.
 /usr/bin/python3 -IB tools/brewery-weight-runtime.py editor-archive \
   --bin-dir "$release/bin" --output "$release/editor.tar" \
   --worker-sha256 "$WORKER_SHA256" --engine-sha256 "$ENGINE_SHA256" \
@@ -186,8 +190,10 @@ The command compares the package inputs to the recorded digests, checks that the
 two binaries match the build host architecture, and prints the archive digest.
 The archive contains only the worker, engine, the two runtime launchers, and
 the manifest-verified runtime files. It contains no SSH credentials.
-The release activation command binds these variables from the release. For a
-first installation, set them on the controller with absolute paths:
+Write `SHA256SUMS` after this step, so that it lists `editor.tar`. The release
+activation command refuses an `editor.tar` that the list does not name, or whose
+worker or engine differs from the one in `bin/`. It binds these variables from
+the release. For a first installation, set them on the controller with absolute paths:
 
 ```ini
 Environment=BREWERY_REMOTE_EDITOR_PROVISION=/path/to/release/bin/brewery-editor-provision
@@ -197,6 +203,24 @@ Environment=BREWERY_REMOTE_EDITOR_PACKAGE_SHA256=<archive SHA-256>
 
 Keep the two helpers together in the release. These settings stage an installer;
 they do not sign in to any worker, change a saved SSH definition, or start setup.
+
+### Update a worker from the app
+
+A new release does not change a worker by itself. Update it on the
+infrastructure settings page.
+
+- An installed SSH worker gets the new bundle in a new directory below
+  `~/.local/share/model-brewery/workers/<host>/`. The login must be able to run
+  `/usr/bin/python3`.
+- A remote editor gets the new package below
+  `<generation>/releases/`. Its generation, state, scratch and job records do
+  not change.
+
+The new `worker.json` keeps every value of the one in use. Only the paths of
+files that the new package ships point to the new directory. The controller
+switches after the new worker answers, and keeps the previous one for
+**Roll back**. It refuses while a job uses the host. It does not delete old
+directories.
 
 Create the private state directory and select this release for a first
 installation:

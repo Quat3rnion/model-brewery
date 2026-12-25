@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import tarfile
 import tempfile
 
 
@@ -83,7 +84,24 @@ def release_identity(release):
         require(os.access(release / name, os.X_OK) and meta.st_uid == os.getuid()
                 and not meta.st_mode & 0o022,
                 f"{name} must be an executable of this user without group or other write permission.")
+    check_editor_package(release, checks)
     return revision, checks
+
+
+def check_editor_package(release, checks):
+    """editor.tar gives editor lanes their worker: it must be this release's."""
+    package = release / "editor.tar"
+    if not os.path.lexists(package):
+        return
+    require("editor.tar" in checks, "editor.tar is not listed in SHA256SUMS.")
+    with tarfile.open(package, "r:") as tar:
+        for name in ("brewery-worker", "brewery-engine"):
+            if (pin := checks.get(f"bin/{name}")) is None:
+                continue
+            member = next((entry for entry in tar.getmembers() if entry.name == name), None)
+            require(member is not None and member.isfile()
+                    and hashlib.file_digest(tar.extractfile(member), "sha256").hexdigest() == pin,
+                    f"editor.tar holds other {name} than bin/{name}. Build the package again.")
 
 
 def install(source, destination, checks):
