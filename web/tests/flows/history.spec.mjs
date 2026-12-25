@@ -110,14 +110,26 @@ test('Without the change feed the page reads the state on each period', async ({
   expect(controller.requests('GET', '/api/events').length).toBeLessThanOrEqual(1);
 });
 
-test('With 5,000 ended jobs, a poll of the Jobs page makes no long task at 4x CPU throttle', async ({ page, controller }) => {
+// The time of a fixed piece of work, in ms: 3 on the machine that set the limit below.
+const REFERENCE_WORK_MS = 3;
+const fixedWork = page => page.evaluate(() => Math.min(...Array.from({ length: 20 }, () => {
+  const start = performance.now();
+  const rows = Array.from({ length: 20_000 }, (_, i) => ({ id: `job-${i}`, n: (i * 7919) % 20_011 }));
+  JSON.stringify(rows.sort((a, b) => a.n - b.n));
+  return performance.now() - start;
+})));
+
+test('With 5,000 ended jobs, a poll of the Jobs page makes no long task on a slow CPU', async ({ page, controller }) => {
   test.setTimeout(90_000);
   controller.load('active-jobs');
   controller.seed({ jobs: oldJobs(5000) });
   await controller.open(page, 'queue');
   await expect(main(page).getByRole('button', { name: 'Ended 5,000' })).toBeVisible();
   const cdp = await page.context().newCDPSession(page);
-  await cdp.send('Emulation.setCPUThrottlingRate', { rate: 4 });
+  // A 4x throttle of the reference machine. A slower machine gets less throttle, so the limit means the same there.
+  const work = await fixedWork(page);
+  const rate = Math.min(4, Math.max(1, 4 * REFERENCE_WORK_MS / work));
+  await cdp.send('Emulation.setCPUThrottlingRate', { rate });
   await page.waitForTimeout(3000);
   await page.evaluate(() => {
     window.longTasks = [];
@@ -135,9 +147,9 @@ test('With 5,000 ended jobs, a poll of the Jobs page makes no long task at 4x CP
   const polls = controller.requests('GET', '/api/state').length - before;
   expect(polls).toBeGreaterThanOrEqual(5);
   const tasks = await page.evaluate(() => window.longTasks);
-  await test.info().attach('long tasks', { body: JSON.stringify({ polls, tasks }) });
+  await test.info().attach('long tasks', { body: JSON.stringify({ polls, tasks, work, rate }) });
   // The host is shared, so one poll can lose its CPU. A cost of each poll would show in each of them.
-  expect(tasks.filter(ms => ms > 50).length, `long tasks in ${polls} polls: ${tasks}`).toBeLessThanOrEqual(1);
+  expect(tasks.filter(ms => ms > 50).length, `long tasks in ${polls} polls: ${tasks} (work ${work} ms, throttle ${rate})`).toBeLessThanOrEqual(1);
 });
 
 test('Convert pages through old conversions and opens a link to one', async ({ page, controller }) => {
