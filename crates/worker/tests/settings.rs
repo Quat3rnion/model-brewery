@@ -652,32 +652,45 @@ fn snapshot(dir: &Path) {
 }
 
 #[test]
-fn only_the_checkpoint_members_of_a_snapshot_with_a_cache_are_bound() {
+fn subdirectories_of_a_snapshot_are_not_members() {
     let rig = Rig::new(|_, _| {});
     let dir = rig.src.join("snapshot");
     snapshot(&dir);
-    std::os::unix::fs::symlink("/etc/hostname", dir.join("unrelated-link")).unwrap();
-    let none = settings(Overrides::default(), None);
-    // The bounded fallback and a preparation see the same members.
-    rig.start("fallback", &inspect(&dir, "hf"), &none);
-    assert_eq!(rig.finish("fallback")["state"], "succeeded");
-    rig.dispatcher(&["start", "b", "prep"], Some(&prepare(&dir, "hf")));
-    let done = rig.finish("prep");
-    assert_eq!(done["result"]["members"], 4, "{done}");
-    let state = |id: &str| -> Value {
-        let path = rig.root.join("state/jobs").join(id).join("state.json");
-        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    fs::write(dir.join("README.md"), "card").unwrap();
+    let cache = dir.join(".cache");
+    let aside = rig.root.join("cache-aside");
+    fs::rename(&cache, &aside).unwrap();
+    let prepared = |id: &str| {
+        rig.dispatcher(&["start", "b", id], Some(&prepare(&dir, "hf")));
+        let done = rig.finish(id);
+        assert_eq!(done["result"]["members"], 6, "{done}");
+        done
     };
-    assert_eq!(
-        state("fallback")["inputs"]["0"]["bundle_sha256"],
-        done["result"]["bundle_sha256"]
-    );
-    let proven = settings(Overrides::default(), Some(proof_of(&done)));
-    fs::write(dir.join(".cache/huggingface/download/more.lock"), "x").unwrap();
-    fs::create_dir(dir.join(".cache/new")).unwrap();
+    let flat = prepared("flat");
+    let none = settings(Overrides::default(), None);
+    let proven = settings(Overrides::default(), Some(proof_of(&flat)));
+
+    // A folder that gains a cache does not change.
+    fs::rename(&aside, &cache).unwrap();
+    fs::create_dir(dir.join("unrelated")).unwrap();
+    std::os::unix::fs::symlink("/etc/hostname", cache.join("link")).unwrap();
     rig.start("cached", &inspect(&dir, "hf"), &proven);
     let cached = rig.finish("cached");
     assert_eq!(cached["state"], "succeeded", "{cached}");
+    assert_eq!(
+        prepared("nested")["result"]["bundle_sha256"],
+        flat["result"]["bundle_sha256"]
+    );
+    // The bounded fallback sees the same members.
+    rig.start("fallback", &inspect(&dir, "hf"), &none);
+    assert_eq!(rig.finish("fallback")["state"], "succeeded");
+    let state: Value =
+        serde_json::from_slice(&fs::read(rig.root.join("state/jobs/fallback/state.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        state["inputs"]["0"]["bundle_sha256"],
+        flat["result"]["bundle_sha256"]
+    );
 
     // A link among the bound members is still refused.
     fs::remove_file(dir.join("config.json")).unwrap();

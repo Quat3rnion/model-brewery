@@ -215,13 +215,9 @@ class Files:
         self.parent = self.path if self.directory else self.path.parent
         self.stat = {}
         self.dirs = {}
-        entries = None if manifest is None else read_manifest(manifest)
         if self.directory:
             with open_path(self.parent, OPEN_DIR) as fd:
-                if entries is not None and self._nested(fd) and all("/" not in n for n in entries):
-                    self._members(fd, entries)
-                else:
-                    self._walk(fd)
+                self._list(fd)
             need(INDEX in self.stat, "missing indexed HF SafeTensors manifest")
         else:
             need(self.path.suffix == ".safetensors" and stat.S_ISREG(meta.st_mode)
@@ -230,7 +226,8 @@ class Files:
         self.names = sorted(self.stat)
         total = sum(self.stat[n].st_size for n in self.names)
         need(0 < total <= MAX_BYTES, "SafeTensors file set exceeds size limit")
-        if entries is not None:
+        if manifest is not None:
+            entries = read_manifest(manifest)
             if not self.directory:
                 need(len(entries) == 1, "standalone SafeTensors needs one manifest entry")
                 entries = {self.path.name: next(iter(entries.values()))}
@@ -274,21 +271,21 @@ class Files:
         self.tensors = self._headers()
         self.check_current()
 
-    @staticmethod
-    def _nested(fd):
-        with os.scandir(fd) as children:
-            return any(entry.is_dir(follow_symlinks=False) for entry in children)
-
-    def _members(self, fd, names):
-        # A directory with subdirectories, such as a Hub client cache: the
-        # worker chose the members. Nothing else is followed or copied.
+    def _list(self, fd):
+        # The members of a weight source are its top-level files.
+        # Subdirectories, such as a Hub client cache, are not listed, followed
+        # or copied.
         self.dirs[""] = os.fstat(fd)
-        for name in names:
-            need(pathsafe(name), "unsafe indexed HF member name")
-            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            need(stat.S_ISREG(st.st_mode) and st.st_nlink == 1,
-                 "indexed HF requires regular files without links")
-            self.stat[name] = st
+        with os.scandir(fd) as children:
+            for entry in children:
+                if entry.is_dir(follow_symlinks=False):
+                    continue
+                need(pathsafe(entry.name), "unsafe indexed HF member name")
+                st = entry.stat(follow_symlinks=False)
+                need(len(self.stat) < MAX_MEMBERS, "too many indexed HF members")
+                need(stat.S_ISREG(st.st_mode) and st.st_nlink == 1,
+                     "indexed HF requires regular files without links")
+                self.stat[entry.name] = st
 
     def _walk(self, fd, prefix=""):
         self.dirs[prefix] = os.fstat(fd)

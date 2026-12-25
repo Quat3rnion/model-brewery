@@ -418,12 +418,10 @@ pub fn editor_input(
             }
             let name = child.file_name();
             let name = name.to_str().context("Invalid HF model filename")?;
+            ensure!(crate::valid_basename(name), "Invalid HF model filename");
             ensure!(
-                crate::valid_basename(name)
-                    && !name.starts_with('.')
-                    && (name.ends_with(".safetensors")
-                        || crate::weight_source::metadata_file(name)),
-                "The HF model directory contains a non-model file"
+                hf_member(name),
+                "The HF model directory contains {name}, which is not a model, code or text file"
             );
             regular_member(&dir, Path::new(name))?;
             has_index |= name == crate::weight_source::INDEX;
@@ -473,6 +471,23 @@ pub fn editor_input(
         }
     }
     Ok(root.file)
+}
+
+/// The top-level files of a Hugging Face model folder. All but the weights are
+/// plain data: they are read and copied, and never executed.
+fn hf_member(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default();
+    name == ".gitattributes"
+        || !name.starts_with('.')
+            && (matches!(
+                stem,
+                "LICENSE" | "LICENCE" | "NOTICE" | "COPYING" | "USE_POLICY"
+            ) || name.rsplit_once('.').is_some_and(|(_, extension)| {
+                matches!(
+                    extension,
+                    "safetensors" | "json" | "py" | "md" | "jinja" | "model" | "txt"
+                )
+            }))
 }
 
 fn regular_member(dir: &File, path: &Path) -> Result<File> {

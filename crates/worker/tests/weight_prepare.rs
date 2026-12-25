@@ -187,7 +187,17 @@ fn a_prepared_large_source_can_be_read_proposed_and_applied() {
     for name in ["config.json", "tokenizer.json", "tokenizer_config.json"] {
         fs::write(hf.join(name), "{}").unwrap();
     }
-    fs::write(hf.join("modeling_fixture.py"), "pass").unwrap();
+    // Every top-level file is a member and reaches the edited copy.
+    let extras = [
+        "README.md",
+        "LICENSE",
+        "modeling_fixture.py",
+        "chat_template.jinja",
+        ".gitattributes",
+    ];
+    for name in extras {
+        fs::write(hf.join(name), format!("{name}\n")).unwrap();
+    }
     let calibration = src.join("calibration.json");
     let held_out = src.join("held-out.json");
     fs::write(
@@ -266,22 +276,38 @@ fn a_prepared_large_source_can_be_read_proposed_and_applied() {
         assert_eq!(applied["verified"], true);
         if kind == "hf" {
             let output = Path::new(applied["artifact"]["path"].as_str().unwrap());
+            for name in extras.iter().chain(&[
+                "config.json",
+                "tokenizer.json",
+                "tokenizer_config.json",
+                "model.safetensors.index.json",
+                second,
+            ]) {
+                assert_eq!(
+                    fs::read(output.join(name)).unwrap(),
+                    fs::read(hf.join(name)).unwrap(),
+                    "{name}"
+                );
+            }
             let mut names: Vec<_> = fs::read_dir(output)
                 .unwrap()
                 .map(|e| e.unwrap().file_name().into_string().unwrap())
                 .collect();
             names.sort();
-            assert_eq!(
-                names,
-                [
+            let mut expected: Vec<_> = extras
+                .iter()
+                .chain(&[
                     "config.json",
                     first,
                     second,
                     "model.safetensors.index.json",
                     "tokenizer.json",
-                    "tokenizer_config.json"
-                ]
-            );
+                    "tokenizer_config.json",
+                ])
+                .map(|name| name.to_string())
+                .collect();
+            expected.sort();
+            assert_eq!(names, expected);
         }
 
         // A same-size change that keeps the recorded stamps: only the chunk
