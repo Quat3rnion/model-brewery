@@ -196,6 +196,10 @@ fn a_normal_hugging_face_folder_opens_through_a_grant() {
     let grant = validate("local-eval", &root, &[]).unwrap();
     let open = || editor_input("local-eval", &grant, &model, "hf", &[]);
     open().unwrap();
+    fs::create_dir(model.join("mtp")).unwrap();
+    let error = open().unwrap_err().to_string();
+    assert!(error.contains("subfolder `mtp`"), "{error}");
+    fs::remove_dir(model.join("mtp")).unwrap();
     for refused in ["run.sh", "weights.bin", ".env"] {
         fs::write(model.join(refused), "data").unwrap();
         let error = open().unwrap_err().to_string();
