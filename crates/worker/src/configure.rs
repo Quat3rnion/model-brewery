@@ -1,0 +1,494 @@
+//! Controller settings on top of this installation: build the configuration of
+//! one configured request and check its tools and folders on this host.
+use super::*;
+use brewery_worker::worker_settings::{
+    self, Baseline, Effective, NOT_A_PATH, STANDALONE, Settings, ToolId, ToolState, ToolTarget,
+};
+use sha2::{Digest, Sha256};
+use std::time::{Duration, Instant};
+
+/// A refused override points here, so that the work that needs it fails and
+/// never falls back to the installed value.
+const UNAVAILABLE: &str = "/dev/null/brewery-unavailable";
+const TOOL_LIMIT: u64 = 4 << 30;
+const VERSION_TIME: Duration = Duration::from_secs(3);
+/// All version probes of one request. The controller waits 30 s.
+const VERSION_BUDGET: Duration = Duration::from_secs(12);
+const CPU_THREADS: &str = "BREWERY_CPU_THREADS";
+
+/// What a configured job record keeps.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub settings: Settings,
+    pub effective: Effective,
+}
+
+pub struct Applied {
+    pub snapshot: Snapshot,
+    /// The installation limits, and the machine where it sets none.
+    pub limits: resources::Bounds,
+}
+
+impl Applied {
+    /// A number that the settings set. A baseline value gives nothing.
+    pub fn value(&self, name: &str) -> Option<u64> {
+        self.snapshot
+            .effective
+            .values
+            .get(name)
+            .filter(|v| v.source != worker_settings::Source::Baseline)
+            .and_then(|v| v.value.as_u64())
+    }
+
+    /// An override that this host refused.
+    pub fn unavailable(&self) -> bool {
+        let overrides = &self.snapshot.settings.overrides;
+        let effective = &self.snapshot.effective;
+        overrides
+            .tools
+            .iter()
+            .flatten()
+            .any(|(id, _)| effective.tools.get(id).is_some_and(|t| !t.ok))
+            || overrides.directories.as_ref().is_some_and(|requested| {
+                effective
+                    .directories
+                    .iter()
+                    .any(|d| !d.ok && requested.contains(&d.path))
+            })
+    }
+}
+
+fn machine(cfg: &Config) -> resources::Bounds {
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from) as u64;
+    let ram = fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("MemTotal:"))?
+                .split_ascii_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()
+        })
+        .map_or(16 << 40, |kib| kib.saturating_mul(1024).min(16 << 40));
+    let disk = cfg
+        .root
+        .ancestors()
+        .find_map(|path| fs2::total_space(path).ok())
+        .map_or(1 << 50, |bytes| bytes.min(1 << 50));
+    let installed = cfg.resource_bounds.unwrap_or_default();
+    let range = |max| Some(resources::Range { min: 0, max });
+    resources::Bounds {
+        concurrency: installed
+            .concurrency
+            .or(Some(resources::Range { min: 1, max: 16 })),
+        cpu_threads: installed.cpu_threads.or(Some(resources::Range {
+            min: 1,
+            max: cpus.min(64),
+        })),
+        min_free_ram_bytes: installed.min_free_ram_bytes.or(range(ram)),
+        disk_reserve_bytes: installed.disk_reserve_bytes.or(range(disk)),
+    }
+}
+
+fn baseline(cfg: &Config, limits: resources::Bounds) -> Baseline {
+    let mut fields = BTreeMap::new();
+    let mut field = |id, path: Option<&PathBuf>| {
+        if let Some(path) = path {
+            fields.insert(id, path.clone());
+        }
+    };
+    let qsa = cfg.qsa_training.as_ref();
+    let publish = cfg.hf_publish.as_ref();
+    field(ToolId::Admission, cfg.admission.as_ref());
+    field(ToolId::HfGgufBuildQueue, cfg.hf_gguf_build_queue.as_ref());
+    field(ToolId::Exl3GpuQueue, cfg.exl3_gpu_queue.as_ref());
+    field(ToolId::QsaPython, qsa.map(|q| &q.python));
+    field(ToolId::QsaTrainer, qsa.map(|q| &q.trainer));
+    field(ToolId::QsaGpuQueue, qsa.map(|q| &q.gpu_queue));
+    field(
+        ToolId::HgnBuildAdmission,
+        cfg.hgn_edit.as_ref().map(|e| &e.build_admission),
+    );
+    field(ToolId::Hfr, cfg.hf_download.as_ref().map(|d| &d.hfr));
+    field(ToolId::PublishPython, publish.map(|p| &p.python));
+    field(
+        ToolId::GgufSplit,
+        publish.and_then(|p| p.gguf_split.as_ref()),
+    );
+    Baseline {
+        root: cfg.root.clone(),
+        indexed_scratch_root: cfg.indexed_scratch_root.clone(),
+        source_roots: cfg.source_roots.clone(),
+        disk_reserve_bytes: cfg.disk_reserve_bytes,
+        engine_deadline_secs: cfg.engine_deadline_secs,
+        engine_stall_secs: cfg.engine_stall_secs,
+        engine_log_cap_bytes: cfg.engine_log_cap_bytes,
+        engine_env: cfg.engine_env.clone(),
+        fields,
+        gguf_split_sha256: publish.and_then(|p| p.gguf_split_sha256.clone()),
+        resource_bounds: Some(limits),
+        concurrency: None,
+        min_free_ram_bytes: None,
+    }
+}
+
+/// Copy an overlay back. `resource_bounds` stays the installation's.
+fn overlay(cfg: &mut Config, out: &Baseline) {
+    cfg.source_roots.clone_from(&out.source_roots);
+    cfg.disk_reserve_bytes = out.disk_reserve_bytes;
+    cfg.engine_deadline_secs = out.engine_deadline_secs;
+    cfg.engine_stall_secs = out.engine_stall_secs;
+    cfg.engine_log_cap_bytes = out.engine_log_cap_bytes;
+    cfg.engine_env.clone_from(&out.engine_env);
+    for (&id, path) in &out.fields {
+        set_field(cfg, id, path.clone());
+    }
+    if let Some(publish) = cfg.hf_publish.as_mut() {
+        publish
+            .gguf_split_sha256
+            .clone_from(&out.gguf_split_sha256);
+    }
+}
+
+fn set_field(cfg: &mut Config, id: ToolId, path: PathBuf) {
+    match id {
+        ToolId::Admission => cfg.admission = Some(path),
+        ToolId::HfGgufBuildQueue => cfg.hf_gguf_build_queue = Some(path),
+        ToolId::Exl3GpuQueue => cfg.exl3_gpu_queue = Some(path),
+        ToolId::QsaPython => cfg.qsa_training.iter_mut().for_each(|q| q.python = path.clone()),
+        ToolId::QsaTrainer => cfg.qsa_training.iter_mut().for_each(|q| q.trainer = path.clone()),
+        ToolId::QsaGpuQueue => cfg
+            .qsa_training
+            .iter_mut()
+            .for_each(|q| q.gpu_queue = path.clone()),
+        ToolId::HgnBuildAdmission => cfg
+            .hgn_edit
+            .iter_mut()
+            .for_each(|e| e.build_admission = path.clone()),
+        ToolId::Hfr => cfg.hf_download.iter_mut().for_each(|d| d.hfr = path.clone()),
+        ToolId::PublishPython => cfg
+            .hf_publish
+            .iter_mut()
+            .for_each(|p| p.python = path.clone()),
+        ToolId::GgufSplit => cfg
+            .hf_publish
+            .iter_mut()
+            .for_each(|p| p.gguf_split = Some(path.clone())),
+        _ => unreachable!("an engine_env tool"),
+    }
+}
+
+fn overlaps(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+fn private_state(cfg: &Config) -> Vec<PathBuf> {
+    [
+        Some(&cfg.root),
+        cfg.indexed_scratch_root.as_ref(),
+        cfg.backend_weight_download_root.as_ref(),
+        cfg.backend_weight_calibration_root.as_ref(),
+        cfg.hf_publish
+            .as_ref()
+            .and_then(|p| p.scratch_root.as_ref()),
+    ]
+    .into_iter()
+    .flatten()
+    .cloned()
+    .collect()
+}
+
+/// Paths that no model folder can contain or be part of.
+fn protected(cfg: &Config, config_path: &Path) -> Vec<PathBuf> {
+    let mut paths = private_state(cfg);
+    paths.extend(cfg.source_grant_protected.iter().cloned());
+    paths.push(cfg.engine.clone());
+    paths.push(config_path.into());
+    paths.extend(cfg.hgn_edit.as_ref().map(|e| e.grant_key_file.clone()));
+    paths.extend(
+        cfg.hf_token_path()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf),
+    );
+    paths
+}
+
+fn check_directory(path: &Path, protected: &[PathBuf]) -> Result<(), &'static str> {
+    if !path.canonicalize().is_ok_and(|p| p == path) {
+        return Err("the folder does not exist or is not a canonical path");
+    }
+    if hgn_edit::private_path(path)
+        || weight_source::scratch::indexed::private_path(path)
+        || protected.iter().any(|p| overlaps(path, p))
+    {
+        return Err("the folder overlaps private worker state or a protected path");
+    }
+    fs::read_dir(path)
+        .map(|_| ())
+        .map_err(|_| "the worker cannot read this folder")
+}
+
+fn is_folder_tool(id: ToolId) -> bool {
+    use ToolId::*;
+    matches!(
+        id,
+        LlamaCpp
+            | Qwen4LlamaCpp
+            | Qwen4PythonBase
+            | OfflinePythonStdlib
+            | HereticRuntime
+            | Qwen4ReviewedTokenizer
+    ) || worker_settings::tool_name(id).ends_with("_lib_dir")
+}
+
+/// Tools that the worker or the engine starts directly.
+fn is_program(id: ToolId) -> bool {
+    use ToolId::*;
+    matches!(
+        id,
+        WeightEdit
+            | WeightTune
+            | Converter
+            | ComponentConverter
+            | CustomConverter
+            | ConverterAdmission
+            | CompiledProgramPython
+            | GgufPython
+            | GgufQuantizer
+            | GgufRocmfpxQuantizer
+            | GgufLlamaServer
+            | GgufPerplexity
+            | HgnTracePython
+            | InspectPython
+            | Qwen4Python
+            | Qwen4Quantizer
+            | Qwen4Imatrix
+            | RuntimeEvalPython
+            | ScratchChecksRunner
+            | StrataPython
+            | Admission
+            | HfGgufBuildQueue
+            | Exl3GpuQueue
+            | QsaPython
+            | QsaGpuQueue
+            | HgnBuildAdmission
+            | Hfr
+            | PublishPython
+            | GgufSplit
+    )
+}
+
+fn file_sha256(path: &Path) -> Result<String> {
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    ensure!(
+        file.metadata()?.is_file() && file.metadata()?.len() <= TOOL_LIMIT,
+        "not a regular file of at most 4 GiB"
+    );
+    let mut sha = Sha256::new();
+    std::io::copy(&mut file, &mut sha)?;
+    Ok(format!("{:x}", sha.finalize()))
+}
+
+/// `--version` only: no shell and no operator arguments.
+fn version(path: &Path, deadline: Instant) -> Option<String> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return None;
+    }
+    let mut command = Command::new(path);
+    command
+        .arg("--version")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .current_dir("/")
+        .stdin(Stdio::null());
+    let done = supervised::capture(
+        &mut command,
+        supervised::Limits {
+            deadline: left.min(VERSION_TIME),
+            stall: None,
+            stdout: 4096,
+        },
+    )
+    .ok()?;
+    if !done.status.success() {
+        return None;
+    }
+    let output = if done.stdout.is_empty() {
+        done.stderr
+    } else {
+        done.stdout
+    };
+    let line: String = String::from_utf8_lossy(&output)
+        .lines()
+        .next()?
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect();
+    (!line.is_empty()).then_some(line)
+}
+
+fn check_tool(id: ToolId, state: &mut ToolState, forbidden: &[PathBuf]) {
+    let result = (|| -> std::result::Result<(), &'static str> {
+        let configured = state.resolved_path.clone().ok_or("no path is configured")?;
+        let path = configured
+            .canonicalize()
+            .map_err(|_| "the file does not exist or cannot be read")?;
+        if forbidden
+            .iter()
+            .any(|p| configured.starts_with(p) || path.starts_with(p))
+        {
+            return Err("the tool is inside private worker state or a model folder");
+        }
+        state.resolved_path = Some(path.clone());
+        let meta = fs::metadata(&path).map_err(|_| "the file cannot be read")?;
+        if is_folder_tool(id) {
+            return if meta.is_dir() {
+                fs::read_dir(&path)
+                    .map(|_| ())
+                    .map_err(|_| "the worker cannot read this folder")
+            } else {
+                Err("expected a folder")
+            };
+        }
+        if meta.is_dir() {
+            return if is_program(id) {
+                Err("expected a file")
+            } else {
+                Ok(())
+            };
+        }
+        if is_program(id) && meta.mode() & 0o111 == 0 {
+            return Err("the file is not executable");
+        }
+        let sha = file_sha256(&path).map_err(|_| "the file cannot be read or is too large")?;
+        state.sha256 = Some(sha.clone());
+        if state.required_sha256.as_ref().is_some_and(|pin| *pin != sha) {
+            return Err("SHA-256 differs from the required pin");
+        }
+        Ok(())
+    })();
+    state.ok = result.is_ok();
+    state.reason = result.err().map(str::to_owned);
+}
+
+/// Whether this installation role accepts the change at all.
+fn role_allows(edit: impl FnOnce(&mut Config)) -> bool {
+    Config::load().is_ok_and(|(mut cfg, path)| {
+        edit(&mut cfg);
+        cfg.validate(&path).is_ok()
+    })
+}
+
+/// The configuration of one request. A probe checks all tools and reports
+/// their versions; a job checks only what the settings replace.
+pub fn build(settings: &Settings, probe: bool) -> Result<(Config, PathBuf, Applied)> {
+    settings.verify()?;
+    let (mut cfg, path) = Config::load()?;
+    let limits = machine(&cfg);
+    let base = baseline(&cfg, limits);
+    let overrides = &settings.overrides;
+    let (mut out, mut effective) = worker_settings::apply(&base, overrides)?;
+    if overrides.cpu_threads.is_some()
+        && let Some(threads) = out.engine_env.get(CPU_THREADS).cloned()
+    {
+        // Generated configurations fix these too.
+        for &key in brewery_hash_pool::CPU_ENV {
+            out.engine_env.insert(key.into(), threads.clone());
+        }
+    }
+    overlay(&mut cfg, &out);
+    cfg.validate(&path)
+        .context("settings are not valid for this worker installation")?;
+
+    let requested_directories = overrides.directories.as_deref().unwrap_or_default();
+    let guarded = protected(&cfg, &path);
+    for state in &mut effective.directories {
+        let checked = check_directory(&state.path, &guarded);
+        state.ok = checked.is_ok();
+        state.reason = checked.err().map(str::to_owned);
+        if !state.ok && requested_directories.contains(&state.path) {
+            cfg.source_roots.retain(|root| *root != state.path);
+        }
+    }
+
+    let mut forbidden = private_state(&cfg);
+    forbidden.extend(out.source_roots.iter().cloned());
+    let deadline = Instant::now() + VERSION_BUDGET;
+    let choices = overrides.tools.clone().unwrap_or_default();
+    effective
+        .tools
+        .retain(|id, _| probe || choices.contains_key(id));
+    for (&id, state) in &mut effective.tools {
+        let choice = choices.get(&id);
+        let installed = match id.target() {
+            ToolTarget::Env { key, .. } => base.engine_env.get(key).map(PathBuf::from),
+            ToolTarget::Field(_) => base.fields.get(&id).cloned(),
+        };
+        // A probe measures the hash of a new tool; the caller saves both.
+        if probe
+            && choice
+                .is_some_and(|c| c.sha256.is_none() && installed.as_deref() != Some(&c.path))
+        {
+            state.required_sha256 = None;
+        }
+        check_tool(
+            id,
+            state,
+            if choice.is_some() { &forbidden } else { &[] },
+        );
+        // The configured path can be a link that selects the behaviour.
+        let started = choice.map(|c| c.path.as_path()).or(installed.as_deref());
+        if state.ok && probe && is_program(id) {
+            state.version = started.and_then(|path| version(path, deadline));
+        }
+        if !state.ok && choice.is_some() {
+            match id.target() {
+                ToolTarget::Env { key, .. } => {
+                    cfg.engine_env.insert(key.into(), UNAVAILABLE.into());
+                }
+                ToolTarget::Field(_) => set_field(&mut cfg, id, UNAVAILABLE.into()),
+            }
+        }
+    }
+    if probe {
+        effective.supported.retain(|name| {
+            if name == "directories" {
+                return role_allows(|c| c.source_roots = vec!["/brewery-probe".into()]);
+            }
+            STANDALONE
+                .iter()
+                .find(|id| worker_settings::tool_name(**id) == *name)
+                .is_none_or(|&id| role_allows(|c| set_field(c, id, UNAVAILABLE.into())))
+        });
+    }
+    debug_assert!(!choices.contains_key(&NOT_A_PATH));
+    effective.worker_build = file_sha256(Path::new("/proc/self/exe"))?;
+    if let Some(proof) = &settings.proof {
+        let index = weight_source::prepare::index_path(&cfg.root, proof);
+        cfg.engine_env.insert(
+            weight_source::CHUNK_INDEX.into(),
+            index
+                .to_str()
+                .context("worker root is not UTF-8")?
+                .to_owned(),
+        );
+        cfg.engine_env.insert(
+            weight_source::CHUNK_INDEX_SHA256.into(),
+            proof.index_sha256.clone(),
+        );
+    }
+    let applied = Applied {
+        snapshot: Snapshot {
+            settings: settings.clone(),
+            effective,
+        },
+        limits,
+    };
+    Ok((cfg, path, applied))
+}

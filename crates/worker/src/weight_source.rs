@@ -14,9 +14,16 @@ use std::{
 
 mod chunks;
 mod header;
+pub mod prepare;
 pub mod scratch;
 pub use chunks::{CHUNK_INDEX, CHUNK_INDEX_LIMIT, CHUNK_INDEX_SHA256, build_chunk_index};
 pub use header::{Header, Tensor};
+
+/// The internal job kind that prepares a large source.
+pub const PREPARE: &str = "weight_prepare";
+pub const PREPARE_REQUIRED: &str = "weight_prepare_required";
+pub const SOURCE_CHANGED: &str = "weight_source_changed";
+pub const PROOF_INVALID: &str = "weight_proof_invalid";
 
 pub const GATE: &str = "BREWERY_WEIGHT_SAFETENSORS";
 pub const PUBLICATION: &str = "BREWERY_WEIGHT_SAFETENSORS_PUBLICATION";

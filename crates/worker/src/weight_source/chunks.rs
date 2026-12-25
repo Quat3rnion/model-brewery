@@ -15,7 +15,7 @@ use std::{
 pub const CHUNK_INDEX: &str = "BREWERY_WEIGHT_CHUNK_INDEX";
 pub const CHUNK_INDEX_SHA256: &str = "BREWERY_WEIGHT_CHUNK_INDEX_SHA256";
 pub const CHUNK_INDEX_LIMIT: u64 = 64 << 20;
-const CHUNK: usize = 1 << 20;
+pub(super) const CHUNK: usize = 1 << 20;
 const SCHEMA: &str = "brewery.weight-chunk-index.v1";
 
 #[derive(Deserialize)]
@@ -33,7 +33,7 @@ struct Member {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Document {
+pub(super) struct Document {
     schema: String,
     source: PathBuf,
     bundle_sha256: String,
@@ -43,10 +43,10 @@ struct Document {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Witness {
-    path: String,
-    bytes: u64,
-    sha256: String,
-    chunk_sha256: Vec<String>,
+    pub(super) path: String,
+    pub(super) bytes: u64,
+    pub(super) sha256: String,
+    pub(super) chunk_sha256: Vec<String>,
 }
 
 pub struct Index {
@@ -54,13 +54,17 @@ pub struct Index {
     pub(super) files: Vec<Witness>,
 }
 
-fn sha(bytes: &[u8]) -> String {
+pub(super) fn sha(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn hf_bundle(files: Vec<Entry>, digest: String) -> Result<Bundle> {
+/// The canonical bundle of a source: a directory, or one standalone file.
+pub(super) fn bundle(kind: &str, files: Vec<Entry>, digest: String) -> Result<Bundle> {
     let bundle = Bundle {
-        entry: ".".into(),
+        entry: match files.as_slice() {
+            [file] if kind == "safetensors" => file.path.clone(),
+            _ => ".".into(),
+        },
         digest,
         files,
     };
@@ -72,8 +76,8 @@ fn hf_bundle(files: Vec<Entry>, digest: String) -> Result<Bundle> {
     Ok(bundle)
 }
 
-fn members(path: &Path, bundle: &Bundle) -> Result<Vec<(String, fs::Metadata)>> {
-    let members = inventory(path, "hf")?;
+fn members(path: &Path, kind: &str, bundle: &Bundle) -> Result<Vec<(String, fs::Metadata)>> {
+    let members = inventory(path, kind)?;
     ensure!(
         members.len() == bundle.files.len()
             && members
@@ -107,10 +111,11 @@ pub(super) fn verified(
     );
     let doc: Document = serde_json::from_slice(&bytes)?;
     ensure!(doc.schema == SCHEMA, "unsupported chunk index schema");
-    if doc.source != path || kind != "hf" {
+    if doc.source != path || !super::supports(kind) {
         return Ok(None);
     }
-    let bundle = hf_bundle(
+    let bundle = bundle(
+        kind,
         doc.files
             .iter()
             .map(|f| Entry {
@@ -121,7 +126,7 @@ pub(super) fn verified(
             .collect(),
         doc.bundle_sha256,
     )?;
-    members(path, &bundle)?;
+    members(path, kind, &bundle)?;
     ensure!(
         doc.files.iter().all(|f| {
             f.chunk_sha256.len() as u64 == f.bytes.div_ceil(CHUNK as u64)
@@ -145,7 +150,8 @@ pub fn build_chunk_index(receipt: &Path, expected_tree: &str, output: &Path) -> 
         "invalid source publication receipt"
     );
     let source = published.model_dir;
-    let bundle = hf_bundle(
+    let bundle = bundle(
+        "hf",
         published
             .files
             .into_iter()
@@ -161,7 +167,7 @@ pub fn build_chunk_index(receipt: &Path, expected_tree: &str, output: &Path) -> 
         tree_digest(&bundle.files) == expected_tree,
         "source publication tree SHA-256 mismatch"
     );
-    let members = members(&source, &bundle)?;
+    let members = members(&source, "hf", &bundle)?;
     let parent = output
         .parent()
         .context("chunk index output needs a parent directory")?;
@@ -178,18 +184,8 @@ pub fn build_chunk_index(receipt: &Path, expected_tree: &str, output: &Path) -> 
         matches!(fs::symlink_metadata(output), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
         "chunk index output already exists"
     );
-    // Reject an oversized witness table before reading any tensor payload.
-    let chunk_bytes: u64 = bundle
-        .files
-        .iter()
-        .map(|f| 67 * f.bytes.div_ceil(CHUNK as u64))
-        .sum();
-    ensure!(
-        chunk_bytes <= CHUNK_INDEX_LIMIT,
-        "chunk index would exceed byte limit"
-    );
+    check_witness_size(bundle.files.iter().map(|f| f.bytes))?;
     let mut witnesses = Vec::with_capacity(members.len());
-    let mut buffer = vec![0; CHUNK];
     for ((name, expected), entry) in members.into_iter().zip(&bundle.files) {
         let path = source.join(&name);
         let mut input = open_regular(&path)?;
@@ -198,21 +194,11 @@ pub fn build_chunk_index(receipt: &Path, expected_tree: &str, output: &Path) -> 
             stamp(&before) == stamp(&expected),
             "source changed before reading {name}"
         );
-        let mut whole = Sha256::new();
-        let mut chunks = Vec::new();
-        let mut left = entry.bytes;
-        while left != 0 {
-            let len = left.min(CHUNK as u64) as usize;
-            let part = &mut buffer[..len];
-            input.read_exact(part)?;
-            whole.update(&*part);
-            chunks.push(sha(part));
-            left -= len as u64;
-        }
+        let (whole, chunks) = hash_member(&mut input, entry.bytes, false, &mut |_| Ok(()))?;
         ensure!(
-            input.read(&mut buffer[..1])? == 0
+            input.read(&mut [0])? == 0
                 && stamp(&input.metadata()?) == stamp(&before)
-                && format!("{:x}", whole.finalize()) == entry.sha256,
+                && whole == entry.sha256,
             "source SHA-256 mismatch: {name}"
         );
         witnesses.push(Witness {
@@ -222,13 +208,7 @@ pub fn build_chunk_index(receipt: &Path, expected_tree: &str, output: &Path) -> 
             chunk_sha256: chunks,
         });
     }
-    let doc = Document {
-        schema: SCHEMA.into(),
-        source,
-        bundle_sha256: bundle.digest,
-        files: witnesses,
-    };
-    let bytes = serde_json::to_vec(&doc)?;
+    let bytes = document(source, bundle.digest, witnesses)?;
     ensure!(
         bytes.len() as u64 <= CHUNK_INDEX_LIMIT,
         "chunk index exceeds byte limit"
@@ -239,6 +219,85 @@ pub fn build_chunk_index(receipt: &Path, expected_tree: &str, output: &Path) -> 
     temp.persist_noclobber(output)?;
     fs::File::open(parent)?.sync_all()?;
     Ok(sha(&bytes))
+}
+
+/// The bytes of a chunk index.
+pub(super) fn document(
+    source: PathBuf,
+    bundle_sha256: String,
+    files: Vec<Witness>,
+) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&Document {
+        schema: SCHEMA.into(),
+        source,
+        bundle_sha256,
+        files,
+    })?)
+}
+
+/// Reject a witness table that cannot fit before any payload is read.
+pub(super) fn check_witness_size(sizes: impl Iterator<Item = u64>) -> Result<()> {
+    ensure!(
+        sizes.map(|n| 67 * n.div_ceil(CHUNK as u64)).sum::<u64>() <= CHUNK_INDEX_LIMIT,
+        "chunk index would exceed byte limit"
+    );
+    Ok(())
+}
+
+/// One streaming pass over `bytes` of `input`: the file SHA-256 and the SHA-256
+/// of each 1 MiB chunk. With `pipelined`, a second thread hashes the chunks.
+pub(super) fn hash_member(
+    input: &mut impl Read,
+    bytes: u64,
+    pipelined: bool,
+    advance: &mut dyn FnMut(u64) -> Result<()>,
+) -> Result<(String, Vec<String>)> {
+    let mut whole = Sha256::new();
+    let mut stream = |mut emit: Box<dyn FnMut(Vec<u8>) -> Result<Vec<u8>> + '_>| -> Result<()> {
+        let mut buffer = Vec::new();
+        let mut left = bytes;
+        while left != 0 {
+            let len = left.min(CHUNK as u64) as usize;
+            buffer.resize(len, 0);
+            input.read_exact(&mut buffer)?;
+            whole.update(&buffer);
+            buffer = emit(buffer)?;
+            left -= len as u64;
+            advance(len as u64)?;
+        }
+        Ok(())
+    };
+    let chunks = if pipelined {
+        std::thread::scope(|scope| -> Result<Vec<String>> {
+            let (send, receive) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+            let (recycle, spare) = std::sync::mpsc::channel::<Vec<u8>>();
+            let hasher = scope.spawn(move || {
+                receive
+                    .into_iter()
+                    .map(|chunk| {
+                        let digest = sha(&chunk);
+                        let _ = recycle.send(chunk);
+                        digest
+                    })
+                    .collect::<Vec<_>>()
+            });
+            stream(Box::new(move |chunk| {
+                send.send(chunk).context("chunk hasher stopped")?;
+                Ok(spare.try_recv().unwrap_or_default())
+            }))?;
+            hasher
+                .join()
+                .map_err(|_| anyhow::anyhow!("chunk hasher panicked"))
+        })?
+    } else {
+        let mut chunks = Vec::new();
+        stream(Box::new(|chunk| {
+            chunks.push(sha(&chunk));
+            Ok(chunk)
+        }))?;
+        chunks
+    };
+    Ok((format!("{:x}", whole.finalize()), chunks))
 }
 
 fn stamp(m: &fs::Metadata) -> (u64, u64, u64, i64, i64) {

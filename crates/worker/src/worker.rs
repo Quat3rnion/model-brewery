@@ -1,4 +1,5 @@
 mod cache;
+mod configure;
 mod progress;
 mod publication;
 mod stat;
@@ -14,7 +15,7 @@ use std::{
     env,
     fs::{self, File},
     io::{Read, Write},
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -299,6 +300,14 @@ impl Config {
             .context("set BREWERY_WORKER_CONFIG")?
             .canonicalize()?;
         let cfg: Config = load(&path)?;
+        cfg.validate(&path)?;
+        Ok((cfg, path))
+    }
+
+    /// The role and safety checks of a configuration. Settings repeat them on
+    /// their result.
+    fn validate(&self, path: &Path) -> Result<()> {
+        let cfg = self;
         if let Some(queue) = &cfg.hf_gguf_build_queue {
             absolute(queue)?;
         }
@@ -317,7 +326,7 @@ impl Config {
         }
         if let Some(edit) = &cfg.hgn_edit {
             token(&edit.host)?;
-            let md = fs::symlink_metadata(&path)?;
+            let md = fs::symlink_metadata(path)?;
             let state = fs::symlink_metadata(&cfg.root)?;
             ensure!(
                 md.uid() == unsafe { libc::geteuid() }
@@ -350,7 +359,7 @@ impl Config {
         }
         if let Some(access) = &cfg.scratch_access {
             token(&access.job_id)?;
-            let md = fs::symlink_metadata(&path)?;
+            let md = fs::symlink_metadata(path)?;
             ensure!(
                 md.is_file()
                     && md.uid() == unsafe { libc::geteuid() }
@@ -376,7 +385,7 @@ impl Config {
                 ensure!(
                     is_digest(digest)
                         && !input.starts_with(&cfg.root)
-                        && input != &path
+                        && input != path
                         && input != &cfg.engine,
                     "Invalid scratch input pin"
                 );
@@ -396,7 +405,7 @@ impl Config {
                 .as_deref()
                 .context("Missing source grant host")?;
             token(host)?;
-            let md = fs::symlink_metadata(&path)?;
+            let md = fs::symlink_metadata(path)?;
             ensure!(
                 md.is_file()
                     && md.uid() == unsafe { libc::geteuid() }
@@ -428,7 +437,7 @@ impl Config {
         absolute(&cfg.root)?;
         absolute(&cfg.engine)?;
         if let Some(qsa) = &cfg.qsa_training {
-            let metadata = fs::symlink_metadata(&path)?;
+            let metadata = fs::symlink_metadata(path)?;
             ensure!(
                 metadata.is_file()
                     && metadata.uid() == unsafe { libc::geteuid() }
@@ -591,7 +600,7 @@ impl Config {
                 "invalid backend calibration root"
             );
         }
-        Ok((cfg, path))
+        Ok(())
     }
 
     fn hf_token_path(&self) -> Option<&Path> {
@@ -653,11 +662,21 @@ fn gguf_eligibility(job: Job) -> Result<Value> {
     decode_limited(output.stdout.as_slice(), 2048)
 }
 
+fn receipt(snapshot: &configure::Snapshot) -> worker_settings::Receipt {
+    worker_settings::Receipt {
+        revision: snapshot.settings.revision,
+        digest: snapshot.settings.digest.clone(),
+        effective: snapshot.effective.clone(),
+    }
+}
+
 struct Worker {
     cfg: Config,
     cfg_path: PathBuf,
     jobs: PathBuf,
     cache: Cache,
+    /// The settings of a configured request. `cfg` already holds them.
+    applied: Option<configure::Applied>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -680,6 +699,9 @@ struct Record {
     /// The CPU set of this job when it runs with a thread cap.
     #[serde(default)]
     cpu_slot: Option<u64>,
+    /// The settings of a configured job. All its later steps use them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot: Option<Box<configure::Snapshot>>,
 }
 
 impl Record {
@@ -723,9 +745,34 @@ impl Worker {
     }
 
     fn resource_bounds(&self) -> resources::Bounds {
-        self.cfg
-            .resource_bounds
-            .unwrap_or(resources::Bounds::standard(true))
+        match &self.applied {
+            Some(applied) => applied.limits,
+            None => self
+                .cfg
+                .resource_bounds
+                .unwrap_or(resources::Bounds::standard(true)),
+        }
+    }
+
+    /// A number that the settings of this request set.
+    fn setting(&self, name: &str) -> Option<u64> {
+        self.applied.as_ref()?.value(name)
+    }
+
+    /// The same worker with the settings of one job.
+    fn configured(&self, settings: &worker_settings::Settings) -> Result<Self> {
+        let (cfg, cfg_path, applied) = configure::build(settings, false)?;
+        Ok(Self {
+            cache: Cache {
+                complete: self.cache.complete.clone(),
+                partial: self.cache.partial.clone(),
+                reserve: cfg.disk_reserve_bytes,
+            },
+            cfg,
+            cfg_path,
+            jobs: self.jobs.clone(),
+            applied: Some(applied),
+        })
     }
 
     fn supports_resources(&self, action: &str, job: &Job) -> bool {
@@ -780,7 +827,12 @@ impl Worker {
             return Ok(true);
         }
         let ceiling = self.resource_bounds().concurrency.map_or(1, |r| r.max);
-        let cap = job.resources.concurrency.unwrap_or(1).min(ceiling);
+        let cap = job
+            .resources
+            .concurrency
+            .or_else(|| self.setting("concurrency"))
+            .unwrap_or(1)
+            .min(ceiling);
         let active = self.active_records()?;
         Ok((active.iter().filter(|r| r.reply.state == "running").count() as u64) < cap)
     }
@@ -885,6 +937,7 @@ impl Worker {
             cfg_path: path,
             jobs,
             cache,
+            applied: None,
         })
     }
 
@@ -972,6 +1025,7 @@ impl Worker {
                     started_ms: None,
                     supervised: r.supervised,
                     cpu_slot: None,
+                    snapshot: r.snapshot.clone(),
                 },
             )?;
             bail!("{message}");
@@ -1405,7 +1459,10 @@ impl Worker {
             .as_deref()
             .context("Missing source grant host")?;
         ensure!(
-            action == "start" && index == 0 && weight_source::job(&job.kind) && input.host == host,
+            action == "start"
+                && index == 0
+                && (weight_source::job(&job.kind) || job.kind == weight_source::PREPARE)
+                && input.host == host,
             "Source input unavailable"
         );
         let mut protected = self.cfg.source_grant_protected.clone();
@@ -1542,6 +1599,23 @@ impl Worker {
         Ok((cache::authorized(&input.path, &[leaf])?, digest.into()))
     }
 
+    /// Authorize the source of a preparation like a weight_inspect source.
+    /// Returns the publication digest that the source must have, if one pins it.
+    fn prepare_source(&self, job: &Job, input: &Input) -> Result<(Option<String>, Option<File>)> {
+        let (expected, guard) = if self.cfg.backend_weight_download_root.is_some() {
+            (Some(self.backend_weight_source(input)?.1), None)
+        } else if self.source(&input.path).is_ok() {
+            (None, None)
+        } else {
+            let (_, guard) = self
+                .editor_grant("start", job, 0, input)?
+                .context("Source input unavailable")?;
+            (None, Some(guard))
+        };
+        weight_source::inventory(&input.path, &input.kind)?;
+        Ok((expected, guard))
+    }
+
     fn prepare(&self, id: &str, action: String, job: Job) -> Result<Reply> {
         token(&job.kind)?;
         ensure!(
@@ -1613,7 +1687,10 @@ impl Worker {
         };
         if let Some(old) = &r.job {
             ensure!(
-                r.action == action && to_value(old)? == to_value(job)?,
+                r.action == action
+                    && to_value(old)? == to_value(job)?
+                    && r.snapshot.as_ref().map(|s| &s.settings.digest)
+                        == self.applied.as_ref().map(|a| &a.snapshot.settings.digest),
                 "job ID already has a different request"
             );
         }
@@ -1782,6 +1859,32 @@ impl Worker {
             );
             self.indexed_gguf_input(&job.inputs[0])?;
         }
+        if job.kind == weight_source::PREPARE {
+            ensure!(
+                action == "start"
+                    && job.prompt.is_none()
+                    && job.options == object()
+                    && job.inputs.len() == 1
+                    && weight_source::supports(&job.inputs[0].kind)
+                    && self.cfg.pinned_publication.is_none()
+                    && !self
+                        .cfg
+                        .engine_env
+                        .contains_key("BREWERY_EXPECTED_SOURCE_SHA256")
+                    && env::var_os("BREWERY_EXPECTED_SOURCE_SHA256").is_none(),
+                "weight preparation needs one direct hf or safetensors source and no options"
+            );
+            if self
+                .cfg
+                .engine_env
+                .get(weight_source::GATE)
+                .is_none_or(|v| v != "1")
+            {
+                return Ok(Reply::error(
+                    "SafeTensors weight editing is not configured on this worker",
+                ));
+            }
+        }
         if let Some(host) = &self.cfg.weight_editor_host {
             let indexed_publish = job.kind == hf_download::PUBLISH
                 && self.cfg.hf_publish.is_some()
@@ -1803,6 +1906,7 @@ impl Worker {
                                 | "weight_propose"
                                 | "weight_tune"
                                 | "weight_apply"
+                                | weight_source::PREPARE
                                 | weight_source::scratch::indexed::JOB
                         ))
                     && job.inputs.iter().all(|input| &input.host == host),
@@ -1994,7 +2098,9 @@ impl Worker {
                     .first()
                     .is_some_and(|i| weight_source::supports(&i.kind) || i.kind == "gguf")
                 && match job.kind.as_str() {
-                    "weight_inspect" | "weight_propose" => job.inputs.len() == 1,
+                    "weight_inspect" | "weight_propose" | weight_source::PREPARE => {
+                        job.inputs.len() == 1
+                    }
                     "weight_tune" => {
                         self.cfg.backend_weight_calibration_root.is_some()
                             && job.inputs.len() == 3
@@ -2556,6 +2662,12 @@ impl Worker {
         mut reply: Reply,
     ) -> Result<Reply> {
         reply.resources_enforced = reply.state == "queued" && !job.resources.is_empty();
+        if reply.state == "failed"
+            && reply.error_code.is_none()
+            && self.applied.as_ref().is_some_and(|a| a.unavailable())
+        {
+            reply.error_code = Some("setting_unavailable".into());
+        }
         self.put(
             id,
             &Record {
@@ -2570,6 +2682,10 @@ impl Worker {
                 started_ms: None,
                 supervised: false,
                 cpu_slot: None,
+                snapshot: self
+                    .applied
+                    .as_ref()
+                    .map(|applied| Box::new(applied.snapshot.clone())),
             },
         )?;
         Ok(reply)
@@ -2595,6 +2711,7 @@ impl Worker {
             started_ms: None,
             supervised: false,
             cpu_slot: None,
+            snapshot: None,
         });
         match r.reply.state.as_str() {
             "queued" => {
@@ -2673,6 +2790,19 @@ impl Worker {
                     .is_none_or(|prior| prior.extra == input.extra),
                 "STRATA source changed while resolving"
             );
+            r.inputs.insert(index, input.clone());
+            self.put(id, &r)?;
+            return Ok(to_value(input)?);
+        }
+        if job.kind == weight_source::PREPARE {
+            ensure!(
+                index == 0
+                    && r.action == "start"
+                    && provided.is_none()
+                    && to_value(&input)? == to_value(&original)?,
+                "preparation requires an unchanged direct input"
+            );
+            self.prepare_source(job, &input)?;
             r.inputs.insert(index, input.clone());
             self.put(id, &r)?;
             return Ok(to_value(input)?);
@@ -3028,6 +3158,13 @@ impl Worker {
                     Some((index, count)),
                 );
                 let proof = if native_safe && !exl3 {
+                    if let Some(prepared) = self
+                        .applied
+                        .as_ref()
+                        .and_then(|a| a.snapshot.settings.proof.as_ref())
+                    {
+                        weight_source::prepare::check(&self.cfg.root, prepared, &p, &input.kind)?;
+                    }
                     weight_source::proof(&p, &input.kind, |key| {
                         self.cfg.engine_env.get(key).map(std::ffi::OsString::from)
                     })
@@ -3055,13 +3192,24 @@ impl Worker {
                         );
                         imatrix::CALIBRATION_LIMIT
                     } else if native_safe {
-                        let limit = weight_source::verify_limit(
-                            self.cfg
-                                .engine_env
-                                .get(weight_source::VERIFY_BYTES)
-                                .map(String::as_str),
-                        )?;
-                        weight_source::bounded_inventory(&p, &input.kind, limit)?;
+                        let configured = self
+                            .cfg
+                            .engine_env
+                            .get(weight_source::VERIFY_BYTES)
+                            .map(String::as_str);
+                        let limit = match configured {
+                            Some(_) => weight_source::verify_limit(configured)?,
+                            None => 0,
+                        };
+                        let members = weight_source::inventory(&p, &input.kind)?;
+                        ensure!(
+                            members
+                                .iter()
+                                .fold(0u64, |n, (_, m)| n.saturating_add(m.len()))
+                                <= limit,
+                            "{}: this SafeTensors source needs a preparation record or a valid immutable publication",
+                            weight_source::PREPARE_REQUIRED
+                        );
                         limit
                     } else if native_hgn {
                         if input.kind == hgn_recipe::ARCHIVE {
@@ -3349,12 +3497,58 @@ impl Worker {
         Ok((all, lock(&locks.join(digest))?))
     }
 
+    fn prepare_configured(
+        &self,
+        id: &str,
+        action: String,
+        job: Job,
+        settings: &worker_settings::Settings,
+    ) -> Result<worker_settings::ConfiguredReply> {
+        settings.verify()?;
+        // A retry gets the recorded answer, also when a tool changed since.
+        if let Some(record) = self.get(id)?
+            && let (Some(old), Some(snapshot)) = (&record.job, &record.snapshot)
+        {
+            ensure!(
+                record.action == action
+                    && to_value(old)? == to_value(&job)?
+                    && snapshot.settings.digest == settings.digest,
+                "job ID already has a different request"
+            );
+            return Ok(worker_settings::ConfiguredReply {
+                reply: record.reply,
+                settings: receipt(snapshot),
+            });
+        }
+        let configured = self.configured(settings)?;
+        let _state = self.state_lock()?;
+        let reply = configured.prepare(id, action, job)?;
+        let snapshot = &configured.applied.as_ref().expect("configured").snapshot;
+        Ok(worker_settings::ConfiguredReply {
+            reply,
+            settings: receipt(snapshot),
+        })
+    }
+
     fn handle(&self, request: Rpc) -> Result<Value> {
+        // The later steps of a configured job use its recorded settings. A
+        // failure report needs none, so that a job can always end.
+        if self.applied.is_none()
+            && let Rpc::Resolve { id, .. }
+            | Rpc::Start { id }
+            | Rpc::Plan { id, .. }
+            | Rpc::Write { id, .. }
+            | Rpc::Seal { id, .. } = &request
+            && let Some(snapshot) = self.record(id)?.and_then(|r| r.snapshot)
+        {
+            return self.configured(&snapshot.settings)?.handle(request);
+        }
         ensure!(
             self.cfg.scratch_access.is_none()
                 || matches!(
                     &request,
                     Rpc::Prepare { .. }
+                        | Rpc::PrepareConfigured { .. }
                         | Rpc::Resolve { .. }
                         | Rpc::Start { .. }
                         | Rpc::Status { .. }
@@ -3383,6 +3577,7 @@ impl Worker {
                 || matches!(
                     &request,
                     Rpc::Prepare { .. }
+                        | Rpc::PrepareConfigured { .. }
                         | Rpc::Resolve { .. }
                         | Rpc::Start { .. }
                         | Rpc::Status { .. }
@@ -3393,6 +3588,16 @@ impl Worker {
         );
         // Reads/description may hash large files; they never mutate durable state.
         let request = match request {
+            Rpc::PrepareConfigured {
+                id,
+                action,
+                job,
+                settings,
+            } => {
+                return Ok(to_value(
+                    self.prepare_configured(&id, action, job, &settings)?,
+                )?);
+            }
             Rpc::TraceRead { id, slice } => {
                 let root = self.cfg.root.join("trace-results");
                 let Some(result) = self.get(&id)?.and_then(|record| {
@@ -3502,7 +3707,7 @@ impl Worker {
                 && !r.cancel
                 && let (Some(started), Some(job)) = (r.started, r.job.as_ref())
             {
-                let admission = if strata::job(&job.kind) {
+                let admission = if strata::job(&job.kind) || job.kind == weight_source::PREPARE {
                     false
                 } else if job.kind == exl3_layer::JOB {
                     exl3_layer::Spec::parse(&job.options)
@@ -3575,6 +3780,10 @@ impl Worker {
                             progress::read(&base.join("worker-progress.json"), started)
                                 .filter(|p| {
                                     matches!(p.phase.as_str(), "inventory_output" | "verify_output")
+                                        || p.phase == "hash_input"
+                                            && r.job.as_ref().is_some_and(|j| {
+                                                j.kind == weight_source::PREPARE
+                                            })
                                 })
                                 .or_else(|| progress::engine(&base, started))
                         }
@@ -3900,8 +4109,13 @@ fn main() {
                 );
                 let value = match request {
                     Rpc::Protocol => json!({"protocol": PROTOCOL}),
-                    Rpc::SettingsProbe { .. } | Rpc::PrepareConfigured { .. } => {
-                        bail!("worker settings are not implemented on this worker yet")
+                    // Read-only: it creates no state and starts no job.
+                    Rpc::SettingsProbe { settings } => {
+                        let (_, _, applied) = configure::build(&settings, true)?;
+                        to_value(worker_settings::ProbeReply {
+                            digest: settings.digest.clone(),
+                            effective: applied.snapshot.effective,
+                        })?
                     }
                     Rpc::OfflineInferenceProbe { kind, timeout_secs } => {
                         offline_inference_probe(&kind, timeout_secs)?
