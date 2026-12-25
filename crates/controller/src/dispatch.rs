@@ -147,9 +147,9 @@ const ERROR_CODES: &[&str] = &[
 
 /// The job code of a worker failure: named by the reply, or in its message.
 fn error_code(named: Option<&str>, message: Option<&str>) -> Option<&'static str> {
-    ERROR_CODES.iter().copied().find(|code| {
-        named == Some(*code) || message.is_some_and(|message| message.contains(code))
-    })
+    let known = |found: &dyn Fn(&str) -> bool| ERROR_CODES.iter().copied().find(|c| found(c));
+    known(&|code| named == Some(code))
+        .or_else(|| known(&|code| message.is_some_and(|message| message.contains(code))))
 }
 
 #[derive(Deserialize)]
@@ -161,6 +161,9 @@ struct WorkerReply {
     error: Option<String>,
     #[serde(default)]
     error_code: Option<String>,
+    /// The settings receipt of a configured start.
+    #[serde(default)]
+    settings: Option<Value>,
 }
 
 impl Dispatcher {
@@ -483,6 +486,7 @@ impl Dispatcher {
                 result: None,
                 error: Some("The worker and its editor generation must share the same Hugging Face token slot".into()),
                 error_code: None,
+                settings: None,
             });
         }
         let duration = if envelope.is_some() {
@@ -1479,6 +1483,11 @@ async fn drive(
             }
             Ok(reply) => {
                 unreadable = 0;
+                if let Some(receipt) = &reply.settings
+                    && let Some(build) = receipt["effective"]["worker_build"].as_str()
+                {
+                    worker_lanes::observed_build(app, job, build);
+                }
                 use WorkerState::*;
                 match reply.state {
                     Succeeded => {

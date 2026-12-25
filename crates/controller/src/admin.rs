@@ -904,6 +904,8 @@ fn configured(app: &App) -> ApiResult<&Admin> {
 }
 
 async fn state(State(app): State<Arc<App>>) -> ApiResult<Json<Value>> {
+    configured(&app)?;
+    worker_lanes::refresh(&app);
     configured(&app)?
         .view(&app)
         .await

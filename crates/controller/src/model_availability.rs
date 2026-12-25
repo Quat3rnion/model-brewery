@@ -189,6 +189,15 @@ impl ModelAvailability {
         }
     }
 
+    /// Check the paths of a host again, after its worker changed.
+    pub(crate) fn invalidate(&self, host: &str) {
+        self.cache
+            .lock()
+            .expect("model state cache")
+            .paths
+            .retain(|probe, entry| probe.host != host || matches!(entry, Entry::Pending(_)));
+    }
+
     pub fn refresh(
         self: &Arc<Self>,
         hosts: &[Host],

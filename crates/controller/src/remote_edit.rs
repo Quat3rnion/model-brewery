@@ -155,34 +155,6 @@ impl Installer {
         })
     }
 
-    pub(crate) fn update_status(&self, _generation: Uuid) -> crate::infra_hosts::UpdateStatus {
-        crate::infra_hosts::UpdateStatus {
-            available: false,
-            can_update: false,
-            reason: Some("This controller build cannot update a worker in place".into()),
-            rollback_available: false,
-            build: None,
-        }
-    }
-
-    pub(crate) async fn update(
-        &self,
-        _store: &crate::store::StoreLock,
-        _dispatcher: &Path,
-        _generation: Uuid,
-    ) -> Result<crate::infra_hosts::UpdateReport, crate::web::ApiError> {
-        Err(crate::infra_hosts::update_unavailable())
-    }
-
-    pub(crate) async fn rollback(
-        &self,
-        _store: &crate::store::StoreLock,
-        _dispatcher: &Path,
-        _generation: Uuid,
-    ) -> Result<crate::infra_hosts::UpdateReport, crate::web::ApiError> {
-        Err(crate::infra_hosts::update_unavailable())
-    }
-
     pub fn choices(&self, id: &str) -> Vec<Value> {
         self.credentials
             .iter()

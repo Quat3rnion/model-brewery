@@ -19,6 +19,10 @@ fn fixture() -> Fixture {
 }
 
 fn lane(app: &Fixture, host: &str) -> Value {
+    lane_of(app, host, "worker")
+}
+
+fn lane_of(app: &Fixture, host: &str, id: &str) -> Value {
     let state = app.json("GET", "/api/admin/state", None, 200);
     let host = state["hosts"]
         .as_array()
@@ -31,7 +35,7 @@ fn lane(app: &Fixture, host: &str) -> Value {
         .as_array()
         .unwrap()
         .iter()
-        .find(|row| row["id"] == "worker")
+        .find(|row| row["id"] == id)
         .unwrap()
         .clone()
 }
@@ -61,18 +65,20 @@ fn save(app: &Fixture, revision: u64, overrides: Value) {
 #[test]
 fn settings_are_saved_verified_and_kept_over_a_failed_check_and_a_restart() {
     let mut app = fixture();
+    app.touch("probe-delay");
     let before = lane(&app, "beta");
-    assert_eq!(before["status"], "unchecked");
+    assert_eq!(before["status"], "checking", "the first request checks it");
     assert_eq!(before["revision"], 0);
     assert_eq!(field(&before, "root")["editable"], false);
     assert_eq!(field(&before, "directories")["editable"], false);
-    for name in [
-        "tools.admission",
-        "tools.exl3_gpu_queue",
-        "tools.hf_gguf_build_queue",
-    ] {
-        assert_eq!(field(&before, name)["editable"], true, "{name}");
+    for name in ["tools.weight_edit", "tools.admission", "tools.gguf_split"] {
+        let tool = field(&before, name);
+        assert_eq!(tool["editable"], false, "{name}");
+        assert_eq!(tool["reason"], "Check this worker to see its tools");
     }
+    assert_eq!(field(&before, "cpu_threads")["editable"], true);
+    app.remove("probe-delay");
+    wait_for(|| (lane(&app, "beta")["status"] == "verified").then_some(()));
 
     save(&app, 0, json!({"cpu_threads":12}));
     let saved = lane(&app, "beta");
@@ -83,8 +89,21 @@ fn settings_are_saved_verified_and_kept_over_a_failed_check_and_a_restart() {
     assert_eq!(saved["build"], "test-build");
     assert_eq!(field(&saved, "cpu_threads")["max"], 32);
     assert_eq!(field(&saved, "formats.hgn")["editable"], false);
-    // A tool that stands alone can be added after a check too.
-    assert_eq!(field(&saved, "tools.admission")["editable"], true);
+    // After a check, the worker's list decides which tools the lane has.
+    assert_eq!(field(&saved, "tools.weight_edit")["editable"], true);
+    assert_eq!(field(&saved, "tools.admission")["editable"], false);
+    assert_eq!(
+        field(&saved, "tools.gguf_safetensors")["reason"],
+        "This is an installation switch, not a tool."
+    );
+    let switch = action(
+        &app,
+        "set_worker_settings",
+        1,
+        json!({"tools":{"gguf_safetensors":{"path":"/opt/x"}}}),
+        422,
+    );
+    assert_eq!(switch["field"], "tools.gguf_safetensors");
 
     let stale = action(&app, "set_worker_settings", 0, json!({}), 409);
     assert_eq!(stale["code"], "revision_conflict");
@@ -138,7 +157,6 @@ fn a_draft_check_returns_the_result_and_saves_nothing() {
     );
     assert_eq!(lane_["revision"], 0);
     assert_eq!(lane_["requested"], json!({}));
-    assert_eq!(lane_["status"], "unchecked");
     action(
         &app,
         "probe_worker_settings",
@@ -335,7 +353,9 @@ fn the_backend_editor_takes_no_directories_and_lists_every_tool_it_can_have() {
         .iter()
         .find(|row| row["id"] == "backend-hf")
         .unwrap();
-    let editor = &backend["lanes"][0];
+    assert_eq!(backend["lanes"][0]["id"], "editor");
+    wait_for(|| (backend_editor(&app)["status"] == "verified").then_some(()));
+    let editor = &backend_editor(&app);
     let directories = field(editor, "directories");
     assert_eq!(directories["editable"], false);
     assert_eq!(
@@ -343,69 +363,12 @@ fn the_backend_editor_takes_no_directories_and_lists_every_tool_it_can_have() {
         "This worker reads only the files that it downloaded and verified. \
          Add a folder on a local worker instead."
     );
-    for name in [
-        "tools.weight_edit",
-        "tools.weight_tune",
-        "tools.exl3_gpu_queue",
-    ] {
-        assert_eq!(field(editor, name)["editable"], true, "{name}");
-    }
+    assert_eq!(field(editor, "tools.weight_edit")["editable"], true);
+    assert_eq!(field(editor, "tools.admission")["editable"], false);
 }
 
-#[test]
-fn a_failed_update_leaves_its_reason_on_the_lane() {
-    use base64::Engine as _;
-    use sha2::Digest as _;
-    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
-
-    let mut app = Fixture::new();
-    let mut blob = b"\0\0\0\x0bssh-ed25519\0\0\0\x20".to_vec();
-    blob.extend([7; 32]);
-    let base64 = base64::engine::general_purpose::STANDARD;
-    let fingerprint =
-        base64::engine::general_purpose::STANDARD_NO_PAD.encode(sha2::Sha256::digest(&blob));
-    let bundle = "a".repeat(64);
-    let root = format!("/home/u/.local/share/model-brewery/workers/gamma/{bundle}");
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(app.path("state/ssh-hosts"))
-        .unwrap();
-    std::io::Write::write_all(
-        &mut fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(app.path("state/ssh-hosts/registry.json"))
-            .unwrap(),
-        json!({"retired":[],"rows":{"gamma":{"id":"gamma","name":"Gamma","revision":1,
-            "target":{"host":"gamma.invalid","user":"u","port":22,
-                "fingerprint":format!("SHA256:{fingerprint}")},
-            "provision":{"status":"installed",
-                "key":format!("ssh-ed25519 {}", base64.encode(&blob)),
-                "install":{"bundle_id":bundle,"worker":format!("{root}/brewery-worker"),
-                    "config":format!("{root}/worker.json")}}}}})
-        .to_string()
-        .as_bytes(),
-    )
-    .unwrap();
-    app.launch();
-    let (status, body) = app.request(
-        "POST",
-        "/api/admin/actions",
-        Some(json!({"action":"update_worker","worker":"gamma","lane":"worker","revision":0})),
-        "",
-    );
-    assert_ne!(status, 200, "{body}");
-    let error: Value = serde_json::from_str(&body).unwrap();
-    let reason = lane(&app, "gamma")["update"]["reason"].clone();
-    assert_eq!(
-        reason,
-        format!(
-            "The last update failed: {}",
-            error["error"].as_str().unwrap()
-        )
-    );
+fn backend_editor(app: &Fixture) -> Value {
+    lane_of(app, "backend-hf", "editor")
 }
 
 #[test]
@@ -437,4 +400,325 @@ fn explicit_limits_refuse_a_value_and_null_limits_show_the_reported_ones() {
     let beta = lane(&app, "beta");
     assert_eq!(beta["status"], "verified", "{beta}");
     assert_eq!(field(&beta, "cpu_threads")["max"], 32);
+}
+
+const PACKAGE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+fn executable(app: &Fixture, name: &str, body: &str) -> std::path::PathBuf {
+    let path = app.path(name);
+    fs::write(
+        &path,
+        format!("#!/usr/bin/python3\nimport json, sys\n{body}"),
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    path
+}
+
+fn private(path: &std::path::Path, data: &str) {
+    fs::write(path, data).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// `gamma` is an installed SSH worker with the package `a`.
+fn installed_gamma(app: &Fixture) -> String {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    let mut blob = b"\0\0\0\x0bssh-ed25519\0\0\0\x20".to_vec();
+    blob.extend([7; 32]);
+    let key = format!(
+        "ssh-ed25519 {}",
+        base64::engine::general_purpose::STANDARD.encode(&blob)
+    );
+    let fingerprint =
+        base64::engine::general_purpose::STANDARD_NO_PAD.encode(sha2::Sha256::digest(&blob));
+    let bundle = "a".repeat(64);
+    let root = format!("/home/u/.local/share/model-brewery/workers/gamma/{bundle}");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(app.path("state/ssh-hosts"))
+        .unwrap();
+    let identity = app.path("identity");
+    assert!(
+        Command::new("/usr/bin/ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&identity)
+            .status()
+            .unwrap()
+            .success()
+    );
+    private(
+        &app.path("state/ssh-hosts/registry.json"),
+        &json!({"retired":[],"rows":{"gamma":{"id":"gamma","name":"Gamma","revision":1,
+            "target":{"host":"gamma.invalid","user":"u","port":22,
+                "fingerprint":format!("SHA256:{fingerprint}")},
+            "identity_file":identity,"checked_identity":identity,
+            "provision":{"status":"installed","key":key,
+                "install":{"bundle_id":bundle,"worker":format!("{root}/brewery-worker"),
+                    "config":format!("{root}/worker.json")}}}}})
+        .to_string(),
+    );
+    key
+}
+
+fn gamma_worker(app: &Fixture) -> String {
+    let config: Value =
+        serde_json::from_slice(&fs::read(app.path("state/ssh-hosts/dispatch.json")).unwrap())
+            .unwrap();
+    config["hosts"]["gamma"]["remote_worker"]
+        .as_str()
+        .unwrap()
+        .into()
+}
+
+fn probes(app: &Fixture) -> usize {
+    fs::read_to_string(app.path("probe-calls"))
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+fn update_action(app: &Fixture, host: &str, lane: &str, action: &str, revision: u64) {
+    app.json(
+        "POST",
+        "/api/admin/actions",
+        Some(json!({"action":action,"worker":host,"lane":lane,"revision":revision})),
+        200,
+    );
+}
+
+#[test]
+fn a_failed_update_leaves_its_reason_on_the_lane() {
+    let mut app = Fixture::new();
+    installed_gamma(&app);
+    app.launch();
+    let (status, body) = app.request(
+        "POST",
+        "/api/admin/actions",
+        Some(json!({"action":"update_worker","worker":"gamma","lane":"worker","revision":0})),
+        "",
+    );
+    assert_ne!(status, 200, "{body}");
+    let error: Value = serde_json::from_str(&body).unwrap();
+    let reason = lane(&app, "gamma")["update"]["reason"].clone();
+    assert_eq!(
+        reason,
+        format!(
+            "The last update failed: {}",
+            error["error"].as_str().unwrap()
+        )
+    );
+}
+
+#[test]
+fn an_installed_worker_updates_and_rolls_back_with_its_settings() {
+    let mut app = Fixture::new();
+    fs::write(app.path("protocol"), "3").unwrap();
+    let key = installed_gamma(&app);
+    let helper = executable(
+        &app,
+        "provision",
+        &format!(
+            r#"json.load(sys.stdin)
+root = "/home/u/.local/share/model-brewery/workers/gamma/{PACKAGE}"
+print(json.dumps({{"state": "updated", "host_key": "{key}", "bundle_id": "{PACKAGE}",
+                  "worker": root + "/brewery-worker", "config": root + "/worker.json"}}))
+"#
+        ),
+    );
+    app.launch_with(&[
+        ("BREWERY_SSH_PROVISION", helper),
+        ("BREWERY_PROVISION_MANIFEST_SHA256", PACKAGE.into()),
+    ]);
+    let old = gamma_worker(&app);
+    app.json(
+        "POST",
+        "/api/admin/actions",
+        Some(
+            json!({"action":"set_worker_settings","worker":"gamma","lane":"worker",
+            "revision":0,"overrides":{"cpu_threads":6}}),
+        ),
+        200,
+    );
+    assert_eq!(lane(&app, "gamma")["update"]["available"], true);
+    for (change, installed) in [("update_worker", true), ("rollback_worker", false)] {
+        let before = probes(&app);
+        update_action(&app, "gamma", "worker", change, 1);
+        assert_eq!(gamma_worker(&app).contains(PACKAGE), installed, "{change}");
+        assert_eq!(gamma_worker(&app) == old, !installed);
+        wait_for(|| (probes(&app) > before).then_some(()));
+        wait_for(|| (lane(&app, "gamma")["status"] == "verified").then_some(()));
+        let after = lane(&app, "gamma");
+        assert_eq!(after["requested"], json!({"cpu_threads":6}));
+        assert_eq!(after["update"]["rollback_available"], true);
+    }
+}
+
+#[test]
+fn a_remote_editor_reads_its_listed_folders_and_keeps_them_over_an_update() {
+    let generation = "00000000-0000-4000-8000-000000000007";
+    let mut app = fixture();
+    app.stop();
+    let binding = {
+        use sha2::Digest as _;
+        format!(
+            "{:x}",
+            sha2::Sha256::digest(br#"{"alias":"beta","config":null}"#)
+        )
+    };
+    rusqlite::Connection::open(app.path("state/admin.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO infra_host_policy(worker,body) VALUES('beta',?1)",
+            [
+                json!({"revision":0,"paused":false,"disabled_jobs":[],"weight_editor":true,
+                "remote_editor":{"generation":generation,"directory":"/srv/a",
+                    "binding":binding}})
+                .to_string(),
+            ],
+        )
+        .unwrap();
+    let lane_dir = app.path("state/remote-edit").join(generation);
+    fs::create_dir(&lane_dir).unwrap();
+    private(
+        &lane_dir.join("dispatch.json"),
+        &json!({"hosts":{"beta":{"ssh":"beta","ssh_config":lane_dir.join("ssh"),
+            "remote_worker":"/home/b/hand/brewery-worker",
+            "remote_config":"/home/b/hand/worker.json"}}})
+        .to_string(),
+    );
+    let helper = executable(
+        &app,
+        "editor-provision",
+        &format!(
+            r#"json.load(sys.stdin)
+root = "/home/b/.local/share/model-brewery/editors/beta/{generation}/releases/{PACKAGE}"
+print(json.dumps({{"state": "updated", "root": root}}))
+"#
+        ),
+    );
+    app.launch_with(&[
+        ("BREWERY_REMOTE_EDITOR_PROVISION", helper),
+        ("BREWERY_REMOTE_EDITOR_PACKAGE_SHA256", PACKAGE.into()),
+    ]);
+    let active = || -> String {
+        let config: Value =
+            serde_json::from_slice(&fs::read(lane_dir.join("dispatch.json")).unwrap()).unwrap();
+        config["hosts"]["beta"]["remote_worker"]
+            .as_str()
+            .unwrap()
+            .into()
+    };
+    let editor = |app: &Fixture| lane_of(app, "beta", "editor");
+
+    let models: Vec<_> = ["/srv/a/one", "/srv/b/two", "/srv/c/three"]
+        .into_iter()
+        .map(|path| app.register("beta", "hf", path))
+        .collect();
+    let set = |revision: u64, action: &str, directories: Value| {
+        app.json(
+            "POST",
+            "/api/admin/actions",
+            Some(json!({"action":action,"worker":"beta","lane":"editor",
+                "revision":revision,"overrides":{"directories":directories}})),
+            200,
+        )
+    };
+    set(0, "set_worker_settings", json!(["/srv/a", "/srv/b"]));
+    let saved = editor(&app);
+    assert_eq!(field(&saved, "directories")["editable"], true);
+    assert_eq!(saved["outside_models"], json!(["three"]), "{saved}");
+    set(1, "probe_worker_settings", json!(["/srv/a"]));
+    assert_eq!(
+        editor(&app)["draft"]["outside_models"],
+        json!(["two", "three"])
+    );
+
+    app.touch("weight-fixture");
+    let inspect = |model: &String| {
+        app.enqueue(
+            json!({"kind":"weight_inspect","host":"beta","input_ids":[model],
+            "options":{"mode":"inventory","offset":0,"limit":4}}),
+        )
+    };
+    for model in &models[..2] {
+        let job = inspect(model);
+        app.await_job(&job, |job| job["state"] == "succeeded");
+        let settings: Value = serde_json::from_str(
+            &fs::read_to_string(app.path(&format!("{job}.settings"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(settings["lane"], "editor");
+        assert_eq!(
+            settings["overrides"]["directories"],
+            json!(["/srv/a", "/srv/b"])
+        );
+    }
+    let job = inspect(&models[2]);
+    let failed = app.await_job(&job, |job| job["state"] == "failed");
+    assert!(
+        failed["error"]
+            .as_str()
+            .unwrap()
+            .contains("model three is outside"),
+        "{failed}"
+    );
+
+    let prepared = app.json(
+        "POST",
+        "/api/admin/weight-prepare",
+        Some(json!({"worker":"beta","lane":"editor","model_id":models[0]})),
+        202,
+    );
+    let prepared = prepared["job_id"].as_str().unwrap();
+    app.await_job(prepared, |job| job["state"] == "succeeded");
+
+    for (change, installed) in [("update_worker", true), ("rollback_worker", false)] {
+        let before = probes(&app);
+        update_action(&app, "beta", "editor", change, 1);
+        assert_eq!(active().contains(PACKAGE), installed, "{}", active());
+        wait_for(|| (probes(&app) > before).then_some(()));
+        wait_for(|| (editor(&app)["status"] == "verified").then_some(()));
+        let after = editor(&app);
+        assert_eq!(after["revision"], 1);
+        assert_eq!(
+            after["requested"],
+            json!({"directories":["/srv/a","/srv/b"]})
+        );
+        assert_eq!(after["proofs"][0]["state"], "ready", "{after}");
+        assert_eq!(after["update"]["rollback_available"], true);
+    }
+}
+
+#[test]
+fn a_new_worker_executable_or_an_old_check_is_checked_again() {
+    let mut app = fixture();
+    let model = app.register("beta", "gguf", "/models/a.gguf");
+    save(&app, 0, json!({"cpu_threads":2}));
+    assert_eq!(lane(&app, "beta")["build"], "test-build");
+    // Someone replaced the files on the host. A job receipt shows it.
+    fs::write(app.path("build"), "replaced").unwrap();
+    let job = app.enqueue(json!({"kind":"inspect","host":"beta","input_ids":[model]}));
+    app.await_job(&job, |job| job["state"] == "succeeded");
+    wait_for(|| {
+        let lane = lane(&app, "beta");
+        (lane["build"] == "replaced" && lane["status"] == "verified").then_some(())
+    });
+
+    app.stop();
+    let db = rusqlite::Connection::open(app.path("state/admin.db")).unwrap();
+    db.execute(
+        "UPDATE infra_lane_evidence SET body=json_set(body,'$.verified.checked_at_ms',1)",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    app.launch();
+    let before = probes(&app);
+    lane(&app, "beta");
+    wait_for(|| (probes(&app) > before).then_some(()));
+    wait_for(|| (lane(&app, "beta")["status"] == "verified").then_some(()));
 }

@@ -136,7 +136,6 @@ impl Installer {
 
     /// Install the package of this release below the lane's generation, check
     /// it, then switch. No database lock is held during SSH.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn update(
         &self,
         store: &StoreLock,
@@ -199,7 +198,6 @@ impl Installer {
     }
 
     /// Point the lane back at the replaced worker, after it answers.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn rollback(
         &self,
         store: &StoreLock,
@@ -230,7 +228,6 @@ impl Installer {
     }
 
     /// Cheap: it reads the lane's private file and never uses SSH.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn update_status(
         &self,
         id: &str,

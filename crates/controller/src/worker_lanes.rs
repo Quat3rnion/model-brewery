@@ -4,7 +4,7 @@ use super::{Admin, infra_policy::Policy, record_audit, verified_editor};
 use crate::{
     App, Error,
     domain::{Envelope, Host, Job, Model, State as JobState},
-    infra_hosts::{UpdateStatus, WORKER_BUSY},
+    infra_hosts::{UpdateReport, UpdateStatus, WORKER_BUSY},
     store::Store,
     web::ApiError,
 };
@@ -40,6 +40,8 @@ const UPDATE_WAIT: Duration = Duration::from_secs(20);
 /// The limit of one check in the background. Large tools take time to hash.
 const CHECK_LIMIT: Duration = Duration::from_secs(600);
 const PROTOCOL_WAIT: Duration = Duration::from_secs(10);
+/// The settings page checks a lane again when its last check is this old.
+const EVIDENCE_AGE_MS: u64 = 24 * 3600 * 1000;
 
 pub(super) const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS infra_lane_evidence(
@@ -84,6 +86,9 @@ struct Verified {
     binding: String,
     checked_at_ms: u64,
     effective: Value,
+    /// The worker showed another executable, or an update replaced it.
+    #[serde(default)]
+    stale: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -645,6 +650,13 @@ fn check_overrides(app: &App, target: &Target, overrides: &Overrides) -> Result<
     overrides
         .validate()
         .map_err(|error| Fail::setting(error.field, error.reason))?;
+    if overrides
+        .tools
+        .as_ref()
+        .is_some_and(|tools| tools.contains_key(&ToolId::GgufSafetensors))
+    {
+        return Err(Fail::setting("tools.gguf_safetensors", SWITCH));
+    }
     if overrides.directories.is_some()
         && let Some(reason) = target.no_directories()
     {
@@ -787,13 +799,15 @@ fn bounded(mut text: String) -> String {
 }
 
 /// Run a check in the background. A draft changes no stored evidence.
+/// `idle`: do nothing while a check or an update of the lane runs.
 fn start_check(
     app: Arc<App>,
     target: Target,
     revision: u64,
     overrides: Overrides,
     draft: bool,
-) -> Result<tokio::task::JoinHandle<()>, Fail> {
+    idle: bool,
+) -> Result<Option<tokio::task::JoinHandle<()>>, Fail> {
     let admin = app
         .admin
         .as_ref()
@@ -801,6 +815,9 @@ fn start_check(
     let key = (target.host.clone(), lane_key(target.lane));
     let token = {
         let mut memory = admin.lanes.lock().map_err(Fail::storage)?;
+        if idle && (memory.checks.contains_key(&key) || memory.updates.contains(&key)) {
+            return Ok(None);
+        }
         memory.sequence += 1;
         let token = memory.sequence;
         if draft {
@@ -809,14 +826,12 @@ fn start_check(
                 (token, json!({"overrides":overrides,"status":"checking"})),
             );
         } else {
-            // A saved check supersedes an older draft.
-            memory.drafts.remove(&key);
             memory.checks.insert(key.clone(), token);
         }
         token
     };
     app.hosts_changed(&target.host);
-    Ok(tokio::spawn(async move {
+    Ok(Some(tokio::spawn(async move {
         let outcome = check(&app, &target, revision, &overrides).await;
         let Some(admin) = &app.admin else { return };
         let checked_at_ms = now_ms();
@@ -868,6 +883,7 @@ fn start_check(
                             binding: target.binding.clone(),
                             checked_at_ms,
                             effective,
+                            stale: false,
                         });
                         evidence.failed = None;
                     }
@@ -890,7 +906,89 @@ fn start_check(
             }
         }
         app.hosts_changed(&target.host);
-    }))
+    })))
+}
+
+/// Check the saved settings of a lane.
+fn recheck(app: &Arc<App>, host: &str, lane: Lane, idle: bool) {
+    let Some(admin) = &app.admin else { return };
+    let Ok(Selected { target, row }) = select(app, admin, host, lane) else {
+        return;
+    };
+    let Ok(overrides) = row.parsed() else { return };
+    if start_check(app.clone(), target, row.revision, overrides, false, idle).is_err() {
+        eprintln!("Could not start a worker check");
+    }
+}
+
+/// The settings page asks: check each lane that has no check or an old one.
+pub(super) fn refresh(app: &Arc<App>) {
+    let Some(admin) = &app.admin else { return };
+    let Ok(hosts) = app.defined_hosts() else {
+        return;
+    };
+    let old = now_ms().saturating_sub(EVIDENCE_AGE_MS);
+    for host in &hosts {
+        let due: Vec<Lane> = {
+            let Ok(db) = admin.db.lock() else { return };
+            let Ok(policy) = Policy::load(&db, &host.id) else {
+                continue;
+            };
+            targets(app, host, &policy)
+                .into_iter()
+                .filter(|target| {
+                    load_evidence(&db, &host.id, target.lane).is_ok_and(|evidence| {
+                        let verified = evidence.verified.map(|v| v.checked_at_ms);
+                        let failed = evidence.failed.map(|f| f.checked_at_ms);
+                        verified.max(failed).is_none_or(|at| at < old)
+                    })
+                })
+                .map(|target| target.lane)
+                .collect()
+        };
+        for lane in due {
+            recheck(app, &host.id, lane, true);
+        }
+    }
+}
+
+/// The verified result no longer describes the installed worker. With a
+/// `build`, only a different executable makes it stale.
+fn mark_stale(admin: &Admin, host: &str, lane: Lane, build: Option<&str>) -> bool {
+    let marked = (|| -> Result<bool, Error> {
+        let db = admin.db.lock().map_err(|_| "admin storage unavailable")?;
+        let mut evidence = load_evidence(&db, host, lane)?;
+        let Some(verified) = &mut evidence.verified else {
+            return Ok(false);
+        };
+        if build.is_some_and(|build| {
+            verified.stale || verified.effective["worker_build"].as_str() == Some(build)
+        }) {
+            return Ok(false);
+        }
+        verified.stale = true;
+        evidence.failed = None;
+        save_evidence(&db, host, lane, &evidence)?;
+        Ok(true)
+    })();
+    marked.unwrap_or_else(|error| {
+        eprintln!("Could not mark a worker check as stale: {error}");
+        false
+    })
+}
+
+/// A configured start reports the running executable. The controller cannot
+/// see the files of an SSH worker, so this shows that they changed.
+pub(crate) fn observed_build(app: &Arc<App>, job: &Job, build: &str) {
+    let lane = job_lane(job);
+    if app
+        .admin
+        .as_ref()
+        .is_some_and(|admin| mark_stale(admin, &job.host, lane, Some(build)))
+    {
+        app.hosts_changed(&job.host);
+        recheck(app, &job.host, lane, true);
+    }
 }
 
 async fn reply(app: &App) -> Result<Response, Fail> {
@@ -940,6 +1038,13 @@ pub(super) async fn configure(
                     },
                 );
                 policy.save(&tx, worker).map_err(Fail::storage)?;
+                // A save supersedes an older draft.
+                admin
+                    .lanes
+                    .lock()
+                    .map_err(Fail::storage)?
+                    .drafts
+                    .remove(&(worker.to_owned(), lane_key(lane)));
                 record_audit(&tx, &audit, "applied")
                     .map_err(|_| Fail::storage("audit unavailable"))?;
                 tx.commit().map_err(Fail::storage)?;
@@ -955,8 +1060,9 @@ pub(super) async fn configure(
             ),
         }
     };
-    let running = start_check(app.clone(), target, revision, overrides, draft)?;
-    let _ = tokio::time::timeout(WAIT, running).await;
+    if let Some(running) = start_check(app.clone(), target, revision, overrides, draft, false)? {
+        let _ = tokio::time::timeout(WAIT, running).await;
+    }
     reply(&app).await
 }
 
@@ -974,7 +1080,7 @@ pub(super) async fn update(
         .as_ref()
         .ok_or_else(|| Fail::storage("no admin"))?;
     let key = (worker.to_owned(), lane_key(lane));
-    let (target, row) = {
+    let target = {
         let store = app.store.lock().map_err(Fail::storage)?;
         let Selected { target, row } = select(&app, admin, worker, lane)?;
         check_revision(&row, revision)?;
@@ -1014,18 +1120,19 @@ pub(super) async fn update(
             .map_err(Fail::storage)?
             .update_errors
             .remove(&key);
-        (target, row)
+        target
     };
     let task = {
         let app = app.clone();
         tokio::spawn(async move {
             let dispatch = &app.dispatcher.command;
             let (store, host) = (&app.store, target.host.as_str());
-            let result = match (target.remote_editor, rollback) {
-                (Some(id), false) => app.remote_edit.update(store, dispatch, id).await,
-                (Some(id), true) => app.remote_edit.rollback(store, dispatch, id).await,
-                (None, false) => app.ssh_hosts.update(store, dispatch, host).await,
-                (None, true) => app.ssh_hosts.rollback(store, dispatch, host).await,
+            let result = if target.remote_editor.is_some() {
+                update_editor(&app, host, rollback).await
+            } else if rollback {
+                app.ssh_hosts.rollback(store, dispatch, host).await
+            } else {
+                app.ssh_hosts.update(store, dispatch, host).await
             };
             let Some(admin) = &app.admin else {
                 return result;
@@ -1045,19 +1152,11 @@ pub(super) async fn update(
                 }
             }
             if result.is_ok() {
-                // The installation changed: verify the settings on it.
-                let hosts = app.defined_hosts().ok();
-                let host = hosts.iter().flatten().find(|host| host.id == target.host);
-                if let (Some(host), Ok(overrides)) = (host, row.parsed()) {
-                    let next = self::target(
-                        &app,
-                        host,
-                        target.lane,
-                        target.local_edit,
-                        target.remote_editor,
-                    );
-                    let _ = start_check(app.clone(), next, row.revision, overrides, false);
-                }
+                // The installation changed: verify the settings on it. The
+                // saved settings and preparation records stay.
+                mark_stale(admin, host, target.lane, None);
+                app.model_availability.invalidate(host);
+                recheck(&app, host, target.lane, false);
             }
             app.hosts_changed(&target.host);
             result
@@ -1073,6 +1172,32 @@ pub(super) async fn update(
         });
     }
     reply(&app).await
+}
+
+async fn update_editor(app: &App, host: &str, rollback: bool) -> Result<UpdateReport, ApiError> {
+    let receipt = {
+        let admin = app
+            .admin
+            .as_ref()
+            .ok_or_else(|| ApiError::storage("no admin"))?;
+        let db = admin.db.lock().map_err(ApiError::storage)?;
+        Policy::load(&db, host)
+            .map_err(ApiError::storage)?
+            .remote_editor
+            .ok_or_else(|| ApiError(StatusCode::CONFLICT, "Set up the editor first".into()))?
+    };
+    let transport = app.ssh_hosts.editor_transport(host);
+    let (store, dispatch) = (&app.store, &app.dispatcher.command);
+    let editors = &app.remote_edit;
+    if rollback {
+        editors
+            .rollback(store, dispatch, host, &receipt, transport.as_ref())
+            .await
+    } else {
+        editors
+            .update(store, dispatch, host, &receipt, transport.as_ref())
+            .await
+    }
 }
 
 /// True while an update replaces the executables of this job's lane.
@@ -1243,13 +1368,7 @@ const INSTALLATION: &[(&str, &str)] = &[
     ("trust_roots", "trust roots of the installation"),
 ];
 
-/// A tool that an override can add when the installation did not set it.
-fn standalone(id: ToolId) -> bool {
-    matches!(
-        id,
-        ToolId::Admission | ToolId::Exl3GpuQueue | ToolId::HfGgufBuildQueue
-    )
-}
+const SWITCH: &str = "This is an installation switch, not a tool.";
 
 fn fields(app: &App, target: &Target, effective: Option<&Value>) -> Vec<Value> {
     let supported: Option<BTreeSet<&str>> = effective
@@ -1337,17 +1456,19 @@ fn fields(app: &App, target: &Target, effective: Option<&Value>) -> Vec<Value> {
             .or_else(|| unsupported("directories")),
     );
     for &id in ToolId::ALL {
-        // `gguf_safetensors` is an installation switch, not a path.
-        if download && id != ToolId::Hfr || id == ToolId::GgufSafetensors {
+        if download && id != ToolId::Hfr {
             continue;
         }
         let name = wire::tool_name(id);
-        let reason = if id == ToolId::Admission && target.host == crate::backend_hf::ID {
+        // Only the worker knows which tools its role allows.
+        let reason = if id == ToolId::GgufSafetensors {
+            Some(SWITCH)
+        } else if id == ToolId::Admission && target.host == crate::backend_hf::ID {
             Some("The editor of downloaded files takes no admission tool.")
+        } else if supported.is_none() {
+            Some("Check this worker to see its tools")
         } else {
-            unsupported(&name)
-                .filter(|_| !standalone(id))
-                .map(|_| "This worker installation does not use this tool.")
+            unsupported(&name).map(|_| "This worker installation does not use or allow this tool.")
         };
         add(&name, "tools", reason);
     }
@@ -1360,6 +1481,27 @@ fn fields(app: &App, target: &Target, effective: Option<&Value>) -> Vec<Value> {
         rows[index]["max"] = json!(max);
     }
     rows
+}
+
+/// The registered models that a directory list of this lane leaves out.
+fn outside_models(
+    store: &Store,
+    target: &Target,
+    directories: Option<&[PathBuf]>,
+) -> Result<Vec<String>, Error> {
+    let Some(directories) = directories.filter(|_| target.no_directories().is_none()) else {
+        return Ok(Vec::new());
+    };
+    Ok(store
+        .models()?
+        .into_iter()
+        .filter(|model| {
+            model.host == target.host
+                && needs_directory(model)
+                && !listed(directories, Path::new(&model.path))
+        })
+        .map(|model| model.name)
+        .collect())
 }
 
 /// The lanes of one host for the administration state. The caller holds the
@@ -1413,7 +1555,7 @@ pub(super) fn view(
                 Some(failed.error.clone()),
             )
         } else if let Some(verified) = &evidence.verified {
-            if current(verified.revision, &verified.binding) {
+            if !verified.stale && current(verified.revision, &verified.binding) {
                 ("verified", None)
             } else {
                 (
@@ -1449,20 +1591,14 @@ pub(super) fn view(
                 "state":if record.changed { "changed" } else { "ready" }}),
             );
         }
-        let outside: Vec<String> =
-            match requested.as_ref().ok().and_then(|r| r.directories.as_ref()) {
-                Some(directories) if target.no_directories().is_none() => store
-                    .models()?
-                    .into_iter()
-                    .filter(|model| {
-                        model.host == host.id
-                            && needs_directory(model)
-                            && !listed(directories, Path::new(&model.path))
-                    })
-                    .map(|model| model.name)
-                    .collect(),
-                _ => Vec::new(),
-            };
+        let outside = outside_models(
+            store,
+            &target,
+            requested
+                .as_ref()
+                .ok()
+                .and_then(|r| r.directories.as_deref()),
+        )?;
         let mut lane = json!({
             "id":lane_key(target.lane), "label":target.label(), "revision":row.revision,
             "status":status, "requested":requested.unwrap_or_default(),
@@ -1481,13 +1617,23 @@ pub(super) fn view(
                 lane["build"] = json!(build);
             }
         }
-        if let Some(draft) = draft {
+        if let Some(mut draft) = draft {
+            let directories: Option<Vec<PathBuf>> =
+                serde_json::from_value(draft["overrides"]["directories"].clone()).ok();
+            let outside = outside_models(store, &target, directories.as_deref())?;
+            if !outside.is_empty() {
+                draft["outside_models"] = json!(outside);
+            }
             lane["draft"] = draft;
         }
-        let update: Option<UpdateStatus> = match target.remote_editor {
-            Some(generation) => Some(app.remote_edit.update_status(generation)),
-            None if target.lane == Lane::Worker => Some(app.ssh_hosts.update_status(&host.id)),
-            None => None,
+        let update: Option<UpdateStatus> = if target.remote_editor.is_some() {
+            policy.remote_editor.as_ref().map(|receipt| {
+                let transport = app.ssh_hosts.editor_transport(&host.id);
+                app.remote_edit
+                    .update_status(&host.id, receipt, transport.as_ref())
+            })
+        } else {
+            (target.lane == Lane::Worker).then(|| app.ssh_hosts.update_status(&host.id))
         };
         if let Some(mut update) = update {
             // The installed package identifies an unchecked worker too.

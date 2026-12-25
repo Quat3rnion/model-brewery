@@ -5010,6 +5010,14 @@ continues, and the event feed reports its end. `status` is one of these:
 | `failed` | The last check failed. `reason` says why. `verified` still holds the last good result. |
 | `unsupported` | The worker or dispatcher is older than protocol 3. |
 
+The first request of the admin state checks each lane that has no result. It
+also checks a lane again when its last check is older than one day. Before the
+first check, the tools of a lane are not editable, because only the worker knows
+which tools its role allows. A configured start reports the worker executable.
+When that differs from the verified result, the lane becomes `stale` and is
+checked again. After an update or a rollback the same happens; the saved
+settings and preparation records stay.
+
 A failed check never excludes a host. `probe_worker_settings` with `overrides`
 checks a draft. The result is in `draft` of the lane, and nothing is saved.
 

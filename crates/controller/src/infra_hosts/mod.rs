@@ -21,7 +21,6 @@ use std::{
     sync::Mutex,
 };
 use tokio::sync::Semaphore;
-#[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use update::{UpdateReport, UpdateStatus, WORKER_BUSY, probe};
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -470,60 +469,6 @@ pub(crate) fn same_hostname(left: &str, right: &str) -> bool {
         (Ok(left), Ok(right)) => left == right,
         (Err(_), Err(_)) => left.eq_ignore_ascii_case(right),
         _ => false,
-    }
-}
-
-// Stubs until the provision lane adds `update.rs`; its items replace these.
-pub(crate) const WORKER_BUSY: &str = "worker has queued or running jobs or active conversions";
-
-/// What the app can do with the worker code of one lane. Cheap: no SSH.
-#[derive(Serialize)]
-pub(crate) struct UpdateStatus {
-    pub available: bool,
-    pub can_update: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    pub rollback_available: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub build: Option<String>,
-}
-
-pub(crate) struct UpdateReport {}
-
-pub(crate) fn update_unavailable() -> crate::web::ApiError {
-    crate::web::ApiError(
-        axum::http::StatusCode::SERVICE_UNAVAILABLE,
-        "This controller build cannot update a worker in place".into(),
-    )
-}
-
-impl Registry {
-    pub(crate) fn update_status(&self, _id: &str) -> UpdateStatus {
-        UpdateStatus {
-            available: false,
-            can_update: false,
-            reason: Some("This controller build cannot update a worker in place".into()),
-            rollback_available: false,
-            build: None,
-        }
-    }
-
-    pub(crate) async fn update(
-        &self,
-        _store: &crate::store::StoreLock,
-        _dispatcher: &Path,
-        _id: &str,
-    ) -> Result<UpdateReport, crate::web::ApiError> {
-        Err(update_unavailable())
-    }
-
-    pub(crate) async fn rollback(
-        &self,
-        _store: &crate::store::StoreLock,
-        _dispatcher: &Path,
-        _id: &str,
-    ) -> Result<UpdateReport, crate::web::ApiError> {
-        Err(update_unavailable())
     }
 }
 

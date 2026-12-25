@@ -156,7 +156,6 @@ impl Registry {
 
     /// Install the bundle of this release beside the active one, check it, then
     /// switch. No database or registry lock is held during SSH.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn update(
         &self,
         store: &StoreLock,
@@ -203,7 +202,6 @@ impl Registry {
     }
 
     /// Put the previous install back in service, after it answers.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn rollback(
         &self,
         store: &StoreLock,
@@ -220,7 +218,6 @@ impl Registry {
             .await
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn update_status(&self, id: &str) -> UpdateStatus {
         let refuse = |reason: &str| UpdateStatus {
             reason: Some(reason.into()),

@@ -18,6 +18,11 @@ if sys.argv[1] == "protocol":
     print(json.dumps({"protocol": int(version.read_text()) if version.exists() else 2}))
     sys.exit(0)
 
+def worker_build():
+    build = root / "build"
+    return build.read_text() if build.exists() else "test-build"
+
+
 if sys.argv[1] == "settings-probe":
     if (root / "old-dispatcher").exists():
         print(json.dumps({"error":"invalid dispatcher action"}))
@@ -44,7 +49,7 @@ if sys.argv[1] == "settings-probe":
         "supported": ["cpu_threads", "verify_bytes", "directories", "formats.safetensors",
                       "tools.weight_edit"],
         "directories": [{"path": path, "ok": True} for path in overrides.get("directories", [])],
-        "worker_build": "test-build", "protocol": 3}}))
+        "worker_build": worker_build(), "protocol": 3}}))
     sys.exit(0)
 
 if sys.argv[1] == "hf-token":
@@ -759,7 +764,12 @@ else:
         if (root / "blocking_start").exists():
             write(state("queued", "resolving inputs"))
             time.sleep(20)
-        out(write(state("running", "worker progress", result=partial, payload=result)))
+        running = write(state("running", "worker progress", result=partial, payload=result))
+        if configured:
+            settings = configured["settings"]
+            running = dict(running, settings={"revision": settings["revision"],
+                "digest": settings["digest"], "effective": {"worker_build": worker_build()}})
+        out(running)
     elif action in ("transfer", "preview_transfer"):
         if (root / "sample_launch").exists() or (root / "slow-staging").exists():
             (root / f"{job_id}.sampling").write_text(str(os.getpid()))
