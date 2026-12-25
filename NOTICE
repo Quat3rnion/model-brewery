@@ -1,0 +1,47 @@
+Model Brewery
+Copyright 2026 Quaternion
+
+Model Brewery is licensed under the Apache License, Version 2.0. See LICENSE.
+
+Parts under other terms
+=======================
+
+tools/heretic/qwen4_bridge.py
+  License: AGPL-3.0-or-later (SPDX line in the file).
+  The file is a separate program. Only the Heretic runtime executes it.
+  The engine binary embeds a copy of the file. The engine compares that copy
+  with the installed file.
+
+tools/hgn_trace/wsp/vendor/
+  License: Apache-2.0. See tools/hgn_trace/wsp/vendor/LICENSE.
+  For the origin of the HGN trace source, see tools/hgn_trace/NOTICE.md.
+
+crates/eval/data/gsm8k-test.jsonl
+  GSM8K test set from openai/grade-school-math.
+  License: MIT, Copyright (c) 2021 OpenAI. See crates/eval/data/LICENSE.
+
+IBM Plex Sans (in the built web page)
+  Copyright 2019 IBM Corp.
+  License: SIL Open Font License 1.1.
+  See web/public/fonts/IBM-Plex-Sans-OFL-1.1.txt.
+
+Material without a license statement in this repository
+=======================================================
+
+The following files come from, or derive from, other projects or models.
+This repository does not state the license of that source material.
+
+native/gguf/llama-perplexity-measurement.patch
+  A patch for llama.cpp. It contains lines of the llama.cpp source.
+
+native/strata/
+  See native/strata/README.md for the origin of the writer, the layout ranges
+  and the evidence files.
+
+native/trellis-ref/glq_vectors.bin
+native/trellis-ref/qtip_vectors.inc
+  Test vectors made with the pinned GLQ and Cornell QTIP sources.
+
+tools/hgn_trace/forward.py
+tools/hgn_trace/wsp/hgn.py
+  See tools/hgn_trace/NOTICE.md.

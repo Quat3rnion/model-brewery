@@ -181,3 +181,11 @@ To make all README screenshots again, run `node scripts/readme-shots.mjs` in `we
 - [Design guide](DESIGN.md): current web interface tokens, layout, interaction and accessibility patterns for contributors.
 - [API contract](api/openapi.json), [command-line client](tools/brewery-agent) and [MCP endpoint](OPERATOR.md#mcp-for-weight-space-work).
 - [Project skills](.opencode/skills/): workbench operation, weight-space work through MCP ([`brewery-weight-space`](.opencode/skills/brewery-weight-space/SKILL.md)), calibration and benchmarking, and release qualification.
+
+## License
+
+Model Brewery is licensed under the [Apache License 2.0](LICENSE). Some parts have other terms. See [NOTICE](NOTICE).
+
+- [Contributing](CONTRIBUTING.md)
+- [Security policy](SECURITY.md)
+- [Changelog](CHANGELOG.md)
