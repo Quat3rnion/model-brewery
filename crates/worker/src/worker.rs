@@ -604,6 +604,17 @@ impl Config {
         Ok(())
     }
 
+    /// Whether jobs of this role take resource limits.
+    fn resource_enabled(&self) -> bool {
+        self.pinned_publication.is_none()
+            && !self
+                .engine_env
+                .contains_key("BREWERY_EXPECTED_SOURCE_SHA256")
+            && env::var_os("BREWERY_EXPECTED_SOURCE_SHA256").is_none()
+            && self.hf_download.is_none()
+            && self.backend_weight_download_root.is_none()
+    }
+
     fn hf_token_path(&self) -> Option<&Path> {
         self.hf_publish
             .as_ref()
@@ -735,14 +746,7 @@ fn boot_id() -> Result<String> {
 
 impl Worker {
     fn resource_enabled(&self) -> bool {
-        self.cfg.pinned_publication.is_none()
-            && !self
-                .cfg
-                .engine_env
-                .contains_key("BREWERY_EXPECTED_SOURCE_SHA256")
-            && env::var_os("BREWERY_EXPECTED_SOURCE_SHA256").is_none()
-            && self.cfg.hf_download.is_none()
-            && self.cfg.backend_weight_download_root.is_none()
+        self.cfg.resource_enabled()
     }
 
     fn resource_bounds(&self) -> resources::Bounds {

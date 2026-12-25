@@ -2,7 +2,8 @@
 //! one configured request and check its tools and folders on this host.
 use super::*;
 use brewery_worker::worker_settings::{
-    self, Baseline, Effective, NOT_A_PATH, STANDALONE, Settings, ToolId, ToolState, ToolTarget,
+    self, Baseline, Effective, Invalid, Lane, NOT_A_PATH, Overrides, Settings, ToolChoice, ToolId,
+    ToolState, ToolTarget,
 };
 use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
@@ -300,7 +301,22 @@ fn file_sha256(path: &Path) -> Result<String> {
     Ok(format!("{:x}", sha.finalize()))
 }
 
-/// `--version` only: no shell and no operator arguments.
+/// Wrappers and queues run their arguments, so a probe never starts them.
+fn runs_arguments(id: ToolId) -> bool {
+    use ToolId::*;
+    matches!(
+        id,
+        Admission
+            | ConverterAdmission
+            | Exl3GpuQueue
+            | HfGgufBuildQueue
+            | QsaGpuQueue
+            | HgnBuildAdmission
+    )
+}
+
+/// `--version` only: no shell, no operator arguments and no visible GPU. A
+/// program that does not know it has no version.
 fn version(path: &Path, deadline: Instant) -> Option<String> {
     let left = deadline.saturating_duration_since(Instant::now());
     if left.is_zero() {
@@ -311,6 +327,10 @@ fn version(path: &Path, deadline: Instant) -> Option<String> {
         .arg("--version")
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .env("HIP_VISIBLE_DEVICES", "")
+        .env("ROCR_VISIBLE_DEVICES", "")
+        .env("NVIDIA_VISIBLE_DEVICES", "none")
         .current_dir("/")
         .stdin(Stdio::null());
     let done = supervised::capture(
@@ -388,12 +408,101 @@ fn check_tool(id: ToolId, state: &mut ToolState, forbidden: &[PathBuf]) {
     state.reason = result.err().map(str::to_owned);
 }
 
-/// Whether this installation role accepts the change at all.
-fn role_allows(edit: impl FnOnce(&mut Config)) -> bool {
-    Config::load().is_ok_and(|(mut cfg, path)| {
-        edit(&mut cfg);
-        cfg.validate(&path, false).is_ok()
+/// The fields that `overrides` sets, by their setting names.
+fn requested(overrides: &Overrides) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    if let Value::Object(map) = to_value(overrides)? {
+        for (key, value) in map {
+            match value {
+                Value::Object(inner) if matches!(key.as_str(), "formats" | "tools") => {
+                    names.extend(inner.keys().map(|name| format!("{key}.{name}")))
+                }
+                _ => names.push(key),
+            }
+        }
+    }
+    Ok(names)
+}
+
+/// An override of only the field `name`, with a value that every role accepts
+/// if it accepts the field at all.
+fn sample(name: &str) -> Result<Overrides> {
+    Ok(match name.split_once('.') {
+        Some(("tools", tool)) => Overrides {
+            tools: Some(BTreeMap::from([(
+                serde_json::from_value(json!(tool))?,
+                ToolChoice {
+                    path: UNAVAILABLE.into(),
+                    sha256: None,
+                },
+            )])),
+            ..Overrides::default()
+        },
+        Some((group, format)) => serde_json::from_value(json!({group:{format:true}}))?,
+        None if name == "directories" => Overrides {
+            directories: Some(vec!["/brewery-probe".into()]),
+            ..Overrides::default()
+        },
+        None if name == "engine_log_cap_bytes" => {
+            serde_json::from_value(json!({name:worker_settings::MIN_LOG_BYTES}))?
+        }
+        None => serde_json::from_value(json!({name:1}))?,
     })
+}
+
+/// Whether something in this role reads the field. The role checks cannot say
+/// this for the two limits that are not part of the configuration.
+fn role_uses(name: &str, lane: Lane, cfg: &Config) -> bool {
+    let downloader = lane == Lane::Download
+        || cfg
+            .hf_download
+            .as_ref()
+            .is_some_and(|d| !d.allow_other_jobs);
+    match name {
+        // Only conversions wait for a slot.
+        "concurrency" => {
+            lane == Lane::Worker
+                && cfg.resource_enabled()
+                && cfg.weight_editor_host.is_none()
+                && cfg.hy4_plan.is_none()
+        }
+        "min_free_ram_bytes" => !downloader,
+        _ => true,
+    }
+}
+
+/// Whether this installation role uses the field and accepts a change of it.
+fn supports(name: &str, lane: Lane) -> bool {
+    let Ok((mut cfg, path)) = Config::load() else {
+        return false;
+    };
+    if !role_uses(name, lane, &cfg) {
+        return false;
+    }
+    let base = baseline(&cfg, machine(&cfg));
+    // A tool that is part of a role object is already what the role uses.
+    if name
+        .strip_prefix("tools.")
+        .and_then(|tool| serde_json::from_value::<ToolId>(json!(tool)).ok())
+        .is_some_and(|id| base.fields.contains_key(&id))
+    {
+        return true;
+    }
+    sample(name)
+        .and_then(|sample| worker_settings::apply(&base, &sample))
+        .and_then(|(out, _)| {
+            overlay(&mut cfg, &out);
+            cfg.validate(&path, name == "directories")
+        })
+        .is_ok()
+}
+
+/// Whether the configured path must stay: a virtual environment finds its
+/// packages through the link to its interpreter.
+fn virtual_environment(path: &Path) -> bool {
+    path.parent()
+        .and_then(Path::parent)
+        .is_some_and(|root| root.join("pyvenv.cfg").is_file())
 }
 
 /// The configuration of one request. A probe checks all tools and reports
@@ -408,6 +517,15 @@ pub fn build(
     let limits = machine(&cfg);
     let base = baseline(&cfg, limits);
     let overrides = &settings.overrides;
+    for name in requested(overrides)? {
+        if !supports(&name, settings.lane) {
+            return Err(Invalid {
+                field: name,
+                reason: "this worker role does not use this setting".into(),
+            }
+            .into());
+        }
+    }
     let (mut out, mut effective) = worker_settings::apply(&base, overrides)?;
     if overrides.cpu_threads.is_some()
         && let Some(threads) = out.engine_env.get(CPU_THREADS).cloned()
@@ -454,28 +572,37 @@ pub fn build(
         check_tool(id, state, if choice.is_some() { &forbidden } else { &[] });
         // The configured path can be a link that selects the behaviour.
         let started = choice.map(|c| c.path.as_path()).or(installed.as_deref());
-        if state.ok && probe && is_program(id) {
+        if state.ok && probe && is_program(id) && !runs_arguments(id) {
             state.version = started.and_then(|path| version(path, deadline));
         }
-        if !state.ok && choice.is_some() {
-            match id.target() {
-                ToolTarget::Env { key, .. } => {
+        // A chosen tool runs by the path that was checked.
+        let run = match (choice, &state.resolved_path) {
+            (Some(_), _) if !state.ok => Some(PathBuf::from(UNAVAILABLE)),
+            (Some(choice), Some(canonical)) if !virtual_environment(&choice.path) => {
+                Some(canonical.clone())
+            }
+            _ => None,
+        };
+        if let Some(path) = run {
+            match (id.target(), path.to_str()) {
+                (ToolTarget::Env { key, .. }, Some(path)) => {
+                    cfg.engine_env.insert(key.into(), path.into());
+                }
+                (ToolTarget::Env { key, .. }, None) => {
                     cfg.engine_env.insert(key.into(), UNAVAILABLE.into());
                 }
-                ToolTarget::Field(_) => set_field(&mut cfg, id, UNAVAILABLE.into()),
+                (ToolTarget::Field(_), _) => set_field(&mut cfg, id, path),
             }
         }
     }
     if probe {
-        effective.supported.retain(|name| {
-            if name == "directories" {
-                return role_allows(|c| c.source_roots = vec!["/brewery-probe".into()]);
-            }
-            STANDALONE
-                .iter()
-                .find(|id| worker_settings::tool_name(**id) == *name)
-                .is_none_or(|&id| role_allows(|c| set_field(c, id, UNAVAILABLE.into())))
-        });
+        effective
+            .supported
+            .retain(|name| supports(name, settings.lane));
+        // A value that nothing reads is not reported as applied.
+        effective
+            .values
+            .retain(|name, _| effective.supported.contains(name));
     }
     debug_assert!(!choices.contains_key(&NOT_A_PATH));
     effective.worker_build = file_sha256(Path::new("/proc/self/exe"))?;

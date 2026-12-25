@@ -125,7 +125,16 @@ pub fn supervise(w: &Worker, id: &str) -> Result<()> {
     };
     let mut created_work = false;
     let result = match &held {
-        Ok(_) => execute(w, id, &base, &job, &mut created_work),
+        // All waits are over: this is what starts now.
+        Ok(_) => recheck(w, record.as_ref()).and_then(|fresh| {
+            execute(
+                fresh.as_ref().unwrap_or(w),
+                id,
+                &base,
+                &job,
+                &mut created_work,
+            )
+        }),
         Err(e) => Err(anyhow::anyhow!("{e}")),
     };
     let mut _trace_lock = None;
@@ -193,6 +202,39 @@ pub fn supervise(w: &Worker, id: &str) -> Result<()> {
         }
     };
     w.put(id, &r)
+}
+
+/// Check the chosen tools again. A job can wait a long time for its slot, and
+/// a tool that changed since the job was prepared must not run.
+fn recheck(w: &Worker, record: Option<&Record>) -> Result<Option<Worker>> {
+    let Some(record) = record else {
+        return Ok(None);
+    };
+    let Some(prepared) = &record.snapshot else {
+        return Ok(None);
+    };
+    let Some(tools) = &prepared.settings.overrides.tools else {
+        return Ok(None);
+    };
+    let fresh = w.configured(&prepared.settings, record.job.as_ref())?;
+    let now = &fresh
+        .applied
+        .as_ref()
+        .context("job settings are missing")?
+        .snapshot
+        .effective
+        .tools;
+    for id in tools.keys() {
+        let was = prepared.effective.tools.get(id).filter(|state| state.ok);
+        ensure!(
+            was.is_none_or(|was| now.get(id).is_some_and(|now| now.ok
+                && now.sha256 == was.sha256
+                && now.resolved_path == was.resolved_path)),
+            "setting_unavailable: {} changed after the job was prepared",
+            worker_settings::tool_name(*id)
+        );
+    }
+    Ok(Some(fresh))
 }
 
 /// Mark the job as running. Waits for a conversion slot; returns nothing when

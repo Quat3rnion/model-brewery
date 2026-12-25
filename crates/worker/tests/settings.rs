@@ -24,6 +24,9 @@ job = json.load(sys.stdin)
 mode = job['options'].get('mode')
 if mode == 'sleep':
     time.sleep(60)
+elif mode == 'until-released':
+    while not os.path.exists(os.path.join(os.path.dirname(__file__), 'release')):
+        time.sleep(.05)
 elif mode == 'noisy':
     for _ in range(3000):
         sys.stderr.write('n' * 1023 + '\n')
@@ -750,6 +753,267 @@ fn two_copies_of_one_source_each_keep_a_record() {
         let done = rig.finish(&id);
         assert_eq!(done["state"], "succeeded", "{done}");
     }
+}
+
+fn lane_settings(lane: Lane, overrides: Value) -> Settings {
+    let overrides: Overrides = serde_json::from_value(overrides).unwrap();
+    Settings::new(lane, 1, "binding", overrides, None).unwrap()
+}
+
+/// The override that selects only the field `name`.
+fn one(name: &str, directory: &Path) -> Value {
+    match name.split_once('.') {
+        Some(("formats", format)) => json!({"formats":{format:true}}),
+        _ if name == "directories" => json!({"directories":[directory]}),
+        _ if name == "engine_log_cap_bytes" => json!({name:8192}),
+        _ => json!({name:1}),
+    }
+}
+
+const FIELDS: [&str; 13] = [
+    "formats.visual",
+    "formats.packed",
+    "formats.hgn",
+    "formats.safetensors",
+    "cpu_threads",
+    "concurrency",
+    "min_free_ram_bytes",
+    "disk_reserve_bytes",
+    "verify_bytes",
+    "engine_deadline_secs",
+    "engine_stall_secs",
+    "engine_log_cap_bytes",
+    "directories",
+];
+
+fn private(path: &Path) {
+    fs::create_dir(path).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn each_role_supports_only_the_fields_that_it_uses() {
+    type Edit = fn(&Path, &mut Value);
+    let roles: [(&str, Lane, Edit, &[&str]); 5] = [
+        ("worker", Lane::Worker, |_, _| {}, &[]),
+        ("local editor", Lane::Editor, |_, _| {}, &["concurrency"]),
+        (
+            "remote editor",
+            Lane::Editor,
+            |_, config| config["weight_editor_host"] = json!("b"),
+            &["concurrency"],
+        ),
+        (
+            "backend editor",
+            Lane::Editor,
+            |root, config| {
+                private(&root.join("downloads"));
+                config["source_roots"] = json!([]);
+                config["backend_weight_download_root"] = json!(root.join("downloads"));
+            },
+            &["concurrency", "directories"],
+        ),
+        (
+            "downloader",
+            Lane::Download,
+            |_, config| {
+                config["source_roots"] = json!([]);
+                config["engine_env"] = json!({});
+                config["hf_download"] = json!({"hfr":"/usr/bin/false","max_bytes":1000});
+            },
+            &[
+                "formats.visual",
+                "formats.packed",
+                "formats.hgn",
+                "formats.safetensors",
+                "cpu_threads",
+                "concurrency",
+                "min_free_ram_bytes",
+                "verify_bytes",
+                "directories",
+            ],
+        ),
+    ];
+    for (role, lane, edit, refused) in roles {
+        let rig = Rig::new(edit);
+        let probe = |overrides: Value| {
+            rig.dispatcher(
+                &["settings-probe", "b"],
+                Some(&serde_json::to_value(lane_settings(lane, overrides)).unwrap()),
+            )
+        };
+        let base = probe(json!({}));
+        let supported = base["effective"]["supported"].as_array().unwrap().clone();
+        for name in FIELDS {
+            let used = !refused.contains(&name);
+            assert_eq!(supported.contains(&json!(name)), used, "{role} {name}");
+            let reply = probe(one(name, &rig.src));
+            if !used {
+                assert!(
+                    base["effective"]["values"].get(name).is_none(),
+                    "{role} {name}"
+                );
+                let error = reply["error"].as_str().unwrap();
+                assert!(error.contains(&format!("{name}: ")), "{role} {error}");
+            } else if name == "directories" {
+                assert_eq!(reply["effective"]["directories"][0]["ok"], true, "{role}");
+            } else {
+                assert_eq!(
+                    reply["effective"]["values"][name]["source"], "override",
+                    "{role} {name} {reply}"
+                );
+            }
+        }
+        // A tool that a role offers can be chosen; the others are refused. The
+        // downloader offers few, so all of them are tried there.
+        let tool = |name: &str| {
+            probe(json!({"tools":{name.trim_start_matches("tools."):{"path":"/usr/bin/true"}}}))
+        };
+        for name in supported.iter().filter_map(Value::as_str) {
+            if name.starts_with("tools.")
+                && (role == "downloader"
+                    || ["tools.weight_edit", "tools.gguf_quantizer"].contains(&name))
+            {
+                assert!(tool(name)["effective"].is_object(), "{role} {name}");
+            }
+        }
+        if role == "downloader" {
+            assert!(!supported.contains(&json!("tools.weight_edit")));
+            assert!(supported.contains(&json!("tools.hfr")));
+            let error = tool("tools.weight_edit")["error"].to_string();
+            assert!(error.contains("tools.weight_edit: "), "{error}");
+            let denied = rig.start(
+                "refused",
+                &json!({"kind":"hf_download","inputs":[],"options":{}}),
+                &lane_settings(lane, json!({"cpu_threads":2})),
+            );
+            assert!(
+                denied["error"].as_str().unwrap().contains("cpu_threads: "),
+                "{denied}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_concurrency_setting_opens_a_second_slot() {
+    let rig = Rig::new(|_, _| {});
+    let two = lane_settings(Lane::Worker, json!({"concurrency":2}));
+    let job = json!({"kind":"convert","inputs":[],"options":{"mode":"until-released"}});
+    for id in ["one", "two"] {
+        rig.start(id, &job, &two);
+    }
+    let until = Instant::now() + Duration::from_secs(20);
+    while ["one", "two"].iter().any(|id| {
+        rig.status(id)["state"] != "running"
+            || !rig.root.join("state/jobs").join(id).join("work").is_dir()
+    }) {
+        assert!(Instant::now() < until, "{}", rig.status("two"));
+        thread::sleep(Duration::from_millis(50));
+    }
+    fs::write(rig.root.join("release"), "").unwrap();
+    for id in ["one", "two"] {
+        assert_eq!(rig.finish(id)["state"], "succeeded");
+    }
+}
+
+#[test]
+fn free_ram_applies_to_editor_jobs() {
+    let rig = Rig::new(|_, config| config["weight_editor_host"] = json!("b"));
+    let source = rig.src.join("model.safetensors");
+    fs::write(&source, b"x").unwrap();
+    rig.start(
+        "ram",
+        &inspect(&source, "safetensors"),
+        &settings(
+            Overrides {
+                min_free_ram_bytes: Some(16 << 40),
+                ..Overrides::default()
+            },
+            None,
+        ),
+    );
+    let done = rig.finish("ram");
+    assert!(
+        done["error"].as_str().unwrap().contains("free RAM"),
+        "{done}"
+    );
+}
+
+#[test]
+fn a_chosen_tool_runs_by_its_canonical_path_and_is_checked_again_at_start() {
+    let rig = Rig::new(|_, _| {});
+    let target = rig.root.join("helper-1");
+    script(&target, "#!/bin/sh\ntrue\n");
+    let link = rig.root.join("helper");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let chosen = lane_settings(Lane::Worker, json!({"tools":{"weight_edit":{"path":link}}}));
+    let job = |mode: &str| json!({"kind":"convert","inputs":[],"options":{"mode":mode}});
+    rig.start("first", &job("until-released"), &chosen);
+    rig.start("waiting", &job("env"), &chosen);
+    let until = Instant::now() + Duration::from_secs(20);
+    while rig.status("waiting")["progress"] != "waiting for a conversion slot" {
+        assert!(Instant::now() < until, "{}", rig.status("waiting"));
+        thread::sleep(Duration::from_millis(50));
+    }
+    // The tool changes while the second job waits.
+    script(&target, "#!/bin/sh\nfalse\n");
+    fs::write(rig.root.join("release"), "").unwrap();
+    let done = rig.finish("first");
+    assert_eq!(
+        done["result"]["env"]["BREWERY_WEIGHT_EDIT"],
+        json!(target),
+        "{done}"
+    );
+    let done = rig.finish("waiting");
+    assert_eq!(done["error_code"], "setting_unavailable", "{done}");
+    assert!(
+        done["error"]
+            .as_str()
+            .unwrap()
+            .contains("tools.weight_edit"),
+        "{done}"
+    );
+}
+
+#[test]
+fn a_probe_never_runs_a_wrapper_and_shows_no_gpu_to_a_version_probe() {
+    let rig = Rig::new(|root, config| {
+        let marker = root.join("wrapper-ran");
+        let wrapper = root.join("queue");
+        script(
+            &wrapper,
+            &format!("#!/bin/sh\ntouch {}\n", marker.display()),
+        );
+        for name in ["admission", "exl3_gpu_queue", "hf_gguf_build_queue"] {
+            config[name] = json!(wrapper);
+        }
+        config["engine_env"]["BREWERY_CONVERTER_ADMISSION"] = json!(wrapper);
+    });
+    let helper = rig.root.join("helper");
+    script(
+        &helper,
+        "#!/bin/sh\necho \"cuda=${CUDA_VISIBLE_DEVICES-unset} hip=${HIP_VISIBLE_DEVICES-unset}\"\n",
+    );
+    let effective = rig.probe(Overrides {
+        tools: tool(&helper),
+        ..Overrides::default()
+    });
+    assert!(!rig.root.join("wrapper-ran").exists());
+    for name in [
+        "admission",
+        "exl3_gpu_queue",
+        "hf_gguf_build_queue",
+        "converter_admission",
+    ] {
+        let state = &effective["tools"][name];
+        assert_eq!(state["ok"], true, "{name} {state}");
+        assert!(
+            state["sha256"].is_string() && state.get("version").is_none(),
+            "{name}"
+        );
+    }
+    assert_eq!(effective["tools"]["weight_edit"]["version"], "cuda= hip=");
 }
 
 #[test]
