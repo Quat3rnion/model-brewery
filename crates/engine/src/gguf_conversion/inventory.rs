@@ -417,15 +417,14 @@ impl Model {
     }
 
     pub(super) fn summary(&self, types: &Types, target: Namespace) -> Value {
-        json!(
-            self.tensors
-                .iter()
-                .map(|(name, t)| json!({
-                    "name":name,"shape":t.shape,"current_type":self.namespace.spec(t.ty).unwrap().1,
-                    "planned_type":types.get(name).and_then(|id|target.spec(*id).ok()).map(|s|s.1)
-                }))
-                .collect::<Vec<_>>()
-        )
+        json!(self
+            .tensors
+            .iter()
+            .map(|(name, t)| json!({
+                "name":name,"shape":t.shape,"current_type":self.namespace.spec(t.ty).unwrap().1,
+                "planned_type":types.get(name).and_then(|id|target.spec(*id).ok()).map(|s|s.1)
+            }))
+            .collect::<Vec<_>>())
     }
 
     pub(super) fn parse_plan(
@@ -537,8 +536,8 @@ mod tests {
 
     #[test]
     fn a_merged_file_with_split_count_zero_opens() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/hf-publish/merged.gguf");
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hf-publish/merged.gguf");
         Model::open(&path, Namespace::Stock).unwrap();
         let part = path.with_file_name("tiny-00002-of-00002.gguf");
         let error = Model::open(&part, Namespace::Stock).err().unwrap();

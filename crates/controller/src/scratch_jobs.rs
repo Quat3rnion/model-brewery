@@ -56,7 +56,9 @@ pub(super) fn submit_convert(
         ));
     }
     if row.is_indexed_hf() {
-        return Err(conflict("indexed HF scratch does not support GGUF conversion"));
+        return Err(conflict(
+            "indexed HF scratch does not support GGUF conversion",
+        ));
     }
     if row.state != RevisionState::Scratch || row.sha256 != request.sha256 {
         return Err(conflict(
@@ -218,7 +220,11 @@ impl Verified {
     }
 }
 
-fn verify_file(path: &FsPath, sha: &str, bytes: u64) -> std::result::Result<Verified, crate::Error> {
+fn verify_file(
+    path: &FsPath,
+    sha: &str,
+    bytes: u64,
+) -> std::result::Result<Verified, crate::Error> {
     use std::io::Read as _;
     let identity = Verified::stat(path, sha)?;
     let mut file = open_regular(path)?;
@@ -240,7 +246,11 @@ pub(super) fn verify_output(
     let (staged, destination) = {
         let store = store.lock().map_err(|_| "store lock")?;
         let envelope = store.envelope(&job.id)?;
-        let id = &envelope.inputs.first().ok_or("missing conversion input")?.id;
+        let id = &envelope
+            .inputs
+            .first()
+            .ok_or("missing conversion input")?
+            .id;
         (
             output_path(&store, job),
             store.scratch_root().join(id).join(GGUF),

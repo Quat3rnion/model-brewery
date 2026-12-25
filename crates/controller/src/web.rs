@@ -654,7 +654,10 @@ async fn worker_hf_token(
                 ));
             }
             app.hf_tokens.reserve(&worker, &store).ok_or_else(|| {
-                ApiError(StatusCode::CONFLICT, "worker token mutation in progress".into())
+                ApiError(
+                    StatusCode::CONFLICT,
+                    "worker token mutation in progress".into(),
+                )
             })?
         };
         hf_shared_slot(&app, &host).await?;
@@ -675,7 +678,9 @@ async fn worker_hf_token(
                 "Hugging Face token storage unavailable or worker busy".into(),
             )
         })
-    }).await.map_err(ApiError::storage)??;
+    })
+    .await
+    .map_err(ApiError::storage)??;
     Ok(Json(json!(hf_tokens::Status { id, configured })))
 }
 
@@ -779,8 +784,7 @@ async fn events(
             )
         })?;
     let changes = feed::bounded(feed::subscribe(app, permit, after), 2 * feed::HEARTBEAT);
-    Ok(Sse::new(changes)
-        .keep_alive(KeepAlive::new().interval(feed::HEARTBEAT).text("heartbeat")))
+    Ok(Sse::new(changes).keep_alive(KeepAlive::new().interval(feed::HEARTBEAT).text("heartbeat")))
 }
 
 async fn add_model(
@@ -790,51 +794,51 @@ async fn add_model(
 ) -> Result<Response> {
     let (request, submission) = read_submission(&headers, "models", payload)?;
     crate::blocking(|| {
-    let mut store = app.store.lock().map_err(ApiError::storage)?;
-    if let Some(response) = replay(&store, submission.as_ref())? {
-        return Ok(response);
-    }
-    let model = request.validate().map_err(ApiError::bad)?;
-    let path = std::path::Path::new(&model.path);
-    if brewery_worker::hgn_edit::private_path(path)
-        || brewery_worker::weight_source::scratch::indexed::private_path(path)
-    {
-        return Err(ApiError::bad(
-            "private scratch job output cannot enter the Library",
-        ));
-    }
-    if store.is_scratch_path(path) {
-        return Err(ApiError::bad("scratch files require operator approval"));
-    }
-    if app.agent.protected_path(path) {
-        return Err(ApiError::bad(
-            "private credential storage cannot enter the Library",
-        ));
-    }
-    if app.local_edit.private_heretic_path(path)
-        || store
-            .is_private_editor_path(path)
+        let mut store = app.store.lock().map_err(ApiError::storage)?;
+        if let Some(response) = replay(&store, submission.as_ref())? {
+            return Ok(response);
+        }
+        let model = request.validate().map_err(ApiError::bad)?;
+        let path = std::path::Path::new(&model.path);
+        if brewery_worker::hgn_edit::private_path(path)
+            || brewery_worker::weight_source::scratch::indexed::private_path(path)
+        {
+            return Err(ApiError::bad(
+                "private scratch job output cannot enter the Library",
+            ));
+        }
+        if store.is_scratch_path(path) {
+            return Err(ApiError::bad("scratch files require operator approval"));
+        }
+        if app.agent.protected_path(path) {
+            return Err(ApiError::bad(
+                "private credential storage cannot enter the Library",
+            ));
+        }
+        if app.local_edit.private_heretic_path(path)
+            || store
+                .is_private_editor_path(path)
+                .map_err(ApiError::storage)?
+        {
+            return Err(ApiError::bad(
+                "private scratch job output cannot enter the Library",
+            ));
+        }
+        if let Some(reason) = manual_registration_blocker(&model.host, &model.kind) {
+            return Err(ApiError::bad(reason.text));
+        }
+        if !app
+            .effective_hosts()
             .map_err(ApiError::storage)?
-    {
-        return Err(ApiError::bad(
-            "private scratch job output cannot enter the Library",
-        ));
-    }
-    if let Some(reason) = manual_registration_blocker(&model.host, &model.kind) {
-        return Err(ApiError::bad(reason.text));
-    }
-    if !app
-        .effective_hosts()
-        .map_err(ApiError::storage)?
-        .iter()
-        .any(|host| host.id == model.host)
-    {
-        return Err(ApiError::bad("unknown worker host"));
-    }
-    store
-        .add_model(&model, submission.as_ref())
-        .map_err(ApiError::storage)?;
-    Ok((StatusCode::CREATED, Json(model)).into_response())
+            .iter()
+            .any(|host| host.id == model.host)
+        {
+            return Err(ApiError::bad("unknown worker host"));
+        }
+        store
+            .add_model(&model, submission.as_ref())
+            .map_err(ApiError::storage)?;
+        Ok((StatusCode::CREATED, Json(model)).into_response())
     })
 }
 
@@ -858,15 +862,15 @@ async fn add_prompt(
 ) -> Result<Response> {
     let (request, submission) = read_submission(&headers, "prompts", payload)?;
     crate::blocking(|| {
-    let mut store = app.store.lock().map_err(ApiError::storage)?;
-    if let Some(response) = replay(&store, submission.as_ref())? {
-        return Ok(response);
-    }
-    let prompt = request.validate().map_err(ApiError::bad)?;
-    store
-        .add_prompt(&prompt, submission.as_ref())
-        .map_err(ApiError::storage)?;
-    Ok((StatusCode::CREATED, Json(prompt)).into_response())
+        let mut store = app.store.lock().map_err(ApiError::storage)?;
+        if let Some(response) = replay(&store, submission.as_ref())? {
+            return Ok(response);
+        }
+        let prompt = request.validate().map_err(ApiError::bad)?;
+        store
+            .add_prompt(&prompt, submission.as_ref())
+            .map_err(ApiError::storage)?;
+        Ok((StatusCode::CREATED, Json(prompt)).into_response())
     })
 }
 
@@ -962,36 +966,36 @@ pub(crate) async fn add_job(
     // A patch read can wait on a remote worker. Release the transaction and lock.
     let resolved = intervention.resolve(&app, &mut envelope).await;
     crate::blocking(|| {
-    let store = app.store.lock().map_err(ApiError::storage)?;
-    if let Some(response) = replay(&store, submission.as_ref())? {
-        return Ok(response);
-    }
-    let tx = store.submission_transaction().map_err(ApiError::storage)?;
-    if let Some(id) = find_duplicate(&headers, &tx, &fingerprint, submission.as_ref())? {
-        tx.commit().map_err(ApiError::storage)?;
-        return Ok(duplicate_reply(&id, json!({"id": id})));
-    }
-    resolved?;
-    let input = &envelope.inputs[0];
-    if let Some(digest) = envelope.scratch_pins.get(&input.path) {
-        let (_, current) = crate::scratch::jobs::trace_input(&store, &input.id)?;
-        if digest != &current {
-            return Err(ApiError::bad("scratch GGUF changed during admission"));
+        let store = app.store.lock().map_err(ApiError::storage)?;
+        if let Some(response) = replay(&store, submission.as_ref())? {
+            return Ok(response);
         }
-    } else if store.model(&input.id).map_err(ApiError::storage)?.is_none() {
-        return Err(ApiError::bad("unknown model ID"));
-    }
-    let hosts = app.effective_hosts().map_err(ApiError::storage)?;
-    enqueue_job(
-        &app,
-        &store,
-        &hosts,
-        tx,
-        &fingerprint,
-        job,
-        envelope,
-        submission.as_ref(),
-    )
+        let tx = store.submission_transaction().map_err(ApiError::storage)?;
+        if let Some(id) = find_duplicate(&headers, &tx, &fingerprint, submission.as_ref())? {
+            tx.commit().map_err(ApiError::storage)?;
+            return Ok(duplicate_reply(&id, json!({"id": id})));
+        }
+        resolved?;
+        let input = &envelope.inputs[0];
+        if let Some(digest) = envelope.scratch_pins.get(&input.path) {
+            let (_, current) = crate::scratch::jobs::trace_input(&store, &input.id)?;
+            if digest != &current {
+                return Err(ApiError::bad("scratch GGUF changed during admission"));
+            }
+        } else if store.model(&input.id).map_err(ApiError::storage)?.is_none() {
+            return Err(ApiError::bad("unknown model ID"));
+        }
+        let hosts = app.effective_hosts().map_err(ApiError::storage)?;
+        enqueue_job(
+            &app,
+            &store,
+            &hosts,
+            tx,
+            &fingerprint,
+            job,
+            envelope,
+            submission.as_ref(),
+        )
     })
 }
 
@@ -1002,7 +1006,10 @@ fn prepare_job(
     request: NewJob,
 ) -> Result<(Job, Envelope)> {
     if request.kind == brewery_worker::hf_download::PUBLISH {
-        return Err(ApiError(StatusCode::FORBIDDEN, "use the operator-only Hugging Face publish route".into()));
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "use the operator-only Hugging Face publish route".into(),
+        ));
     }
     if request.input_ids.len() > 32 || !KINDS.contains(&request.kind.as_str()) {
         return Err(ApiError::bad("unknown job kind or too many inputs"));
@@ -1010,7 +1017,9 @@ fn prepare_job(
     if brewery_worker::strata::job(&request.kind)
         && request.host.as_deref().is_none_or(|host| host == "auto")
     {
-        return Err(ApiError::bad("STRATA jobs require an explicit source worker"));
+        return Err(ApiError::bad(
+            "STRATA jobs require an explicit source worker",
+        ));
     }
     let mut scratch_pins = BTreeMap::new();
     let mut direction_editor = None;
@@ -1028,16 +1037,25 @@ fn prepare_job(
                 model
             } else if request.kind == brewery_worker::behavior_direction::JOB
                 && request.input_ids.len() == 1
-                && store.scratch(id).map_err(ApiError::storage)?.is_some_and(|s| s.is_indexed_hf())
+                && store
+                    .scratch(id)
+                    .map_err(ApiError::storage)?
+                    .is_some_and(|s| s.is_indexed_hf())
             {
-                let pin = request.options.get("model_sha256").and_then(Value::as_str)
+                let pin = request
+                    .options
+                    .get("model_sha256")
+                    .and_then(Value::as_str)
                     .ok_or_else(|| ApiError::bad("expected the indexed HF tree SHA-256"))?;
                 let (model, _, editor) = crate::scratch::indexed::direction_source(store, id, pin)?;
                 direction_editor = editor;
                 scratch_pins.insert(model.path.clone(), pin.to_owned());
                 model
             } else if offline && request.input_ids.len() == 1 {
-                let pin = request.options.get("model_sha256").and_then(Value::as_str)
+                let pin = request
+                    .options
+                    .get("model_sha256")
+                    .and_then(Value::as_str)
                     .ok_or_else(|| ApiError::bad("expected an indexed scratch SHA-256"))?;
                 let (model, editor) = crate::scratch::indexed::gguf_source(store, id, pin)?;
                 scratch_pins.insert(model.path.clone(), pin.to_owned());
@@ -1176,7 +1194,8 @@ fn prepare_job(
                 .ok_or_else(|| {
                     ApiError::bad("offline inference needs a GGUF or indexed HF input")
                 })?
-        } else if matches!(inputs.as_slice(), [i] if brewery_worker::qwen4_direction::job(&request.kind, &i.kind)) {
+        } else if matches!(inputs.as_slice(), [i] if brewery_worker::qwen4_direction::job(&request.kind, &i.kind))
+        {
             brewery_worker::qwen4_direction::CAPABILITY
         } else {
             &request.kind
@@ -1185,7 +1204,9 @@ fn prepare_job(
             let message = if offline || SIMPLE_WORKFLOWS.contains(&request.kind.as_str()) {
                 entry.capability_reason(capability).text
             } else {
-                entry.reasons.get(capability).cloned().unwrap_or_else(|| "configure a pinned Qwen4 CPU runtime on the source worker".into())
+                entry.reasons.get(capability).cloned().unwrap_or_else(|| {
+                    "configure a pinned Qwen4 CPU runtime on the source worker".into()
+                })
             };
             return Err(ApiError(StatusCode::CONFLICT, message));
         }
@@ -1597,51 +1618,51 @@ async fn add_conversion(
 ) -> Result<Response> {
     let (request, submission) = read_submission(&headers, "conversions", payload)?;
     crate::blocking(|| {
-    let store = app.store.lock().map_err(ApiError::storage)?;
-    if let Some(submission) = &submission {
-        match store.replay(submission).map_err(ApiError::storage)? {
-            Replay::New => {}
-            Replay::Matched(id) => {
-                let row = store
-                    .conversion(&id)
-                    .map_err(ApiError::storage)?
-                    .ok_or_else(|| ApiError::storage("idempotent conversion is missing"))?;
-                return Ok(Json(row).into_response());
-            }
-            Replay::Conflict => {
-                return Err(ApiError(
-                    StatusCode::CONFLICT,
-                    "Idempotency-Key already used for a different request".into(),
-                ));
+        let store = app.store.lock().map_err(ApiError::storage)?;
+        if let Some(submission) = &submission {
+            match store.replay(submission).map_err(ApiError::storage)? {
+                Replay::New => {}
+                Replay::Matched(id) => {
+                    let row = store
+                        .conversion(&id)
+                        .map_err(ApiError::storage)?
+                        .ok_or_else(|| ApiError::storage("idempotent conversion is missing"))?;
+                    return Ok(Json(row).into_response());
+                }
+                Replay::Conflict => {
+                    return Err(ApiError(
+                        StatusCode::CONFLICT,
+                        "Idempotency-Key already used for a different request".into(),
+                    ));
+                }
             }
         }
-    }
-    let fingerprint =
-        content_fingerprint(&store, "conversions", &request, None, &request.input_ids)?;
-    let tx = store.submission_transaction().map_err(ApiError::storage)?;
-    if let Some(id) = find_duplicate(&headers, &tx, &fingerprint, submission.as_ref())? {
-        let row = store
-            .conversion(&id)
-            .map_err(ApiError::storage)?
-            .ok_or_else(|| ApiError::storage("duplicate conversion is missing"))?;
+        let fingerprint =
+            content_fingerprint(&store, "conversions", &request, None, &request.input_ids)?;
+        let tx = store.submission_transaction().map_err(ApiError::storage)?;
+        if let Some(id) = find_duplicate(&headers, &tx, &fingerprint, submission.as_ref())? {
+            let row = store
+                .conversion(&id)
+                .map_err(ApiError::storage)?
+                .ok_or_else(|| ApiError::storage("duplicate conversion is missing"))?;
+            tx.commit().map_err(ApiError::storage)?;
+            return Ok(duplicate_reply(
+                &id,
+                serde_json::to_value(row).map_err(ApiError::storage)?,
+            ));
+        }
+        let active = store
+            .by_state(crate::domain::State::Running)
+            .map_err(ApiError::storage)?;
+        let (row, job, envelope) = admit_conversion(&app, &store, request, &active)?
+            .map_err(|reason| ApiError(StatusCode::CONFLICT, reason.text))?;
+        Store::create_conversion(&tx, &row, &job, &envelope, submission.as_ref())
+            .map_err(ApiError::storage)?;
+        fingerprint
+            .record(&tx, &row.id)
+            .map_err(ApiError::storage)?;
         tx.commit().map_err(ApiError::storage)?;
-        return Ok(duplicate_reply(
-            &id,
-            serde_json::to_value(row).map_err(ApiError::storage)?,
-        ));
-    }
-    let active = store
-        .by_state(crate::domain::State::Running)
-        .map_err(ApiError::storage)?;
-    let (row, job, envelope) = admit_conversion(&app, &store, request, &active)?
-        .map_err(|reason| ApiError(StatusCode::CONFLICT, reason.text))?;
-    Store::create_conversion(&tx, &row, &job, &envelope, submission.as_ref())
-        .map_err(ApiError::storage)?;
-    fingerprint
-        .record(&tx, &row.id)
-        .map_err(ApiError::storage)?;
-    tx.commit().map_err(ApiError::storage)?;
-    Ok((StatusCode::CREATED, Json(row)).into_response())
+        Ok((StatusCode::CREATED, Json(row)).into_response())
     })
 }
 
@@ -1896,28 +1917,28 @@ async fn get_conversion(
     caller: Option<Extension<crate::findings::Caller>>,
 ) -> Result<Json<Value>> {
     crate::blocking(|| {
-    let store = app.store.read();
-    let _snapshot = store.snapshot().map_err(ApiError::storage)?;
-    let row = store
-        .conversion(&id)
-        .map_err(ApiError::storage)?
-        .ok_or_else(|| ApiError::not_found("conversion"))?;
-    let mut data = serde_json::to_value(&row).map_err(ApiError::storage)?;
-    if caller.is_some() {
-        let mut stages = serde_json::Map::new();
-        // At most four primary-key reads. Do not read job receipts or events.
-        for (stage, id) in &row.job_ids {
-            if let Some(job) = store.job(id).map_err(ApiError::storage)? {
-                let mut progress = json!({"state":job.state, "progress":job.progress});
-                if let Some(detail) = job.progress_detail {
-                    progress["progress_detail"] = json!(detail);
+        let store = app.store.read();
+        let _snapshot = store.snapshot().map_err(ApiError::storage)?;
+        let row = store
+            .conversion(&id)
+            .map_err(ApiError::storage)?
+            .ok_or_else(|| ApiError::not_found("conversion"))?;
+        let mut data = serde_json::to_value(&row).map_err(ApiError::storage)?;
+        if caller.is_some() {
+            let mut stages = serde_json::Map::new();
+            // At most four primary-key reads. Do not read job receipts or events.
+            for (stage, id) in &row.job_ids {
+                if let Some(job) = store.job(id).map_err(ApiError::storage)? {
+                    let mut progress = json!({"state":job.state, "progress":job.progress});
+                    if let Some(detail) = job.progress_detail {
+                        progress["progress_detail"] = json!(detail);
+                    }
+                    stages.insert(stage.clone(), progress);
                 }
-                stages.insert(stage.clone(), progress);
             }
+            data["stage_progress"] = Value::Object(stages);
         }
-        data["stage_progress"] = Value::Object(stages);
-    }
-    Ok(Json(data))
+        Ok(Json(data))
     })
 }
 
@@ -1937,9 +1958,9 @@ async fn cancel(State(app): State<Shared>, Path(id): Path<String>) -> Result<imp
         app.local_edit.forget_job(store, &id, false);
         Ok::<_, crate::Error>(job)
     })
-        .map_err(ApiError::storage)?
-        .map(Json)
-        .ok_or_else(|| ApiError::not_found("job"))
+    .map_err(ApiError::storage)?
+    .map(Json)
+    .ok_or_else(|| ApiError::not_found("job"))
 }
 
 pub(crate) fn read<T>(payload: std::result::Result<Json<T>, JsonRejection>) -> Result<T> {

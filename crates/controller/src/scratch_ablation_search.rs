@@ -111,8 +111,13 @@ pub(super) async fn submit(
     req.behavior_direction
         .validate()
         .map_err(|e| ApiError::bad(e.to_string()))?;
-    check_contrast_fields(req.registered.as_ref(), req.marker.as_deref(), req.marker_tokens.as_ref())
-        .map_err(|e| e.to_string()).map_err(ApiError::bad)?;
+    check_contrast_fields(
+        req.registered.as_ref(),
+        req.marker.as_deref(),
+        req.marker_tokens.as_ref(),
+    )
+    .map_err(|e| e.to_string())
+    .map_err(ApiError::bad)?;
     if let Some(thresholds) = &req.thresholds {
         thresholds.validate(Some(&req.behavior_direction))?;
     }
@@ -201,32 +206,61 @@ fn submit_qwen4(app: &App, id: String, headers: HeaderMap, req: Qwen4Request) ->
         return Ok(response);
     }
     let (model, root, editor) = super::indexed::direction_source(&store, &id, &req.sha256)?;
-    let artifact = crate::directions::artifact(&store, &req.direction_id, directions::VERSION, Some(req.source_layer))?;
+    let artifact = crate::directions::artifact(
+        &store,
+        &req.direction_id,
+        directions::VERSION,
+        Some(req.source_layer),
+    )?;
     if artifact["runtime"] != qwen::RUNTIME
         || artifact["model_sha256"] != req.sha256
         || (artifact["model_id"] != id && artifact["model_id"] != root)
     {
-        return Err(ApiError::bad("fit the direction on the exact indexed Qwen4 source"));
+        return Err(ApiError::bad(
+            "fit the direction on the exact indexed Qwen4 source",
+        ));
     }
-    let registered = serde_json::from_value(artifact["registered"].clone()).map_err(ApiError::storage)?;
-    let fit: directions::Fit = serde_json::from_value(artifact["fit"].clone()).map_err(ApiError::storage)?;
-    let vector = fit.layers.into_iter().next().and_then(|l| l.unit_vector)
+    let registered =
+        serde_json::from_value(artifact["registered"].clone()).map_err(ApiError::storage)?;
+    let fit: directions::Fit =
+        serde_json::from_value(artifact["fit"].clone()).map_err(ApiError::storage)?;
+    let vector = fit
+        .layers
+        .into_iter()
+        .next()
+        .and_then(|l| l.unit_vector)
         .ok_or_else(|| ApiError::bad("the source layer has no nonzero direction"))?;
     let options = json!(qwen::Screen {
-        model_sha256: req.sha256.clone(), direction_id: req.direction_id.clone(),
-        source_layer: req.source_layer, marker_token: req.marker_token, held_out_pairs: fit.held_out_pairs,
-        registered, vector, alphas: req.alphas.clone().unwrap_or_else(|| vec![1.0, 2.0]),
-        include_embeddings: req.include_embeddings, embedding_mode: req.embedding_mode,
+        model_sha256: req.sha256.clone(),
+        direction_id: req.direction_id.clone(),
+        source_layer: req.source_layer,
+        marker_token: req.marker_token,
+        held_out_pairs: fit.held_out_pairs,
+        registered,
+        vector,
+        alphas: req.alphas.clone().unwrap_or_else(|| vec![1.0, 2.0]),
+        include_embeddings: req.include_embeddings,
+        embedding_mode: req.embedding_mode,
     });
     qwen::Screen::parse(&options).map_err(|e| ApiError::bad(e.to_string()))?;
     let (mut job, mut envelope) = jobs::private_job(qwen::SCREEN, vec![model], options);
     job.options = json!(req).as_object().unwrap().clone();
     job.remote_editor = editor;
     if editor.is_some() {
-        envelope.scratch_pins.insert(envelope.inputs[0].path.clone(), req.sha256);
+        envelope
+            .scratch_pins
+            .insert(envelope.inputs[0].path.clone(), req.sha256);
     }
-    if crate::domain::candidates(&job, &envelope, &app.effective_hosts().map_err(ApiError::storage)?).is_empty() {
-        return Err(conflict("enable Qwen4 directions on the pinned source worker"));
+    if crate::domain::candidates(
+        &job,
+        &envelope,
+        &app.effective_hosts().map_err(ApiError::storage)?,
+    )
+    .is_empty()
+    {
+        return Err(conflict(
+            "enable Qwen4 directions on the pinned source worker",
+        ));
     }
     let tx = store.submission_transaction().map_err(ApiError::storage)?;
     Store::enqueue(&tx, &job, &envelope, key.as_ref()).map_err(ApiError::storage)?;
@@ -239,8 +273,13 @@ fn submit_hgn(app: &App, id: String, headers: HeaderMap, req: HgnRequest) -> Res
     if !brewery_worker::is_digest(&req.sha256) {
         return Err(ApiError::bad("invalid HGN checkpoint SHA-256"));
     }
-    check_contrast_fields(req.registered.as_ref(), req.marker.as_deref(), req.marker_tokens.as_ref())
-        .map_err(|e| e.to_string()).map_err(ApiError::bad)?;
+    check_contrast_fields(
+        req.registered.as_ref(),
+        req.marker.as_deref(),
+        req.marker_tokens.as_ref(),
+    )
+    .map_err(|e| e.to_string())
+    .map_err(ApiError::bad)?;
     let store = app.store.lock().map_err(ApiError::storage)?;
     if let Some(response) = replay(&store, key.as_ref())? {
         return Ok(response);
@@ -933,9 +972,8 @@ fn confirmation_pairs(
         Behavior::Slop => "slop",
         _ => "sycophancy",
     };
-    let pairs: Vec<PairedOutcome> = serde_json::from_value(
-        bundle["behavior_direction"]["paired_outcomes"][name].clone(),
-    )?;
+    let pairs: Vec<PairedOutcome> =
+        serde_json::from_value(bundle["behavior_direction"]["paired_outcomes"][name].clone())?;
     anyhow::ensure!(pairs.len() == 32, "A2 report needs 32 paired outcomes");
     Ok(pairs)
 }

@@ -1,14 +1,14 @@
 use crate::{
-    Job, bounded, child_threads,
+    bounded, child_threads,
     gguf_conversion::{
-        Tool,
         inventory::{Model, Namespace},
+        Tool,
     },
     integrity,
     progress::Progress,
-    w0_libraries, write_json,
+    w0_libraries, write_json, Job,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use brewery_worker::{
     is_digest,
     locate_edit::{self, Backend},

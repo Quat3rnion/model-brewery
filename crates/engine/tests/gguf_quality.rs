@@ -1,4 +1,4 @@
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -15,15 +15,13 @@ fn run(root: &Path, kind: &str, options: Value, models: [&Path; 2]) -> Output {
     let tool = root.join("perplexity");
     let src = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../qualification/gguf_measurement_fixture.c");
-    assert!(
-        Command::new("cc")
-            .arg(src)
-            .arg("-o")
-            .arg(&tool)
-            .status()
-            .unwrap()
-            .success()
-    );
+    assert!(Command::new("cc")
+        .arg(src)
+        .arg("-o")
+        .arg(&tool)
+        .status()
+        .unwrap()
+        .success());
     let deps = Command::new("ldd").arg(&tool).output().unwrap();
     let deps = String::from_utf8(deps.stdout).unwrap();
     let libraries = deps

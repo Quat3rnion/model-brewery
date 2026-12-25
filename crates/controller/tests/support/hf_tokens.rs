@@ -168,8 +168,11 @@ fn add_local_peer(app: &Fixture, config: PathBuf) {
 fn settings_allow_a_nonconflicting_symlinked_peer_config() {
     let (mut app, token_file) = fixture();
     let config = app.path("peer.json");
-    fs::write(&config, json!({"root":app.path("peer"),"engine":"/bin/false"}).to_string())
-        .unwrap();
+    fs::write(
+        &config,
+        json!({"root":app.path("peer"),"engine":"/bin/false"}).to_string(),
+    )
+    .unwrap();
     let alias = app.path("peer-link.json");
     std::os::unix::fs::symlink(config, &alias).unwrap();
     add_local_peer(&app, alias);
@@ -187,11 +190,21 @@ fn settings_refuse_a_missing_or_fifo_peer_config_without_blocking() {
     add_local_peer(&app, alias);
     app.launch();
     app.json("PUT", ALPHA, Some(json!({"token":TOKEN})), 409);
-    assert!(Command::new("mkfifo").arg(&config).status().unwrap().success());
+    assert!(
+        Command::new("mkfifo")
+            .arg(&config)
+            .status()
+            .unwrap()
+            .success()
+    );
     let mut request = app.open_request("PUT", ALPHA, Some(json!({"token":TOKEN})), "");
-    request.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    request
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
     let mut response = String::new();
-    request.read_to_string(&mut response).expect("Settings blocked opening a peer FIFO");
+    request
+        .read_to_string(&mut response)
+        .expect("Settings blocked opening a peer FIFO");
     assert!(response.starts_with("HTTP/1.0 409"), "{response}");
     app.json("GET", "/api/state", None, 200);
     assert!(!token_file.exists());
@@ -219,10 +232,16 @@ fn settings_protect_the_served_root_after_a_release_symlink_switch() {
     settings["hosts"]["alpha"]["hf_token_file"] = json!(token);
     fs::write(dispatch, settings.to_string()).unwrap();
     app.launch();
-    assert_eq!(app.request("GET", "/", None, ""), (200, "brewery static asset".into()));
+    assert_eq!(
+        app.request("GET", "/", None, ""),
+        (200, "brewery static asset".into())
+    );
     fs::remove_file(app.path("dist")).unwrap();
     std::os::unix::fs::symlink(&next, app.path("dist")).unwrap();
-    assert_eq!(app.request("GET", "/", None, ""), (200, "brewery static asset".into()));
+    assert_eq!(
+        app.request("GET", "/", None, ""),
+        (200, "brewery static asset".into())
+    );
     app.json("PUT", ALPHA, Some(json!({"token":TOKEN})), 409);
     assert!(!token.exists());
 }
@@ -242,7 +261,9 @@ fn peer_publish_slot(symlink: bool) {
         let alias = app.path("publish-link.json");
         std::os::unix::fs::symlink(config, &alias).unwrap();
         alias
-    } else { config };
+    } else {
+        config
+    };
     add_local_peer(&app, config);
     fs::write(&token_file, TOKEN).unwrap();
     fs::set_permissions(&token_file, fs::Permissions::from_mode(0o600)).unwrap();
@@ -259,7 +280,9 @@ fn peer_publish_slot(symlink: bool) {
 #[test]
 #[ignore = "requires matching real worker and dispatcher binaries"]
 fn static_token_aliases_are_not_served_and_do_not_block_removal() {
-    let bins = std::path::Path::new(env!("CARGO_BIN_EXE_brewery")).parent().unwrap();
+    let bins = std::path::Path::new(env!("CARGO_BIN_EXE_brewery"))
+        .parent()
+        .unwrap();
     let mut app = Fixture::new();
     let slot = app.path("private");
     fs::create_dir(&slot).unwrap();
@@ -270,27 +293,61 @@ fn static_token_aliases_are_not_served_and_do_not_block_removal() {
     let config = app.path("worker.json");
     let operator = app.path("operator.json");
     let key = "b".repeat(64);
-    fs::write(&operator, json!({"operator":"fixture","token":key}).to_string()).unwrap();
+    fs::write(
+        &operator,
+        json!({"operator":"fixture","token":key}).to_string(),
+    )
+    .unwrap();
     fs::set_permissions(&operator, fs::Permissions::from_mode(0o600)).unwrap();
-    fs::write(&config, json!({"root":app.path("worker"),"engine":"/bin/false",
-        "hf_publish":{"python":"/bin/false","token_file":token,"max_bytes":1024}}).to_string()).unwrap();
-    fs::write(app.path("dispatch.json"), json!({"hosts":{"alpha":{"local":true,
+    fs::write(
+        &config,
+        json!({"root":app.path("worker"),"engine":"/bin/false",
+        "hf_publish":{"python":"/bin/false","token_file":token,"max_bytes":1024}})
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        app.path("dispatch.json"),
+        json!({"hosts":{"alpha":{"local":true,
         "worker":bins.join("brewery-worker"),"config":config,
-        "hf_token_settings":true,"capabilities":{"publish_hf":true}}}}).to_string()).unwrap();
+        "hf_token_settings":true,"capabilities":{"publish_hf":true}}}})
+        .to_string(),
+    )
+    .unwrap();
     fs::rename(app.path("dist"), app.path("release-dist")).unwrap();
     std::os::unix::fs::symlink(app.path("release-dist"), app.path("dist")).unwrap();
     fs::write(app.path("dist/asset.css"), "body {}").unwrap();
-    app.launch_with(&[("BREWERY_HF_OPERATOR_FILE", operator), ("BREWERY_DISPATCH", bins.join("brewery-dispatch"))]);
-    assert_eq!(app.request("GET", "/", None, ""), (200, "brewery static asset".into()));
-    assert_eq!(app.request("GET", "/asset.css", None, ""), (200, "body {}".into()));
-    assert_eq!(app.request("HEAD", "/asset.css", None, ""), (200, String::new()));
-    assert_eq!(app.request("GET", "/asset.css", None, "Range: bytes=0-3\r\n"), (206, "body".into()));
+    app.launch_with(&[
+        ("BREWERY_HF_OPERATOR_FILE", operator),
+        ("BREWERY_DISPATCH", bins.join("brewery-dispatch")),
+    ]);
+    assert_eq!(
+        app.request("GET", "/", None, ""),
+        (200, "brewery static asset".into())
+    );
+    assert_eq!(
+        app.request("GET", "/asset.css", None, ""),
+        (200, "body {}".into())
+    );
+    assert_eq!(
+        app.request("HEAD", "/asset.css", None, ""),
+        (200, String::new())
+    );
+    assert_eq!(
+        app.request("GET", "/asset.css", None, "Range: bytes=0-3\r\n"),
+        (206, "body".into())
+    );
     std::os::unix::fs::symlink(&slot, app.path("dist/alias")).unwrap();
     fs::remove_file(app.path("dist/index.html")).unwrap();
     std::os::unix::fs::symlink(&token, app.path("dist/index.html")).unwrap();
     let alias = app.request("GET", "/alias/token", None, "");
     let index = app.request("GET", "/", None, "");
-    let (removed, reply) = app.request("DELETE", ALPHA, Some(json!({})), &format!("Authorization: Bearer {key}\r\n"));
+    let (removed, reply) = app.request(
+        "DELETE",
+        ALPHA,
+        Some(json!({})),
+        &format!("Authorization: Bearer {key}\r\n"),
+    );
     assert_eq!((alias.0, index.0, removed), (404, 404, 200), "{reply}");
     assert!(!alias.1.contains(TOKEN) && !index.1.contains(TOKEN));
     assert!(!token.exists());
@@ -441,7 +498,10 @@ enum Removal {
 fn indexed_token_removal(removal: Removal) {
     use sha2::{Digest, Sha256};
     let concurrent = removal != Removal::Done;
-    let timeout = matches!(removal, Removal::Upload | Removal::Staging | Removal::Replaced);
+    let timeout = matches!(
+        removal,
+        Removal::Upload | Removal::Staging | Removal::Replaced
+    );
     let bins = std::path::Path::new(env!("CARGO_BIN_EXE_brewery"))
         .parent()
         .unwrap();
@@ -571,12 +631,24 @@ fn indexed_token_removal(removal: Removal) {
             }}
         }).to_string()).unwrap();
         let db = rusqlite::Connection::open(app.path("state/controller.db")).unwrap();
-        db.execute("INSERT INTO jobs(id,state,body,envelope,result) VALUES (?1,'succeeded',?2,'{}',?3)",
-            (producer, json!({"kind":"convert","cancel_requested":false}).to_string(),
-            json!({"artifact":artifact}).to_string())).unwrap();
-        db.execute("INSERT INTO jobs(id,state,body,envelope) VALUES (?1,'succeeded',?2,?3)",
-            (verify, json!({"kind":"verify","cancel_requested":false}).to_string(),
-            json!({"inputs":[{"id":scratch},{"id":"output"}]}).to_string())).unwrap();
+        db.execute(
+            "INSERT INTO jobs(id,state,body,envelope,result) VALUES (?1,'succeeded',?2,'{}',?3)",
+            (
+                producer,
+                json!({"kind":"convert","cancel_requested":false}).to_string(),
+                json!({"artifact":artifact}).to_string(),
+            ),
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO jobs(id,state,body,envelope) VALUES (?1,'succeeded',?2,?3)",
+            (
+                verify,
+                json!({"kind":"verify","cancel_requested":false}).to_string(),
+                json!({"inputs":[{"id":scratch},{"id":"output"}]}).to_string(),
+            ),
+        )
+        .unwrap();
         db.execute("INSERT INTO conversions(id,state,current_job,body) VALUES (?1,'succeeded',?2,?3)",
             (producer, verify, json!({"id":producer,"host":"alpha","state":"succeeded","stage":"verify",
                 "job_ids":{"convert":producer,"verify":verify},"input_ids":[scratch],"options":{},
@@ -648,8 +720,20 @@ sys.exit(subprocess.run([{worker:?}, 'rpc'], input=raw).returncode)
     }
     if removal == Removal::Staging {
         for (suffix, bytes) in [
-            ("00001", include_bytes!("../../../engine/tests/fixtures/hf-publish/tiny-00001-of-00002.gguf").as_slice()),
-            ("00002", include_bytes!("../../../engine/tests/fixtures/hf-publish/tiny-00002-of-00002.gguf").as_slice()),
+            (
+                "00001",
+                include_bytes!(
+                    "../../../engine/tests/fixtures/hf-publish/tiny-00001-of-00002.gguf"
+                )
+                .as_slice(),
+            ),
+            (
+                "00002",
+                include_bytes!(
+                    "../../../engine/tests/fixtures/hf-publish/tiny-00002-of-00002.gguf"
+                )
+                .as_slice(),
+            ),
         ] {
             fs::write(app.path(&format!("staged-{suffix}")), bytes).unwrap();
         }
@@ -669,12 +753,17 @@ for i in $(seq 1 500); do
 done
 exit 1
 "#
-        .replace("@ROOT@", app.path("").to_str().unwrap().trim_end_matches('/'));
+        .replace(
+            "@ROOT@",
+            app.path("").to_str().unwrap().trim_end_matches('/'),
+        );
         fs::write(&splitter, &script).unwrap();
         fs::set_permissions(&splitter, fs::Permissions::from_mode(0o700)).unwrap();
         config["hf_publish"]["gguf_split"] = json!(splitter);
-        config["hf_publish"]["gguf_split_sha256"] =
-            json!(format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(script.as_bytes())));
+        config["hf_publish"]["gguf_split_sha256"] = json!(format!(
+            "{:x}",
+            <sha2::Sha256 as sha2::Digest>::digest(script.as_bytes())
+        ));
         config["hf_publish"]["fixture_split_bytes"] = json!(128);
         config["hf_publish"]["max_bytes"] = json!(4096);
     }
@@ -691,23 +780,42 @@ exit 1
         let mut request = app.open_request("DELETE", ALPHA, Some(json!({})), &credential);
         wait_for(|| app.path("delete-ready").exists().then_some(()));
         if timeout {
-            request.set_read_timeout(Some(Duration::from_secs(45))).unwrap();
+            request
+                .set_read_timeout(Some(Duration::from_secs(45)))
+                .unwrap();
             let mut response = String::new();
             request.read_to_string(&mut response).unwrap();
             assert!(response.starts_with("HTTP/1.0 503"), "{response}");
             if removal == Removal::Replaced {
-                let (status, reply) = app.request("PUT", ALPHA, Some(json!({"token":REPLACEMENT})), &credential);
+                let (status, reply) = app.request(
+                    "PUT",
+                    ALPHA,
+                    Some(json!({"token":REPLACEMENT})),
+                    &credential,
+                );
                 assert_eq!(status, 200, "{reply}");
                 app.touch("resume-delete");
                 wait_for(|| app.path("delete-finished").exists().then_some(()));
-                assert_eq!(fs::read_to_string(base.join("token")).ok().as_deref(), Some(REPLACEMENT),
-                    "late remote DELETE removed the replacement token");
+                assert_eq!(
+                    fs::read_to_string(base.join("token")).ok().as_deref(),
+                    Some(REPLACEMENT),
+                    "late remote DELETE removed the replacement token"
+                );
                 return;
             }
-            let (code, reply) = app.request("POST", "/api/admin/hf-publish", Some(body), &publish_headers);
+            let (code, reply) = app.request(
+                "POST",
+                "/api/admin/hf-publish",
+                Some(body),
+                &publish_headers,
+            );
             assert_eq!(code, 201, "{reply}");
             let reply: Value = serde_json::from_str(&reply).unwrap();
-            let marker = if removal == Removal::Staging { "staging-ready" } else { "upload-ready" };
+            let marker = if removal == Removal::Staging {
+                "staging-ready"
+            } else {
+                "upload-ready"
+            };
             wait_for(|| {
                 if app.path(marker).exists() {
                     return Some(());
@@ -721,8 +829,13 @@ exit 1
             let token_survived = base.join("token").exists();
             app.touch("resume-staging");
             app.touch("resume-upload");
-            assert!(token_survived, "late remote DELETE removed the token at {marker}");
-            let done = app.await_job(id(&reply), |job| matches!(job["state"].as_str(), Some("succeeded" | "failed")));
+            assert!(
+                token_survived,
+                "late remote DELETE removed the token at {marker}"
+            );
+            let done = app.await_job(id(&reply), |job| {
+                matches!(job["state"].as_str(), Some("succeeded" | "failed"))
+            });
             assert_eq!(done["result"]["verified"], true);
             return;
         }
@@ -1153,7 +1266,11 @@ fn a_token_change_whose_client_left_still_holds_back_release_activation() {
     let mut app = Fixture::new();
     let operator = app.path("operator");
     let key = "b".repeat(64);
-    fs::write(&operator, json!({"operator":"fixture","token":key}).to_string()).unwrap();
+    fs::write(
+        &operator,
+        json!({"operator":"fixture","token":key}).to_string(),
+    )
+    .unwrap();
     fs::set_permissions(&operator, fs::Permissions::from_mode(0o600)).unwrap();
     let dispatcher = app.path("slow-token");
     fs::write(
@@ -1215,7 +1332,11 @@ fn a_token_change_whose_client_left_still_holds_back_release_activation() {
 fn token_workers(app: &mut Fixture, dispatcher: Option<std::path::PathBuf>) -> String {
     let operator = app.path("operator");
     let key = "b".repeat(64);
-    fs::write(&operator, json!({"operator":"fixture","token":key}).to_string()).unwrap();
+    fs::write(
+        &operator,
+        json!({"operator":"fixture","token":key}).to_string(),
+    )
+    .unwrap();
     fs::set_permissions(&operator, fs::Permissions::from_mode(0o600)).unwrap();
     let mut hosts = serde_json::Map::new();
     for id in ["alpha", "beta"] {
@@ -1236,7 +1357,11 @@ fn token_workers(app: &mut Fixture, dispatcher: Option<std::path::PathBuf>) -> S
                 "capabilities":{"publish_hf":true,"inspect":true}}),
         );
     }
-    fs::write(app.path("dispatch.json"), json!({"hosts":hosts}).to_string()).unwrap();
+    fs::write(
+        app.path("dispatch.json"),
+        json!({"hosts":hosts}).to_string(),
+    )
+    .unwrap();
     let mut env = vec![("BREWERY_HF_OPERATOR_FILE", operator)];
     if let Some(dispatcher) = dispatcher {
         env.push(("BREWERY_DISPATCH", dispatcher));
@@ -1249,8 +1374,11 @@ fn token_workers(app: &mut Fixture, dispatcher: Option<std::path::PathBuf>) -> S
 fn token_status_asks_the_workers_at_the_same_time() {
     let mut app = Fixture::new();
     let dispatcher = app.path("slow-status");
-    fs::write(&dispatcher, "#!/bin/sh\n[ \"$1\" = hf-token ] || exit 1\ncat >/dev/null\nsleep 3\necho true\n")
-        .unwrap();
+    fs::write(
+        &dispatcher,
+        "#!/bin/sh\n[ \"$1\" = hf-token ] || exit 1\ncat >/dev/null\nsleep 3\necho true\n",
+    )
+    .unwrap();
     fs::set_permissions(&dispatcher, fs::Permissions::from_mode(0o700)).unwrap();
     let bearer = token_workers(&mut app, Some(dispatcher));
     let begun = std::time::Instant::now();
@@ -1258,7 +1386,11 @@ fn token_status_asks_the_workers_at_the_same_time() {
     assert_eq!(status, 200, "{reply}");
     let reply: Value = serde_json::from_str(&reply).unwrap();
     assert_eq!(reply["hosts"].as_array().unwrap().len(), 2, "{reply}");
-    assert!(begun.elapsed() < std::time::Duration::from_secs(5), "{:?}", begun.elapsed());
+    assert!(
+        begun.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        begun.elapsed()
+    );
 }
 
 #[test]

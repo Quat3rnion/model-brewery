@@ -92,7 +92,10 @@ fn contract_covers_the_controller_operations_and_resolves_local_refs() {
     );
     assert_eq!(schemas["RegisteredContrast"]["required"], json!(["name"]));
     assert_eq!(schemas["RegisteredContrast"]["additionalProperties"], false);
-    assert_eq!(schemas["DirectionV2Export"]["properties"]["version"]["const"], 2);
+    assert_eq!(
+        schemas["DirectionV2Export"]["properties"]["version"]["const"],
+        2
+    );
     let operations = contract["paths"]
         .as_object()
         .unwrap()
@@ -239,9 +242,11 @@ fn served_routes() -> BTreeSet<(String, String)> {
                 // /mcp answers each other method with 405.
                 ("any", &["get", "post"]),
             ] {
-                let used = handlers.match_indices(&format!("{handler}(")).any(|(at, _)| {
-                    !handlers[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_')
-                });
+                let used = handlers
+                    .match_indices(&format!("{handler}("))
+                    .any(|(at, _)| {
+                        !handlers[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_')
+                    });
                 if used {
                     routes.extend(methods.iter().map(|m| (m.to_string(), path.clone())));
                 }
@@ -308,14 +313,22 @@ fn every_live_job_kind_has_one_typed_create_variant() {
         .iter()
         .map(|variant| {
             let schema = resolve(&contract, &variant["$ref"]);
-            let properties = schema.get("properties").or_else(|| {
-                schema["allOf"].as_array()?.iter()
-                    .find_map(|rules| rules.get("properties").filter(|props| props.get("kind").is_some()))
-            }).expect("job variant must declare its kind and options");
+            let properties = schema
+                .get("properties")
+                .or_else(|| {
+                    schema["allOf"].as_array()?.iter().find_map(|rules| {
+                        rules
+                            .get("properties")
+                            .filter(|props| props.get("kind").is_some())
+                    })
+                })
+                .expect("job variant must declare its kind and options");
             let kind = properties["kind"]["const"].as_str().unwrap();
             assert_eq!(mapping[kind], variant["$ref"]);
             let options = &properties["options"];
-            let options = options.get("$ref").map_or(options, |reference| resolve(&contract, reference));
+            let options = options
+                .get("$ref")
+                .map_or(options, |reference| resolve(&contract, reference));
             assert_eq!(options["type"], "object");
             assert!(
                 options["additionalProperties"] == false
@@ -347,7 +360,10 @@ fn every_live_job_kind_has_one_typed_create_variant() {
     // submission is intentionally absent from createJob and MCP.
     let hf_publish = &contract["paths"]["/api/admin/hf-publish"]["post"];
     assert_eq!(hf_publish["security"], json!([{"HfOperatorBearer":[]}]));
-    let publish_schema = resolve(&contract, &hf_publish["requestBody"]["content"]["application/json"]["schema"]["$ref"]);
+    let publish_schema = resolve(
+        &contract,
+        &hf_publish["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+    );
     assert_eq!(publish_schema["additionalProperties"], false);
     assert!(documented.insert("publish_hf"));
     assert_eq!(capabilities, documented);
@@ -475,7 +491,10 @@ fn managed_gguf_layer_recipe_is_discoverable_and_round_trips() {
     let mut required_recipe_options = recipe_options.clone();
     assert_eq!(
         required_recipe_options["properties"]
-            .as_object_mut().unwrap().remove("ppl_max_ratio").unwrap()["$ref"],
+            .as_object_mut()
+            .unwrap()
+            .remove("ppl_max_ratio")
+            .unwrap()["$ref"],
         "#/components/schemas/GgufPplMaxRatio"
     );
     assert_closed_fields(&required_recipe_options, &request["options"]);

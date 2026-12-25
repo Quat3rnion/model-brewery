@@ -548,7 +548,9 @@ async fn discard_files(
                 .scratch_is_published_lineage(&id)
                 .map_err(ApiError::storage)?
             {
-                return Err(conflict("use discard for a revision that was not published"));
+                return Err(conflict(
+                    "use discard for a revision that was not published",
+                ));
             }
             let root = store.scratch_root().to_owned();
             let directory = root
@@ -652,9 +654,7 @@ fn record(store: &Store, id: &str) -> Result<Revision> {
     store
         .scratch(id)
         .map_err(ApiError::storage)?
-        .filter(|row| {
-            row.state != RevisionState::Discarded || row.files_discarded_at_ms.is_some()
-        })
+        .filter(|row| row.state != RevisionState::Discarded || row.files_discarded_at_ms.is_some())
         .ok_or_else(|| ApiError::not_found("scratch revision"))
 }
 
@@ -1065,7 +1065,11 @@ pub(crate) type Prepared = std::result::Result<Work, crate::Error>;
 
 /// Hash and copy large files on the blocking pool without the store lock.
 /// The commit checks every row again. A dropped result removes its files.
-pub(crate) async fn prepare(app: &Arc<App>, job: &crate::domain::Job, result: Value) -> Option<Prepared> {
+pub(crate) async fn prepare(
+    app: &Arc<App>,
+    job: &crate::domain::Job,
+    result: Value,
+) -> Option<Prepared> {
     let locate = job.kind == brewery_worker::locate_edit::JOB;
     let heretic = brewery_worker::heretic::job(&job.kind);
     if !job.scratch_job || !(locate || heretic || job.kind == jobs::CONVERT) {
@@ -1081,13 +1085,19 @@ pub(crate) async fn prepare(app: &Arc<App>, job: &crate::domain::Job, result: Va
         Ok(Some(if locate {
             let (root, plan) = {
                 let store = lock()?;
-                (store.scratch_root().to_owned(), locate::plan(&store, &job, &result)?)
+                (
+                    store.scratch_root().to_owned(),
+                    locate::plan(&store, &job, &result)?,
+                )
             };
             Work::Locate(locate::build(&root, &job.id, &plan)?)
         } else {
             let (root, plan) = {
                 let store = lock()?;
-                (store.scratch_root().to_owned(), heretic::plan(&store, &job, &result)?)
+                (
+                    store.scratch_root().to_owned(),
+                    heretic::plan(&store, &job, &result)?,
+                )
             };
             Work::Heretic(heretic::build(&root, &job.id, &plan, &result)?)
         }))

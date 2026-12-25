@@ -189,7 +189,10 @@ print(json.dumps(dict(schema="brewery.scratch-behavior.v1", qualification="not r
     );
     fs::write(root.join("empty"), b"").unwrap();
     let output = run("no-metrics", digest(&runner), Some(&configured));
-    assert!(!output.status.success(), "an empty metric list is not a report");
+    assert!(
+        !output.status.success(),
+        "an empty metric list is not a report"
+    );
     fs::remove_file(root.join("empty")).unwrap();
     fs::write(root.join("bad"), b"").unwrap();
     let output = run("wrong-report", digest(&runner), Some(&configured));

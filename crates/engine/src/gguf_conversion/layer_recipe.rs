@@ -1,10 +1,10 @@
 use super::{
-    Model, Namespace, Tool, child_threads, converter, integrity, report_artifact, write_json,
+    child_threads, converter, integrity, report_artifact, write_json, Model, Namespace, Tool,
 };
-use crate::{Job, finalise, progress::Progress};
-use anyhow::{Context, Result, ensure};
+use crate::{finalise, progress::Progress, Job};
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, env, path::Path, process::Command};
 

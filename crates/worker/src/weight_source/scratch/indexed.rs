@@ -353,13 +353,19 @@ fn writers<'a>(
     let mut writers = BTreeMap::new();
     if include_embeddings {
         let first = plan.layers().next().context("empty projection plan")?.1;
-        let embedding = model.entries.get(EMBEDDING).context("missing token embedding")?;
+        let embedding = model
+            .entries
+            .get(EMBEDDING)
+            .context("missing token embedding")?;
         ensure!(
-            text.ple_layer_ids.iter().all(|id| (1..=text.num_hidden_layers).contains(id)),
+            text.ple_layer_ids
+                .iter()
+                .all(|id| (1..=text.num_hidden_layers).contains(id)),
             "invalid one-based Qwen4 PLE layer IDs"
         );
         ensure!(
-            !config.tie_word_embeddings && !text.tie_word_embeddings
+            !config.tie_word_embeddings
+                && !text.tie_word_embeddings
                 && embedding.dtype == "BF16"
                 && matches!(embedding.shape.as_slice(), [rows, width] if *rows > 0 && *width == text.hidden_size),
             "expected an untied BF16 token embedding of the model width"
@@ -392,7 +398,10 @@ fn writers<'a>(
             ("mlp.experts.down_proj", true),
         ];
         // Qwen4 stores one-based PLE layer IDs in config.json.
-        if include_embeddings && number < text.num_hidden_layers && text.ple_layer_ids.contains(&(number + 1)) {
+        if include_embeddings
+            && number < text.num_hidden_layers
+            && text.ple_layer_ids.contains(&(number + 1))
+        {
             stems.push(("ple.value_proj", false));
         }
         for (stem, fused) in stems {
@@ -419,7 +428,9 @@ fn writers<'a>(
                 entry.dtype == "BF16"
                     && rows == text.hidden_size
                     && cols > 0
-                    && rows.checked_mul(cols).is_some_and(|n| n <= (MAX_TILE / 2) as u64),
+                    && rows
+                        .checked_mul(cols)
+                        .is_some_and(|n| n <= (MAX_TILE / 2) as u64),
                 "expected a bounded BF16 output matrix for {name}"
             );
             writers.insert(name, layer);
@@ -441,7 +452,8 @@ pub fn build(
         ("scratch", source, INDEXED, Some(&request.parent_sha256)),
         &mut check,
     )?;
-    let writers = plan.as_ref()
+    let writers = plan
+        .as_ref()
         .zip(request.edit.as_ref())
         .map(|(plan, edit)| writers(&mut model, plan, edit.include_embeddings))
         .transpose()?
@@ -574,7 +586,10 @@ pub fn build(
             if let Some(undo) = undo_file.as_mut() {
                 undo.read_exact(&mut tile)?;
             } else if embedding {
-                writers[&info.name].apply_embedding_rows(request.edit.as_ref().unwrap().settings.alpha, &mut tile)?;
+                writers[&info.name].apply_embedding_rows(
+                    request.edit.as_ref().unwrap().settings.alpha,
+                    &mut tile,
+                )?;
             } else {
                 writers[&info.name].apply_matrix(
                     &t.dtype,
@@ -668,7 +683,10 @@ fn keep(
     } else {
         src.rewind()?;
         copy_exact(src, &mut target, entry.bytes, check)?;
-        ensure!(digest(&mut target, check)? == entry.sha256, "HF file changed");
+        ensure!(
+            digest(&mut target, check)? == entry.sha256,
+            "HF file changed"
+        );
         target.sync_all()?;
     }
     Ok(())

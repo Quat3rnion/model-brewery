@@ -238,8 +238,16 @@ pub fn check_source_receipt(job: &Job, result: &Value) -> Result<(), &'static st
         }
         let valid = match report["mode"].as_str() {
             Some("inventory") => {
-                let offset = job.options.get("offset").and_then(Value::as_u64).unwrap_or_default();
-                let limit = job.options.get("limit").and_then(Value::as_u64).unwrap_or_default();
+                let offset = job
+                    .options
+                    .get("offset")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_default();
+                let limit = job
+                    .options
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_default();
                 report["offset"] == offset
                     && report["total"].as_u64().is_some_and(|total| {
                         report["tensors"].as_array().is_some_and(|page| {

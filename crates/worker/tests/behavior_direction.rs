@@ -86,8 +86,10 @@ fn cache_checks_payload_digest_and_job_rejects_unapproved_behaviors() {
     let request = Request::parse(&options).unwrap();
     let dir = tempfile::tempdir().unwrap();
     fs::write(
-        dir.path()
-            .join(format!("{}.json", request.behavior.unwrap().contrast_sha256())),
+        dir.path().join(format!(
+            "{}.json",
+            request.behavior.unwrap().contrast_sha256()
+        )),
         b"not JSON",
     )
     .unwrap();

@@ -174,13 +174,18 @@ fn attaches_the_pinned_snapshot_receipt_to_the_existing_library_entry() {
 #[ignore = "requires matching real dispatcher, worker, and engine binaries"]
 fn re_registering_a_pinned_snapshot_preserves_its_library_identity() {
     let mut app = Fixture::new();
-    let bins = std::path::Path::new(env!("CARGO_BIN_EXE_brewery")).parent().unwrap();
+    let bins = std::path::Path::new(env!("CARGO_BIN_EXE_brewery"))
+        .parent()
+        .unwrap();
     let sources = app.path("sources");
     let snapshot = sources.join("snapshot");
     fs::create_dir_all(&snapshot).unwrap();
     fs::write(snapshot.join("model.safetensors"), b"tiny").unwrap();
     let hub = app.path("registration-hub.py");
-    fs::write(&hub, format!(r#"
+    fs::write(
+        &hub,
+        format!(
+            r#"
 import hashlib,json,pathlib,sys
 from http.server import BaseHTTPRequestHandler,HTTPServer
 class Hub(BaseHTTPRequestHandler):
@@ -198,14 +203,24 @@ class Hub(BaseHTTPRequestHandler):
 with HTTPServer(('127.0.0.1',0),Hub) as server:
     pathlib.Path(sys.argv[1]).write_text(str(server.server_port))
     server.serve_forever()
-"#)).unwrap();
+"#
+        ),
+    )
+    .unwrap();
     struct Hub(Child);
     impl Drop for Hub {
-        fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); }
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
     }
     let port_file = app.path("hub-port");
-    let _hub = Hub(Command::new("/usr/bin/python3").arg(hub).arg(&port_file)
-        .stderr(Stdio::null()).spawn().unwrap());
+    let _hub = Hub(Command::new("/usr/bin/python3")
+        .arg(hub)
+        .arg(&port_file)
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap());
     let port: u16 = wait_for(|| fs::read_to_string(&port_file).ok()?.parse().ok());
     let config = app.path("worker.json");
     fs::write(&config, json!({"root":app.path("worker"),"engine":bins.join("brewery-engine"),
@@ -222,7 +237,10 @@ with HTTPServer(('127.0.0.1',0),Hub) as server:
     assert_eq!(first["state"], "succeeded", "{first}");
     let again = terminal(&app, &app.enqueue(body));
     assert_eq!(again["state"], "succeeded", "{again}");
-    assert_eq!(again["result"]["artifact"]["sha256"], first["result"]["artifact"]["sha256"]);
+    assert_eq!(
+        again["result"]["artifact"]["sha256"],
+        first["result"]["artifact"]["sha256"]
+    );
     assert_eq!(library(&app)[0]["id"], model);
     assert_eq!(library(&app)[0]["job_id"], again["id"]);
 }
@@ -348,7 +366,10 @@ fn gguf_conversion_runtime_verdict_controls_hub_publication() {
     let result = terminal(&app, id(&job));
     assert_eq!(result["state"], "succeeded", "{result}");
     assert!(result["result"]["runtime_check"].is_null());
-    assert_eq!(result["result"]["override_reason"], "Reviewed structural-only fixture");
+    assert_eq!(
+        result["result"]["override_reason"],
+        "Reviewed structural-only fixture"
+    );
 
     app.touch("quality-collapse");
     let failed = convert(&source, Some(2.0));
@@ -430,9 +451,10 @@ fn accepts_only_a_passing_runtime_record_for_the_selected_artifact() {
     );
     assert!(detail["result"]["override_reason"].is_null());
     let db = rusqlite::Connection::open(app.path("state/controller.db")).unwrap();
-    for (submission, approved, scored) in
-        [("unapproved", "rejected", 100), ("too-short", "approved", 99)]
-    {
+    for (submission, approved, scored) in [
+        ("unapproved", "rejected", 100),
+        ("too-short", "approved", 99),
+    ] {
         db.execute(
             "UPDATE jobs SET result=json_set(result,'$.reference_receipt.status',?1,'$.scored_tokens',?2) WHERE id=?3",
             (approved, scored, job_id),
@@ -459,7 +481,11 @@ pub(super) fn seed_hf_scratch(
         "editor":editor,"root_model":parent,"root_sha256":hash,"parent_files":[],"revision_files":[]
     }));
     // The discard reply returns this record, so it must fit the contract.
-    let kind = if indexed.is_some() { "scratch_indexed_hf" } else { "scratch" };
+    let kind = if indexed.is_some() {
+        "scratch_indexed_hf"
+    } else {
+        "scratch"
+    };
     let metrics: Vec<Value> = [
         "counterfact_efficacy",
         "counterfact_target_probability",

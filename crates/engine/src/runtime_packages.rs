@@ -94,7 +94,9 @@ pub(crate) fn stage(venv: &Path, destination: &Path, pin: &str) -> Result<Option
             }
             ensure!(
                 !row[0].is_empty()
-                    && row[0].split('/').all(|part| !matches!(part, "" | "." | "..")),
+                    && row[0]
+                        .split('/')
+                        .all(|part| !matches!(part, "" | "." | "..")),
                 "invalid package member path"
             );
             let size: u64 = row[2].parse()?;

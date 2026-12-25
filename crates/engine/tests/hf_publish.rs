@@ -1,4 +1,4 @@
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use std::{
@@ -44,11 +44,7 @@ fn real_split_fixture() -> (Vec<u8>, Vec<u8>) {
     (first.to_vec(), second.to_vec())
 }
 
-fn tiny_gguf(
-    split: Option<(u16, u16, u32)>,
-    tensors: &[&str],
-    alignment: Option<u32>,
-) -> Vec<u8> {
+fn tiny_gguf(split: Option<(u16, u16, u32)>, tensors: &[&str], alignment: Option<u32>) -> Vec<u8> {
     let mut bytes = b"GGUF".to_vec();
     bytes.extend(3u32.to_le_bytes());
     bytes.extend((tensors.len() as u64).to_le_bytes());
@@ -90,7 +86,10 @@ fn tiny_gguf(
         bytes.extend(0u32.to_le_bytes());
         bytes.extend(((i * stride) as u64).to_le_bytes());
     }
-    bytes.resize(bytes.len().next_multiple_of(stride) + tensors.len() * stride, 0);
+    bytes.resize(
+        bytes.len().next_multiple_of(stride) + tensors.len() * stride,
+        0,
+    );
     bytes
 }
 
@@ -281,7 +280,13 @@ fn publish(case: Case) {
         case,
         Case::TruncatedInput | Case::TruncatedPadding | Case::WrongSplitType
     );
-    let input = dir.join(if tree { "snapshot" } else if presplit { "weights-00001-of-00002.gguf" } else { "weights.gguf" });
+    let input = dir.join(if tree {
+        "snapshot"
+    } else if presplit {
+        "weights-00001-of-00002.gguf"
+    } else {
+        "weights.gguf"
+    });
     let alignment = match case {
         Case::Alignment8192 => Some(8192),
         Case::InvalidAlignment(n) => Some(n),
@@ -289,13 +294,20 @@ fn publish(case: Case) {
     };
     let mut original = tiny_gguf(
         matches!(case, Case::HiddenSplit).then_some((0, 2, 2)),
-        if alignment.is_some() { &["weight.a"] } else { &["weight.a", "weight.b"] },
+        if alignment.is_some() {
+            &["weight.a"]
+        } else {
+            &["weight.a", "weight.b"]
+        },
         alignment,
     );
     if matches!(case, Case::Merged) {
         original = include_bytes!("fixtures/hf-publish/merged.gguf").to_vec();
         // Frame's llama-gguf-split 72a780e6a --merge on the fixture above.
-        assert_eq!(digest(&original), "e333f6c832e9f01946a23c6d4b1b54ea9c5046c4d1b785430a48d7b4ccaac297");
+        assert_eq!(
+            digest(&original),
+            "e333f6c832e9f01946a23c6d4b1b54ea9c5046c4d1b785430a48d7b4ccaac297"
+        );
     }
     if matches!(case, Case::MetadataOnly) {
         // The real shards below are a split of this merged file.
@@ -318,7 +330,9 @@ fn publish(case: Case) {
     } else if !presplit {
         fs::write(&input, &original).unwrap();
         digest(&original)
-    } else { String::new() };
+    } else {
+        String::new()
+    };
     let state = dir.join("work");
     fs::create_dir(&state).unwrap();
     let key = dir.join("secret");
@@ -382,17 +396,26 @@ fn publish(case: Case) {
     }
     if matches!(case, Case::WrongSplitType) {
         let type_offset = 24 + 8 + "split.no".len();
-        a[type_offset..type_offset+4].copy_from_slice(&4u32.to_le_bytes());
-        a.splice(type_offset+6..type_offset+6, [0, 0]);
+        a[type_offset..type_offset + 4].copy_from_slice(&4u32.to_le_bytes());
+        a.splice(type_offset + 6..type_offset + 6, [0, 0]);
     }
     let sha = if presplit {
-        let files = [("weights-00001-of-00002.gguf", &a), ("weights-00002-of-00002.gguf", &b)];
+        let files = [
+            ("weights-00001-of-00002.gguf", &a),
+            ("weights-00002-of-00002.gguf", &b),
+        ];
         let entries = files.map(|(path, bytes)| {
             fs::write(dir.join(path), bytes).unwrap();
-            brewery_worker::Entry {path: path.into(), bytes: bytes.len() as u64, sha256:digest(bytes)}
+            brewery_worker::Entry {
+                path: path.into(),
+                bytes: bytes.len() as u64,
+                sha256: digest(bytes),
+            }
         });
         brewery_worker::tree_digest(&entries)
-    } else { sha };
+    } else {
+        sha
+    };
     fs::write(dir.join("one"), &a).unwrap();
     fs::write(dir.join("two"), &b).unwrap();
     // The engine runs a private verified copy, so the script cannot use $0.
@@ -603,16 +626,20 @@ exec(sys.argv[4])
             assert!(
                 card.contains("Quality check override") && card.contains("Synthetic smoke test")
             );
-            assert!(
-                !uploaded
-                    .values()
-                    .any(|s| String::from_utf8_lossy(s).contains(TOKEN))
-            );
+            assert!(!uploaded
+                .values()
+                .any(|s| String::from_utf8_lossy(s).contains(TOKEN)));
         }
     });
     let policy = dir.join("publish.json");
     let max_bytes = if alignment.is_some() { 32 << 10 } else { 8192 };
-    let threshold = if split { 10 } else if alignment.is_some() { max_bytes } else { 1024 };
+    let threshold = if split {
+        10
+    } else if alignment.is_some() {
+        max_bytes
+    } else {
+        1024
+    };
     fs::write(
         &policy,
         json!([{
@@ -647,7 +674,10 @@ exec(sys.argv[4])
     let out = cmd.wait_with_output().unwrap();
     if matches!(case, Case::MissingToken) {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(!out.status.success() && stderr.contains("token"), "{stderr}");
+        assert!(
+            !out.status.success() && stderr.contains("token"),
+            "{stderr}"
+        );
         let progress = fs::read_to_string(dir.join("work/progress.json")).unwrap_or_default();
         assert!(!progress.contains("hf_publish_stage"), "{progress}");
         return;

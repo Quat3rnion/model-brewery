@@ -27,7 +27,6 @@ struct EnrolledCapabilities {
     publish_hf: bool,
 }
 
-
 struct Entry {
     config: PathBuf,
     token: Option<PathBuf>,

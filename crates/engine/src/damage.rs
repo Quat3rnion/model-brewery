@@ -2,25 +2,25 @@ mod corpus;
 mod gguf;
 
 use crate::{
-    Job, bounded, child_threads,
+    bounded, child_threads,
     converter::disk_preflight,
+    gguf_conversion::inventory::{align, Model, Tensor},
     gguf_conversion::Tool,
-    gguf_conversion::inventory::{Model, Tensor, align},
     integrity,
     progress::Progress,
-    sensitivity::{Pin, digest, matches_device},
-    write_json,
+    sensitivity::{digest, matches_device, Pin},
+    write_json, Job,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use brewery_worker::{
-    damage::{self as wire, MAX_GRADIENT_BYTES, Objective},
+    damage::{self as wire, Objective, MAX_GRADIENT_BYTES},
     locate_edit::{Backend, GPU_GATE},
     sensitivity, trace,
     weight_source::open_regular,
 };
 use gguf::{CopyTensor, EMBEDDING, HEAD, STOCK};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -483,7 +483,7 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         .values()
         .try_fold(reference.data, |n, entry| -> Result<u64> {
             n.checked_add(align(entry.tensor.bytes(0, STOCK)?, reference.align)?)
-                    .context("F32 GGUF size overflow")
+                .context("F32 GGUF size overflow")
         })?;
     let is_corpus = req.objective == Objective::CorpusNll;
     let gradient_bytes = if is_corpus { total } else { largest };
@@ -787,10 +787,8 @@ mod tests {
         }
         let mut command = Command::new("lanternfish");
         gradient_environment(&mut command, Backend::Cuda, |_| Some("1".into()));
-        assert!(
-            command
-                .get_envs()
-                .any(|(key, value)| key == "CUDA_VISIBLE_DEVICES" && value == Some("1".as_ref()))
-        );
+        assert!(command
+            .get_envs()
+            .any(|(key, value)| key == "CUDA_VISIBLE_DEVICES" && value == Some("1".as_ref())));
     }
 }

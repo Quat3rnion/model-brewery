@@ -7,7 +7,7 @@ use crate::profiles::Profile;
 use brewery_worker::gguf_quality;
 use brewery_worker::hgn_recipe;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
 const STAGES: &[&str] = &["inspect", "plan", "convert", "verify"];
@@ -485,7 +485,9 @@ impl Conversion {
                 job.remote_editor = Some(editor);
                 envelope.scratch_pins.insert(
                     envelope.inputs[0].path.clone(),
-                    self.options.get("scratch_sha256").and_then(Value::as_str)
+                    self.options
+                        .get("scratch_sha256")
+                        .and_then(Value::as_str)
                         .ok_or("missing scratch pin")?
                         .into(),
                 );
@@ -513,9 +515,10 @@ impl Conversion {
                 prompt: None,
             }
             .build_for(self.host.clone(), inputs, None, self.format)?;
-            envelope
-                .options
-                .insert("output_format".into(), brewery_worker::strata::FORMAT.into());
+            envelope.options.insert(
+                "output_format".into(),
+                brewery_worker::strata::FORMAT.into(),
+            );
             return Ok((job, envelope));
         }
         let mut options = self.options.clone();
@@ -581,11 +584,14 @@ impl Conversion {
             .get("gguf_type")
             .and_then(Value::as_str)
             .ok_or("stored GGUF preset missing")?;
-        let overrides: BTreeMap<String, String> =
-            serde_json::from_value(
-                inspect.options.get("tensor_types").cloned().unwrap_or_default(),
-            )
-                .map_err(|_| "invalid stored GGUF overrides")?;
+        let overrides: BTreeMap<String, String> = serde_json::from_value(
+            inspect
+                .options
+                .get("tensor_types")
+                .cloned()
+                .unwrap_or_default(),
+        )
+        .map_err(|_| "invalid stored GGUF overrides")?;
         let selection = if let Some(profile) = profile {
             let selection = profile.gguf().ok_or("stored GGUF profile missing")?;
             if selection.preset != preset || selection.overrides != overrides {
@@ -799,27 +805,21 @@ pub fn verification(result: &Value, convert: &Value, host: &str) -> Result<(), S
 
 /// True for six well-formed section records sorted by id.
 fn strata_sections(value: &Value) -> bool {
-    value
-        .as_array()
-        .is_some_and(|sections| {
-            sections.len() == 6
-                && sections
-                    .iter()
-                    .enumerate()
-                    .all(|(index, section)| {
-                        section["id"].as_u64() == Some(index as u64)
-                            && section["offset"].as_u64().is_some()
-                            && positive(&section["bytes"])
-                            && digest(&section["sha256"])
-                    })
-        })
+    value.as_array().is_some_and(|sections| {
+        sections.len() == 6
+            && sections.iter().enumerate().all(|(index, section)| {
+                section["id"].as_u64() == Some(index as u64)
+                    && section["offset"].as_u64().is_some()
+                    && positive(&section["bytes"])
+                    && digest(&section["sha256"])
+            })
+    })
 }
 
 /// The STRATA convert stage must report the pack it wrote, the writer receipt
 /// it captured, and the per-section SHA-256 values from that receipt.
 pub fn strata_artifact(result: &Value, job: &Job) -> Result<Model, String> {
-    let invalid =
-        || "convert did not return a valid STRATA artifact on its producer".to_string();
+    let invalid = || "convert did not return a valid STRATA artifact on its producer".to_string();
     let artifact = &result["artifact"];
     let path = artifact["path"].as_str().ok_or_else(invalid)?;
     let suffix = format!("/jobs/{}/work/converted.strata", job.id);

@@ -18,7 +18,11 @@ fn seed(app: &Fixture) {
         let state = if failed { "failed" } else { "succeeded" };
         let id = seeded_id("aaaaaaaa", index);
         // The first job was created first and finished last.
-        let finished = if index == 0 { 10_000_000 } else { 1_000 + index };
+        let finished = if index == 0 {
+            10_000_000
+        } else {
+            1_000 + index
+        };
         let body = json!({
             "id":id, "kind": if failed {"plan"} else {"inspect"},
             "host": if failed {"beta"} else {"alpha"}, "state":state,

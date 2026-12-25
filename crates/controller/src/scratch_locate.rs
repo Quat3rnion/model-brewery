@@ -188,7 +188,11 @@ pub(super) fn plan(
     })
 }
 
-pub(super) fn build(root: &FsPath, id: &str, plan: &Plan) -> std::result::Result<Built, crate::Error> {
+pub(super) fn build(
+    root: &FsPath,
+    id: &str,
+    plan: &Plan,
+) -> std::result::Result<Built, crate::Error> {
     // The job ID is unique and private. Recover only its own uncommitted
     // directory if the controller exited before the SQLite commit.
     remove(root, id).map_err(|e| e.1)?;

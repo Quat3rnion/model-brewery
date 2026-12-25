@@ -1,7 +1,7 @@
-use crate::{Job, bounded};
-use anyhow::{Context, Result, ensure};
+use crate::{bounded, Job};
+use anyhow::{ensure, Context, Result};
 use brewery_worker::{heretic, weight_source::scratch};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     env,

@@ -1,17 +1,18 @@
 use crate::{
-    Job, child_threads, converter, finalise,
+    child_threads, converter, finalise,
     gguf_conversion::{
-        Tool,
         inventory::{Model, Namespace},
+        Tool,
     },
     integrity,
     progress::Progress,
+    Job,
 };
-use anyhow::{Result, ensure};
+use anyhow::{ensure, Result};
 use brewery_worker::imatrix::{
-    CALIBRATION, CALIBRATION_LIMIT, JOB, MATRIX_LIMIT, OUTPUT, Options, PIN, REVISION, TOOL,
+    Options, CALIBRATION, CALIBRATION_LIMIT, JOB, MATRIX_LIMIT, OUTPUT, PIN, REVISION, TOOL,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{fs, os::unix::process::CommandExt, path::Path, process::Command};
 
 pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {

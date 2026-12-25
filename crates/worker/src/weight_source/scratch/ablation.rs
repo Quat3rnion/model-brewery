@@ -240,7 +240,11 @@ impl Layer {
                 projection += value * d;
             }
             for (value, d) in row.chunks_exact_mut(2).zip(&self.direction) {
-                encode("BF16", decode("BF16", value) - alpha * projection * d, value)?;
+                encode(
+                    "BF16",
+                    decode("BF16", value) - alpha * projection * d,
+                    value,
+                )?;
             }
         }
         Ok(())

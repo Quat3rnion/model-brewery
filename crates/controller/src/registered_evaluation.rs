@@ -213,15 +213,29 @@ struct ContrastSource {
 impl LocalContrast {
     fn validate(&self) -> Result<(), ApiError> {
         let sources = &self.contrast_only.sources;
-        let all = [&sources.fit_positive, &sources.fit_negative, &sources.screen_positive, &sources.screen_negative];
-        if !name_valid(&self.name) || !is_digest(&self.contrast_only.tune_sha256)
-            || all.iter().any(|s| !is_digest(&s.sha256) || !(2..=512).contains(&s.rows))
-            || all.iter().enumerate().any(|(i, s)| all[..i].iter().any(|t| s.sha256 == t.sha256))
+        let all = [
+            &sources.fit_positive,
+            &sources.fit_negative,
+            &sources.screen_positive,
+            &sources.screen_negative,
+        ];
+        if !name_valid(&self.name)
+            || !is_digest(&self.contrast_only.tune_sha256)
+            || all
+                .iter()
+                .any(|s| !is_digest(&s.sha256) || !(2..=512).contains(&s.rows))
+            || all
+                .iter()
+                .enumerate()
+                .any(|(i, s)| all[..i].iter().any(|t| s.sha256 == t.sha256))
             || sources.fit_positive.rows != sources.fit_negative.rows
             || sources.screen_positive.rows != sources.screen_negative.rows
-            || sources.fit_positive.rows + sources.screen_positive.rows > brewery_worker::behavior_direction::MAX_REGISTERED_ROWS
+            || sources.fit_positive.rows + sources.screen_positive.rows
+                > brewery_worker::behavior_direction::MAX_REGISTERED_ROWS
         {
-            return Err(ApiError::bad("invalid local contrast pin, source hashes or split counts"));
+            return Err(ApiError::bad(
+                "invalid local contrast pin, source hashes or split counts",
+            ));
         }
         Ok(())
     }
@@ -252,7 +266,9 @@ impl Record {
     }
 
     pub fn resolve(&self, request: &Request) -> Option<Config> {
-        let Registration::Marker(spec) = &self.spec else { return None; };
+        let Registration::Marker(spec) = &self.spec else {
+            return None;
+        };
         Some(Config {
             name: spec.name.clone(),
             partition: request.partition,
@@ -267,7 +283,14 @@ impl Record {
             Registration::Marker(s) => (s.name, s.sizes, None),
             Registration::Contrast(s) => {
                 let sources = s.contrast_only.sources;
-                (s.name, Pair { tune: sources.fit_positive.rows + sources.screen_positive.rows, final_gate: 0 }, Some(true))
+                (
+                    s.name,
+                    Pair {
+                        tune: sources.fit_positive.rows + sources.screen_positive.rows,
+                        final_gate: 0,
+                    },
+                    Some(true),
+                )
             }
         };
         Summary {
@@ -313,7 +336,10 @@ pub(crate) fn resolve_registered_pin(
     let Some(registered) = options.get("registered").cloned() else {
         return Ok(options);
     };
-    if !registered.as_object().is_some_and(|r| r.keys().all(|k| matches!(k.as_str(), "name" | "sha256"))) {
+    if !registered
+        .as_object()
+        .is_some_and(|r| r.keys().all(|k| matches!(k.as_str(), "name" | "sha256")))
+    {
         return Err("registered contrast requires its name and optional matching digest".into());
     }
     let name = registered
@@ -334,10 +360,13 @@ pub(crate) fn resolve_registered_pin(
         Registration::Marker(spec) => (spec.pins.tune, None),
         Registration::Contrast(spec) => {
             let c = spec.contrast_only;
-            (c.tune_sha256, Some(brewery_worker::behavior_direction::SplitCounts {
-                train: c.sources.fit_positive.rows,
-                held_out: c.sources.screen_positive.rows,
-            }))
+            (
+                c.tune_sha256,
+                Some(brewery_worker::behavior_direction::SplitCounts {
+                    train: c.sources.fit_positive.rows,
+                    held_out: c.sources.screen_positive.rows,
+                }),
+            )
         }
     };
     if !submitted.is_empty() && submitted != pin {
@@ -345,8 +374,12 @@ pub(crate) fn resolve_registered_pin(
     }
     options.insert(
         "registered".into(),
-        serde_json::to_value(brewery_worker::behavior_direction::Registered { name, sha256: pin, splits })
-            .map_err(|e| e.to_string())?,
+        serde_json::to_value(brewery_worker::behavior_direction::Registered {
+            name,
+            sha256: pin,
+            splits,
+        })
+        .map_err(|e| e.to_string())?,
     );
     Ok(options)
 }

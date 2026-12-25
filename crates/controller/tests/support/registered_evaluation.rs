@@ -86,7 +86,10 @@ fn registered_evaluation_requires_operator_and_lists_only_metadata() {
         mcp("list_evaluation_sets")["result"]["structuredContent"],
         listed
     );
-    assert_eq!(mcp("register_evaluation_set")["error"]["message"], "unknown tool");
+    assert_eq!(
+        mcp("register_evaluation_set")["error"]["message"],
+        "unknown tool"
+    );
     let model = app.register("alpha", "gguf", "/models/contrast.gguf");
     let sha = "a".repeat(64);
     let submit = |options: Value| {
@@ -126,22 +129,31 @@ fn registered_evaluation_requires_operator_and_lists_only_metadata() {
         .to_string(),
     )
     .unwrap();
-    let dir = app.enqueue(json!({"kind":"behavior_direction","input_ids":[model],"options":{
-        "registered":{"name":"garden"},"model_sha256":sha,"layers":[0,1]
-    }}));
+    let dir = app.enqueue(
+        json!({"kind":"behavior_direction","input_ids":[model],"options":{
+            "registered":{"name":"garden"},"model_sha256":sha,"layers":[0,1]
+        }}),
+    );
     let job = app.await_job(&dir, |job| job["state"] == "succeeded");
     assert_eq!(
         job["options"]["registered"],
         json!({"name":"garden","sha256":"b".repeat(64)})
     );
     // The stored direction exports as the v2 bundle the import route consumes.
-    let export = app.json("GET", &format!("/api/directions/export?id={dir}"), None, 200);
+    let export = app.json(
+        "GET",
+        &format!("/api/directions/export?id={dir}"),
+        None,
+        200,
+    );
     assert_eq!(export["id"], dir);
     assert_eq!(export["version"], 2);
     assert_eq!(export["model_id"], model);
     assert_eq!(export["manifest"]["model_sha256"], sha);
     assert_eq!(export["manifest"]["layer"], 1);
-    let npy = STANDARD.decode(export["npy_base64"].as_str().unwrap()).unwrap();
+    let npy = STANDARD
+        .decode(export["npy_base64"].as_str().unwrap())
+        .unwrap();
     assert_eq!(npy.len(), export["bytes"].as_u64().unwrap() as usize);
     assert!(npy.starts_with(b"\x93NUMPY\x01\x00"));
     assert_eq!(
@@ -156,7 +168,12 @@ fn registered_evaluation_requires_operator_and_lists_only_metadata() {
                 .starts_with("brewery:directions/")
     );
     assert_eq!(
-        app.json("GET", "/api/directions/export?id=00000000-0000-0000-0000-000000000000", None, 404)["error"],
+        app.json(
+            "GET",
+            "/api/directions/export?id=00000000-0000-0000-0000-000000000000",
+            None,
+            404
+        )["error"],
         "direction not found"
     );
     let (status, body) = app.request(
@@ -197,7 +214,10 @@ fn registered_evaluation_requires_operator_and_lists_only_metadata() {
         "marker":"I", "marker_tokens":[40]
     }));
     assert_eq!(status, 400, "{body}");
-    assert!(body.contains("HGN screening does not support registered"), "{body}");
+    assert!(
+        body.contains("HGN screening does not support registered"),
+        "{body}"
+    );
     let mut contrast = gguf;
     contrast["registered"] = json!({"name":"shed"});
     contrast["marker_tokens"] = json!([40]);

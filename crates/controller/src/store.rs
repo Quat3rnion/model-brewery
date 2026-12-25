@@ -10,9 +10,9 @@ use rusqlite::{
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
+    convert::Infallible,
     fs::{File, OpenOptions},
     os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _},
-    convert::Infallible,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
 };
@@ -651,101 +651,100 @@ impl Store {
         Ok(())
     }
     fn advance_conversion(&mut self, mut row: Conversion) -> Result<()> {
-            let job = self
-                .job(row.current_job())?
-                .ok_or("conversion job is missing")?;
-            let child_cancelled = job.cancel_requested || job.state == State::Cancelled;
-            let next = if row.cancel_requested || child_cancelled {
-                row.cancel_requested = true;
-                row.finish(State::Cancelled, None);
-                None
-            } else if job.state == State::Failed {
-                row.finish(
-                    State::Failed,
-                    job.error
-                        .or_else(|| Some(format!("{} job failed", row.stage))),
-                );
-                None
-            } else {
-                match self.next_conversion(&row, &job)? {
-                    Ok(Some(next)) => Some(next),
-                    Ok(None) => {
-                        row.finish(State::Succeeded, None);
-                        None
-                    }
-                    Err(error) => {
-                        row.finish(State::Failed, Some(error));
-                        None
-                    }
-                }
-            };
-            let verified_output = if row.state == State::Succeeded && row.indexed_editor.is_none() {
-                let new_model = row.format == crate::gguf::Format::Gguf
-                    || row.format == crate::gguf::Format::Strata
-                    || row.native_layer_recipe();
-                let model = if new_model {
-                    self.envelope(&job.id)?.inputs.into_iter().nth(1)
-                } else if let Some(id) = &row.artifact_model_id {
-                    self.model(id)?
-                } else {
-                    None
-                };
-                if let Some(mut model) = model {
-                    let producer = &row.job_ids["convert"];
-                    let result = self
-                        .job_result(producer)?
-                        .ok_or("conversion receipt missing")?;
-                    model.job_id = Some(producer.clone());
-                    model.attest_output(&result["artifact"]);
-                    if row.format == crate::gguf::Format::Gguf {
-                        model.quality_status = row
-                            .quality_status
-                            .or(Some(conversion::QualityStatus::NotChecked));
-                        model.quality_reason = row.quality_reason.clone().or_else(|| {
-                            row.quality_status.is_none().then(|| {
-                                "Quality not checked: this workflow predates the runtime gate."
-                                    .into()
-                            })
-                        });
-                    }
-                    Some((model, new_model))
-                } else if new_model {
-                    return Err("verified conversion output missing".into());
-                } else {
+        let job = self
+            .job(row.current_job())?
+            .ok_or("conversion job is missing")?;
+        let child_cancelled = job.cancel_requested || job.state == State::Cancelled;
+        let next = if row.cancel_requested || child_cancelled {
+            row.cancel_requested = true;
+            row.finish(State::Cancelled, None);
+            None
+        } else if job.state == State::Failed {
+            row.finish(
+                State::Failed,
+                job.error
+                    .or_else(|| Some(format!("{} job failed", row.stage))),
+            );
+            None
+        } else {
+            match self.next_conversion(&row, &job)? {
+                Ok(Some(next)) => Some(next),
+                Ok(None) => {
+                    row.finish(State::Succeeded, None);
                     None
                 }
+                Err(error) => {
+                    row.finish(State::Failed, Some(error));
+                    None
+                }
+            }
+        };
+        let verified_output = if row.state == State::Succeeded && row.indexed_editor.is_none() {
+            let new_model = row.format == crate::gguf::Format::Gguf
+                || row.format == crate::gguf::Format::Strata
+                || row.native_layer_recipe();
+            let model = if new_model {
+                self.envelope(&job.id)?.inputs.into_iter().nth(1)
+            } else if let Some(id) = &row.artifact_model_id {
+                self.model(id)?
             } else {
                 None
             };
-            let tx = self.conn.transaction()?;
-            if let Some((model, new_model)) = verified_output {
-                if new_model {
-                    tx.execute(
-                        "INSERT INTO models(id,body) VALUES (?,?)",
-                        params![model.id, encode(&model)?],
-                    )?;
-                    row.artifact_model_id = Some(model.id);
-                } else {
-                    tx.execute(
-                        "UPDATE models SET body=? WHERE id=?",
-                        params![encode(&model)?, model.id],
-                    )?;
+            if let Some(mut model) = model {
+                let producer = &row.job_ids["convert"];
+                let result = self
+                    .job_result(producer)?
+                    .ok_or("conversion receipt missing")?;
+                model.job_id = Some(producer.clone());
+                model.attest_output(&result["artifact"]);
+                if row.format == crate::gguf::Format::Gguf {
+                    model.quality_status = row
+                        .quality_status
+                        .or(Some(conversion::QualityStatus::NotChecked));
+                    model.quality_reason = row.quality_reason.clone().or_else(|| {
+                        row.quality_status.is_none().then(|| {
+                            "Quality not checked: this workflow predates the runtime gate.".into()
+                        })
+                    });
                 }
+                Some((model, new_model))
+            } else if new_model {
+                return Err("verified conversion output missing".into());
+            } else {
+                None
             }
-            if let Some((next, envelope, artifact)) = next {
-                if let Some(mut model) = artifact {
-                    model.job_id = Some(job.id.clone());
-                    tx.execute(
-                        "INSERT INTO models(id,body) VALUES (?,?)",
-                        params![model.id, encode(&model)?],
-                    )?;
-                    row.artifact_model_id = Some(model.id);
-                }
-                insert_job(&tx, &next, &envelope)?;
-                row.next(&next);
+        } else {
+            None
+        };
+        let tx = self.conn.transaction()?;
+        if let Some((model, new_model)) = verified_output {
+            if new_model {
+                tx.execute(
+                    "INSERT INTO models(id,body) VALUES (?,?)",
+                    params![model.id, encode(&model)?],
+                )?;
+                row.artifact_model_id = Some(model.id);
+            } else {
+                tx.execute(
+                    "UPDATE models SET body=? WHERE id=?",
+                    params![encode(&model)?, model.id],
+                )?;
             }
-            save_conversion(&tx, &row)?;
-            tx.commit()?;
+        }
+        if let Some((next, envelope, artifact)) = next {
+            if let Some(mut model) = artifact {
+                model.job_id = Some(job.id.clone());
+                tx.execute(
+                    "INSERT INTO models(id,body) VALUES (?,?)",
+                    params![model.id, encode(&model)?],
+                )?;
+                row.artifact_model_id = Some(model.id);
+            }
+            insert_job(&tx, &next, &envelope)?;
+            row.next(&next);
+        }
+        save_conversion(&tx, &row)?;
+        tx.commit()?;
         Ok(())
     }
     fn next_conversion(
@@ -1122,13 +1121,15 @@ impl Store {
             }
             let selection = row.gguf_selection(&inspect, profile.as_ref())?;
             selection.receipt(job, result)?;
-            let qwen4 = result["report"]["hf_export"]["architecture"] == "Qwen4MoeForConditionalGeneration";
+            let qwen4 =
+                result["report"]["hf_export"]["architecture"] == "Qwen4MoeForConditionalGeneration";
             if qwen4 && job.profile_revision.is_some() {
                 return Err("Qwen4 MoE GGUF does not accept saved profiles".into());
             }
             if row.indexed_editor.is_some() {
                 let source = &inspect.inputs[0];
-                if !qwen4 || result["inputs"][0]["id"] != source.id
+                if !qwen4
+                    || result["inputs"][0]["id"] != source.id
                     || result["inputs"][0]["sha256"].as_str()
                         != inspect.scratch_pins.get(&source.path).map(String::as_str)
                 {
@@ -1318,7 +1319,12 @@ impl Store {
         )
     }
 
-    pub(crate) fn append_direction_annotation(&self, id: &str, version: u32, entry: &Value) -> Result<()> {
+    pub(crate) fn append_direction_annotation(
+        &self,
+        id: &str,
+        version: u32,
+        entry: &Value,
+    ) -> Result<()> {
         self.conn.execute(
             "INSERT INTO direction_annotations(job_id,version,body) VALUES (?,?,?)",
             params![id, version, encode(entry)?],
@@ -1382,7 +1388,11 @@ impl Store {
         &self,
         id: &str,
     ) -> Result<Option<brewery_worker::worker_settings::Settings>> {
-        read_one(&self.conn, "SELECT body FROM job_settings WHERE job_id = ?", id)
+        read_one(
+            &self.conn,
+            "SELECT body FROM job_settings WHERE job_id = ?",
+            id,
+        )
     }
 
     pub fn envelope(&self, id: &str) -> Result<Envelope> {
@@ -1500,7 +1510,10 @@ impl Store {
     ) -> Result<()> {
         // One transaction: no reader can see a terminal success without its immutable result.
         if job.state == State::Succeeded
-            && matches!(job.kind.as_str(), brewery_worker::qwen4_direction::SCREEN | brewery_worker::behavior_direction::JOB)
+            && matches!(
+                job.kind.as_str(),
+                brewery_worker::qwen4_direction::SCREEN | brewery_worker::behavior_direction::JOB
+            )
         {
             let saved = self.envelope(&job.id)?;
             if let [input] = saved.inputs.as_slice()
@@ -1512,11 +1525,23 @@ impl Store {
                     brewery_worker::qwen4_direction::Screen::parse(&options)
                         .and_then(|request| request.verify(receipt, &input.id))
                 } else {
-                    brewery_worker::behavior_direction::Request::parse(&options).and_then(|request|
-                        request.verify_result(receipt, &input.id, &request.model_sha256, &input.kind))
+                    brewery_worker::behavior_direction::Request::parse(&options).and_then(
+                        |request| {
+                            request.verify_result(
+                                receipt,
+                                &input.id,
+                                &request.model_sha256,
+                                &input.kind,
+                            )
+                        },
+                    )
                 };
                 if job.cancel_requested || verified.is_err() {
-                    job.state = if job.cancel_requested { State::Cancelled } else { State::Failed };
+                    job.state = if job.cancel_requested {
+                        State::Cancelled
+                    } else {
+                        State::Failed
+                    };
                     job.progress = "Qwen4 direction result not retained".into();
                     job.error = verified.err().map(|err| err.to_string());
                     job.has_result = false;
@@ -1572,9 +1597,9 @@ impl Store {
                     locate,
                 )
                 .map(|(revision, safe_result, guard)| {
-                        scratch_guard = Some(guard);
-                        Some((revision, safe_result))
-                    })
+                    scratch_guard = Some(guard);
+                    Some((revision, safe_result))
+                })
             } else if brewery_worker::heretic::job(&job.kind) {
                 crate::scratch::heretic::finish(
                     self,
@@ -1583,9 +1608,9 @@ impl Store {
                     heretic,
                 )
                 .map(|(revision, safe_result, guard)| {
-                        scratch_guard = Some(guard);
-                        Some((revision, safe_result))
-                    })
+                    scratch_guard = Some(guard);
+                    Some((revision, safe_result))
+                })
             } else {
                 crate::scratch::jobs::finish(
                     self,
@@ -1782,7 +1807,8 @@ impl Store {
                 result.as_ref().unwrap_or(&Value::Null),
             ) {
                 Ok(model) if !job.cancel_requested => {
-                    result.as_mut().expect("validated receipt")["library_model_id"] = json!(model.id);
+                    result.as_mut().expect("validated receipt")["library_model_id"] =
+                        json!(model.id);
                     Some(model)
                 }
                 outcome => {
@@ -1863,28 +1889,48 @@ impl Store {
             }
         }
         if job.kind == brewery_worker::hf_download::REGISTER && job.state == State::Succeeded {
-            let envelope: Envelope = read_one(&tx, "SELECT envelope FROM jobs WHERE id = ?", &job.id)?
-                .ok_or("missing registration envelope")?;
-            let pinned = envelope.inputs.first().ok_or("missing registration input")?;
-            let checked = read_one::<Model>(&tx, "SELECT body FROM models WHERE id = ?", &pinned.id)?.filter(|current| {
-                current.path == pinned.path && current.kind == pinned.kind && current.host == pinned.host
-                    && current.sha256 == envelope.hf_register_input_sha256
-            });
+            let envelope: Envelope =
+                read_one(&tx, "SELECT envelope FROM jobs WHERE id = ?", &job.id)?
+                    .ok_or("missing registration envelope")?;
+            let pinned = envelope
+                .inputs
+                .first()
+                .ok_or("missing registration input")?;
+            let checked =
+                read_one::<Model>(&tx, "SELECT body FROM models WHERE id = ?", &pinned.id)?.filter(
+                    |current| {
+                        current.path == pinned.path
+                            && current.kind == pinned.kind
+                            && current.host == pinned.host
+                            && current.sha256 == envelope.hf_register_input_sha256
+                    },
+                );
             match (checked, job.cancel_requested) {
                 (Some(mut model), false)
                     if crate::hf_download::verified_registration(
-                        job, result.as_ref().unwrap_or(&Value::Null), &model
-                    ).is_ok() =>
+                        job,
+                        result.as_ref().unwrap_or(&Value::Null),
+                        &model,
+                    )
+                    .is_ok() =>
                 {
                     model.job_id = Some(job.id.clone());
                     model.attest_output(&result.as_ref().expect("validated receipt")["artifact"]);
-                    tx.execute("UPDATE models SET body=? WHERE id=?", params![encode(&model)?, model.id])?;
+                    tx.execute(
+                        "UPDATE models SET body=? WHERE id=?",
+                        params![encode(&model)?, model.id],
+                    )?;
                 }
                 (_, cancelled) => {
-                    job.state = if cancelled { State::Cancelled } else { State::Failed };
+                    job.state = if cancelled {
+                        State::Cancelled
+                    } else {
+                        State::Failed
+                    };
                     job.progress = "Hugging Face snapshot receipt was not registered".into();
                     if !cancelled {
-                        job.error = Some("Snapshot receipt or current Library entry did not match".into());
+                        job.error =
+                            Some("Snapshot receipt or current Library entry did not match".into());
                     }
                     job.has_result = false;
                     result = None;
@@ -2035,7 +2081,10 @@ mod runtime_evidence_tests {
         assert_eq!(state, "failed");
         store.conn.execute_batch("PRAGMA user_version=999").unwrap();
         drop(store);
-        let error = Store::open(dir.path()).err().expect("newer database").to_string();
+        let error = Store::open(dir.path())
+            .err()
+            .expect("newer database")
+            .to_string();
         assert!(error.contains("newer release"), "{error}");
     }
     #[test]
@@ -2125,7 +2174,9 @@ fn request_cancel(job: &mut Job) -> bool {
 fn update_job(tx: &Transaction<'_>, job: &mut Job, result: Option<Value>) -> Result<()> {
     job.updated_at = now();
     let previous: Option<String> = tx
-        .query_row("SELECT state FROM jobs WHERE id=?", [&job.id], |row| row.get(0))
+        .query_row("SELECT state FROM jobs WHERE id=?", [&job.id], |row| {
+            row.get(0)
+        })
         .optional()?;
     // Record a time only when this write makes the transition.
     if previous.as_deref() == Some(State::Queued.key()) && job.state == State::Running {

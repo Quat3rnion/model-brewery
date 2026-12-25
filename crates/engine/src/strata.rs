@@ -627,7 +627,8 @@ pub fn verify_pack(path: &Path, progress: &Progress) -> Result<Value> {
         "STRATA header invalid: unsupported file size"
     );
     let mut header = [0; PAGE as usize];
-    file.read_exact(&mut header).context("STRATA header invalid")?;
+    file.read_exact(&mut header)
+        .context("STRATA header invalid")?;
     let sections = sections(&header, stamp.bytes).context("STRATA header invalid")?;
     let s0 = metadata_section(&mut file, &sections[0], MANIFEST_LIMIT)
         .context("STRATA manifest invalid")?;

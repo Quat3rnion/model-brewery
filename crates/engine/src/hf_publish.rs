@@ -1,22 +1,22 @@
 //! Stage a pinned artifact, commit to a fixed Hub origin, then check that commit.
 use crate::{
-    Job,
     gguf_conversion::Tool,
     hf_download::{committed_paths, metadata_client, page},
     progress::Progress,
-    supervise,
+    supervise, Job,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use brewery_worker::{
-    Entry, available,
+    available,
     hf_download::{
-        FILE_LIMIT, FileIdentity, MAX_FILES, PUBLISH, PublishConfig, PublishSpec, SPLIT_THRESHOLD,
-        is_commit, safe_tree_path, split_gguf,
+        is_commit, safe_tree_path, split_gguf, FileIdentity, PublishConfig, PublishSpec,
+        FILE_LIMIT, MAX_FILES, PUBLISH, SPLIT_THRESHOLD,
     },
     tree_digest,
     weight_source::open_regular_linked,
+    Entry,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use std::{
@@ -258,9 +258,7 @@ const IMPORT_FAILED: i32 = 3;
 
 fn client_failure(code: Option<i32>) -> &'static str {
     match code {
-        Some(IMPORT_FAILED) => {
-            "the configured Python cannot import huggingface_hub and hf_xet"
-        }
+        Some(IMPORT_FAILED) => "the configured Python cannot import huggingface_hub and hf_xet",
         Some(4) => "the Hub refused the upload; check the token and its write access",
         Some(5) => "the destination branch changed during the upload; submit the job again",
         _ => "Hub upload did not confirm a commit; inspect the destination before retrying",
@@ -529,8 +527,7 @@ pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
         .env("HF_XET_CHUNK_CACHE_SIZE_BYTES", "0")
         .env("TMPDIR", home.path())
         .current_dir(&stage)
-        .args(["-I", "-B", "-c", include_str!("hf_publish_client.py")])
-;
+        .args(["-I", "-B", "-c", include_str!("hf_publish_client.py")]);
     if cfg.fixture_port.is_some() {
         command.env("HF_HUB_DISABLE_XET", "1");
     }
@@ -548,9 +545,8 @@ pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
             ..supervise::Limits::new(7 * 24 * supervise::HOUR)
         },
     );
-    let done = done.context(
-        "Hub upload did not confirm a commit; inspect the destination before retrying",
-    )?;
+    let done = done
+        .context("Hub upload did not confirm a commit; inspect the destination before retrying")?;
     ensure!(
         done.status.success(),
         "{}",

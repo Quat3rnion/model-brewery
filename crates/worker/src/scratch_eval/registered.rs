@@ -43,7 +43,8 @@ impl Config {
         ensure!(
             name_valid(&self.name)
                 && crate::is_digest(&self.sha256)
-                && (1..=crate::behavior_direction::MAX_REGISTERED_ROWS).contains(&self.size_per_side),
+                && (1..=crate::behavior_direction::MAX_REGISTERED_ROWS)
+                    .contains(&self.size_per_side),
             "invalid registered evaluation partition"
         );
         self.classifier.validate()

@@ -64,9 +64,10 @@ impl ScreenRequest {
                 && crate::is_digest(&self.confirmation_sha256)
                 && !self.direction_id.is_empty()
                 && (self.behavior.is_some() != self.registered.is_some())
-                && self.behavior.as_ref().is_none_or(|b| {
-                    matches!(b, Behavior::Slop | Behavior::Sycophancy)
-                })
+                && self
+                    .behavior
+                    .as_ref()
+                    .is_none_or(|b| { matches!(b, Behavior::Slop | Behavior::Sycophancy) })
                 && (self.marker.is_some() == self.marker_tokens.is_some())
                 && (self.registered.is_some() == self.marker.is_some())
                 && self
@@ -141,7 +142,10 @@ impl ScreenRequest {
         }
     }
 
-    pub fn load_pairs(&self, cache: &std::path::Path) -> Result<Vec<crate::behavior_direction::Pair>> {
+    pub fn load_pairs(
+        &self,
+        cache: &std::path::Path,
+    ) -> Result<Vec<crate::behavior_direction::Pair>> {
         match &self.registered {
             Some(registered) => crate::behavior_direction::load_registered(
                 cache,
@@ -298,7 +302,10 @@ impl ScreenReport {
                 && self.confirmation_sha256 == req.confirmation_sha256
                 && (req.registered.is_none()
                     || (Some(self.marker.as_str()) == req.marker.as_deref()
-                        && req.marker_tokens.as_ref().is_some_and(|t| *t == self.marker_tokens)))
+                        && req
+                            .marker_tokens
+                            .as_ref()
+                            .is_some_and(|t| *t == self.marker_tokens)))
                 && self.prompts == req.fit.held_out_pairs
                 && self.parent_hits <= self.prompts
                 && !self.marker.is_empty()
@@ -553,7 +560,6 @@ mod tests {
         let mut too_big = alpha.clone();
         too_big["alphas"] = json!([4.01]);
         assert!(ScreenRequest::parse(&too_big).is_err());
-
     }
 
     #[test]
@@ -622,7 +628,12 @@ mod tests {
             pareto: Vec::new(),
             selected: Vec::new(),
         };
-        let (pareto, selected) = super::frontier(&report.trials, report.prompts, report.parent_hits, request.max_children);
+        let (pareto, selected) = super::frontier(
+            &report.trials,
+            report.prompts,
+            report.parent_hits,
+            request.max_children,
+        );
         report.pareto = pareto;
         report.selected = selected;
         report.verify(&request).unwrap();

@@ -226,7 +226,10 @@ mod tests {
         screen(
             &request,
             &pairs,
-            &Stub { stock: stock.to_vec(), edited: edited.to_vec() },
+            &Stub {
+                stock: stock.to_vec(),
+                edited: edited.to_vec(),
+            },
             &Progress::disabled(),
         )
     }
@@ -284,7 +287,11 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     // content-addressed file; only built-in contrasts load a second pinned file.
     let confirm: Vec<_> = match &req.registered {
         Some(_) => pairs.clone(),
-        None => direction::load_pairs(&cache, req.behavior.expect("checked by parse"), &req.confirmation_sha256)?,
+        None => direction::load_pairs(
+            &cache,
+            req.behavior.expect("checked by parse"),
+            &req.confirmation_sha256,
+        )?,
     };
     let confirmation: Vec<_> = confirm
         .iter()
@@ -329,7 +336,9 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         model,
         path: &input.path,
     };
-    Ok(serde_json::to_value(screen(&req, &pairs, &trace, progress)?)?)
+    Ok(serde_json::to_value(screen(
+        &req, &pairs, &trace, progress,
+    )?)?)
 }
 
 fn screen(
@@ -367,8 +376,7 @@ fn screen(
         ensure!(
             encoded.len() == rows[0].tokens.len() + 1
                 && encoded.starts_with(&rows[0].tokens)
-                && usize::try_from(encoded[encoded.len() - 1])
-                    .is_ok_and(|id| tokens.contains(&id)),
+                && usize::try_from(encoded[encoded.len() - 1]).is_ok_and(|id| tokens.contains(&id)),
             "the configured marker text is not one of its marker tokens"
         );
         (text.clone(), tokens.clone(), Some((tokens.clone(), true)))

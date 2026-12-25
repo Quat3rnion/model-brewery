@@ -1,11 +1,11 @@
-use super::{PROMPTS, Runtime, dot_payload};
+use super::{dot_payload, Runtime, PROMPTS};
 use crate::{
     bounded,
     gguf_conversion::inventory::{Model, Tensor},
     sensitivity::matches_device,
     write_json,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use brewery_worker::{
     damage::CORPUS_LINES, is_digest, sensitivity::CORPUS_SHA256, weight_source::open_regular,
 };

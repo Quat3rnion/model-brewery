@@ -1,8 +1,8 @@
 use crate::{
     exl3_layer::half,
-    gguf_conversion::inventory::{Model, Namespace, Tensor, align},
+    gguf_conversion::inventory::{align, Model, Namespace, Tensor},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use std::{
     fs::File,
     io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
