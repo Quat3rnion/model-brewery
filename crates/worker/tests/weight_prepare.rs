@@ -72,7 +72,11 @@ impl Rig {
 
     fn succeed(&self, id: &str, job: Value, proof: &Proof) -> Value {
         let done = self.run(id, job, Some(proof));
-        let log = self.root.join("state/jobs").join(id).join("engine-stderr.log");
+        let log = self
+            .root
+            .join("state/jobs")
+            .join(id)
+            .join("engine-stderr.log");
         assert_eq!(
             done["state"],
             "succeeded",
@@ -145,13 +149,25 @@ fn a_prepared_large_source_can_be_read_proposed_and_applied() {
     let rig = Rig { root, dispatch };
 
     let standalone = src.join("model.safetensors");
-    fs::write(&standalone, shard("layer.weight", &[1., 2., 3., 4.], 65 << 20)).unwrap();
+    fs::write(
+        &standalone,
+        shard("layer.weight", &[1., 2., 3., 4.], 65 << 20),
+    )
+    .unwrap();
     let hf = src.join("model.hf");
     fs::create_dir(&hf).unwrap();
     let first = "model-00001-of-00002.safetensors";
     let second = "model-00002-of-00002.safetensors";
-    fs::write(hf.join(first), shard("layer.weight", &[1., 2., 3., 4.], 33 << 20)).unwrap();
-    fs::write(hf.join(second), shard("other.weight", &[5., 6., 7., 8.], 33 << 20)).unwrap();
+    fs::write(
+        hf.join(first),
+        shard("layer.weight", &[1., 2., 3., 4.], 33 << 20),
+    )
+    .unwrap();
+    fs::write(
+        hf.join(second),
+        shard("other.weight", &[5., 6., 7., 8.], 33 << 20),
+    )
+    .unwrap();
     fs::write(
         hf.join("model.safetensors.index.json"),
         json!({"weight_map":{"layer.weight":first,"layer.weight.padding":first,
@@ -165,8 +181,12 @@ fn a_prepared_large_source_can_be_read_proposed_and_applied() {
         ("hf", &hf, hf.join(first)),
     ] {
         let input = json!({"host":"b","kind":kind,"path":source});
-        let job = |kind: &str, options: Value| json!({"kind":kind,"inputs":[input],"options":options});
-        let inspect = job("weight_inspect", json!({"tensor":"layer.weight","index":[0,1]}));
+        let job =
+            |kind: &str, options: Value| json!({"kind":kind,"inputs":[input],"options":options});
+        let inspect = job(
+            "weight_inspect",
+            json!({"tensor":"layer.weight","index":[0,1]}),
+        );
         let denied = rig.run(&format!("{kind}-before"), inspect.clone(), None);
         assert_eq!(denied["error_code"], "weight_prepare_required", "{denied}");
 

@@ -1,6 +1,8 @@
 //! Worker settings and weight preparation through the real dispatcher, worker
 //! and detached supervisor, with a fixture engine.
-use brewery_worker::worker_settings::{Formats, Lane, Overrides, Proof, Settings, ToolChoice, ToolId};
+use brewery_worker::worker_settings::{
+    Formats, Lane, Overrides, Proof, Settings, ToolChoice, ToolId,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -108,7 +110,10 @@ impl Rig {
         command
             .env("BREWERY_DISPATCH_CONFIG", &self.dispatch)
             .args(args);
-        run(command, body.map(|b| b.to_string()).as_deref().map(str::as_bytes))
+        run(
+            command,
+            body.map(|b| b.to_string()).as_deref().map(str::as_bytes),
+        )
     }
 
     fn probe(&self, overrides: Overrides) -> Value {
@@ -177,8 +182,14 @@ fn a_probe_reports_values_tools_folders_and_the_build() {
         tools: tool(&helper),
         ..Overrides::default()
     });
-    assert_eq!(effective["values"]["cpu_threads"], json!({"value":2,"source":"override"}));
-    assert_eq!(effective["values"]["engine_stall_secs"]["source"], "baseline");
+    assert_eq!(
+        effective["values"]["cpu_threads"],
+        json!({"value":2,"source":"override"})
+    );
+    assert_eq!(
+        effective["values"]["engine_stall_secs"]["source"],
+        "baseline"
+    );
     let state = &effective["tools"]["weight_edit"];
     assert_eq!(state["ok"], true, "{state}");
     assert_eq!(state["sha256"], sha(&fs::read(&helper).unwrap()));
@@ -189,10 +200,16 @@ fn a_probe_reports_values_tools_folders_and_the_build() {
     assert_eq!(effective["protocol"], brewery_worker::PROTOCOL);
     assert!(effective["bounds"]["cpu_threads"]["max"].as_u64().unwrap() >= 2);
     let supported = effective["supported"].as_array().unwrap();
-    assert!(supported.contains(&json!("tools.admission")), "{supported:?}");
+    assert!(
+        supported.contains(&json!("tools.admission")),
+        "{supported:?}"
+    );
     assert!(!supported.contains(&json!("tools.gguf_safetensors")));
     // A probe starts no job.
-    assert_eq!(fs::read_dir(rig.root.join("state/jobs")).map_or(0, |d| d.count()), 0);
+    assert_eq!(
+        fs::read_dir(rig.root.join("state/jobs")).map_or(0, |d| d.count()),
+        0
+    );
 }
 
 #[test]
@@ -218,7 +235,10 @@ fn a_probe_refuses_a_tool_inside_a_model_folder_and_a_protected_folder() {
         &["settings-probe", "b"],
         Some(&serde_json::to_value(&private).unwrap()),
     );
-    assert!(refused["error"].as_str().unwrap().contains("directories:"), "{refused}");
+    assert!(
+        refused["error"].as_str().unwrap().contains("directories:"),
+        "{refused}"
+    );
 }
 
 #[test]
@@ -236,9 +256,14 @@ fn a_bad_tool_disables_only_the_work_that_needs_it() {
     let done = rig.finish("other-work");
     assert_eq!(done["state"], "succeeded", "{done}");
     // The job does not fall back to the installed tool.
-    let used = done["result"]["env"]["BREWERY_WEIGHT_EDIT"].as_str().unwrap();
+    let used = done["result"]["env"]["BREWERY_WEIGHT_EDIT"]
+        .as_str()
+        .unwrap();
     assert!(!used.ends_with("/engine"), "{used}");
-    assert_eq!(rig.probe(Overrides::default())["tools"]["weight_edit"]["ok"], true);
+    assert_eq!(
+        rig.probe(Overrides::default())["tools"]["weight_edit"]["ok"],
+        true
+    );
 }
 
 #[test]
@@ -274,11 +299,23 @@ fn a_configured_job_applies_settings_in_the_detached_supervisor() {
 
     // The same ID with the same settings is a retry. Other settings, or no
     // settings, are a different request.
-    assert_eq!(rig.start("configured", &fixture("env"), &chosen)["state"], "succeeded");
+    assert_eq!(
+        rig.start("configured", &fixture("env"), &chosen)["state"],
+        "succeeded"
+    );
     let other = settings(Overrides::default(), None);
-    assert_ne!(rig.start("configured", &fixture("env"), &other)["state"], "succeeded");
+    assert_ne!(
+        rig.start("configured", &fixture("env"), &other)["state"],
+        "succeeded"
+    );
     let plain = rig.dispatcher(&["start", "b", "configured"], Some(&fixture("env")));
-    assert!(plain["error"].as_str().unwrap().contains("different request"), "{plain}");
+    assert!(
+        plain["error"]
+            .as_str()
+            .unwrap()
+            .contains("different request"),
+        "{plain}"
+    );
 }
 
 #[test]
@@ -338,7 +375,10 @@ fn resource_floors_and_concurrency_come_from_the_settings() {
         ),
     );
     let done = rig.finish("ram");
-    assert!(done["error"].as_str().unwrap().contains("free RAM"), "{done}");
+    assert!(
+        done["error"].as_str().unwrap().contains("free RAM"),
+        "{done}"
+    );
     // An explicit job request above the old default of one concurrent job and
     // four threads needs a configured job.
     let cpus = thread::available_parallelism().unwrap().get().min(6);
@@ -411,7 +451,10 @@ fn preparation_makes_a_large_source_readable_without_hashing_it_again() {
     assert_eq!(result["basis"], "operator_local");
     assert_eq!(result["bundle_sha256"], bundle);
     assert_eq!(result["members"], 2);
-    assert_eq!(result["bytes"], members.iter().map(|m| m.bytes).sum::<u64>());
+    assert_eq!(
+        result["bytes"],
+        members.iter().map(|m| m.bytes).sum::<u64>()
+    );
     let store = rig.root.join("state/weight-proofs").join(&bundle);
     let index = fs::read(store.join("index.json")).unwrap();
     assert_eq!(result["index_sha256"], sha(&index));
@@ -421,7 +464,10 @@ fn preparation_makes_a_large_source_readable_without_hashing_it_again() {
         witnesses["files"][0]["chunk_sha256"][64],
         sha(&files[0].1[64 << 20..])
     );
-    assert_eq!(fs::metadata(&store).unwrap().permissions().mode() & 0o077, 0);
+    assert_eq!(
+        fs::metadata(&store).unwrap().permissions().mode() & 0o077,
+        0
+    );
 
     let proven = settings(
         Overrides::default(),
@@ -438,7 +484,10 @@ fn preparation_makes_a_large_source_readable_without_hashing_it_again() {
         done["result"]["env"]["BREWERY_WEIGHT_CHUNK_INDEX"],
         json!(store.join("index.json"))
     );
-    assert_eq!(done["result"]["env"]["BREWERY_WEIGHT_CHUNK_INDEX_SHA256"], sha(&index));
+    assert_eq!(
+        done["result"]["env"]["BREWERY_WEIGHT_CHUNK_INDEX_SHA256"],
+        sha(&index)
+    );
     let state: Value =
         serde_json::from_slice(&fs::read(rig.root.join("state/jobs/after/state.json")).unwrap())
             .unwrap();
@@ -461,17 +510,29 @@ fn preparation_makes_a_large_source_readable_without_hashing_it_again() {
 fn a_cancelled_or_refused_preparation_leaves_nothing_selectable() {
     let rig = Rig::new(|_, _| {});
     let source = rig.src.join("sparse.safetensors");
-    fs::File::create(&source).unwrap().set_len(16 << 30).unwrap();
-    rig.dispatcher(&["start", "b", "stop"], Some(&prepare(&source, "safetensors")));
+    fs::File::create(&source)
+        .unwrap()
+        .set_len(16 << 30)
+        .unwrap();
+    rig.dispatcher(
+        &["start", "b", "stop"],
+        Some(&prepare(&source, "safetensors")),
+    );
     let until = Instant::now() + Duration::from_secs(30);
     loop {
         let reply = rig.status("stop");
-        if reply["progress_detail"]["completed"].as_u64().is_some_and(|n| n > 0) {
+        if reply["progress_detail"]["completed"]
+            .as_u64()
+            .is_some_and(|n| n > 0)
+        {
             assert_eq!(reply["progress_detail"]["unit"], "bytes");
             assert_eq!(reply["progress_detail"]["total"], 16u64 << 30);
             break;
         }
-        assert!(reply["state"] != "failed" && Instant::now() < until, "{reply}");
+        assert!(
+            reply["state"] != "failed" && Instant::now() < until,
+            "{reply}"
+        );
         thread::sleep(Duration::from_millis(50));
     }
     rig.dispatcher(&["cancel", "b", "stop"], None);
@@ -487,12 +548,18 @@ fn a_cancelled_or_refused_preparation_leaves_nothing_selectable() {
     );
     rig.start("late", &prepare(&source, "safetensors"), &slow);
     let done = rig.finish("late");
-    assert!(done["error"].as_str().unwrap().contains("deadline"), "{done}");
+    assert!(
+        done["error"].as_str().unwrap().contains("deadline"),
+        "{done}"
+    );
     assert!(!rig.root.join("state/weight-proofs").exists());
 
     let outside = rig.root.join("outside.safetensors");
     fs::write(&outside, b"x").unwrap();
-    let denied = rig.dispatcher(&["start", "b", "out"], Some(&prepare(&outside, "safetensors")));
+    let denied = rig.dispatcher(
+        &["start", "b", "out"],
+        Some(&prepare(&outside, "safetensors")),
+    );
     assert_eq!(denied["state"], "failed", "{denied}");
 }
 
@@ -501,7 +568,10 @@ fn a_remote_editor_can_prepare_its_own_source_only() {
     let rig = Rig::new(|_, config| config["weight_editor_host"] = json!("b"));
     let source = rig.src.join("model.safetensors");
     fs::write(&source, b"prepared bytes").unwrap();
-    rig.dispatcher(&["start", "b", "prep"], Some(&prepare(&source, "safetensors")));
+    rig.dispatcher(
+        &["start", "b", "prep"],
+        Some(&prepare(&source, "safetensors")),
+    );
     let done = rig.finish("prep");
     assert_eq!(done["result"]["members"], 1, "{done}");
     let mut other = prepare(&source, "safetensors");

@@ -72,9 +72,7 @@ struct Record {
 /// The index file of a record. Settings name a record only by digest, so the
 /// worker always derives the path itself.
 pub fn index_path(root: &Path, proof: &Proof) -> PathBuf {
-    root.join(DIRECTORY)
-        .join(&proof.bundle_sha256)
-        .join(INDEX)
+    root.join(DIRECTORY).join(&proof.bundle_sha256).join(INDEX)
 }
 
 fn members(path: &Path, kind: &str) -> Result<Vec<Member>> {
@@ -180,12 +178,11 @@ fn hash_one(shared: &Shared, index: usize, pipelined: bool) -> Result<chunks::Wi
         "{SOURCE_CHANGED}: a member changed before it was read"
     );
     let bytes = member.stamp.bytes;
-    let (sha256, chunk_sha256) =
-        chunks::hash_member(&mut input, bytes, pipelined, &mut |count| {
-            ensure!(!shared.stop.load(Ordering::Relaxed), "preparation stopped");
-            shared.read.fetch_add(count, Ordering::Relaxed);
-            Ok(())
-        })?;
+    let (sha256, chunk_sha256) = chunks::hash_member(&mut input, bytes, pipelined, &mut |count| {
+        ensure!(!shared.stop.load(Ordering::Relaxed), "preparation stopped");
+        shared.read.fetch_add(count, Ordering::Relaxed);
+        Ok(())
+    })?;
     ensure!(
         input.read(&mut [0])? == 0 && Stamp::new(&input.metadata()?) == member.stamp,
         "{SOURCE_CHANGED}: a member changed while it was read"
@@ -202,18 +199,15 @@ fn hash_one(shared: &Shared, index: usize, pipelined: bool) -> Result<chunks::Wi
 /// 100 ms and stops the pass with an error. A failed pass publishes nothing.
 /// Reader threads that block in the kernel are left behind, so that a hung
 /// source cannot hold the caller.
-pub fn prepare(
-    options: &Options,
-    tick: &mut dyn FnMut(Progress) -> Result<()>,
-) -> Result<Value> {
+pub fn prepare(options: &Options, tick: &mut dyn FnMut(Progress) -> Result<()>) -> Result<Value> {
     let Options {
-        root,
-        source,
-        kind,
-        ..
+        root, source, kind, ..
     } = *options;
     absolute(source)?;
-    ensure!(supports(kind), "preparation needs an hf or safetensors source");
+    ensure!(
+        supports(kind),
+        "preparation needs an hf or safetensors source"
+    );
     let members_before = members(source, kind)?;
     let total = members_before
         .iter()
