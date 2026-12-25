@@ -675,7 +675,7 @@ fn subdirectories_of_a_snapshot_are_not_members() {
 
     // A folder that gains a cache does not change.
     fs::rename(&aside, &cache).unwrap();
-    fs::create_dir(dir.join("unrelated")).unwrap();
+    fs::create_dir(dir.join(".git")).unwrap();
     std::os::unix::fs::symlink("/etc/hostname", cache.join("link")).unwrap();
     rig.start("cached", &inspect(&dir, "hf"), &proven);
     let cached = rig.finish("cached");
@@ -1014,6 +1014,32 @@ fn a_probe_never_runs_a_wrapper_and_shows_no_gpu_to_a_version_probe() {
         );
     }
     assert_eq!(effective["tools"]["weight_edit"]["version"], "cuda= hip=");
+}
+
+#[test]
+fn a_visible_subfolder_is_refused_by_name_and_never_dropped() {
+    let rig = Rig::new(|_, _| {});
+    let dir = rig.src.join("snapshot");
+    snapshot(&dir);
+    rig.dispatcher(&["start", "b", "prep"], Some(&prepare(&dir, "hf")));
+    let proof = proof_of(&rig.finish("prep"));
+    fs::create_dir(dir.join("vision")).unwrap();
+    fs::write(dir.join("vision/processor.json"), "{}").unwrap();
+    let denied = rig.start(
+        "proven",
+        &inspect(&dir, "hf"),
+        &settings(Overrides::default(), Some(proof)),
+    );
+    assert_eq!(denied["error_code"], "weight_source_changed", "{denied}");
+    for (id, job) in [
+        ("prepare", prepare(&dir, "hf")),
+        ("inspect", inspect(&dir, "hf")),
+    ] {
+        let denied = rig.dispatcher(&["start", "b", id], Some(&job));
+        assert_eq!(denied["state"], "failed", "{denied}");
+        let error = denied["error"].as_str().unwrap();
+        assert!(error.contains("subfolder `vision`"), "{error}");
+    }
 }
 
 #[test]

@@ -412,8 +412,9 @@ pub fn editor_input(
         for (i, child) in fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))?.enumerate() {
             ensure!(i < 4096, "Too many HF model files");
             let child = child?;
-            // A subdirectory, such as a Hub client cache, is never a member.
-            if child.file_type()?.is_dir() {
+            if child.file_type()?.is_dir()
+                && crate::weight_source::ignored_directory(&child.file_name())?
+            {
                 continue;
             }
             let name = child.file_name();
