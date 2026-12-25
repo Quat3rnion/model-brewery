@@ -1,0 +1,14 @@
+{
+  "comment": "Floors are the measured values of 2026-12-25, rounded down. Raise a floor when coverage goes up. Never lower one to make a change pass.",
+  "goal": { "lines": 90, "branches": 80 },
+  "floors": {
+    "rust/controller": { "lines": 83 },
+    "rust/engine": { "lines": 45 },
+    "rust/eval": { "lines": 81 },
+    "rust/halogen-proof": { "lines": 31 },
+    "rust/hash-pool": { "lines": 94 },
+    "rust/trace-parity": { "lines": 93 },
+    "rust/worker": { "lines": 81 },
+    "web": { "lines": 28, "branches": 29 }
+  }
+}

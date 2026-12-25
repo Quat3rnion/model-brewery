@@ -104,3 +104,19 @@ jobs:
         env:
           SCAN_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           SCAN_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+
+  # Its own job: it builds and runs the Rust tests again with instrumentation.
+  coverage:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev pkg-config openssh-server
+      - run: rustup toolchain install
+      - run: npm ci
+        working-directory: web
+      - run: ci/coverage.sh

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run every Python test file in qualification/, tools/ and deploy/lan/.
+"""Run every Python test file in ci/, qualification/, tools/ and deploy/lan/.
 
 Each file runs in its own process. A file that needs a third-party package, a
 program or a host artifact is listed in NEEDS. It is reported as SKIP with the
@@ -16,7 +16,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-DIRECTORIES = ("qualification", "tools", "tools/heretic", "deploy/lan")
+DIRECTORIES = ("ci", "qualification", "tools", "tools/heretic", "deploy/lan")
 
 # Python module names, "program:NAME", "env:NAME", or "manual:REASON". A file
 # that needs "pytest" runs under pytest, because its tests are pytest functions.

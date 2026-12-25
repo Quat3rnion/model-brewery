@@ -75,5 +75,16 @@ export default defineConfig({
   build: { outDir: 'dist', emptyOutDir: true, sourcemap: false },
   server: { host: '127.0.0.1', port: DEV_PORT, strictPort: true, proxy },
   preview: { host: '127.0.0.1', port: PREVIEW_PORT, strictPort: true, proxy },
-  test: { include: ['src/**/*.test.ts'], environment: 'node' },
+  test: {
+    include: ['src/**/*.test.ts'],
+    environment: 'node',
+    // Every source file counts, also one that no test imports.
+    coverage: {
+      provider: 'v8',
+      include: ['src/**/*.{ts,svelte}'],
+      exclude: ['src/**/*.test.ts', 'src/**/*.d.ts', 'src/lib/contract.gen.ts'],
+      reporter: ['text-summary', 'json-summary'],
+      reportsDirectory: '../target/coverage/web',
+    },
+  },
 });
