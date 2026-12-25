@@ -4988,8 +4988,13 @@ the same host removes them.
 - A stale `revision` gets 409 `revision_conflict`.
 - A value outside its range, or outside `resource_bounds` that the dispatch
   configuration sets, gets 422 `invalid_setting` with `field`.
-- `directories` adds model folders. Only a remote editor and the backend editor
-  take them. The local editor uses Model directories.
+- `directories` is the full list of model folders of the lane. It replaces the
+  installed list. An absent value keeps the installed list, and the verified
+  result shows that list. Only a remote editor and the backend editor take it.
+  The local editor uses Model directories.
+- The change is not refused when it removes a folder that holds registered
+  models. `outside_models` of the lane names them. A weight job on one of them
+  fails and names the model.
 
 The controller then checks the settings on the worker. The reply arrives when
 the check ends, or after 3 seconds with the lane status `checking`. The check
@@ -5007,13 +5012,16 @@ continues, and the event feed reports its end. `status` is one of these:
 A failed check never excludes a host. `probe_worker_settings` with `overrides`
 checks a draft. The result is in `draft` of the lane, and nothing is saved.
 
+If `update_worker` or `rollback_worker` fails, `update.reason` of the lane
+keeps the reason until the next attempt or a controller restart.
+
 A job takes a snapshot of the settings when the controller allocates it. A
 relaunch and a recovery use the same snapshot. A job with settings starts only
 through `start-configured`. An older worker or dispatcher fails that job with
 `error_code` `setting_unavailable`. A job without settings runs as before, so
 an older worker stays usable. Transfers and cache cleanup take no settings.
 
-A backend model in an added folder can be registered in the Library and read by
+A backend model in a listed folder can be registered in the Library and read by
 weight jobs. It is not a download receipt: it cannot be published as one.
 
 ### Weight preparation

@@ -3,7 +3,7 @@
 use super::{Admin, infra_policy::Policy, record_audit, verified_editor};
 use crate::{
     App, Error,
-    domain::{Envelope, Host, Job, State as JobState},
+    domain::{Envelope, Host, Job, Model, State as JobState},
     infra_hosts::{UpdateStatus, WORKER_BUSY},
     store::Store,
     web::ApiError,
@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -123,6 +123,7 @@ pub(super) struct Memory {
     sequence: u64,
     checks: BTreeMap<(String, &'static str), u64>,
     updates: BTreeSet<(String, &'static str)>,
+    update_errors: BTreeMap<(String, &'static str), String>,
     drafts: BTreeMap<(String, &'static str), (u64, Value)>,
 }
 
@@ -368,12 +369,27 @@ fn takes_settings(kind: &str) -> bool {
     )
 }
 
+/// Whether a saved directory list holds this path. The list is the full list
+/// of the lane, so a path outside it is not readable.
+fn listed(directories: &[PathBuf], path: &Path) -> bool {
+    path.components()
+        .all(|part| part != std::path::Component::ParentDir)
+        && directories.iter().any(|root| path.starts_with(root))
+}
+
+/// A Library entry that the operator registered for a weight editor. Job
+/// outputs are not in a model directory, and the editor reads them anyway.
+fn needs_directory(model: &Model) -> bool {
+    model.job_id.is_none() && matches!(model.kind.as_str(), "gguf" | "hf" | "safetensors" | "hgn")
+}
+
 /// The envelope that a job must run with. `None`: the job takes the path
 /// without settings, so that an older worker stays usable.
 ///
 /// The caller holds the store lock.
 pub(crate) fn snapshot(
     app: &App,
+    store: &Store,
     job: &Job,
     envelope: &Envelope,
 ) -> Result<Option<Settings>, Error> {
@@ -390,6 +406,20 @@ pub(crate) fn snapshot(
         .remove(lane_key(lane))
         .unwrap_or_default();
     let overrides = row.parsed()?;
+    if let Some(directories) = &overrides.directories
+        && (crate::weights::is_kind(&job.kind) || job.kind == PREPARE)
+        && let Some(input) = envelope.inputs.first()
+        && let Some(model) = store.model(&input.id)?
+        && needs_directory(&model)
+        && !listed(directories, Path::new(&model.path))
+    {
+        return Err(format!(
+            "The model {} is outside the model directories of this weight editor. \
+             Add its folder in the worker settings.",
+            model.name
+        )
+        .into());
+    }
     let reads = crate::weights::is_kind(&job.kind)
         && envelope
             .inputs
@@ -953,6 +983,12 @@ pub(super) async fn update(
         {
             return Err(Fail::conflict("worker_busy", "An update is already running"));
         }
+        admin
+            .lanes
+            .lock()
+            .map_err(Fail::storage)?
+            .update_errors
+            .remove(&key);
         (target, row)
     };
     let task = {
@@ -977,6 +1013,11 @@ pub(super) async fn update(
             }
             if let Ok(mut memory) = admin.lanes.lock() {
                 memory.updates.remove(&key);
+                if let Err(error) = &result {
+                    let change = if rollback { "rollback" } else { "update" };
+                    let reason = format!("The last {change} failed: {}", error.1);
+                    memory.update_errors.insert(key, bounded(reason));
+                }
             }
             if result.is_ok() {
                 // The installation changed: verify the settings on it.
@@ -1046,11 +1087,7 @@ pub(crate) fn backend_directory(app: &App, path: &Path) -> bool {
         .and_then(|mut policy| policy.lanes.remove(lane_key(Lane::Editor)))
         .and_then(|row| row.parsed().ok())
         .and_then(|overrides| overrides.directories)
-        .is_some_and(|directories| {
-            path.components()
-                .all(|part| part != std::path::Component::ParentDir)
-                && directories.iter().any(|root| path.starts_with(root))
-        })
+        .is_some_and(|directories| listed(&directories, path))
 }
 
 #[derive(Deserialize)]
@@ -1321,12 +1358,13 @@ pub(super) fn view(
         let current = |revision: u64, binding: &str| {
             revision == row.revision && binding == target.binding
         };
-        let (checking, updating, draft) = {
+        let (checking, updating, draft, update_error) = {
             let memory = admin.lanes.lock().map_err(|_| "lane state")?;
             (
                 memory.checks.contains_key(&key),
                 memory.updates.contains(&key),
                 memory.drafts.get(&key).map(|d| d.1.clone()),
+                memory.update_errors.get(&key).cloned(),
             )
         };
         let (status, reason) = if updating {
@@ -1383,11 +1421,28 @@ pub(super) fn view(
                 "completed_at_ms":record.result.completed_at_ms,
                 "state":if record.changed { "changed" } else { "ready" }}));
         }
+        let outside: Vec<String> = match requested.as_ref().ok().and_then(|r| r.directories.as_ref())
+        {
+            Some(directories) if target.takes_directories() => store
+                .models()?
+                .into_iter()
+                .filter(|model| {
+                    model.host == host.id
+                        && needs_directory(model)
+                        && !listed(directories, Path::new(&model.path))
+                })
+                .map(|model| model.name)
+                .collect(),
+            _ => Vec::new(),
+        };
         let mut lane = json!({
             "id":lane_key(target.lane), "label":target.label(), "revision":row.revision,
             "status":status, "requested":requested.unwrap_or_default(),
             "fields":fields(app, &target, effective), "proofs":proofs,
         });
+        if !outside.is_empty() {
+            lane["outside_models"] = json!(outside);
+        }
         if let Some(reason) = reason {
             lane["reason"] = json!(reason);
         }
@@ -1412,6 +1467,9 @@ pub(super) fn view(
                 && lane.get("build").is_none()
             {
                 lane["build"] = json!(build);
+            }
+            if let Some(error) = update_error {
+                update.reason = Some(error);
             }
             lane["update"] = serde_json::to_value(update)?;
         }

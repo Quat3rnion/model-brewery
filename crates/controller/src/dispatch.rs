@@ -1236,7 +1236,7 @@ fn allocate_locked(app: &App) -> Result<(Vec<Job>, Vec<Snapshot>), Error> {
         if !pool_slot {
             job.dispatch_resources.concurrency = None;
         }
-        let settings = match worker_lanes::snapshot(app, &job, &envelope) {
+        let settings = match worker_lanes::snapshot(app, &store, &job, &envelope) {
             Ok(settings) => settings,
             Err(error) if !store_fatal(&*error) => {
                 job.error_code = Some("setting_unavailable".into());
