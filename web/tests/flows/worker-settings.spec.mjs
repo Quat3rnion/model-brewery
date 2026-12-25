@@ -252,7 +252,7 @@ test('a dropped folder names the models that the worker loses, before and after 
   await warning.getByRole('button', { name: 'Add /models' }).click();
   await save(page).click();
   await expect(warning).toHaveCount(0);
-  expect(actions(controller).at(-1)).toMatchObject({ action: 'set_worker_settings', overrides: { directories: ['/arboretum', '/models'] } });
+  await expect.poll(() => actions(controller).at(-1)).toMatchObject({ action: 'set_worker_settings', overrides: { directories: ['/arboretum', '/models'] } });
 });
 
 test('a reset is a way back from a saved list that leaves out a model', async ({ page, controller }) => {
