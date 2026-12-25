@@ -1,5 +1,7 @@
 import { obj } from './reports';
 import { readDirectories, type Directories } from './model-directories';
+import { readLanes } from './worker-settings';
+import type { WorkerLane } from './contract.gen';
 import type { Blocker } from './blockers';
 
 export const limits = {
@@ -41,6 +43,8 @@ export interface HostPolicy {
   resource_bounds: Record<string, {min: number; max: number}>;
   resources: Record<string, number>; effective_resources: Record<string, number>;
   resourceEditable: boolean;
+  /** Null from a controller that does not report worker settings. */
+  lanes: WorkerLane[]|null;
 }
 const integer = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
 const strings = (x: unknown): x is string[] => Array.isArray(x) && x.every(v => typeof v === 'string');
@@ -66,7 +70,7 @@ export function parseHostPolicies(value: unknown): HostPolicy[] | null {
     const resourceEditable = !!obj(h.resources) && Object.keys(obj(h.resources)!).every(k => Object.hasOwn(bounds,k) && Object.hasOwn(resources,k));
     out.push({directories:readDirectories(h.model_directories),weightEditor:readWeightEditor(h.weight_editor), id:h.id, name:typeof h.name === 'string' ? h.name : h.id, revision:h.revision, paused:h.paused, draining:h.draining,
       installed_jobs:h.installed_jobs, allowed_jobs:h.allowed_jobs, disabled_jobs:h.disabled_jobs, resource_bounds:bounds,
-      resources, effective_resources:numbers(h.effective_resources), resourceEditable});
+      resources, effective_resources:numbers(h.effective_resources), resourceEditable, lanes:readLanes(h.lanes)});
   }
   return out;
 }

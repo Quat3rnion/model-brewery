@@ -10,6 +10,8 @@
   import JobResult from '../components/results/JobResult.svelte';
   import { obj } from '../lib/reports';
   import { jobFixHint } from '../lib/job-hint';
+  import WeightFix from '../components/worker/WeightFix.svelte';
+  import { weightFix } from '../lib/worker-settings';
   import { JobReader } from '../lib/job-reader.svelte';
   import LoadError from '../components/LoadError.svelte';
   import { lastQueue, placeText, queuePlaces } from '../lib/queue';
@@ -31,7 +33,7 @@
   const history = $derived(summarizeHistory(detail?.events ?? []));
   const job = $derived(detail && summary ? { ...detail, ...summary, result: detail.result, events: detail.events } : ((detail ?? summary) as JobDetail | null | undefined));
   const elapsed = $derived(job ? formatElapsed(job.started_at, job.finished_at) : '');
-  const hint = $derived(isTerminal(job?.state) && job?.state !== 'succeeded' ? jobFixHint(job?.error, job?.host, id) : null);
+  const hint = $derived(isTerminal(job?.state) && job?.state !== 'succeeded' && !(job && weightFix(job)) ? jobFixHint(job?.error, job?.host, id) : null);
   const hasResult = $derived(!!job?.has_result || (detail?.result !== undefined && detail?.result !== null));
   const place = $derived(queuePlaces(brewery.state?.jobs ?? []).get(id));
   const prompt = $derived(job?.prompt_id ? prompts.find((p) => p.id === job.prompt_id) : null);
@@ -87,6 +89,7 @@
     {#if job.state === 'cancelled'}
       <p class="note warn">This job was cancelled. Partial outputs are excluded.</p>
     {/if}
+    {#if isTerminal(job.state)}<WeightFix {job} />{/if}
     {#if hint}
       <p class="small muted break">{hint.text}{#if hint.path}{' '}<code>{hint.path}</code>{/if}{#if hint.href}{' '}<a href={hint.href}>{hint.label}</a>{/if}</p>
     {/if}

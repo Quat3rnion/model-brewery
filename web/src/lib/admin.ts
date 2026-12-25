@@ -68,6 +68,10 @@ function auditDetail(a: Record<string, unknown>): string | null {
       return typeof a.enabled === 'boolean' ? (a.enabled ? 'Enable weight editing' : 'Disable weight editing') : null;
     case 'setup_weight_editor':
       return s(a.model_directory) && `Editor model directory: ${a.model_directory}`;
+    case 'set_worker_settings':
+    case 'update_worker':
+    case 'rollback_worker':
+      return s(a.lane) && `Part of the worker: ${a.lane}`;
     case 'set_model_directories':
       if (typeof a.path !== 'string') return null;
       if (a.change === 'add') return `Approve read access: ${a.path}`;

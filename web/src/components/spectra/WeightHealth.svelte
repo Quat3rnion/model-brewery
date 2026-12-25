@@ -3,6 +3,7 @@
   // weight_spectra job with POST /api/weight-spectra (shared Submission helper,
   // with an idempotency key). By default the controller compares with the
   // parent. The panel then reads the job (GET only) until it is terminal.
+  import WeightFix from '../worker/WeightFix.svelte';
   import { api } from '../../lib/api';
   import { brewery } from '../../lib/store.svelte';
   import { Submission } from '../../lib/submit.svelte';
@@ -180,6 +181,7 @@
       {:else if job && job.state !== 'succeeded'}The job ended as {job.state}.{#if job.error}{` ${job.error}`}{/if}
       {:else if job && !result}The job result is not a weight_spectra result.{/if}
     </div>
+    <WeightFix {job} />
 
     {#if result}
       <dl class="prov xs">

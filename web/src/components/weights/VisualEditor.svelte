@@ -4,6 +4,7 @@
   // and one job per 2-D tile, never one per cell. Earlier reads with equal
   // options are reused. Every read and proposal carries the source fingerprint
   // from the inventory, so a changed file is refused.
+  import WeightFix from '../worker/WeightFix.svelte';
   import { untrack } from 'svelte';
   import { SvelteMap } from 'svelte/reactivity';
   import { errorText } from '../../lib/api';
@@ -552,7 +553,7 @@
           <div><button type="button" class="btn small" onclick={() => (removed = null)}>Dismiss</button></div>
         </div>
       {/if}
-      {#if inventoryError}<p class="note bad" role="alert">{inventoryError}</p>{/if}
+      {#if inventoryError}<p class="note bad" role="alert">{inventoryError}</p><WeightFix job={inventoryJobFound} />{/if}
       {#if inventoryDetailError}<p class="note bad" role="alert">{inventoryDetailError} The workbench will retry the job details.</p>{/if}
       {#if reads.replayed && acceptedReadMode === 'inventory'}
         <SubmitStatus s={reads} />
@@ -623,7 +624,7 @@
             <JobState job={tileJobFound} />
           </div>
         {/if}
-        {#if tileError}<p class="note bad" role="alert">{tileError}</p>{/if}
+        {#if tileError}<p class="note bad" role="alert">{tileError}</p><WeightFix job={tileJobFound} />{/if}
         {#if reads.replayed && acceptedReadMode === 'tile'}
           <SubmitStatus s={reads} />
         {/if}

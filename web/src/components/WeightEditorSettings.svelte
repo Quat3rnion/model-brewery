@@ -4,8 +4,8 @@
   import { brewery } from '../lib/store.svelte';
   import { WEIGHT_SOURCES, modelLabel } from '../lib/format';
   import type { HostPolicy, PolicyAction } from '../lib/host-policy';
-  let {host,active,policies,busy,save,onDirty}:
-    {host:HostPolicy; active:boolean; policies:HostPolicy[]; busy:boolean; save:(action:PolicyAction,label:string)=>Promise<boolean>; onDirty:(dirty:boolean)=>void} = $props();
+  let {host,active,policies,busy,save,onDirty,formatsBelow=false}:
+    {host:HostPolicy; active:boolean; /** The worker settings have a switch for each format. */ formatsBelow?:boolean; policies:HostPolicy[]; busy:boolean; save:(action:PolicyAction,label:string)=>Promise<boolean>; onDirty:(dirty:boolean)=>void} = $props();
   const uid = $props.id();
   const headingId = $derived(active ? 'weight-settings-h' : `${uid}-weights`);
   const w = $derived(host.weightEditor);
@@ -41,7 +41,7 @@
   }
 </script>
 <section id={active ? 'weight-editor-settings' : undefined} class="stack" aria-labelledby={headingId}>
-  <div class="row"><h4 id={headingId} tabindex="-1">Weight editing</h4><Badge tone={w?.enabled ? 'ok':'muted'} label={!w || (!w.available && !w.setup && !w.reason) ? 'Not reported' : w.enabled ? 'Enabled' : w.available ? 'Disabled' : 'Setup required'} /></div>
+  <div class="row"><h5 id={headingId} tabindex="-1">Weight editing</h5><Badge tone={w?.enabled ? 'ok':'muted'} label={!w || (!w.available && !w.setup && !w.reason) ? 'Not reported' : w.enabled ? 'Enabled' : w.available ? 'Disabled' : 'Setup required'} /></div>
   {#if !w || (!w.available && !w.setup && !w.reason)}<p class="note warn">The controller did not report how to set up weight editing on this host.</p>
   {/if}
   {#if w?.reason}<p class="note" class:warn={!w.available}>{w.reason}</p>{/if}
@@ -92,9 +92,9 @@
     {/if}
   {/if}
   {#if w?.available}
-    {#if host.paused}<p class="note warn">New jobs are paused. Resume admission in the host policy below before submitting an edit.</p>{/if}
+    {#if host.paused}<p class="note warn">New jobs are paused. Resume admission in Admission and resource limits before submitting an edit.</p>{/if}
     <div class="coverage">
-      {#each features as [key,label,help]}
+      {#each formatsBelow ? features.slice(0,4) : features as [key,label,help]}
         <div class="row small"><span>{label}{#if help}<br /><span class="xs muted">{help}</span>{/if}</span>
           <Badge tone={w.enabled && w.capabilities[key] && !host.disabled_jobs.includes(key) && !host.paused ? 'ok':'muted'} label={host.disabled_jobs.includes(key) ? 'Restricted by policy' : !w.enabled ? 'Off' : !w.capabilities[key] ? 'Not available' : host.paused ? 'Paused' : 'Enabled'} />
         </div>
@@ -106,4 +106,4 @@
     {/if}
   {/if}
 </section>
-<style>.owners {margin:0; padding-inline-start:var(--s-5);} .coverage { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,18rem),1fr)); gap:var(--s-2) var(--s-5); } .coverage .row {justify-content:space-between;} section {overflow-wrap:anywhere;min-width:0;padding-bottom:var(--s-4);border-bottom:1px solid var(--line-soft);}</style>
+<style>h5 {margin:0;font-size:var(--fs-sm);font-weight:600;} .owners {margin:0; padding-inline-start:var(--s-5);} .coverage { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,18rem),1fr)); gap:var(--s-2) var(--s-5); } .coverage .row {justify-content:space-between;} section {overflow-wrap:anywhere;min-width:0;}</style>

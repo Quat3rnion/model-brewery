@@ -57,6 +57,12 @@
   import { JobReader } from '../lib/job-reader.svelte';
   import LoadError from '../components/LoadError.svelte';
   import type { JobSummary, Model } from '../lib/types';
+  import { api } from '../lib/api';
+  import type { WorkerLane } from '../lib/contract.gen';
+  import { openAt } from '../lib/focus';
+  import WeightFix from '../components/worker/WeightFix.svelte';
+  import WeightPreparation from '../components/worker/WeightPreparation.svelte';
+  import { isPreparable, lanesOf, needsRecord, preparation, settingsLink, weightLane } from '../lib/worker-settings';
 
   const models = $derived(brewery.state?.models ?? []);
   const hosts = $derived(brewery.state?.hosts ?? []);
@@ -106,6 +112,25 @@
     const c = caps[kind];
     return c.allowed ? [] : [sentence(c.reason ?? `${capLabels[kind]} is not enabled on this worker.`)];
   }
+
+  // ---- Record of a large source. The worker cannot read its weights without one. ----
+  let lane = $state.raw<WorkerLane>();
+  async function readLane() {
+    const host = source?.host;
+    if (!host) return;
+    try {
+      const next = weightLane(lanesOf(await api.adminState(), host));
+      if (source?.host === host) lane = next;
+    } catch { /* The link to the settings stays. That page shows the error. */ }
+  }
+  keyed(() => source && isPreparable(source) ? source.host : '', (host) => {
+    lane = undefined;
+    if (host) void readLane();
+  });
+  const record = $derived(source && lane && needsRecord(source) ? preparation(lane, source, brewery.jobs) : null);
+  // Some installations read a source with another proof. Then a record is not needed.
+  const readsWork = $derived(jobs.some((j) => j.kind === 'weight_inspect' && j.state === 'succeeded' && j.input_ids[0] === sourceId));
+  const showRecord = $derived(!!record && !(record.state === 'none' && readsWork));
 
   // ---- Mode. ----
   let mode = $state<'manual' | 'auto'>('manual');
@@ -440,6 +465,14 @@
         {#if caps.weight_inspect.allowed && formatAllowed}
           <p class="xs muted">Visual reads: {#if visual.allowed}enabled{:else}<a href={visual.fixAnchor}>{sentence(visual.reason!)}</a>{/if}</p>
         {/if}
+        {#if source && lane && showRecord}
+          <div class="record">
+            <h3>Preparation for weight reading</h3>
+            {#key source.id}<WeightPreparation model={source} {lane} reload={readLane} />{/key}
+            {#if record?.state === 'ready'}<div><button type="button" class="btn small" onclick={() => openAt(() => document.getElementById('w-make-h'))}>Go to the tensor list</button></div>{/if}
+          </div>
+        {/if}
+        {#if isPreparable(source)}<a class="small" href={settingsLink(source.host, 'weight-reading', source.id)}>Weight reading settings</a>{/if}
         <a class="small" href="#/settings/infrastructure?host={encodeURIComponent(source.host)}&section=policy">Settings for {hostName(hosts, source.host)}</a>
       {/if}
     </div>
@@ -447,7 +480,7 @@
 
   <section class="panel" aria-labelledby="w-make-h">
     <header>
-      <h2 id="w-make-h">Choose and change weights</h2>
+      <h2 id="w-make-h" tabindex="-1">Choose and change weights</h2>
       {#if access?.allowed}<div class="segmented" role="radiogroup" aria-label="Editing mode">
         <label class:on={mode === 'manual'}><input type="radio" name="w-mode" bind:group={mode} value="manual" disabled={!caps.weight_propose.allowed} aria-describedby={caps.weight_propose.allowed || mode === 'manual' ? undefined : 'w-manual-why'} /> Manual</label>
         <label class:on={mode === 'auto'}><input type="radio" name="w-mode" bind:group={mode} value="auto" disabled={!caps.weight_tune.allowed} aria-describedby={caps.weight_tune.allowed || mode === 'auto' ? undefined : 'w-auto-why'} /> Automatic</label>
@@ -707,6 +740,7 @@
               <p class="xs muted">The proposal shows here when the job finishes. You can leave this page; the controller keeps the job.</p>
             {:else if reviewed.state !== 'succeeded'}
               <p class="note bad" role="alert">{reviewed.error ?? 'The job did not succeed. Nothing can be applied.'}</p>
+              <WeightFix job={reviewed} />
             {:else if !detail}
               {#if reviewReader.error}<LoadError text="The proposal could not be loaded: {reviewReader.error}" retry={reviewReader.retry} />
               {:else}<p class="xs muted">Loading proposal…</p>{/if}
@@ -729,6 +763,7 @@
                       <JobState job={a} /><a class="xs mono" href="#/jobs/{encodeURIComponent(a.id)}">{a.id}</a>
                       {#if a.error}<span class="xs err break">{a.error}</span>{/if}
                     </div>
+                    <WeightFix job={a} />
                     {#if a.state === 'running'}<JobProgress job={a} label="Progress of apply {a.id}" />{/if}
                 {/each}
                 {#if !doneApply}
@@ -775,7 +810,7 @@
             <a class="xs" href="#/jobs/{encodeURIComponent(lastInspect.id)}">Latest inspect</a>
             {#if lastInspect.created_at}<span class="xs muted">{formatTime(lastInspect.created_at)}</span>{/if}
           </div>
-          {#if lastInspect.error}<p class="xs err break">{lastInspect.error}</p>{/if}
+          {#if lastInspect.error}<p class="xs err break">{lastInspect.error}</p><WeightFix job={lastInspect} />{/if}
           {#if inspectReader.error && !inspectDetail}<LoadError text="The value could not be loaded: {inspectReader.error}" retry={inspectReader.retry} />{/if}
           {#if inspectDetail}
             <WeightReport job={inspectDetail} />
@@ -809,6 +844,14 @@
   .kv dd {
     margin: 0;
     min-width: 0;
+  }
+  .record {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s-2);
+    padding: var(--s-3);
+    border: 1px solid var(--line-soft);
+    border-radius: var(--r-tile);
   }
   .stored {
     display: block;
