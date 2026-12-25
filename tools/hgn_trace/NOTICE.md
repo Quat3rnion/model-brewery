@@ -10,6 +10,8 @@ Its source did not have a Git revision. It and its unchanged Apache-2.0
 dependencies are pinned by content below and included in the runtime hash.
 No model-coding checkout or separate decoder build is needed on a worker.
 
+`forward.py` and `wsp/hgn.py` are the project's own work, under Apache-2.0.
+
 ```text
 48e8c210cdb21393450fea6252226a8e0b85518f091baab1760c908bea3f5c4c  wsp/hgn.py
 f9612777daf6d2b26bdf1dd8971e739fd6ddc3bc8ae47a06909f54b7752cee92  wsp/vendor/hgnenc.py

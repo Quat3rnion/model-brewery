@@ -14,6 +14,7 @@ encoder is used.
 
 ## Provenance
 
+`writer.py` and `direct_hash.py` are the project's own work, under Apache-2.0.
 `writer.py` is vendored from the production Balanced writer that wrote the
 published pack: `qwen4-balanced-requal-t7bdc3384/writer.py`,
 SHA-256 `618d4973a0e5497bfe82fd4205af0430df52f5290a3bd2dfbd43cfafc78771f6`.
