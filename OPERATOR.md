@@ -4970,12 +4970,65 @@ The worker enforces the resource limits it receives.
 | `set_resource_policy` | Allows or blocks use of the worker for host `auto`. It cannot add a worker to a pool that the dispatch file excludes. |
 | `set_host_policy` | Saves the pause state and restricted job types for a defined host. It needs the current host `revision`. |
 | `set_host_resources` | Replaces the resource overrides for a defined host. Use `{}` to inherit all worker settings. |
-| `set_worker_settings`, `probe_worker_settings` | Saves or checks the settings of one worker lane. Not implemented yet: the reply is 503 `worker_unavailable`. |
-| `update_worker`, `rollback_worker` | Updates an installed SSH worker or remote editor in place, or goes back. Not implemented yet: the reply is 503 `worker_unavailable`. |
+| `set_worker_settings`, `probe_worker_settings` | Saves or checks the settings of one worker lane. See [Worker settings for each lane](#worker-settings-for-each-lane). |
+| `update_worker`, `rollback_worker` | Updates an installed SSH worker or remote editor in place, or goes back. It needs the current lane `revision`. It answers 409 `worker_busy` while the worker has queued or running jobs. |
 
-`POST /api/admin/weight-prepare` will queue a weight preparation. It is not
-implemented yet and answers 503 `worker_unavailable`. Each host in the admin
-state has a `lanes` list, which is empty for now.
+### Worker settings for each lane
+
+Each host in `/api/admin/state` has a `lanes` list. `editor` is the weight
+editor of a worker, `worker` is its main worker entry, and `download` is the
+backend downloader. A host has one or more lanes.
+
+`set_worker_settings` replaces the settings of one lane. An absent value
+inherits the installation baseline. The controller keeps the settings in
+`admin.db` with a revision for each lane. It does not change `worker.json`. A
+release without this feature ignores the saved settings, and its next change of
+the same host removes them.
+
+- A stale `revision` gets 409 `revision_conflict`.
+- A value outside its range, or outside `resource_bounds` that the dispatch
+  configuration sets, gets 422 `invalid_setting` with `field`.
+- `directories` adds model folders. Only a remote editor and the backend editor
+  take them. The local editor uses Model directories.
+
+The controller then checks the settings on the worker. The reply arrives when
+the check ends, or after 3 seconds with the lane status `checking`. The check
+continues, and the event feed reports its end. `status` is one of these:
+
+| Status | Meaning |
+| --- | --- |
+| `unchecked` | No check yet. |
+| `checking` | A check or an update runs. |
+| `verified` | The worker accepted these settings on this installation. |
+| `stale` | The settings, executable, configuration, transport or generation changed after the last check. |
+| `failed` | The last check failed. `reason` says why. `verified` still holds the last good result. |
+| `unsupported` | The worker or dispatcher is older than protocol 3. |
+
+A failed check never excludes a host. `probe_worker_settings` with `overrides`
+checks a draft. The result is in `draft` of the lane, and nothing is saved.
+
+A job takes a snapshot of the settings when the controller allocates it. A
+relaunch and a recovery use the same snapshot. A job with settings starts only
+through `start-configured`. An older worker or dispatcher fails that job with
+`error_code` `setting_unavailable`. A job without settings runs as before, so
+an older worker stays usable. Transfers and cache cleanup take no settings.
+
+A backend model in an added folder can be registered in the Library and read by
+weight jobs. It is not a download receipt: it cannot be published as one.
+
+### Weight preparation
+
+A source larger than 64 MiB needs a preparation record. Send
+`POST /api/admin/weight-prepare` with `worker`, `lane` and `model_id` for an
+`hf` or `safetensors` model. The reply is 202 with `job_id`. An active
+preparation of the same source returns its job. It needs a protocol 3 worker.
+
+The controller keeps the record for each lane and model and shows it in
+`proofs`. It adds the record to `weight_inspect`, `weight_propose`,
+`weight_tune` and `weight_apply` of that lane. A job that fails with
+`weight_source_changed` marks the record `changed`; prepare the model again.
+The record states the bytes that this worker read. It does not claim Hub origin
+or release qualification.
 
 The controller rejects new work when its destination or any input host is
 paused. It does not cancel work that already runs. Existing work can finish,

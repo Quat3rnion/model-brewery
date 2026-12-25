@@ -820,7 +820,13 @@ async fn add_model(
             "private scratch job output cannot enter the Library",
         ));
     }
-    if let Some(reason) = manual_registration_blocker(&model.host, &model.kind) {
+    // A folder grant of the backend editor admits a file for reading. It is
+    // not a download receipt.
+    if let Some(reason) = manual_registration_blocker(&model.host, &model.kind)
+        && !(model.host == crate::backend_hf::ID
+            && matches!(model.kind.as_str(), "gguf" | "hf" | "safetensors")
+            && crate::admin::worker_lanes::backend_directory(&app, path))
+    {
         return Err(ApiError::bad(reason.text));
     }
     if !app
@@ -1117,6 +1123,10 @@ fn prepare_job(
         if !store
             .backend_publication(&inputs[0])
             .map_err(ApiError::storage)?
+            && !crate::admin::worker_lanes::backend_directory(
+                app,
+                std::path::Path::new(&inputs[0].path),
+            )
         {
             return Err(ApiError::bad("backend input has no verified publication"));
         }

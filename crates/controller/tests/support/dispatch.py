@@ -14,7 +14,37 @@ if sys.argv[1] == "protocol":
     if (root / "old-worker").exists():
         print(json.dumps({"error":"alpha: unknown variant `protocol`, expected one of `status` or `start`"}))
         sys.exit(2)
-    print(json.dumps({"protocol": 2}))
+    version = root / "protocol"
+    print(json.dumps({"protocol": int(version.read_text()) if version.exists() else 2}))
+    sys.exit(0)
+
+if sys.argv[1] == "settings-probe":
+    if (root / "old-dispatcher").exists():
+        print(json.dumps({"error":"invalid dispatcher action"}))
+        sys.exit(2)
+    settings = json.load(sys.stdin)
+    with (root / "probe-calls").open("a") as calls:
+        print(json.dumps(settings), file=calls)
+    while (root / "probe-delay").exists():
+        time.sleep(.01)
+    if (root / "probe-fail").exists():
+        print(json.dumps({"error":"alpha: the worker refused the check"}))
+        sys.exit(1)
+    overrides = settings["overrides"]
+    values = {name: {"value": overrides.get(name, 4),
+                     "source": "override" if name in overrides else "baseline"}
+              for name in ("cpu_threads", "verify_bytes")}
+    tools = {name: {"requested_path": choice["path"], "resolved_path": choice["path"],
+                    "ok": not choice["path"].endswith("/missing"),
+                    **({"reason": "not found"} if choice["path"].endswith("/missing")
+                       else {"sha256": "a" * 64})}
+             for name, choice in overrides.get("tools", {}).items()}
+    print(json.dumps({"digest": settings["digest"], "effective": {
+        "values": values, "tools": tools, "bounds": {"cpu_threads": {"min": 1, "max": 32}},
+        "supported": ["cpu_threads", "verify_bytes", "directories", "formats.safetensors",
+                      "tools.weight_edit"],
+        "directories": [{"path": path, "ok": True} for path in overrides.get("directories", [])],
+        "worker_build": "test-build", "protocol": 3}}))
     sys.exit(0)
 
 if sys.argv[1] == "hf-token":
@@ -114,6 +144,14 @@ if sys.argv[1] == "suggest-paths":
     sys.exit(0)
 
 action, host, job_id = sys.argv[1:]
+configured = None
+if action == "start-configured":
+    if (root / "old-dispatcher").exists():
+        print(json.dumps({"error":"invalid dispatcher action"}))
+        sys.exit(2)
+    configured = json.load(sys.stdin)
+    (root / f"{job_id}.settings").write_text(json.dumps(configured["settings"]))
+    action = "start"
 job = root / f"{job_id}.json"
 partial = {"artifact": "/not-published/artifact"}
 
@@ -259,7 +297,9 @@ elif action == "status":
     elif prior["state"] == "running" and (root / "progress-reply.json").exists():
         print((root / "progress-reply.json").read_text())
     elif prior["state"] == "running" and not (root / "hold").exists():
-        if (root / "fail").exists():
+        if (root / "fail-code").exists():
+            out(write(state("failed", "failed", error=(root / "fail-code").read_text() + ": no")))
+        elif (root / "fail").exists():
             out(write(state("failed", "failed validation", result=partial, error="validation failed")))
         else:
             payload = prior["payload"]
@@ -281,11 +321,11 @@ elif action == "cancel":
         out(write(state("cancelled", "confirmed cancelled", result=partial)))
 else:
     with (root / "launches").open("a") as f:
-        print(job_id, action, host, file=f)
+        print(job_id, "start-configured" if configured else action, host, file=f)
     if prior is not None:
         out({k: v for k, v in prior.items() if k != "payload"})
         sys.exit(0)
-    envelope = json.load(sys.stdin)
+    envelope = configured["job"] if configured else json.load(sys.stdin)
     refused = root / "refuse-start"
     if refused.exists() and envelope["kind"] == refused.read_text():
         print(json.dumps({"error": "STRATA inputs are not supported"}))
@@ -711,6 +751,10 @@ else:
                               provenance_status="not_established")
                 if (root / "bad-strata-whole").exists():
                     result["sha256"] = "d" * 64
+    if action == "start" and envelope["kind"] == "weight_prepare":
+        result = dict(kind="weight_prepare", basis="operator_local", bundle_sha256="b" * 64,
+                      index_sha256="c" * 64, index_bytes=64, bytes=112000000000, members=33,
+                      completed_at_ms=1)
     if action == "start":
         if (root / "blocking_start").exists():
             write(state("queued", "resolving inputs"))

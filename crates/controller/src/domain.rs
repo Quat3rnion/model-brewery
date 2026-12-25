@@ -267,6 +267,9 @@ pub struct Job {
     pub has_result: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The stable cause of a failed job, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
     pub created_at: u64,
     pub updated_at: u64,
     /// Time of the first dispatch. Null for a job that did not start, and for
@@ -1336,6 +1339,23 @@ pub fn candidates<'a>(job: &Job, envelope: &Envelope, hosts: &'a [Host]) -> Vec<
 }
 
 fn eligible_hosts<'a>(job: &Job, envelope: &Envelope, hosts: &'a [Host]) -> Vec<&'a Host> {
+    if job.kind == crate::admin::worker_lanes::PREPARE {
+        // A preparation only reads the source, on the host that has it.
+        return hosts
+            .iter()
+            .filter(|host| {
+                host.id == job.host
+                    && !host.scheduling_paused
+                    && (!job.local_edit || host.local_edit)
+                    && job
+                        .remote_editor
+                        .is_none_or(|editor| host.remote_editor == Some(editor))
+                    && host.capabilities.get("weight_inspect") == Some(&true)
+                    && matches!(envelope.inputs.as_slice(), [input] if input.host == host.id
+                        && crate::weights::is_safetensors(&input.kind))
+            })
+            .collect();
+    }
     if matches!(envelope.inputs.as_slice(), [input] if brewery_worker::qwen4_direction::job(&job.kind, &input.kind)) {
         return hosts.iter().filter(|host| {
             host.id == job.host && envelope.inputs[0].host == host.id
@@ -1914,6 +1934,7 @@ impl NewJob {
             updated_at: at,
             started_at: None,
             finished_at: None,
+            error_code: None,
         };
         (job, envelope)
     }

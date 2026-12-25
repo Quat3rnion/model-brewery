@@ -5,7 +5,7 @@ use crate::{
 use brewery_worker::resources::Limits;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default, Deserialize, Serialize)]
 pub(super) struct Policy {
@@ -23,6 +23,9 @@ pub(super) struct Policy {
     /// Changes only with `model_directories`. Queued edit jobs pin this value.
     #[serde(default)]
     pub directories_revision: u64,
+    /// Saved worker settings of each lane. An older release ignores them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lanes: BTreeMap<String, super::worker_lanes::LaneRow>,
 }
 
 impl Policy {

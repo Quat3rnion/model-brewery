@@ -36,6 +36,8 @@ use tokio::{io::AsyncWriteExt, process::Command, sync::Semaphore, time::timeout}
 mod infra_policy;
 #[path = "model_directories.rs"]
 mod model_directories;
+#[path = "worker_lanes.rs"]
+pub(crate) mod worker_lanes;
 
 const INSTALL_UNAVAILABLE: &str =
     "Installation requires an operator-configured helper and a pinned, pre-staged runtime";
@@ -48,6 +50,7 @@ pub struct Admin {
     db: Mutex<Connection>,
     offline_editors: Mutex<BTreeMap<String, (uuid::Uuid, crate::dispatch::EditorReadiness)>>,
     changes: Semaphore,
+    lanes: Mutex<worker_lanes::Memory>,
     command: PathBuf,
     runtime_helper: Option<PathBuf>,
 }
@@ -172,30 +175,6 @@ enum Action {
         lane: Lane,
         revision: u64,
     },
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-#[allow(dead_code)] // Read when weight preparation is implemented.
-struct WeightPrepare {
-    worker: String,
-    lane: Lane,
-    model_id: uuid::Uuid,
-}
-
-fn not_implemented() -> Response {
-    crate::web::envelope(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "worker_unavailable",
-        "Worker settings are not implemented yet",
-    )
-}
-
-async fn weight_prepare(
-    payload: Result<Json<WeightPrepare>, JsonRejection>,
-) -> Result<Response, crate::web::ApiError> {
-    crate::web::read(payload)?;
-    Ok(not_implemented())
 }
 
 impl Action {
@@ -416,11 +395,13 @@ impl Admin {
             CREATE TABLE IF NOT EXISTS admin_audit(id INTEGER PRIMARY KEY AUTOINCREMENT, at_ms INTEGER NOT NULL, body TEXT NOT NULL, outcome TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS infra_host_policy(worker TEXT PRIMARY KEY, body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS infra_directory_plan(worker TEXT PRIMARY KEY, body TEXT NOT NULL);")?;
+        db.execute_batch(worker_lanes::SCHEMA)?;
         Ok(Some(Self {
             catalog,
             db: Mutex::new(db),
             offline_editors: Mutex::default(),
             changes: Semaphore::new(1),
+            lanes: Mutex::default(),
             command: command.to_owned(),
             runtime_helper,
         }))
@@ -518,6 +499,7 @@ impl Admin {
                     if policy.weight_editor == Some(true) {
                         advertise_remote(app, &mut host, policy);
                     }
+                    worker_lanes::apply_formats(&mut host, &policy.lanes);
                 }
                 policy
             });
@@ -607,6 +589,7 @@ impl Admin {
             if host_policy.weight_editor == Some(true) && remote_available {
                 advertise_remote(app, &mut configured, &host_policy);
             }
+            worker_lanes::apply_formats(&mut configured, &host_policy.lanes);
             let mut effective = match self.admit(&db, configured.clone(), None) {
                 Ok(effective) => effective,
                 Err(error) if crate::store::store_fatal(&*error) => return Err(error),
@@ -679,7 +662,7 @@ impl Admin {
                 "installed_jobs":infra_policy::installed_jobs(&installed, app.configured_offline_hosts.contains(&host.id)),
                 "weight_editor":editor,
                 "model_directories":model_directories::view(&app.local_edit, &host.id, &host_policy),
-                "lanes":[],
+                "lanes":worker_lanes::view(app, self, &db, &store, host, &host_policy)?,
                 "resources":host_policy.resources,"resource_bounds":host.resource_bounds,
                 "effective_resources":effective.as_ref().unwrap_or(host).effective_resources(),
                 "allowed_jobs":effective.as_ref().map_or_else(Vec::new, infra_policy::job_kinds)}));
@@ -909,7 +892,7 @@ pub fn router() -> Router<Arc<App>> {
         )
         .route(
             "/admin/weight-prepare",
-            post(weight_prepare).layer(DefaultBodyLimit::max(4096)),
+            post(worker_lanes::weight_prepare).layer(DefaultBodyLimit::max(4096)),
         )
 }
 
@@ -928,6 +911,13 @@ async fn state(State(app): State<Arc<App>>) -> ApiResult<Json<Value>> {
         .map_err(ApiError::storage)
 }
 
+enum Lanes {
+    /// Overrides to check, and whether to save them first.
+    Configure(Option<Overrides>, bool),
+    /// An update, or with `true` a rollback.
+    Update(bool),
+}
+
 async fn change(
     State(app): State<Arc<App>>,
     lease: Option<axum::Extension<crate::release_activation::MutationLease>>,
@@ -936,14 +926,58 @@ async fn change(
     configured(&app)?;
     let Json(action) =
         action.map_err(|_| ApiError(StatusCode::BAD_REQUEST, "Invalid administration action"))?;
-    if matches!(
-        action,
-        Action::SetWorkerSettings { .. }
-            | Action::ProbeWorkerSettings { .. }
-            | Action::UpdateWorker { .. }
-            | Action::RollbackWorker { .. }
-    ) {
-        return Ok(not_implemented());
+    let audit = serde_json::to_value(&action).map_err(ApiError::storage)?;
+    let lanes = match &action {
+        Action::SetWorkerSettings {
+            worker,
+            lane,
+            revision,
+            overrides,
+        } => Some((
+            worker.clone(),
+            *lane,
+            *revision,
+            Lanes::Configure(Some(overrides.as_ref().clone()), true),
+        )),
+        Action::ProbeWorkerSettings {
+            worker,
+            lane,
+            revision,
+            overrides,
+        } => Some((
+            worker.clone(),
+            *lane,
+            *revision,
+            Lanes::Configure(overrides.as_deref().cloned(), false),
+        )),
+        Action::UpdateWorker {
+            worker,
+            lane,
+            revision,
+        } => Some((worker.clone(), *lane, *revision, Lanes::Update(false))),
+        Action::RollbackWorker {
+            worker,
+            lane,
+            revision,
+        } => Some((worker.clone(), *lane, *revision, Lanes::Update(true))),
+        _ => None,
+    };
+    if let Some((worker, lane, revision, change)) = lanes {
+        return Ok(tokio::spawn(async move {
+            let _lease = lease;
+            let done = match change {
+                Lanes::Configure(overrides, save) => {
+                    worker_lanes::configure(app, &worker, lane, revision, overrides, save, audit)
+                        .await
+                }
+                Lanes::Update(rollback) => {
+                    worker_lanes::update(app, &worker, lane, revision, rollback, audit).await
+                }
+            };
+            done.unwrap_or_else(IntoResponse::into_response)
+        })
+        .await
+        .map_err(ApiError::storage)?);
     }
     // Keep an accepted management action scoped to the controller, not to the
     // browser connection. A disconnect cannot cause two helpers to overlap.
