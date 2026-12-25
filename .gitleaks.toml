@@ -1,0 +1,41 @@
+# The default rules, with the known false positives of this repository. Each
+# entry names the files and the exact line form, so that any other secret in
+# the same file is still found.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "SHA-256 checksums of pinned tokenizer files"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = [
+  '''^tools/brewery-runtime-eval\.py$''',
+  '''^crates/engine/src/qwen4_direction\.py$''',
+  '''^tools/heretic/run\.py$''',
+]
+regexTarget = "line"
+regexes = ['''^\s*"(?:tokenization_qwen4\.py|tokenizer_config\.json|tiktoken\.model)": "[0-9a-f]{64}",?\s*$''']
+
+[[allowlists]]
+description = "SHA-256 checksum of the GPT-2 tokenizer"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^qualification/test_layer_recipe_gguf\.py$''']
+regexTarget = "line"
+regexes = ['''^\s*GPT2_TOKENIZER_SHA256 = "[0-9a-f]{64}"\s*$''']
+
+[[allowlists]]
+description = "Idempotency keys of two recorded requests"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^deploy/lan/hgn-trace/LIVE-PROVISIONING\.md$''']
+regexTarget = "line"
+regexes = ['''^\s*"idempotency_key": "frame-hgn-trace-thinkingcap-(?:l15nat-)?[0-9a-f]{8}",?\s*$''']
+
+[[allowlists]]
+description = "PEM header strings that the key check compares with; no key body"
+targetRules = ["private-key"]
+condition = "AND"
+paths = ['''^crates/controller/src/infra_hosts/identity\.rs$''']
+regexTarget = "secret"
+regexes = ['''^(?:-----BEGIN [A-Z ]*PRIVATE KEY-----(?:\\n"\s*\|\s*b")?)+$''']

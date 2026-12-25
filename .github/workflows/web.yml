@@ -89,3 +89,18 @@ jobs:
       - run: python qualification/run_python_tests.py
       - run: bash native/test-cpu.sh
       - run: bash qualification/conversion-kernel-trace-test.sh
+
+  security:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - run: rustup toolchain install
+      - run: ci/security.sh
+        env:
+          SCAN_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          SCAN_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
