@@ -42,14 +42,15 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev pkg-config openssh-server
-      - run: rustup toolchain install stable --profile minimal
+      # Installs the toolchain of rust-toolchain.toml.
+      - run: rustup toolchain install
       # The runtime tests that need native tools or hardware are ignored by default.
-      - run: cargo +stable test --workspace --locked
+      - run: cargo test --workspace --locked
       - name: Test Hugging Face jobs through the real dispatcher and workers
         run: |
           sudo install -d -m 0755 /run/sshd
-          cargo +stable build --locked -p brewery-worker -p brewery-engine
-          cargo +stable test --locked -p brewery-controller --test http -- --ignored \
+          cargo build --locked -p brewery-worker -p brewery-engine
+          cargo test --locked -p brewery-controller --test http -- --ignored \
             removing_token_reaches_indexed_publication_executor \
             indexed_publication_cannot_commit_with_a_token_being_removed \
             timed_out_ssh_delete_cannot_remove_the_token_read_by_an_active_upload \
