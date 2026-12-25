@@ -402,9 +402,22 @@ printf '%s\n' '{"schema":"brewery.weight-runtime.v1","jobs":["weight_inspect","w
         true
     );
     assert_eq!(enabled["audit"][0]["action"], "set_weight_editor");
+    // The local editor is a lane with its own settings.
+    fs::write(t.root.path().join("protocol"), "3").unwrap();
+    let (status, state) = t.admin(Some(json!({"action":"set_worker_settings","worker":"existing",
+        "lane":"editor","revision":0,"overrides":{"cpu_threads":6,"formats":{"visual":false}}})));
+    assert_eq!(status, 200, "{state}");
+    let lane = &state["hosts"][0]["lanes"][0];
+    assert_eq!(lane["id"], "editor");
+    assert_eq!(lane["status"], "verified", "{lane}");
+    assert_eq!(state["hosts"][0]["weight_editor"]["capabilities"]["weight_visual"], false);
+    let (status, _) = t.admin(Some(json!({"action":"set_worker_settings","worker":"existing",
+        "lane":"editor","revision":1,"overrides":{"cpu_threads":6}})));
+    assert_eq!(status, 200);
     let (status, job) = t.request("/api/jobs", "", Some(req.clone()));
     assert_eq!(status, 201, "{job}");
     let path = format!("/api/jobs/{}", job["id"].as_str().unwrap());
+    let snapshot = t.root.path().join(format!("{}.settings", job["id"].as_str().unwrap()));
     let wait = |progress: &str| {
         let until = Instant::now() + Duration::from_secs(4);
         loop {
@@ -417,6 +430,9 @@ printf '%s\n' '{"schema":"brewery.weight-runtime.v1","jobs":["weight_inspect","w
         }
     };
     wait("worker progress");
+    let settings: Value = serde_json::from_slice(&fs::read(snapshot).unwrap()).unwrap();
+    assert_eq!(settings["lane"], "editor");
+    assert_eq!(settings["overrides"], json!({"cpu_threads":6}));
     assert_eq!(t.admin(Some(toggle(0, false))).0, 409);
     assert_eq!(t.admin(Some(toggle(1, false))).0, 200);
     assert_eq!(t.request("/api/jobs", NEW_WORK, Some(req.clone())).0, 409);

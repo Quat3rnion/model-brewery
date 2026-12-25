@@ -274,3 +274,59 @@ fn an_update_needs_an_installed_worker_and_the_current_revision() {
     let refused = action(&app, "rollback_worker", 0, Value::Null, 409);
     assert_eq!(refused["code"], "conflict");
 }
+
+#[test]
+fn a_backend_editor_folder_admits_a_file_without_a_download_receipt() {
+    let mut app = Fixture::new();
+    fs::write(app.path("protocol"), "3").unwrap();
+    super::hf_download::launch_backend(&mut app);
+    let model = json!({"host":"backend-hf","kind":"hf","path":"/srv/models/qwen"});
+    app.json("POST", "/api/models", Some(model.clone()), 400);
+    app.json(
+        "POST",
+        "/api/admin/actions",
+        Some(json!({"action":"set_worker_settings","worker":"backend-hf","lane":"editor",
+            "revision":0,"overrides":{"directories":["/srv/models"]}})),
+        200,
+    );
+    for path in ["/srv/elsewhere/qwen", "/srv/models/../qwen"] {
+        let mut outside = model.clone();
+        outside["path"] = json!(path);
+        app.json("POST", "/api/models", Some(outside), 400);
+    }
+    let id = app.json("POST", "/api/models", Some(model), 201)["id"].clone();
+    app.touch("weight-fixture");
+    let job = app.enqueue(json!({"kind":"weight_inspect","input_ids":[id],
+        "options":{"mode":"inventory","offset":0,"limit":4}}));
+    app.await_job(&job, |job| job["state"] == "succeeded");
+    assert_eq!(app.launches(), [format!("{job} start-configured backend-hf")]);
+}
+
+#[test]
+fn explicit_limits_refuse_a_value_and_null_limits_show_the_reported_ones() {
+    let mut app = Fixture::new();
+    fs::write(
+        app.path("dispatch.json"),
+        json!({"hosts":{
+            "alpha":{"local":true,"resource_bounds":{"cpu_threads":{"min":1,"max":6}}},
+            "beta":{"ssh":"beta","resource_bounds":null}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(app.path("protocol"), "3").unwrap();
+    app.launch();
+    let refused = app.json(
+        "POST",
+        "/api/admin/actions",
+        Some(json!({"action":"set_worker_settings","worker":"alpha","lane":"worker",
+            "revision":0,"overrides":{"cpu_threads":7}})),
+        422,
+    );
+    assert_eq!(refused["field"], "cpu_threads");
+    assert_eq!(field(&lane(&app, "alpha"), "cpu_threads")["max"], 6);
+    save(&app, 0, json!({"cpu_threads":20}));
+    let beta = lane(&app, "beta");
+    assert_eq!(beta["status"], "verified", "{beta}");
+    assert_eq!(field(&beta, "cpu_threads")["max"], 32);
+}

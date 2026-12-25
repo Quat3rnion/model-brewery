@@ -956,7 +956,7 @@ fn hf_download_recovered_missing_job_is_not_relaunched_or_registered() {
     assert_eq!(launches(&app), 1);
 }
 
-fn launch_backend(app: &mut Fixture) {
+pub(super) fn launch_backend(app: &mut Fixture) {
     fs::write(app.path("dispatch.json"), r#"{"hosts":{}}"#).unwrap();
     let companion = app.path("dispatch");
     let edit = app.path("weight-edit");
