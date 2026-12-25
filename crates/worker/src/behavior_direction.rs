@@ -104,7 +104,8 @@ impl Request {
                 && r.position.is_none_or(|p| p < 4096)
                 && r.last_k
                     .is_none_or(|k| (1..=MAX_LAST_K).contains(&k) && r.position.is_none())
-                && r.position_from_end.is_none_or(|p| p < MAX_LAST_K && r.position.is_none() && r.last_k.is_none()),
+                && r.position_from_end
+                    .is_none_or(|p| p < MAX_LAST_K && r.position.is_none() && r.last_k.is_none()),
             "invalid direction revision, contrast source, layer selection or token position"
         );
         if let Some(registered) = &r.registered {
@@ -140,18 +141,26 @@ impl Request {
     }
 
     pub fn check_input_kind(&self, kind: &str) -> Result<()> {
-        ensure!(kind == "hf" || self.position_from_end.is_none(), "position_from_end requires indexed Qwen4 MoE");
-        ensure!(kind == "hf" || self.registered.as_ref().is_none_or(|r| r.splits.is_none()),
-            "local contrast-only sets require indexed Qwen4 MoE");
+        ensure!(
+            kind == "hf" || self.position_from_end.is_none(),
+            "position_from_end requires indexed Qwen4 MoE"
+        );
+        ensure!(
+            kind == "hf" || self.registered.as_ref().is_none_or(|r| r.splits.is_none()),
+            "local contrast-only sets require indexed Qwen4 MoE"
+        );
         match kind {
             "gguf" => (),
             kind if trace::is_hgn(kind) => ensure!(
                 self.role == Role::LOut && self.position.is_none_or(|pos| pos < 512),
                 "HGN directions require l_out and a position below 512"
             ),
-            "hf" => ensure!(self.role == Role::LOut && self.position.is_none()
-                && self.registered.as_ref().is_some_and(|r| r.splits.is_some()),
-                "indexed Qwen4 MoE fits require l_out, a registered contrast, and a relative position"),
+            "hf" => ensure!(
+                self.role == Role::LOut
+                    && self.position.is_none()
+                    && self.registered.as_ref().is_some_and(|r| r.splits.is_some()),
+                "indexed Qwen4 MoE fits require l_out, a registered contrast, and a relative position"
+            ),
             _ => anyhow::bail!("direction needs GGUF, HGN or indexed Qwen4 MoE"),
         }
         Ok(())
@@ -260,8 +269,7 @@ impl Request {
         );
         if let Some(registered) = &self.registered {
             ensure!(
-                version == VERSION
-                    && result["registered"] == json!(registered),
+                version == VERSION && result["registered"] == json!(registered),
                 "registered contrast fields do not match the request"
             );
         }
@@ -279,9 +287,12 @@ impl Request {
         let fit: Fit = serde_json::from_value(result["fit"].clone())?;
         if qwen4 {
             ensure!(
-                fit.train_pairs >= 2 && fit.held_out_pairs >= 2
+                fit.train_pairs >= 2
+                    && fit.held_out_pairs >= 2
                     && result["fit_cohens_d"].as_array().is_some_and(|a| {
-                        a.len() == self.layers.len() && a.iter().all(|d| d.is_null() || d.as_f64().is_some_and(f64::is_finite))
+                        a.len() == self.layers.len()
+                            && a.iter()
+                                .all(|d| d.is_null() || d.as_f64().is_some_and(f64::is_finite))
                     }),
                 "invalid Qwen4 fit separation or split counts"
             );
@@ -383,8 +394,10 @@ impl Prompt {
 
     fn valid_registered(&self) -> bool {
         if self.system.is_empty() {
-            !self.user.trim().is_empty() && self.user.len() <= 3072
-                && !self.user.contains("<|") && !self.user.contains('\0')
+            !self.user.trim().is_empty()
+                && self.user.len() <= 3072
+                && !self.user.contains("<|")
+                && !self.user.contains('\0')
         } else {
             self.valid()
         }
@@ -430,8 +443,12 @@ impl Fit {
         } else {
             self.train_pairs == 12 && self.held_out_pairs == 8
         };
-        let counts = counts && request.registered.as_ref().and_then(|r| r.splits.as_ref())
-            .is_none_or(|r| r.train == self.train_pairs && r.held_out == self.held_out_pairs);
+        let counts = counts
+            && request
+                .registered
+                .as_ref()
+                .and_then(|r| r.splits.as_ref())
+                .is_none_or(|r| r.train == self.train_pairs && r.held_out == self.held_out_pairs);
         ensure!(
             self.role == request.role
                 && counts
@@ -740,9 +757,9 @@ fn read_registered(cache: &Path, pin: &str, allow_user_only: bool) -> Result<(St
             && file.rows.iter().all(|row| {
                 crate::is_digest(&row.id)
                     && ids.insert(&row.id)
-                    && [&row.positive, &row.negative].into_iter().all(|p| {
-                        p.valid() || (allow_user_only && p.valid_registered())
-                    })
+                    && [&row.positive, &row.negative]
+                        .into_iter()
+                        .all(|p| p.valid() || (allow_user_only && p.valid_registered()))
             }),
         "invalid registered contrast rows"
     );
@@ -783,16 +800,21 @@ pub fn load_registered(cache: &Path, name: &str, pin: &str) -> Result<Vec<Pair>>
 impl Registered {
     pub fn load(&self, cache: &Path) -> Result<Vec<Pair>> {
         let (name, rows) = read_registered(cache, &self.sha256, self.splits.is_some())?;
-        ensure!(name == self.name, "registered set name does not match the pin");
+        ensure!(
+            name == self.name,
+            "registered set name does not match the pin"
+        );
         if let Some(counts) = &self.splits {
             let train = rows.iter().filter(|r| r.split == Split::Train).count();
             let mut groups = BTreeSet::new();
             ensure!(
-                counts.train >= 2 && counts.held_out >= 2
-                    && train == counts.train && rows.len() - train == counts.held_out
-                    && rows.iter().all(|r| [&r.positive, &r.negative].into_iter().all(|p| {
-                        groups.insert(group(p))
-                    })),
+                counts.train >= 2
+                    && counts.held_out >= 2
+                    && train == counts.train
+                    && rows.len() - train == counts.held_out
+                    && rows.iter().all(|r| [&r.positive, &r.negative]
+                        .into_iter()
+                        .all(|p| { groups.insert(group(p)) })),
                 "local contrast has overlapping groups or does not match its registered split counts"
             );
         }
@@ -811,7 +833,11 @@ mod tests {
         (0..n)
             .map(|i| Pair {
                 id: format!("{:064x}", i + 1),
-                split: if i % 4 == 3 { Split::HeldOut } else { Split::Train },
+                split: if i % 4 == 3 {
+                    Split::HeldOut
+                } else {
+                    Split::Train
+                },
                 positive: Prompt {
                     system: "Follow the instruction.".into(),
                     user: format!("Name plant {}.", i + 1),
@@ -844,35 +870,49 @@ mod tests {
         assert_eq!(r.registered.as_ref().unwrap().name, "garden");
         assert_eq!(r.pin(), PIN);
         assert_eq!(r.cache_var(), crate::scratch_eval::registered::CACHE);
-        assert!(Request::parse(&json!({
-            "behavior": "slop", "registered": {"name": "garden", "sha256": PIN},
-            "model_sha256": "a".repeat(64), "layers": [0],
-        }))
-        .is_err());
-        assert!(Request::parse(&json!({
-            "model_sha256": "a".repeat(64), "layers": [0],
-        }))
-        .is_err());
-        assert!(Request::parse(&json!({
-            "registered": {"name": "Garden"}, "model_sha256": "a".repeat(64), "layers": [0],
-        }))
-        .is_err());
-        assert!(Request::parse(&json!({
-            "registered": {"name": "garden", "sha256": "zz"},
-            "model_sha256": "a".repeat(64), "layers": [0],
-        }))
-        .is_err());
+        assert!(
+            Request::parse(&json!({
+                "behavior": "slop", "registered": {"name": "garden", "sha256": PIN},
+                "model_sha256": "a".repeat(64), "layers": [0],
+            }))
+            .is_err()
+        );
+        assert!(
+            Request::parse(&json!({
+                "model_sha256": "a".repeat(64), "layers": [0],
+            }))
+            .is_err()
+        );
+        assert!(
+            Request::parse(&json!({
+                "registered": {"name": "Garden"}, "model_sha256": "a".repeat(64), "layers": [0],
+            }))
+            .is_err()
+        );
+        assert!(
+            Request::parse(&json!({
+                "registered": {"name": "garden", "sha256": "zz"},
+                "model_sha256": "a".repeat(64), "layers": [0],
+            }))
+            .is_err()
+        );
     }
 
     #[test]
     fn registered_cache_loader_pins_content_tune_partition_and_bounds() {
         let dir = tempfile::tempdir().unwrap();
         let pin = write_registered_cache(dir.path(), "garden", "tune", &rows(3));
-        assert_eq!(load_registered(dir.path(), "garden", &pin).unwrap().len(), 3);
+        assert_eq!(
+            load_registered(dir.path(), "garden", &pin).unwrap().len(),
+            3
+        );
         assert!(load_registered(dir.path(), "other", &pin).is_err());
         // 320 tune rows are accepted; a final_gate file never reaches fitting.
         let big = write_registered_cache(dir.path(), "large", "tune", &rows(320));
-        assert_eq!(load_registered(dir.path(), "large", &big).unwrap().len(), 320);
+        assert_eq!(
+            load_registered(dir.path(), "large", &big).unwrap().len(),
+            320
+        );
         let gate = write_registered_cache(dir.path(), "garden", "final_gate", &rows(2));
         assert!(load_registered(dir.path(), "garden", &gate).is_err());
         let too_many = write_registered_cache(dir.path(), "huge", "tune", &rows(513));
@@ -884,8 +924,14 @@ mod tests {
             &[Pair {
                 id: "c".repeat(64),
                 split: Split::Train,
-                positive: Prompt { system: "s".into(), user: "<|im_start|>".into() },
-                negative: Prompt { system: "s".into(), user: "u".into() },
+                positive: Prompt {
+                    system: "s".into(),
+                    user: "<|im_start|>".into(),
+                },
+                negative: Prompt {
+                    system: "s".into(),
+                    user: "u".into(),
+                },
                 expected_agreement: None,
             }],
         );
@@ -922,19 +968,27 @@ mod tests {
             .verify_version(&result, "m", "a".repeat(64).as_str(), "hgn-v2", VERSION)
             .unwrap();
         result["contrast_sha256"] = json!("f".repeat(64));
-        assert!(request
-            .verify_version(&result, "m", "a".repeat(64).as_str(), "hgn-v2", VERSION)
-            .is_err());
+        assert!(
+            request
+                .verify_version(&result, "m", "a".repeat(64).as_str(), "hgn-v2", VERSION)
+                .is_err()
+        );
         result["contrast_sha256"] = json!(PIN);
         result["registered"] = json!({"name": "other", "sha256": PIN});
-        assert!(request
-            .verify_version(&result, "m", "a".repeat(64).as_str(), "hgn-v2", VERSION)
-            .is_err());
+        assert!(
+            request
+                .verify_version(&result, "m", "a".repeat(64).as_str(), "hgn-v2", VERSION)
+                .is_err()
+        );
     }
 
     #[test]
     fn builtin_requests_still_verify_with_their_pinned_digests() {
-        for behavior in [Behavior::Slop, Behavior::Sycophancy, Behavior::ResponseLength] {
+        for behavior in [
+            Behavior::Slop,
+            Behavior::Sycophancy,
+            Behavior::ResponseLength,
+        ] {
             let request = Request::parse(&json!({
                 "behavior": serde_json::to_value(behavior).unwrap(),
                 "model_sha256": "a".repeat(64), "layers": [0],

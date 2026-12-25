@@ -439,7 +439,11 @@ fn run() -> Result<i32> {
         }
         brewery_worker::hgn_edit::JOB => hgn_edit::run(&job, &cwd)?,
         brewery_worker::hgn_checks::JOB => hgn_checks::run(&job, &cwd)?,
-        kind if job.inputs.first().is_some_and(|i| brewery_worker::qwen4_direction::job(kind, &i.kind)) => {
+        kind if job
+            .inputs
+            .first()
+            .is_some_and(|i| brewery_worker::qwen4_direction::job(kind, &i.kind)) =>
+        {
             qwen4_direction::run(&job, &cwd, &progress)?
         }
         brewery_worker::behavior_direction::JOB => behavior_direction::run(&job, &cwd, &progress)?,
@@ -462,7 +466,9 @@ fn run() -> Result<i32> {
             );
             gguf_conversion::run(&job, &cwd, &progress)?
         }
-        "hf_download" | brewery_worker::hf_download::REGISTER => hf_download::run(&job, &cwd, &progress)?,
+        "hf_download" | brewery_worker::hf_download::REGISTER => {
+            hf_download::run(&job, &cwd, &progress)?
+        }
         brewery_worker::hf_download::PUBLISH => hf_publish::run(&job, &cwd, &progress)?,
         brewery_worker::qsa::JOB => qsa::run(&job, &cwd, &progress)?,
         brewery_worker::imatrix::JOB => imatrix::run(&job, &cwd, &progress)?,
@@ -500,10 +506,12 @@ fn main() {
         }),
         [verify, root] if verify == "--verify-hf-receipt" => {
             let receipt = brewery_worker::decode(io::stdin().lock());
-            receipt.and_then(|r| hf_download::verify_offline(r, Path::new(root))).map(|()| {
-                println!("{}", json!({"verified":true}));
-                0
-            })
+            receipt
+                .and_then(|r| hf_download::verify_offline(r, Path::new(root)))
+                .map(|()| {
+                    println!("{}", json!({"verified":true}));
+                    0
+                })
         }
         [probe, kind] if probe == "--offline-inference-probe" => (|| -> Result<i32> {
             let kind = kind.to_str().context("invalid offline runtime kind")?;
@@ -514,7 +522,9 @@ fn main() {
             println!("{receipt}");
             Ok(0)
         })(),
-        [probe] if probe == "--offline-inference-probe" => Err(anyhow::anyhow!("missing offline runtime kind")),
+        [probe] if probe == "--offline-inference-probe" => {
+            Err(anyhow::anyhow!("missing offline runtime kind"))
+        }
         [probe] if probe == "--gguf-eligibility" => (|| {
             let job: Job = serde_json::from_slice(&bounded(io::stdin().lock(), 32 << 10)?)?;
             ensure!(

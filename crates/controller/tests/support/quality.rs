@@ -131,8 +131,10 @@ fn pending_hf_readiness_preserves_installed_jobs_and_saved_policy() {
         app.json(
             "POST",
             "/api/admin/actions",
-            Some(json!({"action":"set_host_policy","worker":"alpha","revision":revision,
-                "paused":paused,"disabled_jobs":disabled_jobs})),
+            Some(
+                json!({"action":"set_host_policy","worker":"alpha","revision":revision,
+                "paused":paused,"disabled_jobs":disabled_jobs}),
+            ),
             200,
         )
     };
@@ -177,8 +179,10 @@ fn pending_hf_readiness_preserves_installed_jobs_and_saved_policy() {
     app.json(
         "POST",
         "/api/admin/actions",
-        Some(json!({"action":"set_host_policy","worker":"alpha","revision":2,
-            "paused":false,"disabled_jobs":["generate", "evaluate"]})),
+        Some(
+            json!({"action":"set_host_policy","worker":"alpha","revision":2,
+            "paused":false,"disabled_jobs":["generate", "evaluate"]}),
+        ),
         400,
     );
     let view = policy(&app, 2, false, vec!["generate"]);
@@ -644,11 +648,15 @@ fn indexed_offline_requires_host_opt_in_even_with_ready_editor() {
     fixture.app.stop();
     fixture.launch_with_hf(false, false, false);
     let (_, scratch, pin) = fixture.scratch();
-    let (status, reason) = fixture.app.request(
-        "POST", "/api/jobs", Some(generate_job(&scratch, &pin)), "",
-    );
+    let (status, reason) =
+        fixture
+            .app
+            .request("POST", "/api/jobs", Some(generate_job(&scratch, &pin)), "");
     assert_eq!(status, 409, "{reason}");
-    assert!(reason.contains("opt in") || reason.contains("not enabled"), "{reason}");
+    assert!(
+        reason.contains("opt in") || reason.contains("not enabled"),
+        "{reason}"
+    );
     let host = await_offline_probe(&fixture.app, "indexed_hf_generate");
     assert_eq!(host["capabilities"]["indexed_hf_generate"], false, "{host}");
 }
@@ -677,7 +685,6 @@ fn indexed_hf_rejects_legacy_editor_probe() {
     assert_eq!(status, 409, "{message}");
     assert!(message.contains(reason), "{message}");
 }
-
 
 #[test]
 #[ignore = "requires brewery-dispatch, brewery-worker and loopback OpenSSH"]

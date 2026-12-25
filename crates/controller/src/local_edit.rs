@@ -398,7 +398,10 @@ impl Lanes {
             let Some(Ok(entries)) = lane.config.parent().map(fs::read_dir) else {
                 continue;
             };
-            for name in entries.flatten().filter_map(|e| e.file_name().into_string().ok()) {
+            for name in entries
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+            {
                 if let Some(id) = name
                     .strip_prefix("grant-")
                     .or_else(|| name.strip_prefix("scratch-"))

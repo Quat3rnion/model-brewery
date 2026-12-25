@@ -12,8 +12,7 @@ use brewery_worker::strata as wire;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    env,
-    fs,
+    env, fs,
     io::Read,
     path::{Path, PathBuf},
     process::Command,
@@ -60,11 +59,20 @@ fn check_writer(writer: &Path) -> Result<()> {
     Ok(())
 }
 
-fn bind_source(args: &mut Vec<String>, path: Option<&Path>, source_sha: &str) -> Result<Option<String>> {
+fn bind_source(
+    args: &mut Vec<String>,
+    path: Option<&Path>,
+    source_sha: &str,
+) -> Result<Option<String>> {
     let Some(path) = path else { return Ok(None) };
     let mut bytes = Vec::new();
-    fs::File::open(path)?.take(MAX_RECEIPT + 1).read_to_end(&mut bytes)?;
-    ensure!(!bytes.is_empty() && bytes.len() as u64 <= MAX_RECEIPT, "invalid STRATA manifest size");
+    fs::File::open(path)?
+        .take(MAX_RECEIPT + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        !bytes.is_empty() && bytes.len() as u64 <= MAX_RECEIPT,
+        "invalid STRATA manifest size"
+    );
     let manifest: Value = serde_json::from_slice(&bytes)?;
     ensure!(
         manifest["source"]["tree_sha256"].as_str() == Some(source_sha),
@@ -80,7 +88,10 @@ fn check_binding(receipt: &Value, expected: Option<&str>) -> Result<()> {
         Some(sha) => receipt["source_manifest"]["sha256"].as_str() == Some(sha),
         None => receipt.get("source_manifest").is_none(),
     };
-    ensure!(matched, "STRATA source manifest does not match writer receipt");
+    ensure!(
+        matched,
+        "STRATA source manifest does not match writer receipt"
+    );
     Ok(())
 }
 
@@ -99,7 +110,11 @@ mod tests {
         assert_eq!(args[1], "--source-manifest");
         assert_eq!(Path::new(&args[2]), path);
         assert!(check_binding(&json!({}), binding.as_deref()).is_err());
-        assert!(check_binding(&json!({"source_manifest":{"sha256":"bad"}}), binding.as_deref()).is_err());
+        assert!(check_binding(
+            &json!({"source_manifest":{"sha256":"bad"}}),
+            binding.as_deref()
+        )
+        .is_err());
         let receipt = json!({"source_manifest":{"sha256":format!("{:x}", Sha256::digest(&bytes))}});
         check_binding(&receipt, binding.as_deref()).unwrap();
         assert!(check_binding(&receipt, None).is_err());
@@ -116,7 +131,10 @@ mod tests {
         check_writer(&writer).unwrap();
         for (path, source) in [(&writer, WRITER_SOURCE), (&hash, HASH_SOURCE)] {
             fs::write(path, format!("{source}\n")).unwrap();
-            assert!(check_writer(&writer).unwrap_err().to_string().contains("pinned"));
+            assert!(check_writer(&writer)
+                .unwrap_err()
+                .to_string()
+                .contains("pinned"));
             fs::write(path, source).unwrap();
         }
     }
@@ -167,9 +185,9 @@ fn header(kind: &str, host: &str) -> Value {
 }
 
 fn digest(value: &Value) -> bool {
-    value.as_str().is_some_and(|text| {
-        text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
-    })
+    value
+        .as_str()
+        .is_some_and(|text| text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
 fn runtime_path(var: &str, directory: bool) -> Result<PathBuf> {
@@ -181,8 +199,20 @@ fn runtime_path(var: &str, directory: bool) -> Result<PathBuf> {
         .canonicalize()
         .with_context(|| format!("invalid {var} executable or directory"))?;
     let meta = fs::symlink_metadata(&path)?;
-    let ok = if directory { meta.is_dir() } else { meta.is_file() };
-    ensure!(ok, "{var} is not a {}", if directory { "directory" } else { "regular file" });
+    let ok = if directory {
+        meta.is_dir()
+    } else {
+        meta.is_file()
+    };
+    ensure!(
+        ok,
+        "{var} is not a {}",
+        if directory {
+            "directory"
+        } else {
+            "regular file"
+        }
+    );
     Ok(path)
 }
 
@@ -327,14 +357,16 @@ fn validate_plan(receipt: &Value) -> Result<()> {
         receipt["command"] == "plan"
             && receipt["format"] == "strata_v1.2"
             && receipt["tier"] == wire::TIER
-            && receipt["predicted_bytes"].as_u64().is_some_and(|bytes| bytes > PAGE)
+            && receipt["predicted_bytes"]
+                .as_u64()
+                .is_some_and(|bytes| bytes > PAGE)
             && receipt["sections"].as_array().is_some_and(|sections| {
                 sections.len() == 6
                     && sections.iter().enumerate().all(|(index, section)| {
                         section["id"].as_u64() == Some(index as u64)
-                            && section["bytes"].as_u64().is_some_and(|bytes| {
-                                bytes > 0 && bytes % PAGE == 0
-                            })
+                            && section["bytes"]
+                                .as_u64()
+                                .is_some_and(|bytes| bytes > 0 && bytes % PAGE == 0)
                     })
             }),
         "the STRATA writer plan receipt is incomplete"
@@ -347,14 +379,20 @@ fn normalize_sections(receipt: &Value) -> Result<Vec<Value>> {
     let sections = receipt["sections"]
         .as_object()
         .context("the writer receipt lacks a section table")?;
-    ensure!(sections.len() == 6, "the writer receipt must cover six sections");
+    ensure!(
+        sections.len() == 6,
+        "the writer receipt must cover six sections"
+    );
     let mut normalized = Vec::new();
     for sid in 0..6u64 {
         let entry = sections
             .get(&sid.to_string())
             .and_then(Value::as_array)
             .with_context(|| format!("writer receipt section {sid} is malformed"))?;
-        ensure!(entry.len() == 3, "writer receipt section {sid} is malformed");
+        ensure!(
+            entry.len() == 3,
+            "writer receipt section {sid} is malformed"
+        );
         let offset = entry[0]
             .as_u64()
             .context("writer receipt section offset is invalid")?;
@@ -362,7 +400,11 @@ fn normalize_sections(receipt: &Value) -> Result<Vec<Value>> {
             .as_u64()
             .context("writer receipt section length is invalid")?;
         ensure!(
-            offset >= PAGE && offset % PAGE == 0 && bytes > 0 && bytes % PAGE == 0 && digest(&entry[2]),
+            offset >= PAGE
+                && offset % PAGE == 0
+                && bytes > 0
+                && bytes % PAGE == 0
+                && digest(&entry[2]),
             "writer receipt section {sid} is malformed"
         );
         normalized.push(json!({
@@ -377,8 +419,7 @@ fn normalize_sections(receipt: &Value) -> Result<Vec<Value>> {
 
 fn validate_write(receipt: &Value) -> Result<()> {
     ensure!(
-        receipt["bytes"].as_u64().is_some_and(|bytes| bytes > PAGE)
-            && digest(&receipt["sha256"]),
+        receipt["bytes"].as_u64().is_some_and(|bytes| bytes > PAGE) && digest(&receipt["sha256"]),
         "the STRATA writer receipt lacks a whole-file identity"
     );
     normalize_sections(receipt)?;
@@ -408,11 +449,22 @@ fn inspect(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         args.push(runtime_path(var, false)?.to_string_lossy().into_owned());
     }
     ids.iter().try_for_each(integrity::Identity::check)?;
-    let receipt = writer_run(&python, &writer, &args, &ids[0].sha256, "strata_check", progress)?;
+    let receipt = writer_run(
+        &python,
+        &writer,
+        &args,
+        &ids[0].sha256,
+        "strata_check",
+        progress,
+    )?;
     validate_check(&receipt)?;
     ids.iter().try_for_each(integrity::Identity::check)?;
     let mut result = header("inspect", &source.host);
-    result["inputs"] = json!(ids.iter().zip(&job.inputs).map(|(id, input)| id.input(input)).collect::<Vec<_>>());
+    result["inputs"] = json!(ids
+        .iter()
+        .zip(&job.inputs)
+        .map(|(id, input)| id.input(input))
+        .collect::<Vec<_>>());
     result["writer"] = json!({"script_sha256": writer_digest()});
     result["coverage"] = json!("inputs_verified");
     result["disk_preflight"] = disk;
@@ -433,11 +485,22 @@ fn plan(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         layout.to_string_lossy().into_owned(),
     ];
     ids.iter().try_for_each(integrity::Identity::check)?;
-    let receipt = writer_run(&python, &writer, &args, &ids[0].sha256, "strata_plan", progress)?;
+    let receipt = writer_run(
+        &python,
+        &writer,
+        &args,
+        &ids[0].sha256,
+        "strata_plan",
+        progress,
+    )?;
     validate_plan(&receipt)?;
     ids.iter().try_for_each(integrity::Identity::check)?;
     let mut result = header("plan", &source.host);
-    result["inputs"] = json!(ids.iter().zip(&job.inputs).map(|(id, input)| id.input(input)).collect::<Vec<_>>());
+    result["inputs"] = json!(ids
+        .iter()
+        .zip(&job.inputs)
+        .map(|(id, input)| id.input(input))
+        .collect::<Vec<_>>());
     result["writer"] = json!({"script_sha256": writer_digest()});
     result["coverage"] = json!("layout_plan");
     result["disk_preflight"] = disk;
@@ -475,7 +538,14 @@ fn convert(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         args.push(runtime_path(var, false)?.to_string_lossy().into_owned());
     }
     ids.iter().try_for_each(integrity::Identity::check)?;
-    let receipt = writer_run(&python, &writer, &args, &ids[0].sha256, "strata_write", progress)?;
+    let receipt = writer_run(
+        &python,
+        &writer,
+        &args,
+        &ids[0].sha256,
+        "strata_write",
+        progress,
+    )?;
     validate_write(&receipt)?;
     // The engine independently identifies the written pack; the receipt must
     // describe exactly those bytes.
@@ -487,7 +557,11 @@ fn convert(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     );
     ids.iter().try_for_each(integrity::Identity::check)?;
     let mut result = header("convert", &source.host);
-    result["inputs"] = json!(ids.iter().zip(&job.inputs).map(|(id, input)| id.input(input)).collect::<Vec<_>>());
+    result["inputs"] = json!(ids
+        .iter()
+        .zip(&job.inputs)
+        .map(|(id, input)| id.input(input))
+        .collect::<Vec<_>>());
     result["disk_preflight"] = disk;
     result["artifact"] = identity.artifact(&output, wire::KIND);
     result["sections"] = json!(normalize_sections(&receipt)?);
@@ -514,7 +588,11 @@ fn verify(job: &Job, progress: &Progress) -> Result<Value> {
         .as_object()
         .context("the structural result is not an object")?;
     let mut result = header("verify", &source.host);
-    result["inputs"] = json!(ids.iter().zip(&job.inputs).map(|(id, input)| id.input(input)).collect::<Vec<_>>());
+    result["inputs"] = json!(ids
+        .iter()
+        .zip(&job.inputs)
+        .map(|(id, input)| id.input(input))
+        .collect::<Vec<_>>());
     for (key, value) in fields {
         result[key.clone()] = value.clone();
     }

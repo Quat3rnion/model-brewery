@@ -774,7 +774,9 @@ impl Dispatcher {
                 }
             };
             if (backend.is_some() || local.is_some()) && action != "settings-probe" {
-                return Err(fail(format!("Independent executor {action} failed ({status})")));
+                return Err(fail(format!(
+                    "Independent executor {action} failed ({status})"
+                )));
             }
             let text = serde_json::from_slice::<Value>(&stdout)
                 .ok()
@@ -785,7 +787,10 @@ impl Dispatcher {
                         .map(str::to_owned)
                 })
                 .unwrap_or_else(|| String::from_utf8_lossy(&stderr).trim().to_owned());
-            return Err(fail(format!("{action} exited {status}: {}", bounded(&text, 2048))));
+            return Err(fail(format!(
+                "{action} exited {status}: {}",
+                bounded(&text, 2048)
+            )));
         }
         Ok(serde_json::from_slice(&stdout)?)
     }
@@ -1117,7 +1122,12 @@ fn allocate_locked(app: &App) -> Result<(Vec<Job>, Vec<Snapshot>), Error> {
         let envelope = match store.envelope(&job.id) {
             Ok(envelope) => envelope,
             Err(error) if !store_fatal(&*error) => {
-                fail_queued(&mut store, &mut job, "Stored job request is unreadable", error.to_string())?;
+                fail_queued(
+                    &mut store,
+                    &mut job,
+                    "Stored job request is unreadable",
+                    error.to_string(),
+                )?;
                 continue;
             }
             Err(error) => return Err(error),
@@ -1219,7 +1229,12 @@ fn allocate_locked(app: &App) -> Result<(Vec<Job>, Vec<Snapshot>), Error> {
             let access = match app.editor_grants(&job, &envelope) {
                 Ok(access) => access,
                 Err(error) if !store_fatal(&*error) => {
-                    fail_queued(&mut store, &mut job, "Local editor is unavailable", error.to_string())?;
+                    fail_queued(
+                        &mut store,
+                        &mut job,
+                        "Local editor is unavailable",
+                        error.to_string(),
+                    )?;
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -1235,7 +1250,12 @@ fn allocate_locked(app: &App) -> Result<(Vec<Job>, Vec<Snapshot>), Error> {
             };
             if access.revision.is_some() {
                 if app.local_edit.get(&job.host).is_none() {
-                    fail_queued(&mut store, &mut job, "Local editor is unavailable", "local editor unavailable")?;
+                    fail_queued(
+                        &mut store,
+                        &mut job,
+                        "Local editor is unavailable",
+                        "local editor unavailable",
+                    )?;
                     continue;
                 }
                 grants = Some(access.grants);
@@ -1311,31 +1331,31 @@ async fn drive(
         let result = if recovered {
             Err("Controller interrupted the spectral job; submit a new job".into())
         } else {
-            crate::spectra::run(app, &job, envelope).await
+            crate::spectra::run(app, job, envelope).await
         };
         return app.with_store(|store| -> Result<(), Error> {
-        let mut current = store.job(&job.id)?.ok_or("active job disappeared")?;
-        let report = match result {
-            _ if current.cancel_requested => {
-                current.state = State::Cancelled;
-                current.progress = "Spectral job cancelled".into();
-                None
-            }
-            Ok(result) => {
-                current.state = State::Succeeded;
-                current.progress = "Spectral analysis complete".into();
-                Some(result)
-            }
-            Err(error) => {
-                current.state = State::Failed;
-                current.progress = "Spectral analysis failed".into();
-                current.error = Some(bounded(&error.to_string(), 4096));
-                None
-            }
-        };
-        current.has_result = report.is_some();
-        store.update(&mut current, report)?;
-        Ok(())
+            let mut current = store.job(&job.id)?.ok_or("active job disappeared")?;
+            let report = match result {
+                _ if current.cancel_requested => {
+                    current.state = State::Cancelled;
+                    current.progress = "Spectral job cancelled".into();
+                    None
+                }
+                Ok(result) => {
+                    current.state = State::Succeeded;
+                    current.progress = "Spectral analysis complete".into();
+                    Some(result)
+                }
+                Err(error) => {
+                    current.state = State::Failed;
+                    current.progress = "Spectral analysis failed".into();
+                    current.error = Some(bounded(&error.to_string(), 4096));
+                    None
+                }
+            };
+            current.has_result = report.is_some();
+            store.update(&mut current, report)?;
+            Ok(())
         });
     }
     let action = match job.kind.as_str() {
@@ -1392,7 +1412,7 @@ async fn drive(
             if app.with_store(|store| store.is_conversion_stage(&job.id))? {
                 hosts = resumed(&hosts);
             }
-            let allowed = candidates(&job, &envelope, &hosts)
+            let allowed = candidates(job, &envelope, &hosts)
                 .iter()
                 .any(|h| h.id == job.host)
                 && envelope
@@ -1432,26 +1452,26 @@ async fn drive(
             }
         }
         let (op, reply) = if cancelling {
-            ("cancel", dispatch.call("cancel", &job, None, None).await)
+            ("cancel", dispatch.call("cancel", job, None, None).await)
         } else if launch {
             // Transfer staging can be long. Cancel intent is durable and the
             // worker's tombstone prevents a racing or abandoned launch. Both
             // dispatcher futures are scoped to this select and kill on drop.
             tokio::select! {
-                reply = dispatch.call(action, &job, Some(&envelope), settings.as_ref()) => (action, reply),
+                reply = dispatch.call(action, job, Some(&envelope), settings.as_ref()) => (action, reply),
                 result = wait_for_cancel(app, &job.id, dispatch.poll) => {
                     result?;
                     launch = false;
                     continue;
                 },
-                stalled = sample_launch_progress(app, dispatch, &job), if action != "cleanup" => {
+                stalled = sample_launch_progress(app, dispatch, job), if action != "cleanup" => {
                     stalled?;
                     let limit = dispatch.launch_timeout.as_secs();
                     (action, Err(format!("{action} made no progress for {limit} s").into()))
                 },
             }
         } else {
-            ("status", dispatch.call("status", &job, None, None).await)
+            ("status", dispatch.call("status", job, None, None).await)
         };
         let launching = launch && op == action;
         launch = false;
@@ -1487,7 +1507,7 @@ async fn drive(
                 }
                 update(
                     app,
-                    &job,
+                    job,
                     State::Running,
                     "Worker unavailable; keeping the compute slot",
                     Some(err.to_string()),
@@ -1509,14 +1529,17 @@ async fn drive(
                                 brewery_worker::strata::valid_receipt(
                                     &job.kind,
                                     &job.host,
-                                    envelope.options.get("expected_sha256").and_then(Value::as_str),
+                                    envelope
+                                        .options
+                                        .get("expected_sha256")
+                                        .and_then(Value::as_str),
                                     result,
                                 )
                             })
                         {
                             update(
                                 app,
-                                &job,
+                                job,
                                 State::Failed,
                                 "Invalid STRATA receipt",
                                 Some("The worker did not return the expected STRATA structural receipt".into()),
@@ -1526,11 +1549,16 @@ async fn drive(
                         }
                         if interrupt
                             && !current.cancel_requested
-                            && matches!(job.kind.as_str(), "hf_download" | brewery_worker::hf_download::REGISTER | brewery_worker::qsa::JOB)
+                            && matches!(
+                                job.kind.as_str(),
+                                "hf_download"
+                                    | brewery_worker::hf_download::REGISTER
+                                    | brewery_worker::qsa::JOB
+                            )
                         {
                             update(
                                 app,
-                                &job,
+                                job,
                                 State::Failed,
                                 if job.kind != brewery_worker::qsa::JOB {
                                     "Interrupted Hugging Face job was not registered"
@@ -1567,13 +1595,13 @@ async fn drive(
                         // Large file work must not run under the store lock.
                         let prepared = match &result {
                             Some(result) if !current.cancel_requested => {
-                                crate::scratch::prepare(app, &job, result.clone()).await
+                                crate::scratch::prepare(app, job, result.clone()).await
                             }
                             _ => None,
                         };
                         update_prepared(
                             app,
-                            &job,
+                            job,
                             State::Succeeded,
                             &reply.progress,
                             None,
@@ -1615,7 +1643,7 @@ async fn drive(
                         }
                         established = true;
                         if !cancelling && Instant::now() >= next_sample {
-                            record_sample(app, &job, Some(&reply.progress), reply.progress_detail);
+                            record_sample(app, job, Some(&reply.progress), reply.progress_detail);
                             next_sample = Instant::now() + cadence;
                         }
                     }
@@ -1623,7 +1651,7 @@ async fn drive(
                         if cancelling {
                             update(
                                 app,
-                                &job,
+                                job,
                                 State::Running,
                                 "Waiting for cancellation confirmation",
                                 None,
@@ -1637,7 +1665,7 @@ async fn drive(
                             interrupt = true;
                             update(
                                 app,
-                                &job,
+                                job,
                                 State::Running,
                                 "Interrupted; securing a worker cancellation before releasing the slot",
                                 None,
@@ -1685,7 +1713,7 @@ async fn drive(
                                 } else {
                                     None
                                 };
-                                record_sample(app, &job, Some(&reply.progress), detail);
+                                record_sample(app, job, Some(&reply.progress), detail);
                                 next_sample = Instant::now() + cadence;
                             }
                         }
@@ -1849,30 +1877,30 @@ fn update_prepared(
     code: Option<&str>,
 ) -> Result<(), Error> {
     app.with_store(|store| {
-    // This update is newer than a sample that still waits.
-    app.samples.lock().expect("sample lock").remove(&job.id);
-    let mut current = store.job(&job.id)?.ok_or("active job disappeared")?;
-    let progress = if state == State::Running && current.cancel_requested {
-        "Cancellation requested; waiting for the worker"
-    } else {
-        progress
-    };
-    let progress = bounded(progress, 2048);
-    let error = error.map(|s| bounded(&s, 4096));
-    if current.state != state
-        || current.progress != progress
-        || current.error != error
-        || current.progress_detail.is_some()
-    {
-        current.state = state;
-        current.progress = progress;
-        current.error = error;
-        current.error_code = code.map(str::to_owned);
-        current.progress_detail = None;
-        current.has_result = result.is_some();
-        store.update_prepared(&mut current, result, prepared)?;
-    }
-    Ok(())
+        // This update is newer than a sample that still waits.
+        app.samples.lock().expect("sample lock").remove(&job.id);
+        let mut current = store.job(&job.id)?.ok_or("active job disappeared")?;
+        let progress = if state == State::Running && current.cancel_requested {
+            "Cancellation requested; waiting for the worker"
+        } else {
+            progress
+        };
+        let progress = bounded(progress, 2048);
+        let error = error.map(|s| bounded(&s, 4096));
+        if current.state != state
+            || current.progress != progress
+            || current.error != error
+            || current.progress_detail.is_some()
+        {
+            current.state = state;
+            current.progress = progress;
+            current.error = error;
+            current.error_code = code.map(str::to_owned);
+            current.progress_detail = None;
+            current.has_result = result.is_some();
+            store.update_prepared(&mut current, result, prepared)?;
+        }
+        Ok(())
     })
 }
 
@@ -1915,13 +1943,20 @@ mod child_tests {
         let pid = dir.path().join("pid");
         let (dispatch, job) = dispatcher(
             dir.path(),
-            &format!("sleep 30 >/dev/null 2>&1 &\necho $! > {}\nwait", pid.display()),
+            &format!(
+                "sleep 30 >/dev/null 2>&1 &\necho $! > {}\nwait",
+                pid.display()
+            ),
         );
         let reply: Result<Value, _> = dispatch
             .invoke("status", &job, None, None, Duration::from_millis(500), 1024)
             .await;
         assert!(reply.unwrap_err().to_string().contains("timed out"));
-        let pid: u32 = std::fs::read_to_string(pid).unwrap().trim().parse().unwrap();
+        let pid: u32 = std::fs::read_to_string(pid)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
         // The orphan is a zombie until its new parent reaps it.
         let alive = || {
             std::fs::read_to_string(format!("/proc/{pid}/stat"))

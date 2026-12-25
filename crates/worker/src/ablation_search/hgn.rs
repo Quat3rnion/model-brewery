@@ -152,7 +152,10 @@ impl Request {
         }
     }
 
-    pub fn load_pairs(&self, cache: &std::path::Path) -> Result<Vec<crate::behavior_direction::Pair>> {
+    pub fn load_pairs(
+        &self,
+        cache: &std::path::Path,
+    ) -> Result<Vec<crate::behavior_direction::Pair>> {
         match &self.registered {
             Some(registered) => crate::behavior_direction::load_registered(
                 cache,
@@ -431,7 +434,10 @@ mod tests {
         registered["marker_tokens"] = json!([40]);
         registered["held_out_pairs"] = json!(320);
         let error = Request::parse(&registered).err().unwrap().to_string();
-        assert!(error.contains("cannot run a registered contrast"), "{error}");
+        assert!(
+            error.contains("cannot run a registered contrast"),
+            "{error}"
+        );
         let mut no_rows = request_base();
         no_rows["held_out_pairs"] = json!(0);
         assert!(Request::parse(&no_rows).is_err());
@@ -478,15 +484,21 @@ mod tests {
                 parent_hits: 6,
                 parent_mean: 0.6,
                 control_mean: 0.3,
-                trials: r.configurations().unwrap().iter().enumerate().map(|(i, _)| Trial {
-                    reduction: 0.4 - i as f64 * 0.05,
-                    random_reduction: 0.1,
-                    control_shift: 0.05,
-                    random_control_shift: 0.02,
-                    kl: 0.01 * (i as f64 + 1.0),
-                    random_kl: 0.01,
-                    wins_over_random: 5,
-                }).collect(),
+                trials: r
+                    .configurations()
+                    .unwrap()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| Trial {
+                        reduction: 0.4 - i as f64 * 0.05,
+                        random_reduction: 0.1,
+                        control_shift: 0.05,
+                        random_control_shift: 0.02,
+                        kl: 0.01 * (i as f64 + 1.0),
+                        random_kl: 0.01,
+                        wins_over_random: 5,
+                    })
+                    .collect(),
             };
             scores.frontier()
         };
@@ -499,7 +511,12 @@ mod tests {
             source_layer: 15,
             first_layer: None,
             last_layer: None,
-            targets: vec![Target::Residual, Target::Dense, Target::Experts, Target::All],
+            targets: vec![
+                Target::Residual,
+                Target::Dense,
+                Target::Experts,
+                Target::All,
+            ],
             second_source_layer: None,
             configurations: r.configurations().unwrap(),
             behavior: r.behavior,
@@ -517,15 +534,21 @@ mod tests {
                 parent_hits: 6,
                 parent_mean: 0.6,
                 control_mean: 0.3,
-                trials: r.configurations().unwrap().iter().enumerate().map(|(i, _)| Trial {
-                    reduction: 0.4 - i as f64 * 0.05,
-                    random_reduction: 0.1,
-                    control_shift: 0.05,
-                    random_control_shift: 0.02,
-                    kl: 0.01 * (i as f64 + 1.0),
-                    random_kl: 0.01,
-                    wins_over_random: 5,
-                }).collect(),
+                trials: r
+                    .configurations()
+                    .unwrap()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| Trial {
+                        reduction: 0.4 - i as f64 * 0.05,
+                        random_reduction: 0.1,
+                        control_shift: 0.05,
+                        random_control_shift: 0.02,
+                        kl: 0.01 * (i as f64 + 1.0),
+                        random_kl: 0.01,
+                        wins_over_random: 5,
+                    })
+                    .collect(),
             },
             pareto,
             selected,
@@ -543,4 +566,3 @@ mod tests {
         };
     }
 }
-

@@ -900,7 +900,11 @@ fn private_gguf_is_bound_to_scratch_and_removed_on_discard() {
     mock_scratch_worker(&t);
     let credentials = t.root.path().join("evaluation-operator.json");
     let token = "a".repeat(64);
-    fs::write(&credentials, json!({"operator":"test-operator","token":token}).to_string()).unwrap();
+    fs::write(
+        &credentials,
+        json!({"operator":"test-operator","token":token}).to_string(),
+    )
+    .unwrap();
     fs::set_permissions(credentials, fs::Permissions::from_mode(0o600)).unwrap();
     t.launch();
     assert_eq!(
@@ -1174,11 +1178,13 @@ fn private_gguf_is_bound_to_scratch_and_removed_on_discard() {
         sleep(Duration::from_millis(25));
     }
     let checks = format!("{path}/checks");
-    let source = |side: &str| json!({
-        "url":format!("https://example.test/{}/{side}.jsonl","a".repeat(40)),
-        "sha256":"a".repeat(64),"size":128,"license":"CC0-1.0",
-        "format":"jsonl","field":"question","system":"Talk about the garden."
-    });
+    let source = |side: &str| {
+        json!({
+            "url":format!("https://example.test/{}/{side}.jsonl","a".repeat(40)),
+            "sha256":"a".repeat(64),"size":128,"license":"CC0-1.0",
+            "format":"jsonl","field":"question","system":"Talk about the garden."
+        })
+    };
     let registration = json!({
         "name":"garden","positive":source("positive"),"negative":source("negative"),
         "sizes":{"tune":1,"final_gate":1},"pins":{"tune":"b".repeat(64),"final_gate":"d".repeat(64)},
@@ -1187,12 +1193,23 @@ fn private_gguf_is_bound_to_scratch_and_removed_on_discard() {
             {"name":"color","kind":"counts","substrings":["green"]}
         ]}
     });
-    assert_eq!(t.request("/api/admin/evaluation-sets", &format!("Authorization: Bearer {token}\r\n"),
-        Some(registration)).0, 201);
+    assert_eq!(
+        t.request(
+            "/api/admin/evaluation-sets",
+            &format!("Authorization: Bearer {token}\r\n"),
+            Some(registration)
+        )
+        .0,
+        201
+    );
     let marker = json!({"name":"garden","partition":"final_gate"});
-    let (status, marker_job) = t.request(&checks, "", Some(json!({
-        "sha256":scratch["sha256"],"registered_marker":marker
-    })));
+    let (status, marker_job) = t.request(
+        &checks,
+        "",
+        Some(json!({
+            "sha256":scratch["sha256"],"registered_marker":marker
+        })),
+    );
     assert_eq!(status, 202, "{marker_job}");
     assert_eq!(marker_job["options"]["registered_marker"], marker);
     let marker_until = Instant::now() + Duration::from_secs(5);
@@ -1209,10 +1226,20 @@ fn private_gguf_is_bound_to_scratch_and_removed_on_discard() {
     let (200, marker_bundle) = t.request(&checks, "", None) else {
         panic!("marker bundle")
     };
-    assert_eq!(marker_bundle["registered_marker"]["partition"], "final_gate");
+    assert_eq!(
+        marker_bundle["registered_marker"]["partition"],
+        "final_gate"
+    );
     assert_eq!(marker_bundle["registered_marker"]["sha256"], "d".repeat(64));
-    assert_eq!(marker_bundle["registered_marker"]["positive"]["parent_class_counts"]["context"], 1);
-    assert!(marker_bundle["measured_report"].get("registered_marker").is_none());
+    assert_eq!(
+        marker_bundle["registered_marker"]["positive"]["parent_class_counts"]["context"],
+        1
+    );
+    assert!(
+        marker_bundle["measured_report"]
+            .get("registered_marker")
+            .is_none()
+    );
     fs::write(t.root.path().join("with-token-loss"), "").unwrap();
     let (status, check_job) = t.request(&checks, "", Some(json!({"sha256":scratch["sha256"]})));
     assert_eq!(status, 202, "{check_job}");
@@ -1375,7 +1402,11 @@ fn private_gguf_is_bound_to_scratch_and_removed_on_discard() {
     let finish = |job: &Value| {
         let until = Instant::now() + Duration::from_secs(10);
         loop {
-            let (_, job) = t.request(&format!("/api/jobs/{}", job["id"].as_str().unwrap()), "", None);
+            let (_, job) = t.request(
+                &format!("/api/jobs/{}", job["id"].as_str().unwrap()),
+                "",
+                None,
+            );
             if !matches!(job["state"].as_str(), Some("queued" | "running")) {
                 assert_eq!(job["state"], "succeeded", "{job}");
                 return;
@@ -1410,16 +1441,20 @@ fn private_gguf_is_bound_to_scratch_and_removed_on_discard() {
     let (201, root) = t.request(
         "/api/findings",
         "Idempotency-Key: replay-root\r\n",
-        Some(json!({"hypothesis":"The edit repeats.","client_id":"mock REST",
-            "model_id":id,"model_sha256":scratch["sha256"]})),
+        Some(
+            json!({"hypothesis":"The edit repeats.","client_id":"mock REST",
+            "model_id":id,"model_sha256":scratch["sha256"]}),
+        ),
     ) else {
         panic!("finding creation")
     };
     let (status, measured) = t.request(
         &format!("/api/findings/{}/evidence", root["id"].as_str().unwrap()),
         "Idempotency-Key: replay-evidence\r\n",
-        Some(json!({"client_id":"mock REST","evidence":{"kind":"token_loss","a":id,
-            "b":child["id"],"paths":["/total_logprob_gain"]}})),
+        Some(
+            json!({"client_id":"mock REST","evidence":{"kind":"token_loss","a":id,
+            "b":child["id"],"paths":["/total_logprob_gain"]}}),
+        ),
     );
     assert_eq!(status, 201, "{measured}");
     let (status, target) = t.request(
@@ -1440,7 +1475,11 @@ fn private_gguf_is_bound_to_scratch_and_removed_on_discard() {
     assert_eq!(status, 202, "{replay}");
     let until = Instant::now() + Duration::from_secs(20);
     let failed = loop {
-        let (_, finding) = t.request(&format!("/api/findings/{}", replay["id"].as_str().unwrap()), "", None);
+        let (_, finding) = t.request(
+            &format!("/api/findings/{}", replay["id"].as_str().unwrap()),
+            "",
+            None,
+        );
         if finding["state"] != "running" {
             break finding;
         }
@@ -1448,7 +1487,13 @@ fn private_gguf_is_bound_to_scratch_and_removed_on_discard() {
         sleep(Duration::from_millis(25));
     };
     assert_eq!(failed["state"], "failed", "{failed}");
-    assert!(failed["error"].as_str().unwrap().contains("Discarded replay scratch"), "{failed}");
+    assert!(
+        failed["error"]
+            .as_str()
+            .unwrap()
+            .contains("Discarded replay scratch"),
+        "{failed}"
+    );
     assert_eq!(revisions(), before);
     for revision in [&target, &child] {
         let route = format!("/api/scratch/{}/discard", revision["id"].as_str().unwrap());
@@ -1603,7 +1648,10 @@ fn mcp_scratch_workflow_stops_at_publish_request() {
             let behavior = &schema["properties"]["behavior_direction"];
             let marker = &schema["properties"]["registered_marker"];
             assert_eq!(marker["required"], json!(["name", "partition"]));
-            assert_eq!(marker["properties"]["partition"]["enum"], json!(["tune", "final_gate"]));
+            assert_eq!(
+                marker["properties"]["partition"]["enum"],
+                json!(["tune", "final_gate"])
+            );
             assert_eq!(marker["additionalProperties"], false);
             assert_eq!(behavior["required"], json!(["prompt_sets"]));
             assert_eq!(
@@ -1626,7 +1674,10 @@ fn mcp_scratch_workflow_stops_at_publish_request() {
         if tool["name"] == "get_checks" {
             assert!(tool["description"].as_str().unwrap().contains("hgn_stored"));
         }
-        if matches!(tool["name"].as_str(), Some("compute_direction" | "search_ablation")) {
+        if matches!(
+            tool["name"].as_str(),
+            Some("compute_direction" | "search_ablation")
+        ) {
             assert!(!schema.to_string().contains("registered_marker"));
             assert!(!schema.to_string().contains("final_gate"));
         }
@@ -2374,10 +2425,20 @@ fn published_lineage_frees_its_slots_and_the_operator_can_discard_its_files() {
         json!({}),
         409,
     );
-    ok(&t, &discard_files(root), json!({"sha256":"0".repeat(64)}), 409);
+    ok(
+        &t,
+        &discard_files(root),
+        json!({"sha256":"0".repeat(64)}),
+        409,
+    );
     for row in [root, approved] {
         assert!(files(row).join("model.safetensors").is_file());
-        let gone = ok(&t, &discard_files(row), json!({"sha256":row["sha256"]}), 200);
+        let gone = ok(
+            &t,
+            &discard_files(row),
+            json!({"sha256":row["sha256"]}),
+            200,
+        );
         assert_eq!(gone["state"], "discarded");
         assert!(gone["files_discarded_at_ms"].is_u64());
         assert!(!files(row).exists());
@@ -2560,7 +2621,10 @@ fn operator_thresholds_judge_checks_and_a_failure_needs_approval_acknowledgement
     assert_eq!(bundle["smoke"]["status"], "passed", "{bundle}");
     assert_eq!(bundle["behavior"]["status"], "failed", "{bundle}");
     let reason = bundle["behavior"]["reason"].as_str().unwrap();
-    assert!(reason.contains("parent 10") && reason.contains("child 11"), "{reason}");
+    assert!(
+        reason.contains("parent 10") && reason.contains("child 11"),
+        "{reason}"
+    );
     assert_eq!(bundle["thresholds"]["behavior"][0]["max_increase"], 0.5);
     assert_eq!(bundle["measured_report"]["script_sha256"], "d".repeat(64));
     let review = json!({"sha256":scratch["sha256"]});

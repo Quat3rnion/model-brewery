@@ -294,9 +294,11 @@ fn conversions_scratch_findings_and_workers_reach_the_feed() {
     app.json(
         "PUT",
         "/api/settings/local",
-        Some(json!({"revision":row["revision"],"profile_binding":row["profile_binding"],
+        Some(
+            json!({"revision":row["revision"],"profile_binding":row["profile_binding"],
             "benchmark_targets":[],"enabled_suites":[],
-            "baseline_endpoints":[],"evaluation_enabled":false})),
+            "baseline_endpoints":[],"evaluation_enabled":false}),
+        ),
         200,
     );
     let mut stream = app.request("GET", &format!("/api/events?after={cursor}"), "", None);

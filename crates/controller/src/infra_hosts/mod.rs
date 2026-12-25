@@ -536,34 +536,35 @@ mod tests {
         let data = dir.path().join("state");
         let mut store = Store::open(&data).unwrap();
         let mut ssh = Registry::open(&data, None).unwrap();
-        let mut state = ssh.state.lock().unwrap();
-        state.rows.insert(
-            "fixture".into(),
-            Row {
-                id: "fixture".into(),
-                name: "Fixture".into(),
-                target: Target {
-                    host: "127.0.0.1".into(),
-                    user: "fixture".into(),
-                    port: 22,
-                    fingerprint: String::new(),
-                },
-                identity_file: Some("/fixture-key".into()),
-                checked_identity: None,
-                revision: 1,
-                previous: None,
-                bound: None,
-                provision: Provision::Installed {
-                    key: String::new(),
-                    install: transport::Install {
-                        bundle_id: "a".repeat(64),
-                        worker: "/fixture-worker".into(),
-                        config: "/fixture-config".into(),
+        {
+            let mut state = ssh.state.lock().unwrap();
+            state.rows.insert(
+                "fixture".into(),
+                Row {
+                    id: "fixture".into(),
+                    name: "Fixture".into(),
+                    target: Target {
+                        host: "127.0.0.1".into(),
+                        user: "fixture".into(),
+                        port: 22,
+                        fingerprint: String::new(),
+                    },
+                    identity_file: Some("/fixture-key".into()),
+                    checked_identity: None,
+                    revision: 1,
+                    previous: None,
+                    bound: None,
+                    provision: Provision::Installed {
+                        key: String::new(),
+                        install: transport::Install {
+                            bundle_id: "a".repeat(64),
+                            worker: "/fixture-worker".into(),
+                            config: "/fixture-config".into(),
+                        },
                     },
                 },
-            },
-        );
-        drop(state);
+            );
+        }
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let gate = Mutex::new((Some(started_tx), release_rx));

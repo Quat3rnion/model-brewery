@@ -2,6 +2,8 @@
 name = "brewery-controller"
 version = "0.1.0"
 edition = "2024"
+publish = false
+license = "Apache-2.0"
 
 [[bin]]
 name = "brewery"
@@ -18,7 +20,7 @@ libc = "0.2"
 mime_guess = "2"
 percent-encoding = "2"
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }
-rusqlite = { version = "0.37", features = ["blob"] }
+rusqlite = { version = "0.41", features = ["blob", "fallible_uint"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
 sha2 = "0.10"
@@ -31,4 +33,7 @@ uuid = { version = "1", features = ["serde", "v4"] }
 [dev-dependencies]
 jsonschema = { version = "0.60", default-features = false }
 tempfile = "3"
-zstd = { version = "=0.13.3", default-features = false }
+zstd = { version = "0.13.4", default-features = false }
+
+[lints]
+workspace = true

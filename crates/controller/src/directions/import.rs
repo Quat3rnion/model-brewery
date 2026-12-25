@@ -300,10 +300,13 @@ fn parse_npy(data: &[u8]) -> Option<Vec<f32>> {
             }
             "'fortran_order'" | "\"fortran_order\"" if order.is_none() => {
                 let (value, tail) = contents.split_once(',').unwrap_or((contents, ""));
-                order = Some(match value.trim() {
-                    "False" | "True" => (),
-                    _ => return None,
-                });
+                order = {
+                    let _: () = match value.trim() {
+                        "False" | "True" => (),
+                        _ => return None,
+                    };
+                    Some(())
+                };
                 tail
             }
             _ => return None,

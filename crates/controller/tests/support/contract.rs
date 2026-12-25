@@ -93,7 +93,7 @@ pub fn errors(schema: &Value, value: &Value) -> Vec<String> {
         .collect()
 }
 
-fn resolve<'a>(value: &'a Value) -> &'a Value {
+fn resolve(value: &Value) -> &Value {
     match value["$ref"].as_str() {
         Some(reference) => DOCUMENT
             .pointer(reference.trim_start_matches('#'))

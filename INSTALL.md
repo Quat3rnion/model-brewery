@@ -20,7 +20,7 @@ cd model-brewery
 ## Requirements
 
 - Linux with a working systemd user manager.
-- Rust 1.89 or later.
+- Rust 1.89 or later. With rustup, `rust-toolchain.toml` selects 1.99.1.
 - Node.js 22.12 or later and npm.
 - Python 3 for project CLI scripts.
 - A C compiler and linker, `pkg-config`, and SQLite development headers.

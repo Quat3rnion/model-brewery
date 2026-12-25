@@ -1,7 +1,7 @@
-use crate::{Job, file_digest, progress::Progress};
-use anyhow::{Context, Result, ensure};
+use crate::{file_digest, progress::Progress, Job};
+use anyhow::{ensure, Context, Result};
 use brewery_worker::{behavior_direction as direction, qwen4_direction as qwen, scratch_eval};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     env, fs,
     os::unix::fs::PermissionsExt,

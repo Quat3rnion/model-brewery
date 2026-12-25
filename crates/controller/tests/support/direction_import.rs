@@ -108,9 +108,8 @@ fn operator_imports_direction_for_the_indexed_hf_tree_pin() {
     assert_eq!(row["direction"]["import"]["manifest"], manifest);
 
     let annotation_path = format!("/api/admin/directions/{id}/versions/2/annotations");
-    let annotate = |path: &str, note: Value, auth: &str| {
-        app.request("POST", path, Some(note), auth)
-    };
+    let annotate =
+        |path: &str, note: Value, auth: &str| app.request("POST", path, Some(note), auth);
     let notes = ["Corrected fit statistic.", "Corrected screen statistic."];
     let (status, body) = annotate(&annotation_path, json!({"text":notes[0]}), "");
     assert_eq!(status, 403, "{body}");
@@ -137,14 +136,22 @@ fn operator_imports_direction_for_the_indexed_hf_tree_pin() {
         assert_eq!(entry["text"], text);
         entries.push(entry);
     }
-    let after = app.json("GET", &format!("/api/directions/{id}/versions/2"), None, 200);
+    let after = app.json(
+        "GET",
+        &format!("/api/directions/{id}/versions/2"),
+        None,
+        200,
+    );
     assert_eq!(after["direction"], row["direction"]);
     assert_eq!(after["annotations"], json!(entries));
     let (status, reply) = app.request(
-        "POST", "/mcp", Some(json!({
+        "POST",
+        "/mcp",
+        Some(json!({
             "jsonrpc":"2.0","id":1,"method":"tools/call",
             "params":{"name":"get_direction","arguments":{"id":id,"version":2}}
-        })), "Accept: application/json, text/event-stream\r\n",
+        })),
+        "Accept: application/json, text/event-stream\r\n",
     );
     assert_eq!(status, 200, "{reply}");
     let reply: Value = serde_json::from_str(&reply).unwrap();

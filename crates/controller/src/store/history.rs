@@ -272,7 +272,12 @@ mod tests {
         let store = Store::open(dir.path()).unwrap();
         for (table, position, at, index) in [
             ("jobs", "seq", JOB_ENDED_AT, "jobs_ended"),
-            ("conversions", "rowid", CONVERSION_ENDED_AT, "conversions_ended"),
+            (
+                "conversions",
+                "rowid",
+                CONVERSION_ENDED_AT,
+                "conversions_ended",
+            ),
         ] {
             let found = plan(&store.conn, &snapshot_sql(table, position, at), vec![]);
             assert!(found.contains(index), "{found}");

@@ -1,9 +1,10 @@
 use crate::{
-    Job, child_threads, converter, finalise, gguf_conversion::Tool, integrity, progress::Progress, write_json,
+    child_threads, converter, finalise, gguf_conversion::Tool, integrity, progress::Progress,
+    write_json, Job,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use brewery_worker::hgn_recipe as contract;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{env, fs, path::Path};
 

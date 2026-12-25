@@ -1,15 +1,15 @@
 use crate::{
-    Job, bounded, child_threads,
+    bounded, child_threads,
     gguf_conversion::{
-        Tool,
         inventory::{Model, Namespace},
+        Tool,
     },
     integrity::{self, Identity},
     progress::Progress,
     sensitivity::Pin,
-    write_json,
+    write_json, Job,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use brewery_worker::{
     circuit::{self, Artifact, Request, Site},
     locate_edit::Backend,
@@ -17,7 +17,7 @@ use brewery_worker::{
     weight_source::open_regular,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     fs,

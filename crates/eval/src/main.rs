@@ -1,5 +1,7 @@
 mod endpoint;
 mod gsm8k;
+// Shared source file. This binary does not use all of it.
+#[allow(dead_code)]
 #[path = "../../engine/src/progress.rs"]
 mod progress;
 

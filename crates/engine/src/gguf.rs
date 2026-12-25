@@ -1,8 +1,8 @@
 //! Check metadata that affects the set of files and the trace engine selected.
 //! The native reader still validates tensor metadata and loads the model.
-use crate::gguf_conversion::inventory::{Namespace, Tensor, align};
-use anyhow::{Context, Result, bail, ensure};
-use serde_json::{Value, json};
+use crate::gguf_conversion::inventory::{align, Namespace, Tensor};
+use anyhow::{bail, ensure, Context, Result};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -136,7 +136,10 @@ pub(crate) fn shard(file: File) -> Result<Shard> {
         let mut shape = Vec::with_capacity(dims as usize);
         for _ in 0..dims {
             let n = number(&mut r, 8)?;
-            ensure!((1..=i64::MAX as u64).contains(&n), "invalid GGUF tensor size");
+            ensure!(
+                (1..=i64::MAX as u64).contains(&n),
+                "invalid GGUF tensor size"
+            );
             shape.push(n);
         }
         let ty = number(&mut r, 4)?;
@@ -159,7 +162,10 @@ pub(crate) fn shard(file: File) -> Result<Shard> {
             43 => Some((1, 1)),     // F8_E4M3
             _ => None,
         } {
-            ensure!(tensor.shape[0] % block == 0, "invalid GGUF tensor row size");
+            ensure!(
+                tensor.shape[0].is_multiple_of(block),
+                "invalid GGUF tensor row size"
+            );
             tensor.shape[1..].iter().try_fold(
                 (tensor.shape[0] / block)
                     .checked_mul(width)

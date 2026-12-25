@@ -9,7 +9,7 @@ fn strata_app(capable: bool) -> Fixture {
                 "inspect":true,"plan":true,"convert":true,"verify":true}},
             "beta":{"local":true,"capabilities":{"strata_writer":capable}}
         }})
-            .to_string(),
+        .to_string(),
     )
     .unwrap();
     app.launch();
@@ -33,7 +33,10 @@ fn strata_conversion_rejects_requests_outside_its_contract() {
     let base = json!({"format":"strata","input_ids":[source],"host":"alpha",
         "options":{"tier":"balanced"}});
     // A valid request is accepted.
-    assert_eq!(app.json("POST", "/api/conversions", Some(base.clone()), 201)["state"], "running");
+    assert_eq!(
+        app.json("POST", "/api/conversions", Some(base.clone()), 201)["state"],
+        "running"
+    );
     let mut cases: Vec<(Value, u16, &str)> = Vec::new();
     let mut request = base.clone();
     request["options"] = json!({});
@@ -61,12 +64,18 @@ fn strata_conversion_rejects_requests_outside_its_contract() {
     cases.push((request, 404, "an unknown profile revision is not found"));
     let mut request = base.clone();
     request["decode_backend"] = json!("cpu");
-    cases.push((request, 400, "the writer is CPU-only and takes no decode backend"));
+    cases.push((
+        request,
+        400,
+        "the writer is CPU-only and takes no decode backend",
+    ));
     for (request, status, why) in cases {
         let reply = app.json("POST", "/api/conversions", Some(request), status);
         let error = reply["error"].as_str().unwrap_or_default();
         assert!(
-            error.contains("STRATA") || error.contains("tier") || error.contains("source")
+            error.contains("STRATA")
+                || error.contains("tier")
+                || error.contains("source")
                 || error.contains("profile"),
             "{why}: {reply}"
         );
@@ -162,7 +171,10 @@ fn strata_conversion_has_no_runtime_quality_gate() {
 #[test]
 fn a_source_that_changes_between_stages_fails_the_conversion() {
     let app = strata_app(true);
-    for (format, stages) in [("strata", &["plan", "convert", "verify"][..]), ("hgn", &["plan", "convert"][..])] {
+    for (format, stages) in [
+        ("strata", &["plan", "convert", "verify"][..]),
+        ("hgn", &["plan", "convert"][..]),
+    ] {
         for stage in stages {
             let marker = format!("changed-source-{stage}");
             app.touch(&marker);

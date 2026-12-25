@@ -267,9 +267,9 @@ impl ModelAvailability {
                 *next = (due_at, probe);
             }
         }
-        cache
-            .paths
-            .retain(|probe, entry| matches!(entry, Entry::Pending(_)) || registered.contains(probe));
+        cache.paths.retain(|probe, entry| {
+            matches!(entry, Entry::Pending(_)) || registered.contains(probe)
+        });
         cache.workers.retain(|host, worker| {
             worker.in_flight
                 || worker.config_gate.available_permits() == 0
@@ -414,7 +414,13 @@ mod tests {
         let now = Instant::now() + CACHE_TTL * 3;
         Check::State(PathState::Missing).apply_last(now - CACHE_TTL * 2, now, &mut model);
         assert_eq!(model.available, Some(false));
-        assert!(model.reason.as_deref().unwrap().contains("Last checked 60 s ago"));
+        assert!(
+            model
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("Last checked 60 s ago")
+        );
         Check::State(PathState::Missing).apply_last(now, now, &mut model);
         assert!(!model.reason.as_deref().unwrap().contains("Last checked"));
     }

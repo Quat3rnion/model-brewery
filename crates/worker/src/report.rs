@@ -140,7 +140,8 @@ pub fn engine_exit(base: &Path, status: ExitStatus) -> String {
         );
     } else if log.lines().any(|s| s.starts_with("bf16-to-hgn: config ")) {
         "Converter rejected model configuration; check the input model and converter support"
-    } else if let Some(strata) = [
+    } else {
+        [
         ("strata header invalid", "STRATA header invalid"),
         ("strata manifest invalid", "STRATA manifest invalid"),
         ("strata tensor tables invalid", "STRATA tensor tables invalid"),
@@ -152,10 +153,8 @@ pub fn engine_exit(base: &Path, status: ExitStatus) -> String {
         log.lines().any(|line| line.strip_prefix("brewery-engine: ").is_some_and(|detail| {
             detail == prefix || detail.strip_prefix(prefix).is_some_and(|rest| rest.starts_with(": "))
         })).then_some(message)
-    }) {
-        strata
-    } else {
-        "Native engine failed; inspect the private worker log"
+    })
+        .unwrap_or("Native engine failed; inspect the private worker log")
     };
     format!("{action} ({status}; engine-stderr.log)")
 }

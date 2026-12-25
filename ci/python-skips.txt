@@ -1,0 +1,13 @@
+# The Python test files that the CI `tools` job skips, because the runner has no
+# torch, haiku or built codec binary. qualification/run_python_tests.py fails in
+# CI when it skips a file that is not named here.
+qualification/test_hgn_in_gguf.py
+qualification/test_hgn_trace_parity.py
+qualification/test_hy4_gate.py
+tools/heretic/test_run.py
+tools/qsa_train_test.py
+tools/test_compiled_program.py
+tools/test_hgn_trace.py
+tools/test_interp_benchmark.py
+tools/test_train_crosscoder.py
+tools/test_train_sae.py

@@ -1145,7 +1145,10 @@ pub fn input_blocker(job: &Job, envelope: &Envelope, hosts: &[Host]) -> Option<R
             && job.remote_editor.is_some()
             && host.remote_editor == job.remote_editor;
         if (hy4_encode && (source || host.id == job.host)) || (source && hy4_plan && !remote_edit) {
-            return Some(Reason::host_link(host, "Use a worker that is not dedicated to Hy4."));
+            return Some(Reason::host_link(
+                host,
+                "Use a worker that is not dedicated to Hy4.",
+            ));
         }
         None
     })
@@ -1175,7 +1178,10 @@ pub fn conversion_candidate_blocker(
             ));
         }
         if host.capabilities.get(brewery_worker::hy4::ENCODE) == Some(&true) {
-            return Some(Reason::host_link(host, "Use a worker that is not dedicated to Hy4."));
+            return Some(Reason::host_link(
+                host,
+                "Use a worker that is not dedicated to Hy4.",
+            ));
         }
     }
     if let Some(reason) = &host.excluded_reason {
@@ -1303,7 +1309,10 @@ pub fn standard_job_host_blocker(host: &Host, kind: &str) -> Option<Reason> {
     } else if host.capabilities.get(brewery_worker::hy4::CAPABILITY) == Some(&true)
         || host.capabilities.get(brewery_worker::hy4::ENCODE) == Some(&true)
     {
-        Some(Reason::host_link(host, "Use a worker that is not dedicated to Hy4."))
+        Some(Reason::host_link(
+            host,
+            "Use a worker that is not dedicated to Hy4.",
+        ))
     } else {
         None
     }
@@ -1356,22 +1365,38 @@ fn eligible_hosts<'a>(job: &Job, envelope: &Envelope, hosts: &'a [Host]) -> Vec<
             })
             .collect();
     }
-    if matches!(envelope.inputs.as_slice(), [input] if brewery_worker::qwen4_direction::job(&job.kind, &input.kind)) {
-        return hosts.iter().filter(|host| {
-            host.id == job.host && envelope.inputs[0].host == host.id
-                && !host.scheduling_paused && !host.quantization_pool
-                && host.capabilities.get(brewery_worker::hy4::CAPABILITY) != Some(&true)
-                && host.capabilities.get(brewery_worker::qwen4_direction::CAPABILITY) == Some(&true)
-                && (envelope.scratch_pins.is_empty()
-                    || (job.remote_editor.is_some() && job.remote_editor == host.remote_editor))
-        }).collect();
+    if matches!(envelope.inputs.as_slice(), [input] if brewery_worker::qwen4_direction::job(&job.kind, &input.kind))
+    {
+        return hosts
+            .iter()
+            .filter(|host| {
+                host.id == job.host
+                    && envelope.inputs[0].host == host.id
+                    && !host.scheduling_paused
+                    && !host.quantization_pool
+                    && host.capabilities.get(brewery_worker::hy4::CAPABILITY) != Some(&true)
+                    && host
+                        .capabilities
+                        .get(brewery_worker::qwen4_direction::CAPABILITY)
+                        == Some(&true)
+                    && (envelope.scratch_pins.is_empty()
+                        || (job.remote_editor.is_some() && job.remote_editor == host.remote_editor))
+            })
+            .collect();
     }
     if job.kind == brewery_worker::hf_download::PUBLISH {
-        return hosts.iter().filter(|host| {
-            host.id == job.host && !host.scheduling_paused && host.capabilities[&job.kind]
-                && job.remote_editor.is_none_or(|editor| host.remote_editor == Some(editor))
-                && matches!(envelope.inputs.as_slice(), [input] if input.host == host.id)
-        }).collect();
+        return hosts
+            .iter()
+            .filter(|host| {
+                host.id == job.host
+                    && !host.scheduling_paused
+                    && host.capabilities[&job.kind]
+                    && job
+                        .remote_editor
+                        .is_none_or(|editor| host.remote_editor == Some(editor))
+                    && matches!(envelope.inputs.as_slice(), [input] if input.host == host.id)
+            })
+            .collect();
     }
     if job.kind == brewery_worker::portable_inspect::JOB {
         // Read-only inspection never moves bytes: only the input's own host.
@@ -1724,9 +1749,7 @@ impl NewJob {
             // A STRATA conversion writes one pack from one edited BF16 source;
             // verify adds the converted pack as its second input.
             match self.kind.as_str() {
-                "inspect" | "plan" | "convert" => {
-                    n == 1 && main == "hf" && inputs[0].host == host
-                }
+                "inspect" | "plan" | "convert" => n == 1 && main == "hf" && inputs[0].host == host,
                 "verify" => {
                     n == 2
                         && main == "hf"
@@ -1779,7 +1802,9 @@ impl NewJob {
                 }
                 "transfer" | "transfer_preview" => (1..=32).contains(&n),
                 "cache_cleanup" | "benchmark" | "hf_download" => n == 0,
-                brewery_worker::hf_download::REGISTER => n == 1 && main == "hf" && inputs[0].host == host,
+                brewery_worker::hf_download::REGISTER => {
+                    n == 1 && main == "hf" && inputs[0].host == host
+                }
                 brewery_worker::imatrix::JOB => {
                     n == 2
                         && main == "gguf"
@@ -2109,16 +2134,39 @@ mod reason_tests {
             host.capability_reason(kind)
         };
         let missing = reason("generate", None);
-        assert!(missing.text.contains("controller configuration"), "{}", missing.text);
+        assert!(
+            missing.text.contains("controller configuration"),
+            "{}",
+            missing.text
+        );
         assert!(missing.text.contains("cannot add"), "{}", missing.text);
         let restricted = reason("inspect", Some("Disabled by infrastructure job policy"));
         assert!(restricted.fix_anchor.ends_with("&section=policy"));
-        assert!(restricted.text.contains("Infrastructure > Host controls"), "{}", restricted.text);
-        let disabled = reason("evaluate", Some("Disabled by infrastructure administration"));
-        assert!(disabled.fix_anchor.ends_with("&section=runtimes"), "{}", disabled.fix_anchor);
-        assert!(disabled.text.contains("Runtime enrollment"), "{}", disabled.text);
+        assert!(
+            restricted.text.contains("Infrastructure > Host controls"),
+            "{}",
+            restricted.text
+        );
+        let disabled = reason(
+            "evaluate",
+            Some("Disabled by infrastructure administration"),
+        );
+        assert!(
+            disabled.fix_anchor.ends_with("&section=runtimes"),
+            "{}",
+            disabled.fix_anchor
+        );
+        assert!(
+            disabled.text.contains("Runtime enrollment"),
+            "{}",
+            disabled.text
+        );
         let editor = reason("weight_apply", None);
-        assert!(editor.fix_anchor.ends_with("&section=weights"), "{}", editor.fix_anchor);
+        assert!(
+            editor.fix_anchor.ends_with("&section=weights"),
+            "{}",
+            editor.fix_anchor
+        );
         for text in [missing.text, restricted.text, disabled.text, editor.text] {
             assert!(!text.contains("Settings > Hosts"), "{text}");
         }

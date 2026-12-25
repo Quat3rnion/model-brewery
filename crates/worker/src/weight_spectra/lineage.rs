@@ -126,6 +126,8 @@ pub fn lineage(
     }
     for (i, (_, _, pair)) in sources.iter().enumerate() {
         gram[i][i] = pair.energy;
+        // This mirrors one triangle of the matrix, so both indices are needed.
+        #[allow(clippy::needless_range_loop)]
         for j in 0..i {
             gram[i][j] = gram[j][i];
         }

@@ -27,9 +27,9 @@ mod mcp;
 mod model_availability;
 mod profiles;
 mod qsa;
-mod remote_edit;
 mod registered_evaluation;
 mod release_activation;
+mod remote_edit;
 mod routing_atlas;
 mod sae;
 mod scratch;
@@ -130,7 +130,8 @@ impl App {
                 .zip(qsa_managed.get(&host.id))
                 .is_some_and(|(current, verified)| current == verified)
             {
-                host.capabilities.insert(brewery_worker::qsa::JOB.into(), true);
+                host.capabilities
+                    .insert(brewery_worker::qsa::JOB.into(), true);
                 host.reasons.remove(brewery_worker::qsa::JOB);
             }
             host
@@ -160,7 +161,12 @@ async fn main() -> Result<(), Error> {
     // worker that inherits it keeps the lock after the controller stops.
     // SAFETY: this only sets close-on-exec; it closes no descriptor.
     unsafe {
-        libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, libc::CLOSE_RANGE_CLOEXEC);
+        libc::syscall(
+            libc::SYS_close_range,
+            3u32,
+            u32::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        );
     }
     let listen: SocketAddr = env::var("BREWERY_LISTEN")
         .unwrap_or_else(|_| "127.0.0.1:4141".into())
@@ -215,7 +221,11 @@ async fn main() -> Result<(), Error> {
     let remote_edit = Arc::new(remote_edit::Installer::open(&data)?);
     let hf_probe_timeout = env_num(dispatch::HF_PROBE_TIMEOUT_SETTING, 120)?;
     if !(1..=600).contains(&hf_probe_timeout) {
-        return Err(format!("{} must be between 1 and 600 seconds", dispatch::HF_PROBE_TIMEOUT_SETTING).into());
+        return Err(format!(
+            "{} must be between 1 and 600 seconds",
+            dispatch::HF_PROBE_TIMEOUT_SETTING
+        )
+        .into());
     }
     let mut dispatcher = Dispatcher {
         command: env_path("BREWERY_DISPATCH", "brewery-dispatch"),
@@ -239,7 +249,8 @@ async fn main() -> Result<(), Error> {
     // No unprobed QSA runtime is advertised.
     for host in &mut hosts {
         if host.capabilities.get(brewery_worker::qsa::JOB) == Some(&true) {
-            host.capabilities.insert(brewery_worker::qsa::JOB.into(), false);
+            host.capabilities
+                .insert(brewery_worker::qsa::JOB.into(), false);
             host.reasons.insert(
                 brewery_worker::qsa::JOB.into(),
                 "The QSA GPU runtime probe has not finished".into(),

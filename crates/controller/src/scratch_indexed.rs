@@ -89,7 +89,11 @@ pub(crate) fn gguf_source(store: &Store, id: &str, pin: &str) -> Result<(Model, 
     Ok((model, editor))
 }
 
-pub(crate) fn direction_source(store: &Store, id: &str, pin: &str) -> Result<(Model, String, Option<Uuid>)> {
+pub(crate) fn direction_source(
+    store: &Store,
+    id: &str,
+    pin: &str,
+) -> Result<(Model, String, Option<Uuid>)> {
     let (mut model, _, producer) = parent(store, id, pin)?;
     let root = model.id.clone();
     model.id = id.into();
@@ -170,9 +174,13 @@ fn submit(
         let imported = crate::directions::import::Provenance::from_artifact(&row)?;
         if row["model_sha256"] != request.parent_sha256
             || !(row["runtime"] == "hf" && imported.is_some() && row["model_id"] == model.id
-                || row["runtime"] == "qwen4_moe" && imported.is_none() && (row["model_id"] == id || row["model_id"] == model.id))
+                || row["runtime"] == "qwen4_moe"
+                    && imported.is_none()
+                    && (row["model_id"] == id || row["model_id"] == model.id))
         {
-            return Err(ApiError::bad("use a direction for the exact indexed HF parent"));
+            return Err(ApiError::bad(
+                "use a direction for the exact indexed HF parent",
+            ));
         }
         let fit: behavior_direction::Fit =
             serde_json::from_value(row["fit"].clone()).map_err(ApiError::storage)?;

@@ -1,3 +1,13 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
+
+[workspace.lints.clippy]
+# `chunks_exact(N)` reads well for the fixed tensor records here. `as_chunks`
+# would change about 60 sites without a change in behaviour.
+chunks_exact_to_as_chunks = "allow"
+# Test modules sit next to the code that they test, not at the end of the file.
+items_after_test_module = "allow"
+# A job or export step takes its inputs one by one. A parameter struct would
+# only rename them.
+too_many_arguments = "allow"

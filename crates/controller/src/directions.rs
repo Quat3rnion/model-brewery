@@ -21,7 +21,10 @@ pub fn router() -> Router<Arc<App>> {
         .route("/directions/export", get(export))
         .route("/directions/{id}/versions/{version}", get(get_version))
         .route("/admin/directions/import", post(import::upload))
-        .route("/admin/directions/{id}/versions/{version}/annotations", post(annotate))
+        .route(
+            "/admin/directions/{id}/versions/{version}/annotations",
+            post(annotate),
+        )
 }
 
 async fn list(State(app): State<Arc<App>>) -> Result<Json<Value>, ApiError> {
@@ -57,8 +60,11 @@ async fn get_version(
             ));
         }
     };
-    let annotations = store.direction_annotations(&id, version).map_err(ApiError::storage)?;
-    let mut response = json!({"id":id, "version":version, "direction":result, "annotations":annotations});
+    let annotations = store
+        .direction_annotations(&id, version)
+        .map_err(ApiError::storage)?;
+    let mut response =
+        json!({"id":id, "version":version, "direction":result, "annotations":annotations});
     if let Some(reference) = reference {
         response["reference"] = reference;
     }
@@ -82,17 +88,24 @@ async fn annotate(
         .as_ref()
         .and_then(|op| op.authenticate(&headers))
         .ok_or_else(|| {
-            ApiError(StatusCode::FORBIDDEN, "direction annotations require operator credentials".into())
+            ApiError(
+                StatusCode::FORBIDDEN,
+                "direction annotations require operator credentials".into(),
+            )
         })?;
     let Json(note) = body.map_err(|_| ApiError::bad("expected a direction annotation"))?;
     let text = note.text.trim();
     if text.is_empty() || text.len() > 2048 || text.contains('\0') {
-        return Err(ApiError::bad("annotation text must contain 1 to 2048 bytes"));
+        return Err(ApiError::bad(
+            "annotation text must contain 1 to 2048 bytes",
+        ));
     }
     let store = app.store.lock().map_err(ApiError::storage)?;
     load(&store, &id, version)?;
     let entry = json!({"author":author,"created_at_ms":crate::domain::now(),"text":text});
-    store.append_direction_annotation(&id, version, &entry).map_err(ApiError::storage)?;
+    store
+        .append_direction_annotation(&id, version, &entry)
+        .map_err(ApiError::storage)?;
     Ok((StatusCode::CREATED, Json(entry)))
 }
 
@@ -160,7 +173,11 @@ pub(crate) fn artifact(
     if let Some(layer) = layer {
         let (index, row) = result["fit"]["layers"]
             .as_array()
-            .and_then(|rows| rows.iter().enumerate().find(|(_, row)| row["layer"] == layer))
+            .and_then(|rows| {
+                rows.iter()
+                    .enumerate()
+                    .find(|(_, row)| row["layer"] == layer)
+            })
             .ok_or_else(|| ApiError::not_found("direction layer"))?;
         result["fit"]["layers"] = json!([row]);
         if let Some(scores) = result.get_mut("fit_cohens_d") {
@@ -232,10 +249,7 @@ async fn export(
             "only Brewery-fitted directions can be exported as a v2 bundle",
         ));
     }
-    let model_id = result["model_id"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
+    let model_id = result["model_id"].as_str().unwrap_or_default().to_owned();
     let model_sha256 = result["model_sha256"]
         .as_str()
         .unwrap_or_default()
@@ -245,8 +259,7 @@ async fn export(
         .cloned()
         .unwrap_or_default();
     let row = if let Some(layer) = query.layer {
-        rows
-            .into_iter()
+        rows.into_iter()
             .find(|row| row["layer"] == layer)
             .ok_or_else(|| ApiError::bad("direction has no such fitted layer"))?
     } else {
@@ -261,7 +274,10 @@ async fn export(
     let layer = row["layer"].as_u64().unwrap_or(0) as usize;
     let mut npy = Vec::with_capacity(12 + vector.len() * 4);
     npy.extend_from_slice(b"\x93NUMPY\x01\x00");
-    let mut header = format!("{{'descr': '<f4', 'fortran_order': False, 'shape': ({},), }}", vector.len());
+    let mut header = format!(
+        "{{'descr': '<f4', 'fortran_order': False, 'shape': ({},), }}",
+        vector.len()
+    );
     header.push_str(&" ".repeat(64 - (11 + header.len()) % 64));
     header.push('\n');
     npy.extend_from_slice(&(header.len() as u16).to_le_bytes());
@@ -270,7 +286,9 @@ async fn export(
         npy.extend_from_slice(&value.to_le_bytes());
     }
     let npy_sha256 = format!("{:x}", Sha256::digest(&npy));
-    let position = result["position"].as_i64().map(|v| v as i32)
+    let position = result["position"]
+        .as_i64()
+        .map(|v| v as i32)
         .or_else(|| result["position_from_end"].as_u64().map(|p| -1 - p as i32));
     let manifest = json!({
         "layer": layer,

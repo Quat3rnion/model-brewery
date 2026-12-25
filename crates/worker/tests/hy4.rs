@@ -1,10 +1,21 @@
 use serde_json::{Value, json};
-use std::{fs, io::Write, path::Path, process::{Command, Stdio}, thread, time::{Duration, Instant}};
+use std::{
+    fs,
+    io::Write,
+    path::Path,
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
 
 fn dispatch(config: &Path, action: &str, id: &str, body: Option<&Value>) -> Value {
     let mut child = Command::new(env!("CARGO_BIN_EXE_brewery-dispatch"))
-        .env("BREWERY_DISPATCH_CONFIG", config).args([action, "frame", id])
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        .env("BREWERY_DISPATCH_CONFIG", config)
+        .args([action, "frame", id])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
     let mut input = child.stdin.take().unwrap();
     if let Some(body) = body {
         write!(input, "{body}").unwrap();
@@ -21,21 +32,35 @@ fn hy4_worker_dispatches_only_a_direct_metadata_plan() {
     let source = root.join("source");
     fs::create_dir(&source).unwrap();
     let engine = root.join("hy4-fixture.py");
-    fs::write(&engine, r#"import json, sys
+    fs::write(
+        &engine,
+        r#"import json, sys
 job = json.load(sys.stdin)
 host, source, tools = sys.argv[1:]
 assert host == "frame" and source == tools
 assert len(job["inputs"]) == 1 and "files" not in job["inputs"][0]
 assert job["inputs"][0]["integrity_basis"] == "hy4_metadata_only"
 print(json.dumps({"kind":"hy4_plan","payload_verified":False,"runtime_ready":False}))
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     let worker = root.join("worker.json");
-    fs::write(&worker, json!({"root":root.join("worker"), "engine":engine,
+    fs::write(
+        &worker,
+        json!({"root":root.join("worker"), "engine":engine,
         "hy4_plan":{"host":"frame","source":source,"halo_tools":source},
-        "disk_reserve_bytes":0}).to_string()).unwrap();
+        "disk_reserve_bytes":0})
+        .to_string(),
+    )
+    .unwrap();
     let config = root.join("dispatch.json");
-    fs::write(&config,json!({"hosts":{"frame":{"local":true,
-        "worker":env!("CARGO_BIN_EXE_brewery-worker"),"config":worker}}}).to_string()).unwrap();
+    fs::write(
+        &config,
+        json!({"hosts":{"frame":{"local":true,
+        "worker":env!("CARGO_BIN_EXE_brewery-worker"),"config":worker}}})
+        .to_string(),
+    )
+    .unwrap();
     let job = json!({"kind":"plan","inputs":[{"host":"frame","path":source,"kind":"hf"}],
         "options":{"hy4_overrides":{"blk.1.ffn_down_exps.weight":"Q8_0"}}});
     let start = dispatch(&config, "start", "hy4", Some(&job));
@@ -47,7 +72,10 @@ print(json.dumps({"kind":"hy4_plan","payload_verified":False,"runtime_ready":Fal
             assert_eq!(current["result"]["payload_verified"], false);
             break;
         }
-        assert!(current["state"] != "failed" && Instant::now() < until, "{current}");
+        assert!(
+            current["state"] != "failed" && Instant::now() < until,
+            "{current}"
+        );
         thread::sleep(Duration::from_millis(30));
     }
     for (i, bad) in [
@@ -58,7 +86,10 @@ print(json.dumps({"kind":"hy4_plan","payload_verified":False,"runtime_ready":Fal
     ].iter().enumerate() {
         assert_eq!(dispatch(&config, "start", &format!("bad-{i}"), Some(bad))["state"], "failed");
     }
-    assert_eq!(dispatch(&config, "preview_transfer", "no-transfer", Some(&job))["state"], "failed");
+    assert_eq!(
+        dispatch(&config, "preview_transfer", "no-transfer", Some(&job))["state"],
+        "failed"
+    );
 }
 
 #[test]
@@ -106,13 +137,23 @@ print(data)
     .unwrap();
     let worker = root.join("worker.json");
     let state = root.join("worker");
-    fs::write(&worker, json!({"root":state, "engine":engine,
+    fs::write(
+        &worker,
+        json!({"root":state, "engine":engine,
         "hy4_plan":{"host":"frame","source":source,"halo_tools":source,
         "encode":{"control":engine,"preflight":engine,"quantizer":engine}},
-        "disk_reserve_bytes":0}).to_string()).unwrap();
+        "disk_reserve_bytes":0})
+        .to_string(),
+    )
+    .unwrap();
     let config = root.join("dispatch.json");
-    fs::write(&config, json!({"hosts":{"frame":{"local":true,
-        "worker":env!("CARGO_BIN_EXE_brewery-worker"),"config":worker}}}).to_string()).unwrap();
+    fs::write(
+        &config,
+        json!({"hosts":{"frame":{"local":true,
+        "worker":env!("CARGO_BIN_EXE_brewery-worker"),"config":worker}}})
+        .to_string(),
+    )
+    .unwrap();
     let job = json!({"kind":"convert","inputs":[{"host":"frame","path":source,"kind":"hf"}],
         "options":{"hy4_overrides":{"blk.1.attn_gate.weight":"Q8_0"}}});
     let id = "encode";
@@ -128,7 +169,10 @@ print(data)
                 // The previous status can have preceded the marker.
                 break status();
             }
-            assert!(reply["state"] != "failed" && Instant::now() < until, "{reply}");
+            assert!(
+                reply["state"] != "failed" && Instant::now() < until,
+                "{reply}"
+            );
             thread::sleep(Duration::from_millis(20));
         }
     };
@@ -148,7 +192,10 @@ print(data)
             assert!(reply.get("progress_detail").is_none());
             break;
         }
-        assert!(reply["state"] != "failed" && Instant::now() < until, "{reply}");
+        assert!(
+            reply["state"] != "failed" && Instant::now() < until,
+            "{reply}"
+        );
         thread::sleep(Duration::from_millis(20));
     }
 }

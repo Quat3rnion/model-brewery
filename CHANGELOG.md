@@ -1,0 +1,67 @@
+# Changelog
+
+This file records the notable changes to Model Brewery. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The project uses [Semantic Versioning](https://semver.org/) from the first release. There is no release yet.
+
+## [Unreleased]
+
+### Added
+
+- The workbench: a controller, a web page, workers, a shared model library, a durable job queue, model conversion, verification, traces, weight edits, evaluation, and benchmarks.
+- Settings for SSH hosts, host limits, model directories, and verified weight editing.
+- QSA indexer training and scratch direction ablation for indexed Hugging Face sources ([#1]).
+- GGUF export of indexed Qwen4 MoE models ([#2]).
+- MCP tools for the workbench operations ([#3]).
+- Importance matrix collection and requantization of Qwen4 GGUF ([#4]).
+- Release activation when the queue is idle ([#5]).
+- Heretic jobs on indexed Qwen4 MoE checkpoints ([#6]).
+- Direction fit and screen on indexed Qwen4 MoE checkpoints ([#7]).
+- Pinned Hugging Face downloads, snapshot registration, and publication by the operator only ([#8]).
+- A GGUF runtime gate, paired perplexity and KL measurements, and pinned offline inference ([#9], [#10]).
+- Inspect and verify jobs for native Qwen4 STRATA packs ([#11]).
+- The Balanced STRATA writer as a conversion target ([#12]).
+- Worker settings in the web app. The controller stores them per worker, and the worker reports what it used ([#13]).
+- **Prepare for weight reading** for large SafeTensors and Hugging Face sources ([#13]).
+- Update and rollback of an installed worker and editor from the web app ([#13]).
+- Paged job and conversion history, and a change feed ([#13]).
+- A CI job for the Python tools and the native CPU tests ([#13]).
+- One command, `./check`, that runs the checks of CI, with security scans and coverage floors.
+
+### Changed
+
+- Release the controller, dispatcher, workers, and engine together. The controller refuses some jobs on an older worker and says so ([#13]).
+- The first start moves SAE and crosscoder weights from the database to files. An older release cannot read them. A manual downgrade needs the database backup ([#13]).
+- API errors have a new `code` field. The `error` text stays ([#13]).
+- On a file system without reflink, an indexed scratch edit copies the whole model tree ([#13]).
+- The state reply is compressed, and the web page reads it after a change or each 10 seconds ([#13]).
+- Releases are installed, checked, and rolled back as one unit ([#13]).
+
+### Fixed
+
+- A dead supervisor fails its job, and the next job starts ([#13]).
+- A job that a worker refuses fails with the reason ([#13]).
+- A bad host policy or a panic no longer stops the service ([#13]).
+- Conversion and download outputs are synced before publication, and publication is the last step ([#13]).
+- The web page keeps weight edits and typed values, and finds jobs that are older than the snapshot ([#13]).
+- Deployment units survive a late disk, a down network, and a restart ([#13]).
+
+### Security
+
+- Hugging Face publication credentials and token settings have stronger protection ([#8], [#10]).
+- A change of a token removes leftover copies of the credential on the worker ([#13]).
+- The engine pins, isolates, and supervises the STRATA writer and its helpers ([#13]).
+- The compiled-program runtime dependencies are locked by hash ([#13]).
+
+[Unreleased]: https://github.com/Quat3rnion/model-brewery/commits/main
+[#1]: https://github.com/Quat3rnion/model-brewery/pull/1
+[#2]: https://github.com/Quat3rnion/model-brewery/pull/2
+[#3]: https://github.com/Quat3rnion/model-brewery/pull/3
+[#4]: https://github.com/Quat3rnion/model-brewery/pull/4
+[#5]: https://github.com/Quat3rnion/model-brewery/pull/5
+[#6]: https://github.com/Quat3rnion/model-brewery/pull/6
+[#7]: https://github.com/Quat3rnion/model-brewery/pull/7
+[#8]: https://github.com/Quat3rnion/model-brewery/pull/8
+[#9]: https://github.com/Quat3rnion/model-brewery/pull/9
+[#10]: https://github.com/Quat3rnion/model-brewery/pull/10
+[#11]: https://github.com/Quat3rnion/model-brewery/pull/11
+[#12]: https://github.com/Quat3rnion/model-brewery/pull/12
+[#13]: https://github.com/Quat3rnion/model-brewery/pull/13

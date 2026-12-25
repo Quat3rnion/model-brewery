@@ -849,7 +849,9 @@ pub fn apply(baseline: &Baseline, overrides: &Overrides) -> Result<(Baseline, Ef
 
     for (id, choice) in overrides.tools.iter().flatten() {
         if *id == NOT_A_PATH {
-            return Err(invalid(tool_name(*id), "this is an installation switch, not a tool").into());
+            return Err(
+                invalid(tool_name(*id), "this is an installation switch, not a tool").into(),
+            );
         }
         let path = choice.path.to_str().expect("validated path");
         match id.target() {

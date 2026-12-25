@@ -1,15 +1,15 @@
 //! Fetch public model snapshots with a provisioned, pinned hfr executable.
 pub(crate) mod auth;
 
-use crate::{Job, progress::Progress, supervise};
-use anyhow::{Context, Result, ensure};
+use crate::{progress::Progress, supervise, Job};
+use anyhow::{ensure, Context, Result};
 use brewery_worker::{
-    Entry, absolute, available, decode_limited,
-    hf_download::{Config, FileIdentity, REGISTER, Spec, is_commit, safe_tree_path},
-    is_digest, tree_digest,
+    absolute, available, decode_limited,
+    hf_download::{is_commit, safe_tree_path, Config, FileIdentity, Spec, REGISTER},
+    is_digest, tree_digest, Entry,
 };
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::{json, Value};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use std::{
@@ -335,11 +335,19 @@ pub(super) fn inventory(
 fn skippable(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     !safe_tree_path(path)
-        && path.split('/').all(|part| {
-            !matches!(part, "" | "." | "..") && !part.eq_ignore_ascii_case(".git")
-        })
+        && path
+            .split('/')
+            .all(|part| !matches!(part, "" | "." | "..") && !part.eq_ignore_ascii_case(".git"))
         && ![
-            ".safetensors", ".gguf", ".bin", ".pt", ".pth", ".ckpt", ".h5", ".msgpack", ".onnx",
+            ".safetensors",
+            ".gguf",
+            ".bin",
+            ".pt",
+            ".pth",
+            ".ckpt",
+            ".h5",
+            ".msgpack",
+            ".onnx",
             ".npz",
         ]
         .iter()
@@ -1006,11 +1014,18 @@ mod tests {
             origin: String::new(),
             repo: "owner/model".into(),
             commit: "b".repeat(40),
-            files: [("done".into(), file(1 << 20)), ("next".into(), file(100_000))].into(),
+            files: [
+                ("done".into(), file(1 << 20)),
+                ("next".into(), file(100_000)),
+            ]
+            .into(),
             policy: POLICY,
             fixture_xet_cas_port: None,
         };
-        assert_eq!(transfer_budget(&inv, data.path()).unwrap(), 3 * ((1 << 20) + 100_000));
+        assert_eq!(
+            transfer_budget(&inv, data.path()).unwrap(),
+            3 * ((1 << 20) + 100_000)
+        );
         fs::write(data.path().join("done"), vec![0; 1 << 20]).unwrap();
         assert_eq!(transfer_budget(&inv, data.path()).unwrap(), 300_000);
     }
@@ -1020,7 +1035,12 @@ mod tests {
         for name in ["figure (1).png", "R\u{e9}sum\u{e9}.md", "-notes.txt"] {
             assert!(skippable(name), "{name}");
         }
-        for name in ["config.json", "../x.png", "a/.git/x(1)", "model (1).safetensors"] {
+        for name in [
+            "config.json",
+            "../x.png",
+            "a/.git/x(1)",
+            "model (1).safetensors",
+        ] {
             assert!(!skippable(name), "{name}");
         }
         let codes = [302, 401, 404, 429, 503].map(hub_status);

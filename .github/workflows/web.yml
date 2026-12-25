@@ -1,49 +1,92 @@
 name: Workbench CI
 
-on: [push, pull_request]
+# Each job runs its part of ./check, so that CI and a local run cannot differ.
+# The steps before it only install what the runner lacks.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# A new commit on a pull request cancels the run of the commit before it.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
-  web:
+  web-checks:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: web
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 24
           cache: npm
           cache-dependency-path: web/package-lock.json
       - run: npm ci
-      - run: npm run contract -- --check
-      - run: npm run check
-      - run: npm test
-      - run: npm run build
+        working-directory: web
       - run: npx playwright install --with-deps chromium
-      - run: npm run test:flows
+        working-directory: web
+      - run: ./check web-checks
         env:
           TMPDIR: ${{ runner.temp }}
-      - run: npm run test:browser
+
+  web-flows:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+        working-directory: web
+      - run: npx playwright install --with-deps chromium
+        working-directory: web
+      - run: ./check web-flows
         env:
+          FLOWS_SHARD: ${{ matrix.shard }}/5
           TMPDIR: ${{ runner.temp }}
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
-          name: playwright-failures
+          name: playwright-failures-${{ matrix.shard }}
           path: ${{ runner.temp }}/brewery-flow-results
           if-no-files-found: ignore
 
+  # A required check. It passes only when every web job passed; a failed,
+  # cancelled or skipped job fails it.
+  web:
+    needs: [web-checks, web-flows]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: test "$CHECKS" = success && test "$FLOWS" = success
+        env:
+          CHECKS: ${{ needs.web-checks.result }}
+          FLOWS: ${{ needs.web-flows.result }}
+
   rust:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev pkg-config openssh-server
-      - run: rustup toolchain install stable --profile minimal
-      - uses: actions/setup-python@v6
+      - run: sudo install -d -m 0755 /run/sshd
+      # Installs the toolchain of rust-toolchain.toml.
+      - run: rustup toolchain install
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: '3.14'
       - name: Install the packages of the Strata writer test
@@ -51,31 +94,17 @@ jobs:
           python -m pip install numpy==2.5.5 zstandard==0.25.0
           echo "BREWERY_TEST_PYTHON=$(python -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
       # The runtime tests that need native tools or hardware are ignored by default.
-      - run: cargo +stable test --workspace --locked --no-fail-fast
-      - name: Test Hugging Face jobs through the real dispatcher and workers
-        run: |
-          sudo install -d -m 0755 /run/sshd
-          cargo +stable build --locked -p brewery-worker -p brewery-engine
-          cargo +stable test --locked -p brewery-controller --test http -- --ignored \
-            removing_token_reaches_indexed_publication_executor \
-            indexed_publication_cannot_commit_with_a_token_being_removed \
-            timed_out_ssh_delete_cannot_remove_the_token_read_by_an_active_upload \
-            timed_out_ssh_delete_cannot_remove_the_token_during_staging \
-            timed_out_ssh_delete_cannot_remove_a_replacement_token \
-            download_only_ssh_settings_do_not_require_a_token_slot_on_the_editor \
-            worker_managed_token_cannot_be_written_below_web_dist_or_another_source \
-            static_token_aliases_are_not_served_and_do_not_block_removal \
-            re_registering_a_pinned_snapshot_preserves_its_library_identity \
-            scratch_discard_waits_for_a_running_hub_publication
+      - run: ./check rust
 
   # Python tools, qualification gates and native CPU kernels. The runner prints
   # one SKIP line, with the reason, for each file that needs torch, a compiler
-  # runtime or built binaries.
+  # runtime or built binaries. ci/python-skips.txt lists the expected ones.
   tools:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: '3.14'
       - run: sudo apt-get update && sudo apt-get install -y libjson-c-dev pkg-config
@@ -91,6 +120,44 @@ jobs:
           echo "5c218bc34c9197369263da7e9317a83acdbd80ef45d94dca5eff76e727c67cdd  $RUNNER_TEMP/caddy.tar.gz" | sha256sum -c
           tar xzf "$RUNNER_TEMP/caddy.tar.gz" -C "$RUNNER_TEMP" caddy
           echo "CADDY=$RUNNER_TEMP/caddy" >> "$GITHUB_ENV"
-      - run: python qualification/run_python_tests.py
-      - run: bash native/test-cpu.sh
-      - run: bash qualification/conversion-kernel-trace-test.sh
+      - run: ./check tools
+
+  security:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+      - run: rustup toolchain install
+      - run: ./check security
+        env:
+          SCAN_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          SCAN_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+
+  # Its own job: it builds and runs the Rust tests again with instrumentation.
+  coverage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev pkg-config openssh-server
+      - run: rustup toolchain install
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.14'
+      - name: Install the packages of the Strata writer test
+        run: |
+          python -m pip install numpy==2.5.5 zstandard==0.25.0
+          echo "BREWERY_TEST_PYTHON=$(python -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
+      - run: npm ci
+        working-directory: web
+      - run: ./check coverage

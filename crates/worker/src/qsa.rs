@@ -117,7 +117,7 @@ fn metric(value: &Value, limit: f64) -> bool {
 
 fn feasible_counts(seq_len: u32, queries: u64, capture_queries: u64) -> bool {
     let layers = LAYERS.len() as u64;
-    if queries == 0 || queries % layers != 0 || capture_queries % layers != 0 {
+    if queries == 0 || !queries.is_multiple_of(layers) || !capture_queries.is_multiple_of(layers) {
         return false;
     }
     // The trainer scores positions from the first completed block onward,

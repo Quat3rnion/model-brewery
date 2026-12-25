@@ -18,7 +18,11 @@ fn seed(app: &Fixture) {
         let state = if failed { "failed" } else { "succeeded" };
         let id = seeded_id("aaaaaaaa", index);
         // The first job was created first and finished last.
-        let finished = if index == 0 { 10_000_000 } else { 1_000 + index };
+        let finished = if index == 0 {
+            10_000_000
+        } else {
+            1_000 + index
+        };
         let body = json!({
             "id":id, "kind": if failed {"plan"} else {"inspect"},
             "host": if failed {"beta"} else {"alpha"}, "state":state,
@@ -59,7 +63,7 @@ fn head_and_body(app: &Fixture, path: &str, headers: &str) -> (String, Vec<u8>) 
     (String::from_utf8(data).unwrap().to_ascii_lowercase(), body)
 }
 
-fn ids<'a>(rows: &'a Value) -> Vec<&'a str> {
+fn ids(rows: &Value) -> Vec<&str> {
     rows.as_array()
         .unwrap()
         .iter()

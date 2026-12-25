@@ -20,20 +20,11 @@ pub struct Store {
 
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[derive(Default)]
 struct EnrolledCapabilities {
     hf_download: bool,
     hf_register: bool,
     publish_hf: bool,
-}
-
-impl Default for EnrolledCapabilities {
-    fn default() -> Self {
-        Self {
-            hf_download: false,
-            hf_register: false,
-            publish_hf: false,
-        }
-    }
 }
 
 struct Entry {

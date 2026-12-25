@@ -241,9 +241,15 @@ pub(super) enum Check {
     Passed,
     /// A report exists and no operator limit judges it.
     Measured,
-    Failed { reason: String },
-    NotRun { reason: String },
-    Reported { reason: String },
+    Failed {
+        reason: String,
+    },
+    NotRun {
+        reason: String,
+    },
+    Reported {
+        reason: String,
+    },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -480,7 +486,8 @@ pub(super) fn check(
                 if !registered::name_valid(&marker.name) {
                     return Err(ApiError::bad("invalid evaluation set name"));
                 }
-                store.evaluation_set(&marker.name)
+                store
+                    .evaluation_set(&marker.name)
                     .map_err(ApiError::storage)?
                     .ok_or_else(|| ApiError::not_found("evaluation set"))?
                     .resolve(marker)
@@ -844,9 +851,7 @@ pub(super) fn require_publishable(
     }
     let judged = [&bundle.smoke, &bundle.behavior];
     // The operator acknowledges a failed check again at approval.
-    if new == RevisionState::Approved
-        && judged.iter().any(|c| matches!(c, Check::Failed { .. }))
-    {
+    if new == RevisionState::Approved && judged.iter().any(|c| matches!(c, Check::Failed { .. })) {
         if acknowledgement != Some(bundle.id.as_str()) {
             return Err(conflict(
                 "a scratch check failed; acknowledge the current check bundle by ID",
@@ -995,7 +1000,8 @@ mod tests {
 
     #[test]
     fn a_missing_metric_fails_its_limit() {
-        let limit: Limit = serde_json::from_value(json!({"metric":"perplexity","max":1.0})).unwrap();
+        let limit: Limit =
+            serde_json::from_value(json!({"metric":"perplexity","max":1.0})).unwrap();
         assert!(matches!(
             judge(&[limit], std::iter::empty()),
             Check::Failed { .. }

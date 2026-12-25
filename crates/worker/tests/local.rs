@@ -1,7 +1,7 @@
-use sha2::{Digest, Sha256};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use brewery_worker::{Bundle, CHUNK, Description, Plan, Rpc};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::Write,
@@ -1665,7 +1665,11 @@ fn cancelled_heretic_job_removes_its_run_directory() {
     let marker = t.root.join("b/jobs").join(id).join("work/heretic-run");
     let deadline = Instant::now() + Duration::from_secs(5);
     while !marker.exists() {
-        assert!(Instant::now() < deadline, "engine did not start: {}", t.dispatch("status", id, None));
+        assert!(
+            Instant::now() < deadline,
+            "engine did not start: {}",
+            t.dispatch("status", id, None)
+        );
         thread::sleep(Duration::from_millis(20));
     }
     t.dispatch("cancel", id, None);
