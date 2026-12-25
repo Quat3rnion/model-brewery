@@ -125,8 +125,9 @@ with tempfile.TemporaryDirectory(prefix=".install-", dir=parent) as stage_name:
                BREWERY_WEIGHT_EDIT=str(dest / "brewery-weight-edit"), BREWERY_WEIGHT_TUNE=str(dest / "brewery-weight-tune"))
     if current:
         # Root, scratch, folders, limits and every other operator value stay.
+        shipped = seen | {str(p) for name in seen for p in pathlib.PurePosixPath(name).parents[:-1]}
         config = {key: value if key in ("root", "indexed_scratch_root") else
-                  rebind(value, olds, str(dest), seen) for key, value in previous.items()}
+                  rebind(value, olds, str(dest), shipped) for key, value in previous.items()}
     else:
         config = {"root":str(dest / "state"), "engine":str(dest / "brewery-engine"), "source_roots":[str(model)],
                   "engine_env":env, "weight_editor_host":request["worker"]}
@@ -297,7 +298,8 @@ def update(request):
         ready = capture(lane_ssh(request, check), 20, "") == b"brewery-install-ready\n"
     except PROVISION["Problem"]:
         ready = False
-    need(ready, "This SSH login cannot run the install program. A forced-command key cannot install.")
+    need(ready, "Could not run the install program over this SSH login. Check that the host answers. "
+         "A login with a forced command cannot install.")
     with tempfile.TemporaryDirectory(prefix="brewery-editor-") as scratch:
         command = "exec /usr/bin/python3 -I -B -c " + shlex.quote(REMOTE)
         answer = send(lane_ssh(request, command), scratch,
