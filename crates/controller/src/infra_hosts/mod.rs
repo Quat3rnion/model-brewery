@@ -456,17 +456,21 @@ pub(crate) fn same_hostname(left: &str, right: &str) -> bool {
     }
 }
 
-/// Whether an installation can be updated in place or rolled back.
+// Stubs until the provision lane adds `update.rs`; its items replace these.
+pub(crate) const WORKER_BUSY: &str = "worker has queued or running jobs or active conversions";
+
+/// What the app can do with the worker code of one lane. Cheap: no SSH.
 #[derive(Serialize)]
-pub(crate) struct UpdateState {
+pub(crate) struct UpdateStatus {
     pub available: bool,
     pub can_update: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     pub rollback_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
 }
 
-/// What an update or a rollback installed.
 pub(crate) struct UpdateReport {}
 
 pub(crate) fn update_unavailable() -> crate::web::ApiError {
@@ -477,22 +481,30 @@ pub(crate) fn update_unavailable() -> crate::web::ApiError {
 }
 
 impl Registry {
-    pub(crate) fn update_state(&self, _host: &str) -> Option<UpdateState> {
-        None
+    pub(crate) fn update_status(&self, _id: &str) -> UpdateStatus {
+        UpdateStatus {
+            available: false,
+            can_update: false,
+            reason: Some("This controller build cannot update a worker in place".into()),
+            rollback_available: false,
+            build: None,
+        }
     }
 
     pub(crate) async fn update(
         &self,
-        _app: &crate::App,
-        _host: &str,
+        _store: &crate::store::StoreLock,
+        _dispatcher: &Path,
+        _id: &str,
     ) -> Result<UpdateReport, crate::web::ApiError> {
         Err(update_unavailable())
     }
 
     pub(crate) async fn rollback(
         &self,
-        _app: &crate::App,
-        _host: &str,
+        _store: &crate::store::StoreLock,
+        _dispatcher: &Path,
+        _id: &str,
     ) -> Result<UpdateReport, crate::web::ApiError> {
         Err(update_unavailable())
     }

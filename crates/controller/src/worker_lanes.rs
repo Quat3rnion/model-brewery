@@ -4,7 +4,7 @@ use super::{Admin, infra_policy::Policy, record_audit, verified_editor};
 use crate::{
     App, Error,
     domain::{Envelope, Host, Job, State as JobState},
-    infra_hosts::UpdateState,
+    infra_hosts::{UpdateStatus, WORKER_BUSY},
     store::Store,
     web::ApiError,
 };
@@ -958,11 +958,13 @@ pub(super) async fn update(
     let task = {
         let app = app.clone();
         tokio::spawn(async move {
+            let dispatch = &app.dispatcher.command;
+            let (store, host) = (&app.store, target.host.as_str());
             let result = match (target.remote_editor, rollback) {
-                (Some(id), false) => app.remote_edit.update(&app, id).await,
-                (Some(id), true) => app.remote_edit.rollback(&app, id).await,
-                (None, false) => app.ssh_hosts.update(&app, &target.host).await,
-                (None, true) => app.ssh_hosts.rollback(&app, &target.host).await,
+                (Some(id), false) => app.remote_edit.update(store, dispatch, id).await,
+                (Some(id), true) => app.remote_edit.rollback(store, dispatch, id).await,
+                (None, false) => app.ssh_hosts.update(store, dispatch, host).await,
+                (None, true) => app.ssh_hosts.rollback(store, dispatch, host).await,
             };
             let Some(admin) = &app.admin else {
                 return result;
@@ -998,8 +1000,14 @@ pub(super) async fn update(
             result
         })
     };
-    if let Ok(done) = tokio::time::timeout(UPDATE_WAIT, task).await {
-        done.map_err(Fail::storage)??;
+    if let Ok(done) = tokio::time::timeout(UPDATE_WAIT, task).await
+        && let Err(error) = done.map_err(Fail::storage)?
+    {
+        return Err(if error.1 == WORKER_BUSY {
+            Fail::conflict("worker_busy", error.1)
+        } else {
+            error.into()
+        });
     }
     reply(&app).await
 }
@@ -1393,12 +1401,18 @@ pub(super) fn view(
         if let Some(draft) = draft {
             lane["draft"] = draft;
         }
-        let update: Option<UpdateState> = match target.remote_editor {
-            Some(generation) => app.remote_edit.update_state(generation),
-            None if target.lane == Lane::Worker => app.ssh_hosts.update_state(&host.id),
+        let update: Option<UpdateStatus> = match target.remote_editor {
+            Some(generation) => Some(app.remote_edit.update_status(generation)),
+            None if target.lane == Lane::Worker => Some(app.ssh_hosts.update_status(&host.id)),
             None => None,
         };
-        if let Some(update) = update {
+        if let Some(mut update) = update {
+            // The installed package identifies an unchecked worker too.
+            if let Some(build) = update.build.take()
+                && lane.get("build").is_none()
+            {
+                lane["build"] = json!(build);
+            }
             lane["update"] = serde_json::to_value(update)?;
         }
         lanes.push(lane);
