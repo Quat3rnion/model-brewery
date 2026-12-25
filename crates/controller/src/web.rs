@@ -1128,6 +1128,12 @@ fn prepare_job(
                 std::path::Path::new(&inputs[0].path),
             )
         {
+            if inputs[0].job_id.is_none() {
+                return Err(ApiError::bad(format!(
+                    "The model {} is outside the model directories of the backend editor",
+                    inputs[0].name
+                )));
+            }
             return Err(ApiError::bad("backend input has no verified publication"));
         }
         if !matches!(inputs[0].kind.as_str(), "gguf" | "hf" | "safetensors") {

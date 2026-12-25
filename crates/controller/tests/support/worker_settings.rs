@@ -300,6 +300,83 @@ fn a_backend_editor_folder_admits_a_file_without_a_download_receipt() {
         "options":{"mode":"inventory","offset":0,"limit":4}}));
     app.await_job(&job, |job| job["state"] == "succeeded");
     assert_eq!(app.launches(), [format!("{job} start-configured backend-hf")]);
+
+    // The list is the whole list: a model outside it is named, and its jobs fail.
+    let state = app.json(
+        "POST",
+        "/api/admin/actions",
+        Some(json!({"action":"set_worker_settings","worker":"backend-hf","lane":"editor",
+            "revision":1,"overrides":{"directories":["/srv/other"]}})),
+        200,
+    );
+    let backend = state["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "backend-hf")
+        .unwrap();
+    assert_eq!(backend["lanes"][0]["outside_models"], json!(["qwen"]), "{backend}");
+    let refused = app.json(
+        "POST",
+        "/api/jobs",
+        Some(json!({"kind":"weight_inspect","input_ids":[id],
+            "options":{"mode":"inventory","offset":0,"limit":8}})),
+        400,
+    );
+    assert!(refused["error"].as_str().unwrap().contains("qwen is outside"));
+}
+
+#[test]
+fn a_failed_update_leaves_its_reason_on_the_lane() {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+
+    let mut app = Fixture::new();
+    let mut blob = b"\0\0\0\x0bssh-ed25519\0\0\0\x20".to_vec();
+    blob.extend([7; 32]);
+    let base64 = base64::engine::general_purpose::STANDARD;
+    let fingerprint = base64::engine::general_purpose::STANDARD_NO_PAD
+        .encode(sha2::Sha256::digest(&blob));
+    let bundle = "a".repeat(64);
+    let root = format!("/home/u/.local/share/model-brewery/workers/gamma/{bundle}");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(app.path("state/ssh-hosts"))
+        .unwrap();
+    std::io::Write::write_all(
+        &mut fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(app.path("state/ssh-hosts/registry.json"))
+            .unwrap(),
+        json!({"retired":[],"rows":{"gamma":{"id":"gamma","name":"Gamma","revision":1,
+            "target":{"host":"gamma.invalid","user":"u","port":22,
+                "fingerprint":format!("SHA256:{fingerprint}")},
+            "provision":{"status":"installed",
+                "key":format!("ssh-ed25519 {}", base64.encode(&blob)),
+                "install":{"bundle_id":bundle,"worker":format!("{root}/brewery-worker"),
+                    "config":format!("{root}/worker.json")}}}}})
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+    app.launch();
+    let (status, body) = app.request(
+        "POST",
+        "/api/admin/actions",
+        Some(json!({"action":"update_worker","worker":"gamma","lane":"worker","revision":0})),
+        "",
+    );
+    assert_ne!(status, 200, "{body}");
+    let error: Value = serde_json::from_str(&body).unwrap();
+    let reason = lane(&app, "gamma")["update"]["reason"].clone();
+    assert_eq!(
+        reason,
+        format!("The last update failed: {}", error["error"].as_str().unwrap())
+    );
 }
 
 #[test]
