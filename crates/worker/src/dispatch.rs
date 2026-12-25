@@ -892,6 +892,10 @@ fn cleanup_job() -> Job {
 }
 
 fn main() {
+    if env::args().skip(1).eq(["--version"]) {
+        println!("{}", brewery_worker::version_line("brewery-dispatch"));
+        return;
+    }
     let (reply, status) = match run() {
         Ok(r) => (r, 0),
         Err(Error::Transport(e)) => (json!(Reply::error(format!("{e:#}"))), 1),

@@ -153,6 +153,10 @@ impl App {
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
+    if env::args_os().nth(1).as_deref() == Some("--version".as_ref()) {
+        println!("{}", brewery_worker::version_line("brewery"));
+        return Ok(());
+    }
     if env::args_os().nth(1).as_deref() == Some("--release-activation-protocol".as_ref()) {
         println!("brewery-release-activation-v1");
         return Ok(());
