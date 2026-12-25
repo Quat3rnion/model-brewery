@@ -84,14 +84,17 @@ def read_request():
     required = {"op", "id", "host", "user", "port", "fingerprint"}
     need(isinstance(req, dict) and required <= req.keys(), "Invalid provision request")
     op = req["op"]
-    need(op in ("test", "plan", "install")
-         and req.keys() == required | ({"confirmation"} if op == "install" else set()),
+    extra = {"install": {"confirmation"}, "update": {"current"}}.get(op, set())
+    need(op in ("test", "plan", "install", "update") and req.keys() == required | extra,
          "Invalid provision operation or fields")
     need(matches(ID, req["id"]) and matches(USER, req["user"]) and req["user"] != "root"
          and a_safe_host(req["host"]) and type(req["port"]) is int and 1 <= req["port"] <= 65535
          and matches(FP, req["fingerprint"]), "Invalid SSH host, user, port or fingerprint")
     if op == "install":
         need(matches(DIGEST, req["confirmation"]), "Install requires a confirmed plan")
+    if op == "update":
+        need(isinstance(req["current"], str) and len(req["current"]) <= 1050,
+             "Invalid installed worker configuration path")
     return req
 
 
@@ -143,9 +146,37 @@ def pinned_key(req):
     return matched.pop()
 
 
+# Remote code, shared with the editor installer: the operator's configuration,
+# with each path to a file that the new package also ships moved to the new place.
+REMOTE_UPDATE = r"""
+import json, os, stat
+
+def operator_config(path, uid):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
+        md = os.fstat(source.fileno())
+        assert stat.S_ISREG(md.st_mode) and md.st_uid == uid and not md.st_mode & 0o022
+        data = source.read((64 << 10) + 1)
+    assert len(data) <= 64 << 10
+    config = json.loads(data)
+    assert isinstance(config, dict)
+    return config
+
+def rebind(value, olds, dest, shipped):
+    if isinstance(value, dict):
+        return {key: rebind(item, olds, dest, shipped) for key, item in value.items()}
+    if isinstance(value, list):
+        return [rebind(item, olds, dest, shipped) for item in value]
+    if isinstance(value, str):
+        for old in sorted(olds, key=len, reverse=True):
+            if value.startswith(old + "/"):
+                rest = value[len(old) + 1:]
+                return dest + "/" + rest if rest in shipped else value
+    return value
+"""
+
 # The only remote command. The SSH login shell interprets fixed quoting;
 # the host, paths, bundle metadata and bytes exist only in a typed stdin frame.
-REMOTE = r"""
+REMOTE = REMOTE_UPDATE + r"""
 import fcntl, hashlib, json, os, pwd, re, stat, sys, tempfile
 source = sys.stdin.buffer
 os.umask(0o077)
@@ -165,8 +196,9 @@ request = json.loads(header)
 if request == {"op": "probe"}:
     print(json.dumps({"home": home, "arch": arch}), flush=True)
     sys.exit(0)
-assert request.keys() == {"op", "id", "home", "arch", "bundle_id", "files"}
-assert request["op"] == "install" and request["home"] == home and request["arch"] == arch
+update = request.get("op") == "update"
+assert request.keys() == {"op", "id", "home", "arch", "bundle_id", "files"} | ({"current"} if update else set())
+assert request["op"] in ("install", "update") and request["home"] == home and request["arch"] == arch
 host_id, bundle, files = (request[key] for key in ("id", "bundle_id", "files"))
 assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", host_id)
 assert re.fullmatch(r"[a-f0-9]{64}", bundle)
@@ -175,9 +207,19 @@ for item in files.values():
     assert item.keys() == {"size", "sha256"} and type(item["size"]) is int and 1 <= item["size"] <= 128 << 20
     assert re.fullmatch(r"[a-f0-9]{64}", item["sha256"])
 parent = os.path.join(home, ".local/share/model-brewery/workers", host_id)
-dest = os.path.join(parent, bundle)
-config = (json.dumps({"root": os.path.join(parent, "state"), "engine": os.path.join(dest, "brewery-engine"),
-                      "source_roots": []}, sort_keys=True, separators=(",", ":")) + "\n").encode()
+previous = None
+if update:
+    current = request["current"]
+    assert re.fullmatch(re.escape(parent) + r"/[a-f0-9]{64}(\.[a-f0-9]{8})?/worker\.json", current)
+    previous = operator_config(current, uid)
+
+def configuration(name):
+    dest = os.path.join(parent, name)
+    value = {"root": os.path.join(parent, "state"), "engine": os.path.join(dest, "brewery-engine"),
+             "source_roots": []}
+    if previous is not None:
+        value = rebind(previous, [os.path.dirname(request["current"])], dest, set(names))
+    return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
 for part in (".local", "share", "model-brewery", "workers", host_id):
     try:
         os.mkdir(part, 0o700, dir_fd=rootfd)
@@ -208,14 +250,7 @@ with tempfile.TemporaryDirectory(prefix=".install-", dir=parent_fd) as stage:
             out.flush()
             os.fsync(out.fileno())
     assert not source.read(1)
-    with open(os.path.join(stage, "worker.json"), "xb") as out:
-        out.write(config)
-        out.flush()
-        os.fsync(out.fileno())
-    stagedir = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    os.fsync(stagedir)
-    os.close(stagedir)
-    def intact(published):
+    def intact(published, config):
         if set(os.listdir(published)) != set(names) | {"worker.json"}:
             return False
         for name in (*names, "worker.json"):
@@ -239,6 +274,19 @@ with tempfile.TemporaryDirectory(prefix=".install-", dir=parent_fd) as stage:
                             return False
         return True
 
+    def publish(name, config):
+        with open(os.path.join(stage, "worker.json"), "xb") as out:
+            out.write(config)
+            out.flush()
+            os.fsync(out.fileno())
+        stagedir = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        os.fsync(stagedir)
+        os.close(stagedir)
+        os.rename(os.path.basename(stage), name, src_dir_fd=rootfd, dst_dir_fd=rootfd)
+        os.fsync(rootfd)
+
+    installed = bundle
+    config = configuration(installed)
     try:
         published = os.open(bundle, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=rootfd)
     except FileNotFoundError:
@@ -246,15 +294,18 @@ with tempfile.TemporaryDirectory(prefix=".install-", dir=parent_fd) as stage:
     else:
         md = os.fstat(published)
         assert md.st_uid == uid and md.st_mode & 0o777 == 0o700
-        keep = intact(published)
+        keep = intact(published, config)
         os.close(published)
-        if not keep:
+        if not keep and update:
+            # The registry can name this directory: it stays as it is.
+            installed = f"{bundle}.{os.urandom(4).hex()}"
+            config = configuration(installed)
+        elif not keep:
             # A damaged bundle is moved aside, not removed: a process can still use it.
             os.rename(bundle, f".damaged-{os.urandom(8).hex()}", src_dir_fd=rootfd, dst_dir_fd=rootfd)
     if not keep:
-        os.rename(os.path.basename(stage), bundle, src_dir_fd=rootfd, dst_dir_fd=rootfd)
-        os.fsync(rootfd)
-print(json.dumps({"installed": bundle}), flush=True)
+        publish(installed, config)
+print(json.dumps({"installed": installed}), flush=True)
 """
 
 
@@ -315,8 +366,9 @@ def verified_payload(req, info, pin, probe, regular, frame, install):
         files[name] = {"size": size, "sha256": info["files"][name]}
         inputs[name] = src
     if install:
-        frame.write(encode({"op": "install", "id": req["id"], "bundle_id": pin,
-                            **probe, "files": files}) + b"\n")
+        extra = {"current": req["current"]} if req["op"] == "update" else {}
+        frame.write(encode({"op": req["op"], "id": req["id"], "bundle_id": pin,
+                            **probe, "files": files, **extra}) + b"\n")
     for name, info in files.items():
         source = inputs[name]
         sha = hashlib.sha256()
@@ -357,13 +409,17 @@ def run(req):
             return {"state": "verified", "host_key": key}
         pin, info, open_regular = trusted_bundle(stack)
         need(info["arch"] == probe["arch"], "Worker bundle does not match the remote architecture")
-        dest = Path(probe["home"]) / ".local/share/model-brewery/workers" / req["id"] / pin
-        fields = {"host_key": key, "bundle_id": pin, "worker": str(dest / "brewery-worker"),
-                  "config": str(dest / "worker.json")}
+        parent = Path(probe["home"]) / ".local/share/model-brewery/workers" / req["id"]
+
+        def placed(name):
+            return {"host_key": key, "bundle_id": pin, "worker": str(parent / name / "brewery-worker"),
+                    "config": str(parent / name / "worker.json")}
+
+        fields = placed(pin)
         operation = {k: v for k, v in req.items() if k not in ("op", "confirmation")}
         confirmation = hashlib.sha256(encode({"version": 1, **fields, **operation, **probe})).hexdigest()
-        install = req["op"] == "install"
-        if install:
+        install = req["op"] in ("install", "update")
+        if req["op"] == "install":
             need(hmac.compare_digest(confirmation, req["confirmation"]), "Install confirmation no longer matches the plan")
         with tempfile.TemporaryFile(dir=scratch) as stdin:
             verified_payload(req, info, pin, probe, open_regular, stdin, install)
@@ -371,6 +427,11 @@ def run(req):
                 return {"state": "planned", "confirmation": confirmation, **fields}
             stdin.seek(0)
             result = parse(capture(argv, 60, "Pinned SSH worker installation failed", stdin))
+        if req["op"] == "update":
+            need(isinstance(result, dict) and result.keys() == {"installed"}
+                 and matches(pin + r"(\.[a-f0-9]{8})?", result["installed"]),
+                 "Invalid pinned installation receipt")
+            return {"state": "updated", **placed(result["installed"])}
         need(result == {"installed": pin}, "Invalid pinned installation receipt")
         return {"state": "installed", **fields}
 

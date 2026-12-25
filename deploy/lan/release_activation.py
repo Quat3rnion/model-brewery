@@ -198,6 +198,22 @@ def verify(directory, label):
     require(set(old) <= set(new), "The MCP list lost existing tools.")
 
 
+def settings_kept(before, after):
+    """Every saved worker setting of the old database is still there."""
+    def saved(path):
+        if not path.is_file():
+            return {}
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='infra_host_policy'").fetchone():
+                return {}
+            return {worker: json.loads(body).get("lanes", {})
+                    for worker, body in db.execute("SELECT worker, body FROM infra_host_policy")}
+
+    new = saved(after)
+    for worker, lanes in saved(before).items():
+        require(not lanes or kept(lanes, new.get(worker, {})), f"Saved worker settings were lost: {worker}.")
+
+
 def backup(data, directory):
     with lock(data / "controller.lock"):
         for name in DBS:
@@ -595,6 +611,7 @@ def activate(args, data, source, receipt):
         check_front(plan, args.startup_timeout)
         snapshot(port, directory, "after")
         verify(directory, "after")
+        settings_kept(directory / "admin.before.db", data / "admin.db")
         record("succeeded", "Release is active. State, settings, MCP and front checks passed.")
     except (Exception, KeyboardInterrupt) as exc:
         say(f"Activation error: {exc}. Evidence: {directory}", error=True)
