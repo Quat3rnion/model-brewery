@@ -55,6 +55,21 @@ fn idle(store: &StoreLock, id: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+impl Lane {
+    /// Where a rollback goes: the replaced install, else the original one.
+    fn previous(&self) -> Option<&Value> {
+        ["previous", "original"]
+            .into_iter()
+            .map(|entry| &self.document["brewery"][entry])
+            .find(|entry| {
+                entry["config"].is_string()
+                    && entry["worker"]
+                        .as_str()
+                        .is_some_and(|worker| worker != self.worker)
+            })
+    }
+}
+
 impl Installer {
     fn lane(&self, id: &str, generation: Uuid) -> Result<Lane, &'static str> {
         let document: Value = fs::read(self.config_for(generation))
@@ -104,24 +119,36 @@ impl Installer {
         (id, generation): (&str, Uuid),
         seen: Lane,
         (worker, config, package): (String, String, Option<String>),
-        require_protocol: bool,
+        rollback: bool,
     ) -> Result<UpdateReport, ApiError> {
         let mut next = seen.document.clone();
         next["hosts"][id]["remote_worker"] = json!(worker);
         next["hosts"][id]["remote_config"] = json!(config);
+        // What the lane ran before the app first changed it.
+        let original = match &seen.document["brewery"] {
+            Value::Null => json!({"worker": seen.worker, "config": seen.config}),
+            brewery => brewery["original"].clone(),
+        };
         next["brewery"] = json!({
             "package": package,
+            "original": original,
             "previous": {
                 "worker": seen.worker,
                 "config": seen.config,
                 "package": seen.document["brewery"]["package"],
             },
         });
+        // Update installs the release again, so a rollback away from it keeps
+        // no way forward. The next rollback then goes to the original.
+        if rollback && seen.document["brewery"]["package"].as_str() == self.package.as_deref() {
+            next["brewery"]["previous"] = Value::Null;
+        }
         let bytes = serde_json::to_vec(&next).map_err(ApiError::storage)?;
         let active = self.config_for(generation);
         let candidate = active.with_file_name("candidate.json");
         private_write(&candidate, &bytes).map_err(ApiError::storage)?;
-        let checked = probe(dispatcher, id, &candidate, require_protocol).await;
+        // A rollback goes back to a worker that was in service, of any protocol.
+        let checked = probe(dispatcher, id, &candidate, !rollback).await;
         let _ = fs::remove_file(candidate);
         checked?;
         // Hold the store: no job can start between the check and the switch.
@@ -153,6 +180,11 @@ impl Installer {
             .package
             .clone()
             .ok_or_else(|| conflict("This release has no pinned editor package"))?;
+        if lane.document["brewery"]["package"].as_str() == Some(&package) {
+            return Ok(UpdateReport {
+                build: Some(package),
+            });
+        }
         let helper = self
             .checked_helper()
             .ok_or_else(|| conflict("The trusted remote editor helper is unavailable"))?;
@@ -193,7 +225,7 @@ impl Installer {
             format!("{root}/worker.json"),
             Some(package),
         );
-        self.check_and_switch(store, dispatcher, (id, generation), lane, paths, true)
+        self.check_and_switch(store, dispatcher, (id, generation), lane, paths, false)
             .await
     }
 
@@ -211,19 +243,16 @@ impl Installer {
             .try_acquire()
             .map_err(|_| conflict("Another editor update is in progress"))?;
         let lane = self.ready(store, id, receipt, transport)?;
-        let previous = &lane.document["brewery"]["previous"];
-        let (Some(worker), Some(config)) =
-            (previous["worker"].as_str(), previous["config"].as_str())
-        else {
+        let Some(previous) = lane.previous() else {
             return Err(conflict("There is no previous install"));
         };
         let paths = (
-            worker.to_owned(),
-            config.to_owned(),
+            previous["worker"].as_str().unwrap_or_default().to_owned(),
+            previous["config"].as_str().unwrap_or_default().to_owned(),
             previous["package"].as_str().map(str::to_owned),
         );
         let generation = receipt.generation;
-        self.check_and_switch(store, dispatcher, (id, generation), lane, paths, false)
+        self.check_and_switch(store, dispatcher, (id, generation), lane, paths, true)
             .await
     }
 
@@ -255,8 +284,7 @@ impl Installer {
             available: self.package.is_some() && self.package != build,
             can_update: reason.is_none(),
             reason: reason.map(Into::into),
-            rollback_available: lane
-                .is_ok_and(|lane| lane.document["brewery"]["previous"]["worker"].is_string()),
+            rollback_available: lane.is_ok_and(|lane| lane.previous().is_some()),
             build,
         }
     }

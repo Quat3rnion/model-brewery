@@ -391,7 +391,12 @@ printf '%s\n' '{"schema":"brewery.weight-runtime.v1","jobs":["weight_inspect","w
     assert_eq!(status, 201, "{source}");
     let req = json!({"kind":"weight_inspect","input_ids":[source["id"]],"options":{"mode":"inventory","offset":0,"limit":4}});
     assert_eq!(t.request("/api/jobs", "", Some(req.clone())).0, 409);
-    let (status, enabled) = t.admin(Some(toggle(0, true)));
+    // Host limits that would hold back a conversion do not stop the local editor.
+    let (status, limited) = t.admin(Some(json!({"action":"set_host_resources",
+        "worker":"existing","revision":0,"resources":{"cpu_threads":3,
+        "min_free_ram_bytes":8796093022208u64,"disk_reserve_bytes":1125899906842624u64}})));
+    assert_eq!(status, 200, "{limited}");
+    let (status, enabled) = t.admin(Some(toggle(1, true)));
     assert_eq!(status, 200, "{enabled}");
     assert_eq!(
         enabled["hosts"][0]["weight_editor"]["capabilities"]["weight_tune"],
@@ -433,11 +438,14 @@ printf '%s\n' '{"schema":"brewery.weight-runtime.v1","jobs":["weight_inspect","w
     let settings: Value = serde_json::from_slice(&fs::read(snapshot).unwrap()).unwrap();
     assert_eq!(settings["lane"], "editor");
     assert_eq!(settings["overrides"], json!({"cpu_threads":6}));
-    assert_eq!(t.admin(Some(toggle(0, false))).0, 409);
-    assert_eq!(t.admin(Some(toggle(1, false))).0, 200);
+    assert_eq!(t.admin(Some(toggle(1, false))).0, 409);
+    assert_eq!(t.admin(Some(toggle(2, false))).0, 200);
     assert_eq!(t.request("/api/jobs", NEW_WORK, Some(req.clone())).0, 409);
     fs::remove_file(t.root.path().join("hold")).unwrap();
-    assert_eq!(wait("succeeded")["result"]["source_format"], "hf");
+    let done = wait("succeeded");
+    assert_eq!(done["result"]["source_format"], "hf");
+    // The lane sets the CPU threads, and host memory and disk limits stay out.
+    assert_eq!(done["result"]["envelope"].get("resources"), None);
     assert_eq!(
         serde_json::from_slice::<Value>(&fs::read(config).unwrap()).unwrap(),
         original

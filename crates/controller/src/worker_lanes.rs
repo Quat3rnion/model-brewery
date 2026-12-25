@@ -86,6 +86,9 @@ struct Verified {
     binding: String,
     checked_at_ms: u64,
     effective: Value,
+    /// The settings that were checked. A revision number can come back.
+    #[serde(default)]
+    overrides: Value,
     /// The worker showed another executable, or an update replaced it.
     #[serde(default)]
     stale: bool,
@@ -98,6 +101,11 @@ struct Failed {
     checked_at_ms: u64,
     error: String,
     unsupported: bool,
+    #[serde(default)]
+    overrides: Value,
+    /// The worker refused the settings, so jobs do not get them.
+    #[serde(default)]
+    invalid: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -385,6 +393,44 @@ fn takes_settings(kind: &str) -> bool {
     )
 }
 
+fn raw(overrides: &Overrides) -> Value {
+    serde_json::to_value(overrides).unwrap_or_default()
+}
+
+impl Evidence {
+    /// The failed check of exactly these saved settings, if the worker refused them.
+    fn refused(&self, revision: u64, requested: &Value) -> Option<&Failed> {
+        self.failed
+            .as_ref()
+            .filter(|f| f.invalid && f.revision == revision && f.overrides == *requested)
+    }
+
+    /// What jobs get while the saved settings are refused: the last verified
+    /// settings, or the installation baseline.
+    fn fallback(&self) -> Option<(u64, Overrides)> {
+        let verified = self.verified.as_ref()?;
+        let overrides = serde_json::from_value(verified.overrides.clone()).ok()?;
+        Some((verified.revision, overrides))
+    }
+}
+
+/// The revision and settings that jobs of a lane run with.
+fn job_overrides(
+    db: &Connection,
+    host: &str,
+    lane: Lane,
+    row: &LaneRow,
+) -> Result<(u64, Overrides), Error> {
+    let requested = row.parsed()?;
+    let evidence = load_evidence(db, host, lane)?;
+    if evidence.refused(row.revision, &raw(&requested)).is_none() {
+        return Ok((row.revision, requested));
+    }
+    Ok(evidence
+        .fallback()
+        .unwrap_or((row.revision, Overrides::default())))
+}
+
 /// Whether a saved directory list holds this path. The list is the full list
 /// of the lane, so a path outside it is not readable.
 fn listed(directories: &[PathBuf], path: &Path) -> bool {
@@ -421,7 +467,7 @@ pub(crate) fn snapshot(
         .lanes
         .remove(lane_key(lane))
         .unwrap_or_default();
-    let overrides = row.parsed()?;
+    let (revision, overrides) = job_overrides(&db, &job.host, lane, &row)?;
     if let Some(directories) = &overrides.directories
         && (crate::weights::is_kind(&job.kind) || job.kind == PREPARE)
         && let Some(input) = envelope.inputs.first()
@@ -459,7 +505,7 @@ pub(crate) fn snapshot(
     }
     Ok(Some(Settings::new(
         lane,
-        row.revision,
+        revision,
         target.binding,
         overrides,
         proof,
@@ -500,13 +546,21 @@ pub(crate) fn store_record(
     )
 }
 
-pub(crate) fn source_changed(app: &App, job: &Job, envelope: &Envelope) -> Result<(), Error> {
+pub(crate) fn source_changed(
+    app: &App,
+    job: &Job,
+    envelope: &Envelope,
+    proof: &Proof,
+) -> Result<(), Error> {
     let (Some(admin), Some(input)) = (&app.admin, envelope.inputs.first()) else {
         return Ok(());
     };
     let target = job_target(app, job)?;
     let db = admin.db.lock().map_err(|_| "admin storage unavailable")?;
-    if let Some(mut row) = record(&db, &target, &input.id)? {
+    // A newer preparation can have replaced the record that the job used.
+    if let Some(mut row) = record(&db, &target, &input.id)?
+        .filter(|row| row.result.bundle_sha256 == proof.bundle_sha256)
+    {
         row.changed = true;
         save_record(&db, &target, &input.id, &row)?;
     }
@@ -514,9 +568,9 @@ pub(crate) fn source_changed(app: &App, job: &Job, envelope: &Envelope) -> Resul
 }
 
 /// Offer the editor formats that the saved settings switch.
-pub(super) fn apply_formats(host: &mut Host, lanes: &BTreeMap<String, LaneRow>) {
+pub(super) fn apply_formats(db: &Connection, host: &mut Host, lanes: &BTreeMap<String, LaneRow>) {
     if let Some(row) = lanes.get(lane_key(Lane::Editor))
-        && let Ok(overrides) = row.parsed()
+        && let Ok((_, overrides)) = job_overrides(db, &host.id, Lane::Editor, row)
     {
         switch_formats(host, &overrides);
     }
@@ -708,6 +762,8 @@ enum Outcome {
     /// The worker answered, but a requested tool or folder is not usable.
     Refused(String, Value),
     Failed(String),
+    /// The worker refused the settings themselves.
+    Invalid(String),
     Unsupported(String),
 }
 
@@ -753,6 +809,9 @@ async fn check(app: &App, target: &Target, revision: u64, overrides: &Overrides)
                 Outcome::Unsupported(
                     "The dispatcher or worker is too old for settings. Update it.".into(),
                 )
+            } else if crate::dispatch::refused(&error) {
+                let reason = text.split_once("exit status: 2: ").map(|(_, r)| r.into());
+                Outcome::Invalid(reason.unwrap_or(text))
             } else {
                 Outcome::Failed(text)
             };
@@ -791,6 +850,10 @@ async fn check(app: &App, target: &Target, revision: u64, overrides: &Overrides)
     } else {
         Outcome::Refused(problems.join("; "), effective)
     }
+}
+
+fn sentence(text: &str) -> String {
+    format!("{}.", text.trim_end_matches('.'))
 }
 
 fn bounded(mut text: String) -> String {
@@ -840,7 +903,9 @@ fn start_check(
             let (status, reason, effective) = match outcome {
                 Outcome::Verified(effective) => ("verified", None, Some(effective)),
                 Outcome::Refused(reason, effective) => ("failed", Some(reason), Some(effective)),
-                Outcome::Failed(reason) => ("failed", Some(reason), None),
+                Outcome::Failed(reason) | Outcome::Invalid(reason) => {
+                    ("failed", Some(reason), None)
+                }
                 Outcome::Unsupported(reason) => ("unsupported", Some(reason), None),
             };
             value["status"] = json!(status);
@@ -869,12 +934,14 @@ fn start_check(
                     return Ok(());
                 }
                 let mut evidence = load_evidence(&db, &target.host, target.lane)?;
-                let failure = |error: String, unsupported| Failed {
+                let failure = |error: String, unsupported, invalid| Failed {
                     revision,
                     binding: target.binding.clone(),
                     checked_at_ms,
                     error: bounded(error),
                     unsupported,
+                    overrides: raw(&overrides),
+                    invalid,
                 };
                 match outcome {
                     Outcome::Verified(effective) => {
@@ -883,14 +950,22 @@ fn start_check(
                             binding: target.binding.clone(),
                             checked_at_ms,
                             effective,
+                            overrides: raw(&overrides),
                             stale: false,
                         });
                         evidence.failed = None;
                     }
-                    Outcome::Refused(error, _) | Outcome::Failed(error) => {
-                        evidence.failed = Some(failure(error, false));
+                    Outcome::Refused(error, _) | Outcome::Invalid(error) => {
+                        evidence.failed = Some(failure(error, false, true));
                     }
-                    Outcome::Unsupported(error) => evidence.failed = Some(failure(error, true)),
+                    Outcome::Failed(error) => {
+                        // An unreachable worker says nothing about the settings.
+                        let refused = evidence.refused(revision, &raw(&overrides)).is_some();
+                        evidence.failed = Some(failure(error, false, refused));
+                    }
+                    Outcome::Unsupported(error) => {
+                        evidence.failed = Some(failure(error, true, false));
+                    }
                 }
                 save_evidence(&db, &target.host, target.lane, &evidence)?;
                 admin
@@ -967,7 +1042,8 @@ fn mark_stale(admin: &Admin, host: &str, lane: Lane, build: Option<&str>) -> boo
             return Ok(false);
         }
         verified.stale = true;
-        evidence.failed = None;
+        // Refused settings stay away from jobs until the next check.
+        evidence.failed = evidence.failed.filter(|failed| failed.invalid);
         save_evidence(&db, host, lane, &evidence)?;
         Ok(true)
     })();
@@ -1218,7 +1294,8 @@ pub(crate) fn concurrency(app: &App, host: &str) -> Option<u64> {
         .ok()?
         .lanes
         .remove(lane_key(Lane::Worker))?;
-    row.parsed().ok()?.concurrency.map(u64::from)
+    let (_, overrides) = job_overrides(&db, host, Lane::Worker, &row).ok()?;
+    overrides.concurrency.map(u64::from)
 }
 
 #[derive(Deserialize)]
@@ -1524,8 +1601,10 @@ pub(super) fn view(
             .unwrap_or_default();
         let evidence = load_evidence(db, &host.id, target.lane)?;
         let requested = row.parsed();
-        let current =
-            |revision: u64, binding: &str| revision == row.revision && binding == target.binding;
+        let saved = requested.as_ref().map(raw).unwrap_or_default();
+        let current = |revision: u64, binding: &str, overrides: &Value| {
+            revision == row.revision && binding == target.binding && *overrides == saved
+        };
         let (checking, updating, draft, update_error) = {
             let memory = admin.lanes.lock().map_err(|_| "lane state")?;
             (
@@ -1544,7 +1623,7 @@ pub(super) fn view(
         } else if let Some(failed) = evidence
             .failed
             .as_ref()
-            .filter(|f| current(f.revision, &f.binding))
+            .filter(|f| current(f.revision, &f.binding, &f.overrides))
         {
             (
                 if failed.unsupported {
@@ -1552,10 +1631,22 @@ pub(super) fn view(
                 } else {
                     "failed"
                 },
-                Some(failed.error.clone()),
+                Some(match evidence.refused(row.revision, &saved) {
+                    Some(_) => {
+                        let jobs = match evidence.fallback() {
+                            Some((revision, _)) => {
+                                format!("the last verified settings (revision {revision})")
+                            }
+                            None => "the installation settings".into(),
+                        };
+                        format!("{} Jobs keep using {jobs}.", sentence(&failed.error))
+                    }
+                    None => failed.error.clone(),
+                }),
             )
         } else if let Some(verified) = &evidence.verified {
-            if !verified.stale && current(verified.revision, &verified.binding) {
+            if !verified.stale && current(verified.revision, &verified.binding, &verified.overrides)
+            {
                 ("verified", None)
             } else {
                 (
@@ -1610,7 +1701,12 @@ pub(super) fn view(
         if let Some(reason) = reason {
             lane["reason"] = json!(reason);
         }
-        if let Some(verified) = &evidence.verified {
+        // Never show the check of other settings as that of this revision.
+        if let Some(verified) = evidence
+            .verified
+            .as_ref()
+            .filter(|v| v.revision != row.revision || v.overrides == saved)
+        {
             lane["verified"] = json!({"revision":verified.revision,
                 "checked_at_ms":verified.checked_at_ms,"effective":verified.effective});
             if let Some(build) = verified.effective["worker_build"].as_str() {

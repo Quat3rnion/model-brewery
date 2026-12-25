@@ -689,7 +689,8 @@ print(json.dumps({{"state": "updated", "root": root}}))
             json!({"directories":["/srv/a","/srv/b"]})
         );
         assert_eq!(after["proofs"][0]["state"], "ready", "{after}");
-        assert_eq!(after["update"]["rollback_available"], true);
+        // The update installs the release again, so no way forward is kept.
+        assert_eq!(after["update"]["rollback_available"], installed);
     }
 }
 
@@ -721,4 +722,132 @@ fn a_new_worker_executable_or_an_old_check_is_checked_again() {
     lane(&app, "beta");
     wait_for(|| (probes(&app) > before).then_some(()));
     wait_for(|| (lane(&app, "beta")["status"] == "verified").then_some(()));
+}
+
+#[test]
+fn the_backend_editor_prepares_a_downloaded_model() {
+    let mut app = Fixture::new();
+    fs::write(app.path("protocol"), "3").unwrap();
+    super::hf_download::launch_backend(&mut app);
+    let download = app.enqueue(json!({"kind":"hf_download","options":{"repo_id":"org/repo"}}));
+    let done = app.await_job(&download, |job| job["state"] == "succeeded");
+    let model = done["result"]["library_model_id"].clone();
+    let job = app.json(
+        "POST",
+        "/api/admin/weight-prepare",
+        Some(json!({"worker":"backend-hf","lane":"editor","model_id":model})),
+        202,
+    );
+    let job = job["job_id"].as_str().unwrap();
+    let job = app.await_job(job, |job| {
+        job["state"] == "succeeded" || job["state"] == "failed"
+    });
+    assert_eq!(job["state"], "succeeded", "{job}");
+    assert_eq!(backend_editor(&app)["proofs"][0]["state"], "ready");
+}
+
+#[test]
+fn a_failure_marks_only_the_preparation_record_that_the_job_used() {
+    let app = fixture();
+    app.touch("weight-fixture");
+    let model = app.register("beta", "hf", "/models/qwen");
+    let job = app.json(
+        "POST",
+        "/api/admin/weight-prepare",
+        Some(json!({"worker":"beta","lane":"worker","model_id":model})),
+        202,
+    );
+    app.await_job(job["job_id"].as_str().unwrap(), |job| {
+        job["state"] == "succeeded"
+    });
+    let inspect = json!({"kind":"weight_inspect","host":"beta","input_ids":[model],
+        "options":{"mode":"inventory","offset":0,"limit":32}});
+    let state = || lane(&app, "beta")["proofs"][0]["state"].clone();
+
+    app.touch("hold");
+    let read = app.enqueue(inspect.clone());
+    wait_for(|| app.path(&format!("{read}.settings")).exists().then_some(()));
+    // A newer preparation replaced the record while the job ran.
+    rusqlite::Connection::open(app.path("state/admin.db"))
+        .unwrap()
+        .execute(
+            "UPDATE infra_weight_proofs SET body=json_set(body,'$.result.bundle_sha256',?1)",
+            ["d".repeat(64)],
+        )
+        .unwrap();
+    fs::write(app.path("fail-code"), "weight_source_changed").unwrap();
+    app.remove("hold");
+    app.await_job(&read, |job| job["state"] == "failed");
+    assert_eq!(state(), "ready");
+
+    fs::write(app.path("fail-code"), "weight_proof_invalid").unwrap();
+    let read = app.enqueue(inspect);
+    let failed = app.await_job(&read, |job| job["state"] == "failed");
+    assert_eq!(failed["error_code"], "weight_proof_invalid");
+    assert_eq!(state(), "changed");
+}
+
+#[test]
+fn evidence_of_other_overrides_with_the_same_revision_is_not_verified() {
+    let mut app = fixture();
+    save(&app, 0, json!({"cpu_threads":12}));
+    assert_eq!(lane(&app, "beta")["status"], "verified");
+    app.stop();
+    // An older release drops the settings; revision 1 then comes back.
+    rusqlite::Connection::open(app.path("state/admin.db"))
+        .unwrap()
+        .execute(
+            "UPDATE infra_host_policy SET body=json_set(body,'$.lanes.worker.overrides.cpu_threads',3)",
+            [],
+        )
+        .unwrap();
+    app.launch();
+    let lane = lane(&app, "beta");
+    assert_eq!(lane["revision"], 1);
+    assert_eq!(lane["status"], "stale", "{lane}");
+    assert!(lane.get("verified").is_none(), "{lane}");
+}
+
+#[test]
+fn jobs_keep_the_last_verified_settings_when_a_save_is_refused() {
+    for verified in [true, false] {
+        let app = fixture();
+        let model = app.register("beta", "gguf", "/models/a.gguf");
+        let mut revision = 0;
+        if verified {
+            save(&app, 0, json!({"cpu_threads":2}));
+            revision = 1;
+        }
+        app.touch("probe-invalid");
+        let state = action(
+            &app,
+            "set_worker_settings",
+            revision,
+            json!({"cpu_threads":3}),
+            200,
+        );
+        let beta = state["hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == "beta")
+            .unwrap();
+        let saved = &beta["lanes"][0];
+        assert_eq!(saved["status"], "failed", "{saved}");
+        assert_eq!(saved["requested"], json!({"cpu_threads":3}));
+        let reason = saved["reason"].as_str().unwrap();
+        assert!(reason.contains("cpu_threads: the role refuses"), "{reason}");
+        assert!(reason.contains("Jobs keep"), "{reason}");
+
+        let job = app.enqueue(json!({"kind":"inspect","host":"beta","input_ids":[model]}));
+        app.await_job(&job, |job| job["state"] == "succeeded");
+        let settings = app.path(&format!("{job}.settings"));
+        if verified {
+            let settings: Value =
+                serde_json::from_str(&fs::read_to_string(settings).unwrap()).unwrap();
+            assert_eq!(settings["overrides"], json!({"cpu_threads":2}));
+        } else {
+            assert!(!settings.exists(), "the installation baseline applies");
+        }
+    }
 }

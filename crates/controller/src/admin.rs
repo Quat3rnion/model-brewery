@@ -499,7 +499,7 @@ impl Admin {
                     if policy.weight_editor == Some(true) {
                         advertise_remote(app, &mut host, policy);
                     }
-                    worker_lanes::apply_formats(&mut host, &policy.lanes);
+                    worker_lanes::apply_formats(&db, &mut host, &policy.lanes);
                 }
                 policy
             });
@@ -589,7 +589,7 @@ impl Admin {
             if host_policy.weight_editor == Some(true) && remote_available {
                 advertise_remote(app, &mut configured, &host_policy);
             }
-            worker_lanes::apply_formats(&mut configured, &host_policy.lanes);
+            worker_lanes::apply_formats(&db, &mut configured, &host_policy.lanes);
             let mut effective = match self.admit(&db, configured.clone(), None) {
                 Ok(effective) => effective,
                 Err(error) if crate::store::store_fatal(&*error) => return Err(error),

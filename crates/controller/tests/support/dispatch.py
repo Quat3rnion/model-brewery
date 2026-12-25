@@ -32,6 +32,9 @@ if sys.argv[1] == "settings-probe":
         print(json.dumps(settings), file=calls)
     while (root / "probe-delay").exists():
         time.sleep(.01)
+    if (root / "probe-invalid").exists():
+        print(json.dumps({"error":"beta: cpu_threads: the role refuses this value"}))
+        sys.exit(2)
     if (root / "probe-fail").exists():
         print(json.dumps({"error":"alpha: the worker refused the check"}))
         sys.exit(1)
