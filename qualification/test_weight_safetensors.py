@@ -238,6 +238,32 @@ class SafeTensors(unittest.TestCase):
         self.assertIn("mismatch", self.cli("inventory", source, "--source-sha256",
                      original_sha, "--source-manifest", manifest, *options, ok=False))
 
+    def test_indexed_member_limits_match_the_worker(self):
+        source = self.root / "limits"
+        (source / ".cache").mkdir(parents=True)
+        shard = "model.safetensors"
+        (source / shard).write_bytes(tensor_file("layer.weight", "F32", struct.pack("<f", 1.), [1]))
+        (source / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {"layer.weight": shard}}))
+        for index in range(2, 4096):
+            (source / f"{index}.json").write_bytes(b"")
+
+        def inventory(ok):
+            pin = pin_dir(source)
+            return self.cli("inventory", source, "--source-sha256", pin,
+                            "--offset", 0, "--limit", 1, ok=ok)
+
+        inventory(True)
+        (source / "extra.json").write_bytes(b"")
+        self.assertIn("too many indexed HF members", inventory(False))
+        (source / "extra.json").unlink()
+        # 4096 files and .cache; ignored folders are entries too.
+        for index in range(4097, 16384):
+            (source / f"d{index}").mkdir()
+        inventory(True)
+        (source / "one-more").mkdir()
+        self.assertIn("too many indexed HF members", inventory(False))
+
     def test_noncanonical_tensor_extent_and_unsupported_edit_are_refused(self):
         source = self.root / "malformed.safetensors"
         broken = tensor_file("layer.weight", "F32", b"xx", [1, 1])

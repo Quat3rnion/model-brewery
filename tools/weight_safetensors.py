@@ -21,8 +21,11 @@ MANIFEST = 64 << 20
 UNPROVEN_BYTES = 64 << 20
 MAX_BYTES = 2 << 40
 MAX_MEMBERS = 16384
-# The most path components of a weight source member, as in the worker.
+# The limits of a weight source, as in the worker: path components, files and
+# entries below the root (files and folders, also the ignored folders).
 MEMBER_DEPTH = 16
+WEIGHT_MEMBERS = 4096
+WEIGHT_ENTRIES = 4 * WEIGHT_MEMBERS
 MAX_TENSORS = 100000
 CHUNK = 1 << 20
 OPEN_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -217,6 +220,7 @@ class Files:
         self.parent = self.path if self.directory else self.path.parent
         self.stat = {}
         self.dirs = {}
+        self.entries = 0
         if self.directory:
             with open_path(self.parent, OPEN_DIR) as fd:
                 self._walk(fd, weights=True)
@@ -278,6 +282,9 @@ class Files:
         with os.scandir(fd) as children:
             for entry in children:
                 name = f"{prefix}/{entry.name}" if prefix else entry.name
+                if weights:
+                    self.entries += 1
+                    need(self.entries <= WEIGHT_ENTRIES, "too many indexed HF members")
                 # A weight source ignores compiled Python files at each level
                 # and hidden directories, such as a Hub client cache, at the top.
                 if (weights and entry.is_dir(follow_symlinks=False)
@@ -288,7 +295,8 @@ class Files:
                      < MEMBER_DEPTH, "indexed HF source folders are too deep")
                 need(pathsafe(name) and name.count("/") < 32, "unsafe indexed HF member name")
                 st = entry.stat(follow_symlinks=False)
-                need(len(self.stat) + len(self.dirs) < MAX_MEMBERS, "too many indexed HF members")
+                need(weights or len(self.stat) + len(self.dirs) < MAX_MEMBERS,
+                     "too many indexed HF members")
                 if stat.S_ISDIR(st.st_mode):
                     with open_at(fd, [entry.name], OPEN_DIR) as child:
                         need(stamp(st) == stamp(os.fstat(child)), "indexed HF directory changed")
@@ -296,6 +304,8 @@ class Files:
                 else:
                     need(stat.S_ISREG(st.st_mode) and st.st_nlink == 1,
                          "indexed HF requires regular files without links")
+                    need(not weights or len(self.stat) < WEIGHT_MEMBERS,
+                         "too many indexed HF members")
                     self.stat[name] = st
 
     @contextmanager

@@ -75,6 +75,9 @@ pub fn verify_limit(value: Option<&str>) -> Result<u64> {
 
 /// The most files that a directory source holds.
 pub const MAX_MEMBERS: usize = 4096;
+/// The most entries below the root of a source: files and folders, also the
+/// ignored folders. tools/weight_safetensors.py has the same two limits.
+pub const MAX_ENTRIES: usize = 4 * MAX_MEMBERS;
 /// The most path components of a member name. The engine reads output
 /// directories to the same depth.
 pub const MEMBER_DEPTH: usize = 16;
@@ -102,7 +105,7 @@ fn tree_members(root: &Path) -> Result<Vec<(String, fs::Metadata)>> {
         for child in fs::read_dir(format!("/proc/self/fd/{}", directory.as_raw_fd()))? {
             let child = child?;
             entries += 1;
-            ensure!(entries <= 4 * MAX_MEMBERS, "too many HF bundle entries");
+            ensure!(entries <= MAX_ENTRIES, "too many HF bundle entries");
             let meta = fs::symlink_metadata(child.path())?;
             let component = child
                 .file_name()
@@ -156,7 +159,7 @@ pub fn inventory(path: &Path, kind: &str) -> Result<Vec<(String, fs::Metadata)>>
             members.iter().any(|(name, _)| name == INDEX)
                 && members
                     .iter()
-                    .any(|(name, _)| name.ends_with(".safetensors")),
+                    .any(|(name, _)| name.ends_with(".safetensors") && !name.contains('/')),
             "HF requires model.safetensors.index.json and SafeTensors shards"
         );
         members.sort_unstable_by(|a, b| a.0.cmp(&b.0));

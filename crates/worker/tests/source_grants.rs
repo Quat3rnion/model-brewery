@@ -227,3 +227,41 @@ fn a_normal_hugging_face_folder_opens_through_a_grant() {
         fs::remove_file(model.join(refused)).unwrap();
     }
 }
+
+#[test]
+fn grants_and_the_inventory_share_their_limits_and_need_a_top_level_shard() {
+    use brewery_worker::weight_source::{MAX_MEMBERS, inventory};
+    let fixture = fixture();
+    let root = fixture.path().canonicalize().unwrap().join("models");
+    let model = root.join("model");
+    fs::create_dir_all(model.join("sub")).unwrap();
+    fs::write(model.join("model.safetensors.index.json"), "{}").unwrap();
+    fs::write(model.join("sub/model.safetensors"), "x").unwrap();
+    let grant = validate("local-eval", &root, &[]).unwrap();
+    let open = || editor_input("local-eval", &grant, &model, "hf", &[]);
+    assert!(inventory(&model, "hf").is_err());
+    assert!(open().is_err());
+    fs::write(model.join("model.safetensors"), "x").unwrap();
+    let both = |accepted: bool| {
+        assert_eq!(inventory(&model, "hf").is_ok(), accepted);
+        assert_eq!(open().is_ok(), accepted);
+    };
+    // Folders and ignored folders are entries, not files.
+    for index in 3..MAX_MEMBERS {
+        fs::write(model.join(format!("{index}.json")), "").unwrap();
+    }
+    fs::create_dir(model.join(".cache")).unwrap();
+    fs::create_dir(model.join("__pycache__")).unwrap();
+    both(true);
+    fs::write(model.join("sub/extra.json"), "").unwrap();
+    both(false);
+    fs::remove_file(model.join("sub/extra.json")).unwrap();
+    // The root is not an entry: 4 * MAX_MEMBERS entries fit, one more does not.
+    // There are MAX_MEMBERS files and the folders sub, .cache and __pycache__.
+    for index in MAX_MEMBERS + 3..4 * MAX_MEMBERS {
+        fs::create_dir(model.join(format!("d{index}"))).unwrap();
+    }
+    both(true);
+    fs::create_dir(model.join("one-more")).unwrap();
+    both(false);
+}

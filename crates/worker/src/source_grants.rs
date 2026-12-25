@@ -410,6 +410,7 @@ pub fn editor_input(
         let mut has_index = false;
         let mut has_shard = false;
         let mut entries = 0usize;
+        let mut files = 0usize;
         let mut pending = vec![PathBuf::new()];
         while let Some(prefix) = pending.pop() {
             let folder = if prefix.as_os_str().is_empty() {
@@ -422,8 +423,8 @@ pub fn editor_input(
             for child in fs::read_dir(format!("/proc/self/fd/{}", folder.as_raw_fd()))? {
                 entries += 1;
                 ensure!(
-                    entries <= crate::weight_source::MAX_MEMBERS,
-                    "Too many HF model files"
+                    entries <= crate::weight_source::MAX_ENTRIES,
+                    "Too many HF model entries"
                 );
                 let child = child?;
                 let name = child.file_name();
@@ -445,6 +446,11 @@ pub fn editor_input(
                     pending.push(path);
                     continue;
                 }
+                files += 1;
+                ensure!(
+                    files <= crate::weight_source::MAX_MEMBERS,
+                    "Too many HF model files"
+                );
                 ensure!(
                     hf_member(name),
                     "The HF model directory contains {}, which is not a model, code or text file",
