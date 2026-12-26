@@ -8,7 +8,7 @@ Include the commit that you tested, the steps to reproduce, and the effect. Remo
 
 ## Supported versions
 
-Only the `main` branch is supported.
+Only the `main` branch and the newest release are supported.
 
 ## By design
 

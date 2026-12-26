@@ -1,8 +1,12 @@
 # Changelog
 
-This file records the notable changes to Model Brewery. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The project uses [Semantic Versioning](https://semver.org/) from the first release. There is no release yet.
+This file records the notable changes to Model Brewery. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+
+## [0.1.0] - 2026-12-25
+
+The first packaged release.
 
 ### Added
 
@@ -55,7 +59,8 @@ This file records the notable changes to Model Brewery. The format follows [Keep
 - The compiled-program runtime dependencies are locked by hash ([#13]).
 - The HGN trace and QSA trainer environments use Transformers 5.25.0. The HGN lock also updates filelock, setuptools and the packages that Transformers needs. Install both environments again on each worker that has one.
 
-[Unreleased]: https://github.com/Quat3rnion/model-brewery/commits/main
+[Unreleased]: https://github.com/Quat3rnion/model-brewery/compare/v0.1.0...main
+[0.1.0]: https://github.com/Quat3rnion/model-brewery/releases/tag/v0.1.0
 [#1]: https://github.com/Quat3rnion/model-brewery/pull/1
 [#2]: https://github.com/Quat3rnion/model-brewery/pull/2
 [#3]: https://github.com/Quat3rnion/model-brewery/pull/3

@@ -75,7 +75,7 @@ The controller, dispatcher, workers, and engine are released together.
 
 ## Versions
 
-The project uses [Semantic Versioning](https://semver.org/) from the first release. There is no release yet.
+The project uses [Semantic Versioning](https://semver.org/).
 
 ## Make a release
 
