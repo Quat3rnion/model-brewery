@@ -20,6 +20,8 @@ import types
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent / "crates/engine/src"), str(HERE.parent / "tools"), str(HERE)]
+from acceptance_common import require  # noqa: E402
+
 GOLDEN = HERE / "fixtures/neuron_score_golden.json"
 CLOSE, VOCAB = 63, 64
 TOLERANCE = 1e-6
@@ -79,14 +81,14 @@ def same(a, b, what):
     import torch
 
     if isinstance(a, dict):
-        assert a.keys() >= b.keys() - {"moe_weighting"}, what
+        require(a.keys() >= b.keys() - {"moe_weighting"}, what)
         for key in b:
             if key in a:
                 same(a[key], b[key], f"{what}.{key}")
     elif isinstance(a, torch.Tensor):
         torch.testing.assert_close(a, b, rtol=TOLERANCE, atol=TOLERANCE, msg=what)
     else:
-        assert a == b, f"{what}: {a} != {b}"
+        require(a == b, f"{what}: {a} != {b}")
 
 
 def rogue_step(st, layers, k, shard, taken, guard_ratio, window):
@@ -158,8 +160,9 @@ def check(kind, model, work):
             want = rogue_step(theirs, layers, 9, shard, taken, guard_ratio, window)
             got = ns.propose(band, layers=layers, k=9, shard=shard, taken=taken,
                              guard_ratio=guard_ratio, window=window)
-            assert torch.equal(got["allowed"], want["allowed"]), f"{kind} {window} guard"
-            assert got["pairs"] == want["pairs"], f"{kind} {window}: {got['pairs']} {want['pairs']}"
+            require(torch.equal(got["allowed"], want["allowed"]), f"{kind} {window} guard")
+            require(got["pairs"] == want["pairs"],
+                    f"{kind} {window}: {got['pairs']} {want['pairs']}")
         summary["windows"][window] = len(want["pairs"])
 
     harmless = [r for r in rows if r["group"] == "harmless"]
@@ -175,9 +178,9 @@ def check(kind, model, work):
         run.mkdir()
         count, measured = rogue_budget(model, pairs, harmless, limit, run)
         kept, ours = ns.drift(model, pairs, harmless, limit)
-        assert len(kept) == count, f"{kind} limit {limit}: {len(kept)} != {count}"
+        require(len(kept) == count, f"{kind} limit {limit}: {len(kept)} != {count}")
         for trial in ours["trials"]:
-            assert abs(trial["drift"] - measured[str(trial["pairs"])]) < TOLERANCE, (kind, trial)
+            require(abs(trial["drift"] - measured[str(trial["pairs"])]) < TOLERANCE, (kind, trial))
         cases += 1
     summary.update(pairs=len(pairs), budget_limits=cases, full_drift=round(full, 6))
     return summary
