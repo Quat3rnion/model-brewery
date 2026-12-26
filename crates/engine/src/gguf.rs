@@ -73,10 +73,9 @@ pub(crate) fn kv_bytes_per_token(path: &Path) -> Result<u64> {
     let layers = get("block_count")?.context(missing)?;
     let heads = get("attention.head_count")?.context(missing)?;
     let kv_heads = get("attention.head_count_kv")?.unwrap_or(heads);
-    let head = match get("embedding_length")?.and_then(|n| n.checked_div(heads)) {
-        Some(n) => n,
-        None => 0,
-    };
+    let head = get("embedding_length")?
+        .and_then(|n| n.checked_div(heads))
+        .unwrap_or_default();
     let key = get("attention.key_length")?.unwrap_or(head);
     let val = get("attention.value_length")?.unwrap_or(head);
     ensure!(
