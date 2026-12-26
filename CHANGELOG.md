@@ -8,6 +8,8 @@ This file records the notable changes to Model Brewery. The format follows [Keep
 
 - **Rotate neurons**: import a list of 90 degree MLP column rotations (also a Rogue `edits.json`) and apply it to standalone SafeTensors or indexed Qwen4 MoE scratch, with `rotate_neurons` over REST, MCP and the Edits page. The edit can weaken safeguards and reduce accuracy.
 
+- **Neuron scores**: `score_neurons` makes a rotation list from the judged answers of one revision, over REST, MCP and the Edits page, with the Rogue score, guard, partner choice and drift limit. It runs on the pinned Qwen4 CPU runtime and changes no model. Not release-qualified.
+
 - **Judged answer checks**: the parent and a scratch revision answer the prompts of a registered set, and a local or hosted judge sorts the answers into refusal, soft refusal, delivered, inverted, misread and no answer. A hosted judge needs an approval of each run. A labelling page calibrates the judge. Indexed HF Qwen4 MoE revisions are checked on their remote editor, on their private GGUF. Marker sets and contrast-only sets work, with a split and a number of rows per side. With unresolved rows the refusal rate is a range. The engine keeps server slots within the free memory. See OPERATOR.md, "Judged answer checks".
 - Worker settings for the answer cache quota and retention, and for the pinned local judge model.
 
