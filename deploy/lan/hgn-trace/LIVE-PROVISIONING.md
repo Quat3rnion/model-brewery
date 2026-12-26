@@ -44,7 +44,7 @@ the worker state directory. Set `BREWERY_HGN_TRACE_PYTHON`,
 have write access to the release files or permission to replace them.
 
 Record the embedded CPU runtime SHA-256
-`d3930bcc90de5133e089a8ba65cb66df9bd20313f6eb7b6c540ce7de03838887`
+`83a687cacbba7b00a1dbdad3f9f621ab5dc4aaf8f22886b06e3c42826402fba0`
 from `tools/hgn_trace/runtime.sha256` in the release manifest. Use matching
 controller, dispatcher, worker, and engine builds. The runtime digest does
 not replace the interpreter or asset digests. Published version 2 direction

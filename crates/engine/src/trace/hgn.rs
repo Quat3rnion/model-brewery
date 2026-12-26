@@ -319,6 +319,9 @@ mod pin_tests {
         for &(name, bytes) in SOURCES {
             hash.update(format!("{name}\0{:x}\n", Sha256::digest(bytes)));
         }
-        assert_eq!(format!("{:x}", hash.finalize()), HGN_RUNTIME_SHA256.trim_end());
+        assert_eq!(
+            format!("{:x}", hash.finalize()),
+            HGN_RUNTIME_SHA256.trim_end()
+        );
     }
 }
