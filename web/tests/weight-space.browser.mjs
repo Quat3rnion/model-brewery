@@ -133,6 +133,7 @@ try {
         : p.endsWith('/trace/model-logits') ? modelLogits
         : p.startsWith('/api/jobs/') ? { ...jobs.find((j) => p.endsWith(j.id)), events: [], result: { kind: 'trace', prompts: [{ bytes: 40960, manifest_sha256: SHA }] } }
         : p === '/api/scratch' ? (++scratchReads >= 3 && !list.some((x) => x.id === LATER) ? (list = [...list, scratchRev(LATER, CHILD, 'scratch', 'direct', T0 + 20)]) : list)
+        : p === '/api/rotation-lists' ? { rotation_lists: [] }
         : p === '/api/diff/tensors' ? tensorDiff
         : p === '/api/diff/behavior' ? behaviorDiff
         : p === '/api/diff/token-loss' ? tokenLoss(q.has('sentence') ? Number(q.get('sentence')) : undefined)
