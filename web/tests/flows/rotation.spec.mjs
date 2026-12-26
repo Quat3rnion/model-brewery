@@ -74,7 +74,9 @@ test('an unused list is deleted after a confirmation; a used one says why not', 
   expect(controller.requests('DELETE')).toEqual([]);
   await confirm.getByRole('button', { name: 'Delete list' }).click();
   await expect(confirm.getByRole('alert')).toContainText('uses this rotation list');
-  await confirm.getByRole('button', { name: 'Keep list' }).click();
+  // A key press: Confirm ignores a quick second click where the first one was.
+  await confirm.getByRole('button', { name: 'Keep list' }).press('Enter');
+  await expect(confirm).toHaveCount(0);
   await lists(page).getByRole('button', { name: 'Delete fixture list' }).click();
   await lists(page).getByRole('button', { name: 'Delete list', exact: true }).click();
   await expect(lists(page).getByRole('row', { name: /fixture list/ })).toHaveCount(0);
