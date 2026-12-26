@@ -583,9 +583,9 @@ fn stored_verdicts(t: &Test) -> Value {
     fs::read_to_string(t.root.path().join("answer-rpcs"))
         .unwrap()
         .lines()
+        .rev()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .filter(|r| r["op"] == "verdicts")
-        .last()
+        .find(|r| r["op"] == "verdicts")
         .expect("verdicts stored")["verdicts"]
         .clone()
 }
