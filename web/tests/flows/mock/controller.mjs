@@ -117,6 +117,7 @@ export async function startController(assets) {
       case 'GET /api/agent/sessions': return json([]);
       case 'GET /api/interventions': return json([]);
       case 'GET /api/scratch': return json([]);
+      case 'GET /api/rotation-lists': return json({ rotation_lists: [] });
       case 'GET /api/admin/state': return json(admin());
       case 'POST /api/admin/actions': {
         return laneAction(data, body) ?? json(admin());

@@ -31,6 +31,9 @@
   import CheckMetrics from '../components/trace/CheckMetrics.svelte';
   import RegisteredMarker from '../components/trace/RegisteredMarker.svelte';
   import RunChecks from '../components/trace/RunChecks.svelte';
+  import RotateNeurons from '../components/trace/RotateNeurons.svelte';
+  import RotationLists from '../components/trace/RotationLists.svelte';
+  import type { RotationList } from '../lib/contract.gen';
   import DiscardFiles from '../components/trace/DiscardFiles.svelte';
   import DiscardRevision from '../components/trace/DiscardRevision.svelte';
   import LineageTree from '../components/trace/LineageTree.svelte';
@@ -111,6 +114,20 @@
   const measurable = $derived(!!selected?.gguf && (selected.sha256 === selected.provenance.parent_sha256
     || !!byId.get(selected.provenance.parent_id)?.gguf || !!selected.provenance.heretic));
   const parentLabel = (r: ScratchRevision) => (byId.has(r.provenance.parent_id) ? `scratch ${r.provenance.parent_id.slice(0, 8)}` : sourceName(r.provenance.parent_id));
+
+  // ---- Rotation lists ----
+  // Only the import form of this page adds one, so there is no poll.
+  let rotations = $state.raw<RotationList[] | null>(null);
+  let rotationError = $state<string | null>(null);
+  async function loadRotations() {
+    try {
+      rotations = (await api.rotationLists()).rotation_lists;
+      rotationError = null;
+    } catch (e) {
+      rotationError = errorText(e);
+    }
+  }
+  void loadRotations();
 
   // ---- Diffs of the selected revision against its parent (GET only) ----
   // Each result keeps the revision and check bundle it is for. A reply that
@@ -498,6 +515,9 @@
           </div>
           <OpenCrosscoder rev={selected.id} />
           {/if}
+          {#if !removed}
+            {#key selected.id}<RotateNeurons rev={selected} lists={rotations ?? []} onrotated={() => void poll.refresh()} />{/key}
+          {/if}
           {#if selected.state === 'scratch' && !published.has(selected.id)}
             <div class="discard">
               <h3>Discard</h3>
@@ -510,6 +530,8 @@
   </div>
 
   {#if selected && selected.files_discarded_at_ms === undefined && formatSteps(selected).spectra}<WeightHealth rev={selected} revisions={all.map((n) => n.rev)} />{/if}
+
+  <RotationLists lists={rotations} error={rotationError} onimported={loadRotations} />
 
   <section class="panel" aria-labelledby="ed-td-h">
     <header><h2 id="ed-td-h">Trace diff</h2></header>

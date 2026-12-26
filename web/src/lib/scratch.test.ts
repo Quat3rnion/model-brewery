@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildThresholds, discardBlock, editFields, editSummary, formatSteps, markerRows, metricRows, parseScratchList, type LimitForm } from './scratch';
+import { buildThresholds, discardBlock, editFields, editSummary, formatSteps, markerRows, metricRows, parseScratchList, rotationBlock, type LimitForm } from './scratch';
 import type { CheckBundle, ScratchRevision } from './weightspace';
 
 const SHA = 'a'.repeat(64);
@@ -106,4 +106,22 @@ it('reads both sides of a registered marker report', () => {
     { side: 'Positive prompts', parent: 0.9, child: 0.1, prompts: 2, classes: 'refuses 9 → 1' },
     { side: 'Negative prompts', parent: 0, child: 0, prompts: 2, classes: 'refuses 9 → 1' }] });
   expect(markerRows(null)).toBeNull();
+});
+
+describe('rotate_neurons', () => {
+  it('names the parents that the controller refuses', () => {
+    const block = (r: ScratchRevision) => rotationBlock(r);
+    expect(block(revision('copy'))).toBeNull();
+    expect(block(revision('copy', { indexed_hf: { editor: 'e' } }, { kind: 'scratch_indexed_hf' }))).toBeNull();
+    expect(block(revision('copy', {}, { kind: 'scratch_hgn' }))).toContain('HGN');
+    expect(block(revision('compile_program', { compiled_program: {} }))).toContain('compiled program');
+    expect(block(revision('copy', { indexed_hf: {} }, { kind: 'scratch_indexed_hf' }))).toContain('Heretic');
+    expect(block(revision('copy', { indexed_hf: { editor: 'e' } }, { kind: 'scratch_indexed_hf', state: 'publish_requested' }))).toContain('scratch');
+  });
+  it('shows the list and its digests', () => {
+    const r = revision('rotate_neurons', { rotation: { list_id: 'l1', list_sha256: 'c', source_sha256: 'd', name: 'list', layout: 'qwen4_moe_fused', pairs: 3 } });
+    expect(Object.fromEntries(editFields(r).map((f) => [f.label, f.value]))).toMatchObject({
+      'Rotation list': 'list', 'Column pairs': '3', Layout: 'Qwen4 MoE experts', 'List SHA-256': 'c', 'File SHA-256': 'd' });
+    expect(editSummary(r)).toContain('Rotate neurons, 120 tensors changed. Rotation list: list');
+  });
 });

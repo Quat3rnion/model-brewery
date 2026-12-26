@@ -50,7 +50,8 @@ async function requestWithStatus<T>(method: string, path: string, body?: unknown
       signal,
       headers,
       credentials: 'same-origin',
-      body: body === undefined ? undefined : JSON.stringify(body),
+      // A file goes to the controller byte for byte.
+      body: body === undefined ? undefined : body instanceof Blob ? body : JSON.stringify(body),
     });
     text = await response.text();
   } catch (cause) {
@@ -149,6 +150,13 @@ export const api = {
     request<unknown>('GET', `/api/jobs/${encodeURIComponent(id)}/trace${view ? `/${view}` : ''}?${new URLSearchParams(Object.entries(query).map(([k, v]) => [k, String(v)]))}`, undefined, signal),
   interventions: (signal?: AbortSignal) => request<unknown>('GET', '/api/interventions', undefined, signal),
   scratch: (signal?: AbortSignal) => request<unknown>('GET', '/api/scratch', undefined, signal),
+  rotationLists: (signal?: AbortSignal) => request<{ rotation_lists: import('./contract.gen').RotationList[] }>('GET', '/api/rotation-lists', undefined, signal),
+  /** Operator only. The token is sent once and not kept. */
+  importRotationList: (file: File, name: string, source: string, token: string) =>
+    request<import('./contract.gen').RotationList>('POST', `/api/rotation-lists?${new URLSearchParams({ name, ...(source ? { source } : {}) })}`,
+      file, undefined, { Authorization: `Bearer ${token}` }),
+  rotateNeurons: (id: string, body: { sha256: string; rotation_list_id: string; rotation_list_sha256: string }, key: string) =>
+    request<unknown>('POST', `/api/scratch/${encodeURIComponent(id)}/rotate_neurons`, body, undefined, { 'Idempotency-Key': key }),
   // Findings (X10): read only.
   findings: (signal?: AbortSignal, at?: { cursor?: string; limit?: number }) => page('/api/findings', at, signal),
   finding: (id: string, signal?: AbortSignal) => request<unknown>('GET', `/api/findings/${encodeURIComponent(id)}`, undefined, signal),
