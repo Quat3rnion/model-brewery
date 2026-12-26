@@ -157,7 +157,7 @@ pub fn supervise(w: &Worker, id: &str) -> Result<()> {
             } else if job.kind == judge::JOB {
                 publish_answers(w, id, &base, &job, &value)?;
             } else if job.kind == neuron_score::JOB {
-                publish_scores(w, id, &base, &value)?;
+                publish_scores(w, id, &base, &value, job.resources.disk_reserve_bytes)?;
             }
         }
         Ok(value)
@@ -369,7 +369,13 @@ fn publish_answers(w: &Worker, id: &str, base: &Path, job: &Job, value: &Value) 
 
 /// Keep the score tensors of a finished job in the worker and remove the work
 /// directory, which holds the private answer rows.
-fn publish_scores(w: &Worker, id: &str, base: &Path, value: &Value) -> Result<()> {
+fn publish_scores(
+    w: &Worker,
+    id: &str,
+    base: &Path,
+    value: &Value,
+    disk_reserve: Option<u64>,
+) -> Result<()> {
     let outcome: neuron_score::Outcome = serde_json::from_value(value.clone())
         .map_err(|_| anyhow::anyhow!("invalid neuron score result"))?;
     let work = base.join("work");
@@ -384,6 +390,10 @@ fn publish_scores(w: &Worker, id: &str, base: &Path, value: &Value) -> Result<()
     }
     let mut data = Vec::new();
     weight_source::open_regular(&work.join(neuron_score::SCORES))?.read_to_end(&mut data)?;
+    resources::disk_check(
+        &w.cfg.root,
+        w.disk_floor(disk_reserve).saturating_add(data.len() as u64),
+    )?;
     ensure!(
         format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&data)) == outcome.scores_sha256,
         "score file does not match the result"
@@ -876,6 +886,11 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
     }
     *created_work = true;
     if job.kind == neuron_score::JOB {
+        resources::disk_check(
+            &w.cfg.root,
+            w.disk_floor(job.resources.disk_reserve_bytes)
+                .saturating_add(neuron_score::SPACE),
+        )?;
         answer_cache::score_input(
             &w.cfg.root,
             &neuron_score::Options::parse(&job.options)?,
@@ -1054,6 +1069,7 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
                     | ablation_search::hgn::JOB
                     | qwen4_direction::SCREEN
                     | judge::JOB
+                    | neuron_score::JOB
             ))
     {
         let trace_keys = if job.kind == trace::JOB {
@@ -1066,6 +1082,7 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
             [trace::EXECUTABLE, trace::LIB_DIR]
         };
         let keys: &[&str] = match job.kind.as_str() {
+            neuron_score::JOB => &[qwen4_direction::RUNTIME_ENV],
             _ if qwen4_direction => &[
                 qwen4_direction::RUNTIME_ENV,
                 scratch_eval::registered::CACHE,
@@ -1078,7 +1095,6 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
                 "BREWERY_LLAMA_CPP",
                 "BREWERY_CONVERTER_DISK_RESERVE_BYTES",
             ],
-            neuron_score::JOB => &[qwen4_direction::RUNTIME_ENV],
             judge::JOB => &[
                 runtime_eval::HELPER,
                 runtime_eval::HELPER_PIN,

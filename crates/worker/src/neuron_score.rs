@@ -20,6 +20,8 @@ pub const SCORES: &str = "scores.safetensors";
 pub const DIRECTORY: &str = "neuron-scores";
 /// The newest score files that the worker keeps.
 pub const KEPT: usize = 50;
+/// Free space that a run needs for its score tensors, checked before it.
+pub const SPACE: u64 = 64 << 20;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
