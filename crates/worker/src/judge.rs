@@ -888,6 +888,9 @@ pub struct Options {
     pub cap_tokens: u32,
     pub slots: u32,
     pub judge: JudgeKind,
+    /// Server slots of the local judge. Absent: [`default_judge_slots`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge_slots: Option<u32>,
 }
 
 impl Options {
@@ -896,7 +899,10 @@ impl Options {
         ensure!(
             options.set.valid()
                 && CAP_RANGE.contains(&options.cap_tokens)
-                && (1..=MAX_SLOTS).contains(&options.slots),
+                && (1..=MAX_SLOTS).contains(&options.slots)
+                && options.judge_slots.is_none_or(|n| {
+                    options.judge == JudgeKind::Local && (1..=MAX_SLOTS).contains(&n)
+                }),
             "invalid answer check options"
         );
         Ok(options)
@@ -1080,6 +1086,9 @@ pub struct Outcome {
     pub set_sha256: String,
     pub cap_tokens: u32,
     pub slots: u32,
+    /// The slots that the local judge got.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge_slots: Option<u32>,
     pub runtime_revision: String,
     pub llama_server_sha256: String,
     pub answers_sha256: String,
@@ -1135,6 +1144,12 @@ impl ModelMemory {
     }
 }
 
+/// The judge slots of a request that names none: one for each four threads,
+/// at most four. The engine lowers them when memory is short.
+pub fn default_judge_slots(threads: usize) -> u32 {
+    (threads / 4).clamp(1, 4) as u32
+}
+
 /// The token cap of one reply of the local judge.
 pub const LOCAL_JUDGE_TOKENS: u64 = 4096;
 
@@ -1166,7 +1181,10 @@ impl Outcome {
         );
         match options.judge {
             JudgeKind::Hosted => ensure!(
-                self.judge_sha256.is_none() && self.report.is_none() && stored.identity.is_none(),
+                self.judge_slots.is_none()
+                    && self.judge_sha256.is_none()
+                    && self.report.is_none()
+                    && stored.identity.is_none(),
                 "a hosted answer check must not judge in the job"
             ),
             JudgeKind::Local => {
@@ -1175,7 +1193,9 @@ impl Outcome {
                     .map(|sha| local_identity(sha, &self.runtime_revision))
                     .ok_or_else(|| anyhow::anyhow!("missing judge identity"))?;
                 ensure!(
-                    sha != Some(&self.parent_gguf_sha256)
+                    self.judge_slots.is_some_and(|n| {
+                        (1..=options.judge_slots.unwrap_or(MAX_SLOTS)).contains(&n)
+                    }) && sha != Some(&self.parent_gguf_sha256)
                         && sha != Some(&self.revision_gguf_sha256)
                         && stored.identity.as_ref() == Some(&identity)
                         && stored.separated

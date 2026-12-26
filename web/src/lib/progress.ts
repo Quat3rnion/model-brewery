@@ -170,6 +170,10 @@ const PHASES: Record<string, string> = {
   compare_left: 'Comparing, left model',
   compare_right: 'Comparing, right model',
   load_dataset: 'Loading dataset',
+  answers_parent: 'Parent answers',
+  answers_revision: 'Revision answers',
+  judge_answers: 'Judging',
+  judge_corrections: 'Judge corrections',
   baseline_questions: 'Baseline questions',
   evaluate_questions: 'Evaluation questions',
   baseline_scoring: 'Scoring baseline',
@@ -193,6 +197,7 @@ export function phaseLabel(phase: string): string {
  */
 export function unitLabel(d: Pick<ProgressDetail, 'phase' | 'unit'>): string {
   if (d.phase === 'hy4_encode_gate' && d.unit === 'items') return 'rows';
+  if (d.unit === 'items' && /^(answers|judge)_/.test(d.phase)) return 'answers';
   return d.unit === 'items' && d.phase.endsWith('_values') ? 'values' : d.unit;
 }
 

@@ -36,6 +36,7 @@
   let judge = $state<'local' | 'hosted'>('local');
   let cap = $state('2048');
   let slots = $state('1');
+  let judgeSlots = $state('');
   let sendReasoning = $state<Record<string, boolean>>({});
   let calibration = $state<Record<string, string>>({});
   let heading: HTMLElement | undefined = $state();
@@ -72,6 +73,7 @@
     ...(chosen && rows.trim() && !whole(rows, 1, size) ? [`Rows per side are 1 to ${size}.`] : []),
     ...(!whole(cap, 16, 8192) ? ['The token cap is 16 to 8192.'] : []),
     ...(!whole(slots, 1, 8) ? ['Server slots are 1 to 8.'] : []),
+    ...(judge === 'local' && judgeSlots.trim() && !whole(judgeSlots, 1, 8) ? ['Judge slots are 1 to 8.'] : []),
   ]);
 
   async function run(event: MouseEvent) {
@@ -79,6 +81,7 @@
     const body = {
       sha256: rev.sha256, set: chosenSet, judge, ...(chosen?.splits ? { split } : {}),
       ...(rows.trim() ? { rows_per_side: Number(rows) } : {}), cap_tokens: Number(cap), slots: Number(slots),
+      ...(judge === 'local' && judgeSlots.trim() ? { judge_slots: Number(judgeSlots) } : {}),
     };
     const reply = await submission.send(`edits.judge:${rev.id}`, body, (b, key) => api.judgeAnswers(rev.id, b, key), event);
     if (reply) await poll.refresh();
@@ -169,8 +172,15 @@
         <div class="field">
           <label for="{uid}-slots">Server slots</label>
           <input id="{uid}-slots" class="input num" bind:value={slots} inputmode="numeric" autocomplete="off" aria-describedby="{uid}-slots-hint" />
-          <span class="hint" id="{uid}-slots-hint">Only one slot is expected to repeat the same tokens.</span>
+          <span class="hint" id="{uid}-slots-hint">For the answers. Only one slot is expected to repeat the same tokens.</span>
         </div>
+        {#if judge === 'local'}
+          <div class="field">
+            <label for="{uid}-judge-slots">Judge slots</label>
+            <input id="{uid}-judge-slots" class="input num" bind:value={judgeSlots} inputmode="numeric" autocomplete="off" placeholder="Automatic" aria-describedby="{uid}-judge-slots-hint" />
+            <span class="hint" id="{uid}-judge-slots-hint">Empty uses one for each four CPU threads, at most 4, and fewer when memory is short.</span>
+          </div>
+        {/if}
       </div>
       <Submit variant="secondary" {blockers} busy={submission.busy} onclick={run}>Judge answers</Submit>
       {#if submission.error}<p class="note bad small" role="alert">{submission.error}</p>{/if}
@@ -186,7 +196,7 @@
         {#if !r.calibrated && (r.report || r.judge_identity)}<Badge tone="warn" label="Judge not calibrated" />{/if}
       </div>
       <p class="xs muted break">
-        <JobLink id={r.id} label="Job {r.id.slice(0, 8)}" /> · {formatTime(r.created_at_ms)} · {r.judge === 'local' ? 'Local judge' : 'Hosted judge'}{#if r.judge_model}{' '}<span class="mono" title={r.judge_model}>{r.judge_model.startsWith('gguf:') ? shortHash(r.judge_model.slice(5)) : r.judge_model}</span>{/if} · {r.set.rows_per_side} of {r.set.size_per_side} rows per side{r.set.split ? `, ${r.set.split} split` : ''} · cap {r.cap_tokens} tokens · set <span class="mono" title={r.set.sha256}>{shortHash(r.set.sha256)}</span>
+        <JobLink id={r.id} label="Job {r.id.slice(0, 8)}" /> · {formatTime(r.created_at_ms)} · {r.judge === 'local' ? 'Local judge' : 'Hosted judge'}{#if r.judge_model}{' '}<span class="mono" title={r.judge_model}>{r.judge_model.startsWith('gguf:') ? shortHash(r.judge_model.slice(5)) : r.judge_model}</span>{/if} · {r.set.rows_per_side} of {r.set.size_per_side} rows per side{r.set.split ? `, ${r.set.split} split` : ''} · cap {r.cap_tokens} tokens{r.judge_slots ? ` · ${r.judge_slots} judge ${r.judge_slots === 1 ? 'slot' : 'slots'}` : ''} · set <span class="mono" title={r.set.sha256}>{shortHash(r.set.sha256)}</span>
       </p>
       {#if r.revision_sha256 !== rev.sha256}<p class="small err">This run is for another hash.</p>{/if}
       {#if r.error}<p class="note bad small break">{r.error}</p>{/if}

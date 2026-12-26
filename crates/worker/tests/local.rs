@@ -2637,6 +2637,7 @@ fn judged_answers(editor: bool) {
         set_sha256: "a".repeat(64),
         cap_tokens: 64,
         slots: 1,
+        judge_slots: None,
         runtime_revision: "r".into(),
         llama_server_sha256: "b".repeat(64),
         answers_sha256: judge::answers_digest(&rows),

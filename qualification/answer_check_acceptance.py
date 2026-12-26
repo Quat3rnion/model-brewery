@@ -229,10 +229,12 @@ def main():
                 return json.loads(text)
             raise RuntimeError(f"{path}: {error.code} {text}") from None
 
-    def wait(job_id, timeout=3600):
+    def wait(job_id, timeout=3600, on_poll=None):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             job = request(f"/api/jobs/{job_id}")
+            if on_poll:
+                on_poll(job)
             if job["state"] in ("succeeded", "failed", "cancelled"):
                 return job
             time.sleep(1)
@@ -307,9 +309,19 @@ def main():
         seen = len(watch.rows())
         started = time.monotonic()
         job = request(f"{route}/judge_answers", body)
-        done = wait(job["id"])
+        shown = []
+
+        def show(row):
+            if row["progress"] not in shown:
+                shown.append(row["progress"])
+
+        done = wait(job["id"], on_poll=show)
         elapsed = time.monotonic() - started
         require(done["state"] == "succeeded", done)
+        for label in ("Parent answers", "Revision answers", "Judging"):
+            require(any(re.fullmatch(rf"{label} \d+ of \d+", text) for text in shown),
+                    f"the job never showed '{label} N of M': {shown}")
+        report["progress_seen"] = [text for text in shown if " of " in text]
         time.sleep(0.5)
         servers = watch.rows()[seen:]
         require(len(servers) >= 3, f"expected parent, revision and judge servers: {servers}")
@@ -319,6 +331,7 @@ def main():
 
         run = request(f"{route}/answer-runs")[0]
         require(run["state"] == "succeeded" and run["id"] == job["id"], run)
+        report["judge_slots"] = run["judge_slots"]
         stored = json.loads((cache_runs / f"{job['id']}.json").read_bytes())
         rows = {(r["side"], r["role"], r["index"]): r for r in stored["rows"]}
         require(len(rows) == 4 * len(TARGETS))

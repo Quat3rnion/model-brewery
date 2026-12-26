@@ -16,6 +16,7 @@ import socket
 import subprocess
 import sys
 import sysconfig
+import threading
 import time
 from types import ModuleType
 
@@ -290,6 +291,24 @@ PROMPT_TOKENS = 4096
 END_MARKERS = ("<|im_end|>", "<|eot_id|>", "<|endoftext|>", "</s>", "<end_of_turn>", "<|end|>")
 
 
+def counted(job, items, slots):
+    """Run `job` on each item. `counts.json` has the number of finished items
+    for the progress of the engine: a count, never text."""
+    done, lock = 0, threading.Lock()
+
+    def one(item):
+        nonlocal done
+        result = job(item)
+        with lock:
+            done += 1
+            Path("counts.tmp").write_text(json.dumps({"done": done}))
+            os.replace("counts.tmp", "counts.json")
+        return result
+
+    with ThreadPoolExecutor(slots) as pool:
+        return list(pool.map(one, items))
+
+
 def answers(request):
     """Greedy answers with the template's thinking enabled. Keeps the exact token IDs."""
     slots, cap = request["slots"], request["cap"]
@@ -323,15 +342,24 @@ def answers(request):
     with llama_server(request["server"], Path(request["model"]), request["threads"], "--special",
                       "-c", str(slots * (cap + PROMPT_TOKENS)), "--parallel", str(slots),
                       "--threads-http", str(slots + 1)):
-        with ThreadPoolExecutor(slots) as pool:
-            return list(pool.map(answer, request["prompts"]))
+        return counted(answer, request["prompts"], slots)
 
 
 def judge_chat(request):
-    """The local judge: a chat without tools. The engine reads each reply."""
+    """The local judge: a chat without tools. The engine reads each reply.
+
+    Each slot keeps the whole context and reuses the prompt tokens of its last
+    request, which start with the constant rubric."""
+    slots = request.get("slots", 1)
+
+    def reply(messages):
+        return chat(messages, request["max_tokens"], cache_prompt=True) or ""
+
+    # No prompt copies in more RAM: the memory estimate does not count them.
     with llama_server(request["server"], Path(request["model"]), request["threads"],
-                      "-c", "32768", "--parallel", "1", "--threads-http", "1"):
-        return [chat(messages, request["max_tokens"]) or "" for messages in request["requests"]]
+                      "-c", str(32768 * slots), "--parallel", str(slots),
+                      "--threads-http", str(slots + 1), "--cache-ram", "0", "--ctx-checkpoints", "2"):
+        return counted(reply, request["requests"], slots)
 
 
 def evaluate(generate, request):

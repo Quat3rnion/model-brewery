@@ -13,6 +13,8 @@ use std::{
     io::{Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
+    sync::mpsc,
+    time::Duration,
 };
 
 /// The bytes of one helper reply file.
@@ -23,8 +25,49 @@ pub const ANSWERS: &str = "answers.json";
 #[cfg(test)]
 mod tests;
 
-/// One helper run: a model and a request. It returns the reply file.
-type Helper<'a> = dyn FnMut(&Path, Value) -> Result<Value> + 'a;
+/// One helper run: a model, a request, and the progress phase with its number
+/// of items. It returns the reply file.
+type Helper<'a> = dyn FnMut(&Path, Value, &'static str, u64) -> Result<Value> + 'a;
+
+/// The number of finished items that the helper keeps in its work directory.
+/// The sandbox can write that directory, so a link or other content is no count.
+fn read_count(work: &Path) -> Option<u64> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Count {
+        done: u64,
+    }
+    let data = private_bytes(&work.join("counts.json"), 64, "count file").ok()?;
+    serde_json::from_slice::<Count>(&data).ok().map(|c| c.done)
+}
+
+/// Do one helper run and show its count while it runs.
+fn counted<T>(
+    progress: &Progress,
+    phase: &'static str,
+    total: u64,
+    work: &Path,
+    run: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let mut step = progress.start(phase, "items", Some(total));
+    let (stop, stopped) = mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        scope.spawn(move || loop {
+            let ended = stopped.recv_timeout(Duration::from_millis(500))
+                != Err(mpsc::RecvTimeoutError::Timeout);
+            // Each call also renews the time of the snapshot: one answer of a
+            // large judge can take minutes.
+            step.set_completed(read_count(work).unwrap_or(0).min(total));
+            if ended {
+                step.finish();
+                break;
+            }
+        });
+        let result = run();
+        drop(stop);
+        result
+    })
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -61,6 +104,11 @@ fn check(
         let reply = helper(
             model,
             json!({"kind":"answers","slots":options.slots,"cap":options.cap_tokens,"prompts":asked}),
+            match role {
+                judge::Role::Parent => "answers_parent",
+                judge::Role::Child => "answers_revision",
+            },
+            asked.len() as u64,
         )?;
         let generations: Vec<Generation> =
             serde_json::from_value(reply).map_err(|_| anyhow::anyhow!("invalid answer receipt"))?;
@@ -89,11 +137,17 @@ fn check(
     let identity = match &models.judge {
         None => None,
         Some((model, identity)) => {
+            let mut phase = "judge_answers";
             judge::judge_rows(&mut rows, true, |chats| {
                 let reply = helper(
                     model,
-                    json!({"kind":"chat","max_tokens":judge::LOCAL_JUDGE_TOKENS,"requests":chats}),
+                    json!({"kind":"chat","max_tokens":judge::LOCAL_JUDGE_TOKENS,
+                        "slots":options.judge_slots.unwrap_or(1),"requests":chats}),
+                    phase,
+                    chats.len() as u64,
                 )?;
+                // Each later round has only the rows with an unusable reply.
+                phase = "judge_corrections";
                 // A thinking judge can leave its reasoning in the reply.
                 let replies: Vec<String> = serde_json::from_value(reply)
                     .map_err(|_| anyhow::anyhow!("invalid judge receipt"))?;
@@ -150,11 +204,13 @@ pub(crate) fn available_memory() -> Result<u64> {
 }
 
 /// Lower the slots until both tested models fit, and refuse when one slot of
-/// a model does not fit. Only one model is loaded at a time.
+/// a model does not fit. Only one model is loaded at a time. The judge gets its
+/// own slots: it does not have to repeat tokens.
 fn fit_memory(
     options: &judge::Options,
     tested: [&Path; 2],
     judge: Option<&Path>,
+    threads: usize,
     limit: u64,
 ) -> Result<judge::Options> {
     let memory = |path: &Path| -> Result<judge::ModelMemory> {
@@ -169,7 +225,10 @@ fn fit_memory(
         options.slots = memory(path)?.slots(options.slots, context, limit)?;
     }
     if let Some(path) = judge {
-        memory(path)?.slots(1, judge::JUDGE_CONTEXT, limit)?;
+        let wanted = options
+            .judge_slots
+            .unwrap_or_else(|| judge::default_judge_slots(threads));
+        options.judge_slots = Some(memory(path)?.slots(wanted, judge::JUDGE_CONTEXT, limit)?);
     }
     Ok(options)
 }
@@ -232,10 +291,12 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
             "the judge must not be a model under test"
         );
     }
+    let threads = child_threads(None)?;
     let options = fit_memory(
         &options,
         [&job.inputs[0].path, &job.inputs[1].path],
         judge_model.as_ref().map(|(path, _, _)| path.as_path()),
+        threads,
         available_memory()?,
     )?;
     let scratch = tempfile::Builder::new()
@@ -243,12 +304,11 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         .tempdir_in(cwd)?;
     let runtime_dir = scratch.path().join("runtime");
     fs::create_dir(&runtime_dir)?;
-    let threads = child_threads(None)?;
     let runtime = Runtime::prepare("gguf", &runtime_dir)?;
     let server = runtime.server().context("missing llama-server")?;
     let revision = brewery_worker::gguf_quality::REVISION;
     let mut run = 0;
-    let mut helper = |model: &Path, mut request: Value| -> Result<Value> {
+    let mut helper = |model: &Path, mut request: Value, phase, total| -> Result<Value> {
         run += 1;
         let work = scratch.path().join(format!("run-{run}"));
         fs::create_dir(&work)?;
@@ -261,9 +321,9 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         // `runtime_dir`, and the one model.
         let mut command = runtime.command(&work, &[runtime_dir.clone(), model.to_owned()])?;
         child_budget(&mut command, threads);
-        let phase = progress.start("cpu_inference", "items", None);
-        runtime.capture(&mut command, &work)?;
-        drop(phase);
+        counted(progress, phase, total, &work, || {
+            runtime.capture(&mut command, &work)
+        })?;
         let data = private_bytes(&work.join("result.json"), RESULT_LIMIT, "inference reply")?;
         fs::remove_dir_all(&work)?;
         serde_json::from_slice(&data).map_err(|_| anyhow::anyhow!("invalid inference receipt"))
@@ -296,6 +356,7 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         set_sha256: options.set.sha256.clone(),
         cap_tokens: options.cap_tokens,
         slots: options.slots,
+        judge_slots: options.judge_slots,
         runtime_revision: revision.into(),
         llama_server_sha256: server.1.to_owned(),
         answers_sha256: judge::answers_digest(&stored.rows),

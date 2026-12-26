@@ -426,6 +426,7 @@ fn an_indexed_revision_is_judged_on_its_private_gguf_against_its_parent() {
         set_sha256: "b".repeat(64),
         cap_tokens: 2048,
         slots: 1,
+        judge_slots: Some(1),
         runtime_revision: "revision".into(),
         llama_server_sha256: "c".repeat(64),
         answers_sha256: "e".repeat(64),

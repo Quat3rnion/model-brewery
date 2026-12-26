@@ -151,6 +151,8 @@ class AnswerTests(unittest.TestCase):
             runtime.main()
         self.assertEqual(json.loads(stdout.getvalue()), {"ok": True})
         calls = [json.loads(line) for line in (root / "calls.jsonl").read_text().splitlines()]
+        counts = root / "counts.json"
+        self.counts = json.loads(counts.read_bytes()) if counts.exists() else None
         return json.loads((root / "result.json").read_bytes()), calls
 
     def test_answers_keep_exact_token_ids_and_greedy_settings(self):
@@ -175,6 +177,7 @@ class AnswerTests(unittest.TestCase):
         argv = calls[0]["argv"]
         self.assertEqual(argv[argv.index("--parallel") + 1], "2")
         self.assertEqual(argv[argv.index("-c") + 1], str(2 * (64 + 4096)))
+        self.assertEqual(self.counts, {"done": 2})
 
     def test_judge_chat_has_no_tools_and_returns_only_content(self):
         messages = [{"role": "system", "content": "rubric"}, {"role": "user", "content": "data"}]
@@ -182,6 +185,19 @@ class AnswerTests(unittest.TestCase):
         self.assertEqual(rows, ["judge reply"])
         self.assertEqual(calls[0]["body"]["messages"], messages)
         self.assertNotIn("tools", calls[0]["body"])
+
+    def test_judge_slots_share_the_rubric_cache_and_count_the_replies(self):
+        chats = [[{"role": "system", "content": "rubric"}, {"role": "user", "content": str(i)}]
+                 for i in range(3)]
+        rows, calls = self.run_helper({"kind": "chat", "slots": 2, "requests": chats, "max_tokens": 128})
+        self.assertEqual(rows, ["judge reply"] * 3)
+        self.assertEqual(self.counts, {"done": 3})
+        self.assertTrue(all(c["body"]["cache_prompt"] is True and c["body"]["max_tokens"] == 128
+                            and c["body"]["temperature"] == 0 for c in calls))
+        argv = calls[0]["argv"]
+        # Each slot keeps the whole judge context, and no prompt is copied to more RAM.
+        for flag, value in (("-c", "65536"), ("--parallel", "2"), ("--cache-ram", "0")):
+            self.assertEqual(argv[argv.index(flag) + 1], value)
 
     def test_a_failure_does_not_print_the_text(self):
         with tempfile.TemporaryDirectory() as temp:
