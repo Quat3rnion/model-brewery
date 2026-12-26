@@ -20,9 +20,12 @@ pub(crate) struct Python {
 
 impl Python {
     pub(crate) fn verified() -> Result<Self> {
-        let runtime = PathBuf::from(
+        Self::verified_at(PathBuf::from(
             env::var_os(qwen::RUNTIME_ENV).context("Qwen4 direction runtime is not configured")?,
-        );
+        ))
+    }
+
+    fn verified_at(runtime: PathBuf) -> Result<Self> {
         ensure!(runtime.is_absolute(), "Qwen4 runtime must be absolute");
         let (lock, stamp) = file_digest(&runtime.join("uv.lock"), "uv.lock".into())?;
         ensure!(
@@ -200,4 +203,61 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         screen.verify(&result, id)?;
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn a_runtime_that_differs_from_its_pin_does_not_start() {
+        let refusal = |path: PathBuf| Python::verified_at(path).err().unwrap().to_string();
+        assert!(refusal("runtime".into()).contains("must be absolute"));
+        let dir = tempfile::tempdir().unwrap();
+        assert!(Python::verified_at(dir.path().into()).is_err());
+        fs::write(dir.path().join("uv.lock"), "another lock").unwrap();
+        assert!(refusal(dir.path().into()).contains("lock SHA-256 mismatch"));
+    }
+
+    #[test]
+    fn the_runtime_has_no_network_gpu_or_caller_environment_and_notices_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("python");
+        fs::write(&file, "one").unwrap();
+        let (_, stamp) = file_digest(&file, "python".into()).unwrap();
+        let runtime = Python {
+            python: file.clone(),
+            files: vec![(file.clone(), stamp)],
+            python_sha256: String::new(),
+        };
+        let command = runtime
+            .command(dir.path(), Path::new("/work/script.py"))
+            .unwrap();
+        assert_eq!(command.get_program(), "/usr/bin/unshare");
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args[..2], ["-Urn", "--"]);
+        assert_eq!(args[2], file.as_os_str());
+        assert_eq!(args[3..], ["-I", "-B", "/work/script.py"]);
+        let value = |name: &str| {
+            command
+                .get_envs()
+                .find(|(key, _)| *key == OsStr::new(name))
+                .and_then(|(_, value)| value)
+        };
+        for name in ["HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"] {
+            assert_eq!(value(name), Some(OsStr::new("1")));
+        }
+        for name in [
+            "CUDA_VISIBLE_DEVICES",
+            "HIP_VISIBLE_DEVICES",
+            "ROCR_VISIBLE_DEVICES",
+        ] {
+            assert_eq!(value(name), Some(OsStr::new("")));
+        }
+        assert_eq!(value("HOME"), Some(dir.path().as_os_str()));
+        runtime.check().unwrap();
+        fs::write(&file, "another program").unwrap();
+        assert!(runtime.check().is_err());
+    }
 }

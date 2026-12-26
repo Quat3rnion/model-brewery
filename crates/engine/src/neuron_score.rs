@@ -138,3 +138,56 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     outcome.verify(&options)?;
     Ok(serde_json::to_value(outcome)?)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brewery_worker::neuron_score::{Overrides, Preset, Settings};
+
+    fn job(pin: &str, kinds: &[&str]) -> Job {
+        let settings = Settings::resolve(Preset::Auto, &Overrides::default()).unwrap();
+        let inputs: Vec<Value> = kinds
+            .iter()
+            .map(|kind| json!({"path":"/model","host":"local","kind":kind,"sha256":pin}))
+            .collect();
+        serde_json::from_value(json!({
+            "kind": score::JOB, "inputs": inputs, "options": {
+                "model_sha256": "a".repeat(64), "answer_run_id": "run",
+                "answers_sha256": "b".repeat(64), "settings": settings,
+            },
+        }))
+        .unwrap()
+    }
+
+    fn refusal(job: &Job, cwd: &Path) -> String {
+        let progress = Progress::new(cwd, job.inputs.iter().map(|i| &i.path));
+        run(job, cwd, &progress).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn a_job_with_another_model_layout_or_rows_stops_before_the_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let pin = "a".repeat(64);
+        let other = refusal(&job(&"c".repeat(64), &["hf"]), dir.path());
+        assert!(other.contains("pin mismatch"), "{other}");
+        for kinds in [&["safetensors"][..], &["gguf"], &["hf", "assets"]] {
+            let text = refusal(&job(&pin, kinds), dir.path());
+            assert!(text.contains("SafeTensors with its assets"), "{text}");
+        }
+        fs::write(dir.path().join(score::INPUT), "not rows").unwrap();
+        let text = refusal(&job(&pin, &["hf"]), dir.path());
+        assert_eq!(text, "invalid answer rows");
+    }
+
+    #[test]
+    fn private_rows_are_read_bounded_and_never_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("rows");
+        fs::write(&file, "12345").unwrap();
+        assert_eq!(bounded(&file, 5).unwrap(), b"12345");
+        assert!(bounded(&file, 4).is_err());
+        let link = dir.path().join("link");
+        symlink(&file, &link).unwrap();
+        assert!(bounded(&link, 5).is_err());
+    }
+}
