@@ -189,7 +189,7 @@ def load_teacher_tokenizer(source, model_config, output):
 def plan_teacher_devices(model, gpu_capacity):
     from transformers.integrations.accelerate import _get_device_map
 
-    # In Transformers 5.22.1, sequential planning respects each supplied cap.
+    # In Transformers 5.25.0, sequential planning respects each supplied cap.
     # Unlike "auto", it does not clip larger devices to a balanced share.
     caps = {i: capacity for i, capacity in gpu_capacity.items() if capacity > 0}
     plan = _get_device_map(model, "sequential", {**caps, "cpu": 0}, hf_quantizer=None)
