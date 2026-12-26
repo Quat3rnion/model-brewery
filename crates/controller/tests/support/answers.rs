@@ -135,6 +135,7 @@ if [ "$1" = protocol ]; then printf '{{"protocol":%s}}\n' "$(cat {root}/protocol
         set_sha256: "b".repeat(64),
         cap_tokens: 2048,
         slots: 1,
+        judge_slots: (!hosted).then_some(1),
         runtime_revision: "revision".into(),
         llama_server_sha256: "c".repeat(64),
         answers_sha256: "e".repeat(64),
@@ -318,6 +319,7 @@ fn a_local_judge_reports_counts_and_keeps_no_text() {
         ("sha256", json!("0".repeat(64)), 409),
         ("cap_tokens", json!(8), 400),
         ("slots", json!(9), 400),
+        ("judge_slots", json!(9), 400),
     ] {
         let mut bad = body.clone();
         bad[field] = value;
@@ -342,6 +344,7 @@ fn a_local_judge_reports_counts_and_keeps_no_text() {
     assert!(!sent.to_string().contains(&"d".repeat(64)));
     let run = newest(&t, &ready);
     assert_eq!(run["state"], "succeeded", "{run}");
+    assert_eq!(run["judge_slots"], 1, "the slots that the judge got");
     assert_eq!(run["calibrated"], false);
     assert_eq!(run["report"]["sides"]["targets"]["child"]["counts"]["D"], 1);
     let record = ok(

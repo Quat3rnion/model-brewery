@@ -39,6 +39,9 @@ pub(crate) struct Run {
     pub(crate) set: judge::SetRef,
     pub(crate) cap_tokens: u32,
     pub(crate) slots: u32,
+    /// Local judge only: the request, then the slots that the judge got.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) judge_slots: Option<u32>,
     pub(crate) judge: judge::JudgeKind,
     pub(crate) state: RunState,
     pub(crate) created_at_ms: u64,
@@ -94,6 +97,8 @@ pub(crate) struct Submit {
     cap_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     slots: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    judge_slots: Option<u32>,
 }
 
 /// The private GGUF of the parent: its own, or that of a byte-identical copy.
@@ -138,6 +143,7 @@ fn options(run: &Run) -> Value {
         cap_tokens: run.cap_tokens,
         slots: run.slots,
         judge: run.judge,
+        judge_slots: run.judge_slots,
     })
 }
 
@@ -383,6 +389,7 @@ pub(super) async fn submit(
         cap_tokens: request.cap_tokens.unwrap_or(judge::DEFAULT_CAP),
         slots: request.slots.unwrap_or(1),
         judge: request.judge,
+        judge_slots: request.judge_slots,
         state: RunState::Generating,
         created_at_ms: now(),
         parent_gguf_sha256: None,
@@ -400,7 +407,11 @@ pub(super) async fn submit(
     };
     let options = options(&run);
     judge::Options::parse(&options)
-        .map_err(|_| ApiError::bad("cap_tokens is 16 to 8192 and slots is 1 to 8"))?;
+        .map_err(|_| {
+            ApiError::bad(
+                "cap_tokens is 16 to 8192, slots is 1 to 8, and judge_slots is 1 to 8 for a local judge only",
+            )
+        })?;
     // The child stays last: its ID names the revision of the job.
     let pins = BTreeMap::from([
         (parent.0.path.clone(), parent.1.clone()),
@@ -457,6 +468,9 @@ pub(super) fn finish(
         || outcome.set_sha256 != run.set.sha256
         || outcome.cap_tokens != run.cap_tokens
         || !(1..=run.slots).contains(&outcome.slots)
+        || outcome
+            .judge_slots
+            .is_some_and(|n| run.judge_slots.is_some_and(|wanted| n > wanted))
         || outcome.rows != 4 * n
         || outcome.judge_rows > outcome.rows
         || !brewery_worker::is_digest(&outcome.answers_sha256)
@@ -468,6 +482,7 @@ pub(super) fn finish(
     run.answers_sha256 = Some(outcome.answers_sha256.clone());
     // Fewer than requested when memory was short.
     run.slots = outcome.slots;
+    run.judge_slots = outcome.judge_slots;
     run.judged_answers = Some(outcome.judge_rows);
     let mut safe = json!({"scratch_id":run.scratch_id, "answer_run_id":run.id});
     match run.judge {
@@ -477,6 +492,12 @@ pub(super) fn finish(
                 .filter(|s| brewery_worker::is_digest(s))
                 .ok_or("answer check result names no judge")?;
             let identity = judge::local_identity(&sha, &outcome.runtime_revision);
+            if !outcome
+                .judge_slots
+                .is_some_and(|n| (1..=judge::MAX_SLOTS).contains(&n))
+            {
+                return Err("answer check result names no judge slots".into());
+            }
             let mut report = outcome.report.ok_or("answer check result has no report")?;
             report.verify(&identity, &run.set.reported())?;
             if !report.separated {

@@ -3893,7 +3893,9 @@ The rubric, the reasoning split, and the loop detector come from Rogue
   `llama-server`, their pins, `BREWERY_OFFLINE_SYSTEM_LIBRARIES`,
   `BREWERY_OFFLINE_PYTHON_STDLIB`, and
   `BREWERY_REGISTERED_EVALUATION_CACHE`. The helper changed in this release:
-  install the new file and set its new SHA-256.
+  install the new file and set its new SHA-256. Install the new helper,
+  controller, worker and engine together, also on a remote editor: an old part
+  cannot report the judge slots.
 - For a local judge, a second instruction GGUF. Set `BREWERY_JUDGE_GGUF` and
   `BREWERY_JUDGE_GGUF_SHA256`, or select the **judge gguf** tool in the worker
   settings. The judge cannot be a model under test.
@@ -3903,7 +3905,8 @@ The rubric, the reasoning split, and the loop detector come from Rogue
 In **Edits**, open a revision and select **Judge answers**. With REST or MCP,
 call `POST /api/scratch/{id}/judge_answers` (`judge_answers`) with `sha256`,
 `set`, `judge` (`local` or `hosted`), and optionally `cap_tokens` (16 to 8192,
-default 2048) and `slots` (1 to 8, default 1). The job kind is
+default 2048) and `slots` (1 to 8, default 1). A local judge also takes
+`judge_slots` (1 to 8). The job kind is
 `scratch_answer_check`. Its ID is also the run ID. Cancel it as each job, or
 with `POST /api/answer-runs/{id}/cancel`.
 
@@ -3917,13 +3920,51 @@ loop is a runaway. A prompt of more than 4096 tokens fails the job.
 Only one slot is expected to repeat the same tokens. More slots are faster,
 but batched decoding is not guaranteed to be bit-identical.
 
+#### Progress
+
+While the job runs, `progress` and `progress_detail` of the job (web, REST and
+MCP) show the phase and the finished answers, for example `Parent answers 12
+of 32`, `Revision answers 5 of 32` and `Judging 20 of 52`. `Judge corrections
+1 of 3` is a round for the answers that got an unusable reply. The helper
+writes only a count to `counts.json` in its work directory, and the engine
+reads it. No text leaves the sandbox. The count stays at 0 while a model
+loads.
+
+#### Judge speed
+
+Most of the time of a local check can be the judge. Its settings:
+
+- `judge_slots`: the answers that the judge reads at the same time. The
+  default is one for each four CPU threads of the worker, at most 4, and fewer
+  when memory is short. The run shows the number. The web field is **Judge
+  slots**. It does not change `slots` of the tested models.
+- Each slot keeps the prompt tokens of its last request. The rubric is at the
+  start of each request, so the judge does not process it again. This is
+  always on. The host-memory prompt cache of `llama-server` is off, and each
+  slot keeps at most two context checkpoints.
+
+These settings change no request: the rubric, the messages, the context of
+32768 tokens for each slot, the reply limit and the sampling stay the same.
+They are not part of the judge identity, so a calibration stays valid. They can
+change the order of floating-point sums, as the number of CPU threads does, and
+so a reply at an exact tie. A test with a 0.5 B model gave the same 12 replies
+with 1, 3 and 4 slots, with and without the cache. For replies that must
+repeat, set `judge_slots` to 1.
+
+In that test (12 CPU threads, BF16, 12 requests of 512 reply tokens), one slot
+without the cache took 127 s and 4 slots with the cache took 39 s. The cache
+removed 76 % of the prompt tokens. A large judge is limited by memory
+bandwidth, so expect a smaller gain.
+
 Before a model loads, the engine estimates its memory: the GGUF file (mapped
 pages count), 10 % of the file and 1 GiB for buffers, and an F16 key-value
-cache for `slots` contexts of 4096 tokens plus `cap_tokens`. The cache size
+cache for `slots` contexts of 4096 tokens plus `cap_tokens`. For the judge it
+is `judge_slots` contexts of 32768 tokens. The cache size
 comes from the GGUF metadata. The limit is `MemAvailable` less the larger of
 2 GiB and the free RAM to keep of the worker (`min_free_ram_bytes`). The
 engine uses fewer slots when more do not fit, and the run shows the number.
-The job fails when one slot, or the judge with 32768 tokens, does not fit.
+The judge also gets fewer slots when more do not fit. The job fails when one
+slot of a tested model or of the judge does not fit.
 This is an estimate. CPU repacking of a quantized model can need more, and a
 cgroup limit of the service is not read.
 

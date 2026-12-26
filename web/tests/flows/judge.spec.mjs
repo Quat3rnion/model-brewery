@@ -34,10 +34,11 @@ test('the operator queues a judged check of a converted revision', async ({ page
   await controller.open(page, `edits?rev=${uuid(1)}`);
   await panel(page).locator('summary', { hasText: 'Judge answers' }).click();
   await panel(page).getByLabel('Evaluation set').selectOption('garden');
+  await panel(page).getByLabel('Judge slots').fill('2');
   await panel(page).getByRole('button', { name: 'Judge answers' }).click();
   await expect.poll(() => controller.requests('POST', `/api/scratch/${uuid(1)}/judge_answers`).length).toBe(1);
   expect(controller.requests('POST', `/api/scratch/${uuid(1)}/judge_answers`)[0].body)
-    .toEqual({ sha256: SHA, set: 'garden', judge: 'local', cap_tokens: 2048, slots: 1 });
+    .toEqual({ sha256: SHA, set: 'garden', judge: 'local', cap_tokens: 2048, slots: 1, judge_slots: 2 });
 });
 
 test('a hosted run leaves only after one confirmed approval, then shows counts', async ({ page, controller }) => {

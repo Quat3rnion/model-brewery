@@ -149,6 +149,13 @@ describe('phase-specific counters (t_4f3f0376)', () => {
     expect(detailLines(inv, NOW).extra).toEqual(['Last listed: model-00003-of-00131.safetensors']);
     expect(detailLines(readDetail(detail({ files_completed: 1, files_total: 1, current_file: null }))!, NOW).extra).toContain('1 of 1 file complete');
   });
+  it('judged answer checks name the phase and count answers', () => {
+    const at = (phase: string) => detailLines(readDetail(detail({ phase, unit: 'items', completed: 12, total: 32, current_file: null, files_total: null, files_completed: null, input_index: null }))!, NOW).main;
+    expect(at('answers_parent')).toBe('Parent answers: 12 of 32 answers (37%)');
+    expect(at('answers_revision')).toBe('Revision answers: 12 of 32 answers (37%)');
+    expect(at('judge_answers')).toBe('Judging: 12 of 32 answers (37%)');
+    expect(at('judge_corrections')).toBe('Judge corrections: 12 of 32 answers (37%)');
+  });
   it('unknown phases keep their words', () => {
     expect(phaseLabel('some_new_phase')).toBe('Some new phase');
     expect(phaseLabel('hash_input')).toBe('Hashing input');

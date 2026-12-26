@@ -69,6 +69,10 @@ pub fn engine(base: &Path, since: u64) -> Option<ProgressDetail> {
             | "plan"
             | "convert"
             | "verify"
+            | "answers_parent"
+            | "answers_revision"
+            | "judge_answers"
+            | "judge_corrections"
             | "generate"
             | "baseline_questions"
             | "evaluate_questions"
@@ -217,11 +221,22 @@ pub fn apply(reply: &mut Reply, detail: ProgressDetail) {
         "hy4_encode_gate" => "Encoding Hy4 gate",
         "hy4_copy_spans" => "Writing Hy4 artifact",
         "hy4_verify_readback" => "Verifying Hy4 readback and checksums",
+        "answers_parent" => "Parent answers",
+        "answers_revision" => "Revision answers",
+        "judge_answers" => "Judging",
+        "judge_corrections" => "Judge corrections",
         _ => {
             reply.progress_detail = Some(detail);
             return;
         }
     };
+    if let Some(n) = detail.total
+        && (detail.phase.starts_with("answers_") || detail.phase.starts_with("judge_"))
+    {
+        reply.progress = format!("{label} {} of {n}", detail.completed);
+        reply.progress_detail = Some(detail);
+        return;
+    }
     let units = match detail.unit {
         ProgressUnit::Bytes => "bytes",
         ProgressUnit::Files => "files",
@@ -236,4 +251,32 @@ pub fn apply(reply: &mut Reply, detail: ProgressDetail) {
         None => format!("{label}: {} {units}", detail.completed),
     };
     reply.progress_detail = Some(detail);
+}
+
+#[cfg(test)]
+mod answer_tests {
+    use super::*;
+
+    #[test]
+    fn answer_check_counts_reach_the_job() {
+        let base = tempfile::tempdir().unwrap();
+        fs::create_dir(base.path().join("work")).unwrap();
+        for (phase, label) in [
+            ("answers_parent", "Parent answers"),
+            ("answers_revision", "Revision answers"),
+            ("judge_answers", "Judging"),
+            ("judge_corrections", "Judge corrections"),
+        ] {
+            fs::write(
+                base.path().join("work/progress.json"),
+                serde_json::json!({"phase":phase,"unit":"items","completed":12,"total":32,
+                    "updated_at_ms":now_ms()})
+                .to_string(),
+            )
+            .unwrap();
+            let mut reply = Reply::new("running", "");
+            apply(&mut reply, engine(base.path(), 0).expect(phase));
+            assert_eq!(reply.progress, format!("{label} 12 of 32"));
+        }
+    }
 }

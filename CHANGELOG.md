@@ -17,6 +17,7 @@ This file records the notable changes to Model Brewery. The format follows [Keep
 
 - The worker protocol is 6. Neuron scores require protocol 6. Update workers and remote editors: the controller refuses a rotation on a worker older than 4 and a judged check on a worker older than 5.
 - The offline runtime helper changed. Install it again and set its new SHA-256.
+- A judged answer check shows its phase and the finished answers. The local judge takes `judge_slots` (default from the CPU threads and memory) and keeps the rubric in the prompt cache of each slot. The judge identity does not change. See OPERATOR.md, "Judge speed".
 - `tools/registered_evaluation.py` builds partitions of 1 to 512 prompts per side, as the controller accepts them.
 
 ### Fixed

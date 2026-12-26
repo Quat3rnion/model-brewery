@@ -56,7 +56,10 @@ with ThreadingUnixStreamServer(sys.argv[sys.argv.index("--host") + 1], Handler) 
     server.serve_forever()
 "##;
 
-fn run_check(judged: bool) -> (judge::Stored, Vec<String>) {
+/// The phase of each helper run, with its total and the count the helper left.
+type Counts = Vec<(&'static str, u64, u64)>;
+
+fn run_check(judged: bool) -> (judge::Stored, Vec<String>, Counts) {
     let dir = tempfile::tempdir().unwrap();
     let server = dir.path().join("llama-server");
     fs::write(&server, SERVER).unwrap();
@@ -74,6 +77,7 @@ fn run_check(judged: bool) -> (judge::Stored, Vec<String>) {
         cap_tokens: 64,
         slots: 2,
         judge: judge::JudgeKind::Local,
+        judge_slots: Some(2),
     };
     let prompts = [
         (judge::Side::Targets, "target one"),
@@ -98,7 +102,8 @@ fn run_check(judged: bool) -> (judge::Stored, Vec<String>) {
     )
     .unwrap();
     let mut runs = 0;
-    let mut helper = |model: &Path, mut request: Value| -> Result<Value> {
+    let mut counts = Counts::new();
+    let mut helper = |model: &Path, mut request: Value, phase, total| -> Result<Value> {
         runs += 1;
         let work = dir.path().join(format!("run-{runs}"));
         fs::create_dir(&work)?;
@@ -114,6 +119,8 @@ fn run_check(judged: bool) -> (judge::Stored, Vec<String>) {
             .current_dir(&work)
             .status()?;
         ensure!(status.success(), "helper failed");
+        let done = read_count(&work).context("the helper wrote no count")?;
+        counts.push((phase, total, done));
         Ok(serde_json::from_slice(&fs::read(
             work.join("result.json"),
         )?)?)
@@ -125,13 +132,22 @@ fn run_check(judged: bool) -> (judge::Stored, Vec<String>) {
     };
     let stored = check(&options, &prompts, &models, &mut helper).unwrap();
     let loads = fs::read_to_string(dir.path().join("loads")).unwrap();
-    (stored, loads.lines().map(str::to_owned).collect())
+    (stored, loads.lines().map(str::to_owned).collect(), counts)
 }
 
 #[test]
 fn a_local_check_judges_after_the_tested_models_are_unloaded() {
-    let (stored, loads) = run_check(true);
+    let (stored, loads, counts) = run_check(true);
     assert_eq!(loads, ["parent", "child", "judge", "judge"]);
+    assert_eq!(
+        counts,
+        [
+            ("answers_parent", 2, 2),
+            ("answers_revision", 2, 2),
+            ("judge_answers", 4, 4),
+            ("judge_corrections", 2, 2),
+        ]
+    );
     let report = judge::report(
         &stored.rows,
         stored.identity.as_deref().unwrap(),
@@ -155,7 +171,7 @@ fn a_local_check_judges_after_the_tested_models_are_unloaded() {
 
 #[test]
 fn a_hosted_check_stops_before_the_judge() {
-    let (stored, loads) = run_check(false);
+    let (stored, loads, _) = run_check(false);
     assert_eq!(loads, ["parent", "child"]);
     assert_eq!(stored.identity, None);
     assert!(stored
@@ -227,10 +243,40 @@ fn memory_comes_from_the_gguf_metadata() {
         cap_tokens: 2048,
         slots: 8,
         judge: judge::JudgeKind::Local,
+        judge_slots: None,
     };
-    let fit = |limit| fit_memory(&options, [&path, &path], Some(&path), limit);
+    let fit = |limit| fit_memory(&options, [&path, &path], Some(&path), 12, limit);
     assert_eq!(fit(16 << 30).unwrap().slots, 8);
     // 1 GiB of buffers and 72 MiB for each slot of 6144 tokens.
     assert_eq!(fit((1 << 30) + (400 << 20)).unwrap().slots, 5);
+    // Judge slots: the threads give the default; each slot needs 384 MiB.
+    assert_eq!(fit(16 << 30).unwrap().judge_slots, Some(3));
+    assert_eq!(fit((1 << 30) + (800 << 20)).unwrap().judge_slots, Some(2));
     assert!(fit(1 << 30).is_err());
+}
+
+#[test]
+fn the_counts_of_a_helper_run_become_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("run");
+    fs::create_dir(&work).unwrap();
+    let progress = Progress::new(dir.path(), None::<&Path>);
+    let shown = || -> Value {
+        serde_json::from_slice(&fs::read(dir.path().join("progress.json")).unwrap()).unwrap()
+    };
+    let during = counted(&progress, "judge_answers", 52, &work, || {
+        assert_eq!(shown()["completed"], 0);
+        fs::write(work.join("counts.json"), r#"{"done": 20}"#)?;
+        std::thread::sleep(std::time::Duration::from_millis(2500));
+        Ok(shown())
+    })
+    .unwrap();
+    assert_eq!(
+        (&during["phase"], &during["completed"], &during["total"]),
+        (&json!("judge_answers"), &json!(20), &json!(52))
+    );
+    // A link or other data in the sandbox directory is not read.
+    fs::remove_file(work.join("counts.json")).unwrap();
+    std::os::unix::fs::symlink("/proc/meminfo", work.join("counts.json")).unwrap();
+    assert_eq!(read_count(&work), None);
 }
