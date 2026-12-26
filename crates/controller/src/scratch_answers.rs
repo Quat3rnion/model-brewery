@@ -419,7 +419,7 @@ pub(super) fn finish(
         || pin(1) != Some(&outcome.revision_gguf_sha256)
         || outcome.set_sha256 != run.set.sha256
         || outcome.cap_tokens != run.cap_tokens
-        || outcome.slots != run.slots
+        || !(1..=run.slots).contains(&outcome.slots)
         || outcome.rows != 4 * n
         || outcome.judge_rows > outcome.rows
         || !brewery_worker::is_digest(&outcome.answers_sha256)
@@ -429,6 +429,8 @@ pub(super) fn finish(
     run.parent_gguf_sha256 = Some(outcome.parent_gguf_sha256.clone());
     run.revision_gguf_sha256 = Some(outcome.revision_gguf_sha256.clone());
     run.answers_sha256 = Some(outcome.answers_sha256.clone());
+    // Fewer than requested when memory was short.
+    run.slots = outcome.slots;
     run.judged_answers = Some(outcome.judge_rows);
     let mut safe = json!({"scratch_id":run.scratch_id, "answer_run_id":run.id});
     match run.judge {

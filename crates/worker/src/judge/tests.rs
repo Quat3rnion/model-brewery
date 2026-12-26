@@ -353,3 +353,19 @@ fn an_empty_reply_does_not_make_an_empty_assistant_turn() {
         );
     }
 }
+
+#[test]
+fn slots_shrink_to_the_memory_limit_and_one_must_fit() {
+    const GIB: u64 = 1 << 30;
+    // 38 GiB of weights, 196 KiB of key-value cache for each token.
+    let shape = ModelMemory {
+        file_bytes: 38 * GIB,
+        kv_bytes_per_token: 196 << 10,
+    };
+    let ctx = 2048 + 4096;
+    assert_eq!(shape.slots(8, ctx, 100 * GIB).unwrap(), 8);
+    // Weights, margin and one slot need about 44 GiB.
+    assert_eq!(shape.slots(8, ctx, 48 * GIB).unwrap(), 4);
+    let error = shape.slots(1, ctx, 42 * GIB).unwrap_err().to_string();
+    assert!(error.contains("GiB"), "{error}");
+}

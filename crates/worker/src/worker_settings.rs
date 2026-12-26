@@ -340,6 +340,10 @@ pub const NOT_EDITABLE: &[(&str, &str)] = &[
         "BREWERY_ANSWER_CACHE_DAYS",
         "set by the worker from answer_cache_days",
     ),
+    (
+        "BREWERY_ANSWER_RAM_RESERVE_BYTES",
+        "set by the worker from min_free_ram_bytes",
+    ),
     ("BREWERY_BASELINE_CONFIG", "set by the worker for one job"),
     ("BREWERY_BENCHMARK_CONFIG", "set by the worker for one job"),
     (

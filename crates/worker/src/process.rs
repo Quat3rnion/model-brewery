@@ -1230,6 +1230,16 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
             }
         }
     }
+    if job.kind == judge::JOB {
+        let bounds = w.cfg.resource_bounds.unwrap_or_default();
+        let reserve = job
+            .resources
+            .min_free_ram_bytes
+            .unwrap_or(0)
+            .max(bounds.min_free_ram_bytes.map_or(0, |b| b.min))
+            .max(w.setting("min_free_ram_bytes").unwrap_or(0));
+        command.env(judge::RAM_RESERVE, reserve.to_string());
+    }
     if let Some(download) = download {
         let policy = base.join("hf-download-policy.json");
         atomic(

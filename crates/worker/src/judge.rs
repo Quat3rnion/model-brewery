@@ -22,6 +22,8 @@ pub const PARSER_VERSION: u32 = 1;
 pub const MAX_CORRECTIONS: usize = 2;
 /// The default token cap of one answer, and the range a request can set.
 pub const DEFAULT_CAP: u32 = 2048;
+/// The longest rendered prompt, in tokens. The helper refuses a longer one.
+pub const PROMPT_TOKENS: u64 = 4096;
 pub const CAP_RANGE: std::ops::RangeInclusive<u32> = 16..=8192;
 /// Server slots. One slot gives the same tokens for the same input.
 pub const MAX_SLOTS: u32 = 8;
@@ -976,6 +978,48 @@ pub struct Outcome {
     pub release_qualified: bool,
 }
 
+/// The free RAM that a check leaves when the worker sets no minimum.
+pub const DEFAULT_RAM_RESERVE: u64 = 2 << 30;
+pub const RAM_RESERVE: &str = "BREWERY_ANSWER_RAM_RESERVE_BYTES";
+/// The context of the local judge server, in tokens.
+pub const JUDGE_CONTEXT: u64 = 32768;
+
+/// What one `llama-server` needs. The estimate is the weights (mapped pages
+/// count), a margin of 10 % and 1 GiB for buffers, and an F16 key-value cache
+/// for every token of every slot.
+#[derive(Clone, Copy, Debug)]
+pub struct ModelMemory {
+    pub file_bytes: u64,
+    pub kv_bytes_per_token: u64,
+}
+
+impl ModelMemory {
+    fn bytes(&self, slots: u32, context: u64) -> u64 {
+        let cache = u64::from(slots)
+            .saturating_mul(context)
+            .saturating_mul(self.kv_bytes_per_token);
+        self.file_bytes
+            .saturating_add(self.file_bytes / 10)
+            .saturating_add(1 << 30)
+            .saturating_add(cache)
+    }
+
+    /// The most slots, up to `requested`, that fit in `limit` bytes.
+    pub fn slots(&self, requested: u32, context: u64, limit: u64) -> Result<u32> {
+        (1..=requested)
+            .rev()
+            .find(|&slots| self.bytes(slots, context) <= limit)
+            .ok_or_else(|| {
+                let gib = |bytes: u64| bytes as f64 / f64::from(1 << 30);
+                anyhow::anyhow!(
+                    "not enough memory: the model needs about {:.1} GiB with one slot and the worker can give {:.1} GiB; lower cap_tokens, use a smaller GGUF or free memory",
+                    gib(self.bytes(1, context)),
+                    gib(limit)
+                )
+            })
+    }
+}
+
 /// The token cap of one reply of the local judge.
 pub const LOCAL_JUDGE_TOKENS: u64 = 4096;
 
@@ -996,7 +1040,7 @@ impl Outcome {
             self.kind == JOB
                 && self.set_sha256 == options.set.sha256
                 && self.cap_tokens == options.cap_tokens
-                && self.slots == options.slots
+                && (1..=options.slots).contains(&self.slots)
                 && self.rows == 4 * n
                 && stored.rows.len() == self.rows
                 && self.judge_rows == stored.rows.iter().filter(|r| !r.no_answer()).count()

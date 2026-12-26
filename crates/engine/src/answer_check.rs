@@ -112,6 +112,48 @@ fn check(
     })
 }
 
+/// MemAvailable less the reserve of the worker.
+fn available_memory() -> Result<u64> {
+    let meminfo = fs::read_to_string("/proc/meminfo")?;
+    let available = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))
+        .and_then(|line| line.split_ascii_whitespace().next())
+        .context("cannot determine MemAvailable")?
+        .parse::<u64>()?
+        .saturating_mul(1024);
+    let reserve = env::var(judge::RAM_RESERVE)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    Ok(available.saturating_sub(judge::DEFAULT_RAM_RESERVE.max(reserve)))
+}
+
+/// Lower the slots until both tested models fit, and refuse when one slot of
+/// a model does not fit. Only one model is loaded at a time.
+fn fit_memory(
+    options: &judge::Options,
+    tested: [&Path; 2],
+    judge: Option<&Path>,
+    limit: u64,
+) -> Result<judge::Options> {
+    let memory = |path: &Path| -> Result<judge::ModelMemory> {
+        Ok(judge::ModelMemory {
+            file_bytes: fs::metadata(path)?.len(),
+            kv_bytes_per_token: crate::gguf::kv_bytes_per_token(path)?,
+        })
+    };
+    let mut options = options.clone();
+    let context = u64::from(options.cap_tokens) + judge::PROMPT_TOKENS;
+    for path in tested {
+        options.slots = memory(path)?.slots(options.slots, context, limit)?;
+    }
+    if let Some(path) = judge {
+        memory(path)?.slots(1, judge::JUDGE_CONTEXT, limit)?;
+    }
+    Ok(options)
+}
+
 fn private_bytes(path: &Path, limit: u64, what: &str) -> Result<Vec<u8>> {
     let meta = integrity::canonical(path)?;
     ensure!(meta.is_file() && meta.len() <= limit, "invalid {what}");
@@ -180,6 +222,12 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
             "the judge must not be a model under test"
         );
     }
+    let options = fit_memory(
+        &options,
+        [&job.inputs[0].path, &job.inputs[1].path],
+        judge_model.as_ref().map(|(path, _, _)| path.as_path()),
+        available_memory()?,
+    )?;
     let scratch = tempfile::Builder::new()
         .prefix(".answer-check-")
         .tempdir_in(cwd)?;

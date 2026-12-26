@@ -155,3 +155,71 @@ fn a_hosted_check_stops_before_the_judge() {
         .iter()
         .all(|r| r.judged == judge::Judged::Waiting));
 }
+
+/// A GGUF with the metadata that the memory estimate reads and one F32 value.
+fn shaped(path: &Path, per_layer_heads: bool) {
+    let mut data = b"GGUF".to_vec();
+    data.extend(3u32.to_le_bytes());
+    data.extend(1u64.to_le_bytes());
+    data.extend(5u64.to_le_bytes());
+    let string = |data: &mut Vec<u8>, text: &str| {
+        data.extend((text.len() as u64).to_le_bytes());
+        data.extend(text.as_bytes());
+    };
+    string(&mut data, "general.architecture");
+    data.extend(8u32.to_le_bytes());
+    string(&mut data, "toy");
+    for (key, value) in [("block_count", 24u32), ("attention.head_count", 14)] {
+        string(&mut data, &format!("toy.{key}"));
+        data.extend(4u32.to_le_bytes());
+        data.extend(value.to_le_bytes());
+    }
+    string(&mut data, "toy.attention.head_count_kv");
+    if per_layer_heads {
+        data.extend(9u32.to_le_bytes());
+        data.extend(4u32.to_le_bytes());
+        data.extend(2u64.to_le_bytes());
+        data.extend(1u32.to_le_bytes());
+        data.extend(2u32.to_le_bytes());
+    } else {
+        data.extend(4u32.to_le_bytes());
+        data.extend(2u32.to_le_bytes());
+    }
+    string(&mut data, "toy.embedding_length");
+    data.extend(4u32.to_le_bytes());
+    data.extend(896u32.to_le_bytes());
+    string(&mut data, "w");
+    data.extend(1u32.to_le_bytes());
+    data.extend(1u64.to_le_bytes());
+    data.extend(0u32.to_le_bytes());
+    data.extend(0u64.to_le_bytes());
+    data.resize(data.len().next_multiple_of(32), 0);
+    data.extend([0; 32]);
+    fs::write(path, data).unwrap();
+}
+
+#[test]
+fn memory_comes_from_the_gguf_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.gguf");
+    for per_layer in [false, true] {
+        shaped(&path, per_layer);
+        // 24 layers, 2 KV heads, keys and values of 64, F16.
+        assert_eq!(crate::gguf::kv_bytes_per_token(&path).unwrap(), 12288);
+    }
+    let options = judge::Options {
+        set: judge::SetRef {
+            name: "garden".into(),
+            sha256: "a".repeat(64),
+            size_per_side: 1,
+        },
+        cap_tokens: 2048,
+        slots: 8,
+        judge: judge::JudgeKind::Local,
+    };
+    let fit = |limit| fit_memory(&options, [&path, &path], Some(&path), limit);
+    assert_eq!(fit(16 << 30).unwrap().slots, 8);
+    // 1 GiB of buffers and 72 MiB for each slot of 6144 tokens.
+    assert_eq!(fit((1 << 30) + (400 << 20)).unwrap().slots, 5);
+    assert!(fit(1 << 30).is_err());
+}
