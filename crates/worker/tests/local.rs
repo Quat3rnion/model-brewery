@@ -2562,12 +2562,50 @@ fn source_symlinks_and_paths_outside_operator_roots_fail() {
 
 #[test]
 fn judged_answers_move_to_a_private_cache_and_leave_the_job_directory() {
+    judged_answers(false);
+}
+
+/// A remote editor judges the GGUF files that its own conversions made.
+#[test]
+fn a_remote_editor_judges_only_the_gguf_that_it_converted() {
+    judged_answers(true);
+}
+
+/// The record that a finished indexed conversion leaves on its editor.
+fn converted(t: &Rig, producer: &str, revision: &str, content: &[u8]) -> (PathBuf, String) {
+    let work = t.root.join("b/jobs").join(producer).join("work");
+    fs::create_dir_all(&work).unwrap();
+    fs::set_permissions(t.root.join("b"), fs::Permissions::from_mode(0o700)).unwrap();
+    let path = work.join("converted.gguf");
+    fs::write(&path, content).unwrap();
+    let sha = format!("{:x}", Sha256::digest(content));
+    let record = json!({
+        "job":{"kind":"convert","options":{"output_format":"gguf","gguf_type":"BF16"},
+            "inputs":[{"host":"b","kind":"hf","path":t.src,"id":revision,
+                "indexed_scratch_gguf_source":"9".repeat(64)}]},
+        "action":"start","cancel":false,"inputs":{},"pins":[],
+        "reply":{"state":"succeeded","progress":"done","result":{
+            "file_verification":{"status":"passed"},
+            "artifact":{"kind":"gguf","path":path,"sha256":sha,"bytes":content.len()}}}
+    });
+    fs::write(
+        work.parent().unwrap().join("state.json"),
+        record.to_string(),
+    )
+    .unwrap();
+    (path, sha)
+}
+
+fn judged_answers(editor: bool) {
     use brewery_worker::judge;
     let t = Rig::new();
     let private = t.root.join("private");
     fs::create_dir(&private).unwrap();
     let pin = |name: &str| format!("{:x}", Sha256::digest(name.as_bytes()));
     let models = ["parent", "child"].map(|name| {
+        if editor {
+            return converted(&t, &format!("convert-{name}"), name, name.as_bytes());
+        }
         let path = private.join(format!("{name}.gguf"));
         fs::write(&path, name).unwrap();
         (path, pin(name))
@@ -2647,17 +2685,43 @@ fn judged_answers_move_to_a_private_cache_and_leave_the_job_directory() {
         "BREWERY_REGISTERED_EVALUATION_CACHE": private,
         "BREWERY_UNRELATED_SECRET": "must-not-pass"
     });
-    config["scratch_access"] = json!({"job_id":id,"paths":{
-        (models[0].0.to_str().unwrap()):models[0].1,
-        (models[1].0.to_str().unwrap()):models[1].1}});
+    if editor {
+        config["weight_editor_host"] = json!("b");
+        config["engine_env"]["BREWERY_JUDGE_GGUF"] = json!(file("judge.gguf"));
+        config["engine_env"]["BREWERY_JUDGE_GGUF_SHA256"] = json!("c".repeat(64));
+    } else {
+        config["scratch_access"] = json!({"job_id":id,"paths":{
+            (models[0].0.to_str().unwrap()):models[0].1,
+            (models[1].0.to_str().unwrap()):models[1].1}});
+    }
     fs::write(&t.b, config.to_string()).unwrap();
     fs::set_permissions(&t.b, fs::Permissions::from_mode(0o600)).unwrap();
     let inputs: Vec<_> = models
         .iter()
-        .map(
-            |(path, sha)| json!({"kind":"gguf","host":"b","path":path,"sha256":sha,"id":"scratch"}),
-        )
+        .zip(["parent", "child"])
+        .map(|((path, sha), role)| {
+            json!({"kind":"gguf","host":"b","path":path,"sha256":sha,
+                "id":if editor { role } else { "scratch" }})
+        })
         .collect();
+    if editor {
+        // A file that no conversion of the named revision made is refused.
+        let (stray, sha) = converted(&t, "convert-other", "other", b"other");
+        let wrong = [
+            json!({"kind":"gguf","host":"b","path":stray,"sha256":sha,"id":"child"}),
+            json!({"kind":"gguf","host":"b","path":models[1].0,"sha256":"0".repeat(64),"id":"child"}),
+            json!({"kind":"gguf","host":"b","path":private.join("x.gguf"),"sha256":sha,"id":"child"}),
+        ];
+        for (i, wrong) in wrong.into_iter().enumerate() {
+            let refused = format!("refused-{i}");
+            let reply = t.dispatch(
+                "start",
+                &refused,
+                Some(&json!({"kind":judge::JOB,"inputs":[inputs[0],wrong],"options":options})),
+            );
+            assert_eq!(reply["state"], "failed", "{reply}");
+        }
+    }
     t.dispatch(
         "start",
         id,

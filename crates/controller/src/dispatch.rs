@@ -536,6 +536,16 @@ impl Dispatcher {
                     }
                     return Ok(serde_json::to_vec(&wire)?);
                 }
+                if job.kind == brewery_worker::judge::JOB && job.remote_editor.is_some() {
+                    // The editor finds each file by its producing job.
+                    let mut wire = serde_json::to_value(envelope)?;
+                    wire.as_object_mut().unwrap().remove("scratch_pins");
+                    for (i, input) in envelope.inputs.iter().enumerate() {
+                        wire["inputs"][i]["sha256"] =
+                            serde_json::json!(envelope.scratch_pins.get(&input.path));
+                    }
+                    return Ok(serde_json::to_vec(&wire)?);
+                }
                 let offline = brewery_worker::runtime_eval::requested(
                     &job.kind,
                     &Value::Object(envelope.options.clone()),
@@ -633,6 +643,7 @@ impl Dispatcher {
     pub(crate) async fn answers(
         &self,
         host: &str,
+        editor: Option<uuid::Uuid>,
         run: &str,
         request: &brewery_worker::answer_cache::Request,
     ) -> Result<brewery_worker::answer_cache::Reply, Error> {
@@ -646,7 +657,8 @@ impl Dispatcher {
         }
         .records(host.into(), Vec::new(), None, crate::gguf::Format::Gguf);
         job.id = run.into();
-        job.local_edit = true;
+        job.local_edit = editor.is_none();
+        job.remote_editor = editor;
         self.invoke(
             "answers",
             &job,

@@ -30,12 +30,21 @@ pub fn router() -> Router<Arc<App>> {
         .route("/judge-calibrations", get(list).post(calibrate))
 }
 
+/// The cache of a host is that of its local editor, or of its remote one.
 async fn cache(app: &App, host: &str, request: Request) -> Result<Reply> {
-    if app.local_edit.get(host).is_none() {
-        return Err(ApiError::not_found("local weight editor"));
-    }
+    let editor = if app.local_edit.get(host).is_some() {
+        None
+    } else {
+        app.effective_hosts()
+            .map_err(ApiError::storage)?
+            .iter()
+            .find(|entry| entry.id == host)
+            .and_then(|entry| entry.remote_editor)
+            .map(Some)
+            .ok_or_else(|| ApiError::not_found("weight editor"))?
+    };
     app.dispatcher
-        .answers(host, "labels", &request)
+        .answers(host, editor, "labels", &request)
         .await
         .map_err(|error| {
             // A label that no longer fits is the usual refusal.

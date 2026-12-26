@@ -1505,6 +1505,22 @@ fn eligible_hosts<'a>(job: &Job, envelope: &Envelope, hosts: &'a [Host]) -> Vec<
             })
             .collect();
     }
+    // An indexed revision: its GGUF files are on the editor that made them.
+    if job.kind == brewery_worker::judge::JOB && job.remote_editor.is_some() {
+        return hosts
+            .iter()
+            .filter(|host| {
+                host.id == job.host
+                    && host.remote_editor == job.remote_editor
+                    && !host.scheduling_paused
+                    && host
+                        .capabilities
+                        .get(crate::gguf::INDEXED_SCRATCH_CAPABILITY)
+                        == Some(&true)
+                    && envelope.inputs.iter().all(|input| input.host == host.id)
+            })
+            .collect();
+    }
     if job.kind == brewery_worker::weight_source::scratch::indexed::JOB {
         return hosts
             .iter()

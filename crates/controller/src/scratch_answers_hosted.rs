@@ -132,17 +132,12 @@ fn still_approved(app: &App, run: &Run, approved: &str) -> std::result::Result<(
     Ok(())
 }
 
-async fn cache(
-    app: &App,
-    host: &str,
-    run: &str,
-    request: Cache,
-) -> std::result::Result<Reply, String> {
+async fn cache(app: &App, run: &Run, request: Cache) -> std::result::Result<Reply, String> {
     app.dispatcher
-        .answers(host, run, &request)
+        .answers(&run.host, run.editor, &run.id, &request)
         .await
         .map_err(|error| {
-            eprintln!("Answer cache read failed for {run}: {error}");
+            eprintln!("Answer cache read failed for {}: {error}", run.id);
             "the worker could not read its answer cache".to_owned()
         })
 }
@@ -209,8 +204,7 @@ async fn judge_all(
     let approved = digest(run, provider);
     let manifest = cache(
         app,
-        &run.host,
-        &run.id,
+        run,
         Cache::Manifest {
             run: run.id.clone(),
         },
@@ -239,7 +233,7 @@ async fn judge_all(
             request,
             reasoning,
             answer,
-        } = cache(app, &run.host, &run.id, request).await?
+        } = cache(app, run, request).await?
         else {
             return Err("the answers left the worker cache; run the check again".into());
         };
@@ -269,7 +263,7 @@ async fn keep(
         separated,
         verdicts,
     };
-    let Reply::Report(mut report) = cache(app, &run.host, &run.id, request).await? else {
+    let Reply::Report(mut report) = cache(app, run, request).await? else {
         return Err("the worker did not count the verdicts".into());
     };
     report

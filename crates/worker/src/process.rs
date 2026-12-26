@@ -591,8 +591,10 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
                     .is_none_or(|cfg| cfg.allow_other_jobs)),
         "Worker is not configured for this operation"
     );
-    let scratch_job =
-        scratch_eval::private_output(&job.kind) || job.inputs.iter().any(scratch_eval::granted);
+    // On a remote editor an answer check reads that editor's own files.
+    let scratch_job = !(job.kind == judge::JOB && w.cfg.weight_editor_host.is_some())
+        && (scratch_eval::private_output(&job.kind)
+            || job.inputs.iter().any(scratch_eval::granted));
     ensure!(
         scratch_job || w.cfg.scratch_access.is_none(),
         "scratch worker config is scoped to one job"
@@ -925,6 +927,8 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         job.kind == imatrix::JOB
             || matches!(job.kind.as_str(), gguf_quality::JOB | gguf_quality::STAGE)
             || runtime_eval::requested(&job.kind, &job.options)
+            // The editor shares its host with builds and other model loads.
+            || (job.kind == judge::JOB && w.cfg.weight_editor_host.is_some())
             || (matches!(job.kind.as_str(), "inspect" | "plan" | "convert" | "verify")
                 && job.options["output_format"] == "gguf"
                 && job.inputs.first().is_some_and(|input| {
@@ -944,7 +948,12 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
                 "--wait",
                 "600",
                 "--max-hold",
-                "10800",
+                // Two generations of a large model take hours on a CPU.
+                if job.kind == judge::JOB {
+                    "86400"
+                } else {
+                    "10800"
+                },
                 "--",
             ])
             .arg(&w.cfg.engine);
@@ -953,6 +962,7 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         // The STRATA writer is CPU-only: neither the structural jobs nor the
         // conversion stages that run it may wait for GPU admission.
         !strata::job(&job.kind)
+            && job.kind != judge::JOB
             && !strata::conversion(&job.options)
             && !hf_source
             && publish.is_none()
@@ -991,6 +1001,7 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
                     | behavior_direction::JOB
                     | ablation_search::hgn::JOB
                     | qwen4_direction::SCREEN
+                    | judge::JOB
             ))
     {
         let trace_keys = if job.kind == trace::JOB {

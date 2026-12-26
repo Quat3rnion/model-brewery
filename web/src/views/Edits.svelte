@@ -426,7 +426,11 @@
 
           {#if selected.state === 'scratch' && selected.kind === 'scratch'}
             {#key selected.id}<RunChecks rev={selected} {measurable} onchecked={() => void poll.refresh()} />{/key}
-            {#key selected.id}<JudgeAnswers rev={selected} {measurable} />{/key}
+          {/if}
+
+          {#if selected.state === 'scratch' && (selected.kind === 'scratch' || selected.kind === 'scratch_indexed_hf')}
+            <!-- An indexed revision has its GGUF files on its editor: the controller names what is missing. -->
+            {#key selected.id}<JudgeAnswers rev={selected} measurable={selected.kind === 'scratch_indexed_hf' || measurable} />{/key}
           {/if}
 
           {#if selected.state === 'publish_requested'}

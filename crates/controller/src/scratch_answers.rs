@@ -2,7 +2,7 @@
 //! pins and digests. Prompts and answers stay in the worker cache.
 use super::*;
 use crate::{
-    domain::{Envelope, Job, State as JobState},
+    domain::{Envelope, Job, Model, State as JobState},
     web::{read_submission, replay},
 };
 use axum::response::{IntoResponse, Response};
@@ -66,6 +66,9 @@ pub(crate) struct Run {
     pub(crate) answers_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) expires_at_ms: Option<u64>,
+    /// The remote editor that holds an indexed run; absent for the local one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) editor: Option<uuid::Uuid>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -133,6 +136,141 @@ fn options(run: &Run) -> Value {
     })
 }
 
+type Gguf = (Model, String);
+
+/// What a check reads: the two private GGUF files, parent then revision.
+struct Target {
+    parent: Gguf,
+    child: Gguf,
+    /// Set for an indexed revision: the remote editor that holds its files.
+    editor: Option<uuid::Uuid>,
+}
+
+/// The newest private GGUF that the editor converted from exactly this
+/// indexed revision and verified, with its preset.
+fn indexed_gguf(
+    store: &Store,
+    revision: &Revision,
+    editor: uuid::Uuid,
+    preset: Option<&str>,
+) -> Result<Option<(Gguf, String)>> {
+    let (source, _) = indexed::gguf_source(store, &revision.id, &revision.sha256)?;
+    for conversion in store.conversions().map_err(ApiError::storage)?.iter().rev() {
+        if conversion.indexed_editor != Some(editor)
+            || conversion.input_ids.first() != Some(&revision.id)
+        {
+            continue;
+        }
+        let (Some(convert), Some(verify)) = (
+            conversion.job_ids.get("convert"),
+            conversion.job_ids.get("verify"),
+        ) else {
+            continue;
+        };
+        if store
+            .checked_gguf_output_id(verify)
+            .map_err(ApiError::storage)?
+            .is_none()
+        {
+            continue;
+        }
+        let Some(job) = store.job(convert).map_err(ApiError::storage)? else {
+            continue;
+        };
+        let envelope = store.envelope(convert).map_err(ApiError::storage)?;
+        let used = job.options.get("preset").and_then(Value::as_str);
+        if job.host != source.host
+            || !envelope
+                .scratch_pins
+                .values()
+                .any(|p| p == &revision.sha256)
+            || preset.is_some_and(|wanted| used != Some(wanted))
+        {
+            continue;
+        }
+        let result = store
+            .job_result(convert)
+            .map_err(ApiError::storage)?
+            .unwrap_or_default();
+        let artifact = &result["artifact"];
+        let (Some(path), Some(sha), Some(used)) = (
+            artifact["path"].as_str(),
+            artifact["sha256"]
+                .as_str()
+                .filter(|s| brewery_worker::is_digest(s)),
+            used,
+        ) else {
+            continue;
+        };
+        let mut model = source.clone();
+        model.kind = "gguf".into();
+        model.path = path.into();
+        model.sha256 = Some(sha.into());
+        return Ok(Some(((model, sha.into()), used.into())));
+    }
+    Ok(None)
+}
+
+fn indexed_target(app: &App, store: &Store, row: &Revision) -> Result<Target> {
+    let evidence = row.provenance.indexed_hf.as_ref();
+    let editor = evidence.and_then(|e| e.editor).ok_or_else(|| {
+        conflict("judged answer checks are not supported for a local Heretic indexed revision")
+    })?;
+    let ready = app
+        .effective_hosts()
+        .map_err(ApiError::storage)?
+        .iter()
+        .any(|host| {
+            host.id == row.provenance.worker
+                && host.remote_editor == Some(editor)
+                && !host.scheduling_paused
+                && host
+                    .capabilities
+                    .get(crate::gguf::INDEXED_SCRATCH_CAPABILITY)
+                    == Some(&true)
+        });
+    if !ready {
+        return Err(conflict(
+            "enable the remote editor of this revision with indexed scratch GGUF (BREWERY_INDEXED_SCRATCH_GGUF_EDITORS)",
+        ));
+    }
+    let (child, preset) = indexed_gguf(store, row, editor, None)?.ok_or_else(|| {
+        conflict(&format!(
+            "convert this revision to private GGUF first: create_conversion with format gguf, input_ids [{}] and options.scratch_sha256 {}",
+            row.id, row.sha256
+        ))
+    })?;
+    let p = &row.provenance;
+    if row.sha256 == p.parent_sha256 {
+        return Ok(Target {
+            parent: child.clone(),
+            child,
+            editor: Some(editor),
+        });
+    }
+    // The parent revision, or a byte-identical copy of the Library root.
+    let candidates = store.scratches().map_err(ApiError::storage)?;
+    let same = candidates.iter().filter(|other| {
+        other.state != RevisionState::Discarded
+            && other.sha256 == p.parent_sha256
+            && other.provenance.worker == p.worker
+            && (other.id == p.parent_id
+                || other.provenance.method == "copy" && other.provenance.parent_id == p.parent_id)
+    });
+    for other in same {
+        if let Some((parent, _)) = indexed_gguf(store, other, editor, Some(&preset))? {
+            return Ok(Target {
+                parent,
+                child,
+                editor: Some(editor),
+            });
+        }
+    }
+    Err(conflict(&format!(
+        "convert the parent to private GGUF first, with preset {preset}: run create_conversion on the parent revision, or for a Library parent make a copy with create_scratch and convert the copy"
+    )))
+}
+
 pub(super) async fn submit(
     axum::extract::State(app): axum::extract::State<Arc<App>>,
     Path(id): Path<String>,
@@ -151,11 +289,6 @@ pub(super) async fn submit(
             "judged answer checks are not supported for native HGN or compiled programs",
         ));
     }
-    if row.is_indexed_hf() {
-        return Err(conflict(
-            "judged answer checks are not supported for indexed HF scratch",
-        ));
-    }
     if row.state != RevisionState::Scratch || row.sha256 != request.sha256 {
         return Err(conflict(
             "judge the current hash of an unrequested scratch revision",
@@ -169,7 +302,9 @@ pub(super) async fn submit(
             "an answer check is already running for this revision",
         ));
     }
-    admit(&app, &row.provenance.worker)?;
+    if !row.is_indexed_hf() {
+        admit(&app, &row.provenance.worker)?;
+    }
     // Only the tune partition: final_gate never selects an edit.
     let set = store
         .evaluation_set(&request.set)
@@ -183,8 +318,20 @@ pub(super) async fn submit(
     if request.judge == judge::JudgeKind::Hosted {
         crate::agent::JudgeProvider::load(&app, &store)?;
     }
-    let child = jobs::trace_input(&store, &row.id)?;
-    let parent = parent_gguf(&store, &row, &child)?;
+    let Target {
+        parent,
+        child,
+        editor,
+    } = if row.is_indexed_hf() {
+        indexed_target(&app, &store, &row)?
+    } else {
+        let child = jobs::trace_input(&store, &row.id)?;
+        Target {
+            parent: parent_gguf(&store, &row, &child)?,
+            child,
+            editor: None,
+        }
+    };
     let mut run = Run {
         id: String::new(),
         scratch_id: row.id.clone(),
@@ -212,6 +359,7 @@ pub(super) async fn submit(
         error: None,
         answers_sha256: None,
         expires_at_ms: None,
+        editor,
     };
     let options = options(&run);
     judge::Options::parse(&options)
@@ -221,9 +369,20 @@ pub(super) async fn submit(
         (parent.0.path.clone(), parent.1.clone()),
         (child.0.path.clone(), child.1.clone()),
     ]);
-    let (job, mut envelope) = jobs::private_job(judge::JOB, vec![parent.0, child.0], options);
+    let (mut job, mut envelope) = jobs::private_job(judge::JOB, vec![parent.0, child.0], options);
     envelope.scratch_pins = pins;
-    let job = jobs::prepare_enqueue(&app, job, &envelope)?;
+    let job = match editor {
+        None => jobs::prepare_enqueue(&app, job, &envelope)?,
+        Some(editor) => {
+            job.scratch_job = true;
+            job.remote_editor = Some(editor);
+            let hosts = app.effective_hosts().map_err(ApiError::storage)?;
+            if crate::domain::candidates(&job, &envelope, &hosts).is_empty() {
+                return Err(conflict("the remote editor cannot take this job now"));
+            }
+            job
+        }
+    };
     run.id = job.id.clone();
     let tx = store.submission_transaction().map_err(ApiError::storage)?;
     Store::enqueue(&tx, &job, &envelope, key.as_ref()).map_err(ApiError::storage)?;
@@ -372,6 +531,7 @@ pub(super) fn view(app: &App, store: &Store, run: Run) -> Result<Value> {
     let map = value.as_object_mut().expect("a run is an object");
     map.remove("answers_sha256");
     map.remove("expires_at_ms");
+    map.remove("editor");
     map.insert("calibrated".into(), json!(calibrated));
     if let Some(approval) = approval {
         map.insert("approval".into(), approval);
