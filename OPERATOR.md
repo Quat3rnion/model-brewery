@@ -2820,6 +2820,107 @@ References: [Arditi et al. (2024), section 4.1](https://arxiv.org/abs/2406.11717
 [Lai (2025), Projected Abliteration](https://huggingface.co/blog/grimjim/projected-abliteration)
 and [Norm-Preserving Biprojected Abliteration](https://huggingface.co/blog/grimjim/norm-preserving-biprojected-abliteration).
 
+### Rotate neurons
+
+`rotate_neurons` turns pairs of MLP down projection columns by 90 degrees.
+For a pair `(i, j)` in one layer, the new column `i` is minus the old column
+`j`. The new column `j` is the old column `i`. On BF16 words this is an exact
+signed permutation: the editor moves words and flips sign bits. It does no
+arithmetic and no rounding. The method is from
+[Rogue](https://huggingface.co/italianconcerto/Qwen4-35B-A3B-Rogue-Abliterated)
+(Apache-2.0); see `NOTICE`. Brewery applies a list. It does not select the
+pairs.
+
+**Warning:** this edit can weaken the safeguards of a model. It can also
+reduce the accuracy of a model. Check refusal behavior and general quality
+before you use a child. The method and its results are not release-qualified.
+
+#### Import a rotation list
+
+A list holds only layer and column numbers. Import and delete need no token,
+like the other writes of the workbench. A page of another origin cannot send
+them. There is no MCP tool for import or delete.
+
+In the workbench, open **Edits**, then **Rotation lists**. Or send the file:
+
+```sh
+curl --fail-with-body \
+  --header 'Content-Type: application/json' --data-binary @rogue_edits.json \
+  "$BREWERY_URL/api/rotation-lists?name=my-list&source=org/model%40revision"
+```
+
+The body is a `brewery.rotation-list.v1` object or a bare Rogue list
+(`edits.json` or `rogue_edits.json`):
+
+```json
+{"schema": "brewery.rotation-list.v1", "edits": [["r", 8, [131201, 131304], 90]]}
+```
+
+The list keeps the order of its pairs and the orientation of each pair. The
+controller accepts only kind `r` with angle 90. A list has 1 to 200,000 pairs
+and at most 8 MiB. A column cannot occur twice in one layer. The controller
+keeps at most 200 lists.
+To free a place, delete an unused list in **Rotation lists**.
+
+The list `sha256` is the SHA-256 of the object above without spaces, with
+`schema` before `edits` and angles as `90`. `source_sha256` is the SHA-256 of
+the file that you sent. `source` is free text that you give.
+
+| Method and path | Result |
+| --- | --- |
+| `GET /api/rotation-lists` | All lists, newest first. |
+| `GET /api/rotation-lists/{id}?offset=0&limit=100` | Metadata, pair counts of each layer, and pairs in list order (at most 1000). |
+| `DELETE /api/rotation-lists/{id}` | Returns `409` while a scratch revision or an active job uses the list. |
+
+#### Apply a list
+
+Use **Rotate neurons** on a revision in **Edits**, the `rotate_neurons` MCP
+tool, or `POST /api/scratch/{id}/rotate_neurons`:
+
+```json
+{"sha256": "<parent hash>", "rotation_list_id": "<id>", "rotation_list_sha256": "<list sha256>"}
+```
+
+Send an `Idempotency-Key`. A matching retry does not make a second child. Use
+`list_rotation_lists` and `get_rotation_list` to read the lists through MCP.
+
+Two parent types are supported:
+
+- **Standalone SafeTensors** (Library file or scratch ID). The editor changes
+  `model.layers.L.mlp.down_proj.weight`. The limits of
+  [native directional ablation](#native-directional-ablation) apply: 4 GiB for
+  the file, 32 MiB for each tensor and 256 MiB of tensors in one edit. The
+  result is `201` with a child and a reversible delta.
+- **Indexed HF Qwen4 MoE** (Library tree or editor scratch ID). See
+  [Indexed HF Qwen4 MoE scratch](#indexed-hf-qwen4-moe-scratch). The result is
+  `202` with a job. The worker reads the expert count `E`, the expert width
+  `I` and the hidden size from the checked config and tensor headers. Column
+  `c < E*I` is column `c mod I` of expert `floor(c / I)` in
+  `model.language_model.layers.L.mlp.experts.down_proj`. Column `c >= E*I` is
+  column `c - E*I` of `mlp.shared_expert.down_proj.weight`. MTP layers are not
+  supported. To restore the parent, use
+  `POST /api/scratch/{id}/revert_indexed`.
+
+The editor refuses a pair across two experts, or across a routed expert and
+the shared expert. It refuses a layer or column that is out of range, a tensor
+that is not BF16, a biased or missing down projection, and a list digest that
+does not match. An indexed edit needs a worker and a remote editor of this
+release. The controller fails the job on an older one and asks you to update
+it. HGN, GGUF and compiled program parents are not supported.
+
+An indexed edit writes each changed tensor completely, and keeps the old
+tensor in the delta. One fused down projection of Qwen4-35B is about 512 MiB.
+A list that changes many layers needs much disk space on the worker.
+
+`provenance.method` is `rotate_neurons`. `provenance.rotation` has the list ID
+and digest, the file digest, the name, the source, the layout and the pair
+count. `provenance.tensors` has the changed tensors. The tool and runtime
+versions are in the provenance as for other edits.
+
+To compare a published list with published weights without a model download,
+run `python3 -B qualification/rotation_parity.py --experts 6`. It reads single
+experts by HTTP range. It is opt-in and is not a release qualification.
+
 ### Export a fitted direction as a v2 bundle
 
 `GET /api/directions/export?id=<direction-id>` (or the `export_direction` MCP

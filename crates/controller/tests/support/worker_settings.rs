@@ -13,7 +13,7 @@ fn fixture() -> Fixture {
         .to_string(),
     )
     .unwrap();
-    fs::write(app.path("protocol"), "3").unwrap();
+    fs::write(app.path("protocol"), brewery_worker::PROTOCOL.to_string()).unwrap();
     app.launch();
     app
 }
@@ -516,7 +516,7 @@ fn a_failed_update_leaves_its_reason_on_the_lane() {
 #[test]
 fn an_installed_worker_updates_and_rolls_back_with_its_settings() {
     let mut app = Fixture::new();
-    fs::write(app.path("protocol"), "3").unwrap();
+    fs::write(app.path("protocol"), brewery_worker::PROTOCOL.to_string()).unwrap();
     let key = installed_gamma(&app);
     let helper = executable(
         &app,

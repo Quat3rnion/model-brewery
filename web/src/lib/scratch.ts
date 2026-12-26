@@ -104,7 +104,7 @@ export function discardBlock(r: ScratchRevision, rows: readonly ScratchRevision[
 export const METHODS: Record<string, string> = {
   copy: 'Copy', direct: 'Direct edit', compile_program: 'Compile program', linear: 'Linear merge', task_arithmetic: 'Task arithmetic',
   ties: 'TIES merge', dare_linear: 'DARE-linear merge', dare_ties: 'DARE-TIES merge', rome: 'ROME', memit: 'MEMIT', alphaedit: 'AlphaEdit',
-  prune: 'Prune', ablate_direction: 'Ablate direction', heretic: 'Heretic', heretic_reproduce: 'Heretic reproduction', revert: 'Restore parent',
+  prune: 'Prune', ablate_direction: 'Ablate direction', rotate_neurons: 'Rotate neurons', heretic: 'Heretic', heretic_reproduce: 'Heretic reproduction', revert: 'Restore parent',
 };
 export const methodLabel = (method: string): string => METHODS[method] ?? method;
 
@@ -133,6 +133,17 @@ export function editFields(r: ScratchRevision, name: (id: string) => string = (i
     if (source) add('Imported by', source.operator);
     const manifest = obj(source?.manifest);
     if (manifest) add('Import source', manifest.provenance);
+  }
+
+  const rotation = obj(p.rotation);
+  if (rotation) {
+    add('Rotation list', rotation.name);
+    add('Column pairs', rotation.pairs);
+    add('Layout', rotation.layout === 'dense_mlp' ? 'Dense MLP' : rotation.layout === 'qwen4_moe_fused' ? 'Qwen4 MoE experts' : rotation.layout);
+    add('List source', rotation.source);
+    add('List ID', rotation.list_id, true);
+    add('List SHA-256', rotation.list_sha256, true);
+    add('File SHA-256', rotation.source_sha256, true);
   }
 
   const merge = obj(p.merge);
@@ -187,6 +198,16 @@ export function editSummary(r: ScratchRevision, name: (id: string) => string = (
   const fields = editFields(r, name).filter((f) => !f.label.startsWith('Operation') && f.label !== 'More tensors' && f.label !== 'Import source');
   const details = fields.slice(0, 4).map((f) => `${f.label}: ${f.value}`).join('; ');
   return `${methodLabel(r.provenance.method)}, ${tensors} ${tensors === 1 ? 'tensor' : 'tensors'} changed.${details ? ` ${details}.` : ''}`;
+}
+
+/** Why the controller would refuse `rotate_neurons` on this parent, or null. */
+export function rotationBlock(r: ScratchRevision): string | null {
+  if (r.kind === 'scratch_hgn') return 'HGN weights cannot be rotated.';
+  if (r.provenance.compiled_program) return 'A compiled program cannot be rotated.';
+  const indexed = obj(r.provenance.indexed_hf);
+  if (!indexed) return null;
+  if (!indexed.editor) return 'This indexed revision belongs to a Heretic worker and cannot be rotated.';
+  return r.state === 'scratch' ? null : 'An indexed revision can be rotated only while it is in scratch.';
 }
 
 // ---- Measured values and limits ----

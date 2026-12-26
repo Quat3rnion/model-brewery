@@ -30,6 +30,7 @@ mod qsa;
 mod registered_evaluation;
 mod release_activation;
 mod remote_edit;
+mod rotation_lists;
 mod routing_atlas;
 mod sae;
 mod scratch;

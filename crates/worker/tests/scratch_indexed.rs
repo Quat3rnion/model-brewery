@@ -52,6 +52,7 @@ fn request(parent: &str, edit: Option<indexed::Edit>, revert: bool) -> indexed::
         parent_sha256: parent.into(),
         producer: revert.then(|| "scratch".into()),
         edit,
+        rotation: None,
         revert,
     }
 }

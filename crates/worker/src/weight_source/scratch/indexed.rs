@@ -1,5 +1,5 @@
 //! Private copy-on-write revisions of an indexed HF SafeTensors tree.
-use super::{Summary, TensorInfo, ablation};
+use super::{Summary, TensorInfo, ablation, rotation};
 use crate::{
     Bundle, Entry, is_digest, token, tree_digest,
     weight_source::open_regular,
@@ -41,6 +41,9 @@ pub struct Request {
     pub parent_sha256: String,
     pub producer: Option<String>,
     pub edit: Option<Edit>,
+    /// Absent from the wire of other edits, so their format does not change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<rotation::Rotation>,
     #[serde(default)]
     pub revert: bool,
 }
@@ -52,9 +55,14 @@ impl Request {
             token(id)?;
         }
         ensure!(
-            !self.revert || (self.producer.is_some() && self.edit.is_none()),
+            !self.revert
+                || (self.producer.is_some() && self.edit.is_none() && self.rotation.is_none()),
             "revert needs a private indexed scratch parent and no edit"
         );
+        if let Some(rotation) = &self.rotation {
+            ensure!(self.edit.is_none(), "use one indexed edit at a time");
+            rotation.verify()?;
+        }
         self.edit
             .as_ref()
             .map(|edit| {
@@ -83,7 +91,7 @@ impl Report {
     pub fn verify(&self, request: &Request) -> Result<()> {
         self.verify_bound(
             &request.parent_sha256,
-            request.edit.is_some() || request.revert,
+            request.edit.is_some() || request.rotation.is_some() || request.revert,
         )
     }
 
@@ -328,11 +336,8 @@ struct TextConfig {
     tie_word_embeddings: bool,
 }
 
-fn writers<'a>(
-    model: &mut Checkpoint,
-    plan: &'a ablation::Plan,
-    include_embeddings: bool,
-) -> Result<BTreeMap<String, &'a ablation::Layer>> {
+/// The verified config of a Qwen4 MoE checkpoint.
+fn qwen4(model: &mut Checkpoint) -> Result<Config> {
     let number = model
         .manifest
         .iter()
@@ -341,7 +346,7 @@ fn writers<'a>(
     let file = &mut model.files[number].0;
     file.rewind()?;
     let config: Config = crate::decode_limited(file, 1 << 20)?;
-    let text = config.text_config;
+    let text = &config.text_config;
     ensure!(
         config.model_type == "qwen4_moe"
             && text.layer_types.len() == text.num_hidden_layers
@@ -350,6 +355,97 @@ fn writers<'a>(
             && (1..=4096).contains(&text.num_experts),
         "indexed directional edits require a Qwen4 MoE checkpoint"
     );
+    Ok(config)
+}
+
+/// The column pairs of each expert matrix of each tensor that a rotation list
+/// changes. Columns 0 to E x I - 1 are expert c / I, column c % I, of the fused
+/// down projection. Later columns are the shared expert.
+type Rotated = BTreeMap<String, Vec<Vec<(usize, usize)>>>;
+
+fn rotated(model: &mut Checkpoint, rotation: &rotation::Rotation) -> Result<Rotated> {
+    let text = qwen4(model)?.text_config;
+    let hidden = text.hidden_size;
+    // The expert count and width of one BF16 down projection.
+    let matrix = |name: &str, fused: bool| {
+        let stem = name.strip_suffix(".weight").unwrap_or(name);
+        ensure!(
+            !model.entries.contains_key(&format!("{stem}.bias")),
+            "biased down projection {stem}"
+        );
+        let entry = model
+            .entries
+            .get(name)
+            .with_context(|| format!("missing down projection {name}"))?;
+        let (experts, rows, width) = match entry.shape.as_slice() {
+            [experts, rows, width] if fused && *experts == text.num_experts => {
+                (*experts, *rows, *width)
+            }
+            [rows, width] if !fused => (1, *rows, *width),
+            _ => anyhow::bail!("invalid down projection shape for {name}"),
+        };
+        ensure!(entry.dtype == "BF16", "rotation requires BF16: {name}");
+        ensure!(
+            rows == hidden
+                && width > 0
+                && rows
+                    .checked_mul(width)
+                    .is_some_and(|n| n <= (MAX_TILE / 2) as u64),
+            "expected a bounded output matrix for {name}"
+        );
+        Ok((experts, width))
+    };
+    let mut tensors = Rotated::new();
+    for (layer, pairs) in rotation::by_layer(&rotation.pairs) {
+        ensure!(
+            (layer as usize) < text.num_hidden_layers,
+            "layer {layer} is outside the Qwen4 checkpoint"
+        );
+        let prefix = format!("model.language_model.layers.{layer}.mlp");
+        let fused = format!("{prefix}.experts.down_proj");
+        let shared = format!("{prefix}.shared_expert.down_proj.weight");
+        let (experts, width) = matrix(&fused, true)?;
+        let routed = experts
+            .checked_mul(width)
+            .context("expert column overflow")?;
+        for (i, j) in pairs {
+            let (i, j) = (u64::from(i), u64::from(j));
+            let crossed = "a pair crosses two experts";
+            let (name, count, expert, i, j) = if i < routed && j < routed {
+                ensure!(
+                    i / width == j / width,
+                    "{crossed}: layer {layer}, {i} and {j}"
+                );
+                (&fused, experts, i / width, i % width, j % width)
+            } else {
+                ensure!(
+                    i >= routed && j >= routed,
+                    "{crossed}: layer {layer}, {i} and {j} (routed and shared)"
+                );
+                let (_, shared_width) = matrix(&shared, false)?;
+                ensure!(
+                    i.max(j) - routed < shared_width,
+                    "column {} is out of range in layer {layer}",
+                    i.max(j)
+                );
+                (&shared, 1, 0, i - routed, j - routed)
+            };
+            tensors
+                .entry(name.clone())
+                .or_insert_with(|| vec![Vec::new(); count as usize])[expert as usize]
+                .push((i as usize, j as usize));
+        }
+    }
+    Ok(tensors)
+}
+
+fn writers<'a>(
+    model: &mut Checkpoint,
+    plan: &'a ablation::Plan,
+    include_embeddings: bool,
+) -> Result<BTreeMap<String, &'a ablation::Layer>> {
+    let config = qwen4(model)?;
+    let text = config.text_config;
     let mut writers = BTreeMap::new();
     if include_embeddings {
         let first = plan.layers().next().context("empty projection plan")?.1;
@@ -458,6 +554,12 @@ pub fn build(
         .map(|(plan, edit)| writers(&mut model, plan, edit.include_embeddings))
         .transpose()?
         .unwrap_or_default();
+    let rotations = request
+        .rotation
+        .as_ref()
+        .map(|rotation| rotated(&mut model, rotation))
+        .transpose()?
+        .unwrap_or_default();
     ensure!(request.revert == undo.is_some(), "missing indexed delta");
     let mut undo_file = undo
         .map(|(work, report)| {
@@ -477,7 +579,12 @@ pub fn build(
         .transpose()?;
     let names: Vec<&str> = match undo {
         Some((_, report)) => report.tensors.iter().map(|t| t.name.as_str()).collect(),
-        None => writers.keys().map(String::as_str).collect(),
+        // A request has a projection or a rotation, never both.
+        None => writers
+            .keys()
+            .chain(rotations.keys())
+            .map(String::as_str)
+            .collect(),
     };
     let mut changed_by_file = BTreeMap::<usize, u64>::new();
     let mut changed_bytes = 0u64;
@@ -585,6 +692,13 @@ pub fn build(
             delta.write_all(&tile)?;
             if let Some(undo) = undo_file.as_mut() {
                 undo.read_exact(&mut tile)?;
+            } else if let Some(experts) = rotations.get(&info.name) {
+                // One tile is one expert matrix.
+                rotation::rotate(
+                    &mut tile,
+                    *t.shape.last().unwrap() as usize,
+                    &experts[(at / step as u64) as usize],
+                );
             } else if embedding {
                 writers[&info.name].apply_embedding_rows(
                     request.edit.as_ref().unwrap().settings.alpha,
@@ -622,7 +736,7 @@ pub fn build(
         );
     }
     ensure!(
-        request.edit.is_none() || child != model.manifest,
+        (request.edit.is_none() && request.rotation.is_none()) || child != model.manifest,
         "the indexed edit changed no weight"
     );
     if let Some((_, original)) = undo {

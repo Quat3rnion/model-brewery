@@ -822,6 +822,40 @@
         }
       }
     },
+    "/api/scratch/{id}/rotate_neurons": {
+      "post": {
+        "operationId": "rotateScratchNeurons",
+        "summary": "Rotate pairs of MLP down projection columns by 90 degrees in a new scratch child",
+        "description": "Use the exact parent hash and the ID and digest of an imported rotation list. Standalone SafeTensors (dense model.layers.L.mlp.down_proj.weight, BF16) returns a private child with a reversible delta. Indexed HF Qwen4 MoE queues a job: columns below E times I are fused experts, later columns are the shared expert. A pair cannot cross experts. This edit can weaken safeguards and reduce accuracy. The child is not release-qualified.",
+        "parameters": [{"$ref": "#/components/parameters/ResourceId"}, {"$ref": "#/components/parameters/ScratchKey"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {
+          "type": "object", "additionalProperties": false,
+          "required": ["sha256", "rotation_list_id", "rotation_list_sha256"],
+          "properties": {
+            "sha256": {"$ref": "#/components/schemas/ScratchHash"},
+            "rotation_list_id": {"$ref": "#/components/schemas/Id"},
+            "rotation_list_sha256": {"$ref": "#/components/schemas/Sha256"}
+          }
+        }}}},
+        "responses": {
+          "200": {"description": "Idempotent replay: a standalone SafeTensors revision or a queued job ID.", "content": {"application/json": {"schema": {"anyOf": [
+            {"$ref": "#/components/schemas/ScratchRevision"},
+            {"type": "object", "required": ["id"], "additionalProperties": false, "properties": {"id": {"$ref": "#/components/schemas/Id"}}}
+          ]}}}},
+          "201": {"$ref": "#/components/responses/ScratchRow"},
+          "202": {"description": "Queued indexed HF edit.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Job"}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "409": {"$ref": "#/components/responses/ScratchConflict"},
+          "422": {"$ref": "#/components/responses/InvalidJsonData"},
+          "503": {"$ref": "#/components/responses/ScratchBusy"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "413": {"$ref": "#/components/responses/PayloadTooLarge"},
+          "500": {"$ref": "#/components/responses/StorageError"}
+        }
+      }
+    },
     "/api/scratch/{id}/search_ablation": {
       "post": {
         "operationId": "searchAblation",
@@ -1358,6 +1392,72 @@
           "400": {"$ref": "#/components/responses/InvalidPath"},
           "403": {"$ref": "#/components/responses/Forbidden"},
           "404": {"$ref": "#/components/responses/NotFound"},
+          "500": {"$ref": "#/components/responses/StorageError"}
+        }
+      }
+    },
+    "/api/rotation-lists": {
+      "get": {
+        "operationId": "listRotationLists",
+        "summary": "List imported rotation lists, newest first",
+        "responses": {
+          "200": {"description": "Rotation lists without the counts of each layer.", "content": {"application/json": {"schema": {
+            "type": "object", "required": ["rotation_lists"], "additionalProperties": false,
+            "properties": {"rotation_lists": {"type": "array", "maxItems": 200, "items": {"$ref": "#/components/schemas/RotationList"}}}
+          }}}},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "500": {"$ref": "#/components/responses/StorageError"}
+        }
+      },
+      "post": {
+        "operationId": "importRotationList",
+        "summary": "Import a list of 90 degree MLP column rotations",
+        "description": "The body is the list file: the brewery.rotation-list.v1 form or a bare Rogue edits list, at most 8 MiB and 200,000 pairs. Only kind r with angle 90 is supported. No MCP tool imports lists.",
+        "parameters": [
+          {"name": "name", "in": "query", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 200}},
+          {"name": "source", "in": "query", "required": false, "description": "Source URL or revision text.", "schema": {"type": "string", "maxLength": 2048}}
+        ],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RotationListFile"}}}},
+        "responses": {
+          "201": {"description": "New immutable rotation list.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RotationList"}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "409": {"description": "The limit of 200 stored lists is reached.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "413": {"$ref": "#/components/responses/PayloadTooLarge"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"},
+          "500": {"$ref": "#/components/responses/StorageError"}
+        }
+      }
+    },
+    "/api/rotation-lists/{id}": {
+      "get": {
+        "operationId": "getRotationList",
+        "summary": "Read one rotation list: metadata, counts of each layer and a page of pairs",
+        "parameters": [
+          {"$ref": "#/components/parameters/ResourceId"},
+          {"name": "offset", "in": "query", "required": false, "schema": {"type": "integer", "minimum": 0, "default": 0}},
+          {"name": "limit", "in": "query", "required": false, "schema": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 100}}
+        ],
+        "responses": {
+          "200": {"description": "The list and the requested pairs in list order.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RotationListPage"}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "500": {"$ref": "#/components/responses/StorageError"}
+        }
+      },
+      "delete": {
+        "operationId": "deleteRotationList",
+        "summary": "Delete an unused rotation list",
+        "description": "A list is in use while a scratch revision that can be read, or a queued or running job, names it.",
+        "parameters": [{"$ref": "#/components/parameters/ResourceId"}],
+        "responses": {
+          "204": {"description": "Deleted."},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "409": {"description": "The list is in use.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"},
           "500": {"$ref": "#/components/responses/StorageError"}
         }
       }
@@ -2920,13 +3020,59 @@
           "weight": {"type": "number", "description": "Finite F32 weight. Use nonnegative values for linear, with at least one positive value."}
         }}
       },
+      "RotationEdit": {
+        "description": "[\"r\", layer, [i, j], 90]. It makes column i minus column j and column j column i.",
+        "type": "array", "minItems": 4, "maxItems": 4
+      },
+      "RotationListFile": {
+        "oneOf": [
+          {"type": "array", "minItems": 1, "maxItems": 200000, "items": {"$ref": "#/components/schemas/RotationEdit"}},
+          {"type": "object", "additionalProperties": false, "required": ["schema", "edits"], "properties": {
+            "schema": {"const": "brewery.rotation-list.v1"},
+            "edits": {"type": "array", "minItems": 1, "maxItems": 200000, "items": {"$ref": "#/components/schemas/RotationEdit"}}
+          }}
+        ]
+      },
+      "RotationList": {
+        "type": "object", "required": ["id", "schema", "name", "sha256", "source_sha256", "pairs", "created_at_ms"],
+        "properties": {
+          "id": {"$ref": "#/components/schemas/Id"}, "schema": {"const": "brewery.rotation-list.v1"},
+          "name": {"type": "string"}, "source": {"type": "string"},
+          "sha256": {"$ref": "#/components/schemas/Sha256"}, "source_sha256": {"$ref": "#/components/schemas/Sha256"},
+          "pairs": {"type": "integer", "minimum": 1, "maximum": 200000},
+          "created_at_ms": {"type": "integer", "minimum": 0},
+          "layers": {"type": "array", "description": "Pair counts of each layer. Absent in the list of lists.", "items": {
+            "type": "object", "required": ["layer", "pairs"], "additionalProperties": false,
+            "properties": {"layer": {"type": "integer", "minimum": 0, "maximum": 4095}, "pairs": {"type": "integer", "minimum": 1}}
+          }}
+        }
+      },
+      "RotationListPage": {
+        "allOf": [
+          {"$ref": "#/components/schemas/RotationList"},
+          {"type": "object", "required": ["layers", "offset", "edits"], "properties": {
+            "offset": {"type": "integer", "minimum": 0},
+            "edits": {"type": "array", "maxItems": 1000, "items": {"$ref": "#/components/schemas/RotationEdit"}}
+          }}
+        ]
+      },
+      "ScratchRotation": {
+        "type": "object", "additionalProperties": false,
+        "required": ["list_id", "list_sha256", "source_sha256", "name", "layout", "pairs"],
+        "properties": {
+          "list_id": {"$ref": "#/components/schemas/Id"}, "list_sha256": {"$ref": "#/components/schemas/Sha256"}, "source_sha256": {"$ref": "#/components/schemas/Sha256"},
+          "name": {"type": "string"}, "source": {"type": "string"},
+          "layout": {"enum": ["dense_mlp", "qwen4_moe_fused"]},
+          "pairs": {"type": "integer", "minimum": 1, "maximum": 200000}
+        }
+      },
       "ScratchProvenance": {
         "type": "object", "required": ["schema", "parent_id", "parent_sha256", "revision_id", "revision_sha256", "worker", "method", "operations", "tensors", "tool", "tool_version", "runtime_version", "created_at_ms"],
         "properties": {
           "schema": {"const": "brewery.scratch-provenance.v1"}, "parent_id": {"$ref": "#/components/schemas/Id"},
           "parent_sha256": {"$ref": "#/components/schemas/ScratchHash"}, "revision_id": {"$ref": "#/components/schemas/Id"},
           "revision_sha256": {"$ref": "#/components/schemas/ScratchHash"}, "worker": {"type": "string"},
-          "method": {"enum": ["copy", "direct", "compile_program", "linear", "task_arithmetic", "ties", "dare_linear", "dare_ties", "rome", "memit", "alphaedit", "prune", "ablate_direction", "heretic", "heretic_reproduce", "revert"]},
+          "method": {"enum": ["copy", "direct", "compile_program", "linear", "task_arithmetic", "ties", "dare_linear", "dare_ties", "rome", "memit", "alphaedit", "prune", "ablate_direction", "rotate_neurons", "heretic", "heretic_reproduce", "revert"]},
           "indexed_hf": {"type": "object", "description": "The pinned Library root, editor generation, and sorted parent and child file manifests."},
           "locate_edit": {"type": "object", "description": "Edit request, covariance digest, runtime library digests and optimization losses. CUDA receipts include backend and device in the nested provenance object."},
           "heretic": {"type": "object", "description": "Brewery Heretic journal: base and export digests, input and effective config, seed, selected trial index, optional scalar trial scores, offline prompt and asset digests, and runtime and lock digests.",
@@ -2964,6 +3110,7 @@
             "include_embeddings": {"const":true,"description":"Present when the indexed HF edit projected embeddings."},
             "alpha": {"type": "number", "exclusiveMinimum": 0, "maximum": 4, "default": 1}
           }},
+          "rotation": {"$ref": "#/components/schemas/ScratchRotation"},
           "pruning_trace": {"type": "object", "required": ["gguf_sha256", "manifest_sha256", "lanternfish_sha256"], "properties": {
             "gguf_sha256": {"$ref": "#/components/schemas/ScratchHash"}, "manifest_sha256": {"$ref": "#/components/schemas/ScratchHash"},
             "lanternfish_sha256": {"$ref": "#/components/schemas/ScratchHash"}

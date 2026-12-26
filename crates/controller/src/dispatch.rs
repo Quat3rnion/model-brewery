@@ -35,6 +35,8 @@ pub(crate) type Samples = Mutex<Batch>;
 const MAX_RELAUNCHES: u32 = 20;
 /// The oldest worker protocol that reports all that this controller checks.
 const MIN_PROTOCOL: u32 = 2;
+/// The first worker protocol that applies rotation lists.
+const ROTATION_PROTOCOL: u32 = 4;
 const RESULT_LIMIT: usize = 32 * 1024 * 1024;
 const SHORT_RPC: Duration = Duration::from_secs(30);
 const OFFLINE_PROBE_FAILED: &str =
@@ -1426,7 +1428,12 @@ async fn drive(
         let cancelling = current.cancel_requested || interrupt;
         // Refuse before the work, not after it at the receipt check. Without
         // an answer the launch goes on, and the receipt check still applies.
-        if launch && !cancelling && (settings.is_some() || needs_current_worker(job, &envelope)) {
+        if launch
+            && !cancelling
+            && (settings.is_some()
+                || needs_current_worker(job, &envelope)
+                || rotates(job, &envelope))
+        {
             let protocol = dispatch.worker_protocol(job).await;
             if settings.is_some() && protocol.is_some_and(|p| p < SETTINGS_PROTOCOL) {
                 return update_coded(
@@ -1438,6 +1445,19 @@ async fn drive(
                         update_worker(job)
                     )),
                     Some("setting_unavailable"),
+                );
+            }
+            if rotates(job, &envelope) && protocol.is_some_and(|p| p < ROTATION_PROTOCOL) {
+                return update(
+                    app,
+                    job,
+                    State::Failed,
+                    "The worker is too old for this job",
+                    Some(format!(
+                        "worker_update_required: rotate_neurons needs a newer worker. {}",
+                        update_worker(job)
+                    )),
+                    None,
                 );
             }
             if needs_current_worker(job, &envelope) && protocol.is_some_and(|p| p < MIN_PROTOCOL) {
@@ -1731,6 +1751,15 @@ async fn drive(
             sleep(dispatch.poll).await;
         }
     }
+}
+
+/// True for an indexed edit that applies a rotation list.
+fn rotates(job: &Job, envelope: &Envelope) -> bool {
+    job.kind == brewery_worker::weight_source::scratch::indexed::JOB
+        && envelope
+            .options
+            .get("request")
+            .is_some_and(|request| !request["rotation"].is_null())
 }
 
 /// True for a job whose reply from an older worker this controller rejects.

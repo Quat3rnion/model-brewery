@@ -37,6 +37,11 @@
 | `getScratch` | `get_scratch` |
 | `editScratch` | `apply_edit` |
 | `ablateScratchDirection` | `ablate_direction` |
+| `rotateScratchNeurons` | `rotate_neurons` |
+| `listRotationLists` | `list_rotation_lists` |
+| `getRotationList` | `get_rotation_list` |
+| `importRotationList` | Excluded: A list file can exceed the MCP request limit. |
+| `deleteRotationList` | Excluded: The operator manages the stored lists. |
 | `searchAblation` | `search_ablation` |
 | `pruneScratch` | `prune_model` |
 | `planScratchExperts` | `plan_experts` |

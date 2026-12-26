@@ -51,6 +51,8 @@ mod worker_settings;
 mod direction_import;
 #[path = "support/registered_evaluation.rs"]
 mod registered_evaluation;
+#[path = "support/rotation.rs"]
+mod rotation;
 #[path = "support/settings.rs"]
 mod settings;
 use std::{

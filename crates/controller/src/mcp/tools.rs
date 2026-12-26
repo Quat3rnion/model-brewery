@@ -131,6 +131,9 @@ const ROUTES: &[(&str, &str, &str)] = &[
         "post",
         "/api/scratch/{id}/ablate_direction",
     ),
+    ("rotate_neurons", "post", "/api/scratch/{id}/rotate_neurons"),
+    ("list_rotation_lists", "get", "/api/rotation-lists"),
+    ("get_rotation_list", "get", "/api/rotation-lists/{id}"),
     (
         "search_ablation",
         "post",
@@ -187,6 +190,7 @@ const LISTS: &[(&str, &str)] = &[
     ("list_saes", "saes"),
     ("list_scratch", "revisions"),
     ("list_interventions", "interventions"),
+    ("list_rotation_lists", "rotation_lists"),
 ];
 
 /// Reads that can return more than one agent turn holds. They take `pointer`.
@@ -444,6 +448,12 @@ impl Server {
                 }
                 "ablate_direction" => {
                     "Apply a version 2 direction to the exact parent hash. Use plain for operator imports. Indexed Qwen4 MoE accepts a fitted or imported direction and optionally include_embeddings. For HGN, use a direction for the pinned Library root, plain, flat, and alpha 1. Poll get_job for scratch_id when a job is queued. HGN scratch cannot be published. Indexed HF scratch cannot be published."
+                }
+                "rotate_neurons" => {
+                    "Apply an imported rotation list to the exact parent hash: 90 degree rotations of MLP down projection column pairs, for dense BF16 SafeTensors or indexed Qwen4 MoE. Read the ID and digest with list_rotation_lists. Poll get_job for scratch_id when a job is queued. The edit can weaken safeguards and reduce accuracy. Indexed HF scratch cannot be published."
+                }
+                "list_rotation_lists" => {
+                    "List imported rotation lists with their ID, digest, source and pair count. Import a list in the workbench or with REST; no MCP tool imports one."
                 }
                 "create_scratch" => {
                     "Copy a pinned standalone SafeTensors checkpoint on a local editor. For indexed HF on an enabled remote editor, pass the exact tree SHA-256 and poll the returned job for scratch_id. Neither form changes the parent."

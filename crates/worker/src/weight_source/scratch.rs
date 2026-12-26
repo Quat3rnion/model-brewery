@@ -27,6 +27,7 @@ pub mod hgn_ablation;
 pub mod indexed;
 pub mod merge;
 pub mod prune;
+pub mod rotation;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -237,7 +238,7 @@ pub fn build(
     dir: &Path,
     operations: &[Operation],
 ) -> Result<Output> {
-    build_inner(source, expected, dir, operations, None, None)
+    build_inner(source, expected, dir, operations, None, None, None)
 }
 
 pub fn build_pruned(
@@ -247,7 +248,15 @@ pub fn build_pruned(
     plan: &prune::Plan,
     activations: Option<&[Vec<f32>]>,
 ) -> Result<Output> {
-    build_inner(source, expected, dir, &[], Some((plan, activations)), None)
+    build_inner(
+        source,
+        expected,
+        dir,
+        &[],
+        Some((plan, activations)),
+        None,
+        None,
+    )
 }
 
 pub fn build_ablated(
@@ -256,7 +265,16 @@ pub fn build_ablated(
     dir: &Path,
     plan: &ablation::Plan,
 ) -> Result<Output> {
-    build_inner(source, expected, dir, &[], None, Some(plan))
+    build_inner(source, expected, dir, &[], None, Some(plan), None)
+}
+
+pub fn build_rotated(
+    source: &Path,
+    expected: &str,
+    dir: &Path,
+    rotation: &rotation::Rotation,
+) -> Result<Output> {
+    build_inner(source, expected, dir, &[], None, None, Some(rotation))
 }
 
 fn build_inner(
@@ -266,6 +284,7 @@ fn build_inner(
     operations: &[Operation],
     pruning: Option<(&prune::Plan, Option<&[Vec<f32>]>)>,
     ablation: Option<&ablation::Plan>,
+    rotation: Option<&rotation::Rotation>,
 ) -> Result<Output> {
     ensure!(crate::is_digest(expected), "expected a lowercase SHA-256");
     ensure!(
@@ -312,6 +331,13 @@ fn build_inner(
     for &name in writers.keys() {
         groups.entry(name).or_default();
     }
+    let rotated = rotation
+        .map(|rotation| rotation.dense_writers(&header))
+        .transpose()?
+        .unwrap_or_default();
+    for &name in rotated.keys() {
+        groups.entry(name).or_default();
+    }
     let mut tensors = Vec::new();
     let mut records = Vec::new();
     let mut edited = 0;
@@ -321,7 +347,7 @@ fn build_inner(
         let [start, end] = t.data_offsets;
         edited += end - start;
         ensure!(
-            end > start && (ablation.is_some() || edited <= MAX_EDIT_BYTES),
+            end > start && (ablation.is_some() || rotation.is_some() || edited <= MAX_EDIT_BYTES),
             "edited tensors exceed scratch limit or are empty"
         );
         let offset = header.payload_start + start;
@@ -337,6 +363,9 @@ fn build_inner(
         }
         if let Some(layer) = writers.get(name) {
             layer.apply(t, &mut after)?;
+        }
+        if let Some(pairs) = rotated.get(name) {
+            rotation::rotate(&mut after, t.shape[1] as usize, pairs);
         }
         for (a, b) in before.iter_mut().zip(&after) {
             *a ^= *b;
@@ -358,7 +387,8 @@ fn build_inner(
         });
     }
     ensure!(
-        (operations.is_empty() && pruning.is_none() && ablation.is_none()) || !records.is_empty(),
+        (operations.is_empty() && pruning.is_none() && ablation.is_none() && rotation.is_none())
+            || !records.is_empty(),
         "no stored weight changes"
     );
     child.sync_all()?;

@@ -4,6 +4,14 @@ This file records the notable changes to Model Brewery. The format follows [Keep
 
 ## [Unreleased]
 
+### Added
+
+- **Rotate neurons**: import a list of 90 degree MLP column rotations (also a Rogue `edits.json`) and apply it to standalone SafeTensors or indexed Qwen4 MoE scratch, with `rotate_neurons` over REST, MCP and the Edits page. The edit can weaken safeguards and reduce accuracy.
+
+### Changed
+
+- The worker protocol is 4. Update workers and remote editors: the controller refuses a rotation on an older one.
+
 ### Fixed
 
 - Heretic jobs load the model on a GPU again. Transformers looked for GPU kernels on the Hub, but the job has no network. Run `tools/heretic/setup.sh` again to install the new launcher.
