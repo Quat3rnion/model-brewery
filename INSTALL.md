@@ -17,14 +17,12 @@ A release is a pre-release. Model Brewery is not release-qualified.
 
 ### Release requirements
 
-- Linux x86_64 with glibc 2.35 or later, for example Ubuntu 22.04 or later.
+- Linux x86_64 with glibc 2.39 or later, for example Ubuntu 24.04 or later.
+  For an older system, [build from source](#get-the-source).
 - A working systemd user manager.
-- The shared libraries of SQLite, libstdc++ and libgomp. On Ubuntu:
-  `sudo apt install libsqlite3-0 libstdc++6 libgomp1`.
-- Python 3.11 or later at `/usr/bin/python3` for the
-  [update command](#update-a-release) and the
-  [weight runtime](#add-the-weight-runtime). Ubuntu 22.04 has Python 3.10:
-  the controller and the workers run there, but these two steps do not.
+- The shared libraries of SQLite, libstdc++ and libgomp.
+- Python 3.11 or later at `/usr/bin/python3`.
+  On Ubuntu: `sudo apt install libsqlite3-0 libstdc++6 libgomp1 python3`.
 - `curl` and [`gh`](https://cli.github.com/) for the download and the checks.
 
 ### Download and verify

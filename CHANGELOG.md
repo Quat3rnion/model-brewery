@@ -25,6 +25,7 @@ This file records the notable changes to Model Brewery. The format follows [Keep
 - Paged job and conversion history, and a change feed ([#13]).
 - A CI job for the Python tools and the native CPU tests ([#13]).
 - One command, `./check`, that runs the checks of CI, with security scans and coverage floors.
+- Release packages for Linux x86_64: one packaging script, a list of third-party licenses, an SBOM, a release workflow with a build provenance attestation, and `--version` in the four binaries.
 
 ### Changed
 
@@ -37,6 +38,7 @@ This file records the notable changes to Model Brewery. The format follows [Keep
 
 ### Fixed
 
+- The weight runtime starts on Debian and Ubuntu, where NumPy loads its BLAS library through `/etc/alternatives`.
 - A dead supervisor fails its job, and the next job starts ([#13]).
 - A job that a worker refuses fails with the reason ([#13]).
 - A bad host policy or a panic no longer stops the service ([#13]).

@@ -65,6 +65,9 @@ class Release(unittest.TestCase):
                 release.version(self.root)
             self.put(name, before)
 
+    def test_the_repository_has_one_version(self):
+        release.version()
+
     def test_notes_are_the_section_of_the_version(self):
         notes = release.notes(self.root, "0.2.0")
         self.assertIn("- A fix.", notes)

@@ -24,7 +24,16 @@ rust=(fmt clippy rust-test rust-hf)
 tools=(python native kernel-trace)
 security=(scans)
 coverage=(coverage)
-slow=" flows browser rust-hf native kernel-trace coverage "
+# The release build, its install and one job.
+packaging=(package)
+slow=" flows browser rust-hf native kernel-trace coverage package "
+
+package_test() (
+  dist=$(mktemp -d)
+  trap 'rm -rf "$dist"' EXIT
+  python3 -B deploy/package.py build --output "$dist"
+  python3 -B ci/smoke_release.py "$dist"
+)
 
 run_part() {
   case $1 in
@@ -58,6 +67,14 @@ run_part() {
     kernel-trace) bash qualification/conversion-kernel-trace-test.sh ;;
     scans) ci/security.sh ;;
     coverage) ci/coverage.sh ;;
+    package)
+      # deploy/package.py refuses a tree with changes. CI is always clean.
+      if [ -n "$(git status --porcelain)" ]; then
+        echo "SKIP package: the tree has changes; commit them first"
+      else
+        package_test
+      fi
+      ;;
     *)
       echo "unknown job or part: $1" >&2
       exit 2
@@ -80,7 +97,7 @@ for argument in "$@"; do
   esac
 done
 if [ ${#selected[@]} -eq 0 ]; then
-  selected=("${rust[@]}" "${web[@]}" "${tools[@]}" "${security[@]}" "${coverage[@]}")
+  selected=("${rust[@]}" "${web[@]}" "${tools[@]}" "${security[@]}" "${coverage[@]}" "${packaging[@]}")
 fi
 
 for part in "${selected[@]}"; do

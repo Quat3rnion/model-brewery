@@ -6,7 +6,7 @@ Model Brewery is a Linux workbench for inspecting, editing, converting and evalu
 
 Model Brewery is a work in progress. [Issues](https://github.com/Quat3rnion/model-brewery/issues) and [pull requests](https://github.com/Quat3rnion/model-brewery/pulls) are welcome.
 
-**Start here:** [Install Model Brewery](INSTALL.md). The guide sets up a loopback user service, installs the agent skills, and tells the installing agent to ask before adding extra worker hosts. You can start the controller without a GPU or a worker.
+**Start here:** [Install Model Brewery](INSTALL.md), from a [release package](INSTALL.md#install-from-a-release) or from source. The guide sets up a loopback user service, installs the agent skills, and tells the installing agent to ask before adding extra worker hosts. You can start the controller without a GPU or a worker.
 
 ## What you can do
 
