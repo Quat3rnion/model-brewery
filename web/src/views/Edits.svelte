@@ -31,6 +31,7 @@
   import CheckMetrics from '../components/trace/CheckMetrics.svelte';
   import RegisteredMarker from '../components/trace/RegisteredMarker.svelte';
   import RunChecks from '../components/trace/RunChecks.svelte';
+  import JudgeAnswers from '../components/trace/JudgeAnswers.svelte';
   import RotateNeurons from '../components/trace/RotateNeurons.svelte';
   import RotationLists from '../components/trace/RotationLists.svelte';
   import type { RotationList } from '../lib/contract.gen';
@@ -425,6 +426,7 @@
 
           {#if selected.state === 'scratch' && selected.kind === 'scratch'}
             {#key selected.id}<RunChecks rev={selected} {measurable} onchecked={() => void poll.refresh()} />{/key}
+            {#key selected.id}<JudgeAnswers rev={selected} {measurable} />{/key}
           {/if}
 
           {#if selected.state === 'publish_requested'}

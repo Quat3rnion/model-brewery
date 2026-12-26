@@ -271,6 +271,7 @@ const KIND_TITLES = {
   scratch_locate_edit: 'Locate edit',
   scratch_gguf: 'Scratch GGUF export',
   scratch_checks: 'Scratch checks',
+  scratch_answer_check: 'Judged answer check',
   screen_ablation: 'Ablation screen',
   qwen4_ablation_screen: 'Qwen4 ablation screen',
   heretic: 'Heretic run',

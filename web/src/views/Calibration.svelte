@@ -60,6 +60,7 @@
     <p class="muted small">
       Open expert usage, expert maps, profile size previews, or Halogen speculation reports. Reviewing a file does not change a checkpoint.
     </p>
+    <p class="small"><a href="#/calibration/labels">Label answers for judge calibration</a></p>
   </div>
 
   <section class="panel" aria-labelledby="open-h">

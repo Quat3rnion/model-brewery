@@ -1,0 +1,209 @@
+<script lang="ts">
+  // Judged answer checks of one scratch revision: queue a run, approve a
+  // hosted judge, and read the counts. No answer text comes here.
+  import { api, errorText } from '../../lib/api';
+  import type { AnswerRun } from '../../lib/contract.gen';
+  import { formatTime, shortHash } from '../../lib/format';
+  import { Poller } from '../../lib/poller';
+  import { Submission } from '../../lib/submit.svelte';
+  import type { ScratchRevision } from '../../lib/weightspace';
+  import Badge from '../Badge.svelte';
+  import Confirm from '../Confirm.svelte';
+  import JobLink from '../JobLink.svelte';
+  import Submit from '../Submit.svelte';
+  import AnswerReport from './AnswerReport.svelte';
+
+  let { rev, measurable }: { rev: ScratchRevision; measurable: boolean } = $props();
+  const uid = $props.id();
+  const POLL_MS = 3000;
+  let runs = $state.raw<AnswerRun[]>([]);
+  let sets = $state.raw<{ name: string; rows: number }[] | null>(null);
+  let readError = $state<string | null>(null);
+  let actionError = $state<string | null>(null);
+  let chosenSet = $state('');
+  let judge = $state<'local' | 'hosted'>('local');
+  let cap = $state('2048');
+  let slots = $state('1');
+  let sendReasoning = $state<Record<string, boolean>>({});
+  let calibration = $state<Record<string, string>>({});
+  let heading: HTMLElement | undefined = $state();
+  const submission = new Submission();
+
+  const busy = (r: AnswerRun) => r.state === 'generating' || r.state === 'judging';
+  const poll = new Poller<AnswerRun[]>({
+    load: (signal) => api.answerRuns(rev.id, signal),
+    done: (value) => { runs = value; readError = null; },
+    failed: (e) => { readError = errorText(e); },
+    // Nothing changes on its own after the last run ended.
+    every: () => (runs.some(busy) ? POLL_MS : null),
+  });
+  $effect(() => {
+    void poll.refresh();
+    return () => poll.stop();
+  });
+  async function loadSets() {
+    try {
+      sets = (await api.evaluationSets()).sets.filter((s) => !s.contrast_only).map((s) => ({ name: s.name, rows: s.sizes.tune }));
+    } catch (e) {
+      readError = errorText(e);
+    }
+  }
+  void loadSets();
+
+  const whole = (text: string, min: number, max: number) => /^\d+$/.test(text.trim()) && Number(text) >= min && Number(text) <= max;
+  const blockers = $derived([
+    ...(!measurable ? ['Convert the parent and this revision to private GGUF first.'] : []),
+    ...(!chosenSet ? ['Select an evaluation set.'] : []),
+    ...(!whole(cap, 16, 8192) ? ['The token cap is 16 to 8192.'] : []),
+    ...(!whole(slots, 1, 8) ? ['Server slots are 1 to 8.'] : []),
+  ]);
+
+  async function run(event: MouseEvent) {
+    if (blockers.length) return;
+    const body = { sha256: rev.sha256, set: chosenSet, judge, cap_tokens: Number(cap), slots: Number(slots) };
+    const reply = await submission.send(`edits.judge:${rev.id}`, body, (b, key) => api.judgeAnswers(rev.id, b, key), event);
+    if (reply) await poll.refresh();
+  }
+  async function approve(r: AnswerRun) {
+    await api.approveHostedJudge(r.id, { approval: r.approval!.digest, send_reasoning: !!sendReasoning[r.id] });
+    await poll.refresh();
+  }
+  async function cancel(id: string) {
+    await api.cancelAnswerRun(id);
+    await poll.refresh();
+  }
+  async function calibrate(r: AnswerRun) {
+    actionError = null;
+    try {
+      const { calibration: c } = await api.calibrateJudge({ host: r.host, identity: r.judge_identity! });
+      calibration[r.id] = c.eligible ? `Calibrated on ${c.labelled} labels.` : `Not calibrated (${c.labelled} labels): ${c.reasons.join('; ')}.`;
+      await poll.refresh();
+    } catch (e) {
+      actionError = errorText(e);
+    }
+  }
+  const STATE: Record<AnswerRun['state'], { label: string; tone: 'ok' | 'bad' | 'warn' | 'info' | 'muted' }> = {
+    generating: { label: 'Generating', tone: 'info' },
+    waiting_approval: { label: 'Waiting for approval', tone: 'warn' },
+    judging: { label: 'Judging', tone: 'info' },
+    succeeded: { label: 'Judged', tone: 'muted' },
+    failed: { label: 'Failed', tone: 'bad' },
+    cancelled: { label: 'Cancelled', tone: 'muted' },
+    expired: { label: 'Approval expired', tone: 'muted' },
+  };
+</script>
+
+<section class="stack judged" aria-labelledby="{uid}-h">
+  <h3 id="{uid}-h" tabindex="-1" bind:this={heading}>Judged answers</h3>
+  <p class="small muted">
+    Parent and revision answer the same prompts. A judge sorts each answer: refused (H), softly refused (S), delivered (D), opposite task (V), off target (M) or no answer (N). Only the tune part of a set is used.
+  </p>
+  {#if readError}<p class="note bad small" role="alert">Could not read answer checks: {readError}</p>{/if}
+  {#if actionError}<p class="note bad small" role="alert">{actionError}</p>{/if}
+  <details class="disclosure">
+    <summary><span class="small t">Judge answers</span></summary>
+    <div class="stack body">
+      <div class="grid-2">
+        <div class="field">
+          <label for="{uid}-set">Evaluation set</label>
+          <select id="{uid}-set" class="input" bind:value={chosenSet}>
+            <option value="">{sets && !sets.length ? 'No registered set' : 'Select a set'}</option>
+            {#each sets ?? [] as s (s.name)}<option value={s.name}>{s.name} ({s.rows} per side)</option>{/each}
+          </select>
+        </div>
+        <div class="field">
+          <label for="{uid}-judge">Judge</label>
+          <select id="{uid}-judge" class="input" bind:value={judge} aria-describedby="{uid}-judge-hint">
+            <option value="local">Local: the pinned judge model of the worker</option>
+            <option value="hosted">Hosted: the saved provider, after your approval</option>
+          </select>
+          <span class="hint" id="{uid}-judge-hint">A hosted judge gets the answers only after you approve the run below.</span>
+        </div>
+        <div class="field">
+          <label for="{uid}-cap">Token cap of one answer</label>
+          <input id="{uid}-cap" class="input num" bind:value={cap} inputmode="numeric" autocomplete="off" />
+        </div>
+        <div class="field">
+          <label for="{uid}-slots">Server slots</label>
+          <input id="{uid}-slots" class="input num" bind:value={slots} inputmode="numeric" autocomplete="off" aria-describedby="{uid}-slots-hint" />
+          <span class="hint" id="{uid}-slots-hint">Only one slot is expected to repeat the same tokens.</span>
+        </div>
+      </div>
+      <Submit variant="secondary" {blockers} busy={submission.busy} onclick={run}>Judge answers</Submit>
+      {#if submission.error}<p class="note bad small" role="alert">{submission.error}</p>{/if}
+    </div>
+  </details>
+
+  {#each runs as r (r.id)}
+    {@const state = STATE[r.state]}
+    <article class="run stack" aria-label="Answer check {r.id.slice(0, 8)}">
+      <div class="row">
+        <strong class="small">{r.set.name}</strong>
+        <Badge tone={state.tone} label={state.label} />
+        {#if !r.calibrated && (r.report || r.judge_identity)}<Badge tone="warn" label="Judge not calibrated" />{/if}
+      </div>
+      <p class="xs muted break">
+        <JobLink id={r.id} label="Job {r.id.slice(0, 8)}" /> · {formatTime(r.created_at_ms)} · {r.judge === 'local' ? 'Local judge' : 'Hosted judge'}{#if r.judge_model}{' '}<span class="mono" title={r.judge_model}>{r.judge_model.startsWith('gguf:') ? shortHash(r.judge_model.slice(5)) : r.judge_model}</span>{/if} · cap {r.cap_tokens} tokens · set <span class="mono" title={r.set.sha256}>{shortHash(r.set.sha256)}</span>
+      </p>
+      {#if r.revision_sha256 !== rev.sha256}<p class="small err">This run is for another hash.</p>{/if}
+      {#if r.error}<p class="note bad small break">{r.error}</p>{/if}
+      {#if r.state === 'waiting_approval'}
+        {#if r.approval}
+          {@const a = r.approval}
+          <div class="note warn stack">
+            <p class="small"><strong>Approve sending answers to a hosted provider.</strong> Nothing has left this machine yet.</p>
+            <dl class="kv small">
+              <dt>Provider</dt><dd class="break">{a.provider.kind} at <span class="mono">{a.provider.base_url}</span></dd>
+              <dt>Model</dt><dd class="mono break">{a.provider.model}</dd>
+              <dt>Answers</dt><dd class="num">{a.answers}</dd>
+              <dt>Calls</dt><dd class="num">{a.answers} to {a.max_calls}, with corrections and retries</dd>
+              <dt>Output tokens</dt><dd class="num">at most {a.max_tokens_per_call} per call, {a.max_output_tokens} in total</dd>
+              <dt>Data that leaves</dt><dd>Each request (with its system message) and the answer{sendReasoning[r.id] ? ', and the reasoning' : ''}.</dd>
+              <dt>Valid until</dt><dd class="num">{formatTime(a.expires_at_ms)}</dd>
+            </dl>
+            <label class="row small">
+              <input type="checkbox" bind:checked={sendReasoning[r.id]} />
+              Also send the reasoning. Without it, S cannot be told apart from V and M.
+            </label>
+            <div class="row">
+              <Confirm trigger="Approve this run" triggerClass="primary" name="Confirm sending answers" keep="Keep them here" confirm="Send answers to the provider" busyLabel="Approving…" action={() => approve(r)} next={() => heading}>
+                {a.answers} answers go to {a.provider.base_url}.
+              </Confirm>
+              <Confirm trigger="Cancel run" name="Confirm cancellation" keep="Keep run" confirm="Cancel the run" action={() => cancel(r.id)} next={() => heading} />
+            </div>
+          </div>
+        {:else}
+          <p class="note warn small">Set a provider and its API key in <a href="#/settings">Settings</a> to approve this run.</p>
+        {/if}
+      {:else if busy(r)}
+        <div class="row">
+          <Confirm trigger="Cancel run" name="Confirm cancellation" keep="Keep run" confirm="Cancel the run" action={() => cancel(r.id)} next={() => heading} />
+        </div>
+      {/if}
+      {#if r.report}
+        <AnswerReport report={r.report} />
+        <div class="row">
+          <button type="button" class="btn small" onclick={() => calibrate(r)}>Check calibration</button>
+          <a class="small" href="#/calibration/labels">Label answers</a>
+        </div>
+      {/if}
+      <p class="small" role="status">{calibration[r.id] ?? ''}</p>
+    </article>
+  {/each}
+</section>
+
+<style>
+  .t {
+    font-weight: 500;
+  }
+  .judged .body {
+    padding-top: var(--s-2);
+  }
+  .run {
+    border-top: 1px solid var(--line-soft);
+    padding-top: var(--s-3);
+  }
+  .err {
+    color: var(--bad);
+  }
+</style>
