@@ -2,6 +2,7 @@
 import { defineConfig, type Plugin } from 'vite';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { writeFileSync } from 'node:fs';
 
 // Production: the controller serves web/dist and /api on one loopback origin.
 //
@@ -56,6 +57,25 @@ const devGuard: Plugin = {
   },
 };
 
+// deploy/package.py lists the licenses of the npm packages that are in the
+// bundle. It names the output file in BREWERY_BUNDLED_PACKAGES.
+const bundledPackages: Plugin = {
+  name: 'brewery-bundled-packages',
+  generateBundle() {
+    const output = process.env.BREWERY_BUNDLED_PACKAGES;
+    if (!output) return;
+    const names = new Set<string>();
+    for (const id of this.getModuleIds()) {
+      const name = id.split('/node_modules/').pop()!.match(/^(@[^/]+\/)?[^/]+/)?.[0];
+      if (id.includes('/node_modules/') && name) names.add(name);
+      // Helpers that the build tools add to the bundle themselves.
+      const helper = id.match(/^\0(vite|rolldown)\//)?.[1];
+      if (helper) names.add(helper);
+    }
+    writeFileSync(output, JSON.stringify([...names].sort()));
+  },
+};
+
 const proxy = {
   '/api': {
     target: controller.origin,
@@ -70,7 +90,7 @@ const proxy = {
 };
 
 export default defineConfig({
-  plugins: [devGuard, svelte()],
+  plugins: [devGuard, bundledPackages, svelte()],
   base: './',
   build: { outDir: 'dist', emptyOutDir: true, sourcemap: false },
   server: { host: '127.0.0.1', port: DEV_PORT, strictPort: true, proxy },

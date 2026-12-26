@@ -307,3 +307,21 @@ impl Runtime {
         Ok(serde_json::from_slice(&fs::read(data)?)?)
     }
 }
+
+#[cfg(test)]
+mod pin_tests {
+    use super::*;
+
+    // `stage` refuses to run when the sources and the pin differ.
+    #[test]
+    fn the_runtime_pin_covers_the_embedded_sources() {
+        let mut hash = Sha256::new();
+        for &(name, bytes) in SOURCES {
+            hash.update(format!("{name}\0{:x}\n", Sha256::digest(bytes)));
+        }
+        assert_eq!(
+            format!("{:x}", hash.finalize()),
+            HGN_RUNTIME_SHA256.trim_end()
+        );
+    }
+}

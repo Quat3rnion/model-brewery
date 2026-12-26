@@ -31,9 +31,10 @@ Run one command from the repository root before you open a pull request:
 ./check
 ```
 
-It runs clippy, the Rust tests, the web checks and browser tests, the Python and native tests, the security scans, and the coverage measurement. It is slow. It downloads pinned versions of gitleaks, cargo-deny and cargo-llvm-cov into your cache directory and checks their SHA-256. It adds the `llvm-tools-preview` component to the toolchain.
+It runs clippy, the Rust tests, the web checks and browser tests, the Python and native tests, the security scans, the coverage measurement, and the package test. It is slow. It downloads pinned versions of gitleaks, cargo-deny and cargo-llvm-cov into your cache directory and checks their SHA-256. It adds the `llvm-tools-preview` component to the toolchain.
 
-- `./check --fast` leaves out the flow and browser tests, the Hugging Face job tests, the native tests and coverage.
+- `./check --fast` leaves out the flow and browser tests, the Hugging Face job tests, the native tests, coverage and the package test.
+- `./check package` builds the release package, installs it into a temporary `HOME` and runs one job. It needs a clean tree and prints SKIP otherwise.
 - `./check rust`, `./check web`, `./check tools` or `./check security` runs the checks of one CI job. A part name, such as `./check clippy` or `./check coverage`, runs that part only.
 
 The Python runner prints a SKIP line for each file whose packages your host does not have. In CI, a skipped file that [`ci/python-skips.txt`](ci/python-skips.txt) does not name fails the run. The Strata writer test uses `/usr/bin/python3`, or the interpreter in `BREWERY_TEST_PYTHON`, with `numpy` and `zstandard`.
@@ -74,7 +75,44 @@ The controller, dispatcher, workers, and engine are released together.
 
 ## Versions
 
-The project uses [Semantic Versioning](https://semver.org/) from the first release. There is no release yet.
+The project uses [Semantic Versioning](https://semver.org/).
+
+## Make a release
+
+The version has one source: `[workspace.package] version` in [`Cargo.toml`](Cargo.toml). `python3 ci/release.py version` checks the copies.
+
+1. In [CHANGELOG.md](CHANGELOG.md), move the entries of `Unreleased` to a new section `## [X.Y.Z] - YYYY-MM-DD`. Add the link `[X.Y.Z]: https://github.com/Quat3rnion/model-brewery/releases/tag/vX.Y.Z`. Correct each sentence that says that there is no release.
+2. Set the version:
+   - `Cargo.toml`, then `cargo check` to update `Cargo.lock`.
+   - `npm --prefix web version X.Y.Z --no-git-tag-version`, only when the number changes.
+   - Each `version=` line in [INSTALL.md](INSTALL.md).
+3. Run `python3 ci/release.py version --tag vX.Y.Z` and `python3 ci/release.py notes X.Y.Z`. Read the notes.
+4. Merge these changes into `main` through a pull request. Wait until the CI of the merge commit passes.
+5. Optional: run the release workflow without publication, with `gh workflow run release.yml --ref main`.
+6. Tag the merge commit and push the tag:
+
+   ```sh
+   git fetch origin && git tag -a vX.Y.Z -m "Model Brewery X.Y.Z" origin/main
+   git push origin vX.Y.Z
+   ```
+
+The [release workflow](.github/workflows/release.yml) then:
+
+- refuses a tag that differs from the version, is not on `main`, or has no passed CI run of `main`;
+- builds the package on Ubuntu 24.04 with the pinned toolchain ([`deploy/package.py`](deploy/package.py));
+- tests the package in a new job: it installs it as INSTALL.md says, as a normal user in a clean Ubuntu container, and runs one local job;
+- publishes a GitHub release, marked as a pre-release, with the tarball, `SHA256SUMS`, the SBOM, the CHANGELOG section and a build provenance attestation.
+
+A release is not release-qualified. Do not remove that statement from the notes.
+
+To deploy to a host that has the source, build a package with the weight runtime from a clean tree:
+
+```sh
+python3 -B deploy/package.py build --output DIR --runtime \
+  --gguf-python "$GGUF_PY" --dependency-sha256 "$APPROVED_SHA256"
+```
+
+Then activate `DIR/model-brewery-X.Y.Z` with [`deploy/lan/release_activation.py`](deploy/lan/release_activation.py). See [OPERATOR.md](OPERATOR.md#activate-a-release-when-idle) and [Package the local CPU weight runtime](OPERATOR.md#package-the-local-cpu-weight-runtime).
 
 ## License of contributions
 

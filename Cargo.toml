@@ -2,6 +2,10 @@
 resolver = "2"
 members = ["crates/*"]
 
+# The one source of the version. ci/release.py checks the copies.
+[workspace.package]
+version = "0.1.0"
+
 [workspace.lints.clippy]
 # `chunks_exact(N)` reads well for the fixed tensor records here. `as_chunks`
 # would change about 60 sites without a change in behaviour.

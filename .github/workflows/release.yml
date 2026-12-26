@@ -1,0 +1,127 @@
+name: Release
+
+# A tag v* builds, tests and publishes a pre-release. "Run workflow" does the
+# same without publication. CONTRIBUTING.md, "Make a release".
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+
+# Each job states what it needs.
+permissions: {}
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the version
+        if: github.event_name != 'push'
+        run: python3 -B ci/release.py version
+      - name: Check the tag, its place on main, its notes and its CI run
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(python3 -B ci/release.py version --tag "$GITHUB_REF_NAME")
+          python3 -B ci/release.py notes "$version" > /dev/null
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main ||
+            { echo "The tagged commit is not on main." >&2; exit 1; }
+          passed=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow web.yml --branch main \
+            --event push --commit "$GITHUB_SHA" --status success --json databaseId --jq length)
+          test "$passed" -ge 1 ||
+            { echo "CI of main has not passed for this commit." >&2; exit 1; }
+
+  # Ubuntu 24.04 is the oldest hosted image that works: the SQLite of 22.04 is
+  # too old for the controller. The package needs glibc 2.39.
+  build:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      # No dependency cache: a release is built from the locked sources.
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.14'
+      - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev pkg-config
+      - run: rustup toolchain install
+      - run: python3 -B deploy/package.py build --output "$RUNNER_TEMP/dist"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: |
+            ${{ runner.temp }}/dist/*.tar.gz
+            ${{ runner.temp }}/dist/*.cdx.json
+            ${{ runner.temp }}/dist/SHA256SUMS
+          if-no-files-found: error
+
+  # A clean job: it has the artifact and the test scripts, no build output.
+  test:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: ${{ runner.temp }}/dist
+      - run: cd "$RUNNER_TEMP/dist" && sha256sum -c SHA256SUMS
+      # Bubblewrap of the weight runtime needs user namespaces.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: ci/test-release.sh "$RUNNER_TEMP/dist" ubuntu:24.04
+
+  publish:
+    needs: [verify, build, test]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # create the release
+      id-token: write # sign the attestation
+      attestations: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: ${{ runner.temp }}/dist
+      - run: cd "$RUNNER_TEMP/dist" && sha256sum -c SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/dist/*.tar.gz
+      - name: Publish the pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(python3 -B ci/release.py version --tag "$GITHUB_REF_NAME")
+          python3 -B ci/release.py notes "$version" > "$RUNNER_TEMP/notes.md"
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --prerelease --title "Model Brewery $version (pre-release)" \
+            --notes-file "$RUNNER_TEMP/notes.md" "$RUNNER_TEMP"/dist/*

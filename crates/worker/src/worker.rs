@@ -4100,6 +4100,10 @@ fn offline_inference_probe(kind: &str, timeout_secs: Option<u64>) -> Result<Valu
 }
 
 fn main() {
+    if env::args().skip(1).eq(["--version"]) {
+        println!("{}", brewery_worker::version_line("brewery-worker"));
+        return;
+    }
     unsafe {
         libc::umask(0o077);
     }

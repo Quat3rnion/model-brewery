@@ -217,6 +217,10 @@ pub const NOT_A_PATH: ToolId = ToolId::GgufSafetensors;
 /// `engine_env` keys, `worker.json` fields and the variables that Brewery sets
 /// for its own child processes. A trailing `_*` covers a name prefix.
 pub const NOT_EDITABLE: &[(&str, &str)] = &[
+    (
+        "BREWERY_BUILD_REVISION",
+        "set at compile time by the packaging script",
+    ),
     // worker.json fields.
     (
         "root",

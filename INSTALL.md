@@ -1,12 +1,161 @@
 # Install Model Brewery
 
-This guide installs the controller and web page from a Linux clone. It uses a
-user-level systemd service, keeps state outside the clone, and adds no worker
-hosts by default.
+This guide installs the controller and web page. It uses a user-level systemd
+service, keeps state outside the program files, and adds no worker hosts by
+default.
 
 The controller listens on loopback by default. For network access, use the
 [HTTPS gateway](OPERATOR.md#run-the-controller). The gateway does not ask for
 a login. Allow only trusted client networks.
+
+Use a [release](#install-from-a-release). To run a source revision that has no
+release, [build from source](#get-the-source).
+
+## Install from a release
+
+A release is a pre-release. Model Brewery is not release-qualified.
+
+### Release requirements
+
+- Linux x86_64 with glibc 2.39 or later, for example Ubuntu 24.04 or later.
+  For an older system, [build from source](#get-the-source).
+- A working systemd user manager.
+- The shared libraries of SQLite, libstdc++ and libgomp.
+- Python 3.11 or later at `/usr/bin/python3`.
+  On Ubuntu: `sudo apt install libsqlite3-0 libstdc++6 libgomp1 python3`.
+- `curl` and [`gh`](https://cli.github.com/) for the download and the checks.
+
+### Download and verify
+
+Choose the version on the
+[releases page](https://github.com/Quat3rnion/model-brewery/releases). Set
+`version` here and in the install block to it.
+
+```sh
+version=0.1.0
+mkdir -p model-brewery-download && cd model-brewery-download
+gh release download "v$version" --repo Quat3rnion/model-brewery
+sha256sum -c SHA256SUMS
+gh attestation verify "model-brewery-$version-linux-x86_64.tar.gz" \
+  --repo Quat3rnion/model-brewery
+```
+
+The checksum shows that the download is complete. The attestation shows that
+the release workflow of this repository built the tarball. Do not install a
+file that fails one of these checks.
+
+### Install
+
+Run this block in the download directory. It installs each release in its own
+directory, named after its Git revision.
+
+<!-- release-install: ci/smoke_release.py runs this block. -->
+
+```sh
+set -eu
+version=0.1.0
+base="$HOME/.local/share/model-brewery"
+
+for path in "$base/state" "$base/current"; do
+  if [ -e "$path" ] || [ -L "$path" ]; then
+    printf 'Path already exists; see "Update a release": %s\n' "$path" >&2
+    exit 1
+  fi
+done
+
+sha256sum -c SHA256SUMS
+mkdir -p "$base/releases"
+unpack="$(mktemp -d "$base/releases/.unpack-XXXXXX")"
+tar -xzf "model-brewery-$version-linux-x86_64.tar.gz" -C "$unpack"
+release="$base/releases/$(cat "$unpack/model-brewery-$version/REVISION")"
+if [ -e "$release" ]; then
+  printf 'Release path already exists; inspect it: %s\n' "$release" >&2
+  exit 1
+fi
+mv "$unpack/model-brewery-$version" "$release"
+rmdir "$unpack"
+(cd "$release" && sha256sum --quiet -c SHA256SUMS)
+
+install -d -m 700 "$base/state"
+ln -s "$release" "$base/current"
+```
+
+The `state` directory holds the controller database and the SSH host
+definitions. Keep it when you update or stop the service.
+
+### Add the weight runtime
+
+The CPU weight runtime serves weight inspection and weight editing. It copies
+NumPy and PyYAML of the host's Python, so it works only with that Python
+version. For this reason the release does not contain it, or `editor.tar` for
+SSH editor workers. Skip this step if you do not need them.
+
+The command needs Python 3.11 or later, NumPy, PyYAML and Bubblewrap with
+working unprivileged user namespaces. On Ubuntu:
+`sudo apt install python3-numpy python3-yaml bubblewrap`. Some systems, such as
+Ubuntu 24.04, restrict unprivileged user namespaces; then the command stops and
+changes nothing.
+
+```sh
+cd "$HOME/.local/share/model-brewery/current"
+python3 -B deploy/package.py add-runtime .
+```
+
+The command checks the release files, builds the runtime from the `gguf-py`
+copy in the release and the two Python packages of the host, writes
+`editor.tar`, and writes `SHA256SUMS` again. After an update of Python, NumPy
+or PyYAML, install the release again in a new directory.
+
+### Start
+
+Create the service with [Install the user service](#install-the-user-service).
+Then [verify it](#verify-the-service-and-settings-api). For a static worker,
+see [Add a static local worker](#add-a-static-local-worker); the binaries are
+in `~/.local/share/model-brewery/current/bin`.
+
+### Update a release
+
+[Download and verify](#download-and-verify) the new version. Unpack it into a
+staging directory, add the weight runtime if the old release has it, and run
+the activation command of the new release:
+
+```sh
+set -eu
+version=0.1.0
+base="$HOME/.local/share/model-brewery"
+mkdir -p "$base/staging"
+unpack="$(mktemp -d "$base/staging/XXXXXX")"
+tar -xzf "model-brewery-$version-linux-x86_64.tar.gz" -C "$unpack"
+new="$unpack/model-brewery-$version"
+# python3 -B "$new/deploy/package.py" add-runtime "$new"
+python3 -B "$new/deploy/lan/release_activation.py" \
+  --unit model-brewery.service --data "$base/state" --port 4141 --no-bridge \
+  "$new"
+```
+
+Add `--dry-run` first to see the plan. The command waits until no job runs,
+installs the release under `releases/`, switches the service, checks it and
+restores the old release if a check fails. With the gateway, give
+`--bridge-unit` and `--front-url` in place of `--no-bridge`. See
+[Activate a release when idle](OPERATOR.md#activate-a-release-when-idle).
+
+### Roll back a release
+
+A failed update rolls back by itself. To go back later, activate the old
+release directory with the script of the current one:
+
+```sh
+set -eu
+base="$HOME/.local/share/model-brewery"
+python3 -B "$base/current/deploy/lan/release_activation.py" \
+  --unit model-brewery.service --data "$base/state" --port 4141 --no-bridge \
+  "$base/releases/<old revision>"
+```
+
+A new release can change the database so that an old one cannot read it. Then
+the activation fails and restores the current release. To downgrade after such a
+change, you must also restore the database backup that the update saved in
+`releases/<new revision>/activation/<id>/`. The work after the update is lost.
 
 ## Get the source
 
@@ -17,7 +166,7 @@ git clone https://github.com/Quat3rnion/model-brewery.git
 cd model-brewery
 ```
 
-## Requirements
+## Requirements to build from source
 
 - Linux with a working systemd user manager.
 - Rust 1.89 or later. With rustup, `rust-toolchain.toml` selects 1.99.1.
@@ -55,7 +204,7 @@ npm --prefix web run build
 
 The Rust binaries go to `target/release/`. The web page goes to `web/dist/`.
 
-## Install a release
+## Install a build
 
 Install each source revision in its own directory. This keeps a running
 release separate from the clone and preserves earlier releases.
@@ -259,7 +408,10 @@ already exists:
 ```sh
 set -eu
 
-install -m 600 -D deploy/lan/model-brewery-failure@.service \
+# A clone has the first file, a release has the second.
+failure=deploy/lan/model-brewery-failure@.service
+[ -e "$failure" ] || failure="$HOME/.local/share/model-brewery/current/deploy/lan/model-brewery-failure.service.in"
+install -m 600 -D "$failure" \
   "$HOME/.config/systemd/user/model-brewery-failure@.service"
 
 unit="$HOME/.config/systemd/user/model-brewery.service"
@@ -442,6 +594,9 @@ confirmation step.
 
 ## Stop and update
 
+This section is for a build from source. For a release, see
+[Update a release](#update-a-release).
+
 Stop the service without deleting state:
 
 ```sh
@@ -460,7 +615,7 @@ them too, run `systemctl --user kill --kill-whom=all model-brewery.service`.
 
 To update, build from the new source revision with the commands in
 [Build](#build). Then run the first block in
-[Install a release](#install-a-release) with
+[Install a build](#install-a-build) with
 `release="$base/staging/$release_id"`, add any optional files, and write
 `SHA256SUMS`. Do not recreate or replace the state directory.
 

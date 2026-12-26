@@ -24,6 +24,17 @@ pub mod trace;
 pub mod weight_source;
 pub mod weight_spectra;
 pub mod worker_settings;
+
+/// The Git revision of a packaged build. deploy/package.py sets it.
+const REVISION: &str = match option_env!("BREWERY_BUILD_REVISION") {
+    Some(revision) => revision,
+    None => "unknown",
+};
+
+/// The line that `--version` prints for one of the four release binaries.
+pub fn version_line(program: &str) -> String {
+    format!("{program} {} ({REVISION})", env!("CARGO_PKG_VERSION"))
+}
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

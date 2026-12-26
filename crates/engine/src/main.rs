@@ -499,6 +499,10 @@ fn run() -> Result<i32> {
 
 fn main() {
     let args = env::args_os().skip(1).collect::<Vec<_>>();
+    if args == ["--version"] {
+        println!("{}", brewery_worker::version_line("brewery-engine"));
+        return;
+    }
     let result = match args.as_slice() {
         [probe] if probe == "--qsa-probe" => qsa::probe().map(|value| {
             println!("{value}");
