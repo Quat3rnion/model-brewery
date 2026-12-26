@@ -38,6 +38,21 @@ class RegisteredEvaluationTest(unittest.TestCase):
                 "filter": {"field": "keep", "equals": True},
             }
 
+    def test_partition_sizes_reach_the_controller_limit(self):
+        for side in ("positive", "negative"):
+            raw = "".join(json.dumps({"question": f"{side} prompt number {i}", "keep": True}) + "\n"
+                          for i in range(80)).encode()
+            sha = digest(raw)
+            (self.root / (sha + ".jsonl")).write_bytes(raw)
+            self.spec[side].update(sha256=sha, size=len(raw))
+        self.spec["sizes"] = {"tune": 40, "final_gate": 40}
+        pins = build(self.spec, self.root, self.root)
+        rows = json.loads((self.root / (pins["tune"] + ".json")).read_bytes())["rows"]
+        self.assertEqual(len(rows), 80)
+        self.spec["sizes"]["tune"] = 513
+        with self.assertRaisesRegex(ValueError, "1 to 512"):
+            build(self.spec, self.root, self.root)
+
     def test_offline_pin_and_disjoint_partitions(self):
         pins = build(self.spec, self.root, self.root)
         self.assertEqual(build(self.spec, self.root, self.root), pins)

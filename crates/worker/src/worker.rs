@@ -2051,7 +2051,7 @@ impl Worker {
                 }
             }
             if job.kind == judge::JOB
-                && let Err(reason) = judge_configured(&job, &self.cfg.engine_env)
+                && let Err(reason) = judge_configured(job, &self.cfg.engine_env)
             {
                 return Ok(Reply::error(reason.to_string()));
             }

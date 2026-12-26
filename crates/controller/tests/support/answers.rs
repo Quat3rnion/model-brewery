@@ -525,3 +525,42 @@ fn mcp_judges_answers_and_cannot_approve() {
         assert!(!list.contains(absent), "{absent}");
     }
 }
+
+#[test]
+fn an_expired_approval_and_a_restart_send_nothing_more() {
+    let (base, requests) = agent::mock();
+    let mut t = Test::new();
+    let ready = ready(&mut t);
+    configure(&t, &base, "judge-one");
+    let prepare = |t: &Test| {
+        settle(t, &start(t, &ready, "hosted"));
+        let run = wait_state(t, &ready, "waiting_approval");
+        let id = run["id"].as_str().unwrap().to_owned();
+        (id, run["approval"]["digest"].clone())
+    };
+    let (id, digest) = prepare(&t);
+    t.stop();
+    let db = rusqlite::Connection::open(t.root.path().join("state/controller.db")).unwrap();
+    db.execute(
+        "UPDATE answer_runs SET body=json_set(body,'$.expires_at_ms',1) WHERE id=?1",
+        [&id],
+    )
+    .unwrap();
+    drop(db);
+    t.launch();
+    let approve = |id: &str| format!("/api/answer-runs/{id}/approve-hosted");
+    ok(&t, &approve(&id), json!({"approval":digest}), 409);
+    assert_eq!(newest(&t, &ready)["state"], "expired");
+    assert!(requests.recv_timeout(Duration::from_millis(300)).is_err());
+
+    let (id, digest) = prepare(&t);
+    ok(&t, &approve(&id), json!({"approval":digest}), 202);
+    let held = requests.recv_timeout(Duration::from_secs(8)).unwrap();
+    t.stop();
+    drop(held);
+    t.launch();
+    let run = newest(&t, &ready);
+    assert_eq!(run["state"], "failed", "{run}");
+    ok(&t, &approve(&id), json!({"approval":digest}), 409);
+    assert!(requests.recv_timeout(Duration::from_millis(500)).is_err());
+}

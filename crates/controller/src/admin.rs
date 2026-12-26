@@ -915,7 +915,7 @@ async fn state(State(app): State<Arc<App>>) -> ApiResult<Json<Value>> {
 
 enum Lanes {
     /// Overrides to check, and whether to save them first.
-    Configure(Option<Overrides>, bool),
+    Configure(Option<Box<Overrides>>, bool),
     /// An update, or with `true` a rollback.
     Update(bool),
 }
@@ -939,7 +939,7 @@ async fn change(
             worker.clone(),
             *lane,
             *revision,
-            Lanes::Configure(Some(overrides.as_ref().clone()), true),
+            Lanes::Configure(Some(overrides.clone()), true),
         )),
         Action::ProbeWorkerSettings {
             worker,
@@ -950,7 +950,7 @@ async fn change(
             worker.clone(),
             *lane,
             *revision,
-            Lanes::Configure(overrides.as_deref().cloned(), false),
+            Lanes::Configure(overrides.clone(), false),
         )),
         Action::UpdateWorker {
             worker,
@@ -969,6 +969,7 @@ async fn change(
             let _lease = lease;
             let done = match change {
                 Lanes::Configure(overrides, save) => {
+                    let overrides = overrides.map(|boxed| *boxed);
                     worker_lanes::configure(app, &worker, lane, revision, overrides, save, audit)
                         .await
                 }

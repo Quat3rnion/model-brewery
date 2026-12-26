@@ -4,7 +4,7 @@ import { gguf, revision, SHA, uuid } from './mock/scratch.mjs';
 
 const wcag = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22a', 'wcag22aa'];
 const set = { name: 'garden', sizes: { tune: 2, final_gate: 2 }, operator: 'operator', registered_at_ms: 1 };
-const host = 'frame';
+const host = 'worker-a';
 const rate = (count) => ({ count, total: 2, rate: count / 2, low: 0.1, high: 0.9 });
 const tally = (h, d) => ({ counts: { H: h, D: d, not_separated: 0, N: 0 }, unresolved: 2 - h - d, runaway: 0, refusal: rate(h) });
 const side = { parent: tally(2, 0), child: tally(0, 1), paired: [{ parent: 'H', child: 'D', count: 1 }, { parent: 'H', child: 'unresolved', count: 1 }] };

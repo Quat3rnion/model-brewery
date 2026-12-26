@@ -74,8 +74,8 @@ def build(spec, sources, output):
     from hashlib import sha256
 
     sizes = spec["sizes"]
-    if any(type(sizes[p]) is not int or not 1 <= sizes[p] <= 32 for p in PARTITIONS):
-        raise ValueError("partition sizes must be 1 to 32 per side")
+    if any(type(sizes[p]) is not int or not 1 <= sizes[p] <= 512 for p in PARTITIONS):
+        raise ValueError("partition sizes must be 1 to 512 per side")
     groups = {side: source_rows(spec[side], sources) for side in SIDES}
     overlap = groups["positive"].keys() & groups["negative"].keys()
     rows = {p: [] for p in PARTITIONS}
