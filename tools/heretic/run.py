@@ -345,6 +345,24 @@ def study_trials(directory, budget, selected):
     return sorted(trials, key=lambda row: row["index"])
 
 
+def job_environment(root, work, config, cpu):
+    env = {
+        "PATH": f"{root}/venv/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": str(work),
+        "TMPDIR": str(work), "HF_HOME": str(work / "hf"), "HF_HUB_OFFLINE": "1",
+        "HF_DATASETS_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "HF_HUB_DISABLE_TELEMETRY": "1",
+        # Transformers looks for GPU kernels on the Hub by default, and the job is offline.
+        "USE_HUB_KERNELS": "NO",
+        "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1", "TERM": "dumb",
+        "NO_COLOR": "1", "OMP_NUM_THREADS": "4", "MKL_NUM_THREADS": "4",
+        "HERETIC_CONFIG_FILE": str(config),
+    }
+    if cpu:
+        env["CUDA_VISIBLE_DEVICES"] = ""
+    elif "CUDA_VISIBLE_DEVICES" in os.environ:
+        env["CUDA_VISIBLE_DEVICES"] = os.environ["CUDA_VISIBLE_DEVICES"]
+    return env
+
+
 def run(root, run_dir, source, options, *, cpu=False, assets=None):
     root = root.resolve(strict=True)
     indexed = source.is_dir()
@@ -445,18 +463,7 @@ def run(root, run_dir, source, options, *, cpu=False, assets=None):
                    "--ro-bind", str(base), str(base),
                    "--ro-bind", str(root / BRIDGE), str(root / BRIDGE),
                    "--chdir", str(work), "--"]
-        env = {
-            "PATH": f"{root}/venv/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": str(work),
-            "TMPDIR": str(work), "HF_HOME": str(work / "hf"), "HF_HUB_OFFLINE": "1",
-            "HF_DATASETS_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "HF_HUB_DISABLE_TELEMETRY": "1",
-            "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1", "TERM": "dumb",
-            "NO_COLOR": "1", "OMP_NUM_THREADS": "4", "MKL_NUM_THREADS": "4",
-            "HERETIC_CONFIG_FILE": str(config),
-        }
-        if cpu:
-            env["CUDA_VISIBLE_DEVICES"] = ""
-        elif "CUDA_VISIBLE_DEVICES" in os.environ:
-            env["CUDA_VISIBLE_DEVICES"] = os.environ["CUDA_VISIBLE_DEVICES"]
+        env = job_environment(root, work, config, cpu)
         with (run_dir / "heretic.log").open("wb") as log:
             subprocess.run(sandbox + args, stdin=subprocess.DEVNULL, stdout=log,
                            stderr=subprocess.STDOUT, env=env, check=True, timeout=1800)
