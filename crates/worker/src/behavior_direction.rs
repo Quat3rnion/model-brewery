@@ -364,8 +364,8 @@ pub struct Pair {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Prompt {
-    system: String,
-    user: String,
+    pub(crate) system: String,
+    pub(crate) user: String,
 }
 
 impl Prompt {

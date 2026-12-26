@@ -85,6 +85,11 @@ pub(crate) struct Submit {
     sha256: String,
     set: String,
     judge: judge::JudgeKind,
+    /// Contrast-only sets: `screen` by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    split: Option<judge::SetSplit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rows_per_side: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cap_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -271,6 +276,51 @@ fn indexed_target(app: &App, store: &Store, row: &Revision) -> Result<Target> {
     )))
 }
 
+/// The prompts of a request. A marker set gives its tune partition, never
+/// `final_gate`. A contrast-only set has no final gate and gives one split.
+fn chosen_set(store: &Store, request: &Submit) -> Result<judge::SetRef> {
+    let record = store
+        .evaluation_set(&request.set)
+        .map_err(ApiError::storage)?
+        .ok_or_else(|| ApiError::not_found("evaluation set"))?;
+    let (sha256, size_per_side, split, pairs) = match record.contrast() {
+        Some((sha256, pairs)) => {
+            let split = request.split.unwrap_or(judge::SetSplit::Screen);
+            let size = match split {
+                judge::SetSplit::Screen => pairs.held_out,
+                judge::SetSplit::Fit => pairs.train,
+            };
+            (sha256, size, Some(split), Some(pairs))
+        }
+        None => {
+            if request.split.is_some() {
+                return Err(ApiError::bad("split applies to contrast-only sets"));
+            }
+            let set = record
+                .resolve(&SetRequest {
+                    name: request.set.clone(),
+                    partition: Partition::Tune,
+                })
+                .ok_or_else(|| ApiError::storage("unknown evaluation set form"))?;
+            (set.sha256, set.size_per_side, None, None)
+        }
+    };
+    let rows_per_side = request.rows_per_side.unwrap_or(size_per_side);
+    if !(1..=size_per_side).contains(&rows_per_side) {
+        return Err(ApiError::bad(format!(
+            "rows_per_side is 1 to {size_per_side} for this set"
+        )));
+    }
+    Ok(judge::SetRef {
+        name: request.set.clone(),
+        sha256,
+        size_per_side,
+        rows_per_side,
+        split,
+        pairs,
+    })
+}
+
 pub(super) async fn submit(
     axum::extract::State(app): axum::extract::State<Arc<App>>,
     Path(id): Path<String>,
@@ -305,16 +355,7 @@ pub(super) async fn submit(
     if !row.is_indexed_hf() {
         admit(&app, &row.provenance.worker)?;
     }
-    // Only the tune partition: final_gate never selects an edit.
-    let set = store
-        .evaluation_set(&request.set)
-        .map_err(ApiError::storage)?
-        .ok_or_else(|| ApiError::not_found("evaluation set"))?
-        .resolve(&SetRequest {
-            name: request.set.clone(),
-            partition: Partition::Tune,
-        })
-        .ok_or_else(|| ApiError::bad("contrast-only sets cannot run answer checks"))?;
+    let set = chosen_set(&store, &request)?;
     if request.judge == judge::JudgeKind::Hosted {
         crate::agent::JudgeProvider::load(&app, &store)?;
     }
@@ -338,11 +379,7 @@ pub(super) async fn submit(
         host: row.provenance.worker.clone(),
         revision_sha256: row.sha256.clone(),
         parent_sha256: row.provenance.parent_sha256.clone(),
-        set: judge::SetRef {
-            name: set.name,
-            sha256: set.sha256,
-            size_per_side: set.size_per_side,
-        },
+        set,
         cap_tokens: request.cap_tokens.unwrap_or(judge::DEFAULT_CAP),
         slots: request.slots.unwrap_or(1),
         judge: request.judge,
@@ -413,7 +450,7 @@ pub(super) fn finish(
             .get(i)
             .and_then(|input| envelope.scratch_pins.get(&input.path))
     };
-    let n = run.set.size_per_side;
+    let n = run.set.rows_per_side;
     if outcome.kind != judge::JOB
         || pin(0) != Some(&outcome.parent_gguf_sha256)
         || pin(1) != Some(&outcome.revision_gguf_sha256)
@@ -441,7 +478,7 @@ pub(super) fn finish(
                 .ok_or("answer check result names no judge")?;
             let identity = judge::local_identity(&sha, &outcome.runtime_revision);
             let mut report = outcome.report.ok_or("answer check result has no report")?;
-            report.verify(&identity, n)?;
+            report.verify(&identity, &run.set.reported())?;
             if !report.separated {
                 return Err("a local judge gets the reasoning".into());
             }
@@ -534,6 +571,10 @@ pub(super) fn view(app: &App, store: &Store, run: Run) -> Result<Value> {
     map.remove("answers_sha256");
     map.remove("expires_at_ms");
     map.remove("editor");
+    // The pair counts are for the worker.
+    if let Some(set) = map.get_mut("set").and_then(Value::as_object_mut) {
+        set.remove("pairs");
+    }
     map.insert("calibrated".into(), json!(calibrated));
     if let Some(approval) = approval {
         map.insert("approval".into(), approval);

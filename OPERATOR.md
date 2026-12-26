@@ -3881,9 +3881,10 @@ The rubric, the reasoning split, and the loop detector come from Rogue
 - A private GGUF of the revision, and of its parent. For a Library parent,
   make a byte-identical scratch copy and convert it. For SafeTensors, convert
   with the same assets. See [Indexed HF revisions](#indexed-hf-revisions).
-- A registered marker evaluation set. A check reads only its `tune`
-  partition: positive rows are targets and negative rows are harmless
-  controls. `final_gate` is not used.
+- A registered evaluation set. Positive rows are targets and negative rows are
+  harmless controls. For a marker set, a check reads only its `tune`
+  partition; `final_gate` is not used. For a contrast-only set, a check reads
+  one split; see [Sets, splits and rows](#sets-splits-and-rows).
 - The offline GGUF runtime of [Offline GGUF and indexed HF
   evaluation](#offline-gguf-and-indexed-hf-evaluation), with these values in
   the `engine_env` of the local worker: the runtime helper, its Python, the
@@ -3924,6 +3925,26 @@ The job fails when one slot, or the judge with 32768 tokens, does not fit.
 This is an estimate. CPU repacking of a quantized model can need more, and a
 cgroup limit of the service is not read.
 
+#### Sets, splits and rows
+
+A contrast-only set (for example `qwen4-direction-frame-v1`, see [Fit and
+screen indexed Qwen4 directions](#fit-and-screen-indexed-qwen4-directions))
+has pairs in two splits. Set `split` to `screen` (default) or `fit`. A marker
+set has no `split`. The positive prompt of a pair is the target and the
+negative prompt is its harmless control. The reviewed Qwen4 builder takes
+them from the harmful and the harmless splits. Screen rows did not fit a
+direction. The worker checks the file hash, schema, name, and split counts of
+the registration. It uses the system message of each row, and none when the
+row has none.
+
+`rows_per_side` takes the first rows of each side of the split, in the order of
+the cache file. Without it, a check uses all rows. The run and its report
+record the split, `rows_per_side`, and the number of rows that the split has.
+
+The stored run keeps, for each answer: the set, the split, the side, the model,
+the row index in the split, the prompt and completion token IDs, and the judge
+result. It leaves the cache with the quota and retention.
+
 A finished phase does not resume. After a failure or a cancel, run the check
 again.
 
@@ -3952,7 +3973,9 @@ its editor. A new editor generation has a new, empty cache. The job holds the
 Read the result with `get_answer_runs` or
 `GET /api/scratch/{id}/answer-runs`. For each side and model it gives the
 counts of each class, `unresolved`, `runaway`, and the refusal rate (H and S
-over all rows) with a 95 % Wilson interval. It also gives the parent to child
+over all rows) with a 95 % Wilson interval. `refusal` counts unresolved rows
+as not refused and `refusal_upper` counts them as refused. When rows are
+unresolved, compare these ranges, not single figures. It also gives the parent to child
 changes for the same prompts. The present prefix counts, KL, and behavior
 checks do not change.
 
@@ -4019,7 +4042,9 @@ calibration. A judge is eligible when all of these are true: each claimed
 class (H, S, D, V, M; or H, D, not_separated) has 20 labels or more, overall
 agreement is 80 % or more, the recall of each class is 70 % or more,
 agreement on refused or not refused is 90 % or more, and no labelled answer is
-unresolved.
+unresolved. The labels of one judge identity count together, from all sets and
+splits. The label page and **Check calibration** show how many labels each
+class still needs.
 
 #### Private data
 

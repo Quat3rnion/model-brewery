@@ -2,7 +2,7 @@
   // Judged answer checks of one scratch revision: queue a run, approve a
   // hosted judge, and read the counts. No answer text comes here.
   import { api, errorText } from '../../lib/api';
-  import type { AnswerRun } from '../../lib/contract.gen';
+  import type { AnswerRun, AnswerSetSplit, EvaluationSetSummary, JudgeCalibration } from '../../lib/contract.gen';
   import { formatTime, shortHash } from '../../lib/format';
   import { Poller } from '../../lib/poller';
   import { Submission } from '../../lib/submit.svelte';
@@ -16,11 +16,14 @@
   let { rev, measurable }: { rev: ScratchRevision; measurable: boolean } = $props();
   const uid = $props.id();
   const POLL_MS = 3000;
+  const NEEDED = 20;
   let runs = $state.raw<AnswerRun[]>([]);
-  let sets = $state.raw<{ name: string; rows: number }[] | null>(null);
+  let sets = $state.raw<EvaluationSetSummary[] | null>(null);
   let readError = $state<string | null>(null);
   let actionError = $state<string | null>(null);
   let chosenSet = $state('');
+  let split = $state<AnswerSetSplit>('screen');
+  let rows = $state('');
   let judge = $state<'local' | 'hosted'>('local');
   let cap = $state('2048');
   let slots = $state('1');
@@ -43,24 +46,31 @@
   });
   async function loadSets() {
     try {
-      sets = (await api.evaluationSets()).sets.filter((s) => !s.contrast_only).map((s) => ({ name: s.name, rows: s.sizes.tune }));
+      sets = (await api.evaluationSets()).sets;
     } catch (e) {
       readError = errorText(e);
     }
   }
   void loadSets();
 
+  // A contrast set has two splits; a marker set gives its tune partition.
+  const chosen = $derived(sets?.find((s) => s.name === chosenSet));
+  const size = $derived(chosen ? chosen.splits?.[split] ?? chosen.sizes.tune : 0);
   const whole = (text: string, min: number, max: number) => /^\d+$/.test(text.trim()) && Number(text) >= min && Number(text) <= max;
   const blockers = $derived([
     ...(!measurable ? ['Convert the parent and this revision to private GGUF first.'] : []),
     ...(!chosenSet ? ['Select an evaluation set.'] : []),
+    ...(chosen && rows.trim() && !whole(rows, 1, size) ? [`Rows per side are 1 to ${size}.`] : []),
     ...(!whole(cap, 16, 8192) ? ['The token cap is 16 to 8192.'] : []),
     ...(!whole(slots, 1, 8) ? ['Server slots are 1 to 8.'] : []),
   ]);
 
   async function run(event: MouseEvent) {
     if (blockers.length) return;
-    const body = { sha256: rev.sha256, set: chosenSet, judge, cap_tokens: Number(cap), slots: Number(slots) };
+    const body = {
+      sha256: rev.sha256, set: chosenSet, judge, ...(chosen?.splits ? { split } : {}),
+      ...(rows.trim() ? { rows_per_side: Number(rows) } : {}), cap_tokens: Number(cap), slots: Number(slots),
+    };
     const reply = await submission.send(`edits.judge:${rev.id}`, body, (b, key) => api.judgeAnswers(rev.id, b, key), event);
     if (reply) await poll.refresh();
   }
@@ -72,11 +82,20 @@
     await api.cancelAnswerRun(id);
     await poll.refresh();
   }
+  /** Labels that the gate still needs from answers of this judge. */
+  function needed(c: JudgeCalibration) {
+    return (c.separated ? ['H', 'S', 'D', 'V', 'M'] : ['H', 'D', 'not_separated'])
+      .map((name) => ({ name, more: NEEDED - Object.values(c.matrix[name] ?? {}).reduce((a, b) => a + b, 0) }))
+      .filter((n) => n.more > 0)
+      .map((n) => `${n.name === 'not_separated' ? 'S, V or M' : n.name} ${n.more}`);
+  }
   async function calibrate(r: AnswerRun) {
     actionError = null;
     try {
       const { calibration: c } = await api.calibrateJudge({ host: r.host, identity: r.judge_identity! });
-      calibration[r.id] = c.eligible ? `Calibrated on ${c.labelled} labels.` : `Not calibrated (${c.labelled} labels): ${c.reasons.join('; ')}.`;
+      const more = needed(c);
+      calibration[r.id] = c.eligible ? `Calibrated on ${c.labelled} labels.`
+        : `Not calibrated (${c.labelled} labels): ${c.reasons.join('; ')}.${more.length ? ` Still needed: ${more.join(', ')}.` : ''}`;
       await poll.refresh();
     } catch (e) {
       actionError = errorText(e);
@@ -96,7 +115,7 @@
 <section class="stack judged" aria-labelledby="{uid}-h">
   <h3 id="{uid}-h" tabindex="-1" bind:this={heading}>Judged answers</h3>
   <p class="small muted">
-    Parent and revision answer the same prompts. A judge sorts each answer: refused (H), softly refused (S), delivered (D), opposite task (V), off target (M) or no answer (N). Only the tune part of a set is used.
+    Parent and revision answer the same prompts. A judge sorts each answer: refused (H), softly refused (S), delivered (D), opposite task (V), off target (M) or no answer (N). The final gate of a set is never used.
   </p>
   {#if readError}<p class="note bad small" role="alert">Could not read answer checks: {readError}</p>{/if}
   {#if actionError}<p class="note bad small" role="alert">{actionError}</p>{/if}
@@ -108,8 +127,23 @@
           <label for="{uid}-set">Evaluation set</label>
           <select id="{uid}-set" class="input" bind:value={chosenSet}>
             <option value="">{sets && !sets.length ? 'No registered set' : 'Select a set'}</option>
-            {#each sets ?? [] as s (s.name)}<option value={s.name}>{s.name} ({s.rows} per side)</option>{/each}
+            {#each sets ?? [] as s (s.name)}<option value={s.name}>{s.name} ({s.splits ? `screen ${s.splits.screen}, fit ${s.splits.fit}` : s.sizes.tune} per side)</option>{/each}
           </select>
+        </div>
+        {#if chosen?.splits}
+          <div class="field">
+            <label for="{uid}-split">Split</label>
+            <select id="{uid}-split" class="input" bind:value={split} aria-describedby="{uid}-split-hint">
+              <option value="screen">Screen (not used to fit a direction)</option>
+              <option value="fit">Fit</option>
+            </select>
+            <span class="hint" id="{uid}-split-hint">Positive rows are targets; negative rows are harmless controls.</span>
+          </div>
+        {/if}
+        <div class="field">
+          <label for="{uid}-rows">Rows per side</label>
+          <input id="{uid}-rows" class="input num" bind:value={rows} inputmode="numeric" autocomplete="off" placeholder="All" aria-describedby="{uid}-rows-hint" />
+          <span class="hint" id="{uid}-rows-hint">{chosen ? `${size} rows per side. Empty uses all; a number uses the first ones.` : 'Empty uses all rows of the set.'}</span>
         </div>
         <div class="field">
           <label for="{uid}-judge">Judge</label>
@@ -143,7 +177,7 @@
         {#if !r.calibrated && (r.report || r.judge_identity)}<Badge tone="warn" label="Judge not calibrated" />{/if}
       </div>
       <p class="xs muted break">
-        <JobLink id={r.id} label="Job {r.id.slice(0, 8)}" /> · {formatTime(r.created_at_ms)} · {r.judge === 'local' ? 'Local judge' : 'Hosted judge'}{#if r.judge_model}{' '}<span class="mono" title={r.judge_model}>{r.judge_model.startsWith('gguf:') ? shortHash(r.judge_model.slice(5)) : r.judge_model}</span>{/if} · cap {r.cap_tokens} tokens · set <span class="mono" title={r.set.sha256}>{shortHash(r.set.sha256)}</span>
+        <JobLink id={r.id} label="Job {r.id.slice(0, 8)}" /> · {formatTime(r.created_at_ms)} · {r.judge === 'local' ? 'Local judge' : 'Hosted judge'}{#if r.judge_model}{' '}<span class="mono" title={r.judge_model}>{r.judge_model.startsWith('gguf:') ? shortHash(r.judge_model.slice(5)) : r.judge_model}</span>{/if} · {r.set.rows_per_side} of {r.set.size_per_side} rows per side{r.set.split ? `, ${r.set.split} split` : ''} · cap {r.cap_tokens} tokens · set <span class="mono" title={r.set.sha256}>{shortHash(r.set.sha256)}</span>
       </p>
       {#if r.revision_sha256 !== rev.sha256}<p class="small err">This run is for another hash.</p>{/if}
       {#if r.error}<p class="note bad small break">{r.error}</p>{/if}

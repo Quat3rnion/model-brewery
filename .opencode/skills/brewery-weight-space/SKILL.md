@@ -67,7 +67,9 @@ REST. Keep secrets out of goals, tool arguments, and outputs.
    classes, convert parent and child to private GGUF (indexed HF scratch:
    `create_conversion` with `options.scratch_sha256`, the same preset for both;
    for a Library parent, convert a `create_scratch` copy), call `judge_answers`
-   (`judge: "local"`, a registered `set`; only `tune` is read) and then
+   (`judge: "local"`, a registered `set`; `final_gate` is never read; a
+   contrast-only set takes `split`, default `screen`; `rows_per_side` limits
+   the rows; quote the refusal range when rows are unresolved) and then
    `get_answer_runs`. Report H, S, D, V, M, N, unresolved and runaway apart,
    with the parent to child changes. When `calibrated` is false, say that the
    judge is not calibrated. `judge: "hosted"` only prepares a run; the

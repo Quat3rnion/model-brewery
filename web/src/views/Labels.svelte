@@ -76,7 +76,7 @@
   <div class="head">
     <h1 tabindex="-1">Label answers</h1>
     <p class="muted small">
-      Label stored answers by hand to check a judge. A judge is calibrated with at least {NEEDED} labels of each class that it claims. You do not see its verdicts here.
+      Label stored answers by hand to check a judge. A judge is calibrated with at least {NEEDED} labels of each class that it claims, on answers that it judged, from any set or split. You do not see its verdicts here.
       <a href="#/calibration">Back to Calibration</a>
     </p>
   </div>
@@ -94,7 +94,8 @@
     {/if}
     <ul class="row progress" aria-label="Labels by class">
       {#each CHOICES as c (c.class)}
-        <li class="small num">{c.class}: {page?.labelled[c.class] ?? 0}{c.class === 'N' ? '' : ` of ${NEEDED}`}</li>
+        {@const done = page?.labelled[c.class] ?? 0}
+        <li class="small num">{c.class}: {done}{c.class === 'N' ? '' : ` of ${NEEDED}${done < NEEDED ? `, ${NEEDED - done} more` : ''}`}</li>
       {/each}
     </ul>
     {#if error}<p class="note bad small" role="alert">{error}</p>{/if}

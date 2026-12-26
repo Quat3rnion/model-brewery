@@ -67,6 +67,9 @@ fn run_check(judged: bool) -> (judge::Stored, Vec<String>) {
             name: "garden".into(),
             sha256: "a".repeat(64),
             size_per_side: 1,
+            rows_per_side: 1,
+            split: None,
+            pairs: None,
         },
         cap_tokens: 64,
         slots: 2,
@@ -129,7 +132,12 @@ fn run_check(judged: bool) -> (judge::Stored, Vec<String>) {
 fn a_local_check_judges_after_the_tested_models_are_unloaded() {
     let (stored, loads) = run_check(true);
     assert_eq!(loads, ["parent", "child", "judge", "judge"]);
-    let report = judge::report(&stored.rows, stored.identity.as_deref().unwrap(), true);
+    let report = judge::report(
+        &stored.rows,
+        stored.identity.as_deref().unwrap(),
+        true,
+        &stored.set,
+    );
     let targets = &report.sides[&judge::Side::Targets];
     assert_eq!(targets.parent.counts["H"], 1);
     assert_eq!(targets.child.counts["D"], 1);
@@ -212,6 +220,9 @@ fn memory_comes_from_the_gguf_metadata() {
             name: "garden".into(),
             sha256: "a".repeat(64),
             size_per_side: 1,
+            rows_per_side: 1,
+            split: None,
+            pairs: None,
         },
         cap_tokens: 2048,
         slots: 8,

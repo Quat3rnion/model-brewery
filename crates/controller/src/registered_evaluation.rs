@@ -6,6 +6,7 @@ use axum::{
     routing::{get, post},
 };
 use brewery_worker::{
+    behavior_direction::SplitCounts,
     is_digest,
     scratch_eval::registered::{Classifier, Config, Partition, Request, name_valid},
 };
@@ -278,7 +279,26 @@ impl Record {
         })
     }
 
+    /// The digest and pair counts of a contrast-only set.
+    pub(crate) fn contrast(&self) -> Option<(String, SplitCounts)> {
+        let Registration::Contrast(spec) = &self.spec else {
+            return None;
+        };
+        let contrast = &spec.contrast_only;
+        Some((
+            contrast.tune_sha256.clone(),
+            SplitCounts {
+                train: contrast.sources.fit_positive.rows,
+                held_out: contrast.sources.screen_positive.rows,
+            },
+        ))
+    }
+
     pub(crate) fn summary(self) -> Summary {
+        let splits = self.contrast().map(|(_, pairs)| Splits {
+            fit: pairs.train,
+            screen: pairs.held_out,
+        });
         let (name, sizes, contrast_only) = match self.spec {
             Registration::Marker(s) => (s.name, s.sizes, None),
             Registration::Contrast(s) => {
@@ -297,10 +317,17 @@ impl Record {
             name,
             sizes,
             contrast_only,
+            splits,
             operator: self.operator,
             registered_at_ms: self.registered_at_ms,
         }
     }
+}
+
+#[derive(Serialize)]
+struct Splits {
+    fit: usize,
+    screen: usize,
 }
 
 #[derive(Serialize)]
@@ -309,6 +336,8 @@ pub(crate) struct Summary {
     sizes: Pair<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     contrast_only: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    splits: Option<Splits>,
     operator: String,
     registered_at_ms: u64,
 }

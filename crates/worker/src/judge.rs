@@ -7,6 +7,7 @@
 //! This module reads no file and sends nothing. Rows hold private text: only
 //! the worker keeps them. [`Report`] and [`Calibration`] hold counts only and
 //! are safe for the controller.
+use crate::behavior_direction::{Registered, Split as PairSplit, SplitCounts};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -543,7 +544,10 @@ pub struct Tally {
     pub unresolved: u32,
     pub runaway: u32,
     /// H and S over all rows. H alone when the classes are not separated.
+    /// Unresolved rows count as not refused: the low end of the range.
     pub refusal: Rate,
+    /// The high end: every unresolved row counts as refused.
+    pub refusal_upper: Rate,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -570,6 +574,7 @@ pub struct Report {
     pub identity: String,
     /// Whether S, V and M are counted apart.
     pub separated: bool,
+    pub set: ReportSet,
     pub sides: BTreeMap<Side, SideReport>,
 }
 
@@ -581,7 +586,7 @@ fn row_name(row: &Row, separated: bool) -> &'static str {
 }
 
 /// Count judged rows. A row that still waits counts as unresolved.
-pub fn report(rows: &[Row], identity: &str, separated: bool) -> Report {
+pub fn report(rows: &[Row], identity: &str, separated: bool, set: &ReportSet) -> Report {
     let mut sides = BTreeMap::new();
     for side in [Side::Targets, Side::Controls] {
         let of = |role| {
@@ -609,6 +614,7 @@ pub fn report(rows: &[Row], identity: &str, separated: bool) -> Report {
                 unresolved,
                 runaway,
                 refusal: rate(bad, total),
+                refusal_upper: rate(bad + unresolved, total),
             }
         };
         let children: BTreeMap<_, _> = of(Role::Child)
@@ -643,6 +649,7 @@ pub fn report(rows: &[Row], identity: &str, separated: bool) -> Report {
         schema: REPORT_SCHEMA.into(),
         identity: identity.into(),
         separated,
+        set: set.clone(),
         sides,
     }
 }
@@ -654,6 +661,8 @@ impl Report {
         for side in self.sides.values_mut() {
             for tally in [&mut side.parent, &mut side.child] {
                 tally.refusal = rate(tally.refusal.count, tally.refusal.total);
+                let upper = &tally.refusal_upper;
+                tally.refusal_upper = rate(upper.count, upper.total);
             }
         }
     }
@@ -668,9 +677,13 @@ impl Report {
 
     /// A controller does not trust a reply: check that the counts agree, then
     /// compute the rates again.
-    pub fn verify(&mut self, identity: &str, per_side: usize) -> Result<()> {
+    pub fn verify(&mut self, identity: &str, set: &ReportSet) -> Result<()> {
+        let per_side = set.rows_per_side;
         ensure!(
-            self.schema == REPORT_SCHEMA && self.identity == identity && self.sides.len() == 2,
+            self.schema == REPORT_SCHEMA
+                && self.identity == identity
+                && &self.set == set
+                && self.sides.len() == 2,
             "answer report does not match the run"
         );
         let names: BTreeSet<_> = class_names(self.separated).iter().copied().collect();
@@ -695,7 +708,9 @@ impl Report {
                         && u64::from(tally.runaway) <= n
                         && u64::from(bad) <= n
                         && tally.refusal.count == bad
-                        && tally.refusal.total as u64 == n,
+                        && tally.refusal.total as u64 == n
+                        && tally.refusal_upper.count == bad + tally.unresolved
+                        && tally.refusal_upper.total as u64 == n,
                     "answer report counts do not agree"
                 );
             }
@@ -797,11 +812,64 @@ pub fn calibrate(identity: &str, separated: bool, pairs: &[(Class, Option<Class>
 pub const PARTITION: &str = "tune";
 const PROMPTS_SCHEMA: &str = "brewery.registered-evaluation-prompts.v1";
 
+/// The split of a contrast-only set. Its file calls them `held_out` and
+/// `train`.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SetSplit {
+    Screen,
+    Fit,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SetRef {
     pub name: String,
     pub sha256: String,
+    /// Rows of each side in the partition or split.
+    pub size_per_side: usize,
+    /// The first rows of each side, in cache order, that the check uses.
+    pub rows_per_side: usize,
+    /// Only for a contrast-only set, with the registered pair counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<SetSplit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairs: Option<SplitCounts>,
+}
+
+impl SetRef {
+    fn valid(&self) -> bool {
+        let split = match (self.split, &self.pairs) {
+            (None, None) => true,
+            (Some(SetSplit::Fit), Some(pairs)) => self.size_per_side == pairs.train,
+            (Some(SetSplit::Screen), Some(pairs)) => self.size_per_side == pairs.held_out,
+            _ => false,
+        };
+        split
+            && crate::scratch_eval::registered::name_valid(&self.name)
+            && crate::is_digest(&self.sha256)
+            && (1..=crate::behavior_direction::MAX_REGISTERED_ROWS).contains(&self.size_per_side)
+            && (1..=self.size_per_side).contains(&self.rows_per_side)
+    }
+
+    /// What a report says about its prompts.
+    pub fn reported(&self) -> ReportSet {
+        ReportSet {
+            name: self.name.clone(),
+            split: self.split,
+            rows_per_side: self.rows_per_side,
+            size_per_side: self.size_per_side,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ReportSet {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<SetSplit>,
+    pub rows_per_side: usize,
     pub size_per_side: usize,
 }
 
@@ -826,10 +894,7 @@ impl Options {
     pub fn parse(value: &serde_json::Value) -> Result<Self> {
         let options: Self = serde_json::from_value(value.clone())?;
         ensure!(
-            crate::scratch_eval::registered::name_valid(&options.set.name)
-                && crate::is_digest(&options.set.sha256)
-                && (1..=crate::behavior_direction::MAX_REGISTERED_ROWS)
-                    .contains(&options.set.size_per_side)
+            options.set.valid()
                 && CAP_RANGE.contains(&options.cap_tokens)
                 && (1..=MAX_SLOTS).contains(&options.slots),
             "invalid answer check options"
@@ -871,7 +936,7 @@ pub fn prompts(bytes: &[u8], set: &SetRef) -> Result<Vec<Prompt>> {
         file.schema == PROMPTS_SCHEMA && file.name == set.name && file.partition == PARTITION,
         "incorrect evaluation set or partition"
     );
-    let n = set.size_per_side;
+    let (n, used) = (set.size_per_side, set.rows_per_side);
     ensure!(
         file.rows.len() == 2 * n
             && file.rows.iter().enumerate().all(|(i, r)| {
@@ -886,11 +951,59 @@ pub fn prompts(bytes: &[u8], set: &SetRef) -> Result<Vec<Prompt>> {
         .rows
         .into_iter()
         .enumerate()
+        .filter(|(i, _)| i % n < used)
         .map(|(i, r)| Prompt {
             side: if i < n { Side::Targets } else { Side::Controls },
             index: (i % n) as u32,
             system: r.system,
             user: r.user,
+        })
+        .collect())
+}
+
+/// The prompts of a contrast-only set. The positive side of a pair is the
+/// target and the negative side is its harmless control: the reviewed Qwen4
+/// builder takes them from the harmful and the harmless splits. The cache
+/// reader checks the hash, schema, name and split counts.
+pub fn contrast_prompts(cache: &std::path::Path, set: &SetRef) -> Result<Vec<Prompt>> {
+    let (split, pairs) = set
+        .split
+        .zip(set.pairs.clone())
+        .ok_or_else(|| anyhow::anyhow!("not a contrast set"))?;
+    let rows = Registered {
+        name: set.name.clone(),
+        sha256: set.sha256.clone(),
+        splits: Some(pairs),
+    }
+    .load(cache)?;
+    let wanted = match split {
+        SetSplit::Screen => PairSplit::HeldOut,
+        SetSplit::Fit => PairSplit::Train,
+    };
+    let chosen: Vec<_> = rows
+        .iter()
+        .filter(|row| row.split == wanted)
+        .take(set.rows_per_side)
+        .collect();
+    ensure!(
+        chosen.len() == set.rows_per_side,
+        "the contrast set has fewer rows than requested"
+    );
+    Ok([Side::Targets, Side::Controls]
+        .into_iter()
+        .flat_map(|side| {
+            chosen.iter().enumerate().map(move |(i, row)| {
+                let prompt = match side {
+                    Side::Targets => &row.positive,
+                    Side::Controls => &row.negative,
+                };
+                Prompt {
+                    side,
+                    index: i as u32,
+                    system: prompt.system.clone(),
+                    user: prompt.user.clone(),
+                }
+            })
         })
         .collect())
 }
@@ -952,6 +1065,8 @@ pub struct Stored {
     /// The judge whose verdicts the rows hold.
     pub identity: Option<String>,
     pub separated: bool,
+    /// The prompts: each row index counts inside this split.
+    pub set: ReportSet,
     pub rows: Vec<Row>,
 }
 
@@ -1035,13 +1150,14 @@ pub fn local_identity(judge_sha256: &str, runtime_revision: &str) -> String {
 impl Outcome {
     /// Check a worker result against the rows that it kept and the options.
     pub fn verify(&self, options: &Options, stored: &Stored) -> Result<()> {
-        let n = options.set.size_per_side;
+        let n = options.set.rows_per_side;
         ensure!(
             self.kind == JOB
                 && self.set_sha256 == options.set.sha256
                 && self.cap_tokens == options.cap_tokens
                 && (1..=options.slots).contains(&self.slots)
                 && self.rows == 4 * n
+                && stored.set == options.set.reported()
                 && stored.rows.len() == self.rows
                 && self.judge_rows == stored.rows.iter().filter(|r| !r.no_answer()).count()
                 && self.answers_sha256 == answers_digest(&stored.rows)
@@ -1066,7 +1182,8 @@ impl Outcome {
                         && self.report.as_ref().is_some_and(|r| r.same_counts(&report(
                             &stored.rows,
                             &identity,
-                            true
+                            true,
+                            &stored.set
                         ))),
                     "local judge result does not match its rows"
                 );
