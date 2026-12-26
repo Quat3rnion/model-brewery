@@ -36,7 +36,7 @@ HGN tracing, dataset preparation, and base-model fine-tuning are not in v1.
 - [Release qualification](#release-qualification)
 - [Smoke test](#smoke-test)
 - [Managed benchmarks](#managed-benchmarks)
-- [Web settings and administration](#web-settings-and-administration)
+- [Web settings](#web-settings)
 - [Offline usage and profile preview](#offline-usage-and-profile-preview)
 - [Trellis weight formats](#trellis-weight-formats)
 - [Weight edit tools](#weight-edit-tools-fixtures-only)
@@ -3355,7 +3355,7 @@ a `4xx` reply as a controller rejection only if the reply has
 string field named `error`.
 
 Settings and administration routes are in
-[Web settings and administration](#web-settings-and-administration).
+[Web settings](#web-settings).
 
 Other routes: `GET /api/jobs`, `GET /api/jobs/{id}`,
 `POST /api/jobs/{id}/cancel`, `GET /api/conversions`,
@@ -5221,7 +5221,7 @@ or install a worker.
 - No benchmark or evaluation result from these settings qualifies a release.
 - If the operator did not enrol a worker, the page shows it as not managed.
   That is not an error.
-- The README sections [Managed benchmarks](#managed-benchmarks) and the
+- The [Managed benchmarks](#managed-benchmarks) section in this guide and the
   worker file remain the manual way to set up benchmarks.
 - Automated tests cover host policy, resource checks, multi-host HTTP behavior
   and confirmed SSH installation on a loopback host. They do not show a

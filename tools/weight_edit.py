@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Inspect, propose, and apply bounded scalar edits to pinned GGUF v3 or HGN v2.
+"""Inspect, propose, and apply bounded scalar edits to pinned model weights.
 
 Use NumPy and gguf-py from the pinned llama.cpp checkout. Coordinates are
 zero-based in logical row-major shape order (the last index varies fastest).
-Apply consumes an explicit proposal and publishes a new file without clobber.
+GGUF v3 and HGN v2 are single-file inputs. SafeTensors can be a single file
+or an indexed HF directory.
+Apply consumes an explicit proposal and publishes a new file or directory
+without clobber.
 """
 import argparse
 import hashlib
