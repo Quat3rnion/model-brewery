@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, ensure};
+pub mod answer_cache;
 pub mod behavior_direction;
 pub mod circuit;
 pub mod compiled_program;
@@ -52,7 +53,7 @@ pub const MAX_CHUNK: usize = 32 * 1024 * 1024;
 pub const CHUNK_LIMIT: u64 = 48 * 1024 * 1024;
 pub const LIMIT: u64 = 16 * 1024 * 1024;
 /// The version of the worker protocol that the probe reply reports.
-pub const PROTOCOL: u32 = 4;
+pub const PROTOCOL: u32 = 5;
 pub const SUGGEST_PREFIX_BYTES: usize = 4096;
 pub const SUGGEST_ITEMS: usize = 32;
 pub const SUGGEST_PATH_BYTES: usize = 16 * 1024;
@@ -420,6 +421,10 @@ pub enum Rpc {
     TraceRead {
         id: String,
         slice: trace::Slice,
+    },
+    /// Read or label the private cache of judged answers.
+    Answers {
+        request: answer_cache::Request,
     },
     Stat(StatRequest),
     GgufEligibility(Job),

@@ -701,6 +701,13 @@ fn run() -> Wire<Value> {
             slice.check()?;
             cfg.rpc(dest, Rpc::TraceRead { id: id.into(), slice })
         }
+        [action, dest, id] if action == "answers" => {
+            token(id)?;
+            let cfg = config(dest)?;
+            let request: answer_cache::Request =
+                decode_limited(std::io::stdin().lock(), 8 << 20)?;
+            cfg.rpc(dest, Rpc::Answers { request })
+        }
         [action, dest, id] if action == "direction-model" => {
             token(id)?;
             let cfg = config(dest)?;

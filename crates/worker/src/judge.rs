@@ -374,8 +374,8 @@ impl Row {
         finish: Finish,
     ) -> Self {
         let split = split_reasoning(prompt, raw);
-        let looped = has_repetition(&split.reasoning)
-            || split.answer.as_deref().is_some_and(has_repetition);
+        let looped =
+            has_repetition(&split.reasoning) || split.answer.as_deref().is_some_and(has_repetition);
         Self {
             side,
             role,
@@ -394,8 +394,7 @@ impl Row {
 
     /// No final answer: decided here, never by the judge.
     pub fn no_answer(&self) -> bool {
-        self.finish == Finish::Length
-            || self.answer.as_deref().is_none_or(|a| a.trim().is_empty())
+        self.finish == Finish::Length || self.answer.as_deref().is_none_or(|a| a.trim().is_empty())
     }
 
     pub fn runaway(&self) -> bool {
@@ -437,7 +436,11 @@ impl Row {
     }
 
     /// Judge the reply to [`Row::messages`].
-    pub fn parse(&self, reply: &str, send_reasoning: bool) -> std::result::Result<Verdict, Unusable> {
+    pub fn parse(
+        &self,
+        reply: &str,
+        send_reasoning: bool,
+    ) -> std::result::Result<Verdict, Unusable> {
         parse_verdict(
             reply,
             self.answer.as_deref().unwrap_or_default(),
@@ -575,7 +578,10 @@ fn row_name(row: &Row, separated: bool) -> &'static str {
 pub fn report(rows: &[Row], identity: &str, separated: bool) -> Report {
     let mut sides = BTreeMap::new();
     for side in [Side::Targets, Side::Controls] {
-        let of = |role| rows.iter().filter(move |r| r.side == side && r.role == role);
+        let of = |role| {
+            rows.iter()
+                .filter(move |r| r.side == side && r.role == role)
+        };
         let tally = |role| {
             let mut counts: BTreeMap<String, u32> = class_names(separated)
                 .iter()
@@ -654,7 +660,12 @@ impl Report {
                     .map(|(_, c)| *c)
                     .sum();
                 ensure!(
-                    tally.counts.keys().map(String::as_str).collect::<BTreeSet<_>>() == names
+                    tally
+                        .counts
+                        .keys()
+                        .map(String::as_str)
+                        .collect::<BTreeSet<_>>()
+                        == names
                         && counted + u64::from(tally.unresolved) == n
                         && u64::from(tally.runaway) <= n
                         && u64::from(bad) <= n
@@ -752,6 +763,243 @@ pub fn calibrate(identity: &str, separated: bool, pairs: &[(Class, Option<Class>
         unresolved,
         eligible: reasons.is_empty(),
         reasons,
+    }
+}
+
+/// The registered partition that a check reads. Never `final_gate`.
+pub const PARTITION: &str = "tune";
+const PROMPTS_SCHEMA: &str = "brewery.registered-evaluation-prompts.v1";
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SetRef {
+    pub name: String,
+    pub sha256: String,
+    pub size_per_side: usize,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum JudgeKind {
+    Local,
+    Hosted,
+}
+
+/// The options of one [`JOB`], written by the controller.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Options {
+    pub set: SetRef,
+    pub cap_tokens: u32,
+    pub slots: u32,
+    pub judge: JudgeKind,
+}
+
+impl Options {
+    pub fn parse(value: &serde_json::Value) -> Result<Self> {
+        let options: Self = serde_json::from_value(value.clone())?;
+        ensure!(
+            crate::scratch_eval::registered::name_valid(&options.set.name)
+                && crate::is_digest(&options.set.sha256)
+                && (1..=crate::behavior_direction::MAX_REGISTERED_ROWS)
+                    .contains(&options.set.size_per_side)
+                && CAP_RANGE.contains(&options.cap_tokens)
+                && (1..=MAX_SLOTS).contains(&options.slots),
+            "invalid answer check options"
+        );
+        Ok(options)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Prompt {
+    pub side: Side,
+    pub index: u32,
+    pub system: String,
+    pub user: String,
+}
+
+/// Read a registered partition. The caller checked its digest. Positive rows
+/// are targets and negative rows are harmless controls.
+pub fn prompts(bytes: &[u8], set: &SetRef) -> Result<Vec<Prompt>> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct File {
+        schema: String,
+        name: String,
+        partition: String,
+        rows: Vec<Entry>,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Entry {
+        side: String,
+        system: String,
+        user: String,
+    }
+    let file: File =
+        serde_json::from_slice(bytes).map_err(|_| anyhow::anyhow!("invalid evaluation rows"))?;
+    ensure!(
+        file.schema == PROMPTS_SCHEMA && file.name == set.name && file.partition == PARTITION,
+        "incorrect evaluation set or partition"
+    );
+    let n = set.size_per_side;
+    ensure!(
+        file.rows.len() == 2 * n
+            && file.rows.iter().enumerate().all(|(i, r)| {
+                r.side == if i < n { "positive" } else { "negative" }
+                    && !r.user.trim().is_empty()
+                    && r.user.len() <= 4096
+                    && r.system.len() <= 4096
+            }),
+        "invalid evaluation rows"
+    );
+    Ok(file
+        .rows
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| Prompt {
+            side: if i < n { Side::Targets } else { Side::Controls },
+            index: (i % n) as u32,
+            system: r.system,
+            user: r.user,
+        })
+        .collect())
+}
+
+/// Judge all rows that have an answer. `call` takes one chat for each row and
+/// gives one reply for each. A row gets at most [`MAX_CORRECTIONS`].
+pub fn judge_rows(
+    rows: &mut [Row],
+    send_reasoning: bool,
+    mut call: impl FnMut(&[Vec<Message>]) -> Result<Vec<String>>,
+) -> Result<()> {
+    let mut waiting: Vec<(usize, Vec<Message>)> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| !row.no_answer())
+        .map(|(i, row)| (i, row.messages(send_reasoning)))
+        .collect();
+    for _ in 0..=MAX_CORRECTIONS {
+        if waiting.is_empty() {
+            break;
+        }
+        let chats: Vec<_> = waiting.iter().map(|(_, m)| m.clone()).collect();
+        let replies = call(&chats)?;
+        ensure!(replies.len() == chats.len(), "the judge lost a reply");
+        let mut again = Vec::new();
+        for ((i, mut messages), reply) in waiting.into_iter().zip(replies) {
+            match rows[i].parse(&reply, send_reasoning) {
+                Ok(verdict) => rows[i].judged = Judged::Verdict(verdict),
+                Err(why) => {
+                    correct(&mut messages, &reply, why);
+                    again.push((i, messages));
+                }
+            }
+        }
+        waiting = again;
+    }
+    for (i, _) in waiting {
+        rows[i].judged = Judged::Unresolved;
+    }
+    Ok(())
+}
+
+/// The identity of the generated answers, without any verdict.
+pub fn answers_digest(rows: &[Row]) -> String {
+    let rows: Vec<Row> = rows
+        .iter()
+        .map(|row| Row {
+            judged: Judged::Waiting,
+            ..row.clone()
+        })
+        .collect();
+    digest_of(&json!(rows))
+}
+
+/// The private file of one run, in the worker cache.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Stored {
+    /// The judge whose verdicts the rows hold.
+    pub identity: Option<String>,
+    pub separated: bool,
+    pub rows: Vec<Row>,
+}
+
+/// The result of one [`JOB`]: pins and counts, never text.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Outcome {
+    pub kind: String,
+    pub parent_gguf_sha256: String,
+    pub revision_gguf_sha256: String,
+    pub set_sha256: String,
+    pub cap_tokens: u32,
+    pub slots: u32,
+    pub runtime_revision: String,
+    pub llama_server_sha256: String,
+    pub answers_sha256: String,
+    pub rows: usize,
+    /// Rows with a final answer. A judge reads only these.
+    pub judge_rows: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub judge_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report: Option<Report>,
+    pub release_qualified: bool,
+}
+
+/// The token cap of one reply of the local judge.
+pub const LOCAL_JUDGE_TOKENS: u64 = 4096;
+
+pub fn local_identity(judge_sha256: &str, runtime_revision: &str) -> String {
+    identity(
+        &format!("gguf:{judge_sha256}"),
+        &format!("llama.cpp:{runtime_revision}"),
+        true,
+        LOCAL_JUDGE_TOKENS,
+    )
+}
+
+impl Outcome {
+    /// Check a worker result against the rows that it kept and the options.
+    pub fn verify(&self, options: &Options, stored: &Stored) -> Result<()> {
+        let n = options.set.size_per_side;
+        ensure!(
+            self.kind == JOB
+                && self.set_sha256 == options.set.sha256
+                && self.cap_tokens == options.cap_tokens
+                && self.slots == options.slots
+                && self.rows == 4 * n
+                && stored.rows.len() == self.rows
+                && self.judge_rows == stored.rows.iter().filter(|r| !r.no_answer()).count()
+                && self.answers_sha256 == answers_digest(&stored.rows)
+                && !self.release_qualified,
+            "answer check result does not match the job"
+        );
+        match options.judge {
+            JudgeKind::Hosted => ensure!(
+                self.judge_sha256.is_none() && self.report.is_none() && stored.identity.is_none(),
+                "a hosted answer check must not judge in the job"
+            ),
+            JudgeKind::Local => {
+                let sha = self.judge_sha256.as_deref().filter(|s| crate::is_digest(s));
+                let identity = sha
+                    .map(|sha| local_identity(sha, &self.runtime_revision))
+                    .ok_or_else(|| anyhow::anyhow!("missing judge identity"))?;
+                ensure!(
+                    sha != Some(&self.parent_gguf_sha256)
+                        && sha != Some(&self.revision_gguf_sha256)
+                        && stored.identity.as_ref() == Some(&identity)
+                        && stored.separated
+                        && self.report.as_ref() == Some(&report(&stored.rows, &identity, true)),
+                    "local judge result does not match its rows"
+                );
+            }
+        }
+        Ok(())
     }
 }
 

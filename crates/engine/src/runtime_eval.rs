@@ -150,7 +150,7 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     Ok(result)
 }
 
-struct Runtime {
+pub(crate) struct Runtime {
     helper: Tool,
     python: PathBuf,
     python_sha: String,
@@ -163,7 +163,7 @@ struct Runtime {
 }
 
 impl Runtime {
-    fn prepare(kind: &str, work: &Path) -> Result<Self> {
+    pub(crate) fn prepare(kind: &str, work: &Path) -> Result<Self> {
         let config = env::vars_os()
             .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
             .collect();
@@ -241,7 +241,22 @@ impl Runtime {
         })
     }
 
-    fn command(&self, work: &Path, resources: &[PathBuf]) -> Result<std::process::Command> {
+    /// The private copy of llama-server and its digest.
+    pub(crate) fn server(&self) -> Option<(&Path, &str)> {
+        self.server.as_ref().map(|s| (s.path(), s.sha.as_str()))
+    }
+
+    /// Run the helper that [`Runtime::command`] prepared.
+    pub(crate) fn capture(&self, command: &mut std::process::Command, work: &Path) -> Result<()> {
+        self.helper.capture(command, work)?;
+        Ok(())
+    }
+
+    pub(crate) fn command(
+        &self,
+        work: &Path,
+        resources: &[PathBuf],
+    ) -> Result<std::process::Command> {
         let mut mounts: Vec<_> = resources
             .iter()
             .map(|path| (path.as_path(), path.as_path()))

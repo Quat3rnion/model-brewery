@@ -154,6 +154,8 @@ pub fn supervise(w: &Worker, id: &str) -> Result<()> {
             } else if job.kind == trace::JOB {
                 let request = trace::Request::worker(&job.options, job.prompt.as_deref())?;
                 publish_trace(w, id, &base, request.retain_jobs)?;
+            } else if job.kind == judge::JOB {
+                publish_answers(w, id, &base, &job, &value)?;
             }
         }
         Ok(value)
@@ -318,6 +320,49 @@ fn begin(w: &Worker, id: &str) -> Result<Option<Job>> {
         }
         thread::sleep(Duration::from_millis(500));
     }
+}
+
+/// Check the answers against the result, move them into the private cache and
+/// remove the work directory: only the cache keeps the text.
+fn publish_answers(w: &Worker, id: &str, base: &Path, job: &Job, value: &Value) -> Result<()> {
+    let work = base.join("work");
+    let mut data = Vec::new();
+    weight_source::open_regular(&work.join("answers.json"))?
+        .take(answer_cache::RUN_LIMIT + 1)
+        .read_to_end(&mut data)?;
+    ensure!(
+        data.len() as u64 <= answer_cache::RUN_LIMIT,
+        "the answers of this run are too large"
+    );
+    let stored: judge::Stored = serde_json::from_slice(&data)
+        .map_err(|_| anyhow::anyhow!("invalid answers of the engine"))?;
+    let outcome: judge::Outcome = serde_json::from_value(value.clone())
+        .map_err(|_| anyhow::anyhow!("invalid answer check result"))?;
+    outcome.verify(&judge::Options::parse(&job.options)?, &stored)?;
+    let pin = |i: usize| job.inputs[i].extra.get("sha256").and_then(Value::as_str);
+    ensure!(
+        pin(0) == Some(&outcome.parent_gguf_sha256)
+            && pin(1) == Some(&outcome.revision_gguf_sha256),
+        "answer check result does not match the pinned inputs"
+    );
+    let number = |key: &str, default| {
+        w.cfg
+            .engine_env
+            .get(key)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    };
+    answer_cache::publish(
+        &w.cfg.root,
+        id,
+        &stored,
+        answer_cache::Policy {
+            bytes: number(judge::CACHE_BYTES, judge::DEFAULT_CACHE_BYTES),
+            days: number(judge::CACHE_DAYS, judge::DEFAULT_CACHE_DAYS),
+        },
+    )?;
+    fs::remove_dir_all(&work)?;
+    Ok(())
 }
 
 fn publish_trace(w: &Worker, id: &str, base: &Path, retain: usize) -> Result<()> {
@@ -969,6 +1014,19 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
                 "BREWERY_GGUF_PYTHON",
                 "BREWERY_LLAMA_CPP",
                 "BREWERY_CONVERTER_DISK_RESERVE_BYTES",
+            ],
+            judge::JOB => &[
+                runtime_eval::HELPER,
+                runtime_eval::HELPER_PIN,
+                runtime_eval::PYTHON,
+                runtime_eval::PYTHON_PIN,
+                runtime_eval::LLAMA,
+                runtime_eval::LLAMA_PIN,
+                runtime_eval::OFFLINE_SYSTEM_LIBRARIES,
+                runtime_eval::OFFLINE_PYTHON_STDLIB,
+                judge::JUDGE,
+                judge::JUDGE_PIN,
+                scratch_eval::registered::CACHE,
             ],
             scratch_eval::CHECKS => &[
                 scratch_eval::SCRIPT,

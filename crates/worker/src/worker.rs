@@ -124,6 +124,13 @@ impl ScratchAccess {
             {
                 &job.inputs[..]
             }
+            brewery_worker::judge::JOB
+                if job.prompt.is_none()
+                    && brewery_worker::judge::Options::parse(&job.options).is_ok()
+                    && kinds().eq(["gguf", "gguf"]) =>
+            {
+                &job.inputs[..]
+            }
             trace::JOB if kinds().eq(["gguf"]) => &job.inputs[..],
             crate::circuit::JOB
                 if job.prompt.is_none()
@@ -2043,6 +2050,11 @@ impl Worker {
                     }
                 }
             }
+            if job.kind == judge::JOB
+                && let Err(reason) = judge_configured(&job, &self.cfg.engine_env)
+            {
+                return Ok(Reply::error(reason.to_string()));
+            }
             if job.kind == locate_edit::JOB {
                 let backend = locate_edit::Request::parse(&job.options)?.edit.backend;
                 let pin = backend.pin();
@@ -3629,6 +3641,9 @@ impl Worker {
                 ensure!(fs::symlink_metadata(root)?.is_dir(), "invalid trace store");
                 return Ok(to_value(trace::read(&dir, &slice, &result)?)?);
             }
+            Rpc::Answers { request } => {
+                return Ok(to_value(answer_cache::handle(&self.cfg.root, request)?)?);
+            }
             Rpc::Describe { input } => {
                 ensure!(
                     input.kind != strata::KIND,
@@ -4007,6 +4022,7 @@ impl Worker {
             | Rpc::Read { .. }
             | Rpc::SuggestPaths(_)
             | Rpc::TraceRead { .. }
+            | Rpc::Answers { .. }
             | Rpc::Stat(_)
             | Rpc::GgufEligibility(_)
             | Rpc::DirectionModel(_)
@@ -4271,4 +4287,27 @@ fn main() {
             }
         }
     }
+}
+
+/// The files that a judged answer check needs before it starts.
+fn judge_configured(job: &Job, env: &BTreeMap<String, String>) -> Result<()> {
+    let options = judge::Options::parse(&job.options)?;
+    runtime_eval::configured("gguf", env)?;
+    ensure!(
+        env.get(scratch_eval::registered::CACHE)
+            .is_some_and(|p| Path::new(p).is_absolute()),
+        "{} must be an absolute path for judged answer checks",
+        scratch_eval::registered::CACHE
+    );
+    ensure!(
+        options.judge != judge::JudgeKind::Local
+            || env
+                .get(judge::JUDGE)
+                .is_some_and(|p| Path::new(p).is_absolute())
+                && env.get(judge::JUDGE_PIN).is_some_and(|p| is_digest(p)),
+        "no local judge: set {} and {} for this worker",
+        judge::JUDGE,
+        judge::JUDGE_PIN
+    );
+    Ok(())
 }

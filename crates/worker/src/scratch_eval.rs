@@ -30,7 +30,10 @@ pub const CHECK_DIGESTS: [&str; 4] = [
 pub fn private_output(kind: &str) -> bool {
     matches!(
         kind,
-        GGUF | CHECKS | crate::locate_edit::JOB | crate::ablation_search::SCREEN
+        GGUF | CHECKS
+            | crate::judge::JOB
+            | crate::locate_edit::JOB
+            | crate::ablation_search::SCREEN
     ) || crate::heretic::job(kind)
         || matches!(kind, crate::hgn_edit::JOB | crate::hgn_checks::JOB)
 }

@@ -1,0 +1,251 @@
+//! Judged answer checks: generate with the parent, then with the revision, then
+//! (local judge) read the answers with a second pinned model. Each model is
+//! its own helper run, so the tested model is unloaded before the judge loads.
+use crate::{
+    child_budget, child_threads, integrity, progress::Progress, runtime_eval::Runtime, Job,
+};
+use anyhow::{ensure, Context, Result};
+use brewery_worker::{judge, scratch_eval::registered};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{
+    env, fs,
+    io::{Read, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+};
+
+/// The bytes of one helper reply file.
+const RESULT_LIMIT: u64 = 256 << 20;
+/// The answer rows that the worker moves into its private cache.
+pub const ANSWERS: &str = "answers.json";
+
+#[cfg(test)]
+mod tests;
+
+/// One helper run: a model and a request. It returns the reply file.
+type Helper<'a> = dyn FnMut(&Path, Value) -> Result<Value> + 'a;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Generation {
+    prompt: String,
+    prompt_ids: Vec<u32>,
+    completion_ids: Vec<u32>,
+    text: String,
+    finish: judge::Finish,
+}
+
+struct Models<'a> {
+    parent: &'a Path,
+    child: &'a Path,
+    /// The local judge and its identity.
+    judge: Option<(&'a Path, String)>,
+}
+
+fn check(
+    options: &judge::Options,
+    prompts: &[judge::Prompt],
+    models: &Models<'_>,
+    helper: &mut Helper<'_>,
+) -> Result<judge::Stored> {
+    let asked: Vec<_> = prompts
+        .iter()
+        .map(|p| json!({"system":p.system,"user":p.user}))
+        .collect();
+    let mut rows = Vec::new();
+    for (role, model) in [
+        (judge::Role::Parent, models.parent),
+        (judge::Role::Child, models.child),
+    ] {
+        let reply = helper(
+            model,
+            json!({"kind":"answers","slots":options.slots,"cap":options.cap_tokens,"prompts":asked}),
+        )?;
+        let generations: Vec<Generation> =
+            serde_json::from_value(reply).map_err(|_| anyhow::anyhow!("invalid answer receipt"))?;
+        ensure!(
+            generations.len() == prompts.len()
+                && generations
+                    .iter()
+                    .all(|g| g.completion_ids.len() <= options.cap_tokens as usize),
+            "inference did not answer every prompt"
+        );
+        rows.extend(prompts.iter().zip(generations).map(|(p, g)| {
+            judge::Row::new(
+                p.side,
+                role,
+                p.index,
+                p.system.clone(),
+                p.user.clone(),
+                &g.prompt,
+                g.prompt_ids,
+                g.completion_ids,
+                &g.text,
+                g.finish,
+            )
+        }));
+    }
+    let identity = match &models.judge {
+        None => None,
+        Some((model, identity)) => {
+            judge::judge_rows(&mut rows, true, |chats| {
+                let reply = helper(
+                    model,
+                    json!({"kind":"chat","max_tokens":judge::LOCAL_JUDGE_TOKENS,"requests":chats}),
+                )?;
+                // A thinking judge can leave its reasoning in the reply.
+                let replies: Vec<String> = serde_json::from_value(reply)
+                    .map_err(|_| anyhow::anyhow!("invalid judge receipt"))?;
+                Ok(replies
+                    .into_iter()
+                    .map(|r| judge::split_reasoning("", &r).answer.unwrap_or_default())
+                    .collect())
+            })?;
+            Some(identity.clone())
+        }
+    };
+    Ok(judge::Stored {
+        identity,
+        separated: true,
+        rows,
+    })
+}
+
+fn private_bytes(path: &Path, limit: u64, what: &str) -> Result<Vec<u8>> {
+    let meta = integrity::canonical(path)?;
+    ensure!(meta.is_file() && meta.len() <= limit, "invalid {what}");
+    let mut data = Vec::new();
+    fs::File::open(path)?
+        .take(limit + 1)
+        .read_to_end(&mut data)?;
+    ensure!(data.len() as u64 <= limit, "invalid {what}");
+    Ok(data)
+}
+
+fn configured(key: &str) -> Result<PathBuf> {
+    let path = env::var_os(key).with_context(|| format!("{key} is required"))?;
+    let path = PathBuf::from(path);
+    ensure!(path.is_absolute(), "{key} must be absolute");
+    Ok(path)
+}
+
+pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
+    let options = judge::Options::parse(&job.options)?;
+    ensure!(
+        job.prompt.is_none()
+            && job.inputs.len() == 2
+            && job.inputs.iter().all(|input| input.kind == "gguf"
+                && input.sha256.is_some()
+                && input.integrity_basis.is_none()
+                && !cwd.starts_with(&input.path)
+                && integrity::canonical(&input.path).is_ok_and(|m| m.is_file())),
+        "an answer check needs the parent GGUF and the revision GGUF"
+    );
+    let partition = configured(registered::CACHE)?.join(format!("{}.json", options.set.sha256));
+    let data = private_bytes(
+        &partition,
+        registered::MAX_BYTES,
+        "evaluation partition file",
+    )?;
+    ensure!(
+        format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&data)) == options.set.sha256,
+        "evaluation partition SHA-256 mismatch"
+    );
+    let prompts = judge::prompts(&data, &options.set)?;
+    let judge_model = (options.judge == judge::JudgeKind::Local)
+        .then(|| -> Result<_> {
+            let path = configured(judge::JUDGE)?;
+            ensure!(
+                integrity::canonical(&path)?.is_file(),
+                "invalid judge model"
+            );
+            let (member, stamp) = integrity::file_digest(&path, "judge".into())?;
+            ensure!(
+                env::var(judge::JUDGE_PIN).as_deref() == Ok(member.sha256.as_str()),
+                "{} does not match its configured file",
+                judge::JUDGE_PIN
+            );
+            Ok((path, member.sha256, stamp))
+        })
+        .transpose()?;
+    let ids = integrity::check_inputs(&job.inputs, progress)?;
+    ensure!(
+        ids.iter().all(|id| id.files.len() == 1),
+        "answer checks need single-file GGUF models"
+    );
+    if let Some((_, sha, _)) = &judge_model {
+        ensure!(
+            ids.iter().all(|id| &id.sha256 != sha),
+            "the judge must not be a model under test"
+        );
+    }
+    let scratch = tempfile::Builder::new()
+        .prefix(".answer-check-")
+        .tempdir_in(cwd)?;
+    let runtime_dir = scratch.path().join("runtime");
+    fs::create_dir(&runtime_dir)?;
+    let threads = child_threads(None)?;
+    let runtime = Runtime::prepare("gguf", &runtime_dir)?;
+    let server = runtime.server().context("missing llama-server")?;
+    let revision = brewery_worker::gguf_quality::REVISION;
+    let mut run = 0;
+    let mut helper = |model: &Path, mut request: Value| -> Result<Value> {
+        run += 1;
+        let work = scratch.path().join(format!("run-{run}"));
+        fs::create_dir(&work)?;
+        request["format"] = json!("gguf");
+        request["model"] = json!(model);
+        request["threads"] = json!(threads);
+        request["server"] = json!(server.0);
+        crate::write_json(&work.join("request.json"), &request)?;
+        let mut command = runtime.command(&work, &[server.0.to_owned(), model.to_owned()])?;
+        child_budget(&mut command, threads);
+        let phase = progress.start("cpu_inference", "items", None);
+        runtime.capture(&mut command, &work)?;
+        drop(phase);
+        let data = private_bytes(&work.join("result.json"), RESULT_LIMIT, "inference reply")?;
+        fs::remove_dir_all(&work)?;
+        serde_json::from_slice(&data).map_err(|_| anyhow::anyhow!("invalid inference receipt"))
+    };
+    let models = Models {
+        parent: &job.inputs[0].path,
+        child: &job.inputs[1].path,
+        judge: judge_model
+            .as_ref()
+            .map(|(path, sha, _)| (path.as_path(), judge::local_identity(sha, revision))),
+    };
+    let stored = check(&options, &prompts, &models, &mut helper)?;
+    for id in &ids {
+        id.check()?;
+    }
+    if let Some((path, _, stamp)) = &judge_model {
+        stamp.check(path)?;
+    }
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(cwd.join(ANSWERS))?;
+    file.write_all(&serde_json::to_vec(&stored)?)?;
+    file.sync_all()?;
+    Ok(serde_json::to_value(judge::Outcome {
+        kind: judge::JOB.into(),
+        parent_gguf_sha256: ids[0].sha256.clone(),
+        revision_gguf_sha256: ids[1].sha256.clone(),
+        set_sha256: options.set.sha256.clone(),
+        cap_tokens: options.cap_tokens,
+        slots: options.slots,
+        runtime_revision: revision.into(),
+        llama_server_sha256: server.1.to_owned(),
+        answers_sha256: judge::answers_digest(&stored.rows),
+        rows: stored.rows.len(),
+        judge_rows: stored.rows.iter().filter(|r| !r.no_answer()).count(),
+        judge_sha256: judge_model.as_ref().map(|(_, sha, _)| sha.clone()),
+        report: stored
+            .identity
+            .as_ref()
+            .map(|identity| judge::report(&stored.rows, identity, true)),
+        release_qualified: false,
+    })?)
+}

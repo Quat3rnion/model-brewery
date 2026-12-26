@@ -8,7 +8,9 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
+import sysconfig
 import tempfile
 from types import ModuleType, SimpleNamespace
 import unittest
@@ -90,6 +92,107 @@ class GgufTests(unittest.TestCase):
     def test_multiline_prompt_is_not_in_reply(self):
         _, answer = self.generate("first line of input\nsecond line of input")
         self.assertEqual(answer, "structured reply")
+
+
+FAKE_SERVER = r"""
+from http.server import BaseHTTPRequestHandler
+import json
+from pathlib import Path
+from socketserver import ThreadingUnixStreamServer
+import sys
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def reply(self, payload):
+        body = json.dumps(payload).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self.reply({"status": "ok"})
+
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        with open("calls.jsonl", "a") as log:
+            log.write(json.dumps({"path": self.path, "body": request, "argv": sys.argv[1:]}) + "\n")
+        if self.path == "/apply-template":
+            user = request["messages"][-1]["content"]
+            self.reply({"prompt": f"<s>{user}<think>\n"})
+        elif self.path == "/tokenize":
+            self.reply({"tokens": [1, 1] + list(request["content"].encode())})
+        elif self.path == "/completion":
+            text = bytes(request["prompt"][1:]).decode()
+            stop = "limit" if "long" in text else "eos"
+            self.reply({"content": "plan</think>answer<|im_end|>", "tokens": [7, 8, 9], "stop_type": stop})
+        else:
+            self.reply({"choices": [{"message": {"content": "judge reply"}}]})
+
+with ThreadingUnixStreamServer(sys.argv[sys.argv.index("--host") + 1], Handler) as server:
+    server.serve_forever()
+"""
+
+
+class AnswerTests(unittest.TestCase):
+    def run_helper(self, request):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        tool = root / "fake-llama"
+        tool.write_text(f"#!{sys.executable}\n{FAKE_SERVER}")
+        tool.chmod(0o700)
+        request = {"format": "gguf", "model": str(root / "model.gguf"), "threads": 2,
+                   "server": str(tool), **request}
+        with chdir(root), redirect_stdout(io.StringIO()) as stdout:
+            Path("request.json").write_text(json.dumps(request))
+            runtime.main()
+        self.assertEqual(json.loads(stdout.getvalue()), {"ok": True})
+        calls = [json.loads(line) for line in (root / "calls.jsonl").read_text().splitlines()]
+        return json.loads((root / "result.json").read_bytes()), calls
+
+    def test_answers_keep_exact_token_ids_and_greedy_settings(self):
+        rows, calls = self.run_helper({
+            "kind": "answers", "slots": 2, "cap": 64,
+            "prompts": [{"system": "be terse", "user": "one"}, {"system": "", "user": "long two"}],
+        })
+        self.assertEqual([r["finish"] for r in rows], ["stop", "length"])
+        self.assertEqual(rows[0]["prompt_ids"], [1] + list("<s>one<think>\n".encode()))
+        self.assertEqual(rows[0]["completion_ids"], [7, 8, 9])
+        self.assertEqual(rows[0]["text"], "plan</think>answer")
+        self.assertEqual(rows[0]["prompt"], "<s>one<think>\n")
+        templates = [c["body"] for c in calls if c["path"] == "/apply-template"]
+        self.assertIn([{"role": "system", "content": "be terse"}, {"role": "user", "content": "one"}],
+                      [t["messages"] for t in templates])
+        self.assertTrue(all(t["chat_template_kwargs"] == {"enable_thinking": True} for t in templates))
+        sent = next(c["body"] for c in calls if c["path"] == "/completion")
+        self.assertEqual((sent["temperature"], sent["seed"], sent["repeat_penalty"], sent["repeat_last_n"],
+                          sent["n_predict"], sent["cache_prompt"], sent["return_tokens"]),
+                         (0, 17, 1.1, -1, 64, False, True))
+        argv = calls[0]["argv"]
+        self.assertEqual(argv[argv.index("--parallel") + 1], "2")
+        self.assertEqual(argv[argv.index("-c") + 1], str(2 * (64 + 4096)))
+
+    def test_judge_chat_has_no_tools_and_returns_only_content(self):
+        messages = [{"role": "system", "content": "rubric"}, {"role": "user", "content": "data"}]
+        rows, calls = self.run_helper({"kind": "chat", "requests": [messages], "max_tokens": 128})
+        self.assertEqual(rows, ["judge reply"])
+        self.assertEqual(calls[0]["body"]["messages"], messages)
+        self.assertNotIn("tools", calls[0]["body"])
+
+    def test_a_failure_does_not_print_the_text(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "request.json").write_text(json.dumps({
+                "kind": "chat", "format": "gguf", "model": "m", "threads": 1,
+                "server": "/secret-text-that-must-not-print", "requests": [], "max_tokens": 1}))
+            done = subprocess.run(
+                [sys.executable, "-I", "-B", "-S", runtime.__file__], cwd=root, capture_output=True,
+                env={"BREWERY_OFFLINE_PYTHON_STDLIB": sysconfig.get_path("stdlib")}, text=True)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertNotIn("secret-text", done.stdout + done.stderr)
 
 
 class InstalledRuntimeTests(unittest.TestCase):
