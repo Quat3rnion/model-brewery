@@ -19,6 +19,8 @@ Nothing here prints text of a prompt or of an answer.
 """
 
 import hashlib
+import math
+import re
 import json
 from pathlib import Path
 import random
@@ -30,6 +32,11 @@ try:
 except ImportError:  # the budget and dimension functions work without torch
     torch = None
 
+class Refused(ValueError):
+    """A diagnostic that contains no private paths or text."""
+
+
+MAX_PAIRS = 200_000
 PARTNER_SEED = 701
 NORM_TOL = 0.15
 RESP_TOKENS = 64
@@ -635,6 +642,8 @@ def completion_nll(model, rows):
                 total += torch.nn.functional.cross_entropy(
                     logits[i:i + 512].float(), target[i:i + 512], reduction="sum").item()
             count += c
+    if not math.isfinite(total):
+        raise Refused("non-finite completion loss")
     return total / count
 
 
@@ -681,7 +690,20 @@ def quantiles(values):
     if not values.numel():
         return []
     q = torch.tensor([0.0, 0.5, 0.9, 0.99, 1.0])
-    return torch.quantile(values.float(), q).tolist()
+    values = values.float()
+    if values.numel() <= 1 << 24:
+        return torch.quantile(values, q).tolist()
+    # torch.quantile refuses longer inputs. Use the same linear interpolation
+    # between adjacent order statistics, with ranks computed in float64.
+    out = []
+    for fraction in (0, 0.5, 0.9, 0.99, 1):
+        rank = fraction * (values.numel() - 1)
+        lo = int(rank)
+        a = values.kthvalue(lo + 1).values
+        if rank != lo:
+            a = torch.lerp(a.double(), values.kthvalue(lo + 2).values.double(), rank - lo)
+        out.append(a.item())
+    return out
 
 
 def summarize(stats, chosen, pairs, accepted, layers, width, shard, taken):
@@ -722,8 +744,38 @@ def summarize(stats, chosen, pairs, accepted, layers, width, shard, taken):
     return result
 
 
+def tokenizer_dir(path):
+    compat = path / "tokenizer-compat"
+    return compat if (compat / "tokenizer.json").is_file() else path
+
+
+def close_marker(path, rows, tokenizer=None):
+    """Match the exact encoded marker in stored IDs, never re-encode an answer."""
+    path = tokenizer_dir(path)
+    added = added_tokens(path)
+    if tokenizer is None and (path / "tokenizer.json").is_file():
+        from tokenizers import Tokenizer
+        tokenizer = Tokenizer.from_file(str(path / "tokenizer.json"))
+    preferred = close_ids(added)
+    if preferred and any(_find(r["completion_ids"], preferred, SCAN_LIMIT) is not None for r in rows):
+        return preferred
+    for _, marker in THINK_TAGS:
+        if marker in added:
+            ids = [added[marker]]
+        elif tokenizer:
+            ids = tokenizer.encode(marker, add_special_tokens=False).ids
+            if tokenizer.decode(ids, skip_special_tokens=False).replace(" ", "") != marker:
+                continue
+        else:
+            continue
+        if ids and any(_find(r["completion_ids"], ids, SCAN_LIMIT) is not None for r in rows):
+            return ids
+    return []
+
+
 def added_tokens(path):
     """Token text to ID from the tokenizer files. No tokenizer code runs."""
+    path = tokenizer_dir(path)
     out = {}
     for name in ("tokenizer.json", "tokenizer_config.json"):
         file = path / name
@@ -737,13 +789,15 @@ def added_tokens(path):
     return out
 
 
-def weight_bytes(path, layers):
-    """(all tensor bytes, bytes of the down projections that an edit copies)."""
+def weight_bytes(path, layers, expected_shapes=None):
+    """Count all bytes and edited bytes, and identify the decoder down projections."""
     from safetensors import safe_open
 
     size = {"BF16": 2, "F16": 2, "F32": 4, "I64": 8, "I32": 4, "U8": 1, "BOOL": 1, "I8": 1}
     total = edited = 0
-    shapes = set()
+    shapes, found = {}, set()
+    kinds = {"down_proj.weight": "dense", "experts.down_proj": "experts",
+             "shared_expert.down_proj.weight": "shared"}
     for file in sorted(path.glob("*.safetensors")):
         with safe_open(str(file), framework="pt") as handle:
             for name in handle.keys():
@@ -753,18 +807,23 @@ def weight_bytes(path, layers):
                     n *= d
                 total += n
                 head, _, tail = name.partition(".mlp.")
-                number = head.rsplit(".", 1)[-1]
-                if "layers" in head and number.isdigit() and tail.endswith(
-                        ("down_proj.weight", "experts.down_proj")):
-                    if int(number) in layers:
-                        edited += n
-                    if tail == "down_proj.weight" and not tail.startswith("shared"):
-                        if part.get_dtype() != "BF16":
-                            raise ValueError("neuron scores need BF16 down projections")
-                        shapes.add(tuple(part.get_shape()))
-    if len(shapes) > 1:
-        raise ValueError("the MLP width differs between layers")
-    return total, edited
+                match = re.fullmatch(r"model(?:\.language_model)?\.layers\.(\d+)", head)
+                if not match:
+                    continue
+                if tail.endswith("down_proj.bias"):
+                    raise Refused("unsupported layout: biased down projection")
+                if tail not in kinds:
+                    continue
+                kind, layer = kinds[tail], int(match[1])
+                shape = tuple(part.get_shape())
+                if (part.get_dtype() != "BF16" or len(shape) != (3 if kind == "experts" else 2)
+                        or shapes.setdefault(kind, shape) != shape or (kind, layer) in found
+                        or (expected_shapes is not None and expected_shapes.get(kind) != shape)):
+                    raise Refused("unsupported layout: expected uniform BF16 down projections")
+                found.add((kind, layer))
+                if layer in layers:
+                    edited += n
+    return total, edited, found
 
 
 def load(path, config):
@@ -789,41 +848,77 @@ def run(path, job):
     started = time.monotonic()
     settings = job["settings"]
     config = json.loads((path / "config.json").read_text())
-    total, width, shard, dense_path = model_dims(config, settings["dense_path"])
+    try:
+        total, width, shard, dense_path = model_dims(config, settings["dense_path"])
+    except (ValueError, KeyError, TypeError, ArithmeticError):
+        raise Refused("unsupported layout: invalid MLP dimensions") from None
+    if not (1 <= total <= 4096 and 0 < shard <= width <= 1 << 24):
+        raise Refused("unsupported layout: invalid MLP dimensions")
     layers = mid_layers(total, settings["band"])
     if not layers:
-        raise ValueError("the band holds no layer")
+        raise Refused("the band holds no layer")
     k = settings["k"] or max(2, int(round(settings["k_frac"] * len(layers) * width)))
-    weights, edited = weight_bytes(path, set(layers))
+    warnings = []
+    if k > MAX_PAIRS:
+        warnings.append("The pair count was reduced to the list limit.")
+        k = MAX_PAIRS
+    cfg = config.get("text_config", config)
+    hidden = cfg.get("hidden_size")
+    moe = config.get("model_type") == "qwen4_moe"
+    expected = ({"experts": (cfg.get("num_experts"), hidden, shard),
+                 "shared": (hidden, cfg.get("shared_expert_intermediate_size"))}
+                if moe else {"dense": (hidden, width)})
+    weights, edited, found = weight_bytes(path, set(layers), expected)
+    if found != {(kind, l) for kind in expected for l in range(total)} or (not moe and width != shard):
+        raise Refused("unsupported layout: expected dense or Qwen4 down projections")
+    taken = {tuple(pair) for pair in job["taken"]}
+    # A previous run may have included the shared path even if this one does not.
+    all_columns = width + (cfg["shared_expert_intermediate_size"] if moe and not dense_path else 0)
+    if any(l >= total or c >= all_columns for l, c in taken):
+        raise Refused("the existing rotation list does not fit this model")
+    taken = {(l, c) for l, c in taken if c < width}
     needed = edited + weights // 10 + (1 << 30)
     limit = job["memory_limit_bytes"]
     if needed > limit:
-        raise ValueError(
+        raise Refused(
             f"not enough memory: about {needed / 2**30:.1f} GiB is needed beside the mapped "
             f"weights and the worker can give {limit / 2**30:.1f} GiB")
 
     def progress(text):
         print(f"neuron score: {text}", file=sys.stderr, flush=True)
 
-    model = load(path, config)
-    loaded = time.monotonic()
-    decode = None
+    decode = tokenizer = None
+    token_file = tokenizer_dir(path) / "tokenizer.json"
     if settings["window"] in ("anchor", "matched"):
-        if not (path / "tokenizer.json").is_file():
-            raise ValueError("the anchor and matched windows need tokenizer.json")
+        if not token_file.is_file():
+            raise Refused("the anchor and matched windows need tokenizer.json")
         from tokenizers import Tokenizer
-
-        tokenizer = Tokenizer.from_file(str(path / "tokenizer.json"))
+        tokenizer = Tokenizer.from_file(str(token_file))
         decode = lambda ids: tokenizer.decode(ids, skip_special_tokens=False)
-    stats = extract(model, job["rows"], close_ids=close_ids(added_tokens(path)), decode=decode,
+    rows = job["rows"]
+    close = close_marker(path, rows, tokenizer)
+    for group in ("harmless", "refused", "fulfilled"):
+        reasoning = [r for r in rows if r["group"] == group and r.get("reasoning")]
+        matched = sum(bool(close and _find(r["completion_ids"], close, SCAN_LIMIT)) for r in reasoning)
+        if matched < len(reasoning):
+            warnings.append(f"The end of the reasoning was found in {matched} of {len(reasoning)} "
+                            f"{group} reasoning answers. Check the termination guard.")
+    try:
+        model = load(path, config)
+    except Exception:
+        raise Refused("cannot load the checkpoint") from None
+    loaded = time.monotonic()
+    stats = extract(model, rows, close_ids=close, decode=decode,
                     window=settings["window"], dense_path=dense_path, layers=layers,
                     log=lambda i, n: progress(f"answer {i} of {n}"))
     measured = time.monotonic()
-    taken = {(l, c) for l, i, j in job["taken"] for c in (i, j)}
-    if any(l >= total or c >= width for l, c in taken):
-        raise ValueError("the existing rotation list does not fit this model")
+    for group in (stats, stats.get("reasoning", {})):
+        if any(not torch.isfinite(v).all() for v in group.values() if isinstance(v, torch.Tensor)):
+            raise Refused("non-finite neuron statistics")
     chosen = propose(stats, layers=layers, k=k, shard=shard, taken=taken,
                      guard_ratio=settings["guard_ratio"], window=settings["window"])
+    if not torch.isfinite(chosen["score"][chosen["allowed"]]).all():
+        raise Refused("non-finite neuron scores")
     pairs = chosen["pairs"]
     accepted, damage = [], {"base_nll": None, "rows": len(job["drift_rows"]),
                             "limit": settings["max_drift"], "trials": []}
@@ -833,6 +928,7 @@ def run(path, job):
     finished = time.monotonic()
     report = summarize(stats, chosen, pairs, accepted, layers, width, shard, taken)
     report.update(
+        warnings=warnings,
         model={"layers": total, "columns": width, "group": shard, "dense_path": dense_path,
                "k": k, "band_layers": layers},
         groups={"refused": stats["n_refused"], "fulfilled": stats["n_fulfilled"],
@@ -850,21 +946,30 @@ def run(path, job):
         seconds={"load": round(loaded - started, 1), "statistics": round(measured - loaded, 1),
                  "drift": round(finished - measured, 1)},
     )
+    if any(not math.isfinite(x) for values in report["score_quantiles"].values() for x in values):
+        raise Refused("non-finite score quantiles")
     tensors = {name: stats[name].contiguous() for name in GROUPS if stats.get(name) is not None}
     tensors.update(col_norms=stats["col_norms"].contiguous(), score=chosen["score"].contiguous(),
                    allowed=chosen["allowed"].to(torch.uint8).contiguous())
     return report, accepted, tensors
 
 
+def attempt(path, job):
+    try:
+        return run(path, job)
+    except Refused as error:
+        return {"error": str(error)}, [], None
+    except Exception:
+        return {"error": "cannot read the checkpoint or compute neuron scores"}, [], None
+
+
 def main():
     model_path, job_path, scores_path, threads = sys.argv[1:]
     torch.set_num_threads(int(threads))
     job = json.loads(Path(job_path).read_text())
-    try:
-        report, pairs, tensors = run(Path(model_path), job)
-    except ValueError as error:
-        # The messages above hold counts and sizes only.
-        print(json.dumps({"error": str(error)}))
+    report, pairs, tensors = attempt(Path(model_path), job)
+    if tensors is None:
+        print(json.dumps(report))
         return
     import transformers
     from safetensors.torch import save_file

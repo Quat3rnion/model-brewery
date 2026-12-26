@@ -150,9 +150,9 @@ pub struct Options {
     pub answer_run_id: String,
     pub answers_sha256: String,
     pub settings: Settings,
-    /// Pairs of an earlier list. Their columns are not used again.
+    /// Excluded [layer, column] entries from prior rotations and the optional list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub taken: Vec<Pair>,
+    pub taken: Vec<[u32; 2]>,
 }
 
 impl Options {
@@ -178,7 +178,7 @@ impl Options {
                 && crate::is_digest(&options.model_sha256)
                 && crate::is_digest(&options.answers_sha256)
                 && !options.answer_run_id.is_empty()
-                && (options.taken.is_empty() || rotation::check(&options.taken).is_ok()),
+                && options.taken.iter().all(|&[l, c]| l < 4096 && c < 1 << 31),
             "invalid neuron score options"
         );
         Ok(options)
@@ -207,6 +207,7 @@ pub fn training_group(class: Option<Class>, dodges: bool) -> Option<Group> {
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct InputRow {
+    pub reasoning: bool,
     pub prompt_ids: Vec<u32>,
     pub completion_ids: Vec<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -261,6 +262,7 @@ impl Counts {
 
 fn row(source: &Row, group: Option<Group>) -> InputRow {
     InputRow {
+        reasoning: !source.reasoning.is_empty(),
         prompt_ids: source.prompt_ids.clone(),
         completion_ids: source.completion_ids.clone(),
         group,
@@ -393,11 +395,8 @@ impl Outcome {
             return Ok(());
         }
         rotation::check(&self.pairs)?;
-        let used: std::collections::HashSet<(u32, u32)> = options
-            .taken
-            .iter()
-            .flat_map(|&[l, i, j]| [(l, i), (l, j)])
-            .collect();
+        let used: std::collections::HashSet<(u32, u32)> =
+            options.taken.iter().map(|&[l, c]| (l, c)).collect();
         ensure!(
             self.pairs
                 .iter()
@@ -562,7 +561,7 @@ mod tests {
             answer_run_id: "one".into(),
             answers_sha256: "b".repeat(64),
             settings: settings.clone(),
-            taken: vec![[1, 0, 1]],
+            taken: vec![[1, 0], [1, 1]],
         };
         let outcome = |pairs: Vec<Pair>, drift: f64| Outcome {
             kind: JOB.into(),

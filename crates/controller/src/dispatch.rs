@@ -37,6 +37,7 @@ const MAX_RELAUNCHES: u32 = 20;
 const MIN_PROTOCOL: u32 = 2;
 /// The first worker protocol with judged answer checks and their settings.
 const ANSWERS_PROTOCOL: u32 = 5;
+const SCORE_PROTOCOL: u32 = 6;
 /// The first worker protocol that applies rotation lists.
 const ROTATION_PROTOCOL: u32 = 4;
 const RESULT_LIMIT: usize = 32 * 1024 * 1024;
@@ -659,6 +660,21 @@ impl Dispatcher {
         job.id = run.into();
         job.local_edit = editor.is_none();
         job.remote_editor = editor;
+        // A score preview is itself a new RPC. Check before sending it.
+        if matches!(
+            request,
+            brewery_worker::answer_cache::Request::ScoreCounts { .. }
+        ) && self
+            .worker_protocol(&job)
+            .await
+            .is_some_and(|p| p < SCORE_PROTOCOL)
+        {
+            return Err(format!(
+                "worker_update_required: score_neurons needs a newer worker. {}",
+                update_worker(&job)
+            )
+            .into());
+        }
         self.invoke(
             "answers",
             &job,
@@ -1476,7 +1492,10 @@ async fn drive(
             && (settings.is_some()
                 || needs_current_worker(job, &envelope)
                 || rotates(job, &envelope)
-                || job.kind == brewery_worker::judge::JOB)
+                || matches!(
+                    job.kind.as_str(),
+                    brewery_worker::judge::JOB | brewery_worker::neuron_score::JOB
+                ))
         {
             let protocol = dispatch.worker_protocol(job).await;
             if settings.is_some() && protocol.is_some_and(|p| p < SETTINGS_PROTOCOL) {
@@ -1489,6 +1508,21 @@ async fn drive(
                         update_worker(job)
                     )),
                     Some("setting_unavailable"),
+                );
+            }
+            if job.kind == brewery_worker::neuron_score::JOB
+                && protocol.is_some_and(|p| p < SCORE_PROTOCOL)
+            {
+                return update(
+                    app,
+                    job,
+                    State::Failed,
+                    "The worker is too old for this job",
+                    Some(format!(
+                        "worker_update_required: score_neurons needs a newer worker. {}",
+                        update_worker(job)
+                    )),
+                    None,
                 );
             }
             let needs_answers = job.kind == brewery_worker::judge::JOB

@@ -4089,6 +4089,7 @@ it to a private child, and check refusal behavior and general quality.
 
 #### Requirements
 
+- Worker protocol 6 or later, also on a remote editor.
 - A succeeded answer run of the same revision, hash and set. To score the
   stock model, judge a byte-identical copy.
 - At least 2 refused and 2 harmless answers, and 1 harmless answer of the
@@ -4122,8 +4123,9 @@ With REST or MCP, call `POST /api/scratch/{id}/score_neurons`
 | `window` | `first` | `first`, `anchor`, `matched`, `reasoning` or `dual`. `anchor` and `matched` need `tokenizer.json`. |
 | `max_drift` | 0.32 | The damage limit, in extra negative log-likelihood per token. |
 | `drift_rows` | 128 | The first stock harmless answers that measure the drift. |
-| `existing_rotation_list_id` | none | The columns of this list are not used again. |
+| `existing_rotation_list_id` | none | Also exclude this list. The job always excludes all columns rotated on this revision and its scratch ancestors. |
 
+The list limit is 200,000 pairs. The job reduces a larger calculated count to this limit.
 The job result records each value, and the fixed values of the method: 64
 response tokens, 16 tokens before the end of the reasoning, a scan of 2048
 tokens, 3 routed answers for each expert, partner seed 701 and router
@@ -4155,7 +4157,8 @@ new pairs.
 
 The list has `origin` `scored` with the job, run, revision and settings. Read
 it with `GET /api/rotation-lists/{id}`. A list that no part keeps within the
-limit is not made. The worker keeps the score tensors of its newest 50 jobs in
+limit is not made. Check the warnings for missing reasoning markers and judges that did not separate soft refusals.
+The worker keeps the score tensors of its newest 50 jobs in
 `neuron-scores/` below its root. They hold no text.
 
 #### Memory and time

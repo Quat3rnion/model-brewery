@@ -15,7 +15,7 @@ This file records the notable changes to Model Brewery. The format follows [Keep
 
 ### Changed
 
-- The worker protocol is 5. Update workers and remote editors: the controller refuses a rotation on a worker older than 4 and a judged check on a worker older than 5.
+- The worker protocol is 6. Neuron scores require protocol 6. Update workers and remote editors: the controller refuses a rotation on a worker older than 4 and a judged check on a worker older than 5.
 - The offline runtime helper changed. Install it again and set its new SHA-256.
 - `tools/registered_evaluation.py` builds partitions of 1 to 512 prompts per side, as the controller accepts them.
 

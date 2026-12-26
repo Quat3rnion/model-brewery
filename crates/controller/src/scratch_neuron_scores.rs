@@ -14,7 +14,7 @@ use brewery_worker::{
     neuron_score::{self as score, Overrides, Preset, Window},
 };
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -160,6 +160,47 @@ fn target(app: &App, store: &Store, id: &str, request: &Submit, options: &Value)
     Ok(Target { job, envelope })
 }
 
+/// The ancestry can include overlapping lists, so take the union of columns,
+/// not a concatenation of edits. Discarded parents still have provenance.
+fn exclusions(store: &Store, id: &str, extra: Option<&str>) -> Result<Vec<[u32; 2]>> {
+    let mut revisions = BTreeSet::new();
+    let mut lists = BTreeSet::new();
+    let mut current = id.to_owned();
+    while let Some(row) = store.scratch(&current).map_err(ApiError::storage)? {
+        if !revisions.insert(current) {
+            return Err(conflict("cycle in scratch ancestry"));
+        }
+        if let Some(rotation) = row.provenance.rotation {
+            lists.insert(rotation.list_id);
+        }
+        current = row.provenance.parent_id;
+    }
+    let mut columns = BTreeSet::new();
+    for list in lists
+        .iter()
+        .map(String::as_str)
+        .chain(extra.filter(|id| !lists.contains(*id)))
+    {
+        if store
+            .rotation_list(list)
+            .map_err(ApiError::storage)?
+            .is_none()
+        {
+            return Err(if lists.contains(list) {
+                conflict(&format!(
+                    "rotation list {list} of a scratch ancestor is missing"
+                ))
+            } else {
+                ApiError::not_found("rotation list")
+            });
+        }
+        for [layer, i, j] in store.rotation_pairs(list).map_err(ApiError::storage)? {
+            columns.extend([[layer, i], [layer, j]]);
+        }
+    }
+    Ok(columns.into_iter().collect())
+}
+
 pub(super) async fn submit(
     axum::extract::State(app): axum::extract::State<Arc<App>>,
     Path(id): Path<String>,
@@ -189,16 +230,7 @@ pub(super) async fn submit(
             return Ok(response);
         }
         let run = current_run(&app, &store, &id, &request)?;
-        let taken = match &request.existing_rotation_list_id {
-            None => Vec::new(),
-            Some(list) => {
-                store
-                    .rotation_list(list)
-                    .map_err(ApiError::storage)?
-                    .ok_or_else(|| ApiError::not_found("rotation list"))?;
-                store.rotation_pairs(list).map_err(ApiError::storage)?
-            }
-        };
+        let taken = exclusions(&store, &id, request.existing_rotation_list_id.as_deref())?;
         (run, taken)
     };
     // The worker counts what the run would learn from, with the hand labels.
@@ -211,6 +243,11 @@ pub(super) async fn submit(
         .answers(&run.host, run.editor, &run.id, &preview)
         .await
         .map_err(|error| {
+            if error.to_string().starts_with("worker_update_required:") {
+                return conflict(
+                    "worker_update_required: update the worker or remote editor for neuron scores",
+                );
+            }
             eprintln!("Answer cache request failed: {error}");
             conflict("the worker could not read the answers of this run")
         })?;
@@ -226,6 +263,11 @@ pub(super) async fn submit(
         }
         _ => return Err(ApiError::storage("unexpected answer cache reply")),
     };
+    if run.answers_sha256.as_ref() != Some(&answers_sha256) {
+        return Err(conflict(
+            "the answer digest differs from the judged run; judge again",
+        ));
+    }
     counts
         .check()
         .map_err(|e| conflict(&format!("{e}; judge more prompts or label the answers")))?;
@@ -265,12 +307,15 @@ pub(super) fn finish(
 ) -> std::result::Result<Option<(Revision, Value)>, crate::Error> {
     let envelope = store.envelope(&job.id)?;
     let options = score::Options::parse(&Value::Object(envelope.options.clone()))?;
-    let outcome: score::Outcome =
+    let mut outcome: score::Outcome =
         serde_json::from_value(result.clone()).map_err(|_| "invalid neuron score result")?;
     outcome.verify(&options)?;
     let run = store
         .answer_run(&options.answer_run_id)?
         .ok_or("answer run is not recorded")?;
+    if run.answers_sha256.as_ref() != Some(&outcome.answers_sha256) {
+        return Err("answer digest does not match the judged run".into());
+    }
     let row = store
         .scratch(&run.scratch_id)?
         .filter(|r| r.state != RevisionState::Discarded && r.sha256 == options.model_sha256)
@@ -284,7 +329,16 @@ pub(super) fn finish(
         Some(judge::SetSplit::Screen) => "screen",
         None => "tune",
     };
-    let mut warnings = Vec::new();
+    let mut warnings: Vec<String> = outcome
+        .report
+        .as_object_mut()
+        .and_then(|report| report.remove("warnings"))
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default();
+    if run.send_reasoning == Some(false) {
+        warnings.push("The judge did not receive reasoning and could not separate soft refusals from opposite or off-target answers.".into());
+    }
     if split != "fit" {
         warnings.push(format!(
             "The scores learned from the {split} rows. A check on the same rows is not an independent measure of success."

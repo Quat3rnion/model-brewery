@@ -26,12 +26,12 @@ if sys.argv[2] == "start":
         log.write(json.dumps(job) + "\n")
     if job["kind"] == "scratch_neuron_score":
         o = job["options"]
-        pairs = [[1, 2 * len(o.get("taken", [])), 2 * len(o.get("taken", [])) + 1]]
+        pairs = [[1, len(o.get("taken", [])), len(o.get("taken", [])) + 1]]
         result = {"kind": job["kind"], "schema_version": 1, "release_qualified": False,
                   "model_sha256": o["model_sha256"], "answer_run_id": o["answer_run_id"],
                   "answers_sha256": o["answers_sha256"], "settings": o["settings"],
                   "answers": data["counts"], "pairs": pairs, "scores_sha256": "9" * 64,
-                  "report": {"accepted": 1, "drift": {"trials": [{"pairs": 1, "drift": 0.1}]}},
+                  "report": {"warnings": ["Check the termination guard."], "accepted": 1, "drift": {"trials": [{"pairs": 1, "drift": 0.1}]}},
                   "runtime": {"runtime_sha256": "1" * 64, "python_sha256": "2" * 64,
                               "torch": "t", "transformers": "f"}}
     else:
@@ -49,6 +49,7 @@ if op == "score_counts":
     counts = dict(data["counts"])
     if (root / "no-refusals").exists():
         counts["refused"] = 1
+    if (root / "changed").exists(): data["hosted"]["answers_sha256"] = "f" * 64
     reply = ["score", {"answers_sha256": data["hosted"]["answers_sha256"], "counts": counts}]
 elif op == "manifest":
     reply = ["manifest", {"rows": 4, "judge": [0, 1, 2, 3], "answers_sha256": data["hosted"]["answers_sha256"]}]
@@ -103,7 +104,7 @@ fn mock_answers(t: &Test) {
     let branch = format!(
         r#"set -eu
 if [ "$1" = answers ]; then exec python3 {root}/mock-answers.py {root} rpc; fi
-if [ "$1" = protocol ]; then printf '{{"protocol":%s}}\n' "$(cat {root}/protocol 2>/dev/null || echo 5)"; exit; fi
+if [ "$1" = protocol ]; then printf '{{"protocol":%s}}\n' "$(cat {root}/protocol 2>/dev/null || echo 6)"; exit; fi
 "#
     );
     let mut script = script.replacen("set -eu\n", &branch, 1);
@@ -179,6 +180,11 @@ struct Ready {
 /// A converted byte-identical copy and a registered set.
 fn ready(t: &mut Test) -> Ready {
     let source = fixture(t, &[1., 2., 3., 4., 5., 6.]);
+    let header = br#"{"model.layers.1.mlp.down_proj.weight":{"dtype":"BF16","shape":[1,8],"data_offsets":[0,16]}}"#;
+    let mut data = (header.len() as u64).to_le_bytes().to_vec();
+    data.extend(header);
+    data.extend(1..=16);
+    fs::write(&source, data).unwrap();
     let digest = sha(&fs::read(&source).unwrap());
     mock_answers(t);
     let credentials = t.root.path().join("evaluation-operator.json");
@@ -469,6 +475,21 @@ fn no_request_leaves_before_one_exact_approval() {
     assert_eq!(sent["response"], FAKE);
     last.reply("200 OK", "", chat(&verdict()));
     let run = wait_state(&t, &ready, "succeeded");
+    let scored = settle(
+        &t,
+        &ok(
+            &t,
+            &format!("{}/score_neurons", ready.path),
+            json!({"sha256":ready.scratch["sha256"],"answer_run_id":run["id"]}),
+            202,
+        ),
+    );
+    assert!(
+        scored["result"]["warnings"]
+            .to_string()
+            .contains("soft refusals"),
+        "{scored}"
+    );
     assert_eq!(run["send_reasoning"], false);
     assert_eq!(run["report"]["separated"], false);
     assert_eq!(run["calibrated"], false);
@@ -839,6 +860,7 @@ fn judged_answers_give_a_reviewed_rotation_list_and_no_model() {
     let result = &job["result"];
     assert!(result.get("pairs").is_none(), "{result}");
     assert_eq!(result["judge_calibrated"], false);
+    assert!(result["warnings"].to_string().contains("termination guard"));
     assert_eq!(result["split"], "tune");
     assert_eq!(result["settings"]["max_drift"], 0.32);
     assert!(result["warnings"].to_string().contains("not calibrated"));
@@ -860,7 +882,115 @@ fn judged_answers_give_a_reviewed_rotation_list_and_no_model() {
     assert_eq!(job["result"]["settings"]["k_frac"], 0.00175);
     let sent = fs::read_to_string(t.root.path().join("answer-jobs")).unwrap();
     let sent: Value = serde_json::from_str(sent.lines().last().unwrap()).unwrap();
-    assert_eq!(sent["options"]["taken"], json!([[1, 0, 1]]));
+    assert_eq!(sent["options"]["taken"], json!([[1, 0], [1, 1]]));
     assert_eq!(sent["inputs"][1]["kind"], "assets");
     no_text_in_controller(&t);
+}
+
+#[test]
+fn score_checks_protocol_and_digest_before_queueing() {
+    let mut t = Test::new();
+    let r = ready(&mut t);
+    start(&t, &r, "local");
+    let run = wait_state(&t, &r, "succeeded");
+    for (file, content, reason) in [
+        ("protocol", "5", "worker_update_required"),
+        ("changed", "", "digest"),
+    ] {
+        fs::write(t.root.path().join(file), content).unwrap();
+        let v = ok(
+            &t,
+            &format!("{}/score_neurons", r.path),
+            json!({"sha256":r.scratch["sha256"],"answer_run_id":run["id"]}),
+            409,
+        );
+        assert!(v.to_string().contains(reason), "{v}");
+        fs::remove_file(t.root.path().join(file)).unwrap();
+    }
+}
+#[test]
+fn score_excludes_both_ancestor_lists() {
+    let mut t = Test::new();
+    let mut r = ready(&mut t);
+    let assets = ok_get(&t, "/api/state")["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["kind"] == "assets")
+        .unwrap()["id"]
+        .clone();
+    for i in [0, 2] {
+        start(&t, &r, "local");
+        let run = wait_state(&t, &r, "succeeded");
+        let job = settle(
+            &t,
+            &ok(
+                &t,
+                &format!("{}/score_neurons", r.path),
+                json!({"sha256":r.scratch["sha256"],"answer_run_id":run["id"]}),
+                202,
+            ),
+        );
+        let list = &job["result"];
+        assert_eq!(job["state"], "succeeded", "{job}");
+        let page = ok_get(
+            &t,
+            &format!(
+                "/api/rotation-lists/{}",
+                list["rotation_list_id"].as_str().unwrap()
+            ),
+        );
+        assert_eq!(page["edits"], json!([["r", 1, [i, i + 1], 90]]));
+        let scratch = ok(
+            &t,
+            &format!("{}/rotate_neurons", r.path),
+            json!({"sha256":r.scratch["sha256"],"rotation_list_id":list["rotation_list_id"],"rotation_list_sha256":list["rotation_list_sha256"]}),
+            201,
+        );
+        let path = format!("/api/scratch/{}", scratch["id"].as_str().unwrap());
+        settle(
+            &t,
+            &ok(
+                &t,
+                &format!("{path}/gguf"),
+                json!({"sha256":scratch["sha256"],"assets_id":assets}),
+                202,
+            ),
+        );
+        r = Ready { scratch, path };
+    }
+    start(&t, &r, "local");
+    let run = wait_state(&t, &r, "succeeded");
+    let job = settle(
+        &t,
+        &ok(
+            &t,
+            &format!("{}/score_neurons", r.path),
+            json!({"sha256":r.scratch["sha256"],"answer_run_id":run["id"]}),
+            202,
+        ),
+    );
+    assert_eq!(job["state"], "succeeded", "{job}");
+    let sent = fs::read_to_string(t.root.path().join("answer-jobs")).unwrap();
+    let sent: Value = serde_json::from_str(sent.lines().last().unwrap()).unwrap();
+    assert_eq!(
+        sent["options"]["taken"],
+        json!([[1, 0], [1, 1], [1, 2], [1, 3]])
+    );
+    let db = rusqlite::Connection::open(t.root.path().join("state/controller.db")).unwrap();
+    db.execute(
+        "DELETE FROM rotation_lists WHERE rowid=(SELECT min(rowid) FROM rotation_lists)",
+        [],
+    )
+    .unwrap();
+    let missing = ok(
+        &t,
+        &format!("{}/score_neurons", r.path),
+        json!({"sha256":r.scratch["sha256"],"answer_run_id":run["id"]}),
+        409,
+    );
+    assert!(
+        missing.to_string().contains("ancestor is missing"),
+        "{missing}"
+    );
 }

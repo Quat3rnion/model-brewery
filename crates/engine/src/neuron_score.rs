@@ -107,7 +107,7 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     };
     runtime.check()?;
     if let Some(error) = result["error"].as_str() {
-        anyhow::bail!("{error}");
+        anyhow::bail!("neuron score: {error}");
     }
     let take = |result: &mut Value, key: &str| {
         result

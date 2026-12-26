@@ -388,12 +388,16 @@ fn publish_scores(
             "invalid neuron score directory"
         ),
     }
-    let mut data = Vec::new();
-    weight_source::open_regular(&work.join(neuron_score::SCORES))?.read_to_end(&mut data)?;
+    let mut scores = weight_source::open_regular(&work.join(neuron_score::SCORES))?;
+    let bytes = scores.metadata()?.len();
     resources::disk_check(
         &w.cfg.root,
-        w.disk_floor(disk_reserve).saturating_add(data.len() as u64),
+        w.disk_floor(disk_reserve)
+            .saturating_add(bytes)
+            .saturating_add(serde_json::to_vec(&outcome)?.len() as u64),
     )?;
+    let mut data = Vec::new();
+    scores.read_to_end(&mut data)?;
     ensure!(
         format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&data)) == outcome.scores_sha256,
         "score file does not match the result"

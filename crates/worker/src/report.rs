@@ -149,6 +149,14 @@ pub fn engine_exit(base: &Path, status: ExitStatus) -> String {
         "Converter rejected model configuration; check the input model and converter support"
     } else {
         [
+        ("neuron score: non-finite", "Neuron scores: non-finite statistics or loss"),
+        ("neuron score: unsupported layout", "Neuron scores: unsupported layout; use dense BF16 or indexed Qwen4"),
+        ("neuron score: cannot load", "Neuron scores: cannot load the checkpoint; check the model and its assets"),
+        ("neuron score: cannot read", "Neuron scores: cannot read the checkpoint or compute scores"),
+        ("neuron score: not enough memory", "Neuron scores: not enough memory; free RAM or narrow the layer band"),
+        ("neuron score: the anchor", "Neuron scores: anchor and matched windows require tokenizer.json"),
+        ("neuron score: the existing", "Neuron scores: the existing rotation list does not fit this model"),
+        ("neuron score: the band", "Neuron scores: the band holds no layer"),
         ("strata header invalid", "STRATA header invalid"),
         ("strata manifest invalid", "STRATA manifest invalid"),
         ("strata tensor tables invalid", "STRATA tensor tables invalid"),
@@ -158,7 +166,7 @@ pub fn engine_exit(base: &Path, status: ExitStatus) -> String {
         ("strata source changed", "STRATA source changed"),
     ].into_iter().find_map(|(prefix, message)| {
         log.lines().any(|line| line.strip_prefix("brewery-engine: ").is_some_and(|detail| {
-            detail == prefix || detail.strip_prefix(prefix).is_some_and(|rest| rest.starts_with(": "))
+            detail == prefix || (prefix.starts_with("neuron score:") && detail.starts_with(prefix)) || detail.strip_prefix(prefix).is_some_and(|rest| rest.starts_with(": "))
         })).then_some(message)
     })
         .unwrap_or("Native engine failed; inspect the private worker log")
@@ -170,6 +178,23 @@ pub fn engine_exit(base: &Path, status: ExitStatus) -> String {
 mod tests {
     use super::*;
     use std::os::unix::process::ExitStatusExt as _;
+
+    #[test]
+    fn score_failures_do_not_echo_private_details() {
+        let dir = tempfile::tempdir().unwrap();
+        for reason in ["unsupported layout", "non-finite", "cannot load"] {
+            fs::write(
+                dir.path().join("engine-stderr.log"),
+                format!("brewery-engine: neuron score: {reason}: /private/file\n"),
+            )
+            .unwrap();
+            let message = engine_exit(dir.path(), ExitStatus::from_raw(2 << 8));
+            assert!(
+                message.contains(reason) && !message.contains("private"),
+                "{message}"
+            );
+        }
+    }
 
     #[test]
     fn a_view_of_an_older_source_version_says_what_to_do() {

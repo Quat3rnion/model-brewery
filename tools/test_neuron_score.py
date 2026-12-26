@@ -11,6 +11,7 @@ import importlib.util
 import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -245,6 +246,132 @@ class ModelTest(unittest.TestCase):
         undo()
         self.assertNotEqual(base, moved)
         self.assertEqual(ns.completion_nll(model, data), base)
+
+
+def checkpoint(directory, model=None, **job):
+    """A saved tiny dense model and a score job on it."""
+    model = model or tiny("dense")
+    model.save_pretrained(directory)
+    settings = {"band": [0.2, 0.9], "k": 4, "k_frac": 0.01, "guard_ratio": 1.0, "dense_path": True,
+                "window": "first", "max_drift": 100.0}
+    settings.update(job.pop("settings", {}))
+    data = [{**r, "reasoning": False} for r in rows()]
+    return {"settings": settings, "rows": data, "drift_rows": data[-2:], "taken": [],
+            "memory_limit_bytes": 1 << 33, **job}
+
+
+@unittest.skipUnless(MODELS, "torch and transformers")
+class JobTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.dir = Path(temporary.name)
+
+    def compat(self, added=()):
+        """Qwen4 keeps a plain tokenizer beside the checkpoint."""
+        from tokenizers import Tokenizer, models, pre_tokenizers
+
+        words = ["?", "<", "/", "think", ">", "</"]
+        tok = Tokenizer(models.WordLevel({w: i for i, w in enumerate(words)}, unk_token="?"))
+        tok.pre_tokenizer = pre_tokenizers.Whitespace()
+        tok.add_special_tokens(list(added))
+        (self.dir / "tokenizer-compat").mkdir(exist_ok=True)
+        tok.save(str(self.dir / "tokenizer-compat/tokenizer.json"))
+        return tok
+
+    def test_marker_of_the_compat_tokenizer_as_one_or_several_tokens(self):
+        tok = self.compat(["<think>", "</think>"])
+        added = ns.added_tokens(self.dir)
+        data = [{"completion_ids": [1, added["</think>"], 2]}]
+        self.assertEqual(ns.close_marker(self.dir, data), [added["</think>"]])
+        # As Rogue, the marker is tokenized when it is not one added token.
+        tok = self.compat()
+        ids = tok.encode("</think>", add_special_tokens=False).ids
+        self.assertGreater(len(ids), 1)
+        self.assertEqual(ns.close_marker(self.dir, [{"completion_ids": [7, *ids, 8]}]), ids)
+        self.assertEqual(ns.close_marker(self.dir, [{"completion_ids": [7, 8]}]), [])
+
+    def test_a_missing_marker_of_reasoning_answers_is_a_warning(self):
+        job = checkpoint(self.dir)
+        report, _, _ = ns.run(self.dir, job)
+        self.assertEqual(report["warnings"], [])
+        job["rows"] = [{**r, "reasoning": True} for r in job["rows"]]
+        report, _, _ = ns.run(self.dir, job)
+        self.assertIn("end of the reasoning was found in 0 of 2", report["warnings"][0])
+
+    def test_refusals_before_the_model_is_loaded(self):
+        job = checkpoint(self.dir)
+        load, ns.load = ns.load, lambda *a: self.fail("the model was loaded")
+        self.addCleanup(setattr, ns, "load", load)
+        for change, reason in (
+                ({"taken": [[1, 64]]}, "does not fit"),
+                ({"settings": {**job["settings"], "window": "anchor"}}, "tokenizer.json"),
+                ({"memory_limit_bytes": 1}, "not enough memory")):
+            with self.assertRaisesRegex(ns.Refused, reason):
+                ns.run(self.dir, {**job, **change})
+        config = json.loads((self.dir / "config.json").read_text())
+        for change in ({"hidden_size": 7}, {"num_hidden_layers": 9}, {"num_experts": 8, "moe_intermediate_size": 16}):
+            (self.dir / "config.json").write_text(json.dumps({**config, **change}))
+            with self.assertRaisesRegex(ns.Refused, "unsupported layout"):
+                ns.run(self.dir, job)
+
+    def test_non_finite_weights_and_load_errors_end_as_short_messages(self):
+        import torch
+
+        model = tiny("dense")
+        with torch.no_grad():
+            model.model.layers[1].mlp.down_proj.weight[0, 0] = float("nan")
+        job = checkpoint(self.dir, model)
+        with self.assertRaisesRegex(ns.Refused, "non-finite"):
+            ns.run(self.dir, job)
+        (self.dir / "model.safetensors").write_bytes(b"broken")
+        message = ns.attempt(self.dir, job)[0]["error"]
+        self.assertNotIn(str(self.dir), message)
+        self.assertLess(len(message), 200)
+
+    def test_pairs_are_bounded_by_the_list_limit(self):
+        job = checkpoint(self.dir, settings={"k": None, "k_frac": 0.5})
+        old, ns.MAX_PAIRS = ns.MAX_PAIRS, 3
+        self.addCleanup(setattr, ns, "MAX_PAIRS", old)
+        report, pairs, _ = ns.run(self.dir, job)
+        self.assertEqual((report["model"]["k"], report["proposed"]), (3, 3))
+        self.assertIn("list limit", report["warnings"][0])
+
+    def test_quantiles_as_torch_and_above_its_size_limit(self):
+        import torch
+
+        values = torch.randn(1001, generator=torch.Generator().manual_seed(1))
+        q = torch.tensor([0.0, 0.5, 0.9, 0.99, 1.0])
+        self.assertEqual(ns.quantiles(values), torch.quantile(values, q).tolist())
+        self.assertEqual(ns.quantiles(torch.arange(17_000_000))[1], 8_499_999.5)
+
+    def test_second_run_excludes_both_columns_of_previous_pairs(self):
+        job = checkpoint(self.dir)
+        _, pairs, _ = ns.run(self.dir, job)
+        self.assertTrue(pairs)
+        model = ns.load(self.dir, json.loads((self.dir / "config.json").read_text()))
+        ns.rotate(model, pairs)
+        job = checkpoint(self.dir, model, taken=[[l, c] for l, i, j in pairs for c in (i, j)])
+        _, second, _ = ns.run(self.dir, job)
+        self.assertTrue(second)
+        for l, i, j in second:
+            self.assertNotIn([l, i], job["taken"])
+            self.assertNotIn([l, j], job["taken"])
+
+    def test_weight_bytes_of_a_sharded_tree(self):
+        import torch
+        from safetensors.torch import save_file
+
+        word = lambda *shape: torch.zeros(shape, dtype=torch.bfloat16)
+        save_file({"model.language_model.layers.0.mlp.experts.down_proj": word(2, 4, 3),
+                   "model.language_model.layers.0.mlp.shared_expert.down_proj.weight": word(4, 3)},
+                  self.dir / "model-00001-of-00002.safetensors")
+        save_file({"model.language_model.layers.1.mlp.experts.down_proj": word(2, 4, 3),
+                   "mtp.layers.0.mlp.experts.down_proj": word(2, 4, 3)},
+                  self.dir / "model-00002-of-00002.safetensors")
+        total, edited, found = ns.weight_bytes(self.dir, {0})
+        self.assertEqual((total, edited), (48 * 3 + 24, 48 + 24))
+        self.assertEqual(found, {("experts", 0), ("shared", 0), ("experts", 1)})
 
 
 if __name__ == "__main__":

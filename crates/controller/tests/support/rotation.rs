@@ -324,6 +324,10 @@ fn an_indexed_revision_is_judged_on_its_private_gguf_against_its_parent() {
         ("BREWERY_EVALUATION_OPERATOR_FILE", credentials.clone()),
         ("BREWERY_INDEXED_SCRATCH_GGUF_EDITORS", generation.into()),
     ];
+    let config = app.path("dispatch.json");
+    let mut hosts: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    hosts["hosts"]["beta"]["capabilities"]["qwen4_direction"] = json!(true);
+    fs::write(config, hosts.to_string()).unwrap();
     let (model, request, _) = indexed_with(&mut app, &env);
     fs::write(app.path("protocol"), brewery_worker::PROTOCOL.to_string()).unwrap();
     app.touch("conversion-fixture");
@@ -473,6 +477,21 @@ fn an_indexed_revision_is_judged_on_its_private_gguf_against_its_parent() {
         200,
     );
     assert_eq!(runs[0]["state"], "succeeded", "{runs}");
+    let score = app.json(
+        "POST",
+        &format!("/api/scratch/{child}/score_neurons"),
+        Some(json!({"sha256":row["sha256"],"answer_run_id":runs[0]["id"]})),
+        202,
+    );
+    finished(score);
+    let wire: Value =
+        serde_json::from_slice(&fs::read(app.path("score-envelope.json")).unwrap()).unwrap();
+    assert_eq!(
+        wire["inputs"][0]["indexed_qwen4_direction_source"],
+        row["sha256"]
+    );
+    assert_eq!(wire["inputs"][0]["id"], child);
+    assert_eq!(wire["options"]["taken"], json!([[1, 0], [1, 1]]));
     // Labels of this worker are in the cache of its remote editor.
     app.json("GET", "/api/answer-labels?host=beta", None, 200);
     let rpcs = fs::read_to_string(app.path("answer-rpcs")).unwrap();

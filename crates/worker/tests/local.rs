@@ -2752,8 +2752,18 @@ fn judged_cache(t: &Rig, model_sha256: &str) -> Value {
     use brewery_worker::{answer_cache, judge, neuron_score};
     let mut rows = Vec::new();
     for (side, role, index, class) in [
-        (judge::Side::Targets, judge::Role::Child, 0, Some(judge::Class::H)),
-        (judge::Side::Targets, judge::Role::Child, 1, Some(judge::Class::H)),
+        (
+            judge::Side::Targets,
+            judge::Role::Child,
+            0,
+            Some(judge::Class::H),
+        ),
+        (
+            judge::Side::Targets,
+            judge::Role::Child,
+            1,
+            Some(judge::Class::H),
+        ),
         (judge::Side::Controls, judge::Role::Child, 0, None),
         (judge::Side::Controls, judge::Role::Child, 1, None),
         (judge::Side::Controls, judge::Role::Parent, 0, None),
@@ -2829,10 +2839,16 @@ fn check_score_run(t: &Rig, id: &str) -> Value {
     assert!(!done.to_string().contains("private"), "{done}");
     let env = fs::read_to_string(t.root.join("engine-env")).unwrap();
     assert!(env.contains("BREWERY_QWEN4_DIRECTION_RUNTIME="), "{env}");
-    assert!(!env.contains("must-not-pass"), "{env}");
+    assert!(!env.contains("must-not-pass"));
     assert!(!t.root.join("b/jobs").join(id).join("work").exists());
-    let kept = t.root.join("b/neuron-scores").join(format!("{id}.safetensors"));
-    assert_eq!(fs::metadata(kept).unwrap().permissions().mode() & 0o777, 0o600);
+    let kept = t
+        .root
+        .join("b/neuron-scores")
+        .join(format!("{id}.safetensors"));
+    assert_eq!(
+        fs::metadata(kept).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
     serde_json::from_slice(&fs::read(t.root.join("engine-input")).unwrap()).unwrap()
 }
 
@@ -2850,13 +2866,15 @@ fn a_remote_editor_scores_an_indexed_revision_with_a_closed_environment() {
     let mut config: Value = serde_json::from_slice(&fs::read(&t.b).unwrap()).unwrap();
     config["weight_editor_host"] = json!("b");
     config["indexed_scratch_root"] = json!(backing);
-    config["engine_env"] = json!({"BREWERY_UNRELATED_SECRET":"must-not-pass"});
+    config["engine_env"] = json!({"BREWERY_UNRELATED_SECRET":"must-not-pass", "BREWERY_REGISTERED_EVALUATION_CACHE": t.root.join("private-cache")});
     fs::write(&t.b, config.to_string()).unwrap();
     t.dispatch(
         "start",
         "producer",
-        Some(&json!({"kind":"scratch_indexed_hf","options":{"parent_sha256":pin},
-            "inputs":[{"id":"library","host":"b","path":snapshot,"kind":"hf"}]})),
+        Some(
+            &json!({"kind":"scratch_indexed_hf","options":{"parent_sha256":pin},
+            "inputs":[{"id":"library","host":"b","path":snapshot,"kind":"hf"}]}),
+        ),
     );
     t.wait("producer", "succeeded");
     score_engine(&t, &options);
@@ -2867,7 +2885,13 @@ fn a_remote_editor_scores_an_indexed_revision_with_a_closed_environment() {
     };
     // Without the runtime, and for another tree, nothing starts.
     let refused = t.dispatch("start", "no-runtime", Some(&job(&snapshot, &pin)));
-    assert!(refused["error"].as_str().unwrap().contains("DIRECTION_RUNTIME"), "{refused}");
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap()
+            .contains("DIRECTION_RUNTIME"),
+        "{refused}"
+    );
     config["engine_env"]["BREWERY_QWEN4_DIRECTION_RUNTIME"] = json!(t.root.join("runtime"));
     fs::write(&t.b, config.to_string()).unwrap();
     let refused = t.dispatch("start", "wrong-pin", Some(&job(&snapshot, &"0".repeat(64))));
@@ -2881,8 +2905,19 @@ fn a_remote_editor_scores_an_indexed_revision_with_a_closed_environment() {
         "{input}"
     );
     let env = fs::read_to_string(t.root.join("engine-env")).unwrap();
-    assert!(env.contains("BREWERY_QWEN4_DIRECTION_STAGE="), "{env}");
-    assert!(!env.contains("BREWERY_REGISTERED_EVALUATION_CACHE="), "{env}");
+    let stage = env
+        .lines()
+        .find_map(|line| line.strip_prefix("BREWERY_QWEN4_DIRECTION_STAGE="))
+        .unwrap();
+    assert!(Path::new(stage).starts_with(&backing) && !Path::new(stage).exists());
+    assert!(!env.contains("BREWERY_REGISTERED_EVALUATION_CACHE="));
+    let staged = t.root.join("verified");
+    let source = Path::new(input["inputs"][0]["path"].as_str().unwrap());
+    brewery_worker::qwen4_direction::with_checkpoint(source, &pin, &staged, || {
+        assert_eq!(fixture_tree_pin(&staged), pin);
+        Ok(())
+    })
+    .unwrap();
 }
 
 #[test]
@@ -2902,8 +2937,7 @@ fn a_local_editor_scores_only_the_granted_dense_revision() {
     let mut config: Value = serde_json::from_slice(&fs::read(&t.b).unwrap()).unwrap();
     config["engine_env"] = json!({"BREWERY_UNRELATED_SECRET":"must-not-pass",
         "BREWERY_QWEN4_DIRECTION_RUNTIME":t.root.join("runtime")});
-    config["scratch_access"] =
-        json!({"job_id":"score","paths":{(model.to_str().unwrap()):pin}});
+    config["scratch_access"] = json!({"job_id":"score","paths":{(model.to_str().unwrap()):pin}});
     fs::write(&t.b, config.to_string()).unwrap();
     fs::set_permissions(&t.b, fs::Permissions::from_mode(0o600)).unwrap();
     let job = json!({"kind":neuron_score::JOB,"options":options,"inputs":[
@@ -2915,12 +2949,17 @@ fn a_local_editor_scores_only_the_granted_dense_revision() {
         .env("BREWERY_DISPATCH_CONFIG", &t.dispatch)
         .args(["start", "b", "other"]);
     let (_, refused) = output_with_status(start, Some(&job));
-    assert!(refused.to_string().contains("scoped to one job"), "{refused}");
+    assert!(
+        refused.to_string().contains("scoped to one job"),
+        "{refused}"
+    );
     // No room for the score files: nothing runs.
-    let mut full = job.clone();
-    full["resources"] = json!({"disk_reserve_bytes":u64::MAX / 2});
-    let refused = t.dispatch("start", "score", Some(&full));
-    assert_eq!(refused["state"], "failed", "{refused}");
+    config["disk_reserve_bytes"] = json!(1_u64 << 50);
+    fs::write(&t.b, config.to_string()).unwrap();
+    t.dispatch("start", "score", Some(&job));
+    let refused = t.wait("score", "failed");
+    assert!(refused.to_string().contains("disk reserve"), "{refused}");
+    config["disk_reserve_bytes"] = json!(0);
     assert!(!t.root.join("engine-env").exists());
     config["scratch_access"]["job_id"] = json!("score-2");
     fs::write(&t.b, config.to_string()).unwrap();

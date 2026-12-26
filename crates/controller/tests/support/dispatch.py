@@ -201,10 +201,14 @@ if action == "direction-model":
     out(dict(hidden_size=3, layer_count=2) if req["sha256"] == "d" * 64 else None)
     sys.exit(0)
 
+score_counts = dict(refused=2, fulfilled=0, harmless=2, drift=2, labelled=2, relabelled=2, runaway=0, unused=0)
 if action == "answers":
     request = json.load(sys.stdin)
     with (root / "answer-rpcs").open("a") as calls:
         print(json.dumps({"config": os.environ.get("BREWERY_DISPATCH_CONFIG", ""), **request}), file=calls)
+    if request["op"] == "score_counts":
+        print(json.dumps(dict(reply="score", data=dict(answers_sha256="e" * 64, counts=score_counts))))
+        sys.exit(0)
     print(json.dumps({"reply": "labels", "data": {"labelled": {}, "remaining": 0}}))
     sys.exit(0)
 
@@ -653,6 +657,13 @@ else:
                 report={"schema": "brewery.weight-edit-result.v1", "source_sha256": source_sha,
                         "output_sha256": output["sha256"], "edit_count": 1, "verified": verified},
                 artifact=dict(output, kind=artifact_kind, path=f"/worker/jobs/{job_id}/work/edited.{suffix}"))
+    if action == "start" and envelope["kind"] == "scratch_neuron_score":
+        (root / "score-envelope.json").write_text(json.dumps(envelope))
+        opts = dict(envelope["options"])
+        opts.pop("taken", None)
+        result = dict(**opts, kind=envelope["kind"], schema_version=1, release_qualified=False,
+                      answers=score_counts, report=dict(accepted=0), pairs=[], scores_sha256="a" * 64,
+                      runtime=dict(runtime_sha256="", python_sha256="", torch="", transformers=""))
     if action == "start" and envelope["kind"] == "scratch_answer_check":
         (root / "answer-envelope.json").write_text(json.dumps(envelope))
         result = json.loads((root / "answer-outcome.json").read_text())
