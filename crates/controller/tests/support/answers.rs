@@ -24,14 +24,33 @@ if sys.argv[2] == "start":
     job = json.loads(sys.stdin.read())
     with (root / "answer-jobs").open("a") as log:
         log.write(json.dumps(job) + "\n")
-    result = data["local" if job["options"]["judge"] == "local" else "hosted"]
+    if job["kind"] == "scratch_neuron_score":
+        o = job["options"]
+        pairs = [[1, 2 * len(o.get("taken", [])), 2 * len(o.get("taken", [])) + 1]]
+        result = {"kind": job["kind"], "schema_version": 1, "release_qualified": False,
+                  "model_sha256": o["model_sha256"], "answer_run_id": o["answer_run_id"],
+                  "answers_sha256": o["answers_sha256"], "settings": o["settings"],
+                  "answers": data["counts"], "pairs": pairs, "scores_sha256": "9" * 64,
+                  "report": {"accepted": 1, "drift": {"trials": [{"pairs": 1, "drift": 0.1}]}},
+                  "runtime": {"runtime_sha256": "1" * 64, "python_sha256": "2" * 64,
+                              "torch": "t", "transformers": "f"}}
+    else:
+        result = data["local" if job["options"]["judge"] == "local" else "hosted"]
     print(json.dumps({"state": "succeeded", "progress": "done", "result": result}))
     sys.exit()
 request = json.load(sys.stdin)
 with (root / "answer-rpcs").open("a") as log:
     log.write(json.dumps(request) + "\n")
 op = request["op"]
-if op == "manifest":
+if op == "score_counts":
+    if (root / "answers-gone").exists():
+        print(json.dumps({"reply": "missing"}))
+        sys.exit()
+    counts = dict(data["counts"])
+    if (root / "no-refusals").exists():
+        counts["refused"] = 1
+    reply = ["score", {"answers_sha256": data["hosted"]["answers_sha256"], "counts": counts}]
+elif op == "manifest":
     reply = ["manifest", {"rows": 4, "judge": [0, 1, 2, 3], "answers_sha256": data["hosted"]["answers_sha256"]}]
 elif op == "row":
     reply = ["row", data["rows"][request["index"]]]
@@ -92,7 +111,7 @@ if [ "$1" = protocol ]; then printf '{{"protocol":%s}}\n' "$(cat {root}/protocol
         "body=$(cat)\n",
         &format!(
             r#"body=$(cat)
-    if echo "$body" | grep -q '"kind":"scratch_answer_check"'; then
+    if echo "$body" | grep -Eq '"kind":"scratch_(answer_check|neuron_score)"'; then
         dir=${{BREWERY_DISPATCH_CONFIG%/*}}/worker/jobs/$3/work
         mkdir -p "$dir"
         printf '%s' "$body" | python3 {root}/mock-answers.py {root} start > "$dir/result"
@@ -143,7 +162,9 @@ if [ "$1" = protocol ]; then printf '{{"protocol":%s}}\n' "$(cat {root}/protocol
             "local":outcome(false), "hosted":outcome(true), "rows":texts,
             "reports":{"true":judge::report(&rows, &zero, true, &garden()),
                        "false":judge::report(&rows, &zero, false, &garden())},
-            "calibration":calibration
+            "calibration":calibration,
+            "counts":{"refused":3,"fulfilled":1,"harmless":4,"drift":4,"labelled":1,
+                      "relabelled":1,"runaway":0,"unused":0}
         })
         .to_string(),
     )
@@ -212,6 +233,12 @@ fn ready(t: &mut Test) -> Ready {
     );
     settle(t, &job);
     Ready { scratch, path }
+}
+
+fn ok_get(t: &Test, route: &str) -> Value {
+    let (status, reply) = t.request(route, "", None);
+    assert_eq!(status, 200, "{reply}");
+    reply
 }
 
 fn settle(t: &Test, job: &Value) -> Value {
@@ -778,4 +805,62 @@ fn a_contrast_set_is_judged_on_one_split_and_its_first_rows() {
             "split":"screen"})
     );
     assert_eq!(run["report"]["set"], set);
+}
+
+#[test]
+fn judged_answers_give_a_reviewed_rotation_list_and_no_model() {
+    let mut t = Test::new();
+    let ready = ready(&mut t);
+    start(&t, &ready, "local");
+    let run = wait_state(&t, &ready, "succeeded");
+    let route = format!("{}/score_neurons", ready.path);
+    let body = json!({"sha256":ready.scratch["sha256"],"answer_run_id":run["id"]});
+    let refused = |t: &Test, body: &Value, status: u16, reason: &str| {
+        let (got, reply) = t.request(&route, "", Some(body.clone()));
+        assert_eq!(got, status, "{reply}");
+        assert!(reply["error"].as_str().unwrap().contains(reason), "{reply}");
+    };
+    let mut other = body.clone();
+    other["sha256"] = json!("0".repeat(64));
+    refused(&t, &other, 409, "current hash");
+    let mut bad = body.clone();
+    bad["max_drift"] = json!(0);
+    refused(&t, &bad, 400, "max_drift");
+    fs::write(t.root.path().join("answers-gone"), "").unwrap();
+    refused(&t, &body, 409, "left the worker cache");
+    fs::remove_file(t.root.path().join("answers-gone")).unwrap();
+    fs::write(t.root.path().join("no-refusals"), "").unwrap();
+    refused(&t, &body, 409, "need at least 2 refused");
+    fs::remove_file(t.root.path().join("no-refusals")).unwrap();
+
+    let before = ok_get(&t, "/api/scratch").as_array().unwrap().len();
+    let job = settle(&t, &ok(&t, &route, body.clone(), 202));
+    assert_eq!(job["state"], "succeeded", "{job}");
+    let result = &job["result"];
+    assert!(result.get("pairs").is_none(), "{result}");
+    assert_eq!(result["judge_calibrated"], false);
+    assert_eq!(result["split"], "tune");
+    assert_eq!(result["settings"]["max_drift"], 0.32);
+    assert!(result["warnings"].to_string().contains("not calibrated"));
+    let id = result["rotation_list_id"].as_str().unwrap();
+    let list = ok_get(&t, &format!("/api/rotation-lists/{id}"));
+    assert_eq!(list["origin"], "scored");
+    assert_eq!(list["scored"]["job_id"], job["id"]);
+    assert_eq!(list["scored"]["answer_run_id"], run["id"]);
+    assert_eq!(list["edits"], json!([["r", 1, [0, 1], 90]]));
+    assert_eq!(ok_get(&t, "/api/scratch").as_array().unwrap().len(), before);
+
+    let mut again = body;
+    again["existing_rotation_list_id"] = json!(id);
+    again["preset"] = json!("fast");
+    let job = settle(&t, &ok(&t, &route, again, 202));
+    assert_eq!(job["state"], "succeeded", "{job}");
+    assert!(job["options"].get("taken").is_none(), "{job}");
+    assert_eq!(job["options"]["existing_rotation_list_id"], id);
+    assert_eq!(job["result"]["settings"]["k_frac"], 0.00175);
+    let sent = fs::read_to_string(t.root.path().join("answer-jobs")).unwrap();
+    let sent: Value = serde_json::from_str(sent.lines().last().unwrap()).unwrap();
+    assert_eq!(sent["options"]["taken"], json!([[1, 0, 1]]));
+    assert_eq!(sent["inputs"][1]["kind"], "assets");
+    no_text_in_controller(&t);
 }

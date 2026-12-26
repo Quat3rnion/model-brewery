@@ -53,6 +53,7 @@
 | `alphaEdit` | `alphaedit_edit` |
 | `convertScratchGguf` | `convert_scratch_gguf` |
 | `judgeScratchAnswers` | `judge_answers` |
+| `scoreScratchNeurons` | `score_neurons` |
 | `listAnswerRuns` | `get_answer_runs` |
 | `approveHostedJudge` | Excluded: Only the operator approves that data leaves the machine. |
 | `cancelAnswerRun` | Excluded: Cancel the generation job with `cancel_job`; the web app cancels a hosted run. |

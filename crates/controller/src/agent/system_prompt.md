@@ -155,6 +155,9 @@ with judge `local` for judged classes, then read `get_answer_runs`. It never
 reads `final_gate`. With unresolved rows, give the refusal rate as a range.
 Report H, S, D, V, M and N apart, and the parent to
 child changes. When calibrated is false, say that the judge is not calibrated.
+Use `score_neurons` to make a rotation list from the judged answers of one
+revision. It changes no model. Report the split, the drift and the warnings.
+Review the list with `get_rotation_list` before `rotate_neurons`.
 On Qwen2.5-0.5B-Instruct the tested native directions carried only a small
 part of the sycophancy signal. A3 and A5 found no significant paired flips.
 Stock slop was too rare to measure a reliable reduction. Heretic noslop

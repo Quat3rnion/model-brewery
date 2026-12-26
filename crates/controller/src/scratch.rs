@@ -56,6 +56,8 @@ pub(crate) mod jobs;
 pub(crate) mod locate;
 #[path = "scratch_merge.rs"]
 mod merge;
+#[path = "scratch_neuron_scores.rs"]
+mod neuron_scores;
 #[path = "scratch_program.rs"]
 mod program;
 #[path = "scratch_prune.rs"]
@@ -380,6 +382,7 @@ pub fn router() -> Router<Arc<App>> {
         .route("/scratch/{id}/revert_indexed", post(indexed::revert))
         .route("/scratch/{id}/gguf", post(jobs::convert))
         .route("/scratch/{id}/judge_answers", post(answers::submit))
+        .route("/scratch/{id}/score_neurons", post(neuron_scores::submit))
         .route("/scratch/{id}/answer-runs", get(answers::list))
         .route(
             "/answer-runs/{id}/approve-hosted",
