@@ -147,6 +147,9 @@
       </p>
       {#if r.revision_sha256 !== rev.sha256}<p class="small err">This run is for another hash.</p>{/if}
       {#if r.error}<p class="note bad small break">{r.error}</p>{/if}
+      {#if r.completed_answers !== undefined && r.completed_answers < (r.judged_answers ?? 0)}
+        <p class="small muted">The judge stopped after {r.completed_answers} of {r.judged_answers} answers. The accepted verdicts stay on the worker.</p>
+      {/if}
       {#if r.state === 'waiting_approval'}
         {#if r.approval}
           {@const a = r.approval}

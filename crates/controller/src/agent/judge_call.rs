@@ -16,7 +16,11 @@ const RESPONSE_BYTES: usize = 256 * 1024;
 pub(crate) enum CallError {
     /// A transient fault. The caller retries a bounded number of times.
     Retry(String),
+    /// A fault of the whole run: authentication, quota or the endpoint.
     Stop(String),
+    /// The provider could not judge this one request: its status, or 200 for
+    /// a reply that is not a chat completion.
+    Row(u16),
 }
 
 pub(crate) struct JudgeProvider {
@@ -126,17 +130,20 @@ impl JudgeProvider {
             let text = format!("The provider answered HTTP {}.", status.as_u16());
             return Err(match status.as_u16() {
                 408 | 429 | 500..=599 => CallError::Retry(text),
-                _ => CallError::Stop(text),
+                // Not a property of one answer: the key, the account, the
+                // address, the model or a redirect.
+                100..=399 | 401..=405 | 407 => CallError::Stop(text),
+                code => CallError::Row(code),
             });
         }
         let mut bytes = Vec::new();
         while let Some(chunk) = reply.chunk().await.map_err(transport)? {
             if bytes.len() + chunk.len() > RESPONSE_BYTES {
-                return Err(stop("The provider reply is too large."));
+                return Err(CallError::Row(status.as_u16()));
             }
             bytes.extend_from_slice(&chunk);
         }
-        let malformed = || stop("The provider returned an unsupported reply.");
+        let malformed = || CallError::Row(status.as_u16());
         let value: Value = serde_json::from_slice(&bytes).map_err(|_| malformed())?;
         if has_secret(&value, &self.key) {
             return Err(stop("The provider returned private data."));

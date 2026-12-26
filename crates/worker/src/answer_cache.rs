@@ -255,7 +255,8 @@ impl Cache {
         let classes: BTreeMap<String, Option<Class>> = stored
             .rows
             .iter()
-            .filter(|row| !row.no_answer())
+            // A row that the judge did not reach says nothing about it.
+            .filter(|row| !row.no_answer() && row.judged != Judged::Waiting)
             .map(|row| (row.digest(), row.class()))
             .collect();
         for label in labels {

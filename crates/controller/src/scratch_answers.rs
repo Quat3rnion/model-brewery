@@ -56,6 +56,9 @@ pub(crate) struct Run {
     pub(crate) report: Option<judge::Report>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) judged_answers: Option<usize>,
+    /// Answers of a hosted run that got a verdict or stayed unresolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) completed_answers: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) error: Option<String>,
     // Not part of the API.
@@ -205,6 +208,7 @@ pub(super) async fn submit(
         send_reasoning: None,
         report: None,
         judged_answers: None,
+        completed_answers: None,
         error: None,
         answers_sha256: None,
         expires_at_ms: None,
@@ -275,7 +279,7 @@ pub(super) fn finish(
                 .filter(|s| brewery_worker::is_digest(s))
                 .ok_or("answer check result names no judge")?;
             let identity = judge::local_identity(&sha, &outcome.runtime_revision);
-            let report = outcome.report.ok_or("answer check result has no report")?;
+            let mut report = outcome.report.ok_or("answer check result has no report")?;
             report.verify(&identity, n)?;
             if !report.separated {
                 return Err("a local judge gets the reasoning".into());
@@ -307,7 +311,18 @@ pub(super) fn calibrated(store: &Store, identity: &str) -> std::result::Result<b
         .is_some_and(|record| record.calibration.eligible))
 }
 
-/// The state that the records do not hold: the job, the clock and the relay.
+/// The revision that the run read is still there and unchanged.
+pub(super) fn revision_current(store: &Store, run: &Run) -> Result<bool> {
+    Ok(store
+        .scratch(&run.scratch_id)
+        .map_err(ApiError::storage)?
+        .is_some_and(|row| {
+            row.state != RevisionState::Discarded && row.sha256 == run.revision_sha256
+        }))
+}
+
+/// The state that the records do not hold: the job, the revision, the clock
+/// and the relay.
 pub(super) fn current(app: &App, store: &Store, mut run: Run) -> Result<Run> {
     let lost = match run.state {
         RunState::Generating => {
@@ -322,7 +337,10 @@ pub(super) fn current(app: &App, store: &Store, mut run: Run) -> Result<Run> {
             false
         }
         RunState::WaitingApproval => {
-            if run.expires_at_ms.is_none_or(|at| at <= now()) {
+            if !revision_current(store, &run)? {
+                run.state = RunState::Cancelled;
+                run.error = Some("the revision was discarded or changed".into());
+            } else if run.expires_at_ms.is_none_or(|at| at <= now()) {
                 run.state = RunState::Expired;
             }
             false

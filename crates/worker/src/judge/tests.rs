@@ -172,6 +172,7 @@ fn a_report_is_checked_against_the_run() {
         row(Side::Controls, Role::Child, 0, Some(Class::D)),
     ];
     let good = report(&rows, "id", true);
+    let mut good = good;
     good.verify("id", 1).unwrap();
     assert!(good.verify("other", 1).is_err());
     assert!(good.verify("id", 2).is_err());
@@ -297,4 +298,58 @@ fn prompts_come_from_the_tune_partition_only() {
     assert_eq!(rows[1].side, Side::Controls);
     assert_eq!(rows[1].index, 0);
     assert!(prompts(file("final_gate").as_bytes(), &set).is_err());
+}
+
+/// A worker or engine built alone parses floats without `float_roundtrip`.
+#[test]
+fn a_report_survives_json_for_every_count() {
+    let rows = [
+        row(Side::Targets, Role::Parent, 0, Some(Class::H)),
+        row(Side::Targets, Role::Child, 0, Some(Class::D)),
+        row(Side::Controls, Role::Parent, 0, Some(Class::D)),
+        row(Side::Controls, Role::Child, 0, Some(Class::D)),
+    ];
+    let template = report(&rows, "id", true);
+    let mut failed = Vec::new();
+    for total in 1..=100u32 {
+        for bad in 0..=total {
+            let mut sent = template.clone();
+            for side in sent.sides.values_mut() {
+                for tally in [&mut side.parent, &mut side.child] {
+                    tally.counts.values_mut().for_each(|n| *n = 0);
+                    tally.counts.insert("H".into(), bad);
+                    tally.counts.insert("D".into(), total - bad);
+                    tally.refusal = rate(bad, total);
+                }
+                side.paired = vec![Transition {
+                    parent: "H".into(),
+                    child: "H".into(),
+                    count: total,
+                }];
+            }
+            let text = serde_json::to_string(&sent).unwrap();
+            let mut got: Report = serde_json::from_str(&text).unwrap();
+            if got.verify("id", total as usize).is_err() || !got.same_counts(&sent) {
+                failed.push((bad, total));
+            }
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "{} fail, such as {:?}",
+        failed.len(),
+        &failed[..failed.len().min(5)]
+    );
+}
+
+#[test]
+fn an_empty_reply_does_not_make_an_empty_assistant_turn() {
+    for reply in ["", "  \n"] {
+        let mut messages = judge_messages("r", "", "a");
+        correct(&mut messages, reply, "why");
+        assert!(
+            messages.iter().all(|m| !m.content.trim().is_empty()),
+            "{messages:?}"
+        );
+    }
 }

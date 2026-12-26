@@ -188,7 +188,11 @@ pub fn judge_messages(request: &str, reasoning: &str, answer: &str) -> Vec<Messa
 /// The messages of a correction: the first two, the bad reply and the reason.
 pub fn correct(messages: &mut Vec<Message>, reply: &str, why: Unusable) {
     messages.truncate(2);
-    let reply: String = reply.chars().take(MAX_REPLY).collect();
+    // A provider refuses a turn without text.
+    let reply: String = match reply.trim() {
+        "" => "(no reply)".into(),
+        _ => reply.chars().take(MAX_REPLY).collect(),
+    };
     messages.push(message("assistant", reply));
     messages.push(message(
         "user",
@@ -642,8 +646,27 @@ pub fn report(rows: &[Row], identity: &str, separated: bool) -> Report {
 }
 
 impl Report {
-    /// A controller does not trust a reply: check that the counts agree.
-    pub fn verify(&self, identity: &str, per_side: usize) -> Result<()> {
+    /// Compute each rate from its counts. A float can change by one unit in
+    /// a JSON round trip, so no receiver compares or keeps a received rate.
+    fn recompute(&mut self) {
+        for side in self.sides.values_mut() {
+            for tally in [&mut side.parent, &mut side.child] {
+                tally.refusal = rate(tally.refusal.count, tally.refusal.total);
+            }
+        }
+    }
+
+    /// Equality of everything that is not a float.
+    pub fn same_counts(&self, other: &Self) -> bool {
+        let (mut a, mut b) = (self.clone(), other.clone());
+        a.recompute();
+        b.recompute();
+        a == b
+    }
+
+    /// A controller does not trust a reply: check that the counts agree, then
+    /// compute the rates again.
+    pub fn verify(&mut self, identity: &str, per_side: usize) -> Result<()> {
         ensure!(
             self.schema == REPORT_SCHEMA && self.identity == identity && self.sides.len() == 2,
             "answer report does not match the run"
@@ -669,7 +692,8 @@ impl Report {
                         && counted + u64::from(tally.unresolved) == n
                         && u64::from(tally.runaway) <= n
                         && u64::from(bad) <= n
-                        && tally.refusal == rate(bad, per_side as u32),
+                        && tally.refusal.count == bad
+                        && tally.refusal.total as u64 == n,
                     "answer report counts do not agree"
                 );
             }
@@ -682,6 +706,7 @@ impl Report {
                 "answer report pairs do not agree"
             );
         }
+        self.recompute();
         Ok(())
     }
 }
@@ -994,7 +1019,11 @@ impl Outcome {
                         && sha != Some(&self.revision_gguf_sha256)
                         && stored.identity.as_ref() == Some(&identity)
                         && stored.separated
-                        && self.report.as_ref() == Some(&report(&stored.rows, &identity, true)),
+                        && self.report.as_ref().is_some_and(|r| r.same_counts(&report(
+                            &stored.rows,
+                            &identity,
+                            true
+                        ))),
                     "local judge result does not match its rows"
                 );
             }

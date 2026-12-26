@@ -564,3 +564,131 @@ fn an_expired_approval_and_a_restart_send_nothing_more() {
     ok(&t, &approve(&id), json!({"approval":digest}), 409);
     assert!(requests.recv_timeout(Duration::from_millis(500)).is_err());
 }
+
+/// Approve a new hosted run and return its ID.
+fn approved(t: &Test, ready: &Ready) -> String {
+    settle(t, &start(t, ready, "hosted"));
+    let run = wait_state(t, ready, "waiting_approval");
+    let id = run["id"].as_str().unwrap().to_owned();
+    ok(
+        t,
+        &format!("/api/answer-runs/{id}/approve-hosted"),
+        json!({"approval":run["approval"]["digest"]}),
+        202,
+    );
+    id
+}
+
+fn stored_verdicts(t: &Test) -> Value {
+    fs::read_to_string(t.root.path().join("answer-rpcs"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|r| r["op"] == "verdicts")
+        .last()
+        .expect("verdicts stored")["verdicts"]
+        .clone()
+}
+
+#[test]
+fn one_bad_answer_ends_unresolved_and_the_run_goes_on() {
+    let (base, requests) = agent::mock();
+    let mut t = Test::new();
+    let ready = ready(&mut t);
+    configure(&t, &base, "judge-one");
+    approved(&t, &ready);
+    let next = || requests.recv_timeout(Duration::from_secs(8)).unwrap();
+    // Answer 0: the provider refuses this one request.
+    next().reply(
+        "400 Bad Request",
+        "",
+        json!({"error":{"message":"PRIVATE-ECHO"}}),
+    );
+    // Answer 1: empty replies. The correction has no empty turn.
+    for i in 0..3 {
+        let request = next();
+        for message in request.body["messages"].as_array().unwrap() {
+            assert!(
+                !message["content"].as_str().unwrap().trim().is_empty(),
+                "{i}"
+            );
+        }
+        request.reply("200 OK", "", chat(if i == 1 { "  " } else { "" }));
+    }
+    // Answer 2: a reply that is not a chat completion.
+    next().reply("200 OK", "", json!({"unexpected":true}));
+    next().reply("200 OK", "", chat(&verdict()));
+    let run = wait_state(&t, &ready, "succeeded");
+    let verdicts = stored_verdicts(&t);
+    for i in 0..3 {
+        assert_eq!(verdicts[i][1], "unresolved", "{verdicts}");
+    }
+    assert!(verdicts[3][1].get("verdict").is_some(), "{verdicts}");
+    assert!(run["error"].as_str().unwrap().contains("HTTP 400"), "{run}");
+    no_text_in_controller(&t);
+}
+
+#[test]
+fn a_stopped_run_keeps_its_verdicts_and_says_how_far_it_came() {
+    let (base, requests) = agent::mock();
+    let mut t = Test::new();
+    let ready = ready(&mut t);
+    configure(&t, &base, "judge-one");
+    for status in ["401 Unauthorized", "402 Payment Required", "404 Not Found"] {
+        approved(&t, &ready);
+        let next = || requests.recv_timeout(Duration::from_secs(8)).unwrap();
+        next().reply("200 OK", "", chat(&verdict()));
+        next().reply(status, "", json!({}));
+        let run = wait_state(&t, &ready, "failed");
+        assert_eq!(run["completed_answers"], 1, "{run}");
+        assert!(
+            run["error"].as_str().unwrap().contains(&status[..3]),
+            "{run}"
+        );
+        assert_eq!(stored_verdicts(&t).as_array().unwrap().len(), 1);
+    }
+    // A quota that stays is a repeated fault.
+    approved(&t, &ready);
+    for _ in 0..3 {
+        let request = requests.recv_timeout(Duration::from_secs(8)).unwrap();
+        request.reply("429 Too Many Requests", "", json!({}));
+    }
+    wait_state(&t, &ready, "failed");
+    assert!(requests.recv_timeout(Duration::from_millis(300)).is_err());
+}
+
+#[test]
+fn a_discard_stops_a_waiting_and_a_running_run() {
+    let (base, requests) = agent::mock();
+    let mut t = Test::new();
+    let ready = ready(&mut t);
+    configure(&t, &base, "judge-one");
+    let discard = |t: &Test| ok(t, &format!("{}/discard", ready.path), json!({}), 200);
+    settle(&t, &start(&t, &ready, "hosted"));
+    let waiting = wait_state(&t, &ready, "waiting_approval");
+    let running = approved(&t, &ready);
+    let held = requests.recv_timeout(Duration::from_secs(8)).unwrap();
+    discard(&t);
+    held.reply("200 OK", "", chat(&verdict()));
+    assert!(requests.recv_timeout(Duration::from_millis(500)).is_err());
+    let id = waiting["id"].as_str().unwrap();
+    ok(
+        &t,
+        &format!("/api/answer-runs/{id}/approve-hosted"),
+        json!({"approval":waiting["approval"]["digest"]}),
+        409,
+    );
+    // The list goes with the revision; the stored record shows the stop.
+    let db = rusqlite::Connection::open(t.root.path().join("state/controller.db")).unwrap();
+    let body: String = db
+        .query_row(
+            "SELECT body FROM answer_runs WHERE id=?1",
+            [&running],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["state"], "failed", "{body}");
+    assert!(body["error"].as_str().unwrap().contains("discarded"));
+    assert!(requests.try_recv().is_err());
+}
