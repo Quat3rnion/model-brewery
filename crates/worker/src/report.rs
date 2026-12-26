@@ -75,6 +75,7 @@ fn stage(kind: &str) -> &'static str {
         brewery_worker::scratch_eval::GGUF => "Converting private BF16 GGUF",
         brewery_worker::scratch_eval::CHECKS => "Preparing CPU scratch checks",
         brewery_worker::judge::JOB => "Generating and judging answers",
+        brewery_worker::neuron_score::JOB => "Scoring neurons on the CPU",
         brewery_worker::hgn_checks::JOB => "Checking stored HGN writers and CPU forward",
         brewery_worker::locate_edit::JOB => "Computing locate-then-edit factors",
         "inspect" => "Inspecting model",

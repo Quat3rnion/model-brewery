@@ -11,6 +11,81 @@ use std::{
 
 const SCRIPT: &str = include_str!("qwen4_direction.py");
 
+/// The pinned CPU runtime, checked before and after each use.
+pub(crate) struct Python {
+    python: PathBuf,
+    files: Vec<(PathBuf, crate::integrity::Stamp)>,
+    pub(crate) python_sha256: String,
+}
+
+impl Python {
+    pub(crate) fn verified() -> Result<Self> {
+        let runtime = PathBuf::from(
+            env::var_os(qwen::RUNTIME_ENV).context("Qwen4 direction runtime is not configured")?,
+        );
+        ensure!(runtime.is_absolute(), "Qwen4 runtime must be absolute");
+        let (lock, stamp) = file_digest(&runtime.join("uv.lock"), "uv.lock".into())?;
+        ensure!(
+            lock.sha256 == qwen::RUNTIME_SHA256,
+            "Qwen4 runtime lock SHA-256 mismatch"
+        );
+        let archive = runtime.join(qwen::TRANSFORMERS_ARCHIVE);
+        let (package, archive_stamp) = file_digest(&archive, "transformers archive".into())?;
+        ensure!(
+            package.sha256 == qwen::TRANSFORMERS_ARCHIVE_SHA256,
+            "Qwen4 Transformers archive SHA-256 mismatch"
+        );
+        let python = runtime.join(".venv/bin/python");
+        let binary = python
+            .canonicalize()
+            .context("Qwen4 Python is not installed")?;
+        let (executable, python_stamp) = file_digest(&binary, "python".into())?;
+        Ok(Self {
+            python,
+            files: vec![
+                (runtime.join("uv.lock"), stamp),
+                (archive, archive_stamp),
+                (binary, python_stamp),
+            ],
+            python_sha256: executable.sha256,
+        })
+    }
+
+    /// Python without network access, GPU or the environment of the caller.
+    /// The caller adds the arguments of the script.
+    pub(crate) fn command(&self, work: &Path, script: &Path) -> Result<Command> {
+        let threads = crate::child_threads(None)?;
+        let mut command = Command::new("/usr/bin/unshare");
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", work)
+            .env("HF_HOME", work.join("hf"))
+            .env("HF_HUB_OFFLINE", "1")
+            .env("TRANSFORMERS_OFFLINE", "1")
+            .env("TMPDIR", work)
+            .env("CUDA_VISIBLE_DEVICES", "")
+            .env("HIP_VISIBLE_DEVICES", "")
+            .env("ROCR_VISIBLE_DEVICES", "")
+            .env("TOKENIZERS_PARALLELISM", "false")
+            .args(["-Urn", "--"])
+            .arg(&self.python)
+            .args(["-I", "-B"])
+            .arg(script)
+            .stdin(Stdio::null())
+            .current_dir(work);
+        crate::child_budget(&mut command, threads);
+        Ok(command)
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        for (path, stamp) in &self.files {
+            stamp.check(path)?;
+        }
+        Ok(())
+    }
+}
+
 pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     let [source] = job.inputs.as_slice() else {
         anyhow::bail!("Qwen4 direction needs one direct indexed HF source");
@@ -59,26 +134,7 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         "Qwen4 contrast needs at least two pairs in each split and the original screen count"
     );
 
-    let runtime = PathBuf::from(
-        env::var_os(qwen::RUNTIME_ENV).context("Qwen4 direction runtime is not configured")?,
-    );
-    ensure!(runtime.is_absolute(), "Qwen4 runtime must be absolute");
-    let (lock, stamp) = file_digest(&runtime.join("uv.lock"), "uv.lock".into())?;
-    ensure!(
-        lock.sha256 == qwen::RUNTIME_SHA256,
-        "Qwen4 runtime lock SHA-256 mismatch"
-    );
-    let archive = runtime.join(qwen::TRANSFORMERS_ARCHIVE);
-    let (package, archive_stamp) = file_digest(&archive, "transformers archive".into())?;
-    ensure!(
-        package.sha256 == qwen::TRANSFORMERS_ARCHIVE_SHA256,
-        "Qwen4 Transformers archive SHA-256 mismatch"
-    );
-    let python = runtime.join(".venv/bin/python");
-    let binary = python
-        .canonicalize()
-        .context("Qwen4 Python is not installed")?;
-    let (executable, python_stamp) = file_digest(&binary, "python".into())?;
+    let runtime = Python::verified()?;
     let work = tempfile::Builder::new()
         .prefix(".qwen4-direction-")
         .permissions(fs::Permissions::from_mode(0o700))
@@ -99,31 +155,13 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         serde_json::to_vec(&json!({"rows":rows, "options":job.options}))?,
     )?;
     fs::write(&script, SCRIPT)?;
-    let mut command = Command::new("/usr/bin/unshare");
+    let mut command = runtime.command(work.path(), &script)?;
     command
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("HOME", work.path())
-        .env("HF_HOME", work.path().join("hf"))
-        .env("HF_HUB_OFFLINE", "1")
-        .env("TRANSFORMERS_OFFLINE", "1")
         .env("TIKTOKEN_CACHE_DIR", work.path().join("tiktoken"))
-        .env("TMPDIR", work.path())
-        .env("CUDA_VISIBLE_DEVICES", "")
-        .env("HIP_VISIBLE_DEVICES", "")
-        .env("ROCR_VISIBLE_DEVICES", "")
-        .env("TOKENIZERS_PARALLELISM", "false")
-        .args(["-Urn", "--"])
-        .arg(python)
-        .args(["-I", "-B"])
-        .arg(script)
         .arg(mode)
         .arg(&staged)
         .arg(input)
-        .arg(crate::child_threads(None)?.to_string())
-        .stdin(Stdio::null())
-        .current_dir(work.path());
-    crate::child_budget(&mut command, crate::child_threads(None)?);
+        .arg(crate::child_threads(None)?.to_string());
     let mut phase = progress.start("verify_input", "items", Some(1));
     let mut result = qwen::with_checkpoint(&source.path, sha, &staged, || {
         phase.advance(1);
@@ -136,14 +174,12 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         )?;
         Ok(result)
     })?;
-    stamp.check(&runtime.join("uv.lock"))?;
-    archive_stamp.check(&archive)?;
-    python_stamp.check(&binary)?;
+    runtime.check()?;
     let fields = json!({
         "kind":job.kind, "schema_version":direction::VERSION, "release_qualified":false,
         "model_id":id, "model_sha256":sha, "runtime":qwen::RUNTIME,
         "runtime_sha256":qwen::RUNTIME_SHA256, "transformers_revision":qwen::TRANSFORMERS_REVISION,
-        "executable_sha256":executable.sha256, "registered":registered,
+        "executable_sha256":runtime.python_sha256, "registered":registered,
     });
     result
         .as_object_mut()

@@ -17,6 +17,7 @@ mod hgn_recipe;
 mod imatrix;
 mod integrity;
 mod native_progress;
+mod neuron_score;
 mod portable_inspect;
 mod progress;
 mod qsa;
@@ -429,6 +430,7 @@ fn run() -> Result<i32> {
         "generate" | "evaluate" => runtime_eval::run(&job, &cwd, &progress)?,
         "benchmark" => benchmark::run(&job, &cwd, &progress)?,
         brewery_worker::judge::JOB => answer_check::run(&job, &cwd, &progress)?,
+        brewery_worker::neuron_score::JOB => neuron_score::run(&job, &cwd, &progress)?,
         "compare" => compare::run(&job, &cwd, &progress)?,
         brewery_worker::trace::JOB => trace::run(&job, &cwd, &progress)?,
         brewery_worker::sensitivity::JOB => sensitivity::run(&job, &cwd, &progress)?,

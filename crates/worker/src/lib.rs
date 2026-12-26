@@ -64,6 +64,7 @@ pub const ROCMFPX_REVISION: &str = "fb08d7cdb67082ddda15a25e64dc7ec413afc41c";
 pub mod gguf_quality;
 pub mod imatrix;
 pub mod judge;
+pub mod neuron_score;
 pub mod runtime_eval;
 pub mod strata;
 
