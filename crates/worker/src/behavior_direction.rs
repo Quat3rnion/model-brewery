@@ -308,6 +308,7 @@ const ORIGINAL_HGN_PINS: &[&str] = &[
     "e09a61b5ef47004dcb6d95b5de24e6666d46d7896f5cf1a32d777755a6e40b00", // H3
     "8d4b6d5a685130b4603bbad5825f853c5d42b0275442541f4ea39fa327d8c0b3", // H5
     "1ac8e30b17ccd7b96ff84f840c3c6d911cb2cbded57d6a5cfec86217c417aef7", // Integrated H wave
+    "41bfff469774f151e17d06b96d8a120dbb5fc12ddf3677039cbf8052af4a3bcf", // Transformers 5.17.0 lock
 ];
 
 fn current_runtime(result: &Value, kind: &str) -> bool {

@@ -758,7 +758,14 @@ Library. Add `"trace": true` to its dispatch capabilities. Dedicated Hy4
 workers cannot run traces. For Frame, see the
 [live provisioning handoff](deploy/lan/hgn-trace/LIVE-PROVISIONING.md).
 Install the CPU environment from the same Brewery revision as the engine.
-These commands use the network only for setup:
+These commands use the network only for setup.
+
+A change of `tools/hgn_trace/requirements.lock.txt` makes installed trace
+runtimes stale. The job then stops with `HGN trace package version mismatch`.
+After the upgrade, run these commands again for a new `$runtime` directory on
+each trace worker. Do not change the environment of a running job. Then set
+the two Python variables below to the new path and hash. The asset registry
+does not change. Saved direction receipts remain readable.
 
 ```sh
 install -d -m 700 "$runtime"
@@ -1586,8 +1593,9 @@ GPU operations. It does not load the teacher or test its memory fit.
 
 Install Python 3.11 or later and a CUDA or ROCm PyTorch build, version 2.6 or
 later. Do not use a CPU-only PyTorch build. Install the other packages from
-`tools/qsa_train_requirements.txt`: `transformers==5.22.1`,
-`accelerate==1.16.0`, `safetensors==0.8.0`, and `pillow==13.0.0`. The engine
+`tools/qsa_train_requirements.txt`: `transformers==5.25.0`,
+`accelerate==1.16.0`, `safetensors==0.8.0`, and `pillow==13.0.0`. After an
+upgrade that changes this file, install it again in the trainer environment. The engine
 sets `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`, and
 `HF_DATASETS_OFFLINE=1`. The job does not download the teacher, corpora, or
 packages. Follow

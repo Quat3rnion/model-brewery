@@ -51,6 +51,7 @@ This file records the notable changes to Model Brewery. The format follows [Keep
 - A change of a token removes leftover copies of the credential on the worker ([#13]).
 - The engine pins, isolates, and supervises the STRATA writer and its helpers ([#13]).
 - The compiled-program runtime dependencies are locked by hash ([#13]).
+- The HGN trace and QSA trainer environments use Transformers 5.25.0. The HGN lock also updates filelock, setuptools and the packages that Transformers needs. Install both environments again on each worker that has one.
 
 [Unreleased]: https://github.com/Quat3rnion/model-brewery/commits/main
 [#1]: https://github.com/Quat3rnion/model-brewery/pull/1

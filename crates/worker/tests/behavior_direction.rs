@@ -181,6 +181,7 @@ fn hgn_direction_accepts_published_pins_only_for_saved_reads() {
         "29c4699cfcf3170fdf5daeced397fc168f7488244ee8f92d24dc39613693b767", // H2
         "e09a61b5ef47004dcb6d95b5de24e6666d46d7896f5cf1a32d777755a6e40b00", // H3
         "8d4b6d5a685130b4603bbad5825f853c5d42b0275442541f4ea39fa327d8c0b3", // H5
+        "41bfff469774f151e17d06b96d8a120dbb5fc12ddf3677039cbf8052af4a3bcf", // Transformers 5.17.0 lock
     ] {
         receipt["runtime_sha256"] = json!(pin);
         request

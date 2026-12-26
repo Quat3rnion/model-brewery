@@ -8,6 +8,10 @@ The Brewery port and the unmodified peer `capture.py` both gave 62 of 64
 top-1 matches and mean KL(Halogen || CPU) of `0.009392281638667033`. Both CPU
 runs used 32 threads, Torch `2.15.0+cpu`, and Transformers `5.17.0`.
 
+The environment now pins Transformers `5.25.0`. On small synthetic
+checkpoints, its trace tensors are bit-equal to those from `5.17.0`. This
+baseline has not run again on the real checkpoint.
+
 | Position | Halogen top ID | CPU top ID | Halogen logit margin | CPU logit margin |
 |---|---|---|---|---|
 | 200 | 321 | 1116 | 0.2979965 | 0.1984425 |
