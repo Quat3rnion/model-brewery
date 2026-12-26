@@ -151,10 +151,10 @@ export const api = {
   interventions: (signal?: AbortSignal) => request<unknown>('GET', '/api/interventions', undefined, signal),
   scratch: (signal?: AbortSignal) => request<unknown>('GET', '/api/scratch', undefined, signal),
   rotationLists: (signal?: AbortSignal) => request<{ rotation_lists: import('./contract.gen').RotationList[] }>('GET', '/api/rotation-lists', undefined, signal),
-  /** Operator only. The token is sent once and not kept. */
-  importRotationList: (file: File, name: string, source: string, token: string) =>
+  importRotationList: (file: File, name: string, source: string) =>
     request<import('./contract.gen').RotationList>('POST', `/api/rotation-lists?${new URLSearchParams({ name, ...(source ? { source } : {}) })}`,
-      file, undefined, { Authorization: `Bearer ${token}` }),
+      file),
+  removeRotationList: (id: string) => request<void>('DELETE', `/api/rotation-lists/${encodeURIComponent(id)}`),
   rotateNeurons: (id: string, body: { sha256: string; rotation_list_id: string; rotation_list_sha256: string }, key: string) =>
     request<unknown>('POST', `/api/scratch/${encodeURIComponent(id)}/rotate_neurons`, body, undefined, { 'Idempotency-Key': key }),
   // Findings (X10): read only.

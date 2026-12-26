@@ -2837,16 +2837,14 @@ before you use a child. The method and its results are not release-qualified.
 
 #### Import a rotation list
 
-Only the operator can import a list. Configure
-`BREWERY_DIRECTION_OPERATOR_FILE` as in
-[Import an external direction](#import-an-external-direction). The same token
-applies. The LAN gateway removes the `Authorization` header, so import on the
-controller address. There is no MCP tool for import.
+A list holds only layer and column numbers. Import and delete need no token,
+like the other writes of the workbench. A page of another origin cannot send
+them. There is no MCP tool for import or delete.
 
 In the workbench, open **Edits**, then **Rotation lists**. Or send the file:
 
 ```sh
-curl --fail-with-body --header @operator-header.txt \
+curl --fail-with-body \
   --header 'Content-Type: application/json' --data-binary @rogue_edits.json \
   "$BREWERY_URL/api/rotation-lists?name=my-list&source=org/model%40revision"
 ```
@@ -2862,6 +2860,7 @@ The list keeps the order of its pairs and the orientation of each pair. The
 controller accepts only kind `r` with angle 90. A list has 1 to 200,000 pairs
 and at most 8 MiB. A column cannot occur twice in one layer. The controller
 keeps at most 200 lists.
+To free a place, delete an unused list in **Rotation lists**.
 
 The list `sha256` is the SHA-256 of the object above without spaces, with
 `schema` before `edits` and angles as `90`. `source_sha256` is the SHA-256 of
@@ -2871,7 +2870,7 @@ the file that you sent. `source` is free text that you give.
 | --- | --- |
 | `GET /api/rotation-lists` | All lists, newest first. |
 | `GET /api/rotation-lists/{id}?offset=0&limit=100` | Metadata, pair counts of each layer, and pairs in list order (at most 1000). |
-| `DELETE /api/rotation-lists/{id}` | Operator only. Returns `409` while a scratch revision or an active job uses the list. |
+| `DELETE /api/rotation-lists/{id}` | Returns `409` while a scratch revision or an active job uses the list. |
 
 #### Apply a list
 

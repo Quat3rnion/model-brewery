@@ -116,7 +116,7 @@
   const parentLabel = (r: ScratchRevision) => (byId.has(r.provenance.parent_id) ? `scratch ${r.provenance.parent_id.slice(0, 8)}` : sourceName(r.provenance.parent_id));
 
   // ---- Rotation lists ----
-  // Only the import form of this page adds one, so there is no poll.
+  // The panel of this page changes them, so there is no poll.
   let rotations = $state.raw<RotationList[] | null>(null);
   let rotationError = $state<string | null>(null);
   async function loadRotations() {
@@ -531,7 +531,7 @@
 
   {#if selected && selected.files_discarded_at_ms === undefined && formatSteps(selected).spectra}<WeightHealth rev={selected} revisions={all.map((n) => n.rev)} />{/if}
 
-  <RotationLists lists={rotations} error={rotationError} onimported={loadRotations} />
+  <RotationLists lists={rotations} error={rotationError} onchanged={loadRotations} />
 
   <section class="panel" aria-labelledby="ed-td-h">
     <header><h2 id="ed-td-h">Trace diff</h2></header>

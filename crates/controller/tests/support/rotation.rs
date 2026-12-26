@@ -3,43 +3,26 @@
 use super::*;
 use sha2::{Digest, Sha256};
 
-fn token() -> String {
-    "ab".repeat(32)
-}
-
-fn operator(app: &mut Fixture) -> String {
-    let file = app.path("direction-operator.json");
-    fs::write(
-        &file,
-        json!({"operator":"test-operator","token":token()}).to_string(),
-    )
-    .unwrap();
-    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
-    app.launch_with(&[("BREWERY_DIRECTION_OPERATOR_FILE", file)]);
-    format!("Authorization: Bearer {}\r\n", token())
-}
-
-fn import(app: &Fixture, auth: &str, list: &Value) -> (u16, Value) {
+fn import(app: &Fixture, list: &Value) -> (u16, Value) {
     let (status, body) = app.request(
         "POST",
         "/api/rotation-lists?name=fixture&source=org%2Fmodel%40abc",
         Some(list.clone()),
-        auth,
+        "",
     );
     (status, serde_json::from_str(&body).unwrap())
 }
 
 #[test]
-fn only_the_operator_imports_and_deletes_rotation_lists() {
+fn rotation_lists_are_imported_paged_and_deleted_without_a_login() {
     let mut app = Fixture::new();
-    let auth = operator(&mut app);
+    app.launch();
     let list = json!([
         ["r", 3, [7, 2], 90.0],
         ["r", 1, [0, 1], 90.0],
         ["r", 3, [4, 5], 90.0]
     ]);
-    assert_eq!(import(&app, "", &list).0, 403);
-    let (status, row) = import(&app, &auth, &list);
+    let (status, row) = import(&app, &list);
     assert_eq!(status, 201, "{row}");
     let canonical = concat!(
         r#"{"schema":"brewery.rotation-list.v1","edits":"#,
@@ -68,7 +51,7 @@ fn only_the_operator_imports_and_deletes_rotation_lists() {
         ),
         (json!([]), "1 to 200000"),
     ] {
-        let (status, body) = import(&app, &auth, &bad);
+        let (status, body) = import(&app, &bad);
         assert_eq!(status, 400, "{body}");
         assert!(body["error"].as_str().unwrap().contains(reason), "{body}");
     }
@@ -76,23 +59,12 @@ fn only_the_operator_imports_and_deletes_rotation_lists() {
     let large: Vec<_> = (0..20_000)
         .map(|n| json!(["r", 0, [2 * n, 2 * n + 1], 90]))
         .collect();
-    assert_eq!(import(&app, &auth, &json!(large)).0, 201);
+    assert_eq!(import(&app, &json!(large)).0, 201);
     let oversize = vec![b' '; (8 << 20) + 1];
-    let mut conn = app.open_request(
-        "POST",
-        "/api/rotation-lists?name=large",
-        None,
-        &format!(
-            "{auth}Content-Type: application/json\r\nContent-Length: {}\r\n",
-            oversize.len()
-        ),
+    assert_eq!(
+        post_raw(&app, "Content-Type: application/json\r\n", &oversize),
+        413
     );
-    // The controller can answer before it has read the whole body.
-    let _ = conn.write_all(&oversize);
-    let mut status = [0; 12];
-    conn.read_exact(&mut status).unwrap();
-    assert_eq!(&status[9..], b"413");
-
     let all = app.json("GET", "/api/rotation-lists", None, 200);
     assert_eq!(all["rotation_lists"].as_array().unwrap().len(), 2);
     assert!(all["rotation_lists"][1].get("layers").is_none());
@@ -102,14 +74,71 @@ fn only_the_operator_imports_and_deletes_rotation_lists() {
     assert_eq!(page["offset"], 1);
     assert_eq!(page["pairs"], 3);
     app.json("GET", &format!("{path}?limit=1001"), None, 400);
-    assert_eq!(app.request("DELETE", &path, None, "").0, 403);
-    assert_eq!(app.request("DELETE", &path, None, &auth).0, 204);
+    assert_eq!(app.request("DELETE", &path, None, "").0, 204);
     app.json("GET", &path, None, 404);
+}
+
+/// Send a raw body with the given headers; return the status.
+fn post_raw(app: &Fixture, headers: &str, body: &[u8]) -> u16 {
+    let mut conn = app.open_request(
+        "POST",
+        "/api/rotation-lists?name=raw",
+        None,
+        &format!("{headers}Content-Length: {}\r\n", body.len()),
+    );
+    // The controller can answer before it has read the whole body.
+    let _ = conn.write_all(body);
+    let mut status = [0; 12];
+    conn.read_exact(&mut status).unwrap();
+    std::str::from_utf8(&status[9..]).unwrap().parse().unwrap()
+}
+
+/// The body is the list file, not a form. Another origin cannot send it, as
+/// for the other writes.
+#[test]
+fn a_cross_origin_page_cannot_change_rotation_lists() {
+    let mut app = Fixture::new();
+    app.launch();
+    let list = br#"[["r",0,[1,2],90]]"#;
+    for (headers, status) in [
+        (
+            "Origin: https://other.invalid\r\nContent-Type: application/json\r\n",
+            403,
+        ),
+        (
+            "Sec-Fetch-Site: cross-site\r\nContent-Type: text/plain\r\n",
+            403,
+        ),
+        (
+            "Sec-Fetch-Site: same-site\r\nContent-Type: application/json\r\n",
+            403,
+        ),
+        ("Content-Type: text/plain\r\n", 415),
+        (
+            "Sec-Fetch-Site: same-origin\r\nContent-Type: text/plain\r\n",
+            415,
+        ),
+        ("", 415),
+    ] {
+        assert_eq!(post_raw(&app, headers, list), status, "{headers}");
+    }
+    let all = app.json("GET", "/api/rotation-lists", None, 200);
+    assert_eq!(all["rotation_lists"], json!([]));
+    let (status, row) = import(&app, &json!([["r", 0, [1, 2], 90]]));
+    assert_eq!(status, 201, "{row}");
+    let path = format!("/api/rotation-lists/{}", row["id"].as_str().unwrap());
+    for headers in [
+        "Origin: https://other.invalid\r\n",
+        "Sec-Fetch-Site: cross-site\r\n",
+    ] {
+        assert_eq!(app.request("DELETE", &path, None, headers).0, 403);
+    }
+    assert_eq!(app.request("DELETE", &path, None, "").0, 204);
 }
 
 /// An indexed HF source with an enabled remote editor on `beta`.
 fn indexed(app: &mut Fixture) -> (String, Value, Value) {
-    let auth = operator(app);
+    app.launch();
     let model = app.register("beta", "hf", "/models/root");
     app.stop();
     let generation = "d1a19b51-ea33-4ae9-91fa-ce91f0677e8f";
@@ -129,11 +158,8 @@ fn indexed(app: &mut Fixture) -> (String, Value, Value) {
             ],
         )
         .unwrap();
-    app.launch_with(&[(
-        "BREWERY_DIRECTION_OPERATOR_FILE",
-        app.path("direction-operator.json"),
-    )]);
-    let (status, list) = import(app, &auth, &json!([["r", 1, [0, 1], 90]]));
+    app.launch();
+    let (status, list) = import(app, &json!([["r", 1, [0, 1], 90]]));
     assert_eq!(status, 201, "{list}");
     let file = |path: &str, sha: &str| brewery_worker::Entry {
         path: path.into(),
@@ -204,10 +230,9 @@ fn an_indexed_rotation_sends_the_list_to_the_editor_and_records_its_provenance()
             "layout":"qwen4_moe_fused","pairs":1})
     );
     assert_eq!(row["provenance"]["tensors"].as_array().unwrap().len(), 1);
-    // A revision uses the list, so the operator cannot delete it.
-    let auth = format!("Authorization: Bearer {}\r\n", token());
+    // A revision uses the list, so it cannot be deleted.
     let list_path = format!("/api/rotation-lists/{}", list["id"].as_str().unwrap());
-    assert_eq!(app.request("DELETE", &list_path, None, &auth).0, 409);
+    assert_eq!(app.request("DELETE", &list_path, None, "").0, 409);
 }
 
 #[test]
@@ -244,12 +269,11 @@ fn a_cancelled_rotation_makes_no_revision_and_frees_its_list() {
     );
     let id = job["id"].as_str().unwrap();
     app.await_job(id, |job| job["state"] == "running");
-    let auth = format!("Authorization: Bearer {}\r\n", token());
     let list_path = format!("/api/rotation-lists/{}", list["id"].as_str().unwrap());
     // The queued or running job uses the list.
-    assert_eq!(app.request("DELETE", &list_path, None, &auth).0, 409);
+    assert_eq!(app.request("DELETE", &list_path, None, "").0, 409);
     app.cancel(id);
     assert_eq!(app.await_job(id, ended)["state"], "cancelled");
     assert_eq!(app.json("GET", "/api/scratch", None, 200), json!([]));
-    assert_eq!(app.request("DELETE", &list_path, None, &auth).0, 204);
+    assert_eq!(app.request("DELETE", &list_path, None, "").0, 204);
 }

@@ -1,9 +1,9 @@
-//! Imported rotation lists for `rotate_neurons`. A list is immutable. Only the
-//! operator imports or deletes one, with the credential of direction import.
+//! Imported rotation lists for `rotate_neurons`. A list is immutable and inert:
+//! bounded integers. Import and delete are ordinary workbench writes.
 use crate::{
     App,
     domain::{id, now},
-    web::ApiError,
+    web::{ApiError, has_json},
 };
 use axum::{
     Json, Router,
@@ -40,7 +40,6 @@ pub(crate) struct Artifact {
     /// Of the imported file.
     pub(crate) source_sha256: String,
     pub(crate) pairs: usize,
-    imported_by: String,
     created_at_ms: u64,
     layers: Vec<LayerCount>,
 }
@@ -54,18 +53,6 @@ pub fn router() -> Router<Arc<App>> {
                 .layer(DefaultBodyLimit::max(rotation::MAX_FILE)),
         )
         .route("/rotation-lists/{id}", get(get_list).delete(remove))
-}
-
-fn operator<'a>(app: &'a App, headers: &HeaderMap) -> Result<&'a str, ApiError> {
-    app.direction_operator
-        .as_ref()
-        .and_then(|op| op.authenticate(headers))
-        .ok_or_else(|| {
-            ApiError(
-                StatusCode::FORBIDDEN,
-                "rotation list changes require operator credentials".into(),
-            )
-        })
 }
 
 #[derive(Deserialize)]
@@ -85,7 +72,14 @@ async fn import(
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<(StatusCode, Json<Artifact>), ApiError> {
-    let operator = operator(&app, &headers)?;
+    // The body is the list file. Require the JSON media type, as the other
+    // writes do: a browser form cannot send it.
+    if !has_json(&headers) {
+        return Err(ApiError(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "use application/json for this POST".into(),
+        ));
+    }
     let body = body.map_err(|e| ApiError(e.status(), "the rotation list exceeds 8 MiB".into()))?;
     let source = query.source.filter(|source| !source.is_empty());
     if !text(&query.name, 200) || source.as_deref().is_some_and(|s| !text(s, 2048)) {
@@ -107,7 +101,6 @@ async fn import(
             sha256: rotation::digest(&pairs),
             source_sha256: format!("{:x}", Sha256::digest(&body)),
             pairs: pairs.len(),
-            imported_by: operator.into(),
             created_at_ms: now(),
             layers: counts
                 .into_iter()
@@ -175,9 +168,7 @@ async fn get_list(
 async fn remove(
     State(app): State<Arc<App>>,
     Path(id): Path<String>,
-    headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
-    operator(&app, &headers)?;
     let store = app.store.lock().map_err(ApiError::storage)?;
     store
         .rotation_list(&id)

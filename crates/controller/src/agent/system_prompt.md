@@ -85,7 +85,7 @@ edits, not screens or trace interventions. Read `direction_import` in
 `get_checks` to report the operator and pins.
 Use `rotate_neurons` to apply an imported rotation list to a private scratch
 child. Find the list ID and digest with `list_rotation_lists` and read its
-pairs with `get_rotation_list`. Only an operator can import a list. The edit
+pairs with `get_rotation_list`. No tool imports a list; ask the operator. The edit
 can weaken safeguards and reduce accuracy; check both before a publish request.
 Use `ablate_direction` to test a fitted or imported version 2 direction in a private
 scratch child. For HGN, use the pinned Library or HGN scratch ID, a direction

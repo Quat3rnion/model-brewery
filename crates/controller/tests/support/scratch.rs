@@ -2747,14 +2747,6 @@ fn rotate_neurons_makes_a_reversible_dense_child_from_an_imported_list() {
     };
     let original = file(&[1, 2, 3, 4, 0x8000, 6, 7, 8]);
     fs::write(&source, &original).unwrap();
-    let token = "d".repeat(64);
-    let operator = t.root.path().join("direction-operator.json");
-    fs::write(
-        &operator,
-        json!({"operator":"test-operator","token":token}).to_string(),
-    )
-    .unwrap();
-    fs::set_permissions(&operator, fs::Permissions::from_mode(0o600)).unwrap();
     t.launch();
     enable_editor(&t);
     let parent = ok(
@@ -2763,10 +2755,9 @@ fn rotate_neurons_makes_a_reversible_dense_child_from_an_imported_list() {
         json!({"host":"existing","kind":"safetensors","path":source}),
         201,
     );
-    let auth = format!("Authorization: Bearer {token}\r\n");
     let (status, list) = t.request(
         "/api/rotation-lists?name=fixture",
-        &auth,
+        "",
         Some(json!([["r", 0, [0, 2], 90]])),
     );
     assert_eq!(status, 201, "{list}");
@@ -2830,6 +2821,6 @@ fn rotate_neurons_makes_a_reversible_dense_child_from_an_imported_list() {
     assert_eq!(reply["result"]["isError"], false, "{reply}");
 
     let list_path = format!("/api/rotation-lists/{}", list["id"].as_str().unwrap());
-    let (status, refused) = t.request_method("DELETE", &list_path, &auth, "application/json", None);
+    let (status, refused) = t.request_method("DELETE", &list_path, "", "application/json", None);
     assert_eq!(status, 409, "{refused}");
 }

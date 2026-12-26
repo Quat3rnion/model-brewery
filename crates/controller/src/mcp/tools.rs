@@ -453,7 +453,7 @@ impl Server {
                     "Apply an imported rotation list to the exact parent hash: 90 degree rotations of MLP down projection column pairs, for dense BF16 SafeTensors or indexed Qwen4 MoE. Read the ID and digest with list_rotation_lists. Poll get_job for scratch_id when a job is queued. The edit can weaken safeguards and reduce accuracy. Indexed HF scratch cannot be published."
                 }
                 "list_rotation_lists" => {
-                    "List imported rotation lists with their ID, digest, source and pair count. Only the operator imports a list, in the workbench; no MCP tool imports one."
+                    "List imported rotation lists with their ID, digest, source and pair count. Import a list in the workbench or with REST; no MCP tool imports one."
                 }
                 "create_scratch" => {
                     "Copy a pinned standalone SafeTensors checkpoint on a local editor. For indexed HF on an enabled remote editor, pass the exact tree SHA-256 and poll the returned job for scratch_id. Neither form changes the parent."

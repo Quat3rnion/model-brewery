@@ -1412,8 +1412,7 @@
       "post": {
         "operationId": "importRotationList",
         "summary": "Import a list of 90 degree MLP column rotations",
-        "description": "Operator only, with the credential of direction import. The body is the list file: the brewery.rotation-list.v1 form or a bare Rogue edits list, at most 8 MiB and 200,000 pairs. Only kind r with angle 90 is supported. No MCP tool imports lists.",
-        "security": [{"DirectionOperatorBearer": []}],
+        "description": "The body is the list file: the brewery.rotation-list.v1 form or a bare Rogue edits list, at most 8 MiB and 200,000 pairs. Only kind r with angle 90 is supported. No MCP tool imports lists.",
         "parameters": [
           {"name": "name", "in": "query", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 200}},
           {"name": "source", "in": "query", "required": false, "description": "Source URL or revision text.", "schema": {"type": "string", "maxLength": 2048}}
@@ -1451,8 +1450,7 @@
       "delete": {
         "operationId": "deleteRotationList",
         "summary": "Delete an unused rotation list",
-        "description": "Operator only. A list is in use while a scratch revision that can be read, or a queued or running job, names it.",
-        "security": [{"DirectionOperatorBearer": []}],
+        "description": "A list is in use while a scratch revision that can be read, or a queued or running job, names it.",
         "parameters": [{"$ref": "#/components/parameters/ResourceId"}],
         "responses": {
           "204": {"description": "Deleted."},
@@ -3036,13 +3034,13 @@
         ]
       },
       "RotationList": {
-        "type": "object", "required": ["id", "schema", "name", "sha256", "source_sha256", "pairs", "imported_by", "created_at_ms"],
+        "type": "object", "required": ["id", "schema", "name", "sha256", "source_sha256", "pairs", "created_at_ms"],
         "properties": {
           "id": {"$ref": "#/components/schemas/Id"}, "schema": {"const": "brewery.rotation-list.v1"},
           "name": {"type": "string"}, "source": {"type": "string"},
           "sha256": {"$ref": "#/components/schemas/Sha256"}, "source_sha256": {"$ref": "#/components/schemas/Sha256"},
           "pairs": {"type": "integer", "minimum": 1, "maximum": 200000},
-          "imported_by": {"type": "string"}, "created_at_ms": {"type": "integer", "minimum": 0},
+          "created_at_ms": {"type": "integer", "minimum": 0},
           "layers": {"type": "array", "description": "Pair counts of each layer. Absent in the list of lists.", "items": {
             "type": "object", "required": ["layer", "pairs"], "additionalProperties": false,
             "properties": {"layer": {"type": "integer", "minimum": 0, "maximum": 4095}, "pairs": {"type": "integer", "minimum": 1}}

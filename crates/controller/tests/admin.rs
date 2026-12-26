@@ -87,14 +87,6 @@ impl Test {
         } else {
             command.env_remove("BREWERY_EVALUATION_OPERATOR_FILE");
         }
-        if root.join("direction-operator.json").exists() {
-            command.env(
-                "BREWERY_DIRECTION_OPERATOR_FILE",
-                root.join("direction-operator.json"),
-            );
-        } else {
-            command.env_remove("BREWERY_DIRECTION_OPERATOR_FILE");
-        }
         for name in ["DISPATCH", "WORKER", "ENGINE", "HELPER", "TUNER"] {
             command.env(
                 format!("BREWERY_LOCAL_EDIT_{name}"),
