@@ -97,7 +97,8 @@ def check_no_local_names(tree, names):
 
 
 def local_names(source, target, cargo_home):
-    names = {str(path) for path in (source, target, cargo_home, Path.home())}
+    # One component, such as /root, is a system name that any binary can hold.
+    names = {str(path) for path in (source, target, cargo_home, Path.home()) if len(path.parts) > 2}
     host = socket.gethostname()
     if len(host) > 3 and host != "localhost":
         names.add(host)

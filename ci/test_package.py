@@ -53,6 +53,12 @@ class Package(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "bin/a"):
             package.check_no_local_names(self.root, ["/home/somebody"])
 
+    def test_a_system_directory_is_not_a_local_name(self):
+        names = package.local_names(Path("/srv/checkout"), Path("/target"), Path("/root/.cargo"))
+        self.assertLessEqual({"/srv/checkout", "/root/.cargo"}, set(names))
+        # "/proc/root" and "release/target" are in every binary and name nobody.
+        self.assertFalse({"/root", "/target"} & set(names))
+
     def test_checksums_cover_every_file_and_detect_a_change(self):
         self.put("REVISION")
         self.put("bin/a")
