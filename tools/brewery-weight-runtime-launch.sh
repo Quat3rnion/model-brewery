@@ -47,6 +47,7 @@ else
     fi
     case "${BREWERY_WEIGHT_PACKED:-0}" in 0) ;; 1) packed=1 ;; *) exit 64 ;; esac
 fi
+# Debian and Ubuntu reach libblas of NumPy through links in /etc/alternatives.
 # Only the exact scratch directory (if any) is mounted writable. No host HOME,
 # model root, controller state, credentials, network, or inherited Python path.
 python=/usr/bin/python3
@@ -77,6 +78,7 @@ fi
 set -- /usr/bin/bwrap --unshare-all --unshare-user --disable-userns --die-with-parent \
     --clearenv --cap-drop ALL --ro-bind /usr/lib /usr/lib --ro-bind-try /usr/lib64 /usr/lib64 \
     --ro-bind-try /lib /lib --ro-bind-try /lib64 /lib64 --ro-bind "$python" "$python" \
+    --ro-bind-try /etc/alternatives /etc/alternatives \
     --dev /dev --ro-bind "$assets" /helper --setenv LC_ALL C --setenv OMP_NUM_THREADS 1 \
     --setenv MKL_NUM_THREADS 1 --setenv OPENBLAS_NUM_THREADS 1 "$@"
 if [ "$pinned" = 1 ]; then
