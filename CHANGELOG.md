@@ -4,6 +4,14 @@ This file records the notable changes to Model Brewery. The format follows [Keep
 
 ## [Unreleased]
 
+### Added
+
+- **Rotate neurons**: import a list of 90 degree MLP column rotations (also a Rogue `edits.json`) and apply it to standalone SafeTensors or indexed Qwen4 MoE scratch, with `rotate_neurons` over REST, MCP and the Edits page. The edit can weaken safeguards and reduce accuracy.
+
+### Changed
+
+- The worker protocol is 4. Update workers and remote editors: the controller refuses a rotation on an older one.
+
 ## [0.1.0] - 2026-12-25
 
 The first packaged release.

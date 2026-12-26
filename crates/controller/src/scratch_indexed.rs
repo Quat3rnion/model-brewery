@@ -24,6 +24,8 @@ struct Bound {
     root_sha256: String,
     request: native::Request,
     ablation: Option<ablation::Evidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rotation: Option<rotate::Evidence>,
 }
 
 pub(super) fn is_parent(app: &App, id: &str) -> Result<bool> {
@@ -112,6 +114,27 @@ pub(super) fn copy(app: &App, request: Create, headers: &HeaderMap) -> Result<Re
         request.parent_id,
         request.parent_sha256,
         None,
+        None,
+        false,
+        submission.as_ref(),
+    )
+}
+
+pub(super) fn rotate(
+    app: &App,
+    id: String,
+    request: rotate::Request,
+    headers: &HeaderMap,
+) -> Result<Response> {
+    let ((id, request), submission) =
+        read_submission(headers, "scratch-indexed-rotation", Ok(Json((id, request))))?;
+    let pin = request.sha256.clone();
+    submit(
+        app,
+        id,
+        pin,
+        None,
+        Some(request),
         false,
         submission.as_ref(),
     )
@@ -126,7 +149,15 @@ pub(super) fn ablate(
     let ((id, request), submission) =
         read_submission(headers, "scratch-indexed-ablation", Ok(Json((id, request))))?;
     let pin = request.sha256.clone();
-    submit(app, id, pin, Some(request), false, submission.as_ref())
+    submit(
+        app,
+        id,
+        pin,
+        Some(request),
+        None,
+        false,
+        submission.as_ref(),
+    )
 }
 
 pub(super) async fn revert(
@@ -140,7 +171,15 @@ pub(super) async fn revert(
         "scratch-indexed-revert",
         Ok(Json((id, read(request)?))),
     )?;
-    submit(&app, id, request.sha256, None, true, submission.as_ref())
+    submit(
+        &app,
+        id,
+        request.sha256,
+        None,
+        None,
+        true,
+        submission.as_ref(),
+    )
 }
 
 fn submit(
@@ -148,6 +187,7 @@ fn submit(
     id: String,
     pin: String,
     ablation_request: Option<ablation::Request>,
+    rotation_request: Option<rotate::Request>,
     revert: bool,
     submission: Option<&Submission<'_>>,
 ) -> Result<Response> {
@@ -160,6 +200,7 @@ fn submit(
         parent_sha256: pin,
         producer: producer.as_ref().map(|(id, _)| id.clone()),
         edit: None,
+        rotation: None,
         revert,
     };
     let evidence = if let Some(input) = ablation_request {
@@ -199,6 +240,14 @@ fn submit(
     } else {
         None
     };
+    let rotation = match rotation_request {
+        Some(input) => {
+            let (pairs, evidence) = rotate::bind(&store, &input, "qwen4_moe_fused")?;
+            request.rotation = Some(pairs);
+            Some(evidence)
+        }
+        None => None,
+    };
     request.plan().map_err(|e| ApiError::bad(e.to_string()))?;
     if store.scratch_reserved().map_err(ApiError::storage)? >= LIMIT {
         return Err(conflict("scratch revision limit reached"));
@@ -221,6 +270,7 @@ fn submit(
         root_sha256,
         request,
         ablation: evidence,
+        rotation,
     };
     let (mut job, envelope) = jobs::private_job(native::JOB, vec![model], json!(bound));
     job.scratch_job = true;
@@ -271,6 +321,20 @@ pub(crate) fn finish(
     }
     let report: native::Report = serde_json::from_value(result["report"].clone())?;
     report.verify(&bound.request)?;
+    if let Some(rotation) = &bound.request.rotation {
+        // The worker can report only down projections of the listed layers.
+        let listed = |name: &str| {
+            rotation.pairs.iter().any(|[layer, ..]| {
+                name.strip_prefix(&format!("model.language_model.layers.{layer}.mlp."))
+                    .is_some_and(|rest| {
+                        matches!(rest, "experts.down_proj" | "shared_expert.down_proj.weight")
+                    })
+            })
+        };
+        if !report.tensors.iter().all(|tensor| listed(&tensor.name)) {
+            return Err("indexed rotation changed a tensor outside its list".into());
+        }
+    }
     if bound.request.revert {
         let old = store
             .scratch(&bound.parent)?
@@ -299,6 +363,8 @@ pub(crate) fn finish(
                 "revert"
             } else if bound.ablation.is_some() {
                 "ablate_direction"
+            } else if bound.rotation.is_some() {
+                "rotate_neurons"
             } else {
                 "copy"
             }
@@ -308,6 +374,7 @@ pub(crate) fn finish(
             pruning: None,
             pruning_trace: None,
             ablation: bound.ablation,
+            rotation: bound.rotation,
             tensors: report.tensors,
             tool: "brewery indexed HF scratch editor".into(),
             tool_version: env!("CARGO_PKG_VERSION").into(),

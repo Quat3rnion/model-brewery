@@ -134,6 +134,7 @@ pub fn router(app: Shared, listen: SocketAddr, dist: PathBuf) -> Router {
         .merge(crate::crosscoder::router())
         .merge(crate::findings::router())
         .merge(crate::directions::router())
+        .merge(crate::rotation_lists::router())
         .merge(crate::scratch::router())
         .merge(crate::diff::router())
         .merge(crate::spectra::router())

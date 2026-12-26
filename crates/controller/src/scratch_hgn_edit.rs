@@ -262,6 +262,7 @@ pub(crate) fn finish(
             heretic: None,
             created_at_ms: now(),
             compiled_program: None,
+            rotation: None,
             indexed_hf: None,
         },
         delta: Summary {

@@ -270,6 +270,7 @@ pub(crate) fn finish(
         heretic: None,
         created_at_ms: now(),
         compiled_program: None,
+        rotation: None,
     };
     brewery_worker::atomic(&guard.path.join(PROVENANCE), &provenance)?;
     File::open(root)?.sync_all()?;

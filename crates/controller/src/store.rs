@@ -23,6 +23,7 @@ mod findings;
 pub(crate) mod history;
 mod interventions;
 mod registered_evaluation;
+mod rotation;
 mod sae;
 mod scratch;
 
@@ -185,6 +186,7 @@ impl Store {
         idempotency::install(&conn)?;
         interventions::install(&conn)?;
         sae::install(&conn)?;
+        rotation::install(&conn)?;
         crosscoder::install(&conn)?;
         crate::dedupe::install(&conn)?;
         agent::install(&conn)?;

@@ -213,6 +213,7 @@ fn build(app: &App, request: Compile, key: Option<&Submission<'_>>) -> Mutation 
         heretic: None,
         created_at_ms: now(),
         compiled_program: Some(recipe),
+        rotation: None,
     };
     for leaf in assets.into_iter().flatten() {
         open_regular(&output.path.join(leaf))

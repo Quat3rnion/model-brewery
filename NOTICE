@@ -38,6 +38,16 @@ native/strata/layout/, native/strata/evidence/official.Balanced.s5
   Metadata ranges of the pack strata-engine/Qwen4-35B-A3B-Strata on
   Hugging Face. License: Apache-2.0.
 
+crates/worker/src/weight_source/scratch/rotation.rs, its use in indexed.rs,
+crates/worker/tests/scratch_rotation.rs and qualification/rotation_parity.py
+  Derived from Rogue (the src/rogue/ops.py, export.py and arch.py modules and
+  the tests): the column rotation method, the edit list format, the expert and
+  shared-expert column numbering, the overlap rule and test cases. The code is
+  a new implementation in Rust and Python.
+  Publisher of the weights made with it:
+  https://huggingface.co/italianconcerto/Qwen4-35B-A3B-Rogue-Abliterated
+  License of the source: Apache-2.0. See LICENSE.
+
 Reference implementations that are not included
 ===============================================
 

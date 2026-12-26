@@ -2733,3 +2733,103 @@ fn startup_removes_only_unowned_scratch_directories() {
     assert!(dir(&kept).join("model.safetensors").is_file());
     assert!(foreign.exists());
 }
+
+#[test]
+fn rotate_neurons_makes_a_reversible_dense_child_from_an_imported_list() {
+    let mut t = Test::new();
+    let source = fixture(&t, &[0.; 6]);
+    let header = br#"{"model.layers.0.mlp.down_proj.weight":{"dtype":"BF16","shape":[2,4],"data_offsets":[0,16]}}"#;
+    let file = |words: &[u16]| {
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend(header);
+        bytes.extend(words.iter().flat_map(|w| w.to_le_bytes()));
+        bytes
+    };
+    let original = file(&[1, 2, 3, 4, 0x8000, 6, 7, 8]);
+    fs::write(&source, &original).unwrap();
+    let token = "d".repeat(64);
+    let operator = t.root.path().join("direction-operator.json");
+    fs::write(
+        &operator,
+        json!({"operator":"test-operator","token":token}).to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(&operator, fs::Permissions::from_mode(0o600)).unwrap();
+    t.launch();
+    enable_editor(&t);
+    let parent = ok(
+        &t,
+        "/api/models",
+        json!({"host":"existing","kind":"safetensors","path":source}),
+        201,
+    );
+    let auth = format!("Authorization: Bearer {token}\r\n");
+    let (status, list) = t.request(
+        "/api/rotation-lists?name=fixture",
+        &auth,
+        Some(json!([["r", 0, [0, 2], 90]])),
+    );
+    assert_eq!(status, 201, "{list}");
+    let request = json!({"sha256":sha(&original),"rotation_list_id":list["id"],
+        "rotation_list_sha256":list["sha256"]});
+    let path = format!(
+        "/api/scratch/{}/rotate_neurons",
+        parent["id"].as_str().unwrap()
+    );
+    for (field, value, status) in [
+        ("sha256", "0".repeat(64), 400),
+        ("rotation_list_sha256", "0".repeat(64), 400),
+        ("rotation_list_id", "missing".into(), 404),
+    ] {
+        let mut wrong = request.clone();
+        wrong[field] = json!(value);
+        ok(&t, &path, wrong, status);
+    }
+    let key = "Idempotency-Key: rotate.dense\r\n";
+    let (status, child) = t.request(&path, key, Some(request.clone()));
+    assert_eq!(status, 201, "{child}");
+    assert_eq!(
+        t.request(&path, key, Some(request.clone())),
+        (200, child.clone())
+    );
+    let id = child["id"].as_str().unwrap();
+    let model = t
+        .root
+        .path()
+        .join("state/scratch")
+        .join(id)
+        .join("model.safetensors");
+    assert_eq!(
+        fs::read(model).unwrap(),
+        file(&[0x8003, 2, 1, 4, 0x8007, 6, 0x8000, 8])
+    );
+    assert_eq!(fs::read(&source).unwrap(), original);
+    assert_eq!(child["provenance"]["method"], "rotate_neurons");
+    assert_eq!(child["provenance"]["rotation"]["layout"], "dense_mlp");
+    assert_eq!(
+        child["provenance"]["rotation"]["list_sha256"],
+        list["sha256"]
+    );
+    assert_eq!(
+        child["provenance"]["tensors"][0]["name"],
+        "model.layers.0.mlp.down_proj.weight"
+    );
+
+    // The same request through MCP makes a second child of this child.
+    let (status, reply) = t.request(
+        "/mcp",
+        "Accept: application/json, text/event-stream\r\n",
+        Some(
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "name":"rotate_neurons","arguments":{"id":id,"sha256":child["sha256"],
+                "rotation_list_id":list["id"],"rotation_list_sha256":list["sha256"],
+                "idempotency_key":"rotate.mcp"}}}),
+        ),
+    );
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+
+    let list_path = format!("/api/rotation-lists/{}", list["id"].as_str().unwrap());
+    let (status, refused) = t.request_method("DELETE", &list_path, &auth, "application/json", None);
+    assert_eq!(status, 409, "{refused}");
+}

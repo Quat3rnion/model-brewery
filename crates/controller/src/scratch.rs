@@ -58,6 +58,8 @@ mod merge;
 mod program;
 #[path = "scratch_prune.rs"]
 mod prune;
+#[path = "scratch_rotation.rs"]
+mod rotate;
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -274,6 +276,8 @@ pub struct Provenance {
     pruning_trace: Option<prune::Evidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ablation: Option<ablation::Evidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rotation: Option<rotate::Evidence>,
     tensors: Vec<TensorInfo>,
     tool: String,
     tool_version: String,
@@ -291,7 +295,12 @@ pub struct Provenance {
 
 impl Provenance {
     pub(crate) fn finding_edit(&self) -> (String, serde_json::Value) {
-        if let Some(pruning) = &self.pruning {
+        if let Some(rotation) = &self.rotation {
+            (
+                self.method.clone(),
+                serde_json::json!({"rotation":rotation}),
+            )
+        } else if let Some(pruning) = &self.pruning {
             ("prune".into(), serde_json::json!({"pruning":pruning}))
         } else if !self.operations.is_empty() && self.method == "direct" {
             (
@@ -358,6 +367,7 @@ pub fn router() -> Router<Arc<App>> {
         .route("/scratch/{id}/alphaedit", post(locate::alphaedit))
         .route("/scratch/{id}/prune", post(prune::model))
         .route("/scratch/{id}/ablate_direction", post(ablation::model))
+        .route("/scratch/{id}/rotate_neurons", post(rotate::model))
         .route(
             "/scratch/{id}/search_ablation",
             post(ablation_search::submit),
@@ -706,6 +716,7 @@ fn build(
 enum NativeEdit {
     Prune(prune::Params),
     Ablate(scratch::ablation::Plan, ablation::Evidence),
+    Rotate(scratch::rotation::Rotation, rotate::Evidence),
 }
 
 fn build_special(
@@ -800,7 +811,7 @@ fn build_special(
         .saturating_add(reserve)
         .saturating_add(if merge.is_some() {
             bytes + scratch::MERGE_DELTA_OVERHEAD
-        } else if matches!(edit, Some(NativeEdit::Ablate(..))) {
+        } else if matches!(edit, Some(NativeEdit::Ablate(..) | NativeEdit::Rotate(..))) {
             scratch::MERGE_DELTA_OVERHEAD + scratch::ablation::MAX_TOTAL_BYTES
         } else {
             scratch::DELTA_OVERHEAD
@@ -835,6 +846,9 @@ fn build_special(
             Some(NativeEdit::Ablate(plan, _)) => {
                 scratch::build_ablated(&source, &expected, &output.path, plan)
             }
+            Some(NativeEdit::Rotate(rotation, _)) => {
+                scratch::build_rotated(&source, &expected, &output.path, rotation)
+            }
             None => scratch::build(&source, &expected, &output.path, &operations),
         };
         output.map_err(|e| {
@@ -845,10 +859,11 @@ fn build_special(
             }
         })?
     };
-    let (pruning, ablation) = match edit {
-        Some(NativeEdit::Prune(p)) => (Some(p), None),
-        Some(NativeEdit::Ablate(_, evidence)) => (None, Some(evidence)),
-        None => (None, None),
+    let (pruning, ablation, rotation) = match edit {
+        Some(NativeEdit::Prune(p)) => (Some(p), None, None),
+        Some(NativeEdit::Ablate(_, evidence)) => (None, Some(evidence), None),
+        Some(NativeEdit::Rotate(_, evidence)) => (None, None, Some(evidence)),
+        None => (None, None, None),
     };
     let provenance = Provenance {
         schema: "brewery.scratch-provenance.v1".into(),
@@ -863,6 +878,8 @@ fn build_special(
             "prune"
         } else if ablation.is_some() {
             "ablate_direction"
+        } else if rotation.is_some() {
+            "rotate_neurons"
         } else if operations.is_empty() {
             "copy"
         } else {
@@ -874,6 +891,7 @@ fn build_special(
         pruning,
         pruning_trace: calibration.map(|c| c.evidence),
         ablation,
+        rotation,
         tensors: result.tensors,
         tool: "brewery SafeTensors scratch editor".into(),
         tool_version: env!("CARGO_PKG_VERSION").into(),
@@ -917,6 +935,14 @@ fn build_special(
         {
             return Err(conflict("parent Library revision was removed"));
         }
+    }
+    if let Some(rotation) = &row.provenance.rotation
+        && store
+            .rotation_list(&rotation.list_id)
+            .map_err(ApiError::storage)?
+            .is_none()
+    {
+        return Err(conflict("the rotation list was deleted"));
     }
     if let Some(spec) = &row.provenance.merge {
         let current = spec.paths(app, &store, &root, &row.provenance.worker)?;
