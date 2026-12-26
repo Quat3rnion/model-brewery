@@ -29,6 +29,13 @@ class PolicyTest(unittest.TestCase):
             (root / "runs" / "brewery-abc123" / "export").write_bytes(b"x" * 65536)
             self.assertEqual(run.used_bytes(root), installed)
 
+    def test_the_job_environment_keeps_every_library_offline(self):
+        env = run.job_environment(Path("/runtime"), Path("/work"), Path("/work/config.toml"), cpu=False)
+        for name in ("HF_HUB_OFFLINE", "HF_DATASETS_OFFLINE", "TRANSFORMERS_OFFLINE"):
+            self.assertEqual(env[name], "1")
+        # Without this, Transformers looks for GPU kernels on the Hub and the model does not load.
+        self.assertEqual(env["USE_HUB_KERNELS"], "NO")
+
     def test_requires_locally_pinned_datasets(self):
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)

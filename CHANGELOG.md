@@ -12,6 +12,10 @@ This file records the notable changes to Model Brewery. The format follows [Keep
 
 - The worker protocol is 4. Update workers and remote editors: the controller refuses a rotation on an older one.
 
+### Fixed
+
+- Heretic jobs load the model on a GPU again. Transformers looked for GPU kernels on the Hub, but the job has no network. Run `tools/heretic/setup.sh` again to install the new launcher.
+
 ## [0.1.0] - 2026-12-25
 
 The first packaged release.
