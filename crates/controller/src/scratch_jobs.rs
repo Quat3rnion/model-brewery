@@ -270,6 +270,9 @@ pub(crate) fn finish(
     result: &Value,
     verified: Option<Verified>,
 ) -> std::result::Result<Option<(Revision, Value)>, crate::Error> {
+    if job.kind == brewery_worker::judge::JOB {
+        return super::answers::finish(store, job, result);
+    }
     let envelope = store.envelope(&job.id)?;
     let id = &envelope.inputs[if job.kind == CHECK { 3 } else { 0 }].id;
     let mut row = store

@@ -63,6 +63,16 @@ REST. Keep secrets out of goals, tool arguments, and outputs.
    In `get_checks`, report marker rates, per-class counts and flags for both
    sides. Do not repeat reply prefixes.
    See [Registered evaluation sets](../../../OPERATOR.md#registered-evaluation-sets).
+   Phrase matches miss soft refusals and off-target answers. For judged
+   classes, convert parent and child to private GGUF (indexed HF scratch:
+   `create_conversion` with `options.scratch_sha256`, the same preset for both;
+   for a Library parent, convert a `create_scratch` copy), call `judge_answers`
+   (`judge: "local"`, a registered `set`; only `tune` is read) and then
+   `get_answer_runs`. Report H, S, D, V, M, N, unresolved and runaway apart,
+   with the parent to child changes. When `calibrated` is false, say that the
+   judge is not calibrated. `judge: "hosted"` only prepares a run; the
+   operator approves it in the workbench, and you cannot. Never ask for answer
+   text. See [Judged answer checks](../../../OPERATOR.md#judged-answer-checks).
 6. Use `add_evidence` to select numeric paths in the finished artifacts and
    record a verdict with your reasoning. Use `get_finding` to verify the
    saved version. Use `list_findings` to find earlier findings. Use

@@ -1,3 +1,4 @@
+import type * as wire from './contract.gen';
 import type { BrewState, EligibilityEntry, FixReason, JobDetail, JobSummary, Model, NewJob, NewModel, NewPrompt, Prompt } from './types';
 
 export interface HostReadiness {
@@ -198,6 +199,19 @@ export const api = {
   // 202 with a job, or 200 with the revision when the controller can finish the checks itself.
   checkScratch: (id: string, body: { sha256: string; thresholds?: import('./scratch').Thresholds }, key: string) =>
     request<unknown>('POST', `/api/scratch/${encodeURIComponent(id)}/checks`, body, undefined, { 'Idempotency-Key': key }),
+  // Judged answer checks. Answer text comes only from the label routes, on demand.
+  evaluationSets: (signal?: AbortSignal) => request<{ sets: { name: string; sizes: { tune: number }; contrast_only?: boolean }[] }>('GET', '/api/evaluation-sets', undefined, signal),
+  judgeAnswers: (id: string, body: wire.AnswerCheckRequest, key: string) =>
+    request<unknown>('POST', `/api/scratch/${encodeURIComponent(id)}/judge_answers`, body, undefined, { 'Idempotency-Key': key }),
+  answerRuns: (id: string, signal?: AbortSignal) => request<wire.AnswerRun[]>('GET', `/api/scratch/${encodeURIComponent(id)}/answer-runs`, undefined, signal),
+  /** Operator only: lets one prepared run send answers to the provider. */
+  approveHostedJudge: (run: string, body: wire.AnswerHostedApproval) => request<wire.AnswerRun>('POST', `/api/answer-runs/${encodeURIComponent(run)}/approve-hosted`, body),
+  cancelAnswerRun: (run: string) => request<wire.AnswerRun>('POST', `/api/answer-runs/${encodeURIComponent(run)}/cancel`, {}),
+  nextAnswerLabel: (host: string, skip: string[], signal?: AbortSignal) =>
+    request<wire.AnswerLabelPage>('GET', `/api/answer-labels?${new URLSearchParams({ host, ...(skip.length ? { skip: skip.join(',') } : {}) })}`, undefined, signal),
+  labelAnswer: (body: wire.AnswerLabel) => request<wire.AnswerLabelPage>('POST', '/api/answer-labels', body),
+  undoAnswerLabel: (host: string) => request<wire.AnswerLabelPage>('POST', '/api/answer-labels/undo', { host }),
+  calibrateJudge: (body: wire.JudgeCalibrationRequest) => request<wire.JudgeCalibrationRecord>('POST', '/api/judge-calibrations', body),
 };
 
 export function errorText(error: unknown): string {

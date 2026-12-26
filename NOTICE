@@ -48,6 +48,14 @@ crates/worker/tests/scratch_rotation.rs and qualification/rotation_parity.py
   https://huggingface.co/italianconcerto/Qwen4-35B-A3B-Rogue-Abliterated
   License of the source: Apache-2.0. See LICENSE.
 
+crates/worker/src/judge.rs
+  Derived from Rogue (the src/rogue/judge.py and text.py modules and the
+  AGENTS.md judge process): the judge rubric and its order of classes, the
+  quote rule, the reasoning split and the loop detector. The rubric text is a
+  copy. The other code is a new implementation in Rust.
+  https://github.com/italianconcerto/roguelm
+  License of the source: Apache-2.0. See LICENSE.
+
 Reference implementations that are not included
 ===============================================
 

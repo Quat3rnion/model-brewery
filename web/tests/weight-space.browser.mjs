@@ -126,6 +126,8 @@ try {
       const json =
         p === '/api/state' ? { jobs, models, hosts: [host], prompts: [] }
         : p === '/api/settings' ? { hosts: [], trace: { default_byte_cap: 2 << 20, max_byte_cap: 16 << 20, retain_jobs: 8 } }
+        : p === '/api/evaluation-sets' ? { sets: [], generation_sets: [] }
+        : p.startsWith('/api/scratch/') && p.endsWith('/answer-runs') ? []
         : p === '/api/interventions' ? [{ id: uuid(50), name: 'Steer Paris', model_id: 'm1', model_sha256: SHA, latest_version: 2 }]
         : p.startsWith('/api/jobs/') && p.endsWith('/trace') ? summary
         : p.endsWith('/trace/tensor') ? tensor(Number(q.get('layer')), q.get('role'))

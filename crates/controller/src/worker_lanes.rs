@@ -1489,6 +1489,8 @@ fn fields(app: &App, target: &Target, effective: Option<&Value>) -> Vec<Value> {
         ("min_free_ram_bytes", "resources", "bytes", 0, 16 << 40),
         ("disk_reserve_bytes", "resources", "bytes", 0, 1 << 50),
         ("verify_bytes", "limits", "bytes", 1, wire::MAX_VERIFY_BYTES),
+        ("answer_cache_bytes", "limits", "bytes", 1 << 20, 1 << 40),
+        ("answer_cache_days", "limits", "days", 1, 3650),
         (
             "engine_deadline_secs",
             "limits",

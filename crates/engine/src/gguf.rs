@@ -37,6 +37,58 @@ pub fn trace_metadata(path: &Path, attested_shards: usize) -> Result<Value> {
     )
 }
 
+/// The bytes of an F16 key-value cache for one token: each layer keeps keys
+/// and values for every KV head.
+pub(crate) fn kv_bytes_per_token(path: &Path) -> Result<u64> {
+    let shard = shard(File::open(path)?)?;
+    let mut file = BufReader::new(File::open(path)?);
+    let limit = file.get_ref().metadata()?.len();
+    let mut value = |key: &str| -> Result<Option<(Option<String>, u64)>> {
+        let Some((_, at, _)) = shard.fields.iter().find(|field| field.0 == key) else {
+            return Ok(None);
+        };
+        file.seek(std::io::SeekFrom::Start(*at))?;
+        match number(&mut file, 4)? {
+            8 => Ok(Some((Some(read_string(&mut file, limit, 256)?), 0))),
+            // An array gives a value for each layer: take the largest.
+            9 => {
+                let width = scalar_width(number(&mut file, 4)?)? as usize;
+                let count = number(&mut file, 8)?;
+                ensure!(count <= 4096, "GGUF per-layer array is too long");
+                let mut largest = 0;
+                for _ in 0..count {
+                    largest = largest.max(number(&mut file, width)?);
+                }
+                Ok(Some((None, largest)))
+            }
+            ty => Ok(Some((None, number(&mut file, scalar_width(ty)? as usize)?))),
+        }
+    };
+    let arch = value("general.architecture")?
+        .and_then(|v| v.0)
+        .context("GGUF architecture missing")?;
+    let mut get =
+        |name: &str| Ok::<_, anyhow::Error>(value(&format!("{arch}.{name}"))?.map(|v| v.1));
+    let missing = "GGUF metadata does not give the size of the key-value cache";
+    let layers = get("block_count")?.context(missing)?;
+    let heads = get("attention.head_count")?.context(missing)?;
+    let kv_heads = get("attention.head_count_kv")?.unwrap_or(heads);
+    let head = get("embedding_length")?
+        .and_then(|n| n.checked_div(heads))
+        .unwrap_or_default();
+    let key = get("attention.key_length")?.unwrap_or(head);
+    let val = get("attention.value_length")?.unwrap_or(head);
+    ensure!(
+        layers > 0 && kv_heads > 0 && key > 0 && val > 0,
+        "{missing}"
+    );
+    layers
+        .checked_mul(kv_heads)
+        .and_then(|n| n.checked_mul(key.checked_add(val)?))
+        .and_then(|n| n.checked_mul(2))
+        .context(missing)
+}
+
 struct Metadata {
     arch: Option<String>,
     variant: Option<String>,

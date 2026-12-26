@@ -154,6 +154,8 @@ pub fn supervise(w: &Worker, id: &str) -> Result<()> {
             } else if job.kind == trace::JOB {
                 let request = trace::Request::worker(&job.options, job.prompt.as_deref())?;
                 publish_trace(w, id, &base, request.retain_jobs)?;
+            } else if job.kind == judge::JOB {
+                publish_answers(w, id, &base, &job, &value)?;
             }
         }
         Ok(value)
@@ -318,6 +320,49 @@ fn begin(w: &Worker, id: &str) -> Result<Option<Job>> {
         }
         thread::sleep(Duration::from_millis(500));
     }
+}
+
+/// Check the answers against the result, move them into the private cache and
+/// remove the work directory: only the cache keeps the text.
+fn publish_answers(w: &Worker, id: &str, base: &Path, job: &Job, value: &Value) -> Result<()> {
+    let work = base.join("work");
+    let mut data = Vec::new();
+    weight_source::open_regular(&work.join("answers.json"))?
+        .take(answer_cache::RUN_LIMIT + 1)
+        .read_to_end(&mut data)?;
+    ensure!(
+        data.len() as u64 <= answer_cache::RUN_LIMIT,
+        "the answers of this run are too large"
+    );
+    let stored: judge::Stored = serde_json::from_slice(&data)
+        .map_err(|_| anyhow::anyhow!("invalid answers of the engine"))?;
+    let outcome: judge::Outcome = serde_json::from_value(value.clone())
+        .map_err(|_| anyhow::anyhow!("invalid answer check result"))?;
+    outcome.verify(&judge::Options::parse(&job.options)?, &stored)?;
+    let pin = |i: usize| job.inputs[i].extra.get("sha256").and_then(Value::as_str);
+    ensure!(
+        pin(0) == Some(&outcome.parent_gguf_sha256)
+            && pin(1) == Some(&outcome.revision_gguf_sha256),
+        "answer check result does not match the pinned inputs"
+    );
+    let number = |key: &str, default| {
+        w.cfg
+            .engine_env
+            .get(key)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    };
+    answer_cache::publish(
+        &w.cfg.root,
+        id,
+        &stored,
+        answer_cache::Policy {
+            bytes: number(judge::CACHE_BYTES, judge::DEFAULT_CACHE_BYTES),
+            days: number(judge::CACHE_DAYS, judge::DEFAULT_CACHE_DAYS),
+        },
+    )?;
+    fs::remove_dir_all(&work)?;
+    Ok(())
 }
 
 fn publish_trace(w: &Worker, id: &str, base: &Path, retain: usize) -> Result<()> {
@@ -546,8 +591,10 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
                     .is_none_or(|cfg| cfg.allow_other_jobs)),
         "Worker is not configured for this operation"
     );
-    let scratch_job =
-        scratch_eval::private_output(&job.kind) || job.inputs.iter().any(scratch_eval::granted);
+    // On a remote editor an answer check reads that editor's own files.
+    let scratch_job = !(job.kind == judge::JOB && w.cfg.weight_editor_host.is_some())
+        && (scratch_eval::private_output(&job.kind)
+            || job.inputs.iter().any(scratch_eval::granted));
     ensure!(
         scratch_job || w.cfg.scratch_access.is_none(),
         "scratch worker config is scoped to one job"
@@ -880,6 +927,8 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         job.kind == imatrix::JOB
             || matches!(job.kind.as_str(), gguf_quality::JOB | gguf_quality::STAGE)
             || runtime_eval::requested(&job.kind, &job.options)
+            // The editor shares its host with builds and other model loads.
+            || (job.kind == judge::JOB && w.cfg.weight_editor_host.is_some())
             || (matches!(job.kind.as_str(), "inspect" | "plan" | "convert" | "verify")
                 && job.options["output_format"] == "gguf"
                 && job.inputs.first().is_some_and(|input| {
@@ -899,7 +948,12 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
                 "--wait",
                 "600",
                 "--max-hold",
-                "10800",
+                // Two generations of a large model take hours on a CPU.
+                if job.kind == judge::JOB {
+                    "86400"
+                } else {
+                    "10800"
+                },
                 "--",
             ])
             .arg(&w.cfg.engine);
@@ -908,6 +962,7 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         // The STRATA writer is CPU-only: neither the structural jobs nor the
         // conversion stages that run it may wait for GPU admission.
         !strata::job(&job.kind)
+            && job.kind != judge::JOB
             && !strata::conversion(&job.options)
             && !hf_source
             && publish.is_none()
@@ -946,6 +1001,7 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
                     | behavior_direction::JOB
                     | ablation_search::hgn::JOB
                     | qwen4_direction::SCREEN
+                    | judge::JOB
             ))
     {
         let trace_keys = if job.kind == trace::JOB {
@@ -969,6 +1025,19 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
                 "BREWERY_GGUF_PYTHON",
                 "BREWERY_LLAMA_CPP",
                 "BREWERY_CONVERTER_DISK_RESERVE_BYTES",
+            ],
+            judge::JOB => &[
+                runtime_eval::HELPER,
+                runtime_eval::HELPER_PIN,
+                runtime_eval::PYTHON,
+                runtime_eval::PYTHON_PIN,
+                runtime_eval::LLAMA,
+                runtime_eval::LLAMA_PIN,
+                runtime_eval::OFFLINE_SYSTEM_LIBRARIES,
+                runtime_eval::OFFLINE_PYTHON_STDLIB,
+                judge::JUDGE,
+                judge::JUDGE_PIN,
+                scratch_eval::registered::CACHE,
             ],
             scratch_eval::CHECKS => &[
                 scratch_eval::SCRIPT,
@@ -1160,6 +1229,16 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
                 command.env("BREWERY_CONVERTER_DISK_RESERVE_BYTES", reserve.to_string());
             }
         }
+    }
+    if job.kind == judge::JOB {
+        let bounds = w.cfg.resource_bounds.unwrap_or_default();
+        let reserve = job
+            .resources
+            .min_free_ram_bytes
+            .unwrap_or(0)
+            .max(bounds.min_free_ram_bytes.map_or(0, |b| b.min))
+            .max(w.setting("min_free_ram_bytes").unwrap_or(0));
+        command.env(judge::RAM_RESERVE, reserve.to_string());
     }
     if let Some(download) = download {
         let policy = base.join("hf-download-policy.json");

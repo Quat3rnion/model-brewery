@@ -607,6 +607,7 @@ mod tests {
             hf_tokens: crate::hf_tokens::Store::from_config(None, &data),
             hf_operator: None,
             agent: crate::agent::Service::new(&data, &dir.path().join("dist")).unwrap(),
+            answer_relays: Default::default(),
             backend_download: false,
             backend_calibration: None,
             backend_edit_formats: Default::default(),

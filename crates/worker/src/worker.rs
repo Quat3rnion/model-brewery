@@ -124,6 +124,13 @@ impl ScratchAccess {
             {
                 &job.inputs[..]
             }
+            brewery_worker::judge::JOB
+                if job.prompt.is_none()
+                    && brewery_worker::judge::Options::parse(&job.options).is_ok()
+                    && kinds().eq(["gguf", "gguf"]) =>
+            {
+                &job.inputs[..]
+            }
             trace::JOB if kinds().eq(["gguf"]) => &job.inputs[..],
             crate::circuit::JOB
                 if job.prompt.is_none()
@@ -1217,6 +1224,55 @@ impl Worker {
         self.indexed_revision_input(input, weight_source::scratch::indexed::GGUF_SOURCE)
     }
 
+    /// One input of an answer check on a remote editor: the verified output of
+    /// this editor's own conversion of the named indexed revision.
+    fn indexed_answer_input(&self, input: &Input) -> Result<Input> {
+        let pin = input.extra["sha256"]
+            .as_str()
+            .filter(|sha| is_digest(sha))
+            .context("missing private GGUF SHA-256")?;
+        ensure!(
+            input.kind == "gguf" && self.cfg.weight_editor_host.as_ref() == Some(&input.host),
+            "answer checks of indexed scratch run on its editor"
+        );
+        let producer = input
+            .path
+            .strip_prefix(&self.jobs)?
+            .components()
+            .next()
+            .and_then(|p| p.as_os_str().to_str())
+            .context("missing GGUF producer")?;
+        let path = self.directory(producer)?.join("work/converted.gguf");
+        let row = self.require(producer)?;
+        let source = row
+            .job
+            .as_ref()
+            .filter(|job| job.kind == "convert")
+            .and_then(|job| job.inputs.first())
+            .context("missing private GGUF source")?;
+        let receipt = row
+            .reply
+            .result
+            .as_ref()
+            .context("missing private GGUF conversion receipt")?;
+        let artifact = &receipt["artifact"];
+        ensure!(
+            row.reply.state == "succeeded"
+                && !row.cancel
+                && row.action == "start"
+                && indexed_gguf_source(source)
+                && source.extra["id"] == input.extra["id"]
+                && input.path == path
+                && receipt["file_verification"]["status"] == "passed"
+                && artifact["kind"] == "gguf"
+                && artifact["path"].as_str().map(Path::new) == Some(&path)
+                && artifact["sha256"] == pin,
+            "private GGUF receipt does not match the selected revision and hash"
+        );
+        cache::no_symlink_open(&path, libc::O_RDONLY)?;
+        Ok(input.clone())
+    }
+
     fn qwen4_direction_input(&self, input: &Input, options: &Value) -> Result<Input> {
         let pin = qwen4_direction::model_sha256(options)?;
         if input.extra.contains_key(qwen4_direction::SCRATCH_PIN) {
@@ -1904,6 +1960,7 @@ impl Worker {
                     && (job.prompt.is_none() || indexed_gguf && offline_eval)
                     && (indexed_gguf
                         || indexed_publish
+                        || job.kind == judge::JOB
                         || job
                             .inputs
                             .first()
@@ -1983,6 +2040,21 @@ impl Worker {
                     "Pinned HGN check inputs or CPU trace runtime unavailable on the source worker",
                 ));
             }
+        } else if job.kind == judge::JOB && self.cfg.weight_editor_host.is_some() {
+            ensure!(
+                action == "start"
+                    && access.is_none()
+                    && job.prompt.is_none()
+                    && judge::Options::parse(&job.options).is_ok()
+                    && job.inputs.len() == 2,
+                "invalid answer check job"
+            );
+            for input in &job.inputs {
+                self.indexed_answer_input(input)?;
+            }
+            if let Err(reason) = judge_configured(job, &self.cfg.engine_env) {
+                return Ok(Reply::error(reason.to_string()));
+            }
         } else if scratch_eval::private_output(&job.kind) || access.is_some() {
             let valid = access.is_some_and(|access| access.permits(action, job))
                 && (job.kind != scratch_eval::CHECKS
@@ -2042,6 +2114,11 @@ impl Worker {
                         )));
                     }
                 }
+            }
+            if job.kind == judge::JOB
+                && let Err(reason) = judge_configured(job, &self.cfg.engine_env)
+            {
+                return Ok(Reply::error(reason.to_string()));
             }
             if job.kind == locate_edit::JOB {
                 let backend = locate_edit::Request::parse(&job.options)?.edit.backend;
@@ -2855,6 +2932,18 @@ impl Worker {
             self.put(id, &r)?;
             return Ok(to_value(original)?);
         }
+        if job.kind == judge::JOB && self.cfg.weight_editor_host.is_some() {
+            ensure!(
+                provided.is_none()
+                    && r.action == "start"
+                    && to_value(&input)? == to_value(&original)?,
+                "answer checks require an unchanged direct input"
+            );
+            r.inputs
+                .insert(index, self.indexed_answer_input(&original)?);
+            self.put(id, &r)?;
+            return Ok(to_value(original)?);
+        }
         if job.inputs.first().is_some_and(indexed_gguf_source) {
             ensure!(
                 provided.is_none()
@@ -3629,6 +3718,9 @@ impl Worker {
                 ensure!(fs::symlink_metadata(root)?.is_dir(), "invalid trace store");
                 return Ok(to_value(trace::read(&dir, &slice, &result)?)?);
             }
+            Rpc::Answers { request } => {
+                return Ok(to_value(answer_cache::handle(&self.cfg.root, request)?)?);
+            }
             Rpc::Describe { input } => {
                 ensure!(
                     input.kind != strata::KIND,
@@ -4007,6 +4099,7 @@ impl Worker {
             | Rpc::Read { .. }
             | Rpc::SuggestPaths(_)
             | Rpc::TraceRead { .. }
+            | Rpc::Answers { .. }
             | Rpc::Stat(_)
             | Rpc::GgufEligibility(_)
             | Rpc::DirectionModel(_)
@@ -4271,4 +4364,27 @@ fn main() {
             }
         }
     }
+}
+
+/// The files that a judged answer check needs before it starts.
+fn judge_configured(job: &Job, env: &BTreeMap<String, String>) -> Result<()> {
+    let options = judge::Options::parse(&job.options)?;
+    runtime_eval::configured("gguf", env)?;
+    ensure!(
+        env.get(scratch_eval::registered::CACHE)
+            .is_some_and(|p| Path::new(p).is_absolute()),
+        "{} must be an absolute path for judged answer checks",
+        scratch_eval::registered::CACHE
+    );
+    ensure!(
+        options.judge != judge::JudgeKind::Local
+            || env
+                .get(judge::JUDGE)
+                .is_some_and(|p| Path::new(p).is_absolute())
+                && env.get(judge::JUDGE_PIN).is_some_and(|p| is_digest(p)),
+        "no local judge: set {} and {} for this worker",
+        judge::JUDGE,
+        judge::JUDGE_PIN
+    );
+    Ok(())
 }

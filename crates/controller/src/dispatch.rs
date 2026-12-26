@@ -35,6 +35,8 @@ pub(crate) type Samples = Mutex<Batch>;
 const MAX_RELAUNCHES: u32 = 20;
 /// The oldest worker protocol that reports all that this controller checks.
 const MIN_PROTOCOL: u32 = 2;
+/// The first worker protocol with judged answer checks and their settings.
+const ANSWERS_PROTOCOL: u32 = 5;
 /// The first worker protocol that applies rotation lists.
 const ROTATION_PROTOCOL: u32 = 4;
 const RESULT_LIMIT: usize = 32 * 1024 * 1024;
@@ -534,6 +536,16 @@ impl Dispatcher {
                     }
                     return Ok(serde_json::to_vec(&wire)?);
                 }
+                if job.kind == brewery_worker::judge::JOB && job.remote_editor.is_some() {
+                    // The editor finds each file by its producing job.
+                    let mut wire = serde_json::to_value(envelope)?;
+                    wire.as_object_mut().unwrap().remove("scratch_pins");
+                    for (i, input) in envelope.inputs.iter().enumerate() {
+                        wire["inputs"][i]["sha256"] =
+                            serde_json::json!(envelope.scratch_pins.get(&input.path));
+                    }
+                    return Ok(serde_json::to_vec(&wire)?);
+                }
                 let offline = brewery_worker::runtime_eval::requested(
                     &job.kind,
                     &Value::Object(envelope.options.clone()),
@@ -623,6 +635,37 @@ impl Dispatcher {
             Some(serde_json::to_vec(settings)?),
             limit,
             1024 * 1024,
+        )
+        .await
+    }
+
+    /// Read or change the private answer cache of one local worker.
+    pub(crate) async fn answers(
+        &self,
+        host: &str,
+        editor: Option<uuid::Uuid>,
+        run: &str,
+        request: &brewery_worker::answer_cache::Request,
+    ) -> Result<brewery_worker::answer_cache::Reply, Error> {
+        let (mut job, _) = crate::domain::NewJob {
+            kind: brewery_worker::judge::JOB.into(),
+            host: None,
+            input_ids: Vec::new(),
+            options: Default::default(),
+            prompt_id: None,
+            prompt: None,
+        }
+        .records(host.into(), Vec::new(), None, crate::gguf::Format::Gguf);
+        job.id = run.into();
+        job.local_edit = editor.is_none();
+        job.remote_editor = editor;
+        self.invoke(
+            "answers",
+            &job,
+            None,
+            Some(serde_json::to_vec(request)?),
+            SHORT_RPC,
+            8 << 20,
         )
         .await
     }
@@ -1432,7 +1475,8 @@ async fn drive(
             && !cancelling
             && (settings.is_some()
                 || needs_current_worker(job, &envelope)
-                || rotates(job, &envelope))
+                || rotates(job, &envelope)
+                || job.kind == brewery_worker::judge::JOB)
         {
             let protocol = dispatch.worker_protocol(job).await;
             if settings.is_some() && protocol.is_some_and(|p| p < SETTINGS_PROTOCOL) {
@@ -1445,6 +1489,24 @@ async fn drive(
                         update_worker(job)
                     )),
                     Some("setting_unavailable"),
+                );
+            }
+            let needs_answers = job.kind == brewery_worker::judge::JOB
+                || settings.as_ref().is_some_and(|s| {
+                    s.overrides.answer_cache_bytes.is_some()
+                        || s.overrides.answer_cache_days.is_some()
+                });
+            if needs_answers && protocol.is_some_and(|p| p < ANSWERS_PROTOCOL) {
+                return update(
+                    app,
+                    job,
+                    State::Failed,
+                    "The worker is too old for this job",
+                    Some(format!(
+                        "worker_update_required: judged answer checks need a newer worker. {}",
+                        update_worker(job)
+                    )),
+                    None,
                 );
             }
             if rotates(job, &envelope) && protocol.is_some_and(|p| p < ROTATION_PROTOCOL) {

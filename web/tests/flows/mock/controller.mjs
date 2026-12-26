@@ -118,6 +118,8 @@ export async function startController(assets) {
       case 'GET /api/interventions': return json([]);
       case 'GET /api/scratch': return json([]);
       case 'GET /api/rotation-lists': return json({ rotation_lists: [] });
+      case 'GET /api/evaluation-sets': return json({ sets: [], generation_sets: [] });
+      case 'GET /api/answer-labels': return json({ labelled: {}, remaining: 0 });
       case 'GET /api/admin/state': return json(admin());
       case 'POST /api/admin/actions': {
         return laneAction(data, body) ?? json(admin());
@@ -173,6 +175,8 @@ export async function startController(assets) {
       case 'POST /api/admin/model-directories/plan':
         return json({ ...body, confirmation: 'fixture-confirmation' });
     }
+
+    if (method === 'GET' && /^\/api\/scratch\/[^/]+\/answer-runs$/.test(path)) return json([]);
 
     const match = /^\/api\/(jobs|conversions|models|settings)\/([^/]+)(\/cancel)?$/.exec(path);
     if (match) {

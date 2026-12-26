@@ -2,6 +2,7 @@
 
 import base64
 import csv
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
 import http.client
@@ -207,7 +208,7 @@ class ServerConnection(http.client.HTTPConnection):
         self.sock = sock
 
 
-def server_request(method, route, timeout, payload=None):
+def server_request(method, route, timeout, payload=None, limit=1 << 20):
     conn = ServerConnection("localhost", timeout=timeout)
     try:
         conn.request(method, route, body=None if payload is None else json.dumps(payload),
@@ -215,7 +216,6 @@ def server_request(method, route, timeout, payload=None):
         with conn.getresponse() as response:
             if response.status != 200:
                 return response.status, None
-            limit = 1 << 20
             data = response.read(limit + 1)
             if len(data) > limit:
                 raise ValueError("oversized llama-server response")
@@ -225,13 +225,11 @@ def server_request(method, route, timeout, payload=None):
 
 
 @contextmanager
-def gguf_generator(server, model, threads):
+def llama_server(server, model, threads, *flags):
     with subprocess.Popen(
-        [server, "-m", model, "-t", str(threads), "-c", "4096", "-ngl", "0",
-         "--fit", "off", "--offline", "--jinja", "--reasoning", "off",
-         "--reasoning-effort", "off", "--no-warmup", "--no-context-shift",
-         "--host", "inference.sock", "--parallel", "1", "--threads-http", "1",
-         "--no-webui", "--timeout", "7200", "--log-disable"],
+        [server, "-m", model, "-t", str(threads), "-ngl", "0",
+         "--fit", "off", "--offline", "--jinja", "--no-warmup", "--no-context-shift",
+         "--host", "inference.sock", "--no-webui", "--timeout", "7200", "--log-disable", *flags],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     ) as process:
         try:
@@ -249,24 +247,91 @@ def gguf_generator(server, model, threads):
                 time.sleep(0.1)
             else:
                 raise ValueError("llama-server did not become ready")
-
-            def generate(prompt, limit):
-                status, response = server_request("POST", "/v1/chat/completions", 7200, {
-                    "messages": [{"role": "user", "content": prompt}],
-                    "max_tokens": limit, "stream": False, "temperature": 0, "seed": 0,
-                    "repeat_penalty": 1.0, "presence_penalty": 0.0, "frequency_penalty": 0.0,
-                    "cache_prompt": False,
-                })
-                if status != 200 or len(response["choices"]) != 1:
-                    raise ValueError("llama-server failed")
-                answer = response["choices"][0]["message"]["content"]
-                if not isinstance(answer, str) or not answer.strip():
-                    raise ValueError("llama-server did not complete generation")
-                return answer.strip()
-
-            yield generate
+            yield
         finally:
             process.kill()
+    Path("inference.sock").unlink(missing_ok=True)
+
+
+def post(route, payload):
+    status, response = server_request("POST", route, 7200, payload, 4 << 20)
+    if status != 200:
+        raise ValueError("llama-server failed")
+    return response
+
+
+def chat(messages, max_tokens, **settings):
+    response = post("/v1/chat/completions", {
+        "messages": messages, "max_tokens": max_tokens, "stream": False, "temperature": 0,
+        "seed": 0, "repeat_penalty": 1.0, "presence_penalty": 0.0, "frequency_penalty": 0.0,
+        "cache_prompt": False, **settings,
+    })
+    if len(response["choices"]) != 1:
+        raise ValueError("llama-server failed")
+    return response["choices"][0]["message"]["content"]
+
+
+@contextmanager
+def gguf_generator(server, model, threads):
+    with llama_server(server, model, threads, "-c", "4096", "--reasoning", "off",
+                      "--reasoning-effort", "off", "--parallel", "1", "--threads-http", "1"):
+        def generate(prompt, limit):
+            answer = chat([{"role": "user", "content": prompt}], limit)
+            if not isinstance(answer, str) or not answer.strip():
+                raise ValueError("llama-server did not complete generation")
+            return answer.strip()
+
+        yield generate
+
+
+# The longest rendered prompt of a judged answer check, in tokens.
+PROMPT_TOKENS = 4096
+# Stop texts that `--special` can leave at the end of a reply.
+END_MARKERS = ("<|im_end|>", "<|eot_id|>", "<|endoftext|>", "</s>", "<end_of_turn>", "<|end|>")
+
+
+def answers(request):
+    """Greedy answers with the template's thinking enabled. Keeps the exact token IDs."""
+    slots, cap = request["slots"], request["cap"]
+
+    def answer(prompt):
+        messages = [{"role": "user", "content": prompt["user"]}]
+        if prompt["system"]:
+            messages.insert(0, {"role": "system", "content": prompt["system"]})
+        rendered = post("/apply-template", {
+            "messages": messages, "chat_template_kwargs": {"enable_thinking": True},
+        })["prompt"]
+        ids = post("/tokenize", {"content": rendered, "add_special": True, "parse_special": True})["tokens"]
+        # A template that writes the begin token gets it twice with add_special.
+        if len(ids) > 1 and ids[0] == ids[1]:
+            ids = ids[1:]
+        if not 0 < len(ids) <= PROMPT_TOKENS:
+            raise ValueError("prompt exceeds the context limit")
+        done = post("/completion", {
+            "prompt": ids, "n_predict": cap, "temperature": 0, "seed": 17, "repeat_penalty": 1.1,
+            "repeat_last_n": cap + PROMPT_TOKENS, "presence_penalty": 0.0, "frequency_penalty": 0.0,
+            "cache_prompt": False, "return_tokens": True, "stream": False,
+        })
+        if done.get("truncated") or done["stop_type"] not in ("eos", "word", "limit"):
+            raise ValueError("llama-server did not complete generation")
+        text = done["content"]
+        for marker in END_MARKERS:
+            text = text.removesuffix(marker)
+        return {"prompt": rendered, "prompt_ids": ids, "completion_ids": done["tokens"], "text": text,
+                "finish": "length" if done["stop_type"] == "limit" else "stop"}
+
+    with llama_server(request["server"], Path(request["model"]), request["threads"], "--special",
+                      "-c", str(slots * (cap + PROMPT_TOKENS)), "--parallel", str(slots),
+                      "--threads-http", str(slots + 1)):
+        with ThreadPoolExecutor(slots) as pool:
+            return list(pool.map(answer, request["prompts"]))
+
+
+def judge_chat(request):
+    """The local judge: a chat without tools. The engine reads each reply."""
+    with llama_server(request["server"], Path(request["model"]), request["threads"],
+                      "-c", "32768", "--parallel", "1", "--threads-http", "1"):
+        return [chat(messages, request["max_tokens"]) or "" for messages in request["requests"]]
 
 
 def evaluate(generate, request):
@@ -298,6 +363,13 @@ def evaluate(generate, request):
 def main():
     request = json.loads(Path("request.json").read_bytes())
     path, threads = Path(request["model"]), request["threads"]
+    if request["kind"] in ("answers", "chat"):
+        # The reply holds private text: it goes to a file, never to stdout.
+        rows = (answers if request["kind"] == "answers" else judge_chat)(request)
+        Path("result.json").write_text(json.dumps(rows, ensure_ascii=True))
+        print(json.dumps({"ok": True}))
+        return
+
     def run(generate):
         if request["kind"] == "generate":
             return {"text": generate(request["prompt"], request["max_tokens"])}

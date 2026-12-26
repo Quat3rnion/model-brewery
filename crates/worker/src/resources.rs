@@ -151,6 +151,7 @@ pub fn engine_job(kind: &str) -> bool {
             | crate::ablation_search::hgn::JOB
             | crate::scratch_eval::GGUF
             | crate::scratch_eval::CHECKS
+            | crate::judge::JOB
             | crate::locate_edit::JOB
             | "evaluate"
             | "baseline"

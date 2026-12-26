@@ -1,4 +1,6 @@
 mod hosted;
+mod judge_call;
+pub(crate) use judge_call::{CallError, JudgeProvider};
 
 use crate::{
     App,

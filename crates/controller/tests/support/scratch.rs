@@ -3,6 +3,9 @@ use super::*;
 #[path = "agent.rs"]
 mod agent;
 
+#[path = "answers.rs"]
+mod answers;
+
 fn fixture(t: &Test, values: &[f32]) -> std::path::PathBuf {
     let dir = t.root.path().join("scratch-fixtures");
     fs::create_dir(&dir).unwrap();

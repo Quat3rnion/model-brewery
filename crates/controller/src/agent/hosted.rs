@@ -44,6 +44,7 @@ fn system_prompt_uses_catalog_tools_and_reserves_approval_for_operator() {
         "flat",
         "job_kind",
         "l_out",
+        "local",
         "last_k",
         "last_k_direction_id",
         "marker",

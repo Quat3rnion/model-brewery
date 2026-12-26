@@ -156,6 +156,7 @@ tools! {
     HgnTraceAssets => env("BREWERY_HGN_TRACE_ASSETS"),
     InspectPython => env("BREWERY_INSPECT_PYTHON"),
     InspectTool => env("BREWERY_INSPECT_TOOL"),
+    JudgeGguf => pinned("BREWERY_JUDGE_GGUF", "BREWERY_JUDGE_GGUF_SHA256"),
     Lanternfish => env("BREWERY_LANTERNFISH"),
     LanternfishAblation => env("BREWERY_LANTERNFISH_ABLATION"),
     LanternfishEdit => env("BREWERY_LANTERNFISH_EDIT"),
@@ -331,6 +332,18 @@ pub const NOT_EDITABLE: &[(&str, &str)] = &[
         "bootstrap path of the dispatcher",
     ),
     // Brewery sets these for its child processes.
+    (
+        "BREWERY_ANSWER_CACHE_BYTES",
+        "set by the worker from answer_cache_bytes",
+    ),
+    (
+        "BREWERY_ANSWER_CACHE_DAYS",
+        "set by the worker from answer_cache_days",
+    ),
+    (
+        "BREWERY_ANSWER_RAM_RESERVE_BYTES",
+        "set by the worker from min_free_ram_bytes",
+    ),
     ("BREWERY_BASELINE_CONFIG", "set by the worker for one job"),
     ("BREWERY_BENCHMARK_CONFIG", "set by the worker for one job"),
     (
@@ -389,6 +402,11 @@ pub struct Overrides {
     pub concurrency: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_bytes: Option<u64>,
+    /// Quota of the private cache of judged answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_cache_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_cache_days: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_deadline_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -421,6 +439,13 @@ impl Overrides {
             ("min_free_ram_bytes", self.min_free_ram_bytes, 0, 16 << 40),
             ("disk_reserve_bytes", self.disk_reserve_bytes, 0, 1 << 50),
             ("verify_bytes", self.verify_bytes, 1, MAX_VERIFY_BYTES),
+            (
+                "answer_cache_bytes",
+                self.answer_cache_bytes,
+                1 << 20,
+                1 << 40,
+            ),
+            ("answer_cache_days", self.answer_cache_days, 1, 3650),
             (
                 "engine_deadline_secs",
                 self.engine_deadline_secs,
@@ -784,6 +809,20 @@ pub fn apply(baseline: &Baseline, overrides: &Overrides) -> Result<(Baseline, Ef
         (1, MAX_VERIFY_BYTES),
         None,
     );
+    let cache_bytes = number(
+        "answer_cache_bytes",
+        env_number(crate::judge::CACHE_BYTES).or(Some(crate::judge::DEFAULT_CACHE_BYTES)),
+        overrides.answer_cache_bytes,
+        (1 << 20, 1 << 40),
+        None,
+    );
+    let cache_days = number(
+        "answer_cache_days",
+        env_number(crate::judge::CACHE_DAYS).or(Some(crate::judge::DEFAULT_CACHE_DAYS)),
+        overrides.answer_cache_days,
+        (1, 3650),
+        None,
+    );
     let deadline = number(
         "engine_deadline_secs",
         Some(baseline.engine_deadline_secs),
@@ -812,6 +851,14 @@ pub fn apply(baseline: &Baseline, overrides: &Overrides) -> Result<(Baseline, Ef
     if let Some(value) = verify {
         out.engine_env
             .insert(crate::weight_source::VERIFY_BYTES.into(), value.to_string());
+    }
+    for (key, value) in [
+        (crate::judge::CACHE_BYTES, cache_bytes),
+        (crate::judge::CACHE_DAYS, cache_days),
+    ] {
+        if let Some(value) = value {
+            out.engine_env.insert(key.into(), value.to_string());
+        }
     }
     out.concurrency = concurrency.or(out.concurrency);
     out.min_free_ram_bytes = ram.or(out.min_free_ram_bytes);

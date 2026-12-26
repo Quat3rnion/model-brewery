@@ -10,34 +10,34 @@ use std::{
 const SETTINGS: &str = "/api/settings/agent-provider";
 const KEY: &str = "/api/settings/agent-provider/key";
 const SESSIONS: &str = "/api/agent/sessions";
-const TOKEN: &str = "test-credential-do-not-copy";
+pub(super) const TOKEN: &str = "test-credential-do-not-copy";
 
-fn put(t: &Test, path: &str, body: Value) -> (u16, Value) {
+pub(super) fn put(t: &Test, path: &str, body: Value) -> (u16, Value) {
     t.request_method("PUT", path, "", "application/json", Some(body))
 }
 
-fn provider(kind: &str, endpoint: &str) -> Value {
+pub(super) fn provider(kind: &str, endpoint: &str) -> Value {
     json!({
         "kind":kind,"base_url":endpoint,"model":"fixture-tools","max_tokens":1024,
         "max_steps":12,"max_session_tokens":20000,"timeout_seconds":10,"request_timeout_seconds":4
     })
 }
 
-struct Request {
-    path: String,
+pub(super) struct Request {
+    pub(super) path: String,
     headers: BTreeMap<String, String>,
-    body: Value,
+    pub(super) body: Value,
     connection: TcpStream,
 }
 
 impl Request {
-    fn reply(mut self, status: &str, headers: &str, value: Value) {
+    pub(super) fn reply(mut self, status: &str, headers: &str, value: Value) {
         let body = value.to_string();
         write!(self.connection, "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{headers}\r\n{body}", body.len()).unwrap();
     }
 }
 
-fn mock() -> (String, mpsc::Receiver<Request>) {
+pub(super) fn mock() -> (String, mpsc::Receiver<Request>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
     let (tx, rx) = mpsc::channel();

@@ -201,6 +201,13 @@ if action == "direction-model":
     out(dict(hidden_size=3, layer_count=2) if req["sha256"] == "d" * 64 else None)
     sys.exit(0)
 
+if action == "answers":
+    request = json.load(sys.stdin)
+    with (root / "answer-rpcs").open("a") as calls:
+        print(json.dumps({"config": os.environ.get("BREWERY_DISPATCH_CONFIG", ""), **request}), file=calls)
+    print(json.dumps({"reply": "labels", "data": {"labelled": {}, "remaining": 0}}))
+    sys.exit(0)
+
 prior = json.loads(job.read_text()) if job.exists() else None
 if action == "trace-read":
     query = json.load(sys.stdin)
@@ -646,6 +653,11 @@ else:
                 report={"schema": "brewery.weight-edit-result.v1", "source_sha256": source_sha,
                         "output_sha256": output["sha256"], "edit_count": 1, "verified": verified},
                 artifact=dict(output, kind=artifact_kind, path=f"/worker/jobs/{job_id}/work/edited.{suffix}"))
+    if action == "start" and envelope["kind"] == "scratch_answer_check":
+        (root / "answer-envelope.json").write_text(json.dumps(envelope))
+        result = json.loads((root / "answer-outcome.json").read_text())
+        result["parent_gguf_sha256"], result["revision_gguf_sha256"] = [
+            row["sha256"] for row in envelope["inputs"]]
     if (action == "start" and envelope["kind"] in {"inspect", "plan", "convert", "verify", "runtime"}
             and (root / "conversion-fixture").exists()):
         kind = envelope["kind"]
@@ -693,14 +705,26 @@ else:
                 result["file_verification"] = {"status":"passed"}
             if (root / "bad-path").exists():
                 result["artifact"]["path"] = "é" + result["artifact"]["path"]
+        # An indexed scratch source: the editor attests its tree and architecture.
+        source_pin = envelope["inputs"][0].get("indexed_scratch_gguf_source")
+        if gguf and source_pin:
+            result["inputs"] = [dict(envelope["inputs"][0], sha256=source_pin)]
+            if kind == "convert":
+                result["artifact"]["sha256"] = hashlib.sha256(source_pin.encode()).hexdigest()
         if kind == "verify":
             result["inputs"] = list(envelope["inputs"])
-            result["inputs"][1].update(bytes=9, sha256="b" * 64)
+            result["inputs"][1].update(bytes=9, sha256=result["inputs"][1].get("sha256", "b" * 64))
+            if source_pin:
+                result["inputs"][0] = dict(envelope["inputs"][0], sha256=source_pin)
+                result["inputs"][1]["sha256"] = hashlib.sha256(source_pin.encode()).hexdigest()
             result["file_verification"] = {"status": "passed"}
             result["report"] = {"passed": not (root / "bad-verify").exists(),
                                 "manifest_schema": 2, "provenance_attested": True,
                                 "source_tensors": 1, "output_tensors": 1, "payload_bytes": 9,
                                 "errors": {}}
+        if gguf and source_pin:
+            result.setdefault("report", {})["hf_export"] = {
+                "architecture": "Qwen4MoeForConditionalGeneration"}
         if strata:
             result.pop("report", None)
             result.pop("file_verification", None)

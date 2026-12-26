@@ -17,6 +17,7 @@
   import Evaluate from './views/Evaluate.svelte';
   import Benchmarks from './views/Benchmarks.svelte';
   import Calibration from './views/Calibration.svelte';
+  import Labels from './views/Labels.svelte';
   import Settings from './views/Settings.svelte';
   import Profiles from './views/Profiles.svelte';
   import Weights from './views/Weights.svelte';
@@ -89,7 +90,7 @@
     return `${job ? kindTitle(job.kind) : 'Job'} ${shortHash(route.jobId)}`;
   });
   $effect(() => {
-    const label = VIEWS.find((v) => v.id === route.view)?.label ?? (route.view === 'profiles' ? 'Profiles' : route.view === 'weights' ? 'Weight edits' : route.view === 'crosscoder' ? 'Crosscoder diff' : route.view === 'not-found' ? 'Not found' : jobTitle);
+    const label = VIEWS.find((v) => v.id === route.view)?.label ?? (route.view === 'profiles' ? 'Profiles' : route.view === 'weights' ? 'Weight edits' : route.view === 'crosscoder' ? 'Crosscoder diff' : route.view === 'labels' ? 'Label answers' : route.view === 'not-found' ? 'Not found' : jobTitle);
     document.title = `${running ? '▶ ' : ''}${label} · Model Brewery`;
   });
 </script>
@@ -107,7 +108,7 @@
     <ul class="seg">
       {#each VIEWS as v (v.id)}
         <li>
-          <a href="#/{v.id}" aria-current={route.view === v.id || (v.id === 'queue' && route.view === 'job') || (v.id === 'convert' && route.view === 'profiles') || (v.id === 'library' && route.view === 'weights') || (v.id === 'edits' && route.view === 'crosscoder') ? 'page' : undefined}>
+          <a href="#/{v.id}" aria-current={route.view === v.id || (v.id === 'queue' && route.view === 'job') || (v.id === 'convert' && route.view === 'profiles') || (v.id === 'library' && route.view === 'weights') || (v.id === 'edits' && route.view === 'crosscoder') || (v.id === 'calibration' && route.view === 'labels') ? 'page' : undefined}>
             {v.label}{#if v.id === 'queue' && activeCount}<span class="count num" aria-label="{activeCount} active">{activeCount}</span>{/if}
           </a>
         </li>
@@ -190,6 +191,7 @@
     {:else if route.view === 'evaluate'}<Evaluate />
     {:else if route.view === 'benchmarks'}<Benchmarks />
     {:else if route.view === 'calibration'}<Calibration />
+    {:else if route.view === 'labels'}<Labels />
     {:else if route.view === 'settings'}<Settings />
     {:else if route.view === 'profiles'}<Profiles />
     {:else if route.view === 'weights'}<Weights />

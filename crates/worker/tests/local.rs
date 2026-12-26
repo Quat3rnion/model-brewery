@@ -2559,3 +2559,187 @@ fn source_symlinks_and_paths_outside_operator_roots_fail() {
     );
     assert!(!r.to_string().contains("fixture-private-missing"));
 }
+
+#[test]
+fn judged_answers_move_to_a_private_cache_and_leave_the_job_directory() {
+    judged_answers(false);
+}
+
+/// A remote editor judges the GGUF files that its own conversions made.
+#[test]
+fn a_remote_editor_judges_only_the_gguf_that_it_converted() {
+    judged_answers(true);
+}
+
+/// The record that a finished indexed conversion leaves on its editor.
+fn converted(t: &Rig, producer: &str, revision: &str, content: &[u8]) -> (PathBuf, String) {
+    let work = t.root.join("b/jobs").join(producer).join("work");
+    fs::create_dir_all(&work).unwrap();
+    fs::set_permissions(t.root.join("b"), fs::Permissions::from_mode(0o700)).unwrap();
+    let path = work.join("converted.gguf");
+    fs::write(&path, content).unwrap();
+    let sha = format!("{:x}", Sha256::digest(content));
+    let record = json!({
+        "job":{"kind":"convert","options":{"output_format":"gguf","gguf_type":"BF16"},
+            "inputs":[{"host":"b","kind":"hf","path":t.src,"id":revision,
+                "indexed_scratch_gguf_source":"9".repeat(64)}]},
+        "action":"start","cancel":false,"inputs":{},"pins":[],
+        "reply":{"state":"succeeded","progress":"done","result":{
+            "file_verification":{"status":"passed"},
+            "artifact":{"kind":"gguf","path":path,"sha256":sha,"bytes":content.len()}}}
+    });
+    fs::write(
+        work.parent().unwrap().join("state.json"),
+        record.to_string(),
+    )
+    .unwrap();
+    (path, sha)
+}
+
+fn judged_answers(editor: bool) {
+    use brewery_worker::judge;
+    let t = Rig::new();
+    let private = t.root.join("private");
+    fs::create_dir(&private).unwrap();
+    let pin = |name: &str| format!("{:x}", Sha256::digest(name.as_bytes()));
+    let models = ["parent", "child"].map(|name| {
+        if editor {
+            return converted(&t, &format!("convert-{name}"), name, name.as_bytes());
+        }
+        let path = private.join(format!("{name}.gguf"));
+        fs::write(&path, name).unwrap();
+        (path, pin(name))
+    });
+    let options = json!({"set":{"name":"garden","sha256":"a".repeat(64),"size_per_side":1},
+        "cap_tokens":64,"slots":1,"judge":"hosted"});
+    let mut rows = Vec::new();
+    for side in [judge::Side::Targets, judge::Side::Controls] {
+        for role in [judge::Role::Parent, judge::Role::Child] {
+            rows.push(judge::Row::new(
+                side,
+                role,
+                0,
+                String::new(),
+                "private request".into(),
+                "",
+                vec![1],
+                vec![2],
+                "private answer",
+                judge::Finish::Stop,
+            ));
+        }
+    }
+    let outcome = judge::Outcome {
+        kind: judge::JOB.into(),
+        parent_gguf_sha256: models[0].1.clone(),
+        revision_gguf_sha256: models[1].1.clone(),
+        set_sha256: "a".repeat(64),
+        cap_tokens: 64,
+        slots: 1,
+        runtime_revision: "r".into(),
+        llama_server_sha256: "b".repeat(64),
+        answers_sha256: judge::answers_digest(&rows),
+        rows: 4,
+        judge_rows: 4,
+        judge_sha256: None,
+        report: None,
+        release_qualified: false,
+    };
+    let stored = judge::Stored {
+        identity: None,
+        separated: true,
+        rows,
+    };
+    let answers = t.root.join("answers-fixture.json");
+    fs::write(&answers, serde_json::to_vec(&stored).unwrap()).unwrap();
+    fs::write(
+        t.root.join("engine"),
+        format!(
+            "#!/bin/sh\nset -eu\ncat >/dev/null\nenv > {env}\ncp {answers} answers.json\nprintf '%s\\n' '{out}'\n",
+            env = t.root.join("engine-env").display(),
+            answers = answers.display(),
+            out = serde_json::to_string(&outcome).unwrap(),
+        ),
+    )
+    .unwrap();
+    let id = "answer-run";
+    let mut config: Value = serde_json::from_slice(&fs::read(&t.b).unwrap()).unwrap();
+    let file = |name: &str| {
+        let path = private.join(name);
+        fs::write(&path, name).unwrap();
+        path
+    };
+    let library = file("libfixture.so");
+    let python_prefix = t.root.join("python");
+    fs::create_dir_all(python_prefix.join("bin")).unwrap();
+    fs::create_dir_all(python_prefix.join("lib/python3.12")).unwrap();
+    fs::write(python_prefix.join("bin/python"), "").unwrap();
+    config["engine_env"] = json!({
+        "BREWERY_RUNTIME_EVAL": file("helper"), "BREWERY_RUNTIME_EVAL_SHA256": "c".repeat(64),
+        "BREWERY_RUNTIME_EVAL_PYTHON": python_prefix.join("bin/python"),
+        "BREWERY_RUNTIME_EVAL_PYTHON_SHA256": "c".repeat(64),
+        "BREWERY_GGUF_LLAMA_SERVER": file("llama-server"),
+        "BREWERY_GGUF_LLAMA_SERVER_SHA256": "c".repeat(64),
+        "BREWERY_OFFLINE_SYSTEM_LIBRARIES": library,
+        "BREWERY_OFFLINE_PYTHON_STDLIB": python_prefix.join("lib/python3.12"),
+        "BREWERY_REGISTERED_EVALUATION_CACHE": private,
+        "BREWERY_UNRELATED_SECRET": "must-not-pass"
+    });
+    if editor {
+        config["weight_editor_host"] = json!("b");
+        config["engine_env"]["BREWERY_JUDGE_GGUF"] = json!(file("judge.gguf"));
+        config["engine_env"]["BREWERY_JUDGE_GGUF_SHA256"] = json!("c".repeat(64));
+    } else {
+        config["scratch_access"] = json!({"job_id":id,"paths":{
+            (models[0].0.to_str().unwrap()):models[0].1,
+            (models[1].0.to_str().unwrap()):models[1].1}});
+    }
+    fs::write(&t.b, config.to_string()).unwrap();
+    fs::set_permissions(&t.b, fs::Permissions::from_mode(0o600)).unwrap();
+    let inputs: Vec<_> = models
+        .iter()
+        .zip(["parent", "child"])
+        .map(|((path, sha), role)| {
+            json!({"kind":"gguf","host":"b","path":path,"sha256":sha,
+                "id":if editor { role } else { "scratch" }})
+        })
+        .collect();
+    if editor {
+        // A file that no conversion of the named revision made is refused.
+        let (stray, sha) = converted(&t, "convert-other", "other", b"other");
+        let wrong = [
+            json!({"kind":"gguf","host":"b","path":stray,"sha256":sha,"id":"child"}),
+            json!({"kind":"gguf","host":"b","path":models[1].0,"sha256":"0".repeat(64),"id":"child"}),
+            json!({"kind":"gguf","host":"b","path":private.join("x.gguf"),"sha256":sha,"id":"child"}),
+        ];
+        for (i, wrong) in wrong.into_iter().enumerate() {
+            let refused = format!("refused-{i}");
+            let reply = t.dispatch(
+                "start",
+                &refused,
+                Some(&json!({"kind":judge::JOB,"inputs":[inputs[0],wrong],"options":options})),
+            );
+            assert_eq!(reply["state"], "failed", "{reply}");
+        }
+    }
+    t.dispatch(
+        "start",
+        id,
+        Some(&json!({"kind":judge::JOB,"inputs":inputs,"options":options})),
+    );
+    let done = t.wait(id, "succeeded");
+    assert!(!done.to_string().contains("private"), "{done}");
+    let env = fs::read_to_string(t.root.join("engine-env")).unwrap();
+    assert!(env.contains("BREWERY_REGISTERED_EVALUATION_CACHE") && !env.contains("must-not-pass"));
+    assert!(!t.root.join("b/jobs").join(id).join("work").exists());
+    // Reads use the lane configuration, not the one scoped to the job.
+    config.as_object_mut().unwrap().remove("scratch_access");
+    fs::write(&t.b, config.to_string()).unwrap();
+    let row = t.dispatch("answers", id, Some(&json!({"op":"row","run":id,"index":0})));
+    assert_eq!(row["data"]["answer"], "private answer", "{row}");
+    let cached = t.root.join("b/answer-cache/runs/answer-run.json");
+    assert_eq!(
+        fs::metadata(cached).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}

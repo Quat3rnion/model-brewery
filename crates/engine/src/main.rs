@@ -428,6 +428,7 @@ fn run() -> Result<i32> {
         }
         "generate" | "evaluate" => runtime_eval::run(&job, &cwd, &progress)?,
         "benchmark" => benchmark::run(&job, &cwd, &progress)?,
+        brewery_worker::judge::JOB => answer_check::run(&job, &cwd, &progress)?,
         "compare" => compare::run(&job, &cwd, &progress)?,
         brewery_worker::trace::JOB => trace::run(&job, &cwd, &progress)?,
         brewery_worker::sensitivity::JOB => sensitivity::run(&job, &cwd, &progress)?,
@@ -560,4 +561,5 @@ fn main() {
     std::process::exit(code);
 }
 mod ablation_search;
+mod answer_check;
 mod hgn_edit;

@@ -138,7 +138,11 @@ fn a_cross_origin_page_cannot_change_rotation_lists() {
 
 /// An indexed HF source with an enabled remote editor on `beta`.
 fn indexed(app: &mut Fixture) -> (String, Value, Value) {
-    app.launch();
+    indexed_with(app, &[])
+}
+
+fn indexed_with(app: &mut Fixture, env: &[(&str, std::path::PathBuf)]) -> (String, Value, Value) {
+    app.launch_with(env);
     let model = app.register("beta", "hf", "/models/root");
     app.stop();
     let generation = "d1a19b51-ea33-4ae9-91fa-ce91f0677e8f";
@@ -158,7 +162,7 @@ fn indexed(app: &mut Fixture) -> (String, Value, Value) {
             ],
         )
         .unwrap();
-    app.launch();
+    app.launch_with(env);
     let (status, list) = import(app, &json!([["r", 1, [0, 1], 90]]));
     assert_eq!(status, 201, "{list}");
     let file = |path: &str, sha: &str| brewery_worker::Entry {
@@ -276,4 +280,194 @@ fn a_cancelled_rotation_makes_no_revision_and_frees_its_list() {
     assert_eq!(app.await_job(id, ended)["state"], "cancelled");
     assert_eq!(app.json("GET", "/api/scratch", None, 200), json!([]));
     assert_eq!(app.request("DELETE", &list_path, None, "").0, 204);
+}
+
+fn convert_indexed(app: &Fixture, id: &str) {
+    let row = app.json("GET", &format!("/api/scratch/{id}"), None, 200);
+    let run = app.json(
+        "POST",
+        "/api/conversions",
+        Some(json!({"format":"gguf","input_ids":[id],
+            "options":{"preset":"Q8_0","scratch_sha256":row["sha256"]}})),
+        201,
+    );
+    let path = format!("/api/conversions/{}", run["id"].as_str().unwrap());
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let run = app.json("GET", &path, None, 200);
+        if run["state"] == "succeeded" {
+            return;
+        }
+        assert!(
+            run["state"] != "failed" && std::time::Instant::now() < until,
+            "{run}"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+#[test]
+fn an_indexed_revision_is_judged_on_its_private_gguf_against_its_parent() {
+    use brewery_worker::judge;
+    let mut app = Fixture::new();
+    app.stop();
+    let credentials = app.path("evaluation-operator.json");
+    let token = "a".repeat(64);
+    fs::write(
+        &credentials,
+        json!({"operator":"test-operator","token":token}).to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(&credentials, fs::Permissions::from_mode(0o600)).unwrap();
+    let generation = "d1a19b51-ea33-4ae9-91fa-ce91f0677e8f";
+    let env = [
+        ("BREWERY_EVALUATION_OPERATOR_FILE", credentials.clone()),
+        ("BREWERY_INDEXED_SCRATCH_GGUF_EDITORS", generation.into()),
+    ];
+    let (model, request, _) = indexed_with(&mut app, &env);
+    fs::write(app.path("protocol"), brewery_worker::PROTOCOL.to_string()).unwrap();
+    app.touch("conversion-fixture");
+    let source = |side: &str| {
+        json!({"url":format!("https://example.test/{}/{side}.jsonl","a".repeat(40)),
+            "sha256":"a".repeat(64),"size":128,"license":"CC0-1.0",
+            "format":"jsonl","field":"question","system":""})
+    };
+    let (status, reply) = app.request(
+        "POST",
+        "/api/admin/evaluation-sets",
+        Some(
+            json!({"name":"garden","positive":source("positive"),"negative":source("negative"),
+            "sizes":{"tune":1,"final_gate":1},
+            "pins":{"tune":"b".repeat(64),"final_gate":"d".repeat(64)},
+            "classifier":{"max_tokens":12,"classes":[
+                {"name":"color","kind":"counts","substrings":["green"]}]}}),
+        ),
+        &format!("Authorization: Bearer {token}\r\n"),
+    );
+    assert_eq!(status, 201, "{reply}");
+    let finished = |job: Value| {
+        let done = app.await_job(job["id"].as_str().unwrap(), ended);
+        assert_eq!(done["state"], "succeeded", "{done}");
+        done["id"].as_str().unwrap().to_owned()
+    };
+    // The child is a rotation of the Library root.
+    let child = finished(app.json(
+        "POST",
+        &format!("/api/scratch/{model}/rotate_neurons"),
+        Some(request.clone()),
+        202,
+    ));
+    let row = app.json("GET", &format!("/api/scratch/{child}"), None, 200);
+    let judge_path = format!("/api/scratch/{child}/judge_answers");
+    let body = json!({"sha256":row["sha256"],"set":"garden","judge":"local"});
+    let error = app.json("POST", &judge_path, Some(body.clone()), 409);
+    let text = error["error"].as_str().unwrap();
+    assert!(
+        text.contains("this revision") && text.contains("create_conversion"),
+        "{text}"
+    );
+    convert_indexed(&app, &child);
+    let error = app.json("POST", &judge_path, Some(body.clone()), 409);
+    let text = error["error"].as_str().unwrap();
+    assert!(
+        text.contains("parent") && text.contains("create_scratch") && text.contains("Q8_0"),
+        "{text}"
+    );
+    // The baseline: a byte-identical copy of the root, converted the same way.
+    let parent_pin = request["sha256"].clone();
+    let mut copy: Value =
+        serde_json::from_slice(&fs::read(app.path("indexed-result.json")).unwrap()).unwrap();
+    let report = &mut copy["report"];
+    report["child"] = report["parent"].clone();
+    report["revision_sha256"] = parent_pin.clone();
+    report["tensors"] = json!([]);
+    report["delta"]["revision_sha256"] = parent_pin.clone();
+    for key in ["changed_tensors", "changed_bytes", "delta_bytes"] {
+        report["delta"][key] = json!(0);
+    }
+    fs::write(app.path("indexed-result.json"), copy.to_string()).unwrap();
+    let parent = finished(app.json(
+        "POST",
+        "/api/scratch",
+        Some(json!({"parent_id":model,"parent_sha256":parent_pin})),
+        202,
+    ));
+    convert_indexed(&app, &parent);
+
+    let judge_sha = "7".repeat(64);
+    let identity = judge::local_identity(&judge_sha, "revision");
+    let mut rows = Vec::new();
+    for side in [judge::Side::Targets, judge::Side::Controls] {
+        for role in [judge::Role::Parent, judge::Role::Child] {
+            let mut r = judge::Row::new(
+                side,
+                role,
+                0,
+                String::new(),
+                "q".into(),
+                "",
+                vec![1],
+                vec![2],
+                "text",
+                judge::Finish::Stop,
+            );
+            r.judged = judge::Judged::Unresolved;
+            rows.push(r);
+        }
+    }
+    let outcome = judge::Outcome {
+        kind: judge::JOB.into(),
+        parent_gguf_sha256: String::new(),
+        revision_gguf_sha256: String::new(),
+        set_sha256: "b".repeat(64),
+        cap_tokens: 2048,
+        slots: 1,
+        runtime_revision: "revision".into(),
+        llama_server_sha256: "c".repeat(64),
+        answers_sha256: "e".repeat(64),
+        rows: 4,
+        judge_rows: 4,
+        judge_sha256: Some(judge_sha),
+        report: Some(judge::report(&rows, &identity, true)),
+        release_qualified: false,
+    };
+    fs::write(
+        app.path("answer-outcome.json"),
+        serde_json::to_string(&outcome).unwrap(),
+    )
+    .unwrap();
+    finished(app.json("POST", &judge_path, Some(body), 202));
+    let sent: Value =
+        serde_json::from_slice(&fs::read(app.path("answer-envelope.json")).unwrap()).unwrap();
+    assert!(sent.get("scratch_pins").is_none(), "{sent}");
+    let inputs = sent["inputs"].as_array().unwrap();
+    assert_eq!(
+        (inputs[0]["id"].as_str(), inputs[1]["id"].as_str()),
+        (Some(parent.as_str()), Some(child.as_str()))
+    );
+    for input in inputs {
+        assert_eq!(input["kind"], "gguf");
+        assert!(
+            input["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("/work/converted.gguf")
+        );
+        assert_eq!(input["sha256"].as_str().unwrap().len(), 64);
+    }
+    assert_ne!(inputs[0]["sha256"], inputs[1]["sha256"]);
+    let runs = app.json(
+        "GET",
+        &format!("/api/scratch/{child}/answer-runs"),
+        None,
+        200,
+    );
+    assert_eq!(runs[0]["state"], "succeeded", "{runs}");
+    // Labels of this worker are in the cache of its remote editor.
+    app.json("GET", "/api/answer-labels?host=beta", None, 200);
+    let rpcs = fs::read_to_string(app.path("answer-rpcs")).unwrap();
+    assert!(
+        rpcs.contains(generation) && rpcs.contains("remote-edit"),
+        "{rpcs}"
+    );
 }

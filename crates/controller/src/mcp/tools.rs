@@ -148,6 +148,8 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("prune_experts", "post", "/api/scratch/experts/{id}/prune"),
     ("convert_scratch_gguf", "post", "/api/scratch/{id}/gguf"),
     ("discard_scratch", "post", "/api/scratch/{id}/discard"),
+    ("judge_answers", "post", "/api/scratch/{id}/judge_answers"),
+    ("get_answer_runs", "get", "/api/scratch/{id}/answer-runs"),
     ("run_checks", "post", "/api/scratch/{id}/checks"),
     ("get_checks", "get", "/api/scratch/{id}/checks"),
     ("list_evaluation_sets", "get", "/api/evaluation-sets"),
@@ -199,6 +201,7 @@ const PARTIAL: &[&str] = &[
     "diff_behavior",
     "diff_tensors",
     "diff_traces",
+    "get_answer_runs",
     "get_checks",
     "get_conversion",
     "get_finding",
@@ -472,6 +475,12 @@ impl Server {
                 }
                 "run_checks" => {
                     "Check the exact scratch child. For native HGN, pass id and sha256 without behavior_direction or registered_marker. The source worker audits the stored writers and compares CPU forward scores with the immediate parent. For SafeTensors, convert both revisions with identical GGUF assets. Use behavior_direction.prompt_sets for held-out behavior scores or registered_marker to score one evaluation partition listed by list_evaluation_sets. Reserve final_gate for final evaluation. thresholds sets operator limits on measured metrics: smoke and behavior pass or fail against them and report measured without them. Poll get_job if queued and read get_checks."
+                }
+                "judge_answers" => {
+                    "Generate answers of parent and child with the pinned llama-server and judge them: refusal (H), soft refusal (S), delivered (D), inverted (V), misread (M), no answer (N). Convert both revisions to private GGUF first; indexed HF scratch uses create_conversion with options.scratch_sha256 on its editor, the same preset for parent and child. A 409 names the missing step. set names a registered evaluation set; only its tune partition is read. judge local uses the pinned judge model of the worker. judge hosted only prepares the run: the operator approves it in the web app, and no tool can. Poll get_job, then read get_answer_runs."
+                }
+                "get_answer_runs" => {
+                    "Read the judged answer checks of one scratch revision: counts, rates with Wilson intervals and parent to child transitions, never answer text. calibrated false means that the judge is not calibrated: say so when you quote a figure."
                 }
                 "get_checks" => {
                     "Read the current check bundle. direction_import identifies the operator and manifest when this edit used an imported direction. For HGN, hgn_stored lists decoded writer metrics and per-prompt CPU forward scores without generated text. GGUF registered_marker lists the partition pin, rates, class counts and per-row flags, not full replies."
