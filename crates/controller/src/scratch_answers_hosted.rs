@@ -219,7 +219,7 @@ async fn judge_all(
         return Err("the answers left the worker cache; run the check again".into());
     };
     if Some(&answers_sha256) != run.answers_sha256.as_ref()
-        || rows != 4 * run.set.size_per_side
+        || rows != 4 * run.set.rows_per_side
         || Some(waiting.len()) != run.judged_answers
     {
         return Err("the stored answers are not the approved ones".into());
@@ -267,7 +267,7 @@ async fn keep(
         return Err("the worker did not count the verdicts".into());
     };
     report
-        .verify(&identity, run.set.size_per_side)
+        .verify(&identity, &run.set.reported())
         .map_err(|e| e.to_string())?;
     if report.separated != separated {
         return Err("answer report does not match the run".into());

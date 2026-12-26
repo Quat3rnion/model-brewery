@@ -386,7 +386,8 @@ pub fn handle(worker_root: &Path, request: Request) -> Result<Reply> {
                 let mut labels = cache.labels()?;
                 cache.note_verdicts(&stored, &mut labels);
                 cache.save_labels(&labels)?;
-                Reply::Report(Box::new(judge::report(&stored.rows, &identity, separated)))
+                let report = judge::report(&stored.rows, &identity, separated, &stored.set);
+                Reply::Report(Box::new(report))
             }
         },
         Request::Next { skip } => {
@@ -472,6 +473,7 @@ mod tests {
             })
             .collect();
         Stored {
+            set: Default::default(),
             identity: identity.map(str::to_owned),
             separated: true,
             rows,
@@ -555,6 +557,36 @@ mod tests {
         let undone = page(handle(dir.path(), Request::Undo).unwrap());
         assert_eq!(undone.item.unwrap().digest, item.digest);
         assert!(undone.labelled.is_empty());
+    }
+
+    #[test]
+    fn labels_of_one_judge_count_together_across_sets_and_splits() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = "a".repeat(64);
+        let mut second = stored(Some(&identity), Class::D);
+        second.set.name = "other".into();
+        second.set.split = Some(judge::SetSplit::Fit);
+        for row in &mut second.rows {
+            row.request = format!("another {}", row.request);
+        }
+        for (run, stored) in [("one", stored(Some(&identity), Class::D)), ("two", second)] {
+            publish(dir.path(), run, &stored, Policy::default()).unwrap();
+        }
+        while let Some(item) =
+            page(handle(dir.path(), Request::Next { skip: vec![] }).unwrap()).item
+        {
+            let label = Request::Label {
+                digest: item.digest,
+                class: Class::D,
+            };
+            handle(dir.path(), label).unwrap();
+        }
+        let Reply::Calibration(result) =
+            handle(dir.path(), Request::Calibrate { identity }).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(result.labelled, 4);
     }
 
     #[test]

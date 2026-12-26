@@ -428,7 +428,17 @@ fn an_indexed_revision_is_judged_on_its_private_gguf_against_its_parent() {
         rows: 4,
         judge_rows: 4,
         judge_sha256: Some(judge_sha),
-        report: Some(judge::report(&rows, &identity, true)),
+        report: Some(judge::report(
+            &rows,
+            &identity,
+            true,
+            &judge::ReportSet {
+                name: "garden".into(),
+                split: None,
+                rows_per_side: 1,
+                size_per_side: 1,
+            },
+        )),
         release_qualified: false,
     };
     fs::write(

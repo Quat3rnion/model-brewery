@@ -106,10 +106,30 @@ fn check(
         }
     };
     Ok(judge::Stored {
+        set: options.set.reported(),
         identity,
         separated: true,
         rows,
     })
+}
+
+/// The rows of one registered partition or contrast split, after its digest,
+/// schema, name and sizes are checked.
+fn load_prompts(cache: &Path, set: &judge::SetRef) -> Result<Vec<judge::Prompt>> {
+    if set.split.is_some() {
+        return judge::contrast_prompts(cache, set);
+    }
+    let partition = cache.join(format!("{}.json", set.sha256));
+    let data = private_bytes(
+        &partition,
+        registered::MAX_BYTES,
+        "evaluation partition file",
+    )?;
+    ensure!(
+        format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&data)) == set.sha256,
+        "evaluation partition SHA-256 mismatch"
+    );
+    judge::prompts(&data, set)
 }
 
 /// MemAvailable less the reserve of the worker.
@@ -184,17 +204,7 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
                 && integrity::canonical(&input.path).is_ok_and(|m| m.is_file())),
         "an answer check needs the parent GGUF and the revision GGUF"
     );
-    let partition = configured(registered::CACHE)?.join(format!("{}.json", options.set.sha256));
-    let data = private_bytes(
-        &partition,
-        registered::MAX_BYTES,
-        "evaluation partition file",
-    )?;
-    ensure!(
-        format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&data)) == options.set.sha256,
-        "evaluation partition SHA-256 mismatch"
-    );
-    let prompts = judge::prompts(&data, &options.set)?;
+    let prompts = load_prompts(&configured(registered::CACHE)?, &options.set)?;
     let judge_model = (options.judge == judge::JudgeKind::Local)
         .then(|| -> Result<_> {
             let path = configured(judge::JUDGE)?;
@@ -295,7 +305,7 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         report: stored
             .identity
             .as_ref()
-            .map(|identity| judge::report(&stored.rows, identity, true)),
+            .map(|identity| judge::report(&stored.rows, identity, true, &stored.set)),
         release_qualified: false,
     })?)
 }

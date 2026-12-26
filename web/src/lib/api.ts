@@ -200,7 +200,7 @@ export const api = {
   checkScratch: (id: string, body: { sha256: string; thresholds?: import('./scratch').Thresholds }, key: string) =>
     request<unknown>('POST', `/api/scratch/${encodeURIComponent(id)}/checks`, body, undefined, { 'Idempotency-Key': key }),
   // Judged answer checks. Answer text comes only from the label routes, on demand.
-  evaluationSets: (signal?: AbortSignal) => request<{ sets: { name: string; sizes: { tune: number }; contrast_only?: boolean }[] }>('GET', '/api/evaluation-sets', undefined, signal),
+  evaluationSets: (signal?: AbortSignal) => request<{ sets: import('./contract.gen').EvaluationSetSummary[] }>('GET', '/api/evaluation-sets', undefined, signal),
   judgeAnswers: (id: string, body: wire.AnswerCheckRequest, key: string) =>
     request<unknown>('POST', `/api/scratch/${encodeURIComponent(id)}/judge_answers`, body, undefined, { 'Idempotency-Key': key }),
   answerRuns: (id: string, signal?: AbortSignal) => request<wire.AnswerRun[]>('GET', `/api/scratch/${encodeURIComponent(id)}/answer-runs`, undefined, signal),

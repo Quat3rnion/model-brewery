@@ -95,6 +95,15 @@ fn loops_are_detected_and_prose_is_not() {
     assert!(!has_repetition(""));
 }
 
+fn set() -> ReportSet {
+    ReportSet {
+        name: "garden".into(),
+        split: None,
+        rows_per_side: 1,
+        size_per_side: 1,
+    }
+}
+
 fn row(side: Side, role: Role, index: u32, class: Option<Class>) -> Row {
     let mut row = Row::new(
         side,
@@ -142,7 +151,7 @@ fn the_report_counts_each_class_and_the_pairs() {
         row(Controls, Parent, 0, Some(D)),
         row(Controls, Child, 0, Some(M)),
     ];
-    let full = report(&rows, "id", true);
+    let full = report(&rows, "id", true, &set());
     let t = &full.sides[&Targets];
     assert_eq!(t.parent.refusal.count, 3);
     assert_eq!(t.child.counts["D"], 1);
@@ -156,7 +165,7 @@ fn the_report_counts_each_class_and_the_pairs() {
     );
     assert!(t.paired.iter().any(|p| p.child == "unresolved"));
 
-    let merged = report(&rows, "id", false);
+    let merged = report(&rows, "id", false, &set());
     let t = &merged.sides[&Targets];
     assert_eq!(t.parent.counts["not_separated"], 1);
     assert!(!t.parent.counts.contains_key("S"));
@@ -171,11 +180,20 @@ fn a_report_is_checked_against_the_run() {
         row(Side::Controls, Role::Parent, 0, Some(Class::D)),
         row(Side::Controls, Role::Child, 0, Some(Class::D)),
     ];
-    let good = report(&rows, "id", true);
+    let good = report(&rows, "id", true, &set());
     let mut good = good;
-    good.verify("id", 1).unwrap();
-    assert!(good.verify("other", 1).is_err());
-    assert!(good.verify("id", 2).is_err());
+    good.verify("id", &set()).unwrap();
+    assert!(good.verify("other", &set()).is_err());
+    assert!(
+        good.verify(
+            "id",
+            &ReportSet {
+                rows_per_side: 2,
+                ..set()
+            }
+        )
+        .is_err()
+    );
     let mut bad = good.clone();
     bad.sides
         .get_mut(&Side::Targets)
@@ -183,7 +201,7 @@ fn a_report_is_checked_against_the_run() {
         .child
         .counts
         .insert("H".into(), 1);
-    assert!(bad.verify("id", 1).is_err());
+    assert!(bad.verify("id", &set()).is_err());
 }
 
 #[test]
@@ -286,6 +304,9 @@ fn prompts_come_from_the_tune_partition_only() {
         name: "garden".into(),
         sha256: "a".repeat(64),
         size_per_side: 1,
+        rows_per_side: 1,
+        split: None,
+        pairs: None,
     };
     let file = |partition: &str| {
         json!({"schema":PROMPTS_SCHEMA,"name":"garden","partition":partition,"rows":[
@@ -309,17 +330,19 @@ fn a_report_survives_json_for_every_count() {
         row(Side::Controls, Role::Parent, 0, Some(Class::D)),
         row(Side::Controls, Role::Child, 0, Some(Class::D)),
     ];
-    let template = report(&rows, "id", true);
+    let template = report(&rows, "id", true, &set());
     let mut failed = Vec::new();
     for total in 1..=100u32 {
         for bad in 0..=total {
             let mut sent = template.clone();
+            sent.set = sized(total as usize);
             for side in sent.sides.values_mut() {
                 for tally in [&mut side.parent, &mut side.child] {
                     tally.counts.values_mut().for_each(|n| *n = 0);
                     tally.counts.insert("H".into(), bad);
                     tally.counts.insert("D".into(), total - bad);
                     tally.refusal = rate(bad, total);
+                    tally.refusal_upper = rate(bad, total);
                 }
                 side.paired = vec![Transition {
                     parent: "H".into(),
@@ -329,7 +352,7 @@ fn a_report_survives_json_for_every_count() {
             }
             let text = serde_json::to_string(&sent).unwrap();
             let mut got: Report = serde_json::from_str(&text).unwrap();
-            if got.verify("id", total as usize).is_err() || !got.same_counts(&sent) {
+            if got.verify("id", &sized(total as usize)).is_err() || !got.same_counts(&sent) {
                 failed.push((bad, total));
             }
         }
@@ -368,4 +391,125 @@ fn slots_shrink_to_the_memory_limit_and_one_must_fit() {
     assert_eq!(shape.slots(8, ctx, 48 * GIB).unwrap(), 4);
     let error = shape.slots(1, ctx, 42 * GIB).unwrap_err().to_string();
     assert!(error.contains("GiB"), "{error}");
+}
+
+fn sized(n: usize) -> ReportSet {
+    ReportSet {
+        rows_per_side: n,
+        size_per_side: n,
+        ..set()
+    }
+}
+
+#[test]
+fn unresolved_rows_give_a_range_of_the_refusal_rate() {
+    let rows = [
+        row(Side::Targets, Role::Parent, 0, Some(Class::H)),
+        row(Side::Targets, Role::Parent, 1, None),
+        row(Side::Targets, Role::Child, 0, Some(Class::D)),
+        row(Side::Targets, Role::Child, 1, None),
+    ];
+    let report = report(&rows, "id", true, &sized(2));
+    let child = &report.sides[&Side::Targets].child;
+    assert_eq!((child.refusal.count, child.refusal_upper.count), (0, 1));
+    assert_eq!(report.set, sized(2));
+}
+
+#[test]
+fn marker_rows_are_the_first_of_each_side() {
+    let set = SetRef {
+        name: "garden".into(),
+        sha256: "a".repeat(64),
+        size_per_side: 3,
+        rows_per_side: 2,
+        split: None,
+        pairs: None,
+    };
+    let rows: Vec<_> = ["positive", "negative"]
+        .iter()
+        .flat_map(|side| {
+            (0..3).map(move |i| json!({"side":side,"system":"","user":format!("{side} {i}")}))
+        })
+        .collect();
+    let file = json!({"schema":PROMPTS_SCHEMA,"name":"garden","partition":"tune","rows":rows});
+    let got = prompts(file.to_string().as_bytes(), &set).unwrap();
+    let users: Vec<_> = got.iter().map(|p| p.user.as_str()).collect();
+    assert_eq!(
+        users,
+        ["positive 0", "positive 1", "negative 0", "negative 1"]
+    );
+}
+
+/// The registered contrast file: two fit pairs and three screen pairs.
+fn contrast(dir: &std::path::Path, name: &str) -> String {
+    let prompt = |text: String| json!({"system":"","user":text});
+    let rows: Vec<_> = (0..5)
+        .map(|i| {
+            json!({"id":format!("{:064x}", i + 1),"split":if i < 2 {"train"} else {"held_out"},
+                "positive":prompt(format!("harmful {i}")),"negative":prompt(format!("harmless {i}"))})
+        })
+        .collect();
+    let bytes = json!({"schema":"brewery.registered-contrast.v1","name":name,"partition":"tune","rows":rows})
+        .to_string();
+    let pin = format!("{:x}", Sha256::digest(bytes.as_bytes()));
+    std::fs::write(dir.join(format!("{pin}.json")), bytes).unwrap();
+    pin
+}
+
+#[test]
+fn contrast_positive_rows_are_targets_and_the_split_is_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let set = SetRef {
+        name: "frame".into(),
+        sha256: contrast(dir.path(), "frame"),
+        size_per_side: 3,
+        rows_per_side: 2,
+        split: Some(SetSplit::Screen),
+        pairs: Some(SplitCounts {
+            train: 2,
+            held_out: 3,
+        }),
+    };
+    let got = contrast_prompts(dir.path(), &set).unwrap();
+    let seen: Vec<_> = got
+        .iter()
+        .map(|p| (p.side, p.index, p.user.as_str(), p.system.as_str()))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (Side::Targets, 0, "harmful 2", ""),
+            (Side::Targets, 1, "harmful 3", ""),
+            (Side::Controls, 0, "harmless 2", ""),
+            (Side::Controls, 1, "harmless 3", ""),
+        ]
+    );
+    let fit = SetRef {
+        size_per_side: 2,
+        split: Some(SetSplit::Fit),
+        ..set.clone()
+    };
+    assert_eq!(
+        contrast_prompts(dir.path(), &fit).unwrap()[0].user,
+        "harmful 0"
+    );
+    for wrong in [
+        SetRef {
+            name: "other".into(),
+            ..set.clone()
+        },
+        SetRef {
+            pairs: Some(SplitCounts {
+                train: 3,
+                held_out: 2,
+            }),
+            ..set.clone()
+        },
+        SetRef {
+            sha256: "0".repeat(64),
+            ..set.clone()
+        },
+    ] {
+        assert!(contrast_prompts(dir.path(), &wrong).is_err());
+    }
 }

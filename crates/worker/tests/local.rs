@@ -2610,7 +2610,8 @@ fn judged_answers(editor: bool) {
         fs::write(&path, name).unwrap();
         (path, pin(name))
     });
-    let options = json!({"set":{"name":"garden","sha256":"a".repeat(64),"size_per_side":1},
+    let options = json!({"set":{"name":"garden","sha256":"a".repeat(64),"size_per_side":1,
+        "rows_per_side":1},
         "cap_tokens":64,"slots":1,"judge":"hosted"});
     let mut rows = Vec::new();
     for side in [judge::Side::Targets, judge::Side::Controls] {
@@ -2646,6 +2647,7 @@ fn judged_answers(editor: bool) {
         release_qualified: false,
     };
     let stored = judge::Stored {
+        set: judge::Options::parse(&options).unwrap().set.reported(),
         identity: None,
         separated: true,
         rows,
