@@ -36,6 +36,8 @@ const PROVENANCE: &str = "provenance.json";
 mod ablation;
 #[path = "scratch_ablation_search.rs"]
 pub(crate) mod ablation_search;
+#[path = "scratch_answers.rs"]
+pub(crate) mod answers;
 #[path = "scratch_checks.rs"]
 mod checks;
 #[path = "scratch_experts.rs"]
@@ -377,6 +379,13 @@ pub fn router() -> Router<Arc<App>> {
         .route("/scratch/{id}/delta", get(delta))
         .route("/scratch/{id}/revert_indexed", post(indexed::revert))
         .route("/scratch/{id}/gguf", post(jobs::convert))
+        .route("/scratch/{id}/judge_answers", post(answers::submit))
+        .route("/scratch/{id}/answer-runs", get(answers::list))
+        .route(
+            "/answer-runs/{id}/approve-hosted",
+            post(answers::hosted::approve),
+        )
+        .route("/answer-runs/{id}/cancel", post(answers::hosted::cancel))
         .route("/scratch/{id}/checks", get(checks::get).post(checks::run))
         .route("/scratch/{id}/discard", post(discard))
         .route("/scratch/{id}/publish-request", post(request_publish))

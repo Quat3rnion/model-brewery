@@ -52,6 +52,15 @@
 | `memitEdit` | `memit_edit` |
 | `alphaEdit` | `alphaedit_edit` |
 | `convertScratchGguf` | `convert_scratch_gguf` |
+| `judgeScratchAnswers` | `judge_answers` |
+| `listAnswerRuns` | `get_answer_runs` |
+| `approveHostedJudge` | Excluded: Only the operator approves that data leaves the machine. |
+| `cancelAnswerRun` | Excluded: Cancel the generation job with `cancel_job`; the web app cancels a hosted run. |
+| `nextAnswerLabel` | Excluded: Returns private answer text for blind hand labels. |
+| `labelAnswer` | Excluded: Hand labels are the operator's. |
+| `undoAnswerLabel` | Excluded: Hand labels are the operator's. |
+| `listJudgeCalibrations` | Excluded: `get_answer_runs` shows whether a judge is calibrated. |
+| `calibrateJudge` | Excluded: The operator calibrates after labelling. |
 | `getScratchChecks` | `get_checks` |
 | `runScratchChecks` | `run_checks` |
 | `discardScratch` | `discard_scratch` |

@@ -128,6 +128,7 @@ pub fn router(app: Shared, listen: SocketAddr, dist: PathBuf) -> Router {
         )
         .merge(crate::admin::router())
         .merge(crate::registered_evaluation::router())
+        .merge(crate::answer_labels::router())
         .merge(crate::hf_publish::router())
         .merge(crate::interventions::router())
         .merge(crate::sae::router())

@@ -1,0 +1,380 @@
+//! Judged answer checks of a scratch revision. The controller keeps counts,
+//! pins and digests. Prompts and answers stay in the worker cache.
+use super::*;
+use crate::{
+    domain::{Envelope, Job, State as JobState},
+    web::{read_submission, replay},
+};
+use axum::response::{IntoResponse, Response};
+use brewery_worker::{
+    judge,
+    scratch_eval::registered::{Partition, Request as SetRequest},
+};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+/// A prepared hosted run waits this long for its approval and must finish
+/// inside it.
+pub(crate) const APPROVAL_MS: u64 = 24 * 3600 * 1000;
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RunState {
+    Generating,
+    WaitingApproval,
+    Judging,
+    Succeeded,
+    Failed,
+    Cancelled,
+    Expired,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct Run {
+    pub(crate) id: String,
+    pub(crate) scratch_id: String,
+    pub(crate) host: String,
+    pub(crate) revision_sha256: String,
+    pub(crate) parent_sha256: String,
+    pub(crate) set: judge::SetRef,
+    pub(crate) cap_tokens: u32,
+    pub(crate) slots: u32,
+    pub(crate) judge: judge::JudgeKind,
+    pub(crate) state: RunState,
+    pub(crate) created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) parent_gguf_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) revision_gguf_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) judge_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) judge_identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) send_reasoning: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) report: Option<judge::Report>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) judged_answers: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) error: Option<String>,
+    // Not part of the API.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) answers_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) expires_at_ms: Option<u64>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct CalibrationRecord {
+    pub(crate) host: String,
+    pub(crate) judge_model: String,
+    pub(crate) created_at_ms: u64,
+    pub(crate) calibration: judge::Calibration,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Submit {
+    sha256: String,
+    set: String,
+    judge: judge::JudgeKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cap_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    slots: Option<u32>,
+}
+
+/// The private GGUF of the parent: its own, or that of a byte-identical copy.
+fn parent_gguf(
+    store: &Store,
+    row: &Revision,
+    child: &(crate::domain::Model, String),
+) -> Result<(crate::domain::Model, String)> {
+    let p = &row.provenance;
+    if row.sha256 == p.parent_sha256 {
+        return Ok(child.clone());
+    }
+    let usable = |parent: &Revision| {
+        parent.state != RevisionState::Discarded
+            && parent.gguf.is_some()
+            && parent.sha256 == p.parent_sha256
+    };
+    let parent = match store.scratch(&p.parent_id).map_err(ApiError::storage)? {
+        Some(parent) if usable(&parent) => Some(parent),
+        _ => store
+            .scratches()
+            .map_err(ApiError::storage)?
+            .into_iter()
+            .find(|copy| {
+                usable(copy)
+                    && copy.provenance.method == "copy"
+                    && copy.provenance.parent_id == p.parent_id
+                    && copy.provenance.worker == p.worker
+            }),
+    };
+    let parent = parent.ok_or_else(|| {
+        conflict(
+            "convert the parent to private GGUF first; for a Library source, make a copy and convert it",
+        )
+    })?;
+    jobs::trace_input(store, &parent.id)
+}
+
+fn options(run: &Run) -> Value {
+    json!(judge::Options {
+        set: run.set.clone(),
+        cap_tokens: run.cap_tokens,
+        slots: run.slots,
+        judge: run.judge,
+    })
+}
+
+pub(super) async fn submit(
+    axum::extract::State(app): axum::extract::State<Arc<App>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    payload: Payload<Submit>,
+) -> Result<Response> {
+    let request = read(payload)?;
+    let (_, key) = read_submission(&headers, "judge-answers", Ok(Json((&id, &request))))?;
+    let store = app.store.lock().map_err(ApiError::storage)?;
+    if let Some(response) = replay(&store, key.as_ref())? {
+        return Ok(response);
+    }
+    let row = visible(&store, &id)?;
+    if row.is_hgn() || row.is_compiled_program() {
+        return Err(conflict(
+            "judged answer checks are not supported for native HGN or compiled programs",
+        ));
+    }
+    if row.is_indexed_hf() {
+        return Err(conflict(
+            "judged answer checks are not supported for indexed HF scratch",
+        ));
+    }
+    if row.state != RevisionState::Scratch || row.sha256 != request.sha256 {
+        return Err(conflict(
+            "judge the current hash of an unrequested scratch revision",
+        ));
+    }
+    if store
+        .scratch_has_jobs(&id, Some(judge::JOB))
+        .map_err(ApiError::storage)?
+    {
+        return Err(conflict(
+            "an answer check is already running for this revision",
+        ));
+    }
+    admit(&app, &row.provenance.worker)?;
+    // Only the tune partition: final_gate never selects an edit.
+    let set = store
+        .evaluation_set(&request.set)
+        .map_err(ApiError::storage)?
+        .ok_or_else(|| ApiError::not_found("evaluation set"))?
+        .resolve(&SetRequest {
+            name: request.set.clone(),
+            partition: Partition::Tune,
+        })
+        .ok_or_else(|| ApiError::bad("contrast-only sets cannot run answer checks"))?;
+    if request.judge == judge::JudgeKind::Hosted {
+        crate::agent::JudgeProvider::load(&app, &store)?;
+    }
+    let child = jobs::trace_input(&store, &row.id)?;
+    let parent = parent_gguf(&store, &row, &child)?;
+    let mut run = Run {
+        id: String::new(),
+        scratch_id: row.id.clone(),
+        host: row.provenance.worker.clone(),
+        revision_sha256: row.sha256.clone(),
+        parent_sha256: row.provenance.parent_sha256.clone(),
+        set: judge::SetRef {
+            name: set.name,
+            sha256: set.sha256,
+            size_per_side: set.size_per_side,
+        },
+        cap_tokens: request.cap_tokens.unwrap_or(judge::DEFAULT_CAP),
+        slots: request.slots.unwrap_or(1),
+        judge: request.judge,
+        state: RunState::Generating,
+        created_at_ms: now(),
+        parent_gguf_sha256: None,
+        revision_gguf_sha256: None,
+        judge_model: None,
+        judge_identity: None,
+        send_reasoning: None,
+        report: None,
+        judged_answers: None,
+        error: None,
+        answers_sha256: None,
+        expires_at_ms: None,
+    };
+    let options = options(&run);
+    judge::Options::parse(&options)
+        .map_err(|_| ApiError::bad("cap_tokens is 16 to 8192 and slots is 1 to 8"))?;
+    // The child stays last: its ID names the revision of the job.
+    let pins = BTreeMap::from([
+        (parent.0.path.clone(), parent.1.clone()),
+        (child.0.path.clone(), child.1.clone()),
+    ]);
+    let (job, mut envelope) = jobs::private_job(judge::JOB, vec![parent.0, child.0], options);
+    envelope.scratch_pins = pins;
+    let job = jobs::prepare_enqueue(&app, job, &envelope)?;
+    run.id = job.id.clone();
+    let tx = store.submission_transaction().map_err(ApiError::storage)?;
+    Store::enqueue(&tx, &job, &envelope, key.as_ref()).map_err(ApiError::storage)?;
+    store.put_answer_run(&run).map_err(ApiError::storage)?;
+    tx.commit().map_err(ApiError::storage)?;
+    Ok((StatusCode::ACCEPTED, Json(job)).into_response())
+}
+
+/// Accept the result of the generation job: pins and counts, no text.
+pub(super) fn finish(
+    store: &Store,
+    job: &Job,
+    result: &Value,
+) -> std::result::Result<Option<(Revision, Value)>, crate::Error> {
+    let envelope: Envelope = store.envelope(&job.id)?;
+    let mut run = store
+        .answer_run(&job.id)?
+        .ok_or("answer run is not recorded")?;
+    let row = store
+        .scratch(&run.scratch_id)?
+        .filter(|r| r.state != RevisionState::Discarded && r.sha256 == run.revision_sha256)
+        .ok_or("private revision is no longer available")?;
+    let outcome: judge::Outcome =
+        serde_json::from_value(result.clone()).map_err(|_| "invalid answer check result")?;
+    let pin = |i: usize| {
+        envelope
+            .inputs
+            .get(i)
+            .and_then(|input| envelope.scratch_pins.get(&input.path))
+    };
+    let n = run.set.size_per_side;
+    if outcome.kind != judge::JOB
+        || pin(0) != Some(&outcome.parent_gguf_sha256)
+        || pin(1) != Some(&outcome.revision_gguf_sha256)
+        || outcome.set_sha256 != run.set.sha256
+        || outcome.cap_tokens != run.cap_tokens
+        || outcome.slots != run.slots
+        || outcome.rows != 4 * n
+        || outcome.judge_rows > outcome.rows
+        || !brewery_worker::is_digest(&outcome.answers_sha256)
+    {
+        return Err("answer check result does not match the job".into());
+    }
+    run.parent_gguf_sha256 = Some(outcome.parent_gguf_sha256.clone());
+    run.revision_gguf_sha256 = Some(outcome.revision_gguf_sha256.clone());
+    run.answers_sha256 = Some(outcome.answers_sha256.clone());
+    run.judged_answers = Some(outcome.judge_rows);
+    let mut safe = json!({"scratch_id":run.scratch_id, "answer_run_id":run.id});
+    match run.judge {
+        judge::JudgeKind::Local => {
+            let sha = outcome
+                .judge_sha256
+                .filter(|s| brewery_worker::is_digest(s))
+                .ok_or("answer check result names no judge")?;
+            let identity = judge::local_identity(&sha, &outcome.runtime_revision);
+            let report = outcome.report.ok_or("answer check result has no report")?;
+            report.verify(&identity, n)?;
+            if !report.separated {
+                return Err("a local judge gets the reasoning".into());
+            }
+            run.judge_model = Some(format!("gguf:{sha}"));
+            safe["judge_calibrated"] = json!(calibrated(store, &identity)?);
+            safe["report"] = json!(report);
+            run.judge_identity = Some(identity);
+            run.send_reasoning = Some(true);
+            run.report = Some(report);
+            run.state = RunState::Succeeded;
+        }
+        judge::JudgeKind::Hosted => {
+            if outcome.report.is_some() || outcome.judge_sha256.is_some() {
+                return Err("a hosted answer check must not judge in the job".into());
+            }
+            run.expires_at_ms = Some(now() + APPROVAL_MS);
+            run.state = RunState::WaitingApproval;
+            safe["waiting_for_approval"] = json!(true);
+        }
+    }
+    store.put_answer_run(&run)?;
+    Ok(Some((row, safe)))
+}
+
+pub(super) fn calibrated(store: &Store, identity: &str) -> std::result::Result<bool, crate::Error> {
+    Ok(store
+        .calibration(identity)?
+        .is_some_and(|record| record.calibration.eligible))
+}
+
+/// The state that the records do not hold: the job, the clock and the relay.
+pub(super) fn current(app: &App, store: &Store, mut run: Run) -> Result<Run> {
+    let lost = match run.state {
+        RunState::Generating => {
+            match store.job(&run.id).map_err(ApiError::storage)? {
+                Some(job) if job.state == JobState::Failed => {
+                    run.state = RunState::Failed;
+                    run.error = job.error;
+                }
+                Some(job) if job.state == JobState::Cancelled => run.state = RunState::Cancelled,
+                _ => {}
+            }
+            false
+        }
+        RunState::WaitingApproval => {
+            if run.expires_at_ms.is_none_or(|at| at <= now()) {
+                run.state = RunState::Expired;
+            }
+            false
+        }
+        RunState::Judging => !app
+            .answer_relays
+            .lock()
+            .map_err(ApiError::storage)?
+            .contains_key(&run.id),
+        _ => false,
+    };
+    if lost {
+        run.state = RunState::Failed;
+        run.error =
+            Some("the controller stopped during the judge calls; run the check again".into());
+    }
+    Ok(run)
+}
+
+/// The API form of one run.
+pub(super) fn view(app: &App, store: &Store, run: Run) -> Result<Value> {
+    let run = current(app, store, run)?;
+    let calibrated = match &run.judge_identity {
+        Some(identity) => calibrated(store, identity).map_err(ApiError::storage)?,
+        None => false,
+    };
+    let approval = hosted::preview(app, store, &run);
+    let mut value = serde_json::to_value(&run).map_err(ApiError::storage)?;
+    let map = value.as_object_mut().expect("a run is an object");
+    map.remove("answers_sha256");
+    map.remove("expires_at_ms");
+    map.insert("calibrated".into(), json!(calibrated));
+    if let Some(approval) = approval {
+        map.insert("approval".into(), approval);
+    }
+    Ok(value)
+}
+
+pub(super) async fn list(
+    axum::extract::State(app): axum::extract::State<Arc<App>>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<Value>>> {
+    let store = app.store.lock().map_err(ApiError::storage)?;
+    record(&store, &id)?;
+    store
+        .answer_runs(&id)
+        .map_err(ApiError::storage)?
+        .into_iter()
+        .map(|run| view(&app, &store, run))
+        .collect::<Result<Vec<_>>>()
+        .map(Json)
+}
+
+#[path = "scratch_answers_hosted.rs"]
+pub(super) mod hosted;

@@ -1,5 +1,6 @@
 mod admin;
 mod agent;
+mod answer_labels;
 mod backend_calibration;
 mod backend_hf;
 mod circuit;
@@ -72,6 +73,9 @@ struct App {
     hf_tokens: hf_tokens::Store,
     hf_operator: Option<registered_evaluation::Operator>,
     agent: agent::Service,
+    /// The hosted judge relays that run now. Dropping one cancels it.
+    answer_relays:
+        std::sync::Mutex<std::collections::HashMap<String, tokio::sync::watch::Sender<()>>>,
     backend_download: bool,
     backend_calibration: Option<PathBuf>,
     backend_edit_formats: std::collections::BTreeSet<String>,
@@ -286,6 +290,7 @@ async fn main() -> Result<(), Error> {
         hf_tokens,
         hf_operator: registered_evaluation::Operator::from_env("BREWERY_HF_OPERATOR_FILE")?,
         agent: agent::Service::new(&data, &dist)?,
+        answer_relays: Default::default(),
         backend_download: dispatcher.backend.is_some(),
         backend_calibration: dispatcher
             .backend

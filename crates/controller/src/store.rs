@@ -18,6 +18,7 @@ use std::{
 };
 
 pub(crate) mod agent;
+mod answers;
 mod crosscoder;
 mod findings;
 pub(crate) mod history;
@@ -219,6 +220,7 @@ impl Store {
              );
              CREATE INDEX IF NOT EXISTS scratch_parent ON scratch_revisions(parent_id, state);",
         )?;
+        answers::install(&conn)?;
         history::install(&conn)?;
         crate::feed::install(&conn)?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
