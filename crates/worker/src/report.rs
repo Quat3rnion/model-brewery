@@ -139,6 +139,11 @@ pub fn engine_exit(base: &Path, status: ExitStatus) -> String {
             "{}: the source differs from its preparation record ({status})",
             weight_source::SOURCE_CHANGED
         );
+    } else if log
+        .lines()
+        .any(|s| s == "brewery-engine: visual weight source sha-256 changed")
+    {
+        "The model source has a new SHA-256 since this view was opened. Reload the page and open the tensor again"
     } else if log.lines().any(|s| s.starts_with("bf16-to-hgn: config ")) {
         "Converter rejected model configuration; check the input model and converter support"
     } else {
@@ -158,4 +163,23 @@ pub fn engine_exit(base: &Path, status: ExitStatus) -> String {
         .unwrap_or("Native engine failed; inspect the private worker log")
     };
     format!("{action} ({status}; engine-stderr.log)")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt as _;
+
+    #[test]
+    fn a_view_of_an_older_source_version_says_what_to_do() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("engine-stderr.log"),
+            "resource-queue: ticket build-1: granted, running\nbrewery-engine: visual weight source SHA-256 changed\n",
+        )
+        .unwrap();
+        let text = engine_exit(dir.path(), ExitStatus::from_raw(2 << 8));
+        assert!(text.contains("Reload the page"), "{text}");
+        assert!(!text.contains("inspect the private worker log"), "{text}");
+    }
 }
