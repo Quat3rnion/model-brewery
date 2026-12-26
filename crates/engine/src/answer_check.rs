@@ -247,7 +247,9 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         request["threads"] = json!(threads);
         request["server"] = json!(server.0);
         crate::write_json(&work.join("request.json"), &request)?;
-        let mut command = runtime.command(&work, &[server.0.to_owned(), model.to_owned()])?;
+        // The sandbox sees this run, the pinned helper and server copies of
+        // `runtime_dir`, and the one model.
+        let mut command = runtime.command(&work, &[runtime_dir.clone(), model.to_owned()])?;
         child_budget(&mut command, threads);
         let phase = progress.start("cpu_inference", "items", None);
         runtime.capture(&mut command, &work)?;

@@ -309,7 +309,7 @@ def answers(request):
             raise ValueError("prompt exceeds the context limit")
         done = post("/completion", {
             "prompt": ids, "n_predict": cap, "temperature": 0, "seed": 17, "repeat_penalty": 1.1,
-            "repeat_last_n": -1, "presence_penalty": 0.0, "frequency_penalty": 0.0,
+            "repeat_last_n": cap + PROMPT_TOKENS, "presence_penalty": 0.0, "frequency_penalty": 0.0,
             "cache_prompt": False, "return_tokens": True, "stream": False,
         })
         if done.get("truncated") or done["stop_type"] not in ("eos", "word", "limit"):

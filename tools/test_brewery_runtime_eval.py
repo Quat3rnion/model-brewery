@@ -170,7 +170,8 @@ class AnswerTests(unittest.TestCase):
         sent = next(c["body"] for c in calls if c["path"] == "/completion")
         self.assertEqual((sent["temperature"], sent["seed"], sent["repeat_penalty"], sent["repeat_last_n"],
                           sent["n_predict"], sent["cache_prompt"], sent["return_tokens"]),
-                         (0, 17, 1.1, -1, 64, False, True))
+                         # The pinned server refuses -1: the window is the whole slot context.
+                         (0, 17, 1.1, 64 + 4096, 64, False, True))
         argv = calls[0]["argv"]
         self.assertEqual(argv[argv.index("--parallel") + 1], "2")
         self.assertEqual(argv[argv.index("-c") + 1], str(2 * (64 + 4096)))
