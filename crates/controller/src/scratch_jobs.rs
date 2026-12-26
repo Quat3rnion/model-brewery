@@ -273,6 +273,9 @@ pub(crate) fn finish(
     if job.kind == brewery_worker::judge::JOB {
         return super::answers::finish(store, job, result);
     }
+    if job.kind == brewery_worker::neuron_score::JOB {
+        return super::neuron_scores::finish(store, job, result);
+    }
     let envelope = store.envelope(&job.id)?;
     let id = &envelope.inputs[if job.kind == CHECK { 3 } else { 0 }].id;
     let mut row = store

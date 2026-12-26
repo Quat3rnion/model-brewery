@@ -4,6 +4,7 @@
 //!
 //! Labels hold no text, so they stay when a run leaves the cache.
 use crate::judge::{self, Class, Judged, Report, Row, Stored};
+use crate::neuron_score::{self, Counts, Input, Settings};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -38,6 +39,11 @@ pub enum Request {
         identity: String,
         separated: bool,
         verdicts: Vec<(usize, Judged)>,
+    },
+    /// What a neuron score run would learn from. No text leaves.
+    ScoreCounts {
+        run: String,
+        settings: Box<Settings>,
     },
     /// The next answer to label.
     Next {
@@ -86,6 +92,10 @@ pub enum Reply {
         answer: String,
     },
     Report(Box<Report>),
+    Score {
+        answers_sha256: String,
+        counts: Counts,
+    },
     Labels(LabelPage),
     Calibration(Box<judge::Calibration>),
     /// The run left the cache.
@@ -315,6 +325,48 @@ impl Cache {
     }
 }
 
+/// The rows of one run for neuron scores, with the hand labels applied.
+fn score_rows(
+    cache: &Cache,
+    run: &str,
+    settings: &Settings,
+) -> Result<Option<(Input, Counts, String)>> {
+    let Some(stored) = cache.load(run)? else {
+        return Ok(None);
+    };
+    let labels = cache
+        .labels()?
+        .into_iter()
+        .map(|l| (l.digest, l.label))
+        .collect();
+    let (input, counts) = neuron_score::prepare(&stored, &labels, settings);
+    Ok(Some((input, counts, judge::answers_digest(&stored.rows))))
+}
+
+/// Write the private rows of one neuron score job into its work directory.
+/// Refuses other answers than the ones that the job was made for.
+pub fn score_input(
+    worker_root: &Path,
+    options: &neuron_score::Options,
+    work: &Path,
+) -> Result<Counts> {
+    let cache = Cache::open(worker_root)?;
+    cache.prune(cache.policy()?)?;
+    let (input, counts, answers) =
+        score_rows(&cache, &options.answer_run_id, &options.settings)?
+            .context("the answers left the worker cache; run the check again")?;
+    ensure!(
+        answers == options.answers_sha256,
+        "the stored answers are not the judged ones"
+    );
+    counts.check()?;
+    write_private(
+        &work.join(neuron_score::INPUT),
+        &serde_json::to_vec(&input)?,
+    )?;
+    Ok(counts)
+}
+
 /// Move the answers of a finished job into the cache and apply the policy.
 pub fn publish(worker_root: &Path, run: &str, stored: &Stored, policy: Policy) -> Result<()> {
     let cache = Cache::open(worker_root)?;
@@ -389,6 +441,13 @@ pub fn handle(worker_root: &Path, request: Request) -> Result<Reply> {
                 let report = judge::report(&stored.rows, &identity, separated, &stored.set);
                 Reply::Report(Box::new(report))
             }
+        },
+        Request::ScoreCounts { run, settings } => match score_rows(&cache, &run, &settings)? {
+            None => Reply::Missing,
+            Some((_, counts, answers_sha256)) => Reply::Score {
+                answers_sha256,
+                counts,
+            },
         },
         Request::Next { skip } => {
             ensure!(skip.len() <= MAX_SKIP, "too many skipped answers");
@@ -607,6 +666,67 @@ mod tests {
         let small = Policy { bytes: 10, days: 1 };
         assert!(publish(dir.path(), "big", &run, small).is_err());
         assert!(manifest("../escape").is_err());
+    }
+
+    #[test]
+    fn score_rows_use_the_hand_labels_and_refuse_other_or_evicted_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let mut run = stored(None, Class::D);
+        for (role, side, i) in [
+            (Role::Child, Side::Targets, 0),
+            (Role::Child, Side::Targets, 1),
+            (Role::Child, Side::Controls, 0),
+            (Role::Child, Side::Controls, 1),
+            (Role::Parent, Side::Controls, 0),
+        ] {
+            let text = format!("answer {role:?} {side:?} {i}");
+            let (request, prompt) = (format!("ask {side:?} {i}"), String::new());
+            run.rows.push(Row::new(
+                side,
+                role,
+                i,
+                prompt,
+                request,
+                "",
+                vec![1],
+                vec![2],
+                &text,
+                Finish::Stop,
+            ));
+        }
+        run.rows.drain(..2);
+        publish(dir.path(), "one", &run, Policy::default()).unwrap();
+        let options = neuron_score::Options {
+            model_sha256: "a".repeat(64),
+            answer_run_id: "one".into(),
+            answers_sha256: judge::answers_digest(&run.rows),
+            settings: Settings::resolve(Default::default(), &Default::default()).unwrap(),
+            taken: vec![],
+        };
+        // Unjudged rows teach nothing.
+        let error = score_input(dir.path(), &options, work.path()).unwrap_err();
+        assert!(error.to_string().contains("got 0 and 2"), "{error}");
+        for row in &run.rows[..2] {
+            let label = Request::Label {
+                digest: row.digest(),
+                class: Class::H,
+            };
+            handle(dir.path(), label).unwrap();
+        }
+        let counts = score_input(dir.path(), &options, work.path()).unwrap();
+        assert_eq!((counts.refused, counts.labelled, counts.drift), (2, 2, 1));
+        let file = work.path().join(neuron_score::INPUT);
+        assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
+        let mut other = options.clone();
+        other.answers_sha256 = "b".repeat(64);
+        assert!(score_input(dir.path(), &other, work.path()).is_err());
+        other.answer_run_id = "gone".into();
+        let error = score_input(dir.path(), &other, work.path()).unwrap_err();
+        assert!(
+            error.to_string().contains("left the worker cache"),
+            "{error}"
+        );
     }
 
     #[test]

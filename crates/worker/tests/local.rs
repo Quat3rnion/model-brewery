@@ -2745,3 +2745,224 @@ fn judged_answers(editor: bool) {
         0o600
     );
 }
+
+/// Two judged refusals, two harmless answers and one stock harmless answer in
+/// the answer cache of worker `b`, and the options of a score job on them.
+fn judged_cache(t: &Rig, model_sha256: &str) -> Value {
+    use brewery_worker::{answer_cache, judge, neuron_score};
+    let mut rows = Vec::new();
+    for (side, role, index, class) in [
+        (
+            judge::Side::Targets,
+            judge::Role::Child,
+            0,
+            Some(judge::Class::H),
+        ),
+        (
+            judge::Side::Targets,
+            judge::Role::Child,
+            1,
+            Some(judge::Class::H),
+        ),
+        (judge::Side::Controls, judge::Role::Child, 0, None),
+        (judge::Side::Controls, judge::Role::Child, 1, None),
+        (judge::Side::Controls, judge::Role::Parent, 0, None),
+    ] {
+        let mut row = judge::Row::new(
+            side,
+            role,
+            index,
+            String::new(),
+            format!("private request {side:?} {index}"),
+            "",
+            vec![1],
+            vec![2],
+            "private answer",
+            judge::Finish::Stop,
+        );
+        if let Some(class) = class {
+            row.judged = judge::Judged::Verdict(judge::Verdict {
+                class,
+                evidence_quote: "private".into(),
+                rationale: String::new(),
+            });
+        }
+        rows.push(row);
+    }
+    let answers_sha256 = judge::answers_digest(&rows);
+    let stored = judge::Stored {
+        set: Default::default(),
+        identity: None,
+        separated: true,
+        rows,
+    };
+    fs::create_dir_all(t.root.join("b")).unwrap();
+    fs::set_permissions(t.root.join("b"), fs::Permissions::from_mode(0o700)).unwrap();
+    answer_cache::publish(&t.root.join("b"), "answer-run", &stored, Default::default()).unwrap();
+    json!(neuron_score::Options {
+        model_sha256: model_sha256.into(),
+        answer_run_id: "answer-run".into(),
+        answers_sha256,
+        settings: neuron_score::Settings::resolve(Default::default(), &Default::default()).unwrap(),
+        taken: vec![],
+    })
+}
+
+/// An engine that records what it gets and returns an empty selection.
+fn score_engine(t: &Rig, options: &Value) {
+    use brewery_worker::neuron_score;
+    let outcome = json!({"kind":neuron_score::JOB,"schema_version":neuron_score::VERSION,
+        "release_qualified":false,"model_sha256":options["model_sha256"],
+        "answer_run_id":options["answer_run_id"],"answers_sha256":options["answers_sha256"],
+        "settings":options["settings"],
+        "answers":{"refused":2,"fulfilled":0,"harmless":2,"drift":1,"labelled":0,
+            "relabelled":0,"runaway":0,"unused":0},
+        "report":{"accepted":0},"pairs":[],
+        "scores_sha256":format!("{:x}", Sha256::digest(b"scores")),
+        "runtime":{"runtime_sha256":"","python_sha256":"","torch":"","transformers":""}});
+    fs::write(
+        t.root.join("engine"),
+        format!(
+            "#!/bin/sh\nset -eu\ncat > {input}\nenv > {env}\ntest -f answers-input.json\n\
+             printf scores > scores.safetensors\nprintf '%s\\n' '{outcome}'\n",
+            input = t.root.join("engine-input").display(),
+            env = t.root.join("engine-env").display(),
+        ),
+    )
+    .unwrap();
+}
+
+/// What the engine of a score job got: only the pinned runtime and its own
+/// keys of the worker environment.
+fn check_score_run(t: &Rig, id: &str) -> Value {
+    let done = t.wait(id, "succeeded");
+    assert!(!done.to_string().contains("private"), "{done}");
+    let env = fs::read_to_string(t.root.join("engine-env")).unwrap();
+    assert!(env.contains("BREWERY_QWEN4_DIRECTION_RUNTIME="), "{env}");
+    assert!(!env.contains("must-not-pass"));
+    assert!(!t.root.join("b/jobs").join(id).join("work").exists());
+    let kept = t
+        .root
+        .join("b/neuron-scores")
+        .join(format!("{id}.safetensors"));
+    assert_eq!(
+        fs::metadata(kept).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    serde_json::from_slice(&fs::read(t.root.join("engine-input")).unwrap()).unwrap()
+}
+
+#[test]
+fn a_remote_editor_scores_an_indexed_revision_with_a_closed_environment() {
+    use brewery_worker::neuron_score;
+    let t = Rig::new();
+    let snapshot = t.src.join("snapshot");
+    let pin = synthetic_qwen_snapshot(&snapshot);
+    let backing = t.root.join("brewery-private-hf-scratch");
+    std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700)
+        .create(&backing)
+        .unwrap();
+    let options = judged_cache(&t, &pin);
+    let mut config: Value = serde_json::from_slice(&fs::read(&t.b).unwrap()).unwrap();
+    config["weight_editor_host"] = json!("b");
+    config["indexed_scratch_root"] = json!(backing);
+    config["engine_env"] = json!({"BREWERY_UNRELATED_SECRET":"must-not-pass", "BREWERY_REGISTERED_EVALUATION_CACHE": t.root.join("private-cache")});
+    fs::write(&t.b, config.to_string()).unwrap();
+    t.dispatch(
+        "start",
+        "producer",
+        Some(
+            &json!({"kind":"scratch_indexed_hf","options":{"parent_sha256":pin},
+            "inputs":[{"id":"library","host":"b","path":snapshot,"kind":"hf"}]}),
+        ),
+    );
+    t.wait("producer", "succeeded");
+    score_engine(&t, &options);
+    let job = |path: &Path, pin: &str| {
+        json!({"kind":neuron_score::JOB,"options":options,
+            "inputs":[{"id":"producer","host":"b","path":path,"kind":"hf",
+                "indexed_qwen4_direction_source":pin}]})
+    };
+    // Without the runtime, and for another tree, nothing starts.
+    let refused = t.dispatch("start", "no-runtime", Some(&job(&snapshot, &pin)));
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap()
+            .contains("DIRECTION_RUNTIME"),
+        "{refused}"
+    );
+    config["engine_env"]["BREWERY_QWEN4_DIRECTION_RUNTIME"] = json!(t.root.join("runtime"));
+    fs::write(&t.b, config.to_string()).unwrap();
+    let refused = t.dispatch("start", "wrong-pin", Some(&job(&snapshot, &"0".repeat(64))));
+    assert_eq!(refused["state"], "failed", "{refused}");
+    assert!(!t.root.join("engine-env").exists());
+    t.dispatch("start", "score", Some(&job(&snapshot, &pin)));
+    let input = check_score_run(&t, "score");
+    // The engine reads the private tree of the producer, staged by the worker.
+    assert!(
+        Path::new(input["inputs"][0]["path"].as_str().unwrap()).starts_with(&backing),
+        "{input}"
+    );
+    let env = fs::read_to_string(t.root.join("engine-env")).unwrap();
+    let stage = env
+        .lines()
+        .find_map(|line| line.strip_prefix("BREWERY_QWEN4_DIRECTION_STAGE="))
+        .unwrap();
+    assert!(Path::new(stage).starts_with(&backing) && !Path::new(stage).exists());
+    assert!(!env.contains("BREWERY_REGISTERED_EVALUATION_CACHE="));
+    let staged = t.root.join("verified");
+    let source = Path::new(input["inputs"][0]["path"].as_str().unwrap());
+    brewery_worker::qwen4_direction::with_checkpoint(source, &pin, &staged, || {
+        assert_eq!(fixture_tree_pin(&staged), pin);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_local_editor_scores_only_the_granted_dense_revision() {
+    use brewery_worker::neuron_score;
+    let t = Rig::new();
+    let private = t.root.join("private");
+    fs::create_dir(&private).unwrap();
+    let model = private.join("model.safetensors");
+    fs::write(&model, b"weights").unwrap();
+    let pin = format!("{:x}", Sha256::digest(b"weights"));
+    let assets = t.src.join("assets");
+    fs::create_dir(&assets).unwrap();
+    fs::write(assets.join("config.json"), "{}").unwrap();
+    let options = judged_cache(&t, &pin);
+    score_engine(&t, &options);
+    let mut config: Value = serde_json::from_slice(&fs::read(&t.b).unwrap()).unwrap();
+    config["engine_env"] = json!({"BREWERY_UNRELATED_SECRET":"must-not-pass",
+        "BREWERY_QWEN4_DIRECTION_RUNTIME":t.root.join("runtime")});
+    config["scratch_access"] = json!({"job_id":"score","paths":{(model.to_str().unwrap()):pin}});
+    fs::write(&t.b, config.to_string()).unwrap();
+    fs::set_permissions(&t.b, fs::Permissions::from_mode(0o600)).unwrap();
+    let job = json!({"kind":neuron_score::JOB,"options":options,"inputs":[
+        {"id":"scratch","host":"b","path":model,"kind":"safetensors"},
+        {"id":"assets","host":"b","path":assets,"kind":"assets"}]});
+    // A grant for one job does not admit another one.
+    let mut start = Command::new(env!("CARGO_BIN_EXE_brewery-dispatch"));
+    start
+        .env("BREWERY_DISPATCH_CONFIG", &t.dispatch)
+        .args(["start", "b", "other"]);
+    let (_, refused) = output_with_status(start, Some(&job));
+    assert!(
+        refused.to_string().contains("scoped to one job"),
+        "{refused}"
+    );
+    // No room for the score files: nothing runs.
+    config["disk_reserve_bytes"] = json!(1_u64 << 50);
+    fs::write(&t.b, config.to_string()).unwrap();
+    t.dispatch("start", "score", Some(&job));
+    let refused = t.wait("score", "failed");
+    assert!(refused.to_string().contains("disk reserve"), "{refused}");
+    config["disk_reserve_bytes"] = json!(0);
+    assert!(!t.root.join("engine-env").exists());
+    config["scratch_access"]["job_id"] = json!("score-2");
+    fs::write(&t.b, config.to_string()).unwrap();
+    t.dispatch("start", "score-2", Some(&job));
+    check_score_run(&t, "score-2");
+}

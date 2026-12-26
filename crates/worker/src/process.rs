@@ -156,6 +156,8 @@ pub fn supervise(w: &Worker, id: &str) -> Result<()> {
                 publish_trace(w, id, &base, request.retain_jobs)?;
             } else if job.kind == judge::JOB {
                 publish_answers(w, id, &base, &job, &value)?;
+            } else if job.kind == neuron_score::JOB {
+                publish_scores(w, id, &base, &value, job.resources.disk_reserve_bytes)?;
             }
         }
         Ok(value)
@@ -361,6 +363,60 @@ fn publish_answers(w: &Worker, id: &str, base: &Path, job: &Job, value: &Value) 
             days: number(judge::CACHE_DAYS, judge::DEFAULT_CACHE_DAYS),
         },
     )?;
+    fs::remove_dir_all(&work)?;
+    Ok(())
+}
+
+/// Keep the score tensors of a finished job in the worker and remove the work
+/// directory, which holds the private answer rows.
+fn publish_scores(
+    w: &Worker,
+    id: &str,
+    base: &Path,
+    value: &Value,
+    disk_reserve: Option<u64>,
+) -> Result<()> {
+    let outcome: neuron_score::Outcome = serde_json::from_value(value.clone())
+        .map_err(|_| anyhow::anyhow!("invalid neuron score result"))?;
+    let work = base.join("work");
+    let root = w.cfg.root.join(neuron_score::DIRECTORY);
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    match fs::DirBuilder::new().mode(0o700).create(&root) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
+        _ => ensure!(
+            fs::symlink_metadata(&root)?.is_dir(),
+            "invalid neuron score directory"
+        ),
+    }
+    let mut scores = weight_source::open_regular(&work.join(neuron_score::SCORES))?;
+    let bytes = scores.metadata()?.len();
+    resources::disk_check(
+        &w.cfg.root,
+        w.disk_floor(disk_reserve)
+            .saturating_add(bytes)
+            .saturating_add(serde_json::to_vec(&outcome)?.len() as u64),
+    )?;
+    let mut data = Vec::new();
+    scores.read_to_end(&mut data)?;
+    ensure!(
+        format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&data)) == outcome.scores_sha256,
+        "score file does not match the result"
+    );
+    let tensors = root.join(format!("{id}.safetensors"));
+    fs::write(&tensors, &data)?;
+    fs::set_permissions(&tensors, fs::Permissions::from_mode(0o600))?;
+    atomic(&root.join(format!("{id}.json")), &outcome)?;
+    let mut kept: Vec<_> = fs::read_dir(&root)?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    kept.sort();
+    let over = kept.len().saturating_sub(neuron_score::KEPT);
+    for (_, path) in kept.into_iter().take(over) {
+        fs::remove_file(path.with_extension("safetensors"))?;
+        fs::remove_file(path)?;
+    }
     fs::remove_dir_all(&work)?;
     Ok(())
 }
@@ -592,7 +648,9 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         "Worker is not configured for this operation"
     );
     // On a remote editor an answer check reads that editor's own files.
-    let scratch_job = !(job.kind == judge::JOB && w.cfg.weight_editor_host.is_some())
+    let editor_local = matches!(job.kind.as_str(), judge::JOB | neuron_score::JOB)
+        && w.cfg.weight_editor_host.is_some();
+    let scratch_job = !editor_local
         && (scratch_eval::private_output(&job.kind)
             || job.inputs.iter().any(scratch_eval::granted));
     ensure!(
@@ -831,6 +889,18 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         fs::create_dir(&work)?;
     }
     *created_work = true;
+    if job.kind == neuron_score::JOB {
+        resources::disk_check(
+            &w.cfg.root,
+            w.disk_floor(job.resources.disk_reserve_bytes)
+                .saturating_add(neuron_score::SPACE),
+        )?;
+        answer_cache::score_input(
+            &w.cfg.root,
+            &neuron_score::Options::parse(&job.options)?,
+            &work,
+        )?;
+    }
     let jobfile = base.join("engine-input.json");
     let mut engine_job;
     let job = if let Some(req) = &hgn_request {
@@ -928,7 +998,7 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
             || matches!(job.kind.as_str(), gguf_quality::JOB | gguf_quality::STAGE)
             || runtime_eval::requested(&job.kind, &job.options)
             // The editor shares its host with builds and other model loads.
-            || (job.kind == judge::JOB && w.cfg.weight_editor_host.is_some())
+            || editor_local
             || (matches!(job.kind.as_str(), "inspect" | "plan" | "convert" | "verify")
                 && job.options["output_format"] == "gguf"
                 && job.inputs.first().is_some_and(|input| {
@@ -949,7 +1019,7 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
                 "600",
                 "--max-hold",
                 // Two generations of a large model take hours on a CPU.
-                if job.kind == judge::JOB {
+                if matches!(job.kind.as_str(), judge::JOB | neuron_score::JOB) {
                     "86400"
                 } else {
                     "10800"
@@ -963,6 +1033,7 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         // conversion stages that run it may wait for GPU admission.
         !strata::job(&job.kind)
             && job.kind != judge::JOB
+            && job.kind != neuron_score::JOB
             && !strata::conversion(&job.options)
             && !hf_source
             && publish.is_none()
@@ -1002,6 +1073,7 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
                     | ablation_search::hgn::JOB
                     | qwen4_direction::SCREEN
                     | judge::JOB
+                    | neuron_score::JOB
             ))
     {
         let trace_keys = if job.kind == trace::JOB {
@@ -1014,6 +1086,7 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
             [trace::EXECUTABLE, trace::LIB_DIR]
         };
         let keys: &[&str] = match job.kind.as_str() {
+            neuron_score::JOB => &[qwen4_direction::RUNTIME_ENV],
             _ if qwen4_direction => &[
                 qwen4_direction::RUNTIME_ENV,
                 scratch_eval::registered::CACHE,
@@ -1230,7 +1303,7 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
             }
         }
     }
-    if job.kind == judge::JOB {
+    if matches!(job.kind.as_str(), judge::JOB | neuron_score::JOB) {
         let bounds = w.cfg.resource_bounds.unwrap_or_default();
         let reserve = job
             .resources

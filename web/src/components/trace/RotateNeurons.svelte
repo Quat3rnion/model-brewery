@@ -12,7 +12,11 @@
   import JobLink from '../JobLink.svelte';
   import Submit from '../Submit.svelte';
 
-  let { rev, lists, onrotated }: { rev: ScratchRevision; lists: RotationList[]; onrotated: () => void } = $props();
+  let { rev, lists, picked = null, onrotated }: {
+    rev: ScratchRevision; lists: RotationList[]; /** Open with this list. */ picked?: { id: string } | null; onrotated: () => void;
+  } = $props();
+  let details: HTMLDetailsElement | undefined = $state();
+  let select: HTMLSelectElement | undefined = $state();
   const uid = $props.id();
   let listId = $state('');
   let accepted = $state<{ id: string; job: boolean } | null>(null);
@@ -23,6 +27,13 @@
     if (parent) return [parent];
     if (!lists.length) return ['Import a rotation list first.'];
     return list ? [] : ['Select a rotation list.'];
+  });
+
+  $effect(() => {
+    if (!picked || !details || !select) return;
+    listId = picked.id;
+    details.open = true;
+    select.focus();
   });
 
   async function run(event: MouseEvent) {
@@ -43,7 +54,7 @@
   }
 </script>
 
-<details class="disclosure">
+<details class="disclosure" bind:this={details}>
   <summary><span class="small t">Rotate neurons</span> <span class="xs s">{list ? list.name : 'No list selected'}</span></summary>
   <div class="stack body">
     <p class="small muted">
@@ -51,7 +62,7 @@
     </p>
     <div class="field">
       <label for="{uid}-list">Rotation list</label>
-      <select id="{uid}-list" class="input" bind:value={listId}>
+      <select id="{uid}-list" class="input" bind:value={listId} bind:this={select}>
         <option value="">Select a list</option>
         {#each lists as l (l.id)}<option value={l.id}>{l.name} · {l.pairs} pairs · {l.sha256.slice(0, 8)}</option>{/each}
       </select>

@@ -149,6 +149,7 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("convert_scratch_gguf", "post", "/api/scratch/{id}/gguf"),
     ("discard_scratch", "post", "/api/scratch/{id}/discard"),
     ("judge_answers", "post", "/api/scratch/{id}/judge_answers"),
+    ("score_neurons", "post", "/api/scratch/{id}/score_neurons"),
     ("get_answer_runs", "get", "/api/scratch/{id}/answer-runs"),
     ("run_checks", "post", "/api/scratch/{id}/checks"),
     ("get_checks", "get", "/api/scratch/{id}/checks"),
@@ -475,6 +476,9 @@ impl Server {
                 }
                 "run_checks" => {
                     "Check the exact scratch child. For native HGN, pass id and sha256 without behavior_direction or registered_marker. The source worker audits the stored writers and compares CPU forward scores with the immediate parent. For SafeTensors, convert both revisions with identical GGUF assets. Use behavior_direction.prompt_sets for held-out behavior scores or registered_marker to score one evaluation partition listed by list_evaluation_sets. Reserve final_gate for final evaluation. thresholds sets operator limits on measured metrics: smoke and behavior pass or fail against them and report measured without them. Poll get_job if queued and read get_checks."
+                }
+                "score_neurons" => {
+                    "Score neurons from one succeeded answer run of this revision (answer_run_id, sha256) and make a rotation list with origin scored; no model changes. The run of a byte-identical copy measures the stock model. preset auto (default) or fast, with optional band, k or k_frac, guard_ratio, dense_path, dodges, window, max_drift (default 0.32) and drift_rows; existing_rotation_list_id keeps its columns out. A 409 names the reason. Poll get_job: the result has counts, the drift of each prefix, warnings and rotation_list_id, absent when no prefix is within the limit. Report the split and whether the judge is calibrated. Review the list before rotate_neurons; the edit can weaken safeguards."
                 }
                 "judge_answers" => {
                     "Generate answers of parent and child with the pinned llama-server and judge them: refusal (H), soft refusal (S), delivered (D), inverted (V), misread (M), no answer (N). Convert both revisions to private GGUF first; indexed HF scratch uses create_conversion with options.scratch_sha256 on its editor, the same preset for parent and child. A 409 names the missing step. set names a registered evaluation set: a marker set gives its tune partition, a contrast-only set gives split screen (default) or fit. rows_per_side takes the first rows. judge local uses the pinned judge model of the worker. judge hosted only prepares the run: the operator approves it in the web app, and no tool can. Poll get_job, then read get_answer_runs."

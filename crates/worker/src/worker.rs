@@ -131,6 +131,13 @@ impl ScratchAccess {
             {
                 &job.inputs[..]
             }
+            neuron_score::JOB
+                if job.prompt.is_none()
+                    && neuron_score::Options::parse(&job.options).is_ok()
+                    && kinds().eq(["safetensors", "assets"]) =>
+            {
+                &job.inputs[..1]
+            }
             trace::JOB if kinds().eq(["gguf"]) => &job.inputs[..],
             crate::circuit::JOB
                 if job.prompt.is_none()
@@ -1471,7 +1478,7 @@ impl Worker {
             .scratch_access
             .as_ref()
             .filter(|a| a.job_id == id)?;
-        if job.kind == scratch_eval::GGUF && index != 0 {
+        if matches!(job.kind.as_str(), scratch_eval::GGUF | neuron_score::JOB) && index != 0 {
             return None;
         }
         access
@@ -2055,6 +2062,14 @@ impl Worker {
             if let Err(reason) = judge_configured(job, &self.cfg.engine_env) {
                 return Ok(Reply::error(reason.to_string()));
             }
+        } else if job.kind == neuron_score::JOB
+            && self.cfg.weight_editor_host.is_some()
+            && access.is_none()
+        {
+            ensure!(
+                job.inputs.len() == 1 && job.inputs[0].kind == "hf",
+                "a remote editor scores indexed revisions only"
+            );
         } else if scratch_eval::private_output(&job.kind) || access.is_some() {
             let valid = access.is_some_and(|access| access.permits(action, job))
                 && (job.kind != scratch_eval::CHECKS
@@ -2114,6 +2129,11 @@ impl Worker {
                         )));
                     }
                 }
+            }
+            if job.kind == neuron_score::JOB
+                && let Err(reason) = neuron_score_configured(&self.cfg.engine_env)
+            {
+                return Ok(Reply::error(reason.to_string()));
             }
             if job.kind == judge::JOB
                 && let Err(reason) = judge_configured(job, &self.cfg.engine_env)
@@ -2263,36 +2283,46 @@ impl Worker {
             .first()
             .is_some_and(|i| qwen4_direction::job(&job.kind, &i.kind))
         {
-            let cache = self
-                .cfg
-                .engine_env
-                .get(scratch_eval::registered::CACHE)
-                .map(Path::new)
-                .context("registered contrast cache is not configured")?;
-            let cache_md = fs::symlink_metadata(cache)?;
-            ensure!(
-                action == "start"
-                    && job.inputs.len() == 1
-                    && job.prompt.is_none()
-                    && self
-                        .cfg
-                        .engine_env
-                        .get(qwen4_direction::RUNTIME_ENV)
-                        .is_some_and(|p| Path::new(p).is_absolute())
-                    && cache.is_absolute()
-                    && cache.canonicalize()? == cache
-                    && cache_md.is_dir()
-                    && cache_md.uid() == unsafe { libc::geteuid() }
-                    && cache_md.mode() & 0o077 == 0
-                    && !self.cfg.source_roots.iter().any(|p| cache.starts_with(p)),
-                "Qwen4 directions need a direct source, pinned CPU runtime and private registered cache"
-            );
-            if job.kind == behavior_direction::JOB {
-                behavior_direction::Request::parse(&job.options)?.check_input_kind("hf")?;
+            if job.kind == neuron_score::JOB {
+                ensure!(
+                    action == "start" && job.inputs.len() == 1 && job.prompt.is_none(),
+                    "neuron scores need one direct indexed source"
+                );
+                neuron_score::Options::parse(&job.options)?;
+                neuron_score_configured(&self.cfg.engine_env)?;
+                self.qwen4_direction_input(&job.inputs[0], &job.options)?;
             } else {
-                qwen4_direction::Screen::parse(&job.options)?;
+                let cache = self
+                    .cfg
+                    .engine_env
+                    .get(scratch_eval::registered::CACHE)
+                    .map(Path::new)
+                    .context("registered contrast cache is not configured")?;
+                let cache_md = fs::symlink_metadata(cache)?;
+                ensure!(
+                    action == "start"
+                        && job.inputs.len() == 1
+                        && job.prompt.is_none()
+                        && self
+                            .cfg
+                            .engine_env
+                            .get(qwen4_direction::RUNTIME_ENV)
+                            .is_some_and(|p| Path::new(p).is_absolute())
+                        && cache.is_absolute()
+                        && cache.canonicalize()? == cache
+                        && cache_md.is_dir()
+                        && cache_md.uid() == unsafe { libc::geteuid() }
+                        && cache_md.mode() & 0o077 == 0
+                        && !self.cfg.source_roots.iter().any(|p| cache.starts_with(p)),
+                    "Qwen4 directions need a direct source, pinned CPU runtime and private registered cache"
+                );
+                if job.kind == behavior_direction::JOB {
+                    behavior_direction::Request::parse(&job.options)?.check_input_kind("hf")?;
+                } else {
+                    qwen4_direction::Screen::parse(&job.options)?;
+                }
+                self.qwen4_direction_input(&job.inputs[0], &job.options)?;
             }
-            self.qwen4_direction_input(&job.inputs[0], &job.options)?;
         } else if job.kind == behavior_direction::JOB {
             let absolute = |key| {
                 self.cfg
@@ -4364,6 +4394,16 @@ fn main() {
             }
         }
     }
+}
+
+fn neuron_score_configured(env: &BTreeMap<String, String>) -> Result<()> {
+    ensure!(
+        env.get(qwen4_direction::RUNTIME_ENV)
+            .is_some_and(|p| Path::new(p).is_absolute()),
+        "neuron scores need the pinned runtime: set {} for this worker",
+        qwen4_direction::RUNTIME_ENV
+    );
+    Ok(())
 }
 
 /// The files that a judged answer check needs before it starts.

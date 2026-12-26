@@ -42,6 +42,73 @@ pub(crate) struct Artifact {
     pub(crate) pairs: usize,
     created_at_ms: u64,
     layers: Vec<LayerCount>,
+    /// `imported`, or `scored` for a list that `score_neurons` made.
+    #[serde(default = "imported")]
+    origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scored: Option<Scored>,
+}
+
+fn imported() -> String {
+    "imported".into()
+}
+
+/// What made a scored list.
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct Scored {
+    pub(crate) job_id: String,
+    pub(crate) answer_run_id: String,
+    pub(crate) scratch_id: String,
+    pub(crate) revision_sha256: String,
+    pub(crate) settings: brewery_worker::neuron_score::Settings,
+}
+
+fn artifact(
+    name: String,
+    source: Option<String>,
+    source_sha256: Option<String>,
+    pairs: &[rotation::Pair],
+    scored: Option<Scored>,
+) -> Artifact {
+    let mut counts = std::collections::BTreeMap::<u32, usize>::new();
+    for pair in pairs {
+        *counts.entry(pair[0]).or_default() += 1;
+    }
+    let sha256 = rotation::digest(pairs);
+    Artifact {
+        id: id(),
+        schema: rotation::SCHEMA.into(),
+        name,
+        source,
+        source_sha256: source_sha256.unwrap_or_else(|| sha256.clone()),
+        sha256,
+        pairs: pairs.len(),
+        created_at_ms: now(),
+        layers: counts
+            .into_iter()
+            .map(|(layer, pairs)| LayerCount { layer, pairs })
+            .collect(),
+        origin: if scored.is_some() {
+            "scored".into()
+        } else {
+            imported()
+        },
+        scored,
+    }
+}
+
+/// Keep a list that a score job made. The import limit does not apply: the
+/// work of the job must not be lost.
+pub(crate) fn keep(
+    store: &crate::store::Store,
+    name: String,
+    pairs: &[rotation::Pair],
+    scored: Scored,
+) -> Result<Artifact, crate::Error> {
+    rotation::check(pairs)?;
+    let list = artifact(name, None, None, pairs, Some(scored));
+    store.insert_rotation_list(&list, pairs)?;
+    Ok(list)
 }
 
 pub fn router() -> Router<Arc<App>> {
@@ -89,24 +156,13 @@ async fn import(
     }
     crate::blocking(|| {
         let pairs = rotation::parse(&body).map_err(|e| ApiError::bad(e.to_string()))?;
-        let mut counts = std::collections::BTreeMap::<u32, usize>::new();
-        for pair in &pairs {
-            *counts.entry(pair[0]).or_default() += 1;
-        }
-        let list = Artifact {
-            id: id(),
-            schema: rotation::SCHEMA.into(),
-            name: query.name,
+        let list = artifact(
+            query.name,
             source,
-            sha256: rotation::digest(&pairs),
-            source_sha256: format!("{:x}", Sha256::digest(&body)),
-            pairs: pairs.len(),
-            created_at_ms: now(),
-            layers: counts
-                .into_iter()
-                .map(|(layer, pairs)| LayerCount { layer, pairs })
-                .collect(),
-        };
+            Some(format!("{:x}", Sha256::digest(&body))),
+            &pairs,
+            None,
+        );
         let store = app.store.lock().map_err(ApiError::storage)?;
         if store.rotation_list_count().map_err(ApiError::storage)? >= MAX_LISTS {
             return Err(ApiError(

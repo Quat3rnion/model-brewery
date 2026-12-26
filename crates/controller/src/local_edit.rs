@@ -290,6 +290,7 @@ impl Lanes {
                 brewery_worker::judge::JUDGE,
                 brewery_worker::judge::JUDGE_PIN,
                 brewery_worker::heretic::RUNTIME,
+                brewery_worker::qwen4_direction::RUNTIME_ENV,
                 trace::EXECUTABLE,
                 trace::LIB_DIR,
                 sensitivity::PIN,

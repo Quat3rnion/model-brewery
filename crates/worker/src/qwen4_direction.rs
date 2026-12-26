@@ -20,7 +20,11 @@ pub const TRANSFORMERS_ARCHIVE_SHA256: &str =
 pub const SCRATCH_PIN: &str = "indexed_qwen4_direction_source";
 
 pub fn job(kind: &str, source_kind: &str) -> bool {
-    source_kind == "hf" && matches!(kind, behavior_direction::JOB | SCREEN)
+    source_kind == "hf"
+        && matches!(
+            kind,
+            behavior_direction::JOB | SCREEN | crate::neuron_score::JOB
+        )
 }
 
 pub fn model_sha256(options: &Value) -> Result<&str> {

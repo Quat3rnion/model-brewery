@@ -48,6 +48,16 @@ crates/worker/tests/scratch_rotation.rs and qualification/rotation_parity.py
   https://huggingface.co/italianconcerto/Qwen4-35B-A3B-Rogue-Abliterated
   License of the source: Apache-2.0. See LICENSE.
 
+crates/engine/src/neuron_score.py, its tests tools/test_neuron_score.py,
+qualification/neuron_score_parity.py and
+qualification/fixtures/neuron_score_golden.json
+  Port of Rogue (the src/rogue/stats.py, select.py, ops.py, arch.py,
+  pipeline.py and _phase.py modules and the tests): the neuron statistics, the
+  score, the guard, the partner choice and the drift limit, with changes that
+  the module names. The golden file holds output of Rogue.
+  https://github.com/italianconcerto/roguelm
+  License of the source: Apache-2.0. See LICENSE.
+
 crates/worker/src/judge.rs
   Derived from Rogue (the src/rogue/judge.py and text.py modules and the
   AGENTS.md judge process): the judge rubric and its order of classes, the

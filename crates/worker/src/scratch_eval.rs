@@ -32,6 +32,7 @@ pub fn private_output(kind: &str) -> bool {
         kind,
         GGUF | CHECKS
             | crate::judge::JOB
+            | crate::neuron_score::JOB
             | crate::locate_edit::JOB
             | crate::ablation_search::SCREEN
     ) || crate::heretic::job(kind)

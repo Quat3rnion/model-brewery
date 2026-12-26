@@ -2,7 +2,8 @@
   // Judged answer checks of one scratch revision: queue a run, approve a
   // hosted judge, and read the counts. No answer text comes here.
   import { api, errorText } from '../../lib/api';
-  import type { AnswerRun, AnswerSetSplit, EvaluationSetSummary, JudgeCalibration } from '../../lib/contract.gen';
+  import type { AnswerRun, AnswerSetSplit, EvaluationSetSummary, JudgeCalibration, RotationList } from '../../lib/contract.gen';
+  import { JobHistory } from '../../lib/job-history.svelte';
   import { formatTime, shortHash } from '../../lib/format';
   import { Poller } from '../../lib/poller';
   import { Submission } from '../../lib/submit.svelte';
@@ -12,8 +13,16 @@
   import JobLink from '../JobLink.svelte';
   import Submit from '../Submit.svelte';
   import AnswerReport from './AnswerReport.svelte';
+  import NeuronScores from './NeuronScores.svelte';
+  import OlderJobs from '../OlderJobs.svelte';
 
-  let { rev, measurable }: { rev: ScratchRevision; measurable: boolean } = $props();
+  let { rev, measurable, lists, onreview }: {
+    rev: ScratchRevision; measurable: boolean; lists: RotationList[]; onreview: (listId: string) => void;
+  } = $props();
+  const scoreHistory = new JobHistory(() => [{ kind: 'scratch_neuron_score', input_id: rev.id }]);
+  const scoresOf = (run: string) => scoreHistory.jobs
+    .filter((j) => j.kind === 'scratch_neuron_score' && j.options?.answer_run_id === run)
+    .sort((a, b) => Number(b.created_at) - Number(a.created_at));
   const uid = $props.id();
   const POLL_MS = 3000;
   const NEEDED = 20;
@@ -225,8 +234,12 @@
         </div>
       {/if}
       <p class="small" role="status">{calibration[r.id] ?? ''}</p>
+      {#if r.state === 'succeeded' && r.revision_sha256 === rev.sha256}
+        <NeuronScores {rev} run={r} jobs={scoresOf(r.id)} {lists} {onreview} />
+      {/if}
     </article>
   {/each}
+  <OlderJobs history={scoreHistory} />
 </section>
 
 <style>

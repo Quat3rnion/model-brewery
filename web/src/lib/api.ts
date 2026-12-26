@@ -203,6 +203,8 @@ export const api = {
   evaluationSets: (signal?: AbortSignal) => request<{ sets: import('./contract.gen').EvaluationSetSummary[] }>('GET', '/api/evaluation-sets', undefined, signal),
   judgeAnswers: (id: string, body: wire.AnswerCheckRequest, key: string) =>
     request<unknown>('POST', `/api/scratch/${encodeURIComponent(id)}/judge_answers`, body, undefined, { 'Idempotency-Key': key }),
+  scoreNeurons: (id: string, body: wire.NeuronScoreRequest, key: string) =>
+    request<unknown>('POST', `/api/scratch/${encodeURIComponent(id)}/score_neurons`, body, undefined, { 'Idempotency-Key': key }),
   answerRuns: (id: string, signal?: AbortSignal) => request<wire.AnswerRun[]>('GET', `/api/scratch/${encodeURIComponent(id)}/answer-runs`, undefined, signal),
   /** Operator only: lets one prepared run send answers to the provider. */
   approveHostedJudge: (run: string, body: wire.AnswerHostedApproval) => request<wire.AnswerRun>('POST', `/api/answer-runs/${encodeURIComponent(run)}/approve-hosted`, body),

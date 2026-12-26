@@ -133,7 +133,7 @@ fn load_prompts(cache: &Path, set: &judge::SetRef) -> Result<Vec<judge::Prompt>>
 }
 
 /// MemAvailable less the reserve of the worker.
-fn available_memory() -> Result<u64> {
+pub(crate) fn available_memory() -> Result<u64> {
     let meminfo = fs::read_to_string("/proc/meminfo")?;
     let available = meminfo
         .lines()

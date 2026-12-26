@@ -2485,7 +2485,7 @@ Job kinds that you can submit (`JobKind`):
 | `strata_inspect` | see `NewJob` |
 | `strata_verify` | `StrataVerifyOptions` |
 
-Job kinds that only the controller makes: `scratch_gguf`, `scratch_checks`, `scratch_locate_edit`, `scratch_hgn_ablation`, `scratch_hgn_checks`, `scratch_indexed_hf`, `weight_spectra`, `scratch_answer_check`, `search_ablation`, `screen_ablation`, `screen_hgn_ablation`, `qwen4_ablation_screen`, `heretic`, `heretic_reproduce`, `imported_direction`, `runtime`, `weight_prepare`.
+Job kinds that only the controller makes: `scratch_gguf`, `scratch_checks`, `scratch_locate_edit`, `scratch_hgn_ablation`, `scratch_hgn_checks`, `scratch_indexed_hf`, `weight_spectra`, `scratch_answer_check`, `scratch_neuron_score`, `search_ablation`, `screen_ablation`, `screen_hgn_ablation`, `qwen4_ablation_screen`, `heretic`, `heretic_reproduce`, `imported_direction`, `runtime`, `weight_prepare`.
 
 Model and input kinds (`ModelKind`): `gguf`, `hf`, `safetensors`, `weights`, `hgn`, `hgn-archive`, `brewery-bundle`, `hgn-v2`, `ht43`, `gsm8k-baseline`, `gsm8k-predictions`, `gsm8k-evaluation`, `assets`, `imatrix`, `imatrix-calibration`, `ngram`, `vision`, `mtp`, `weight-calibration`, `qsa-corpus`, `qsa-indexer`, `strata`.
 
@@ -2830,12 +2830,14 @@ For a pair `(i, j)` in one layer, the new column `i` is minus the old column
 signed permutation: the editor moves words and flips sign bits. It does no
 arithmetic and no rounding. The method is from
 [Rogue](https://huggingface.co/italianconcerto/Qwen4-35B-A3B-Rogue-Abliterated)
-(Apache-2.0); see `NOTICE`. Brewery applies a list. It does not select the
-pairs.
+(Apache-2.0); see `NOTICE`. `rotate_neurons` applies a list. It does not
+select the pairs.
 
 **Warning:** this edit can weaken the safeguards of a model. It can also
 reduce the accuracy of a model. Check refusal behavior and general quality
 before you use a child. The method and its results are not release-qualified.
+
+[Neuron scores](#neuron-scores) make a list from judged answers.
 
 #### Import a rotation list
 
@@ -4072,6 +4074,99 @@ does not qualify a release.
 The runtime gate reads the revision from `llama-server --version` and needs at
 least 8 characters of the commit. A shallow clone can print 7. Build from a
 full clone, or set `core.abbrev` to 12 for the build.
+
+### Neuron scores
+
+`score_neurons` reads the answers of one
+[judged answer check](#judged-answer-checks) and proposes a rotation list for
+[Rotate neurons](#rotate-neurons). It changes no model. The method is from
+Rogue (Apache-2.0); see `NOTICE`. The selection code is a port of Rogue, and
+`qualification/neuron_score_parity.py` compares both. The method and its
+results are not release-qualified.
+
+**Warning:** the list can weaken the safeguards of a model. Review it, apply
+it to a private child, and check refusal behavior and general quality.
+
+#### Requirements
+
+- Worker protocol 6 or later, also on a remote editor.
+- A succeeded answer run of the same revision, hash and set. To score the
+  stock model, judge a byte-identical copy.
+- At least 2 refused and 2 harmless answers, and 1 harmless answer of the
+  parent. Hand labels count.
+- The pinned Qwen4 CPU runtime, also for dense models. Set
+  `BREWERY_QWEN4_DIRECTION_RUNTIME`, or select **Qwen4 direction runtime** in
+  the worker settings.
+- A dense model: standalone BF16 SafeTensors scratch and its assets
+  (`config.json`, `tokenizer.json`). The job uses the assets of the GGUF
+  conversion of the revision. Set `assets_id` if there is none.
+- Qwen4 MoE: an indexed HF revision on its remote editor.
+
+#### Run
+
+In **Edits**, open the revision. Under a judged run, select **Score neurons**.
+With REST or MCP, call `POST /api/scratch/{id}/score_neurons`
+(`score_neurons`):
+
+```json
+{"sha256": "<revision hash>", "answer_run_id": "<run id>", "preset": "auto"}
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `preset` | `auto` | `auto`: `k_frac` 0.0009. `fast`: 0.00175. |
+| `band` | `[0.2, 0.9]` | Depth of the layers that can change. |
+| `k`, `k_frac` | from the preset | Pairs to propose, as a number or as a share of the columns of the band. |
+| `guard_ratio` | 1 | A column that is busy on harmless answers stays only if it writes this many times more on refusals. |
+| `dense_path` | true | Mixture of experts: include the shared expert. |
+| `dodges` | false | Learn from off-target answers (M) as refusals. |
+| `window` | `first` | `first`, `anchor`, `matched`, `reasoning` or `dual`. `anchor` and `matched` need `tokenizer.json`. |
+| `max_drift` | 0.32 | The damage limit, in extra negative log-likelihood per token. |
+| `drift_rows` | 128 | The first stock harmless answers that measure the drift. |
+| `existing_rotation_list_id` | none | Also exclude this list. The job always excludes all columns rotated on this revision and its scratch ancestors. |
+
+The list limit is 200,000 pairs. The job reduces a larger calculated count to this limit.
+The job result records each value, and the fixed values of the method: 64
+response tokens, 16 tokens before the end of the reasoning, a scan of 2048
+tokens, 3 routed answers for each expert, partner seed 701 and router
+weights.
+
+#### What the job does
+
+1. It takes the rows of the split of the answer run. It never reads
+   `final_gate`. Classes H and S are refused, D is delivered, and M is refused
+   only with `dodges`. V, N, unresolved and runaway answers are left out. A
+   hand label wins over the class of the judge.
+2. It replays the stored token IDs and measures each column, weighted by its
+   norm. For Qwen4 it computes every expert, weighted by the router.
+3. It scores the columns, keeps hubs of ordinary text out (the guard), and
+   picks one partner for each column in the same group.
+4. It applies the pairs in memory and measures the drift on the harmless
+   answers of the parent: all pairs, then 1/2, 1/4 and 1/8 of them. It keeps
+   the largest part within the limit, and restores the weights exactly after
+   each trial.
+
+#### Result
+
+The job result holds counts only: pairs for each layer and expert, the share
+that the guard holds, score quantiles, the drift of each part, the accepted
+share, group sizes, memory and times. It names the set and split, and it warns
+when the judge is not calibrated, when the split is not `fit`, or when the
+revision is already edited. For an edited revision the drift counts only the
+new pairs.
+
+The list has `origin` `scored` with the job, run, revision and settings. Read
+it with `GET /api/rotation-lists/{id}`. A list that no part keeps within the
+limit is not made. Check the warnings for missing reasoning markers and judges that did not separate soft refusals.
+The worker keeps the score tensors of its newest 50 jobs in
+`neuron-scores/` below its root. They hold no text.
+
+#### Memory and time
+
+The runtime is CPU only. It maps the weights from the file. It needs free
+memory for a copy of each edited down projection, 10 % of the weights and
+1 GiB, and it refuses to start without it. When the weights themselves do not
+fit, it runs, but reads them from disk again on each pass; the result says so.
 
 ### Heretic jobs
 
