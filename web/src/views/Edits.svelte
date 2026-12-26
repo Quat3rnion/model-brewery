@@ -130,6 +130,13 @@
   }
   void loadRotations();
 
+  /** A scored list to show in Rotate neurons. */
+  let picked = $state.raw<{ id: string } | null>(null);
+  async function review(id: string) {
+    await loadRotations();
+    picked = { id };
+  }
+
   // ---- Diffs of the selected revision against its parent (GET only) ----
   // Each result keeps the revision and check bundle it is for. A reply that
   // arrives after the selection changed is dropped.
@@ -430,7 +437,7 @@
 
           {#if selected.state === 'scratch' && (selected.kind === 'scratch' || selected.kind === 'scratch_indexed_hf')}
             <!-- An indexed revision has its GGUF files on its editor: the controller names what is missing. -->
-            {#key selected.id}<JudgeAnswers rev={selected} measurable={selected.kind === 'scratch_indexed_hf' || measurable} />{/key}
+            {#key selected.id}<JudgeAnswers rev={selected} measurable={selected.kind === 'scratch_indexed_hf' || measurable} lists={rotations ?? []} onreview={(id) => void review(id)} />{/key}
           {/if}
 
           {#if selected.state === 'publish_requested'}
@@ -522,7 +529,7 @@
           <OpenCrosscoder rev={selected.id} />
           {/if}
           {#if !removed}
-            {#key selected.id}<RotateNeurons rev={selected} lists={rotations ?? []} onrotated={() => void poll.refresh()} />{/key}
+            {#key selected.id}<RotateNeurons rev={selected} lists={rotations ?? []} {picked} onrotated={() => void poll.refresh()} />{/key}
           {/if}
           {#if selected.state === 'scratch' && !published.has(selected.id)}
             <div class="discard">
