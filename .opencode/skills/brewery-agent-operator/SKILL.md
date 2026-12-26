@@ -162,6 +162,16 @@ Ask the operator to configure tokens or publish to the Hub. Keep secrets
 out of agent calls. The [publication procedure](../../../OPERATOR.md#set-up-a-worker-for-hugging-face-publication)
 is operator-only.
 
+### Hy4 metadata-only plan
+
+Check `plan` and `hy4_plan` on the worker that owns the registered, pinned
+`hf` source. Submit one `plan` job on that worker with one source ID and
+`options: {"hy4_overrides":{"blk.1.ffn_down_exps.weight":"Q8_0"}}`.
+Use `/api/jobs`, not `/api/conversions`. This job reads only source metadata
+and SafeTensors headers. Report the projected tensor type and byte extent,
+resident bytes, and BF16 Engram extents. No artifact is produced, and weight
+payload integrity and runtime compatibility are not tested.
+
 ## Convert a model
 
 One submit runs `inspect`, `plan`, `convert` and `verify` on one worker. The

@@ -55,7 +55,8 @@ It rejects a different revision or a binary with a different digest.
 Run these commands from the Model Brewery repository root.
 Use a new working directory under `/arboretum` for each run.
 The CMake settings match the recorded CPU build.
-They disable shared libraries, CUDA, HIP, Vulkan, and native CPU tuning.
+The build used `BUILD_SHARED_LIBS=OFF`, `GGML_NATIVE=OFF`, and `GGML_OPENMP=ON`.
+It disabled CUDA, HIP, and Vulkan.
 
 ```sh
 WORK=/arboretum/rocmfpx-cpu-smoke
@@ -98,6 +99,12 @@ The receipt records the source, quantizer, reader, and output digests.
 `deploy/lan/stage_local_gguf.py` stages the separate quantizer, sets the ROCmFPX capability, and probes conversion and verification.
 It writes a worker config and `dispatch.proposed.json`; it does not activate the proposal.
 Use a new staging root and a tiny, unquantized GGUF fixture.
+Set `STAGE` to a new output directory.
+Set `BINS` to a release directory that contains `brewery-engine` and `brewery-worker`.
+Set `STOCK_QUANTIZER` to the approved stock CPU quantizer.
+Set `DISPATCH` to the input dispatch JSON.
+Set `TINY_GGUF` to a tiny unquantized GGUF fixture no larger than 8 MiB.
+Run the staging command from the Model Brewery repository root.
 
 ```sh
 python3 deploy/lan/stage_local_gguf.py \
