@@ -4337,8 +4337,11 @@ Before each conversion the search needs free disk for the temporary BF16 GGUF
 #### Restart and release
 
 The search is one record in the controller database. Each step has one
-idempotency key. After a restart it goes on and submits nothing twice. A
-controller that stops during a dense rotation can leave an unused folder, as a
+idempotency key. After a restart it goes on and repeats no finished step. A job
+that the worker had not yet reported as running at the restart is cancelled on
+the worker and fails as usual; the search then submits that step again, at most
+three times. **Jobs** shows the failed job and the new one. A controller that
+stops during a dense rotation can leave an unused folder, as a
 manual rotation can. Downtime counts as time.
 
 A release activation does not wait for a search. While it drains, the search
