@@ -31,6 +31,7 @@
   import CheckMetrics from '../components/trace/CheckMetrics.svelte';
   import RegisteredMarker from '../components/trace/RegisteredMarker.svelte';
   import RunChecks from '../components/trace/RunChecks.svelte';
+  import RotationSearch from '../components/trace/RotationSearch.svelte';
   import JudgeAnswers from '../components/trace/JudgeAnswers.svelte';
   import RotateNeurons from '../components/trace/RotateNeurons.svelte';
   import RotationLists from '../components/trace/RotationLists.svelte';
@@ -438,6 +439,7 @@
           {#if selected.state === 'scratch' && (selected.kind === 'scratch' || selected.kind === 'scratch_indexed_hf')}
             <!-- An indexed revision has its GGUF files on its editor: the controller names what is missing. -->
             {#key selected.id}<JudgeAnswers rev={selected} measurable={selected.kind === 'scratch_indexed_hf' || measurable} lists={rotations ?? []} onreview={(id) => void review(id)} />{/key}
+            {#key selected.id}<RotationSearch rev={selected} onchanged={() => void poll.refresh()} />{/key}
           {/if}
 
           {#if selected.state === 'publish_requested'}
@@ -455,7 +457,9 @@
             </div>
           {/if}
 
-          {#if removed}
+          {#if removed && selected.files_removed_by}
+            <p class="note info small">Files removed by campaign {selected.files_removed_by.slice(0, 8)} on {formatTime(selected.files_discarded_at_ms)}. The record stays. You cannot edit, check, judge or convert it.</p>
+          {:else if removed}
             <p class="note info small">The files of this revision were removed on {formatTime(selected.files_discarded_at_ms)}. The record stays. You cannot edit, check or compare it.</p>
           {:else if published.has(selected.id)}
             {#key selected.id}<DiscardFiles rev={selected} ondiscarded={() => poll.refresh()} next={() => heading} />{/key}

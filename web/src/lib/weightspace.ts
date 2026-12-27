@@ -427,6 +427,7 @@ export interface ScratchRevision {
   check_bundle?: CheckBundle;
   /** The operator removed the files of this published revision. The record stays. */
   files_discarded_at_ms?: number;
+  files_removed_by?: string;
   gguf?: { sha256: string; revision_sha256: string; converter_version: string; bytes: number; job_id: string };
 }
 
@@ -438,6 +439,7 @@ export const SCRATCH_STATE: Record<string, { label: string; tone: Tone }> = {
 };
 
 export function scratchState(r: ScratchRevision): { label: string; tone: Tone } {
+  if (r.files_removed_by) return { label: `Files removed by campaign ${r.files_removed_by.slice(0, 8)}`, tone: 'muted' };
   if (r.files_discarded_at_ms !== undefined) return { label: r.library_model_id ? 'Published, files removed' : 'Files removed', tone: 'muted' };
   return SCRATCH_STATE[r.state] ?? { label: r.state, tone: 'muted' };
 }
