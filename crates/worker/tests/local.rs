@@ -519,6 +519,21 @@ fn indexed_scratch_edits_bf16_residual_writers_and_restores_parent() {
         fixture_tree_pin(&backing.join("snapshot-embedding-revert/brewery-private-hf-scratch")),
         pin
     );
+    // A rotation search frees a finished tree; a queued reader keeps one.
+    let purge = |id: &str| {
+        rig.dispatch(
+            "storage",
+            "campaign",
+            Some(&json!({"op":"purge","id":id,"kind":"tree"})),
+        )
+    };
+    assert_eq!(purge("snapshot-edit")["reply"], "refused");
+    assert_eq!(fixture_tree_pin(&child_path), edit["revision_sha256"]);
+    let freed = purge("snapshot-edit-full");
+    assert_eq!(freed["reply"], "purged", "{freed}");
+    assert!(freed["data"]["bytes"].as_u64().unwrap() > 0);
+    assert!(!full_shard.exists() && edited_shard.exists());
+    assert_eq!(fixture_tree_pin(&snapshot), pin, "the Library files stay");
 }
 
 fn testrpc_prepare(rig: &Rig, id: &str, job: Value) -> Value {

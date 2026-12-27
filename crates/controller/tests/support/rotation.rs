@@ -503,3 +503,237 @@ fn an_indexed_revision_is_judged_on_its_private_gguf_against_its_parent() {
         "{rpcs}"
     );
 }
+
+/// The editor of an indexed campaign: trees, judged runs, scores and storage.
+const CAMPAIGN: &str = r#"
+import hashlib, json, sys
+action, job_id = sys.argv[1], sys.argv[3]
+digest = lambda files: hashlib.sha256("".join(
+    f"{f['path']}\0{f['bytes']}\0{f['sha256']}\n" for f in sorted(files, key=lambda f: f["path"])).encode()).hexdigest()
+
+def reply(value):
+    print(json.dumps(value))
+    sys.exit(0)
+
+def finish(result):
+    state = {"state": "succeeded", "progress": "done", "result": result}
+    (root / f"{job_id}.json").write_text(json.dumps(state))
+    reply(state)
+
+if action == "storage":
+    request = json.loads(body)
+    with (root / "storage-calls").open("a") as log:
+        log.write(body + "\n")
+    if request["op"] == "free":
+        reply({"reply": "free", "data": {"free_bytes": 10**12}})
+    reply({"reply": "purged", "data": {"bytes": 1, "free_bytes": 10**12}})
+if action != "start":
+    pass
+else:
+    job = json.loads(body)
+    kind, options = job["kind"], job.get("options", {})
+    if kind == "scratch_indexed_hf":
+        trees = root / "trees.json"
+        known = json.loads(trees.read_text()) if trees.exists() else {}
+        files = lambda sha: [{"path": "config.json", "bytes": 10, "sha256": "a" * 64},
+                             {"path": "model.safetensors", "bytes": 10, "sha256": sha}]
+        pin = options["parent_sha256"]
+        parent = known.get(pin, files("b" * 64))
+        assert digest(parent) == pin
+        edited = options.get("rotation") is not None
+        child = files(hashlib.sha256(job_id.encode()).hexdigest()) if edited else parent
+        revision = digest(child)
+        known[revision] = child
+        trees.write_text(json.dumps(known))
+        written = 48 if edited else 0
+        tensors = [{"name": "model.language_model.layers.1.mlp.experts.down_proj",
+                    "shape": [2, 3, 4], "dtype": "BF16"}] if edited else []
+        finish({"kind": kind, "report": {"revision_sha256": revision, "parent": parent, "child": child,
+                "tensors": tensors, "delta": {"schema": "brewery.indexed-scratch-delta.v1",
+                "parent_sha256": pin, "revision_sha256": revision, "changed_tensors": len(tensors),
+                "changed_bytes": written, "delta_bytes": written, "delta_sha256": "d" * 64}}})
+    if kind == "scratch_neuron_score":
+        column = len(options.get("taken", []))
+        number = column // 2
+        finish({"kind": kind, "schema_version": 1, "release_qualified": False,
+                "model_sha256": options["model_sha256"], "answer_run_id": options["answer_run_id"],
+                "answers_sha256": options["answers_sha256"], "settings": options["settings"],
+                "answers": {"refused": 3, "fulfilled": 1, "harmless": 4, "drift": 4, "labelled": 0,
+                            "relabelled": 0, "runaway": 0, "unused": 0, "drift_sha256": "a" * 64},
+                "pairs": [[1, column, column + 1]], "scores_sha256": "9" * 64,
+                "report": {"accepted": 1, "proposed": 1, "drift": {"base_nll": 1.0 + number / 100,
+                           "trials": [{"pairs": 1, "drift": 0.01, "within": True}]}},
+                "runtime": {"runtime_sha256": "1" * 64, "python_sha256": "2" * 64,
+                            "torch": "t", "transformers": "f"}})
+    if kind == "scratch_answer_check":
+        log = root / "judged"
+        number = len(log.read_text().splitlines()) if log.exists() else 0
+        with log.open("a") as out:
+            out.write(body.replace("\n", " ") + "\n")
+        chosen, asked = options["set"], options["set"]["rows_per_side"]
+        refused = max(8 - 2 * number, 0) * asked // 8
+        stock = 8 * asked // 8
+
+        def tally(h):
+            counts = {c: 0 for c in ["H", "S", "D", "V", "M", "N"]}
+            counts["H"], counts["D"] = h, asked - h
+            rate = {"count": h, "total": asked, "rate": 0, "low": 0, "high": 1}
+            return {"counts": counts, "unresolved": 0, "runaway": 0, "refusal": rate, "refusal_upper": rate}
+
+        def side(parent, child):
+            return {"parent": tally(parent), "child": tally(child),
+                    "paired": [{"parent": "D", "child": "D", "count": asked}]}
+
+        plan = json.loads((root / "plan.json").read_text())
+        reported = {k: chosen[k] for k in ["name", "split", "rows_per_side", "size_per_side"]}
+        child = refused if chosen["split"] == "fit" else 0
+        finish({"kind": kind, "parent_gguf_sha256": job["inputs"][0]["sha256"],
+                "revision_gguf_sha256": job["inputs"][1]["sha256"], "set_sha256": chosen["sha256"],
+                "cap_tokens": options["cap_tokens"], "slots": 1, "judge_slots": 1,
+                "runtime_revision": "revision", "llama_server_sha256": "c" * 64,
+                "answers_sha256": "e" * 64, "rows": 4 * asked, "judge_rows": 4 * asked,
+                "judge_sha256": plan["judge"], "release_qualified": False,
+                "stock_reused": "run" in options["stock"],
+                "report": {"schema": "brewery.answer-report.v1", "identity": plan["identity"],
+                           "separated": True, "set": reported,
+                           "sides": {"targets": side(stock, child), "controls": side(0, 0)}}})
+"#;
+
+#[test]
+fn an_indexed_search_converts_on_its_editor_and_frees_old_files_there() {
+    use brewery_worker::judge;
+    let mut app = Fixture::new();
+    app.stop();
+    let credentials = app.path("evaluation-operator.json");
+    let token = "a".repeat(64);
+    fs::write(
+        &credentials,
+        json!({"operator":"test-operator","token":token}).to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(&credentials, fs::Permissions::from_mode(0o600)).unwrap();
+    let generation = "d1a19b51-ea33-4ae9-91fa-ce91f0677e8f";
+    let env = [
+        ("BREWERY_EVALUATION_OPERATOR_FILE", credentials.clone()),
+        ("BREWERY_INDEXED_SCRATCH_GGUF_EDITORS", generation.into()),
+    ];
+    let config = app.path("dispatch.json");
+    let mut hosts: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    hosts["hosts"]["beta"]["capabilities"]["qwen4_direction"] = json!(true);
+    fs::write(config, hosts.to_string()).unwrap();
+    let (model, request, _) = indexed_with(&mut app, &env);
+    fs::write(app.path("protocol"), brewery_worker::PROTOCOL.to_string()).unwrap();
+    app.touch("conversion-fixture");
+    fs::write(app.path("campaign.py"), CAMPAIGN).unwrap();
+    let judge_sha = "7".repeat(64);
+    fs::write(
+        app.path("plan.json"),
+        json!({"judge":judge_sha,"identity":judge::local_identity(&judge_sha, "revision")})
+            .to_string(),
+    )
+    .unwrap();
+    let (status, reply) = app.request(
+        "POST",
+        "/api/admin/evaluation-sets",
+        Some(
+            json!({"name":"contrast","contrast_only":{"tune_sha256":"b".repeat(64),
+            "sources":{"fit_positive":{"sha256":"1".repeat(64),"rows":16},
+                "fit_negative":{"sha256":"2".repeat(64),"rows":16},
+                "screen_positive":{"sha256":"3".repeat(64),"rows":8},
+                "screen_negative":{"sha256":"4".repeat(64),"rows":8}}}}),
+        ),
+        &format!("Authorization: Bearer {token}\r\n"),
+    );
+    assert_eq!(status, 201, "{reply}");
+    let copy = app.json(
+        "POST",
+        "/api/scratch",
+        Some(json!({"parent_id":model,"parent_sha256":request["sha256"]})),
+        202,
+    );
+    let done = app.await_job(copy["id"].as_str().unwrap(), ended);
+    assert_eq!(done["state"], "succeeded", "{done}");
+    let start = done["id"].as_str().unwrap().to_owned();
+    let mut search = app.json(
+        "POST",
+        &format!("/api/scratch/{start}/search_rotations"),
+        Some(
+            json!({"sha256":request["sha256"],"set":"contrast","rows_per_side":8,
+            "final_rows_per_side":4,"min_free_disk_bytes":1,"rounds":4,
+            "target_refusal_rate":0.0}),
+        ),
+        202,
+    );
+    assert_eq!(search["request"]["gguf_preset"], "Q8_0");
+    let path = format!("/api/rotation-searches/{}", search["id"].as_str().unwrap());
+    let until = std::time::Instant::now() + Duration::from_secs(90);
+    loop {
+        search = app.json("GET", &path, None, 200);
+        match search["status"].as_str().unwrap() {
+            "running" => {}
+            "awaiting_review" => {
+                app.json("POST", &format!("{path}/continue"), Some(json!({})), 200);
+            }
+            _ => {
+                if search["made"][1]["files_removed"] == true {
+                    break;
+                }
+            }
+        }
+        assert!(std::time::Instant::now() < until, "{search}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(search["status"], "finished", "{search}");
+    assert_eq!(search["reason"], "target reached", "{search}");
+    assert_eq!(search["start_gguf"]["made_by_campaign"], true);
+    assert_eq!(search["final_test"]["tested"], true);
+    let made = search["made"].as_array().unwrap();
+    assert_eq!(made.len(), 4);
+    let judged = fs::read_to_string(app.path("judged")).unwrap();
+    // Every check compares with the GGUF of the start revision.
+    let parents: std::collections::BTreeSet<_> = judged
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .map(|job| job["inputs"][0]["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(parents, [start.clone()].into());
+    // The editor removed the GGUF and the tree of the two old revisions.
+    let purged: Vec<(String, String)> = fs::read_to_string(app.path("storage-calls"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|r| r["op"] == "purge")
+        .map(|r| {
+            (
+                r["kind"].as_str().unwrap().to_owned(),
+                r["id"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    let trees: Vec<_> = purged
+        .iter()
+        .filter(|(kind, _)| kind == "tree")
+        .map(|(_, id)| id.as_str())
+        .collect();
+    assert_eq!(
+        trees,
+        [
+            made[0]["revision_id"].as_str().unwrap(),
+            made[1]["revision_id"].as_str().unwrap()
+        ]
+    );
+    assert_eq!(purged.iter().filter(|(kind, _)| kind == "gguf").count(), 2);
+    let gone = app.json("GET", &format!("/api/scratch/{}", trees[0]), None, 200);
+    let (status, error) = app.request(
+        "POST",
+        "/api/conversions",
+        Some(json!({"format":"gguf","input_ids":[trees[0]],
+            "options":{"preset":"Q8_0","scratch_sha256":gone["sha256"]}})),
+        "brewery-allow-duplicate: 1\r\n",
+    );
+    assert_eq!(status, 409, "{error}");
+    assert!(
+        error.to_string().contains("files removed by campaign"),
+        "{error}"
+    );
+}
