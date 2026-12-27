@@ -38,6 +38,9 @@ const MIN_PROTOCOL: u32 = 2;
 /// The first worker protocol with judged answer checks and their settings.
 const ANSWERS_PROTOCOL: u32 = 5;
 const SCORE_PROTOCOL: u32 = 6;
+/// The error of a job that a restart left unstarted. Nothing runs for it.
+pub(crate) const NEVER_RAN: &str =
+    "Interrupted job was not running on its worker; not restarted automatically";
 /// Stock reuse in answer checks, and the storage request.
 pub(crate) const CAMPAIGN_PROTOCOL: u32 = 7;
 /// The first worker protocol that applies rotation lists.
@@ -1774,7 +1777,7 @@ async fn drive(
                         // A recorded failure explains itself, also for a
                         // job that never ran.
                         let error = if was_interrupted && matches!(reply.state, Cancelled) {
-                            Some("Interrupted job was not running on its worker; not restarted automatically".into())
+                            Some(NEVER_RAN.into())
                         } else {
                             reply.error
                         };

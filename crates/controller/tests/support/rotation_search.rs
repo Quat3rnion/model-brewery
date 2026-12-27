@@ -16,6 +16,16 @@ def jobs(kind):
 if sys.argv[2] == "start":
     job = json.loads(sys.stdin.read())
     number = len(jobs(job["kind"]))
+    # What the controller records for a job that its restart left unstarted.
+    lost = root / "never-ran"
+    if lost.exists():
+        if lost.read_text() == "once":
+            lost.unlink()
+        with (root / "lost-jobs").open("a") as log:
+            log.write(job["kind"] + "\n")
+        print(json.dumps({"state": "failed", "progress": "failed", "error":
+              "Interrupted job was not running on its worker; not restarted automatically"}))
+        sys.exit()
     with (root / "answer-jobs").open("a") as log:
         log.write(json.dumps(job) + "\n")
     if (root / "fail-jobs").exists():
@@ -688,4 +698,25 @@ fn a_search_is_refused_when_it_cannot_keep_the_final_rows_apart() {
     refused(json!({"sha256":"0".repeat(64)}), 409, "current hash");
     fs::write(s.t.root.path().join("protocol"), "6").unwrap();
     refused(json!({}), 409, "worker_update_required");
+}
+
+#[test]
+fn a_step_that_a_restart_left_unstarted_is_submitted_again_a_few_times() {
+    let (judged, scores) = good();
+    let s = Search::new(judged.clone(), scores.clone());
+    fs::write(s.t.root.path().join("never-ran"), "once").unwrap();
+    let done = s.run(json!({}));
+    assert_eq!(done["status"], "finished", "{done}");
+    assert_eq!(done["reason"], "round limit", "{done}");
+    // Only the lost baseline check was sent twice.
+    let lost = || fs::read_to_string(s.t.root.path().join("lost-jobs")).unwrap();
+    assert_eq!(lost().lines().count(), 1);
+    assert_eq!(s.sent("scratch_answer_check").len(), 4);
+    // A job that never runs does not loop.
+    s.plan(judged, scores);
+    fs::write(s.t.root.path().join("never-ran"), "always").unwrap();
+    let done = s.run(json!({}));
+    assert_eq!(done["status"], "failed", "{done}");
+    assert_eq!(lost().lines().count(), 5, "the first try and three more");
+    assert!(s.sent("scratch_answer_check").is_empty());
 }

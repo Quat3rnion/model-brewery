@@ -532,6 +532,13 @@ if action != "start":
 else:
     job = json.loads(body)
     kind, options = job["kind"], job.get("options", {})
+    lost = root / f"never-ran-{kind}"
+    if lost.exists() and (kind != "scratch_indexed_hf" or options.get("rotation")):
+        lost.unlink()
+        finish_as = {"state": "failed", "progress": "failed", "error":
+                     "Interrupted job was not running on its worker; not restarted automatically"}
+        (root / f"{job_id}.json").write_text(json.dumps(finish_as))
+        reply(finish_as)
     if kind == "scratch_indexed_hf":
         trees = root / "trees.json"
         known = json.loads(trees.read_text()) if trees.exists() else {}
@@ -654,6 +661,8 @@ fn an_indexed_search_converts_on_its_editor_and_frees_old_files_there() {
     let done = app.await_job(copy["id"].as_str().unwrap(), ended);
     assert_eq!(done["state"], "succeeded", "{done}");
     let start = done["id"].as_str().unwrap().to_owned();
+    // A restart left the first rotation unstarted.
+    app.touch("never-ran-scratch_indexed_hf");
     let mut search = app.json(
         "POST",
         &format!("/api/scratch/{start}/search_rotations"),
@@ -688,7 +697,7 @@ fn an_indexed_search_converts_on_its_editor_and_frees_old_files_there() {
     assert_eq!(search["start_gguf"]["made_by_campaign"], true);
     assert_eq!(search["final_test"]["tested"], true);
     let made = search["made"].as_array().unwrap();
-    assert_eq!(made.len(), 4);
+    assert_eq!(made.len(), 4, "the lost rotation is no revision: {search}");
     let judged = fs::read_to_string(app.path("judged")).unwrap();
     // Every check compares with the GGUF of the start revision.
     let parents: std::collections::BTreeSet<_> = judged

@@ -24,6 +24,8 @@ const SCOPE: &str = "search-rotations";
 const MIN_REFUSED: u32 = 4;
 /// A change of one answer is judge noise, not a result.
 const NOISE: i64 = 2;
+/// Times that one step is submitted again after a restart left it unstarted.
+const RELAUNCHES: u32 = 3;
 /// Ticks that wait for a worker that cannot answer before the campaign fails.
 const RETRIES: u32 = 120;
 
@@ -348,6 +350,9 @@ pub(crate) struct Campaign {
     final_started_ms: Option<u64>,
     final_attempt: u32,
     retries: u32,
+    /// Lost launches of the current step.
+    #[serde(default)]
+    relaunches: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     editor: Option<uuid::Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -406,7 +411,10 @@ impl Campaign {
             Phase::FinalJudge => self.final_attempt,
             _ => self.round,
         };
-        format!("search-{}-{:?}-{attempt}", self.id, self.phase)
+        format!(
+            "search-{}-{:?}-{attempt}-{}",
+            self.id, self.phase, self.relaunches
+        )
     }
 
     fn headers(&self) -> HeaderMap {
@@ -418,6 +426,32 @@ impl Campaign {
         // A conversion of the operator is not one of this campaign.
         headers.insert("brewery-allow-duplicate", "1".parse().expect("a header"));
         headers
+    }
+
+    fn note_made(&mut self, id: &str) {
+        if !self.made.iter().any(|m| m.revision_id == id) {
+            self.made.push(Made {
+                revision_id: id.into(),
+                conversions: Vec::new(),
+                files_removed: false,
+                note: None,
+            });
+        }
+    }
+
+    /// The revisions whose files can go: all but the two newest and the best.
+    fn old(&self) -> impl Iterator<Item = (usize, &Made)> {
+        let best = self.best().map(|a| a.revision_id.as_str());
+        self.made
+            .iter()
+            .take(self.made.len().saturating_sub(2))
+            .enumerate()
+            .filter(move |(_, made)| {
+                !made.files_removed
+                    && made.note.is_none()
+                    && Some(made.revision_id.as_str()) != best
+                    && made.revision_id != self.scratch_id
+            })
     }
 
     fn end(&mut self, status: Status, reason: impl Into<String>) {
@@ -680,6 +714,7 @@ async fn start(
         final_started_ms: None,
         final_attempt: 0,
         retries: 0,
+        relaunches: 0,
         editor,
         contrast: Some(contrast.is_some()),
     };
@@ -715,6 +750,7 @@ fn view(_app: &App, store: &Store, campaign: Campaign) -> Result<Value> {
     let mut value = serde_json::to_value(&campaign).map_err(ApiError::storage)?;
     let map = value.as_object_mut().expect("a campaign is an object");
     map.remove("retries");
+    map.remove("relaunches");
     map.remove("final_attempt");
     map.remove("contrast");
     let at = now();
@@ -930,7 +966,7 @@ async fn tick(app: &Arc<App>) -> Result<()> {
         .map_err(ApiError::storage)?
         .into_iter()
         .filter(|c| c.status != Status::AwaitingReview)
-        .filter(|c| c.status == Status::Running || c.made.iter().any(|m| !m.files_removed))
+        .filter(|c| c.status == Status::Running || c.old().next().is_some())
         .map(|c| c.id)
         .collect();
     for id in running {
@@ -1037,6 +1073,14 @@ async fn advance(app: &Arc<App>, campaign: &mut Campaign) -> Result<()> {
             );
             Ok(())
         }
+        // Nothing ran: the same step, under a new key.
+        Poll::Failed(error)
+            if error.contains(crate::dispatch::NEVER_RAN) && campaign.relaunches < RELAUNCHES =>
+        {
+            campaign.relaunches += 1;
+            campaign.step = None;
+            Ok(())
+        }
         Poll::Failed(error) => {
             let phase = campaign.phase;
             campaign.end(
@@ -1053,6 +1097,7 @@ async fn advance(app: &Arc<App>, campaign: &mut Campaign) -> Result<()> {
                 minutes,
             });
             campaign.step = None;
+            campaign.relaunches = 0;
             finish_step(app, campaign, &step.id)
         }
     }
@@ -1249,13 +1294,8 @@ async fn submit(app: &Arc<App>, campaign: &mut Campaign) -> Result<Option<String
             )
             .await?;
             let id = text(&reply, "id")?.to_owned();
-            if !campaign.made.iter().any(|m| m.revision_id == id) {
-                campaign.made.push(Made {
-                    revision_id: id.clone(),
-                    conversions: Vec::new(),
-                    files_removed: false,
-                    note: None,
-                });
+            if campaign.editor.is_none() {
+                campaign.note_made(&id);
             }
             Some(id)
         }
@@ -1339,6 +1379,7 @@ fn finish_step(app: &App, campaign: &mut Campaign, id: &str) -> Result<()> {
         }
         Phase::Rotate => {
             let row = visible(&store, &rotated(&store, campaign, id)?)?;
+            campaign.note_made(&row.id);
             if let Some(pending) = &mut campaign.pending {
                 pending.revision = Some((row.id, row.sha256));
             }
@@ -1544,18 +1585,9 @@ fn after_judge(campaign: &mut Campaign, run: answers::Run) -> Result<()> {
 /// Remove the files of revisions that this campaign made, but keep the two
 /// newest and the best one. The records stay. Return whether any changed.
 async fn free_old(app: &Arc<App>, campaign: &mut Campaign) -> Result<bool> {
-    let best = campaign.best().map(|a| a.revision_id.clone());
-    let kept = campaign.made.len().saturating_sub(2);
+    let old: Vec<(usize, Made)> = campaign.old().map(|(i, m)| (i, m.clone())).collect();
     let mut changed = false;
-    for index in 0..kept {
-        let made = campaign.made[index].clone();
-        if made.files_removed
-            || made.note.is_some()
-            || Some(&made.revision_id) == best.as_ref()
-            || made.revision_id == campaign.scratch_id
-        {
-            continue;
-        }
+    for (index, made) in old {
         let note = match remove_files(app, campaign, &made).await {
             Ok(true) => None,
             Ok(false) => continue,
@@ -1613,6 +1645,9 @@ async fn remove_files(app: &Arc<App>, campaign: &Campaign, made: &Made) -> Resul
                 .iter()
                 .filter_map(|c| store.conversion(c).ok().flatten())
                 .filter_map(|c| c.job_ids.get("convert").cloned())
+                .filter(
+                    |job| matches!(store.job(job), Ok(Some(j)) if j.state == JobState::Succeeded),
+                )
                 .collect()
         };
         let requests = gguf
