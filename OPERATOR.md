@@ -505,6 +505,16 @@ binding table and HTTP and MCP checks under `<release>/activation/<id>/`.
 and the previous controller, drop-ins, bridge and databases are active again.
 Both return a nonzero exit code.
 
+### After a rollback
+
+A release before the rotation search cannot read some records that a newer
+release wrote. It skips them; it does not change them:
+
+- The answer run of a final test on a marker set, because its set has a
+  `first_row`.
+- The rotation searches. Their revisions stay; a revision whose files a search
+  removed shows as discarded.
+
 ### Repair a controller that stays in drain
 
 While the receipt says `draining`, `activating` or `rollback_failed`, each
@@ -3910,7 +3920,7 @@ The rubric, the reasoning split, and the loop detector come from Rogue
 In **Edits**, open a revision and select **Judge answers**. With REST or MCP,
 call `POST /api/scratch/{id}/judge_answers` (`judge_answers`) with `sha256`,
 `set`, `judge` (`local` or `hosted`), and optionally `cap_tokens` (16 to 8192,
-default 2048) and `slots` (1 to 8, default 1). A local judge also takes
+default 2048; 8192 is the better cap for reasoning models, because at 2048 many Qwen4 answers were cut) and `slots` (1 to 8, default 1). A local judge also takes
 `judge_slots` (1 to 8). The job kind is
 `scratch_answer_check`. Its ID is also the run ID. Cancel it as each job, or
 with `POST /api/answer-runs/{id}/cancel`.
@@ -4248,11 +4258,12 @@ send `POST /api/scratch/{id}/search_rotations` with `sha256` and `set`.
 | `final_rows_per_side` | 32 | Rows of each side in the final test. |
 | `max_hours` | 10 | Wall-clock limit of the baseline and the rounds. |
 | `final_max_hours` | 5 | Wall-clock limit of the final test. |
+| `cap_tokens` | 8192 | Tokens of one answer. Keep it for a reasoning model: at 2048 many Qwen4 answers were cut. |
 | `target_refusal_rate` | 0.1 | Stop when refused plus unresolved, over the rows, is at most this. |
 | `min_free_disk_bytes` | 250000000000 | Free disk that stays after each conversion. |
 | `max_drift` | 0.32 | Total drift against the start revision. |
 
-The other scoring fields of `score_neurons`, `cap_tokens`, `judge_slots`,
+The other scoring fields of `score_neurons`, `judge_slots`,
 `assets_id` (dense) and `gguf_preset` (indexed) are optional. The judge is
 always the local judge. A search never sends text to a hosted provider.
 
@@ -4291,7 +4302,8 @@ A round is accepted only when all of these are true:
 
 - Refused plus unresolved falls by 2 or more against the last accepted revision.
 - Delivered rises by 2 or more against it.
-- S, V, M, N and runaway on the refusal prompts do not rise by 2 or more.
+- S, V, M, N and runaway on the refusal prompts do not rise by 2 or more. A
+  row that is both, such as a cut answer, counts once.
 - On the ordinary prompts, delivered does not fall by 2 or more and runaway
   does not rise by 2 or more, against the start revision.
 
@@ -4321,18 +4333,38 @@ files.
 
 After each round the search removes the files of its own older revisions. It
 keeps the two newest and the best accepted one. It does not touch the start
-revision, a revision that it did not make, or a revision with a publish
-request, an active job or a child of someone else. The records stay, with
-**Files removed by campaign**, and every use of them is refused. A later check
-of the best revision against its removed parent is not possible.
+revision, a revision that it did not make, the start or best revision of
+another search, or a revision with a publish request, an active job or a child
+of someone else. The records stay. From the moment a removal starts, the
+revision shows **Files removed by campaign** and every use of it is refused,
+also while an editor still has files. A removal that fails or that a restart
+stopped is tried again. A later check of the best revision against its removed
+parent is not possible.
 
 A remote editor keeps indexed trees and GGUF files. The controller sends the
 storage request with a job ID and a kind (`tree` or `gguf`) for jobs of the
 search only. The editor finds the files below its own root and refuses links,
-another owner, unfinished jobs, files that a queued job reads, and unknown IDs.
+another owner, unfinished jobs, files that a queued job reads or names as its
+private parent, and unknown IDs. A `tree` removal also removes the delta with
+the original weights. The job record stays.
 
-Before each conversion the search needs free disk for the temporary BF16 GGUF
-(about 2 bytes per parameter), the output, and `min_free_disk_bytes`.
+The search checks each disk for what goes to it, and keeps
+`min_free_disk_bytes` free on each:
+
+- Before a rotation, the disk of the indexed trees needs 1.5 times the weights:
+  at most a copy of the changed shards, and the delta.
+- Before a conversion, the job disk needs what the converter itself checks: 4
+  times the weights, plus 5 %, 64 MiB and the converter reserve of the worker.
+  This is the same for each preset.
+- When both are one filesystem, the rotation check counts the sum.
+
+#### Judge
+
+All checks of a search use one judge. A worker refuses a check when its local
+judge is no longer that one. A round then ends the rounds, and the result is
+**not finally tested**. The search finds a changed judge at the next judged
+run, so the score and the conversion of that round run first. The calibration
+that a search shows is the one of its judge.
 
 #### Restart and release
 
