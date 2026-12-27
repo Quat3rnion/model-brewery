@@ -926,6 +926,9 @@ pub struct SetRef {
     pub size_per_side: usize,
     /// The first rows of each side, in cache order, that the check uses.
     pub rows_per_side: usize,
+    /// The check starts at this row of the partition or split.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub first_row: usize,
     /// Only for a contrast-only set, with the registered pair counts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub split: Option<SetSplit>,
@@ -946,6 +949,7 @@ impl SetRef {
             && crate::is_digest(&self.sha256)
             && (1..=crate::behavior_direction::MAX_REGISTERED_ROWS).contains(&self.size_per_side)
             && (1..=self.size_per_side).contains(&self.rows_per_side)
+            && self.first_row <= self.size_per_side - self.rows_per_side
     }
 
     /// What a report says about its prompts.
@@ -955,6 +959,7 @@ impl SetRef {
             split: self.split,
             rows_per_side: self.rows_per_side,
             size_per_side: self.size_per_side,
+            first_row: self.first_row,
         }
     }
 }
@@ -967,6 +972,47 @@ pub struct ReportSet {
     pub split: Option<SetSplit>,
     pub rows_per_side: usize,
     pub size_per_side: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub first_row: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
+}
+
+/// A campaign check: the parent side is the stock model of the campaign.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Stock {
+    /// The revision hash of the stock model.
+    pub model_sha256: String,
+    /// The judge of the earlier runs. The worker refuses another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge_identity: Option<String>,
+    /// The run whose parent rows serve again when all pins are equal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
+}
+
+/// What must be equal before the stock answers of one run serve another.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Pins {
+    pub model_sha256: String,
+    pub gguf_sha256: String,
+    pub set_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<SetSplit>,
+    pub first_row: usize,
+    pub rows_per_side: usize,
+    pub cap_tokens: u32,
+    pub slots: u32,
+    pub llama_server_sha256: String,
+    pub runtime_revision: String,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -987,6 +1033,9 @@ pub struct Options {
     /// Server slots of the local judge. Absent: [`default_judge_slots`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub judge_slots: Option<u32>,
+    /// Set by a campaign. Only one server slot repeats tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stock: Option<Stock>,
 }
 
 impl Options {
@@ -998,6 +1047,15 @@ impl Options {
                 && (1..=MAX_SLOTS).contains(&options.slots)
                 && options.judge_slots.is_none_or(|n| {
                     options.judge == JudgeKind::Local && (1..=MAX_SLOTS).contains(&n)
+                })
+                && options.stock.as_ref().is_none_or(|stock| {
+                    options.slots == 1
+                        && options.judge == JudgeKind::Local
+                        && crate::is_digest(&stock.model_sha256)
+                        && stock
+                            .run
+                            .as_deref()
+                            .is_none_or(|run| crate::token(run).is_ok())
                 }),
             "invalid answer check options"
         );
@@ -1053,7 +1111,7 @@ pub fn prompts(bytes: &[u8], set: &SetRef) -> Result<Vec<Prompt>> {
         .rows
         .into_iter()
         .enumerate()
-        .filter(|(i, _)| i % n < used)
+        .filter(|(i, _)| (set.first_row..set.first_row + used).contains(&(i % n)))
         .map(|(i, r)| Prompt {
             side: if i < n { Side::Targets } else { Side::Controls },
             index: (i % n) as u32,
@@ -1085,6 +1143,7 @@ pub fn contrast_prompts(cache: &std::path::Path, set: &SetRef) -> Result<Vec<Pro
     let chosen: Vec<_> = rows
         .iter()
         .filter(|row| row.split == wanted)
+        .skip(set.first_row)
         .take(set.rows_per_side)
         .collect();
     ensure!(
@@ -1101,7 +1160,7 @@ pub fn contrast_prompts(cache: &std::path::Path, set: &SetRef) -> Result<Vec<Pro
                 };
                 Prompt {
                     side,
-                    index: i as u32,
+                    index: (set.first_row + i) as u32,
                     system: prompt.system.clone(),
                     user: prompt.user.clone(),
                 }
@@ -1120,7 +1179,8 @@ pub fn judge_rows(
     let mut waiting: Vec<(usize, Vec<Message>)> = rows
         .iter()
         .enumerate()
-        .filter(|(_, row)| !row.no_answer())
+        // Stock rows of a campaign keep their verdicts.
+        .filter(|(_, row)| !row.no_answer() && row.judged == Judged::Waiting)
         .map(|(i, row)| (i, row.messages(send_reasoning)))
         .collect();
     for _ in 0..=MAX_CORRECTIONS {
@@ -1170,6 +1230,42 @@ pub struct Stored {
     /// The prompts: each row index counts inside this split.
     pub set: ReportSet,
     pub rows: Vec<Row>,
+    /// Only for a campaign check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pins: Option<Pins>,
+}
+
+impl Stored {
+    /// The stock rows of this run, when they can serve a check with `pins`
+    /// and `prompts`. Another judge reads the same answers again.
+    pub fn stock_rows(
+        &self,
+        pins: &Pins,
+        prompts: &[Prompt],
+        identity: Option<&str>,
+    ) -> Option<Vec<Row>> {
+        let mut rows: Vec<Row> = self
+            .rows
+            .iter()
+            .filter(|row| row.role == Role::Parent)
+            .cloned()
+            .collect();
+        let same = self.pins.as_ref() == Some(pins)
+            && rows.len() == prompts.len()
+            && rows.iter().zip(prompts).all(|(row, p)| {
+                (row.side, row.index, &row.system, &row.request)
+                    == (p.side, p.index, &p.system, &p.user)
+            });
+        if !same {
+            return None;
+        }
+        if identity.is_none() || self.identity.as_deref() != identity {
+            for row in &mut rows {
+                row.judged = Judged::Waiting;
+            }
+        }
+        Some(rows)
+    }
 }
 
 /// The result of one [`JOB`]: pins and counts, never text.
@@ -1196,7 +1292,32 @@ pub struct Outcome {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub report: Option<Report>,
     pub release_qualified: bool,
+    /// The stock answers came from an earlier run of the campaign.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stock_reused: bool,
+    /// Campaign checks: see [`runaway_overlap`].
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub runaway_overlap: u32,
 }
+
+/// The error of a campaign check whose judge is not the one of the search.
+pub const CHANGED: &str = "The judge changed since the search started";
+
+/// Candidate target rows that ran away and are also S, V, M or N: a report
+/// counts them in both.
+pub fn runaway_overlap(rows: &[Row]) -> u32 {
+    rows.iter()
+        .filter(|row| {
+            row.side == Side::Targets
+                && row.role == Role::Child
+                && row.runaway()
+                && matches!(row.class(), Some(Class::S | Class::V | Class::M | Class::N))
+        })
+        .count() as u32
+}
+
+/// The file in a campaign check's work directory with the earlier run.
+pub const STOCK: &str = "stock.json";
 
 /// The free RAM that a check leaves when the worker sets no minimum.
 pub const DEFAULT_RAM_RESERVE: u64 = 2 << 30;
@@ -1272,7 +1393,28 @@ impl Outcome {
                 && stored.rows.len() == self.rows
                 && self.judge_rows == stored.rows.iter().filter(|r| !r.no_answer()).count()
                 && self.answers_sha256 == answers_digest(&stored.rows)
-                && !self.release_qualified,
+                && !self.release_qualified
+                && self.runaway_overlap
+                    == options
+                        .stock
+                        .as_ref()
+                        .map_or(0, |_| runaway_overlap(&stored.rows))
+                && match &options.stock {
+                    None => stored.pins.is_none() && !self.stock_reused,
+                    Some(stock) => stored.pins.as_ref().is_some_and(|pins| {
+                        pins.model_sha256 == stock.model_sha256
+                            && pins.set_sha256 == options.set.sha256
+                            && pins.split == options.set.split
+                            && pins.first_row == options.set.first_row
+                            && pins.rows_per_side == options.set.rows_per_side
+                            && pins.cap_tokens == options.cap_tokens
+                            && pins.slots == self.slots
+                            && pins.runtime_revision == self.runtime_revision
+                            && pins.gguf_sha256 == self.parent_gguf_sha256
+                            && pins.llama_server_sha256 == self.llama_server_sha256
+                            && (stock.run.is_some() || !self.stock_reused)
+                    }),
+                },
             "answer check result does not match the job"
         );
         match options.judge {

@@ -655,13 +655,12 @@ pub(crate) fn disk_preflight(path: &Path, payload_bytes: u64) -> Result<Value> {
     }
     let stat = unsafe { stat.assume_init() };
     let avail = (stat.f_bavail as u128) * (stat.f_frsize as u128);
-    let payload = u128::from(payload_bytes);
-    let reserve = std::env::var("BREWERY_CONVERTER_DISK_RESERVE_BYTES")
+    let reserve = std::env::var(brewery_worker::disk::CONVERTER_RESERVE)
         .ok()
         .map(|v| v.parse::<u64>())
         .transpose()?
         .unwrap_or(0);
-    let required = payload + payload / 20 + (64 << 20) + u128::from(reserve);
+    let required = brewery_worker::disk::required(payload_bytes, reserve);
     Ok(json!({
         "payload_bytes":payload_bytes,"available_bytes":u64::try_from(avail)?,
         "required_bytes":u64::try_from(required)?,"fits":avail >= required,

@@ -160,6 +160,11 @@ class that is not calibrated.
 Use `score_neurons` to make a rotation list from the judged answers of one
 revision. It changes no model. Report the split, the drift and the warnings.
 Review the list with `get_rotation_list` before `rotate_neurons`.
+`search_rotations` runs those steps in judged rounds for hours. Read it with
+`get_rotation_search` or `list_rotation_searches`. After round 1 it waits for a
+review: report the table and use `continue_rotation_search` or
+`stop_rotation_search` only when the user asks. `cancel_rotation_search` ends
+it, and `test_rotation_search_result` runs a final test that was left out.
 On Qwen2.5-0.5B-Instruct the tested native directions carried only a small
 part of the sycophancy signal. A3 and A5 found no significant paired flips.
 Stock slop was too rare to measure a reliable reduction. Heretic noslop

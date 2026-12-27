@@ -151,6 +151,14 @@ if sys.argv[1] == "suggest-paths":
                                 {"path": prefix + "assets", "kind": "directory"}], "truncated": True}))
     sys.exit(0)
 
+# A test can script more actions. The script exits when it answered.
+if (root / "campaign.py").exists():
+    import io
+    import runpy
+    body = sys.stdin.read()
+    runpy.run_path(str(root / "campaign.py"), init_globals={"root": root, "body": body})
+    sys.stdin = io.StringIO(body)
+
 action, host, job_id = sys.argv[1:]
 configured = None
 if action == "start-configured":

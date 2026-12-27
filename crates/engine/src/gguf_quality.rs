@@ -141,9 +141,7 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         let reference = if inputs[0].kind == "gguf" {
             inputs[0].path.clone()
         } else {
-            let estimate = ids[0]
-                .bytes
-                .checked_mul(4)
+            let estimate = brewery_worker::disk::export_bytes(ids[0].bytes)
                 .context("BF16 export estimate overflow")?;
             ensure!(
                 converter::disk_preflight(cwd, estimate)?["fits"] == true,

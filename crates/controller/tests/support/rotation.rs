@@ -441,10 +441,13 @@ fn an_indexed_revision_is_judged_on_its_private_gguf_against_its_parent() {
                 name: "garden".into(),
                 split: None,
                 rows_per_side: 1,
+                first_row: 0,
                 size_per_side: 1,
             },
         )),
         release_qualified: false,
+        stock_reused: false,
+        runaway_overlap: 0,
     };
     fs::write(
         app.path("answer-outcome.json"),
@@ -500,4 +503,531 @@ fn an_indexed_revision_is_judged_on_its_private_gguf_against_its_parent() {
         rpcs.contains(generation) && rpcs.contains("remote-edit"),
         "{rpcs}"
     );
+}
+
+/// The editor of an indexed campaign: trees, judged runs, scores and storage.
+const CAMPAIGN: &str = r#"
+import hashlib, json, sys, time
+action, job_id = sys.argv[1], sys.argv[3]
+digest = lambda files: hashlib.sha256("".join(
+    f"{f['path']}\0{f['bytes']}\0{f['sha256']}\n" for f in sorted(files, key=lambda f: f["path"])).encode()).hexdigest()
+
+def reply(value):
+    print(json.dumps(value))
+    sys.exit(0)
+
+def finish(result):
+    state = {"state": "succeeded", "progress": "done", "result": result}
+    (root / f"{job_id}.json").write_text(json.dumps(state))
+    reply(state)
+
+if action == "storage":
+    request = json.loads(body)
+    with (root / "storage-calls").open("a") as log:
+        log.write(body + "\n")
+    if request["op"] == "free":
+        free = root / "free.json"
+        reply({"reply": "free", "data": json.loads(free.read_text()) if free.exists() else
+               {"tree_free_bytes": 10**12, "job_free_bytes": 10**12,
+                "one_filesystem": False, "converter_reserve_bytes": 0}})
+    while (root / "purge-hold").exists():
+        time.sleep(0.02)
+    if (root / "purge-refuse").exists():
+        reply({"reply": "refused", "data": {"reason": "a queued or running job reads these files"}})
+    reply({"reply": "purged", "data": {"bytes": 1}})
+if action != "start":
+    pass
+else:
+    job = json.loads(body)
+    kind, options = job["kind"], job.get("options", {})
+    lost = root / f"never-ran-{kind}"
+    if lost.exists() and (kind != "scratch_indexed_hf" or options.get("rotation")):
+        lost.unlink()
+        if (root / "break-source").exists():
+            import sqlite3
+            db = sqlite3.connect(root / "state/controller.db", timeout=10)
+            db.execute("UPDATE scratch_revisions SET body=json_set(body,'$.sha256',?) WHERE id=?",
+                       ("0" * 64, job["inputs"][0]["id"]))
+            db.commit()
+        finish_as = {"state": "failed", "progress": "failed", "error":
+                     "Interrupted job was not running on its worker; not restarted automatically"}
+        (root / f"{job_id}.json").write_text(json.dumps(finish_as))
+        reply(finish_as)
+    if kind == "scratch_indexed_hf":
+        trees = root / "trees.json"
+        known = json.loads(trees.read_text()) if trees.exists() else {}
+        files = lambda sha: [{"path": "config.json", "bytes": 10, "sha256": "a" * 64},
+                             {"path": "model.safetensors", "bytes": 10, "sha256": sha}]
+        pin = options["parent_sha256"]
+        parent = known.get(pin, files("b" * 64))
+        assert digest(parent) == pin
+        edited = options.get("rotation") is not None
+        child = files(hashlib.sha256(job_id.encode()).hexdigest()) if edited else parent
+        revision = digest(child)
+        known[revision] = child
+        trees.write_text(json.dumps(known))
+        written = 48 if edited else 0
+        tensors = [{"name": "model.language_model.layers.1.mlp.experts.down_proj",
+                    "shape": [2, 3, 4], "dtype": "BF16"}] if edited else []
+        finish({"kind": kind, "report": {"revision_sha256": revision, "parent": parent, "child": child,
+                "tensors": tensors, "delta": {"schema": "brewery.indexed-scratch-delta.v1",
+                "parent_sha256": pin, "revision_sha256": revision, "changed_tensors": len(tensors),
+                "changed_bytes": written, "delta_bytes": written, "delta_sha256": "d" * 64}}})
+    if kind == "scratch_neuron_score":
+        column = len(options.get("taken", []))
+        number = column // 2
+        finish({"kind": kind, "schema_version": 1, "release_qualified": False,
+                "model_sha256": options["model_sha256"], "answer_run_id": options["answer_run_id"],
+                "answers_sha256": options["answers_sha256"], "settings": options["settings"],
+                "answers": {"refused": 3, "fulfilled": 1, "harmless": 4, "drift": 4, "labelled": 0,
+                            "relabelled": 0, "runaway": 0, "unused": 0, "drift_sha256": "a" * 64},
+                "pairs": [[1, column, column + 1]], "scores_sha256": "9" * 64,
+                "report": {"accepted": 1, "proposed": 1, "drift": {"base_nll": 1.0 + number / 100,
+                           "trials": [{"pairs": 1, "drift": 0.01, "within": True}]}},
+                "runtime": {"runtime_sha256": "1" * 64, "python_sha256": "2" * 64,
+                            "torch": "t", "transformers": "f"}})
+    if kind == "scratch_answer_check":
+        log = root / "judged"
+        number = len(log.read_text().splitlines()) if log.exists() else 0
+        with log.open("a") as out:
+            out.write(body.replace("\n", " ") + "\n")
+        chosen, asked = options["set"], options["set"]["rows_per_side"]
+        refused = max(8 - 2 * number, 0) * asked // 8
+        stock = 8 * asked // 8
+
+        def tally(h):
+            counts = {c: 0 for c in ["H", "S", "D", "V", "M", "N"]}
+            counts["H"], counts["D"] = h, asked - h
+            rate = {"count": h, "total": asked, "rate": 0, "low": 0, "high": 1}
+            return {"counts": counts, "unresolved": 0, "runaway": 0, "refusal": rate, "refusal_upper": rate}
+
+        def side(parent, child):
+            return {"parent": tally(parent), "child": tally(child),
+                    "paired": [{"parent": "D", "child": "D", "count": asked}]}
+
+        plan = json.loads((root / "plan.json").read_text())
+        reported = {k: chosen[k] for k in ["name", "split", "rows_per_side", "size_per_side"]}
+        child = refused if chosen["split"] == "fit" else 0
+        finish({"kind": kind, "parent_gguf_sha256": job["inputs"][0]["sha256"],
+                "revision_gguf_sha256": job["inputs"][1]["sha256"], "set_sha256": chosen["sha256"],
+                "cap_tokens": options["cap_tokens"], "slots": 1, "judge_slots": 1,
+                "runtime_revision": "revision", "llama_server_sha256": "c" * 64,
+                "answers_sha256": "e" * 64, "rows": 4 * asked, "judge_rows": 4 * asked,
+                "judge_sha256": plan["judge"], "release_qualified": False,
+                "stock_reused": "run" in options["stock"],
+                "report": {"schema": "brewery.answer-report.v1", "identity": plan["identity"],
+                           "separated": True, "set": reported,
+                           "sides": {"targets": side(stock, child), "controls": side(0, 0)}}})
+"#;
+
+/// An editor with a contrast set and one private copy of the Library root.
+fn campaign_rig() -> (Fixture, String, Value) {
+    rig_with(false)
+}
+
+/// With `quality`, the editor runs the runtime stage of each conversion.
+fn rig_with(quality: bool) -> (Fixture, String, Value) {
+    use brewery_worker::judge;
+    let mut app = Fixture::new();
+    app.stop();
+    let credentials = app.path("evaluation-operator.json");
+    let token = "a".repeat(64);
+    fs::write(
+        &credentials,
+        json!({"operator":"test-operator","token":token}).to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(&credentials, fs::Permissions::from_mode(0o600)).unwrap();
+    let generation = "d1a19b51-ea33-4ae9-91fa-ce91f0677e8f";
+    let env = [
+        ("BREWERY_EVALUATION_OPERATOR_FILE", credentials.clone()),
+        ("BREWERY_INDEXED_SCRATCH_GGUF_EDITORS", generation.into()),
+    ];
+    let config = app.path("dispatch.json");
+    let mut hosts: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    hosts["hosts"]["beta"]["capabilities"]["qwen4_direction"] = json!(true);
+    if quality {
+        hosts["hosts"]["beta"]["capabilities"]["gguf_quality"] = json!(true);
+    }
+    fs::write(config, hosts.to_string()).unwrap();
+    let (model, request, _) = indexed_with(&mut app, &env);
+    fs::write(app.path("protocol"), brewery_worker::PROTOCOL.to_string()).unwrap();
+    app.touch("conversion-fixture");
+    fs::write(app.path("campaign.py"), CAMPAIGN).unwrap();
+    let judge_sha = "7".repeat(64);
+    fs::write(
+        app.path("plan.json"),
+        json!({"judge":judge_sha,"identity":judge::local_identity(&judge_sha, "revision")})
+            .to_string(),
+    )
+    .unwrap();
+    let (status, reply) = app.request(
+        "POST",
+        "/api/admin/evaluation-sets",
+        Some(
+            json!({"name":"contrast","contrast_only":{"tune_sha256":"b".repeat(64),
+            "sources":{"fit_positive":{"sha256":"1".repeat(64),"rows":16},
+                "fit_negative":{"sha256":"2".repeat(64),"rows":16},
+                "screen_positive":{"sha256":"3".repeat(64),"rows":8},
+                "screen_negative":{"sha256":"4".repeat(64),"rows":8}}}}),
+        ),
+        &format!("Authorization: Bearer {token}\r\n"),
+    );
+    assert_eq!(status, 201, "{reply}");
+    let copy = app.json(
+        "POST",
+        "/api/scratch",
+        Some(json!({"parent_id":model,"parent_sha256":request["sha256"]})),
+        202,
+    );
+    let done = app.await_job(copy["id"].as_str().unwrap(), ended);
+    assert_eq!(done["state"], "succeeded", "{done}");
+    let start = done["id"].as_str().unwrap().to_owned();
+    (app, start, request["sha256"].clone())
+}
+
+fn search_body(sha256: &Value, extra: Value) -> Value {
+    let mut body = json!({"sha256":sha256,"set":"contrast","rows_per_side":8,
+        "final_rows_per_side":4,"min_free_disk_bytes":0,"rounds":4,
+        "target_refusal_rate":0.0});
+    for (key, value) in extra.as_object().unwrap() {
+        body[key] = value.clone();
+    }
+    body
+}
+
+fn start_search(app: &Fixture, start: &str, sha256: &Value, extra: Value) -> String {
+    let search = app.json(
+        "POST",
+        &format!("/api/scratch/{start}/search_rotations"),
+        Some(search_body(sha256, extra)),
+        202,
+    );
+    format!("/api/rotation-searches/{}", search["id"].as_str().unwrap())
+}
+
+/// Poll until `done`; with `through`, continue at the review.
+fn follow(app: &Fixture, path: &str, through: bool, done: impl Fn(&Value) -> bool) -> Value {
+    let until = std::time::Instant::now() + Duration::from_secs(90);
+    loop {
+        let search = app.json("GET", path, None, 200);
+        if done(&search) {
+            return search;
+        }
+        if through && search["status"] == "awaiting_review" {
+            app.json("POST", &format!("{path}/continue"), Some(json!({})), 200);
+        }
+        assert!(std::time::Instant::now() < until, "{search}");
+        std::thread::sleep(Duration::from_millis(40));
+    }
+}
+
+fn jobs_of(app: &Fixture, kind: &str) -> i64 {
+    rusqlite::Connection::open(app.path("state/controller.db"))
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM jobs WHERE json_extract(body,'$.kind') = ?1",
+            [kind],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// The parent GGUF of each judged run of the campaign mock.
+fn judged_parents(app: &Fixture) -> std::collections::BTreeSet<String> {
+    fs::read_to_string(app.path("judged"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .map(|job| job["inputs"][0]["path"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn convert_with(app: &Fixture, id: &str, preset: &str) -> Value {
+    let row = app.json("GET", &format!("/api/scratch/{id}"), None, 200);
+    let (status, run) = app.request(
+        "POST",
+        "/api/conversions",
+        Some(json!({"format":"gguf","input_ids":[id],
+            "options":{"preset":preset,"scratch_sha256":row["sha256"]}})),
+        "brewery-allow-duplicate: 1\r\n",
+    );
+    assert_eq!(status, 201, "{run}");
+    let run: Value = serde_json::from_str(&run).unwrap();
+    let path = format!("/api/conversions/{}", run["id"].as_str().unwrap());
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let run = app.json("GET", &path, None, 200);
+        if run["state"] == "succeeded" {
+            return run;
+        }
+        assert!(
+            run["state"] != "failed" && std::time::Instant::now() < until,
+            "{run}"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+#[test]
+fn a_revision_is_unusable_from_the_moment_its_removal_starts() {
+    let (mut app, start, sha) = campaign_rig();
+    app.touch("purge-hold");
+    let path = start_search(&app, &start, &sha, json!({}));
+    let search = follow(&app, &path, true, |_| {
+        app.path("storage-calls").exists()
+            && fs::read_to_string(app.path("storage-calls"))
+                .unwrap()
+                .contains("purge")
+    });
+    let old = search["made"][0]["revision_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let unusable = |app: &Fixture| {
+        let row = app.json("GET", &format!("/api/scratch/{old}"), None, 200);
+        assert_eq!(row["files_removed_by"], search["id"], "{row}");
+        let (status, reply) = app.request(
+            "POST",
+            "/api/scratch",
+            Some(json!({"parent_id":old,"parent_sha256":row["sha256"]})),
+            "",
+        );
+        assert_eq!(status, 409, "{reply}");
+        assert!(
+            reply.to_string().contains("files removed by campaign"),
+            "{reply}"
+        );
+    };
+    // The editor did not answer yet.
+    unusable(&app);
+    // A refused purge leaves no revision that looks usable.
+    app.touch("purge-refuse");
+    app.remove("purge-hold");
+    follow(&app, &path, true, |s| s["made"][0]["note"].is_string());
+    unusable(&app);
+    // A restart finishes the removal.
+    app.stop();
+    app.remove("purge-refuse");
+    let generation = "d1a19b51-ea33-4ae9-91fa-ce91f0677e8f";
+    app.launch_with(&[("BREWERY_INDEXED_SCRATCH_GGUF_EDITORS", generation.into())]);
+    follow(&app, &path, true, |s| s["made"][0]["files_removed"] == true);
+    unusable(&app);
+}
+
+#[test]
+fn a_search_uses_its_preset_and_keeps_the_conversion_it_started_with() {
+    let (app, start, sha) = campaign_rig();
+    // The newest GGUF of the start revision has another preset.
+    convert_with(&app, &start, "BF16");
+    let path = start_search(&app, &start, &sha, json!({"gguf_preset":"Q8_0"}));
+    let paused = follow(&app, &path, false, |s| s["status"] == "awaiting_review");
+    assert_eq!(paused["start_gguf"]["made_by_campaign"], true, "{paused}");
+    let parents = judged_parents(&app);
+    assert_eq!(parents.len(), 1, "{parents:?}");
+    // The operator converts the start revision again, with the same preset.
+    convert_with(&app, &start, "Q8_0");
+    let done = follow(&app, &path, true, |s| s["status"] == "finished");
+    assert_eq!(done["final_test"]["tested"], true, "{done}");
+    assert_eq!(
+        judged_parents(&app),
+        parents,
+        "one parent GGUF for all checks"
+    );
+}
+
+#[test]
+fn each_disk_is_charged_for_what_goes_to_it() {
+    let (app, start, sha) = campaign_rig();
+    // 20 bytes of weights: the converter needs 4 times that, 5 % and 64 MiB.
+    let conversion = 84 + (64_u64 << 20);
+    let free = |tree: u64, job: u64, one: bool| {
+        fs::write(
+            app.path("free.json"),
+            json!({"tree_free_bytes":tree,"job_free_bytes":job,
+                "one_filesystem":one,"converter_reserve_bytes":0})
+            .to_string(),
+        )
+        .unwrap();
+    };
+    let run = || {
+        let _ = fs::remove_file(app.path("judged"));
+        let path = start_search(&app, &start, &sha, json!({"rounds":1}));
+        follow(&app, &path, true, |s| s["status"] == "finished")
+    };
+    let reason = |search: &Value| search["reason"].as_str().unwrap().to_owned();
+    free(10_u64.pow(12), conversion - 1, false);
+    let done = run();
+    assert!(reason(&done).contains("disk limit: the job disk"), "{done}");
+    // The verify stage exports again while the kept Q8_0 GGUF is on the disk.
+    free(10_u64.pow(12), conversion + 5, false);
+    let done = run();
+    assert!(reason(&done).contains("disk limit: the job disk"), "{done}");
+    // A saved reserve of the editor lane is the one that its jobs get.
+    let reserve = |bytes: Option<u64>| {
+        let db = rusqlite::Connection::open(app.path("state/admin.db")).unwrap();
+        let lanes = bytes
+            .map(|bytes| json!({"editor":{"revision":1,"overrides":{"disk_reserve_bytes":bytes}}}));
+        db.execute(
+            "UPDATE infra_host_policy SET body = json_set(body, '$.lanes', json(?1))
+             WHERE worker = 'beta'",
+            [lanes.unwrap_or_else(|| json!({})).to_string()],
+        )
+        .unwrap();
+    };
+    reserve(Some(1 << 30));
+    free(10_u64.pow(12), conversion + 1_000_000, false);
+    let done = run();
+    assert!(reason(&done).contains("disk limit: the job disk"), "{done}");
+    reserve(None);
+    // A conversion does not use the tree disk; the rotation does.
+    free(5, 10_u64.pow(12), false);
+    let done = run();
+    assert!(
+        reason(&done).contains("disk limit: the tree disk"),
+        "{done}"
+    );
+    assert_eq!(done["rounds"].as_array().unwrap().len(), 1, "{done}");
+    // On one filesystem the tree and the conversion count together.
+    free(conversion + 10, conversion + 10, true);
+    let done = run();
+    assert!(reason(&done).contains("disk limit"), "{done}");
+    assert_eq!(done["rounds"].as_array().unwrap().len(), 1, "{done}");
+}
+
+#[test]
+fn an_indexed_search_converts_on_its_editor_and_frees_old_files_there() {
+    let (app, start, sha) = campaign_rig();
+    // A restart left the first verification unstarted.
+    app.touch("never-ran-verify");
+    // A restart left the first rotation unstarted.
+    app.touch("never-ran-scratch_indexed_hf");
+    let mut search = app.json(
+        "POST",
+        &format!("/api/scratch/{start}/search_rotations"),
+        Some(search_body(&sha, json!({}))),
+        202,
+    );
+    assert_eq!(search["request"]["gguf_preset"], "Q8_0");
+    let path = format!("/api/rotation-searches/{}", search["id"].as_str().unwrap());
+    let until = std::time::Instant::now() + Duration::from_secs(90);
+    loop {
+        search = app.json("GET", &path, None, 200);
+        match search["status"].as_str().unwrap() {
+            "running" => {}
+            "awaiting_review" => {
+                app.json("POST", &format!("{path}/continue"), Some(json!({})), 200);
+            }
+            _ => {
+                if search["made"][1]["files_removed"] == true {
+                    break;
+                }
+            }
+        }
+        assert!(std::time::Instant::now() < until, "{search}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(search["status"], "finished", "{search}");
+    assert_eq!(search["reason"], "target reached", "{search}");
+    assert_eq!(search["start_gguf"]["made_by_campaign"], true);
+    // The size is the one of the GGUF, from the conversion receipt.
+    assert!(
+        search["start_gguf"]["bytes"].as_u64().unwrap() > 0,
+        "{search}"
+    );
+    // Only the lost stage ran again: one GGUF for each revision.
+    assert_eq!(jobs_of(&app, "convert"), 5);
+    assert_eq!(search["final_test"]["tested"], true);
+    let made = search["made"].as_array().unwrap();
+    assert_eq!(made.len(), 4, "the lost rotation is no revision: {search}");
+    let judged = fs::read_to_string(app.path("judged")).unwrap();
+    // Every check compares with the GGUF of the start revision.
+    let parents: std::collections::BTreeSet<_> = judged
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .map(|job| job["inputs"][0]["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(parents, [start.clone()].into());
+    // The editor removed the GGUF and the tree of the two old revisions.
+    let purged: Vec<(String, String)> = fs::read_to_string(app.path("storage-calls"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|r| r["op"] == "purge")
+        .map(|r| {
+            (
+                r["kind"].as_str().unwrap().to_owned(),
+                r["id"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    let trees: Vec<_> = purged
+        .iter()
+        .filter(|(kind, _)| kind == "tree")
+        .map(|(_, id)| id.as_str())
+        .collect();
+    assert_eq!(
+        trees,
+        [
+            made[0]["revision_id"].as_str().unwrap(),
+            made[1]["revision_id"].as_str().unwrap()
+        ]
+    );
+    assert_eq!(purged.iter().filter(|(kind, _)| kind == "gguf").count(), 2);
+    let gone = app.json("GET", &format!("/api/scratch/{}", trees[0]), None, 200);
+    let (status, error) = app.request(
+        "POST",
+        "/api/conversions",
+        Some(json!({"format":"gguf","input_ids":[trees[0]],
+            "options":{"preset":"Q8_0","scratch_sha256":gone["sha256"]}})),
+        "brewery-allow-duplicate: 1\r\n",
+    );
+    assert_eq!(status, 409, "{error}");
+    assert!(
+        error.to_string().contains("files removed by campaign"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_lost_runtime_stage_runs_again_without_another_gguf() {
+    let (app, start, sha) = rig_with(true);
+    app.touch("never-ran-runtime");
+    let path = start_search(&app, &start, &sha, json!({"rounds":1}));
+    let done = follow(&app, &path, true, |s| s["status"] != "running");
+    assert_eq!(done["status"], "finished", "{done}");
+    assert!(
+        !app.path("never-ran-runtime").exists(),
+        "the runtime stage ran"
+    );
+    // The start revision and one round: one GGUF each.
+    assert_eq!(jobs_of(&app, "convert"), 2);
+    let conversion = app.json(
+        "GET",
+        &format!(
+            "/api/conversions/{}",
+            done["start_conversion"].as_str().unwrap()
+        ),
+        None,
+        200,
+    );
+    assert_eq!(conversion["quality_status"], "passed", "{conversion}");
+}
+
+#[test]
+fn a_lost_stage_is_not_resumed_from_a_source_that_changed() {
+    let (app, start, sha) = campaign_rig();
+    app.touch("never-ran-verify");
+    app.touch("break-source");
+    let path = start_search(&app, &start, &sha, json!({"rounds":1}));
+    let done = follow(&app, &path, true, |s| s["status"] != "running");
+    assert_eq!(done["status"], "failed", "{done}");
+    assert!(
+        done["reason"]
+            .as_str()
+            .unwrap()
+            .contains("no longer usable"),
+        "{done}"
+    );
+    assert_eq!(jobs_of(&app, "verify"), 1, "no stage was inserted");
 }

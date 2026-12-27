@@ -55,6 +55,11 @@ impl Test {
         } else {
             command.env_remove("BREWERY_ADMIN_RUNTIME_HELPER");
         }
+        if root.join("release-activation").exists() {
+            command.env("BREWERY_RELEASE_ACTIVATION", "1");
+        } else {
+            command.env_remove("BREWERY_RELEASE_ACTIVATION");
+        }
         command
             .env_remove("BREWERY_ADMIN_KEY_FILE")
             .env_remove("BREWERY_ADMIN_CATALOG")

@@ -47,6 +47,7 @@ fn parent(store: &Store, id: &str, pin: &str) -> Result<Parent> {
     }
     let (root_id, root_sha, producer) =
         if let Some(row) = store.scratch(id).map_err(ApiError::storage)? {
+            files_present(&row)?;
             if row.state != RevisionState::Scratch || row.sha256 != pin {
                 return Err(conflict(
                     "use the pinned hash of a private indexed HF scratch parent",
@@ -393,6 +394,7 @@ pub(crate) fn finish(
         },
         delta: report.delta,
         files_discarded_at_ms: None,
+        files_removed_by: None,
         check_bundle: None,
         gguf: None,
     };

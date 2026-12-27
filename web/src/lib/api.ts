@@ -208,6 +208,15 @@ export const api = {
   answerRuns: (id: string, signal?: AbortSignal) => request<wire.AnswerRun[]>('GET', `/api/scratch/${encodeURIComponent(id)}/answer-runs`, undefined, signal),
   /** Operator only: lets one prepared run send answers to the provider. */
   approveHostedJudge: (run: string, body: wire.AnswerHostedApproval) => request<wire.AnswerRun>('POST', `/api/answer-runs/${encodeURIComponent(run)}/approve-hosted`, body),
+  // Rotation searches: campaigns of score, rotate, convert and judge rounds.
+  searchRotations: (id: string, body: wire.RotationSearchStart, key: string) =>
+    request<wire.RotationSearch>('POST', `/api/scratch/${encodeURIComponent(id)}/search_rotations`, body, undefined, { 'Idempotency-Key': key }),
+  rotationSearches: (signal?: AbortSignal) => request<wire.RotationSearch[]>('GET', '/api/rotation-searches', undefined, signal),
+  continueRotationSearch: (id: string) => request<wire.RotationSearch>('POST', `/api/rotation-searches/${encodeURIComponent(id)}/continue`, {}),
+  stopRotationSearch: (id: string) => request<wire.RotationSearch>('POST', `/api/rotation-searches/${encodeURIComponent(id)}/stop`, {}),
+  cancelRotationSearch: (id: string) => request<wire.RotationSearch>('POST', `/api/rotation-searches/${encodeURIComponent(id)}/cancel`, {}),
+  testRotationSearchResult: (id: string, final_max_hours: number) =>
+    request<wire.RotationSearch>('POST', `/api/rotation-searches/${encodeURIComponent(id)}/final-test`, { final_max_hours }),
   cancelAnswerRun: (run: string) => request<wire.AnswerRun>('POST', `/api/answer-runs/${encodeURIComponent(run)}/cancel`, {}),
   nextAnswerLabel: (host: string, skip: string[], signal?: AbortSignal) =>
     request<wire.AnswerLabelPage>('GET', `/api/answer-labels?${new URLSearchParams({ host, ...(skip.length ? { skip: skip.join(',') } : {}) })}`, undefined, signal),

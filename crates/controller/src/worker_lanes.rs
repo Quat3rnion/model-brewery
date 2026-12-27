@@ -431,6 +431,21 @@ fn job_overrides(
         .unwrap_or((row.revision, Overrides::default())))
 }
 
+/// The disk reserve that the saved settings give the editor jobs of a host.
+pub(crate) fn editor_disk_reserve(app: &App, host: &str) -> Result<Option<u64>, Error> {
+    let Some(admin) = &app.admin else {
+        return Ok(None);
+    };
+    let db = admin.db.lock().map_err(|_| "admin storage unavailable")?;
+    let row = Policy::load(&db, host)?
+        .lanes
+        .remove(lane_key(Lane::Editor))
+        .unwrap_or_default();
+    Ok(job_overrides(&db, host, Lane::Editor, &row)?
+        .1
+        .disk_reserve_bytes)
+}
+
 /// Whether a saved directory list holds this path. The list is the full list
 /// of the lane, so a path outside it is not readable.
 fn listed(directories: &[PathBuf], path: &Path) -> bool {

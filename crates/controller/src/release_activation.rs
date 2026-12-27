@@ -70,6 +70,21 @@ impl Activation {
         })
     }
 
+    /// Admit one step of a controller task, like a mutation. None while an
+    /// activation takes no new work.
+    pub(crate) async fn step_lease(
+        &self,
+    ) -> Result<Option<tokio::sync::OwnedRwLockReadGuard<()>>, ApiError> {
+        if self.path.is_none() {
+            return Ok(Some(self.mutations.clone().read_owned().await));
+        }
+        let lease = self.mutations.clone().read_owned().await;
+        let draining = self
+            .receipt()?
+            .is_some_and(|receipt| receipt.state.guards_writes());
+        Ok((!draining).then_some(lease))
+    }
+
     fn receipt(&self) -> Result<Option<Receipt>, ApiError> {
         let Some(path) = &self.path else {
             return Ok(None);

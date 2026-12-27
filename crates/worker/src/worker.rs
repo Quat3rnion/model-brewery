@@ -244,6 +244,47 @@ fn standalone_gguf(job: &Job) -> bool {
             .is_some_and(|input| input.kind == "safetensors")
 }
 
+/// Remove one file or directory below `root`, when each part below the root is
+/// ours and no link. Return its bytes; 0 when it is already gone.
+fn remove_owned(root: &Path, path: &Path) -> Result<u64> {
+    let owner = unsafe { libc::geteuid() };
+    let mut part = root.to_path_buf();
+    for name in path.strip_prefix(root)?.components() {
+        part.push(name);
+        let meta = match fs::symlink_metadata(&part) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error.into()),
+        };
+        ensure!(
+            !meta.file_type().is_symlink() && meta.uid() == owner,
+            "a link or a file of another owner is in the path"
+        );
+    }
+    let bytes = private_bytes(path, owner)?;
+    if fs::symlink_metadata(path)?.is_dir() {
+        fs::remove_dir_all(path)?;
+    } else {
+        fs::remove_file(path)?;
+    }
+    Ok(bytes)
+}
+
+/// The bytes of a tree that holds only our own files and directories.
+fn private_bytes(path: &Path, owner: u32) -> Result<u64> {
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(
+        !meta.file_type().is_symlink() && meta.uid() == owner,
+        "a link or a file of another owner is in the files"
+    );
+    if !meta.is_dir() {
+        return Ok(meta.len());
+    }
+    fs::read_dir(path)?.try_fold(0, |sum, entry| {
+        Ok(sum + private_bytes(&entry?.path(), owner)?)
+    })
+}
+
 fn indexed_gguf_source(input: &Input) -> bool {
     input
         .extra
@@ -1163,6 +1204,83 @@ impl Worker {
             let (path, _) = self.source(&input.path)?;
             Ok((path, None))
         }
+    }
+
+    fn storage(&self, request: storage::Request) -> Result<storage::Reply> {
+        Ok(match request {
+            storage::Request::Free => {
+                let trees = self.cfg.indexed_scratch_root.as_ref().unwrap_or(&self.jobs);
+                let device = |path: &Path| -> Result<u64> { Ok(fs::metadata(path)?.dev()) };
+                let reserve = self
+                    .cfg
+                    .engine_env
+                    .get(brewery_worker::disk::CONVERTER_RESERVE)
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                storage::Reply::Free {
+                    tree_free_bytes: crate::available(trees)?,
+                    job_free_bytes: crate::available(&self.jobs)?,
+                    one_filesystem: device(trees)? == device(&self.jobs)?,
+                    // A job gets the disk floor of the worker as its reserve.
+                    converter_reserve_bytes: self.disk_floor(None).max(reserve),
+                }
+            }
+            storage::Request::Purge { id, kind } => match self.purge(&id, kind) {
+                Ok(bytes) => storage::Reply::Purged { bytes },
+                Err(error) => storage::Reply::Refused {
+                    reason: format!("{error:#}"),
+                },
+            },
+        })
+    }
+
+    /// Remove the output of one finished job of this editor. Return its bytes.
+    fn purge(&self, id: &str, kind: storage::Kind) -> Result<u64> {
+        use weight_source::scratch::indexed;
+        let _state = self.state_lock()?;
+        let record = self.require(id)?;
+        ensure!(
+            record.reply.state == "succeeded" && !record.cancel && record.action == "start",
+            "the job did not finish"
+        );
+        let job = record.job.context("the job record has no job")?;
+        let first = job.inputs.first().context("the job has no input")?;
+        ensure!(
+            self.cfg.weight_editor_host.as_ref() == Some(&first.host),
+            "the job is not one of this editor"
+        );
+        let (root, paths) = match kind {
+            storage::Kind::Tree => {
+                ensure!(job.kind == indexed::JOB, "the job made no private tree");
+                let work = self.indexed_work(id)?;
+                let root = self.cfg.indexed_scratch_root.as_ref().unwrap_or(&self.jobs);
+                // The delta holds the original bytes of each changed tensor.
+                let paths = vec![work.join(indexed::PRIVATE), work.join(indexed::DELTA)];
+                (root.clone(), paths)
+            }
+            storage::Kind::Gguf => {
+                ensure!(
+                    job.kind == "convert" && indexed_gguf_source(first),
+                    "the job made no private GGUF"
+                );
+                let path = self.directory(id)?.join("work/converted.gguf");
+                (self.jobs.clone(), vec![path])
+            }
+        };
+        for other in self.active_records()? {
+            let reads = other.job.is_some_and(|job| {
+                // An edit, copy or revert names its private parent here.
+                job.options.get("producer") == Some(&json!(id))
+                    || job.inputs.iter().any(|input| {
+                        paths.iter().any(|path| input.path.starts_with(path))
+                            || input.extra.get("id") == Some(&json!(id))
+                    })
+            });
+            ensure!(!reads, "a queued or running job reads these files");
+        }
+        paths
+            .iter()
+            .try_fold(0, |sum, path| Ok(sum + remove_owned(&root, path)?))
     }
 
     fn indexed_work(&self, id: &str) -> Result<PathBuf> {
@@ -3751,6 +3869,7 @@ impl Worker {
             Rpc::Answers { request } => {
                 return Ok(to_value(answer_cache::handle(&self.cfg.root, request)?)?);
             }
+            Rpc::Storage { request } => return Ok(to_value(self.storage(request)?)?),
             Rpc::Describe { input } => {
                 ensure!(
                     input.kind != strata::KIND,
@@ -4130,6 +4249,7 @@ impl Worker {
             | Rpc::SuggestPaths(_)
             | Rpc::TraceRead { .. }
             | Rpc::Answers { .. }
+            | Rpc::Storage { .. }
             | Rpc::Stat(_)
             | Rpc::GgufEligibility(_)
             | Rpc::DirectionModel(_)

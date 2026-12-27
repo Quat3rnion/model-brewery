@@ -55,6 +55,13 @@
 | `judgeScratchAnswers` | `judge_answers` |
 | `scoreScratchNeurons` | `score_neurons` |
 | `listAnswerRuns` | `get_answer_runs` |
+| `searchScratchRotations` | `search_rotations` |
+| `listRotationSearches` | `list_rotation_searches` |
+| `getRotationSearch` | `get_rotation_search` |
+| `continueRotationSearch` | `continue_rotation_search` |
+| `stopRotationSearch` | `stop_rotation_search` |
+| `cancelRotationSearch` | `cancel_rotation_search` |
+| `testRotationSearchResult` | `test_rotation_search_result` |
 | `approveHostedJudge` | Excluded: Only the operator approves that data leaves the machine. |
 | `cancelAnswerRun` | Excluded: Cancel the generation job with `cancel_job`; the web app cancels a hosted run. |
 | `nextAnswerLabel` | Excluded: Returns private answer text for blind hand labels. |

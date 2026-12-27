@@ -288,6 +288,7 @@ pub(crate) fn finish(
         provenance,
         delta: output.delta,
         files_discarded_at_ms: None,
+        files_removed_by: None,
         check_bundle: None,
         gguf: None,
     };

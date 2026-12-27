@@ -72,6 +72,27 @@ pub(crate) struct Run {
     /// The remote editor that holds an indexed run; absent for the local one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) editor: Option<uuid::Uuid>,
+    /// The rotation search that started this run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) campaign: Option<String>,
+    /// Campaign runs: whether the stock answers came from an earlier run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) stock_reused: Option<bool>,
+    /// Campaign runs: candidate rows that are runaway and S, V, M or N.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) runaway_overlap: Option<u32>,
+}
+
+/// What a rotation search adds to a check: the stock model on the parent side.
+pub(super) struct Campaigned {
+    pub(super) campaign: String,
+    /// The revision that is the stock model of the campaign.
+    pub(super) start_id: String,
+    pub(super) first_row: usize,
+    pub(super) stock: judge::Stock,
+    /// Indexed only: the conversions whose GGUF the check reads, the start
+    /// revision first.
+    pub(super) conversions: Option<(String, String)>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -144,6 +165,7 @@ fn options(run: &Run) -> Value {
         slots: run.slots,
         judge: run.judge,
         judge_slots: run.judge_slots,
+        stock: None,
     })
 }
 
@@ -159,15 +181,17 @@ struct Target {
 
 /// The newest private GGUF that the editor converted from exactly this
 /// indexed revision and verified, with its preset.
-fn indexed_gguf(
+pub(super) fn indexed_gguf(
     store: &Store,
     revision: &Revision,
     editor: uuid::Uuid,
     preset: Option<&str>,
-) -> Result<Option<(Gguf, String)>> {
+    only: Option<&str>,
+) -> Result<Option<(Gguf, String, String)>> {
     let (source, _) = indexed::gguf_source(store, &revision.id, &revision.sha256)?;
     for conversion in store.conversions().map_err(ApiError::storage)?.iter().rev() {
-        if conversion.indexed_editor != Some(editor)
+        if only.is_some_and(|id| conversion.id != id)
+            || conversion.indexed_editor != Some(editor)
             || conversion.input_ids.first() != Some(&revision.id)
         {
             continue;
@@ -217,7 +241,12 @@ fn indexed_gguf(
         model.kind = "gguf".into();
         model.path = path.into();
         model.sha256 = Some(sha.into());
-        return Ok(Some(((model, sha.into()), used.into())));
+        model.bytes = artifact["bytes"].as_u64();
+        return Ok(Some((
+            (model, sha.into()),
+            used.into(),
+            conversion.id.clone(),
+        )));
     }
     Ok(None)
 }
@@ -245,7 +274,7 @@ fn indexed_target(app: &App, store: &Store, row: &Revision) -> Result<Target> {
             "enable the remote editor of this revision with indexed scratch GGUF (BREWERY_INDEXED_SCRATCH_GGUF_EDITORS)",
         ));
     }
-    let (child, preset) = indexed_gguf(store, row, editor, None)?.ok_or_else(|| {
+    let (child, preset, _) = indexed_gguf(store, row, editor, None, None)?.ok_or_else(|| {
         conflict(&format!(
             "convert this revision to private GGUF first: create_conversion with format gguf, input_ids [{}] and options.scratch_sha256 {}",
             row.id, row.sha256
@@ -269,7 +298,7 @@ fn indexed_target(app: &App, store: &Store, row: &Revision) -> Result<Target> {
                 || other.provenance.method == "copy" && other.provenance.parent_id == p.parent_id)
     });
     for other in same {
-        if let Some((parent, _)) = indexed_gguf(store, other, editor, Some(&preset))? {
+        if let Some((parent, ..)) = indexed_gguf(store, other, editor, Some(&preset), None)? {
             return Ok(Target {
                 parent,
                 child,
@@ -280,6 +309,51 @@ fn indexed_target(app: &App, store: &Store, row: &Revision) -> Result<Target> {
     Err(conflict(&format!(
         "convert the parent to private GGUF first, with preset {preset}: run create_conversion on the parent revision, or for a Library parent make a copy with create_scratch and convert the copy"
     )))
+}
+
+/// The two GGUF files of a campaign check: the start revision, then the
+/// candidate, each from the conversion that the campaign pinned.
+fn campaign_target(
+    app: &App,
+    store: &Store,
+    row: &Revision,
+    campaign: &Campaigned,
+) -> Result<Target> {
+    let start = visible(store, &campaign.start_id)?;
+    if !row.is_indexed_hf() {
+        return Ok(Target {
+            parent: jobs::trace_input(store, &start.id)?,
+            child: jobs::trace_input(store, &row.id)?,
+            editor: None,
+        });
+    }
+    let editor = row.provenance.indexed_hf.as_ref().and_then(|e| e.editor);
+    let ready = app
+        .effective_hosts()
+        .map_err(ApiError::storage)?
+        .iter()
+        .any(|host| {
+            host.id == row.provenance.worker
+                && host.remote_editor == editor
+                && !host.scheduling_paused
+        });
+    let editor = editor
+        .filter(|_| ready)
+        .ok_or_else(|| conflict("enable the remote editor of this revision"))?;
+    let (parent_conversion, child_conversion) = campaign
+        .conversions
+        .as_ref()
+        .ok_or_else(|| conflict("the search has no conversion for this check"))?;
+    let gguf = |row: &Revision, conversion: &str| {
+        indexed_gguf(store, row, editor, None, Some(conversion))?
+            .map(|found| found.0)
+            .ok_or_else(|| conflict("a private GGUF conversion of the search is gone"))
+    };
+    Ok(Target {
+        parent: gguf(&start, parent_conversion)?,
+        child: gguf(row, child_conversion)?,
+        editor: Some(editor),
+    })
 }
 
 /// The prompts of a request. A marker set gives its tune partition, never
@@ -322,6 +396,7 @@ fn chosen_set(store: &Store, request: &Submit) -> Result<judge::SetRef> {
         sha256,
         size_per_side,
         rows_per_side,
+        first_row: 0,
         split,
         pairs,
     })
@@ -334,12 +409,22 @@ pub(super) async fn submit(
     payload: Payload<Submit>,
 ) -> Result<Response> {
     let request = read(payload)?;
-    let (_, key) = read_submission(&headers, "judge-answers", Ok(Json((&id, &request))))?;
+    launch(&app, &id, request, None, &headers)
+}
+
+pub(super) fn launch(
+    app: &Arc<App>,
+    id: &str,
+    request: Submit,
+    campaign: Option<&Campaigned>,
+    headers: &HeaderMap,
+) -> Result<Response> {
+    let (_, key) = read_submission(headers, "judge-answers", Ok(Json((id, &request))))?;
     let store = app.store.lock().map_err(ApiError::storage)?;
     if let Some(response) = replay(&store, key.as_ref())? {
         return Ok(response);
     }
-    let row = visible(&store, &id)?;
+    let row = visible(&store, id)?;
     if row.is_hgn() || row.is_compiled_program() {
         return Err(conflict(
             "judged answer checks are not supported for native HGN or compiled programs",
@@ -351,7 +436,7 @@ pub(super) async fn submit(
         ));
     }
     if store
-        .scratch_has_jobs(&id, Some(judge::JOB))
+        .scratch_has_jobs(id, Some(judge::JOB))
         .map_err(ApiError::storage)?
     {
         return Err(conflict(
@@ -359,24 +444,28 @@ pub(super) async fn submit(
         ));
     }
     if !row.is_indexed_hf() {
-        admit(&app, &row.provenance.worker)?;
+        admit(app, &row.provenance.worker)?;
     }
-    let set = chosen_set(&store, &request)?;
+    let mut set = chosen_set(&store, &request)?;
+    set.first_row = campaign.map_or(0, |c| c.first_row);
     if request.judge == judge::JudgeKind::Hosted {
-        crate::agent::JudgeProvider::load(&app, &store)?;
+        crate::agent::JudgeProvider::load(app, &store)?;
     }
     let Target {
         parent,
         child,
         editor,
-    } = if row.is_indexed_hf() {
-        indexed_target(&app, &store, &row)?
-    } else {
-        let child = jobs::trace_input(&store, &row.id)?;
-        Target {
-            parent: parent_gguf(&store, &row, &child)?,
-            child,
-            editor: None,
+    } = match campaign {
+        // The parent side of a campaign is its start revision.
+        Some(campaign) => campaign_target(app, &store, &row, campaign)?,
+        None if row.is_indexed_hf() => indexed_target(app, &store, &row)?,
+        None => {
+            let child = jobs::trace_input(&store, &row.id)?;
+            Target {
+                parent: parent_gguf(&store, &row, &child)?,
+                child,
+                editor: None,
+            }
         }
     };
     let mut run = Run {
@@ -384,7 +473,11 @@ pub(super) async fn submit(
         scratch_id: row.id.clone(),
         host: row.provenance.worker.clone(),
         revision_sha256: row.sha256.clone(),
-        parent_sha256: row.provenance.parent_sha256.clone(),
+        // A campaign compares with its start revision, not with the parent.
+        parent_sha256: match campaign {
+            Some(campaign) => visible(&store, &campaign.start_id)?.sha256,
+            None => row.provenance.parent_sha256.clone(),
+        },
         set,
         cap_tokens: request.cap_tokens.unwrap_or(judge::DEFAULT_CAP),
         slots: request.slots.unwrap_or(1),
@@ -404,8 +497,14 @@ pub(super) async fn submit(
         answers_sha256: None,
         expires_at_ms: None,
         editor,
+        campaign: campaign.map(|c| c.campaign.clone()),
+        stock_reused: None,
+        runaway_overlap: None,
     };
-    let options = options(&run);
+    let mut options = options(&run);
+    if let Some(campaign) = campaign {
+        options["stock"] = json!(campaign.stock);
+    }
     judge::Options::parse(&options)
         .map_err(|_| {
             ApiError::bad(
@@ -420,7 +519,7 @@ pub(super) async fn submit(
     let (mut job, mut envelope) = jobs::private_job(judge::JOB, vec![parent.0, child.0], options);
     envelope.scratch_pins = pins;
     let job = match editor {
-        None => jobs::prepare_enqueue(&app, job, &envelope)?,
+        None => jobs::prepare_enqueue(app, job, &envelope)?,
         Some(editor) => {
             job.scratch_job = true;
             job.remote_editor = Some(editor);
@@ -484,6 +583,8 @@ pub(super) fn finish(
     run.slots = outcome.slots;
     run.judge_slots = outcome.judge_slots;
     run.judged_answers = Some(outcome.judge_rows);
+    run.stock_reused = run.campaign.as_ref().map(|_| outcome.stock_reused);
+    run.runaway_overlap = run.campaign.as_ref().map(|_| outcome.runaway_overlap);
     let mut safe = json!({"scratch_id":run.scratch_id, "answer_run_id":run.id});
     match run.judge {
         judge::JudgeKind::Local => {

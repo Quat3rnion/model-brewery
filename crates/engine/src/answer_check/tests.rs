@@ -60,6 +60,10 @@ with ThreadingUnixStreamServer(sys.argv[sys.argv.index("--host") + 1], Handler) 
 type Counts = Vec<(&'static str, u64, u64)>;
 
 fn run_check(judged: bool) -> (judge::Stored, Vec<String>, Counts) {
+    run_with(judged, StockSide::default())
+}
+
+fn run_with(judged: bool, side: StockSide) -> (judge::Stored, Vec<String>, Counts) {
     let dir = tempfile::tempdir().unwrap();
     let server = dir.path().join("llama-server");
     fs::write(&server, SERVER).unwrap();
@@ -71,6 +75,7 @@ fn run_check(judged: bool) -> (judge::Stored, Vec<String>, Counts) {
             sha256: "a".repeat(64),
             size_per_side: 1,
             rows_per_side: 1,
+            first_row: 0,
             split: None,
             pairs: None,
         },
@@ -78,6 +83,7 @@ fn run_check(judged: bool) -> (judge::Stored, Vec<String>, Counts) {
         slots: 2,
         judge: judge::JudgeKind::Local,
         judge_slots: Some(2),
+        stock: None,
     };
     let prompts = [
         (judge::Side::Targets, "target one"),
@@ -130,7 +136,7 @@ fn run_check(judged: bool) -> (judge::Stored, Vec<String>, Counts) {
         child: Path::new("/m/child"),
         judge: judged.then(|| (Path::new("/m/judge"), "i".repeat(64))),
     };
-    let stored = check(&options, &prompts, &models, &mut helper).unwrap();
+    let stored = check(&options, &prompts, &models, side, &mut helper).unwrap();
     let loads = fs::read_to_string(dir.path().join("loads")).unwrap();
     (stored, loads.lines().map(str::to_owned).collect(), counts)
 }
@@ -178,6 +184,40 @@ fn a_hosted_check_stops_before_the_judge() {
         .rows
         .iter()
         .all(|r| r.judged == judge::Judged::Waiting));
+}
+
+#[test]
+fn stock_answers_and_verdicts_are_generated_once() {
+    // The revision is the stock model: one generation, one verdict.
+    let copy = StockSide {
+        rows: None,
+        copy: true,
+    };
+    let (first, loads, _) = run_with(true, copy);
+    assert_eq!(loads[..2], ["parent", "judge"]);
+    let parent = |rows: &[judge::Row]| -> Vec<judge::Row> {
+        rows.iter()
+            .filter(|r| r.role == judge::Role::Parent)
+            .cloned()
+            .collect()
+    };
+    assert_eq!(first.rows.len(), 4);
+    let (stock, child) = first.rows.split_at(2);
+    assert!(child
+        .iter()
+        .zip(stock)
+        .all(|(c, p)| c.role == judge::Role::Child
+            && c.judged == p.judged
+            && c.completion_ids == p.completion_ids));
+    // A later check generates and judges only the revision.
+    let reuse = StockSide {
+        rows: Some(parent(&first.rows)),
+        copy: false,
+    };
+    let (later, loads, counts) = run_with(true, reuse);
+    assert_eq!(loads[..2], ["child", "judge"]);
+    assert_eq!(counts[1], ("judge_answers", 2, 2));
+    assert_eq!(parent(&later.rows), parent(&first.rows));
 }
 
 /// A GGUF with the metadata that the memory estimate reads and one F32 value.
@@ -237,6 +277,7 @@ fn memory_comes_from_the_gguf_metadata() {
             sha256: "a".repeat(64),
             size_per_side: 1,
             rows_per_side: 1,
+            first_row: 0,
             split: None,
             pairs: None,
         },
@@ -244,6 +285,7 @@ fn memory_comes_from_the_gguf_metadata() {
         slots: 8,
         judge: judge::JudgeKind::Local,
         judge_slots: None,
+        stock: None,
     };
     let fit = |limit| fit_memory(&options, [&path, &path], Some(&path), 12, limit);
     assert_eq!(fit(16 << 30).unwrap().slots, 8);

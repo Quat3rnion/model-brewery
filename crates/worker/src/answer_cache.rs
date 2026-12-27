@@ -367,6 +367,17 @@ pub fn score_input(
     Ok(counts)
 }
 
+/// Copy the run whose stock answers a campaign check can use again into its
+/// work directory. A run that left the cache gives no file.
+pub fn stock_input(worker_root: &Path, run: &str, work: &Path) -> Result<()> {
+    let cache = Cache::open(worker_root)?;
+    cache.prune(cache.policy()?)?;
+    if let Some(stored) = cache.load(run)? {
+        write_private(&work.join(judge::STOCK), &serde_json::to_vec(&stored)?)?;
+    }
+    Ok(())
+}
+
 /// Move the answers of a finished job into the cache and apply the policy.
 pub fn publish(worker_root: &Path, run: &str, stored: &Stored, policy: Policy) -> Result<()> {
     let cache = Cache::open(worker_root)?;
@@ -536,6 +547,7 @@ mod tests {
             identity: identity.map(str::to_owned),
             separated: true,
             rows,
+            pins: None,
         }
     }
 

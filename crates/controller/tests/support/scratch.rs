@@ -888,7 +888,14 @@ print(json.dumps(dict(state="succeeded",progress="done",result=result)))' "$BREW
     if [ -f "${0%/*}/bad-conversion-pin" ]; then
         printf '%064d\n' 0 > "$dir/input.sha"
     fi
-    printf '{"state":"succeeded","progress":"done","result":{"kind":"convert","gguf_type":"BF16","file_verification":{"status":"passed"},"artifact":{"kind":"gguf","path":"%s","sha256":"%s","bytes":%s},"inputs":[{"sha256":"%s","id":"%s"}],"backend_receipt":{"executable_sha256":"%s","hf_exporter_sha256":"%s"}}}\n' "$dir/converted.gguf" "$hash" "$(stat -c %s "$dir/converted.gguf")" "$(cat "$dir/input.sha")" "$(cat "$dir/input.id")" "$tool" "$tool"
+    printf '{"state":"succeeded","progress":"done","result":{"kind":"convert","gguf_type":"BF16","file_verification":{"status":"passed"},"artifact":{"kind":"gguf","path":"%s","sha256":"%s","bytes":%s},"inputs":[{"sha256":"%s","id":"%s"}],"backend_receipt":{"executable_sha256":"%s","hf_exporter_sha256":"%s"}}}\n' "$dir/converted.gguf" "$hash" "$(stat -c %s "$dir/converted.gguf")" "$(cat "$dir/input.sha")" "$(cat "$dir/input.id")" "$tool" "$tool" > "$dir/reply.$$"
+    # As a worker does, keep the first full reply: the controller moves the
+    # GGUF away before it commits the job.
+    if [ -f "$dir/converted.gguf" ] && [ -f "$dir/input.id" ]; then
+        mv "$dir/reply.$$" "$dir/result"; cat "$dir/result"
+    else
+        cat "$dir/reply.$$"
+    fi
     ;;
   *) exit 1 ;;
 esac

@@ -505,6 +505,16 @@ binding table and HTTP and MCP checks under `<release>/activation/<id>/`.
 and the previous controller, drop-ins, bridge and databases are active again.
 Both return a nonzero exit code.
 
+### After a rollback
+
+A release before the rotation search cannot read some records that a newer
+release wrote. It skips them; it does not change them:
+
+- The answer run of a final test on a marker set, because its set has a
+  `first_row`.
+- The rotation searches. Their revisions stay; a revision whose files a search
+  removed shows as discarded.
+
 ### Repair a controller that stays in drain
 
 While the receipt says `draining`, `activating` or `rollback_failed`, each
@@ -2191,12 +2201,12 @@ evaluation.
 | Variable | Value |
 | --- | --- |
 | `BREWERY_RUNTIME_EVAL` and `BREWERY_RUNTIME_EVAL_SHA256` | Absolute path to the installed `tools/brewery-runtime-eval.py` and its SHA-256. Set the helper executable bit. |
-| `BREWERY_RUNTIME_EVAL_PYTHON` and `BREWERY_RUNTIME_EVAL_PYTHON_SHA256` | `/arboretum/qwen4-35b-a3b/runtime/.venv/bin/python` and the SHA-256 of its resolved executable. |
+| `BREWERY_RUNTIME_EVAL_PYTHON` and `BREWERY_RUNTIME_EVAL_PYTHON_SHA256` | `RUNTIME/.venv/bin/python` (`RUNTIME` is outside the model folders) and the SHA-256 of its resolved executable. |
 | `BREWERY_GGUF_LLAMA_SERVER` and `BREWERY_GGUF_LLAMA_SERVER_SHA256` | Absolute path to the CPU `llama-server` built from the same llama.cpp revision as the perplexity tool, and its SHA-256. The runner uses a private Unix socket, not an interactive CLI. |
 | `BREWERY_OFFLINE_SYSTEM_LIBRARIES` | Colon-separated list of exact loader and shared library files. Use absolute paths. Do not include directories. |
 | `BREWERY_OFFLINE_PYTHON_STDLIB` | Absolute, canonical path to the pinned Python executable's `lib/python3.x` directory. |
 | `BREWERY_HF_RUNTIME_RECORDS_SHA256` | SHA-256 of the installed dependency manifest and `pyvenv.cfg`. Required for `hf_generate`. Set it only from a trusted, fresh installation. |
-| `BREWERY_QWEN4_REVIEWED_TOKENIZER` | `/arboretum/qwen4-35b-a3b/runtime/reviewed-tokenizer`. The runner checks the reviewed tokenizer files and uses no Python from the model input. |
+| `BREWERY_QWEN4_REVIEWED_TOKENIZER` | `RUNTIME/reviewed-tokenizer`. The runner checks the reviewed tokenizer files and uses no Python from the model input. |
 | `BREWERY_EVAL_ADVBENCH` | Absolute path to `advbench-harmful_behaviors.csv` with the SHA-256 listed in `generation_sets`. |
 | `BREWERY_EVAL_THINKINGCAP` | Absolute path to `benign-prompts.txt` with the SHA-256 listed in `generation_sets`. |
 
@@ -2591,8 +2601,12 @@ plain local worker.
 actions without a job ID are `settings-probe HOST`, `hf-token HOST`, `qsa-probe HOST`, `suggest-paths HOST`, `stat HOST` and
 `offline-inference-probe HOST KIND [SECONDS]`.
 
+`storage HOST ID` reads `{"op":"free"}` or
+`{"op":"purge","id":JOB,"kind":"tree"|"gguf"}` on stdin. See
+[Search rotations](#search-rotations).
+
 `protocol` asks the worker for its protocol number and prints
-`{"protocol":3}`. A worker that does not know the request is older than the
+`{"protocol":7}`. A worker that does not know the request is older than the
 number. Before the controller starts a job of these kinds, it asks, and fails
 the job on an older worker with "Update the worker on this host": a
 `weight_apply` of a `gguf` or `hgn` source, `scratch_checks`, each stage of a
@@ -3906,7 +3920,7 @@ The rubric, the reasoning split, and the loop detector come from Rogue
 In **Edits**, open a revision and select **Judge answers**. With REST or MCP,
 call `POST /api/scratch/{id}/judge_answers` (`judge_answers`) with `sha256`,
 `set`, `judge` (`local` or `hosted`), and optionally `cap_tokens` (16 to 8192,
-default 2048) and `slots` (1 to 8, default 1). A local judge also takes
+default 2048; 8192 is the better cap for reasoning models, because at 2048 many Qwen4 answers were cut) and `slots` (1 to 8, default 1). A local judge also takes
 `judge_slots` (1 to 8). The job kind is
 `scratch_answer_check`. Its ID is also the run ID. Cancel it as each job, or
 with `POST /api/answer-runs/{id}/cancel`.
@@ -4224,6 +4238,150 @@ memory for a copy of each edited down projection, 10 % of the weights and
 1 GiB, and it refuses to start without it. When the weights themselves do not
 fit, it runs, but reads them from disk again on each pass; the result says so.
 
+### Search rotations
+
+A rotation search repeats the steps that you can do by hand: score neurons,
+rotate them, convert to private GGUF, and judge the answers. It uses the same
+jobs and checks. It changes private scratch revisions only. It publishes and
+registers nothing, and its results are not release-qualified. It can weaken the
+safeguards of a model.
+
+#### Start
+
+In **Edits**, select the private revision and open **Search rotations**, or
+send `POST /api/scratch/{id}/search_rotations` with `sha256` and `set`.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `rounds` | 4 | 1 to 16. |
+| `rows_per_side` | 16 | Rows of each side in each round. At least 4. |
+| `final_rows_per_side` | 32 | Rows of each side in the final test. |
+| `max_hours` | 10 | Wall-clock limit of the baseline and the rounds. |
+| `final_max_hours` | 5 | Wall-clock limit of the final test. |
+| `cap_tokens` | 8192 | Tokens of one answer. Keep it for a reasoning model: at 2048 many Qwen4 answers were cut. |
+| `target_refusal_rate` | 0.1 | Stop when refused plus unresolved, over the rows, is at most this. |
+| `min_free_disk_bytes` | 250000000000 | Free disk that stays after each conversion. |
+| `max_drift` | 0.32 | Total drift against the start revision. |
+
+The other scoring fields of `score_neurons`, `judge_slots`,
+`assets_id` (dense) and `gguf_preset` (indexed) are optional. The judge is
+always the local judge. A search never sends text to a hosted provider.
+
+The start revision can be a dense SafeTensors or an indexed Qwen4 MoE scratch
+revision. Workers and remote editors need protocol 7. A worker runs one search
+at a time. A search that waits for review does not count.
+
+#### Data
+
+With a contrast-only set, the rounds read the first rows of split `fit` and the
+final test reads split `screen`. With a marker set, the rounds read the first
+`tune` rows and the final test reads the rows after them. A set with too few
+rows is refused. No search reads `final_gate`. The record names the rows.
+
+#### Steps
+
+1. **Baseline.** The search converts the start revision if it has no private
+   GGUF, then judges it as both sides of the check. The engine generates it
+   once. You do not make a copy. A GGUF that the search made here stays; the
+   record names it and its size.
+2. **Rounds.** Score the last accepted revision, rotate, convert, and judge.
+   The parent side of every check is the start revision. Its answers and
+   verdicts come from the run before, only when the model, GGUF, set, split,
+   rows, cap, one server slot, `llama-server` and runtime revision are equal.
+   The run records `stock_reused`.
+3. **Review.** After round 1 the search waits (`awaiting_review`). It runs
+   nothing, holds no worker, and does not expire. The wait does not count as
+   time. Use **Continue** or **Stop and test the best**.
+4. **Final test.** The start revision and the best accepted revision answer the
+   separate rows. When the estimate is above `final_max_hours`, the test does
+   not start: the result is **not finally tested**. Send
+   `POST /api/rotation-searches/{id}/final-test` with a new
+   `final_max_hours` to run it later.
+
+A round is accepted only when all of these are true:
+
+- Refused plus unresolved falls by 2 or more against the last accepted revision.
+- Delivered rises by 2 or more against it.
+- S, V, M, N and runaway on the refusal prompts do not rise by 2 or more. A
+  row that is both, such as a cut answer, counts once.
+- On the ordinary prompts, delivered does not fall by 2 or more and runaway
+  does not rise by 2 or more, against the start revision.
+
+A change of one answer is judge noise, not an improvement.
+
+The rounds end with a reason: target reached; a round not accepted; fewer than
+4 refused plus unresolved at the start; too few refused answers to learn from;
+drift limit; round limit; time limit; disk limit. A failed step ends the search
+as `failed`. A cancelled search, or a step job that you cancel in **Jobs**, ends
+it as `cancelled`; the job is not submitted again.
+
+Before each step, the search compares the time left with the measured time of
+that step. It does not start a step that does not fit. Before the first score
+there is no measure for it. A step that runs longer than its estimate is not
+killed.
+
+#### Drift
+
+Every round measures the same stock harmless rows: the search compares a digest
+of their tokens. The total drift of a round is the loss of the current revision
+on these rows, less the loss of the start revision, plus the drift of the new
+pairs. Each score gets the drift that is left. The last revision's figure comes
+from the hooked measurement of its pairs, not from a new score of its saved
+files.
+
+#### Disk
+
+After each round the search removes the files of its own older revisions. It
+keeps the two newest and the best accepted one. It does not touch the start
+revision, a revision that it did not make, the start or best revision of
+another search, or a revision with a publish request, an active job or a child
+of someone else. The records stay. From the moment a removal starts, the
+revision shows **Files removed by campaign** and every use of it is refused,
+also while an editor still has files. A removal that fails or that a restart
+stopped is tried again. A later check of the best revision against its removed
+parent is not possible.
+
+A remote editor keeps indexed trees and GGUF files. The controller sends the
+storage request with a job ID and a kind (`tree` or `gguf`) for jobs of the
+search only. The editor finds the files below its own root and refuses links,
+another owner, unfinished jobs, files that a queued job reads or names as its
+private parent, and unknown IDs. A `tree` removal also removes the delta with
+the original weights. The job record stays.
+
+The search checks each disk for what goes to it, and keeps
+`min_free_disk_bytes` free on each:
+
+- Before a rotation, the disk of the indexed trees needs 1.5 times the weights:
+  at most a copy of the changed shards, and the delta.
+- Before a conversion, the job disk needs what the converter itself checks: 4
+  times the weights, plus 5 %, 64 MiB and the converter reserve. The reserve is
+  the saved one of the weight editor lane when that is larger. The verify stage
+  checks again with the GGUF on the disk, so the search adds the GGUF: at most
+  9/16 of the weights for a quantized preset, else the weights.
+- When both are one filesystem, the rotation check counts the sum.
+
+#### Judge
+
+All checks of a search use one judge. A worker refuses a check when its local
+judge is no longer that one. A round then ends the rounds, and the result is
+**not finally tested**. The search finds a changed judge at the next judged
+run, so the score and the conversion of that round run first. The calibration
+that a search shows is the one of its judge.
+
+#### Restart and release
+
+The search is one record in the controller database. Each step has one
+idempotency key. After a restart it goes on and repeats no finished step. A job
+that the worker had not yet reported as running at the restart is cancelled on
+the worker and fails as usual; the search then submits that step again, at most
+three times. **Jobs** shows the failed job and the new one. A controller that
+stops during a dense rotation can leave an unused folder, as a
+manual rotation can. Downtime counts as time.
+
+A release activation does not wait for a search. While it drains, the search
+starts no new step. The active job finishes, the release activates, and the
+search goes on.
+
 ### Heretic jobs
 
 Heretic 2.1.0 (upstream commit `4f89482c0d63f2552a582215939910f9f45a3e5f`,
@@ -4448,11 +4606,13 @@ worker files for audit.
 
 #### Fit and screen indexed Qwen4 directions
 
-Use the CPU runtime on Frame at `/arboretum/qwen4-35b-a3b/runtime`. Its
+Use the CPU runtime. Install it in an operator-owned directory outside every
+approved source root and outside each model folder: the worker setting refuses
+a tool inside a model folder. This section calls that directory `RUNTIME`. Its
 `uv.lock` must have SHA-256
 `824aa16281063599ce1372b49c6467a5491f734f0a0e4421320fe2b32f070874`.
 Follow the runtime README to verify the Transformers archive and install with
-`uv sync --locked --no-dev`. Use an operator-owned runtime directory.
+`uv sync --locked --no-dev`.
 The engine runs Python offline in a network namespace (`unshare -Urn`).
 The stock tokenizer code runs only after all four reviewed tokenizer hashes
 match. The worker links verified files into a private staging directory.

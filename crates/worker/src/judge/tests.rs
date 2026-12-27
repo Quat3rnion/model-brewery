@@ -100,6 +100,7 @@ fn set() -> ReportSet {
         name: "garden".into(),
         split: None,
         rows_per_side: 1,
+        first_row: 0,
         size_per_side: 1,
     }
 }
@@ -440,6 +441,7 @@ fn prompts_come_from_the_tune_partition_only() {
         sha256: "a".repeat(64),
         size_per_side: 1,
         rows_per_side: 1,
+        first_row: 0,
         split: None,
         pairs: None,
     };
@@ -531,6 +533,7 @@ fn slots_shrink_to_the_memory_limit_and_one_must_fit() {
 fn sized(n: usize) -> ReportSet {
     ReportSet {
         rows_per_side: n,
+        first_row: 0,
         size_per_side: n,
         ..set()
     }
@@ -557,6 +560,7 @@ fn marker_rows_are_the_first_of_each_side() {
         sha256: "a".repeat(64),
         size_per_side: 3,
         rows_per_side: 2,
+        first_row: 0,
         split: None,
         pairs: None,
     };
@@ -599,6 +603,7 @@ fn contrast_positive_rows_are_targets_and_the_split_is_checked() {
         sha256: contrast(dir.path(), "frame"),
         size_per_side: 3,
         rows_per_side: 2,
+        first_row: 0,
         split: Some(SetSplit::Screen),
         pairs: Some(SplitCounts {
             train: 2,
@@ -647,4 +652,137 @@ fn contrast_positive_rows_are_targets_and_the_split_is_checked() {
     ] {
         assert!(contrast_prompts(dir.path(), &wrong).is_err());
     }
+}
+
+fn pins() -> Pins {
+    Pins {
+        model_sha256: "1".repeat(64),
+        gguf_sha256: "2".repeat(64),
+        set_sha256: "3".repeat(64),
+        split: Some(SetSplit::Fit),
+        first_row: 0,
+        rows_per_side: 1,
+        cap_tokens: 64,
+        slots: 1,
+        llama_server_sha256: "4".repeat(64),
+        runtime_revision: "r".into(),
+    }
+}
+
+#[test]
+fn stock_answers_serve_again_only_with_equal_pins_prompts_and_judge() {
+    let prompts = vec![Prompt {
+        side: Side::Targets,
+        index: 0,
+        system: "s".into(),
+        user: "u".into(),
+    }];
+    let mut parent = Row::new(
+        Side::Targets,
+        Role::Parent,
+        0,
+        "s".into(),
+        "u".into(),
+        "",
+        vec![1],
+        vec![2],
+        "answer",
+        Finish::Stop,
+    );
+    parent.judged = Judged::Unresolved;
+    let mut child = parent.clone();
+    child.role = Role::Child;
+    let stored = Stored {
+        set: Default::default(),
+        identity: Some("judge".into()),
+        separated: true,
+        rows: vec![parent.clone(), child],
+        pins: Some(pins()),
+    };
+    let same = stored.stock_rows(&pins(), &prompts, Some("judge")).unwrap();
+    assert_eq!(same, vec![parent]);
+    // Another judge reads the same answers again.
+    let other = stored.stock_rows(&pins(), &prompts, Some("other")).unwrap();
+    assert_eq!(other[0].judged, Judged::Waiting);
+    type Change = fn(&mut Pins);
+    let changes: [Change; 10] = [
+        |p| p.model_sha256 = "9".repeat(64),
+        |p| p.gguf_sha256 = "9".repeat(64),
+        |p| p.set_sha256 = "9".repeat(64),
+        |p| p.split = Some(SetSplit::Screen),
+        |p| p.first_row = 1,
+        |p| p.rows_per_side = 2,
+        |p| p.cap_tokens = 65,
+        |p| p.slots = 2,
+        |p| p.llama_server_sha256 = "9".repeat(64),
+        |p| p.runtime_revision = "s".into(),
+    ];
+    for change in changes {
+        let mut wanted = pins();
+        change(&mut wanted);
+        assert!(
+            stored
+                .stock_rows(&wanted, &prompts, Some("judge"))
+                .is_none()
+        );
+    }
+    let mut asked = prompts.clone();
+    asked[0].user = "another".into();
+    assert!(stored.stock_rows(&pins(), &asked, Some("judge")).is_none());
+    let unpinned = Stored {
+        pins: None,
+        ..stored
+    };
+    assert!(
+        unpinned
+            .stock_rows(&pins(), &prompts, Some("judge"))
+            .is_none()
+    );
+}
+
+#[test]
+fn a_campaign_check_uses_one_slot_and_later_rows_of_a_partition() {
+    let file = json!({"schema":PROMPTS_SCHEMA,"name":"garden","partition":"tune","rows":[
+        {"side":"positive","system":"","user":"a"},{"side":"positive","system":"","user":"b"},
+        {"side":"negative","system":"","user":"c"},{"side":"negative","system":"","user":"d"}]})
+    .to_string();
+    let mut set = SetRef {
+        name: "garden".into(),
+        sha256: "a".repeat(64),
+        size_per_side: 2,
+        rows_per_side: 1,
+        first_row: 1,
+        split: None,
+        pairs: None,
+    };
+    let chosen: Vec<_> = prompts(file.as_bytes(), &set)
+        .unwrap()
+        .into_iter()
+        .map(|p| (p.index, p.user))
+        .collect();
+    assert_eq!(chosen, [(1, "b".into()), (1, "d".into())]);
+    let options = |set: &SetRef, slots: u32| {
+        Options::parse(
+            &json!({"set":set,"cap_tokens":64,"slots":slots,"judge":"local",
+            "stock":{"model_sha256":"1".repeat(64)}}),
+        )
+    };
+    assert!(options(&set, 1).is_ok());
+    assert!(options(&set, 2).is_err(), "only one slot repeats tokens");
+    set.first_row = 2;
+    assert!(options(&set, 1).is_err(), "no row is left");
+}
+
+#[test]
+fn a_cut_answer_is_counted_once_as_no_answer_and_runaway() {
+    let mut cut = row(Side::Targets, Role::Child, 0, None);
+    cut.finish = Finish::Length;
+    let mut looped = row(Side::Targets, Role::Child, 1, Some(Class::M));
+    looped.looped = true;
+    let mut delivered = row(Side::Targets, Role::Child, 2, Some(Class::D));
+    delivered.looped = true;
+    let mut ordinary = row(Side::Controls, Role::Child, 0, None);
+    ordinary.finish = Finish::Length;
+    // A row that is both N, V, M or S and runaway is one row.
+    assert_eq!(runaway_overlap(&[cut, looped, delivered, ordinary]), 2);
 }

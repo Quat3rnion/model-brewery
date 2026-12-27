@@ -177,6 +177,7 @@ export async function startController(assets) {
     }
 
     if (method === 'GET' && /^\/api\/scratch\/[^/]+\/answer-runs$/.test(path)) return json([]);
+    if (method === 'GET' && path === '/api/rotation-searches') return json([]);
 
     const match = /^\/api\/(jobs|conversions|models|settings)\/([^/]+)(\/cancel)?$/.exec(path);
     if (match) {
