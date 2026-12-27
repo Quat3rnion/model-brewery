@@ -27,6 +27,8 @@ pub struct NewConversion {
     pub profile_revision: Option<String>,
 }
 
+const QUALITY_ENDED: &str = "Quality not checked: the workflow ended before the check passed.";
+
 #[derive(Deserialize, Serialize)]
 pub struct Conversion {
     #[serde(default, skip_serializing_if = "Format::is_hgn")]
@@ -608,6 +610,21 @@ impl Conversion {
         Ok(selection)
     }
 
+    /// Run again after a stage that never started.
+    pub fn resume(&mut self, job: &Job) {
+        // The end of the workflow gave up on a quality check that waits.
+        if self.quality_status == Some(QualityStatus::NotChecked)
+            && self.quality_reason.as_deref() == Some(QUALITY_ENDED)
+        {
+            self.quality_status = Some(QualityStatus::Pending);
+            self.quality_reason = None;
+        }
+        self.state = State::Running;
+        self.error = None;
+        self.finished_at = None;
+        self.next(job);
+    }
+
     pub fn next(&mut self, job: &Job) {
         self.stage.clone_from(&job.kind);
         self.job_ids.insert(self.stage.clone(), job.id.clone());
@@ -720,9 +737,7 @@ impl Conversion {
                 }
                 _ => {
                     self.quality_status = Some(QualityStatus::NotChecked);
-                    self.quality_reason = Some(
-                        "Quality not checked: the workflow ended before the check passed.".into(),
-                    );
+                    self.quality_reason = Some(QUALITY_ENDED.into());
                 }
             }
         }

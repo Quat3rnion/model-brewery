@@ -678,6 +678,12 @@ fn visible(store: &Store, id: &str) -> Result<Revision> {
         .ok_or_else(|| ApiError::not_found("scratch revision"))
 }
 
+/// A child is committed only while its scratch parent can still be used: the
+/// files were read without the store lock.
+fn parent_still_usable(store: &Store, id: &str) -> Result<()> {
+    visible(store, id).map(drop)
+}
+
 /// Refuse each use of a revision whose files a rotation search removed.
 fn files_present(row: &Revision) -> Result<()> {
     match &row.files_removed_by {
@@ -956,6 +962,9 @@ fn build_special(
     };
     let mut store = app.store.lock().map_err(ApiError::storage)?;
     admit(app, &row.provenance.worker)?;
+    if !library_source {
+        parent_still_usable(&store, &row.provenance.parent_id)?;
+    }
     if library_source {
         require_source(app, &row.provenance.worker, &source)?;
         if store
@@ -1226,5 +1235,43 @@ impl Drop for Uncommitted {
         if !self.keep {
             let _ = fs::remove_dir_all(&self.path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_child_is_not_committed_from_a_parent_that_lost_its_files_meanwhile() {
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let sha = "a".repeat(64);
+        let row: Revision = serde_json::from_value(serde_json::json!({
+            "id":"parent","kind":"scratch","state":"scratch","sha256":sha,
+            "qualification":"not release-qualified","library_model_id":null,
+            "provenance":{"schema":"brewery.scratch-provenance.v1","parent_id":"root",
+                "parent_sha256":sha,"revision_id":"parent","revision_sha256":sha,
+                "worker":"w","method":"copy","operations":[],"tensors":[],"tool":"t",
+                "tool_version":"1","runtime_version":"1","created_at_ms":1},
+            "delta":{"schema":"brewery.weight-delta.v1","parent_sha256":sha,
+                "revision_sha256":sha,"changed_tensors":0,"changed_bytes":0,
+                "delta_bytes":0,"delta_sha256":sha}
+        }))
+        .unwrap();
+        store.insert_scratch(&row, None).unwrap();
+        assert!(parent_still_usable(&store, "parent").is_ok());
+        let mut row = row;
+        row.state = RevisionState::Discarded;
+        row.files_removed_by = Some("search".into());
+        store
+            .update_scratch(&row, RevisionState::Scratch, None, None)
+            .unwrap();
+        let error = parent_still_usable(&store, "parent").unwrap_err();
+        assert!(error.1.contains("files removed by campaign"), "{}", error.1);
     }
 }

@@ -507,7 +507,7 @@ fn an_indexed_revision_is_judged_on_its_private_gguf_against_its_parent() {
 
 /// The editor of an indexed campaign: trees, judged runs, scores and storage.
 const CAMPAIGN: &str = r#"
-import hashlib, json, sys
+import hashlib, json, sys, time
 action, job_id = sys.argv[1], sys.argv[3]
 digest = lambda files: hashlib.sha256("".join(
     f"{f['path']}\0{f['bytes']}\0{f['sha256']}\n" for f in sorted(files, key=lambda f: f["path"])).encode()).hexdigest()
@@ -526,8 +526,14 @@ if action == "storage":
     with (root / "storage-calls").open("a") as log:
         log.write(body + "\n")
     if request["op"] == "free":
-        reply({"reply": "free", "data": {"tree_free_bytes": 10**12, "job_free_bytes": 10**12,
-               "one_filesystem": False, "converter_reserve_bytes": 0}})
+        free = root / "free.json"
+        reply({"reply": "free", "data": json.loads(free.read_text()) if free.exists() else
+               {"tree_free_bytes": 10**12, "job_free_bytes": 10**12,
+                "one_filesystem": False, "converter_reserve_bytes": 0}})
+    while (root / "purge-hold").exists():
+        time.sleep(0.02)
+    if (root / "purge-refuse").exists():
+        reply({"reply": "refused", "data": {"reason": "a queued or running job reads these files"}})
     reply({"reply": "purged", "data": {"bytes": 1}})
 if action != "start":
     pass
@@ -608,8 +614,8 @@ else:
                            "sides": {"targets": side(stock, child), "controls": side(0, 0)}}})
 "#;
 
-#[test]
-fn an_indexed_search_converts_on_its_editor_and_frees_old_files_there() {
+/// An editor with a contrast set and one private copy of the Library root.
+fn campaign_rig() -> (Fixture, String, Value) {
     use brewery_worker::judge;
     let mut app = Fixture::new();
     app.stop();
@@ -663,16 +669,208 @@ fn an_indexed_search_converts_on_its_editor_and_frees_old_files_there() {
     let done = app.await_job(copy["id"].as_str().unwrap(), ended);
     assert_eq!(done["state"], "succeeded", "{done}");
     let start = done["id"].as_str().unwrap().to_owned();
+    (app, start, request["sha256"].clone())
+}
+
+fn search_body(sha256: &Value, extra: Value) -> Value {
+    let mut body = json!({"sha256":sha256,"set":"contrast","rows_per_side":8,
+        "final_rows_per_side":4,"min_free_disk_bytes":0,"rounds":4,
+        "target_refusal_rate":0.0});
+    for (key, value) in extra.as_object().unwrap() {
+        body[key] = value.clone();
+    }
+    body
+}
+
+fn start_search(app: &Fixture, start: &str, sha256: &Value, extra: Value) -> String {
+    let search = app.json(
+        "POST",
+        &format!("/api/scratch/{start}/search_rotations"),
+        Some(search_body(sha256, extra)),
+        202,
+    );
+    format!("/api/rotation-searches/{}", search["id"].as_str().unwrap())
+}
+
+/// Poll until `done`; with `through`, continue at the review.
+fn follow(app: &Fixture, path: &str, through: bool, done: impl Fn(&Value) -> bool) -> Value {
+    let until = std::time::Instant::now() + Duration::from_secs(90);
+    loop {
+        let search = app.json("GET", path, None, 200);
+        if done(&search) {
+            return search;
+        }
+        if through && search["status"] == "awaiting_review" {
+            app.json("POST", &format!("{path}/continue"), Some(json!({})), 200);
+        }
+        assert!(std::time::Instant::now() < until, "{search}");
+        std::thread::sleep(Duration::from_millis(40));
+    }
+}
+
+fn jobs_of(app: &Fixture, kind: &str) -> i64 {
+    rusqlite::Connection::open(app.path("state/controller.db"))
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM jobs WHERE json_extract(body,'$.kind') = ?1",
+            [kind],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// The parent GGUF of each judged run of the campaign mock.
+fn judged_parents(app: &Fixture) -> std::collections::BTreeSet<String> {
+    fs::read_to_string(app.path("judged"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .map(|job| job["inputs"][0]["path"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn convert_with(app: &Fixture, id: &str, preset: &str) -> Value {
+    let row = app.json("GET", &format!("/api/scratch/{id}"), None, 200);
+    let (status, run) = app.request(
+        "POST",
+        "/api/conversions",
+        Some(json!({"format":"gguf","input_ids":[id],
+            "options":{"preset":preset,"scratch_sha256":row["sha256"]}})),
+        "brewery-allow-duplicate: 1\r\n",
+    );
+    assert_eq!(status, 201, "{run}");
+    let run: Value = serde_json::from_str(&run).unwrap();
+    let path = format!("/api/conversions/{}", run["id"].as_str().unwrap());
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let run = app.json("GET", &path, None, 200);
+        if run["state"] == "succeeded" {
+            return run;
+        }
+        assert!(
+            run["state"] != "failed" && std::time::Instant::now() < until,
+            "{run}"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+#[test]
+fn a_revision_is_unusable_from_the_moment_its_removal_starts() {
+    let (mut app, start, sha) = campaign_rig();
+    app.touch("purge-hold");
+    let path = start_search(&app, &start, &sha, json!({}));
+    let search = follow(&app, &path, true, |_| {
+        app.path("storage-calls").exists()
+            && fs::read_to_string(app.path("storage-calls"))
+                .unwrap()
+                .contains("purge")
+    });
+    let old = search["made"][0]["revision_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let unusable = |app: &Fixture| {
+        let row = app.json("GET", &format!("/api/scratch/{old}"), None, 200);
+        assert_eq!(row["files_removed_by"], search["id"], "{row}");
+        let (status, reply) = app.request(
+            "POST",
+            "/api/scratch",
+            Some(json!({"parent_id":old,"parent_sha256":row["sha256"]})),
+            "",
+        );
+        assert_eq!(status, 409, "{reply}");
+        assert!(
+            reply.to_string().contains("files removed by campaign"),
+            "{reply}"
+        );
+    };
+    // The editor did not answer yet.
+    unusable(&app);
+    // A refused purge leaves no revision that looks usable.
+    app.touch("purge-refuse");
+    app.remove("purge-hold");
+    follow(&app, &path, true, |s| s["made"][0]["note"].is_string());
+    unusable(&app);
+    // A restart finishes the removal.
+    app.stop();
+    app.remove("purge-refuse");
+    let generation = "d1a19b51-ea33-4ae9-91fa-ce91f0677e8f";
+    app.launch_with(&[("BREWERY_INDEXED_SCRATCH_GGUF_EDITORS", generation.into())]);
+    follow(&app, &path, true, |s| s["made"][0]["files_removed"] == true);
+    unusable(&app);
+}
+
+#[test]
+fn a_search_uses_its_preset_and_keeps_the_conversion_it_started_with() {
+    let (app, start, sha) = campaign_rig();
+    // The newest GGUF of the start revision has another preset.
+    convert_with(&app, &start, "BF16");
+    let path = start_search(&app, &start, &sha, json!({"gguf_preset":"Q8_0"}));
+    let paused = follow(&app, &path, false, |s| s["status"] == "awaiting_review");
+    assert_eq!(paused["start_gguf"]["made_by_campaign"], true, "{paused}");
+    let parents = judged_parents(&app);
+    assert_eq!(parents.len(), 1, "{parents:?}");
+    // The operator converts the start revision again, with the same preset.
+    convert_with(&app, &start, "Q8_0");
+    let done = follow(&app, &path, true, |s| s["status"] == "finished");
+    assert_eq!(done["final_test"]["tested"], true, "{done}");
+    assert_eq!(
+        judged_parents(&app),
+        parents,
+        "one parent GGUF for all checks"
+    );
+}
+
+#[test]
+fn each_disk_is_charged_for_what_goes_to_it() {
+    let (app, start, sha) = campaign_rig();
+    // 20 bytes of weights: the converter needs 4 times that, 5 % and 64 MiB.
+    let conversion = 84 + (64_u64 << 20);
+    let free = |tree: u64, job: u64, one: bool| {
+        fs::write(
+            app.path("free.json"),
+            json!({"tree_free_bytes":tree,"job_free_bytes":job,
+                "one_filesystem":one,"converter_reserve_bytes":0})
+            .to_string(),
+        )
+        .unwrap();
+    };
+    let run = || {
+        let _ = fs::remove_file(app.path("judged"));
+        let path = start_search(&app, &start, &sha, json!({"rounds":1}));
+        follow(&app, &path, true, |s| s["status"] == "finished")
+    };
+    let reason = |search: &Value| search["reason"].as_str().unwrap().to_owned();
+    free(10_u64.pow(12), conversion - 1, false);
+    let done = run();
+    assert!(reason(&done).contains("disk limit: the job disk"), "{done}");
+    // A conversion does not use the tree disk; the rotation does.
+    free(5, 10_u64.pow(12), false);
+    let done = run();
+    assert!(
+        reason(&done).contains("disk limit: the tree disk"),
+        "{done}"
+    );
+    assert_eq!(done["rounds"].as_array().unwrap().len(), 1, "{done}");
+    // On one filesystem the tree and the conversion count together.
+    free(conversion + 10, conversion + 10, true);
+    let done = run();
+    assert!(reason(&done).contains("disk limit"), "{done}");
+    assert_eq!(done["rounds"].as_array().unwrap().len(), 1, "{done}");
+}
+
+#[test]
+fn an_indexed_search_converts_on_its_editor_and_frees_old_files_there() {
+    let (app, start, sha) = campaign_rig();
+    // A restart left the first verification unstarted.
+    app.touch("never-ran-verify");
     // A restart left the first rotation unstarted.
     app.touch("never-ran-scratch_indexed_hf");
     let mut search = app.json(
         "POST",
         &format!("/api/scratch/{start}/search_rotations"),
-        Some(
-            json!({"sha256":request["sha256"],"set":"contrast","rows_per_side":8,
-            "final_rows_per_side":4,"min_free_disk_bytes":1,"rounds":4,
-            "target_refusal_rate":0.0}),
-        ),
+        Some(search_body(&sha, json!({}))),
         202,
     );
     assert_eq!(search["request"]["gguf_preset"], "Q8_0");
@@ -697,6 +895,13 @@ fn an_indexed_search_converts_on_its_editor_and_frees_old_files_there() {
     assert_eq!(search["status"], "finished", "{search}");
     assert_eq!(search["reason"], "target reached", "{search}");
     assert_eq!(search["start_gguf"]["made_by_campaign"], true);
+    // The size is the one of the GGUF, from the conversion receipt.
+    assert!(
+        search["start_gguf"]["bytes"].as_u64().unwrap() > 0,
+        "{search}"
+    );
+    // Only the lost stage ran again: one GGUF for each revision.
+    assert_eq!(jobs_of(&app, "convert"), 5);
     assert_eq!(search["final_test"]["tested"], true);
     let made = search["made"].as_array().unwrap();
     assert_eq!(made.len(), 4, "the lost rotation is no revision: {search}");

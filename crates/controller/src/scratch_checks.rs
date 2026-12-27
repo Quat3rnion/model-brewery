@@ -506,6 +506,12 @@ pub(super) fn check(
     };
     let mut store = app.store.lock().map_err(ApiError::storage)?;
     let mut row = visible(&store, &id)?;
+    // The parent was chosen before the integrity check, without the lock.
+    if let Some(parent) = &parent
+        && let Some(prior) = store.scratch(&parent.id).map_err(ApiError::storage)?
+    {
+        files_present(&prior)?;
+    }
     if store
         .scratch_has_jobs(&id, Some(jobs::CHECK))
         .map_err(ApiError::storage)?

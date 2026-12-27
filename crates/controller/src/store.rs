@@ -674,6 +674,54 @@ impl Store {
         }
         Ok(())
     }
+    /// Build the stage of a failed conversion again from its finished
+    /// producers, when a restart left only that stage unstarted.
+    pub(crate) fn resume_conversion(&mut self, id: &str) -> Result<bool> {
+        const STAGES: [&str; 5] = [
+            "inspect",
+            "plan",
+            "convert",
+            "verify",
+            brewery_worker::gguf_quality::STAGE,
+        ];
+        let Some(mut row) = self.conversion(id)? else {
+            return Ok(false);
+        };
+        let Some(lost) = self.job(row.current_job())? else {
+            return Ok(false);
+        };
+        let previous = STAGES
+            .iter()
+            .position(|stage| *stage == row.stage)
+            .and_then(|at| {
+                STAGES[..at]
+                    .iter()
+                    .rev()
+                    .find_map(|stage| row.job_ids.get(*stage))
+            });
+        let Some(previous) = previous.cloned() else {
+            return Ok(false);
+        };
+        if row.indexed_editor.is_none()
+            || row.state != State::Failed
+            || lost.cancel_requested
+            || lost.error.as_deref() != Some(crate::dispatch::NEVER_RAN)
+        {
+            return Ok(false);
+        }
+        let producer = self
+            .job(&previous)?
+            .ok_or("conversion producer is missing")?;
+        let Ok(Some((next, envelope, None))) = self.next_conversion(&row, &producer)? else {
+            return Ok(false);
+        };
+        row.resume(&next);
+        let tx = self.conn.transaction()?;
+        insert_job(&tx, &next, &envelope)?;
+        save_conversion(&tx, &row)?;
+        tx.commit()?;
+        Ok(true)
+    }
     fn advance_conversion(&mut self, mut row: Conversion) -> Result<()> {
         let job = self
             .job(row.current_job())?

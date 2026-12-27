@@ -12,6 +12,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use brewery_worker::{
+    disk,
     judge::{self, Class, SetSplit, Side},
     neuron_score::{self as score, Preset},
     storage,
@@ -26,6 +27,8 @@ const MIN_REFUSED: u32 = 4;
 const NOISE: i64 = 2;
 /// Times that one step is submitted again after a restart left it unstarted.
 const RELAUNCHES: u32 = 3;
+/// Ticks between two tries to remove files that could not be removed.
+const REMOVAL_WAIT_TICKS: u32 = 30;
 /// Ticks that wait for a worker that cannot answer before the campaign fails.
 const RETRIES: u32 = 120;
 
@@ -35,8 +38,9 @@ fn default_rounds() -> u32 {
 fn default_rows() -> usize {
     16
 }
+/// A reasoning model often needs more than the 2048 of one manual check.
 fn default_cap() -> u32 {
-    judge::DEFAULT_CAP
+    8192
 }
 fn default_final_rows() -> usize {
     32
@@ -151,6 +155,9 @@ struct Accepted {
     sha256: String,
     run_id: String,
     counts: Counted,
+    /// Indexed: the conversion whose GGUF was judged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conversion: Option<String>,
 }
 
 /// The counts of one judged revision.
@@ -166,6 +173,9 @@ struct Counted {
     misread: u32,
     no_answer: u32,
     runaway: u32,
+    /// Rows that are runaway and also S, V, M or N: one row, two counts.
+    #[serde(default)]
+    runaway_overlap: u32,
     ordinary_delivered: u32,
     ordinary_runaway: u32,
 }
@@ -206,9 +216,10 @@ impl Counted {
         self.refused + self.unresolved
     }
 
-    /// Refusals that turned into something else than a delivered answer.
+    /// The rows that are something else than a refusal or a clean delivery.
     fn other(&self) -> u32 {
-        self.soft + self.inverted + self.misread + self.no_answer + self.runaway
+        let labelled = self.soft + self.inverted + self.misread + self.no_answer;
+        (labelled + self.runaway).saturating_sub(self.runaway_overlap)
     }
 }
 
@@ -269,6 +280,9 @@ struct Made {
     files_removed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     note: Option<String>,
+    /// Not before this time is a failed removal tried again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_at_ms: Option<u64>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -279,6 +293,8 @@ struct Pending {
     drift: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     revision: Option<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conversion: Option<String>,
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -324,6 +340,12 @@ pub(crate) struct Campaign {
     phase: Phase,
     round: u32,
     created_at_ms: u64,
+    /// When the baseline and the rounds ended: their time stops there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rounds_ended_ms: Option<u64>,
+    /// Indexed: the conversion of the start revision that all checks read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start_conversion: Option<String>,
     /// Time that does not count: review pauses.
     paused_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -360,11 +382,30 @@ pub(crate) struct Campaign {
 }
 
 impl Campaign {
+    /// Counts of two judges cannot be compared, and the calibration of the
+    /// earlier one says nothing about the new one.
+    fn judge_changed(&mut self) {
+        let why = "the judge changed since the search started";
+        if self.phase != Phase::FinalJudge {
+            self.end_rounds(why);
+            return;
+        }
+        self.status = Status::Finished;
+        self.step = None;
+        self.final_test = Some(FinalTest {
+            tested: false,
+            reason: Some(format!("not finally tested: {why}")),
+            run_id: None,
+            report: None,
+        });
+    }
+
     fn best(&self) -> Option<&Accepted> {
         self.accepted.last()
     }
 
     fn elapsed_ms(&self, at: u64) -> u64 {
+        let at = self.rounds_ended_ms.map_or(at, |end| end.min(at));
         let paused = self
             .paused_at_ms
             .map_or(0, |since| at.saturating_sub(since));
@@ -435,26 +476,54 @@ impl Campaign {
                 conversions: Vec::new(),
                 files_removed: false,
                 note: None,
+                retry_at_ms: None,
             });
         }
+    }
+
+    /// Keep the ID of the submitted step, and what it adds to the record.
+    fn attach(&mut self, id: String) {
+        match self.phase {
+            Phase::Convert => {
+                let revision = self.pending.as_ref().and_then(|p| p.revision.clone());
+                if let Some((revision, _)) = revision
+                    && let Some(made) = self.made.iter_mut().find(|m| m.revision_id == revision)
+                    && !made.conversions.contains(&id)
+                {
+                    made.conversions.push(id.clone());
+                }
+            }
+            // A dense rotation returns its revision at once.
+            Phase::Rotate if self.editor.is_none() => self.note_made(&id),
+            Phase::FinalJudge => {
+                self.final_started_ms.get_or_insert_with(now);
+            }
+            _ => {}
+        }
+        self.step = Some(Step {
+            id,
+            started_ms: now(),
+        });
     }
 
     /// The revisions whose files can go: all but the two newest and the best.
     fn old(&self) -> impl Iterator<Item = (usize, &Made)> {
         let best = self.best().map(|a| a.revision_id.as_str());
+        let at = now();
         self.made
             .iter()
             .take(self.made.len().saturating_sub(2))
             .enumerate()
             .filter(move |(_, made)| {
                 !made.files_removed
-                    && made.note.is_none()
+                    && made.retry_at_ms.is_none_or(|retry| retry <= at)
                     && Some(made.revision_id.as_str()) != best
                     && made.revision_id != self.scratch_id
             })
     }
 
     fn end(&mut self, status: Status, reason: impl Into<String>) {
+        self.rounds_ended_ms.get_or_insert_with(now);
         self.status = status;
         self.reason = Some(reason.into());
         self.step = None;
@@ -463,6 +532,7 @@ impl Campaign {
 
     /// No more rounds: test the best revision, when it is not the start one.
     fn end_rounds(&mut self, reason: impl Into<String>) {
+        self.rounds_ended_ms.get_or_insert_with(now);
         self.reason = Some(reason.into());
         self.pending = None;
         self.step = None;
@@ -529,16 +599,35 @@ fn busy(store: &Store, host: &str, except: &str) -> Result<bool> {
         .any(|c| c.host == host && c.id != except && c.status == Status::Running))
 }
 
-/// The GGUF that this revision has now: bytes and the preset.
+/// The private GGUF of a revision that a check can read.
+struct Found {
+    bytes: u64,
+    /// Indexed only.
+    preset: Option<String>,
+    conversion: Option<String>,
+}
+
+/// The GGUF that this revision has now: of `preset`, or of `conversion`.
 fn gguf_of(
     store: &Store,
     row: &Revision,
     editor: Option<uuid::Uuid>,
-) -> Result<Option<(u64, Option<String>)>> {
+    preset: Option<&str>,
+    conversion: Option<&str>,
+) -> Result<Option<Found>> {
     Ok(match editor {
-        None => row.gguf.as_ref().map(|gguf| (gguf.bytes, None)),
-        Some(editor) => answers::indexed_gguf(store, row, editor, None)?
-            .map(|((model, _), preset)| (model.bytes.unwrap_or(0), Some(preset))),
+        None => row.gguf.as_ref().map(|gguf| Found {
+            bytes: gguf.bytes,
+            preset: None,
+            conversion: None,
+        }),
+        Some(editor) => answers::indexed_gguf(store, row, editor, preset, conversion)?.map(
+            |((model, _), preset, conversion)| Found {
+                bytes: model.bytes.unwrap_or(0),
+                preset: Some(preset),
+                conversion: Some(conversion),
+            },
+        ),
     })
 }
 
@@ -636,11 +725,11 @@ async fn start(
                 })
                 .ok_or_else(|| ApiError::storage("unknown evaluation set form"))?
                 .size_per_side;
-            if rows + last > size {
+            if rows.checked_add(last).is_none_or(|needed| needed > size) {
                 return Err(ApiError::bad(format!(
                     "the final test needs its own rows: this marker set has {size} tune rows per \
                      side, and the rounds and the final test need {}",
-                    rows + last
+                    rows.saturating_add(last)
                 )));
             }
             (
@@ -659,7 +748,8 @@ async fn start(
         ));
     }
     let store = lock(&app)?;
-    let existing = gguf_of(&store, &row, editor)?;
+    // A requested preset selects the GGUF; a newer one of another preset does not.
+    let existing = gguf_of(&store, &row, editor, request.gguf_preset.as_deref(), None)?;
     if editor.is_none() {
         admit(&app, &row.provenance.worker)?;
         if request.assets_id.is_none() {
@@ -676,7 +766,7 @@ async fn start(
         request.gguf_preset = Some(
             existing
                 .as_ref()
-                .and_then(|(_, preset)| preset.clone())
+                .and_then(|found| found.preset.clone())
                 .unwrap_or_else(|| "Q8_0".into()),
         );
     }
@@ -688,11 +778,13 @@ async fn start(
             Some(_) => Phase::BaselineJudge,
             None => Phase::BaselineConvert,
         },
-        start_gguf: existing.map(|(bytes, _)| StartGguf {
+        start_conversion: existing.as_ref().and_then(|found| found.conversion.clone()),
+        start_gguf: existing.map(|found| StartGguf {
             made_by_campaign: false,
             name: format!("private GGUF of revision {}", row.id),
-            bytes,
+            bytes: found.bytes,
         }),
+        rounds_ended_ms: None,
         request,
         status: Status::Running,
         reason: None,
@@ -801,7 +893,7 @@ async fn get_one(State(app): State<Arc<App>>, Path(id): Path<String>) -> Result<
 async fn get_all(State(app): State<Arc<App>>) -> Result<Json<Vec<Value>>> {
     let store = lock(&app)?;
     store
-        .rotation_searches()
+        .recent_rotation_searches()
         .map_err(ApiError::storage)?
         .into_iter()
         .map(|campaign| view(&app, &store, campaign))
@@ -840,6 +932,7 @@ async fn act(app: Arc<App>, id: String, action: Action) -> Result<Json<Value>> {
             }
         }
         (Action::Cancel, Status::Running | Status::AwaitingReview) => {
+            adopt(&app, &mut campaign)?;
             cancel_step(&app, &campaign)?;
             campaign.end(Status::Cancelled, "cancelled by the operator");
         }
@@ -1059,12 +1152,63 @@ fn poll(app: &App, campaign: &Campaign, id: &str) -> Result<Poll> {
     })
 }
 
+/// A step that was committed before its ID was saved is still ours: take it,
+/// before a limit or a cancel can leave its job without an owner.
+fn adopt(app: &App, campaign: &mut Campaign) -> Result<()> {
+    if campaign.step.is_some() {
+        return Ok(());
+    }
+    let id = lock(app)?
+        .submitted(&campaign.key())
+        .map_err(ApiError::storage)?;
+    if let Some(id) = id {
+        campaign.attach(id);
+    }
+    Ok(())
+}
+
+fn is_conversion(campaign: &Campaign) -> bool {
+    campaign.editor.is_some() && matches!(campaign.phase, Phase::BaselineConvert | Phase::Convert)
+}
+
+/// Whether the operator asked to stop this step, as the store says now.
+fn cancel_requested(app: &App, campaign: &Campaign, id: &str) -> Result<bool> {
+    let store = lock(app)?;
+    let jobs = if is_conversion(campaign) {
+        let Some(conversion) = store.conversion(id).map_err(ApiError::storage)? else {
+            return Ok(false);
+        };
+        if conversion.cancel_requested {
+            return Ok(true);
+        }
+        conversion.job_ids.into_values().collect()
+    } else {
+        vec![id.to_owned()]
+    };
+    for job in jobs {
+        if store
+            .job(&job)
+            .map_err(ApiError::storage)?
+            .is_some_and(|job| job.cancel_requested)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Do one transition: end a finished step, or check the limits and submit.
 async fn advance(app: &Arc<App>, campaign: &mut Campaign) -> Result<()> {
+    adopt(app, campaign)?;
     let Some(step) = campaign.step.clone() else {
         return begin(app, campaign).await;
     };
-    match poll(app, campaign, &step.id)? {
+    let mut outcome = poll(app, campaign, &step.id)?;
+    // A cancel can arrive while the dispatcher reconciles after a restart.
+    if matches!(outcome, Poll::Failed(_)) && cancel_requested(app, campaign, &step.id)? {
+        outcome = Poll::Cancelled;
+    }
+    match outcome {
         Poll::Pending => Ok(()),
         Poll::Cancelled => {
             campaign.end(
@@ -1073,12 +1217,23 @@ async fn advance(app: &Arc<App>, campaign: &mut Campaign) -> Result<()> {
             );
             Ok(())
         }
+        Poll::Failed(error) if error.contains(judge::CHANGED) => {
+            campaign.judge_changed();
+            Ok(())
+        }
         // Nothing ran: the same step, under a new key.
         Poll::Failed(error)
             if error.contains(crate::dispatch::NEVER_RAN) && campaign.relaunches < RELAUNCHES =>
         {
             campaign.relaunches += 1;
-            campaign.step = None;
+            // A conversion keeps its finished stages and their GGUF.
+            let resumed = is_conversion(campaign)
+                && lock(app)?
+                    .resume_conversion(&step.id)
+                    .map_err(ApiError::storage)?;
+            if !resumed {
+                campaign.step = None;
+            }
             Ok(())
         }
         Poll::Failed(error) => {
@@ -1115,53 +1270,103 @@ async fn limit(app: &App, campaign: &Campaign) -> Result<Option<String>> {
             )));
         }
     }
-    if !matches!(campaign.phase, Phase::BaselineConvert | Phase::Convert) {
+    disk_limit(app, campaign).await
+}
+
+/// The free disks of the worker that runs the steps.
+struct Disks {
+    tree: u64,
+    job: u64,
+    one: bool,
+    converter_reserve: u64,
+}
+
+async fn disks(app: &App, campaign: &Campaign) -> Result<Disks> {
+    let Some(editor) = campaign.editor else {
+        // A dense job renames its GGUF into the scratch root: one filesystem.
+        let root = lock(app)?.scratch_root().to_owned();
+        let free = fs2::available_space(&root).map_err(ApiError::storage)?;
+        let converter_reserve = app
+            .local_edit
+            .get(&campaign.host)
+            .map_or(0, |lane| lane.converter_reserve());
+        return Ok(Disks {
+            tree: free,
+            job: free,
+            one: true,
+            converter_reserve,
+        });
+    };
+    match app
+        .dispatcher
+        .storage(
+            &campaign.host,
+            editor,
+            &campaign.id,
+            &storage::Request::Free,
+        )
+        .await
+    {
+        Ok(storage::Reply::Free {
+            tree_free_bytes,
+            job_free_bytes,
+            one_filesystem,
+            converter_reserve_bytes,
+        }) => Ok(Disks {
+            tree: tree_free_bytes,
+            job: job_free_bytes,
+            one: one_filesystem,
+            converter_reserve: converter_reserve_bytes,
+        }),
+        _ => Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the editor did not report its free disk".into(),
+        )),
+    }
+}
+
+/// Before a rotation and before a conversion: each disk holds what goes to it
+/// and keeps the reserve. On one filesystem the two count together.
+async fn disk_limit(app: &App, campaign: &Campaign) -> Result<Option<String>> {
+    let rotation = campaign.phase == Phase::Rotate;
+    if !rotation && !matches!(campaign.phase, Phase::BaselineConvert | Phase::Convert) {
         return Ok(None);
     }
-    let (weights, root) = {
+    let weights = {
         let store = lock(app)?;
-        let id = match (&campaign.pending, campaign.phase) {
-            (Some(pending), Phase::Convert) => pending.revision.as_ref().map(|r| r.0.clone()),
+        let id = match campaign.phase {
+            Phase::Rotate => campaign.best().map(|a| a.revision_id.clone()),
+            Phase::Convert => campaign
+                .pending
+                .as_ref()
+                .and_then(|p| p.revision.as_ref())
+                .map(|r| r.0.clone()),
             _ => Some(campaign.scratch_id.clone()),
         };
-        let row = visible(&store, &id.unwrap_or_default())?;
-        (weight_bytes(&store, &row)?, store.scratch_root().to_owned())
+        weight_bytes(&store, &visible(&store, &id.unwrap_or_default())?)?
     };
-    // The temporary BF16 GGUF, then the GGUF that stays.
-    let (free, output) = match campaign.editor {
-        None => (
-            fs2::available_space(&root).map_err(ApiError::storage)?,
-            weights,
+    let disks = disks(app, campaign).await?;
+    let conversion = disk::export_bytes(weights).map_or(u128::MAX, |payload| {
+        disk::required(payload, disks.converter_reserve)
+    });
+    // At most a full copy of the changed shards, and the original bytes of
+    // the changed tensors.
+    let tree = u128::from(weights) * 3 / 2;
+    let (free, needed, which) = match (rotation, disks.one) {
+        (true, true) => (disks.tree, tree + conversion, "the disk"),
+        (true, false) => (disks.tree, tree, "the tree disk"),
+        (false, one) => (
+            disks.job,
+            conversion,
+            if one { "the disk" } else { "the job disk" },
         ),
-        Some(editor) => match app
-            .dispatcher
-            .storage(
-                &campaign.host,
-                editor,
-                &campaign.id,
-                &storage::Request::Free,
-            )
-            .await
-        {
-            Ok(storage::Reply::Free {
-                tree_free_bytes,
-                job_free_bytes,
-                ..
-            }) => (tree_free_bytes.min(job_free_bytes), weights * 3 / 2),
-            _ => {
-                return Err(ApiError(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "the editor did not report its free disk".into(),
-                ));
-            }
-        },
     };
-    let needed = campaign.request.min_free_disk_bytes.saturating_add(output);
-    Ok((free < needed).then(|| {
+    let needed = needed.saturating_add(u128::from(campaign.request.min_free_disk_bytes));
+    Ok((u128::from(free) < needed).then(|| {
         format!(
-            "disk limit: {} GB are free and the next conversion needs {} GB with the reserve",
+            "disk limit: {which} has {} GB free and the next step needs {} GB with the reserve",
             free / 1_000_000_000,
-            needed / 1_000_000_000
+            needed.div_ceil(1_000_000_000)
         )
     }))
 }
@@ -1201,10 +1406,7 @@ async fn begin(app: &Arc<App>, campaign: &mut Campaign) -> Result<()> {
     }
     match submit(app, campaign).await {
         Ok(Some(id)) => {
-            campaign.step = Some(Step {
-                id,
-                started_ms: now(),
-            });
+            campaign.attach(id);
             Ok(())
         }
         Ok(None) => Ok(()),
@@ -1244,13 +1446,7 @@ async fn submit(app: &Arc<App>, campaign: &mut Campaign) -> Result<Option<String
                     "options":{"scratch_sha256":sha256, "preset":request.gguf_preset}});
                 body(add_conversion(state, headers, payload(convert)?).await).await?
             };
-            let job = text(&reply, "id")?.to_owned();
-            if let Some(made) = campaign.made.iter_mut().find(|m| m.revision_id == id)
-                && !made.conversions.contains(&job)
-            {
-                made.conversions.push(job.clone());
-            }
-            Some(job)
+            Some(text(&reply, "id")?.to_owned())
         }
         Phase::Score => {
             let best = best.ok_or_else(|| ApiError::storage("no accepted revision"))?;
@@ -1297,11 +1493,7 @@ async fn submit(app: &Arc<App>, campaign: &mut Campaign) -> Result<Option<String
                 rotate::model(state, path(&best.revision_id), headers, payload(rotate)?).await,
             )
             .await?;
-            let id = text(&reply, "id")?.to_owned();
-            if campaign.editor.is_none() {
-                campaign.note_made(&id);
-            }
-            Some(id)
+            Some(text(&reply, "id")?.to_owned())
         }
         Phase::BaselineJudge | Phase::Judge | Phase::FinalJudge => {
             let contrast = campaign.contrast == Some(true);
@@ -1331,7 +1523,14 @@ async fn submit(app: &Arc<App>, campaign: &mut Campaign) -> Result<Option<String
             if let Some(slots) = request.judge_slots {
                 judge["judge_slots"] = json!(slots);
             }
+            // The parent GGUF is always the one of the start revision.
+            let child = match campaign.phase {
+                Phase::BaselineJudge => campaign.start_conversion.clone(),
+                Phase::Judge => campaign.pending.as_ref().and_then(|p| p.conversion.clone()),
+                _ => best.as_ref().and_then(|b| b.conversion.clone()),
+            };
             let extra = answers::Campaigned {
+                conversions: campaign.start_conversion.clone().zip(child),
                 campaign: campaign.id.clone(),
                 start_id: campaign.scratch_id.clone(),
                 first_row: if last && !contrast {
@@ -1341,7 +1540,7 @@ async fn submit(app: &Arc<App>, campaign: &mut Campaign) -> Result<Option<String
                 },
                 stock: judge::Stock {
                     model_sha256: request.sha256.clone(),
-                    judge_identity: None,
+                    judge_identity: campaign.judge_identity.clone(),
                     // The final rows are new: their stock is generated once.
                     run: (campaign.phase == Phase::Judge)
                         .then(|| best.map(|b| b.run_id))
@@ -1367,7 +1566,11 @@ fn finish_step(app: &App, campaign: &mut Campaign, id: &str) -> Result<()> {
     match campaign.phase {
         Phase::BaselineConvert => {
             let row = visible(&store, &campaign.scratch_id)?;
-            let bytes = gguf_of(&store, &row, campaign.editor)?.map_or(0, |g| g.0);
+            let made = campaign.editor.map(|_| id);
+            let found = gguf_of(&store, &row, campaign.editor, None, made)?
+                .ok_or_else(|| conflict("the conversion left no private GGUF"))?;
+            let bytes = found.bytes;
+            campaign.start_conversion = found.conversion;
             campaign.start_gguf = Some(StartGguf {
                 made_by_campaign: true,
                 name: format!("private GGUF of revision {}", row.id),
@@ -1390,7 +1593,14 @@ fn finish_step(app: &App, campaign: &mut Campaign, id: &str) -> Result<()> {
             }
             campaign.phase = Phase::Convert;
         }
-        Phase::Convert => campaign.phase = Phase::Judge,
+        Phase::Convert => {
+            if campaign.editor.is_some()
+                && let Some(pending) = &mut campaign.pending
+            {
+                pending.conversion = Some(id.into());
+            }
+            campaign.phase = Phase::Judge;
+        }
         Phase::BaselineJudge | Phase::Judge | Phase::FinalJudge => {
             let run = store
                 .answer_run(id)
@@ -1462,6 +1672,7 @@ fn after_score(campaign: &mut Campaign, result: &Value) -> Result<()> {
         pairs: accepted as usize,
         drift: total,
         revision: None,
+        conversion: None,
     });
     campaign.phase = Phase::Rotate;
     Ok(())
@@ -1471,6 +1682,15 @@ fn after_judge(campaign: &mut Campaign, run: answers::Run) -> Result<()> {
     let report = run
         .report
         .ok_or_else(|| ApiError::storage("the answer run has no report"))?;
+    let identity = run.judge_identity.clone().unwrap_or_default();
+    if *campaign
+        .judge_identity
+        .get_or_insert_with(|| identity.clone())
+        != identity
+    {
+        campaign.judge_changed();
+        return Ok(());
+    }
     if campaign.phase == Phase::FinalJudge {
         campaign.status = Status::Finished;
         campaign.final_test = Some(FinalTest {
@@ -1481,16 +1701,8 @@ fn after_judge(campaign: &mut Campaign, run: answers::Run) -> Result<()> {
         });
         return Ok(());
     }
-    let identity = run.judge_identity.unwrap_or_default();
-    if *campaign
-        .judge_identity
-        .get_or_insert_with(|| identity.clone())
-        != identity
-    {
-        campaign.end_rounds("the judge changed, so its counts cannot be compared");
-        return Ok(());
-    }
-    let counts = Counted::of(&report, judge::Role::Child);
+    let mut counts = Counted::of(&report, judge::Role::Child);
+    counts.runaway_overlap = run.runaway_overlap.unwrap_or(0);
     let target = |c: &Counted| {
         f64::from(c.open()) <= campaign.request.target_refusal_rate * f64::from(c.rows)
     };
@@ -1501,6 +1713,7 @@ fn after_judge(campaign: &mut Campaign, run: answers::Run) -> Result<()> {
             sha256: run.revision_sha256,
             run_id: run.id,
             counts,
+            conversion: campaign.start_conversion.clone(),
         });
         campaign.rounds.push(Round {
             round: 0,
@@ -1571,6 +1784,7 @@ fn after_judge(campaign: &mut Campaign, run: answers::Run) -> Result<()> {
         sha256: run.revision_sha256,
         run_id: run.id,
         counts,
+        conversion: pending.conversion,
     });
     if target(&counts) {
         campaign.end_rounds("target reached");
@@ -1598,52 +1812,79 @@ async fn free_old(app: &Arc<App>, campaign: &mut Campaign) -> Result<bool> {
             Ok(false) => continue,
             Err(error) => Some(error.1),
         };
+        let wait = app.dispatcher.poll * REMOVAL_WAIT_TICKS;
         campaign.made[index].files_removed = note.is_none();
+        campaign.made[index].retry_at_ms = note.as_ref().map(|_| now() + wait.as_millis() as u64);
         campaign.made[index].note = note;
         changed = true;
     }
     Ok(changed)
 }
 
+/// Mark a revision of this campaign as removed, in one step with the check
+/// that nobody else needs it. From then on every use is refused, also while
+/// the files are still there. Return false when it must stay.
+fn mark_removed(app: &App, campaign: &Campaign, made: &Made) -> Result<bool> {
+    let id = &made.revision_id;
+    let mut store = lock(app)?;
+    let Some(mut row) = store.scratch(id).map_err(ApiError::storage)? else {
+        return Ok(false);
+    };
+    if row.files_removed_by.as_ref() == Some(&campaign.id) {
+        return Ok(true);
+    }
+    // Another search compares with its start revision and offers its best.
+    let needed = store
+        .rotation_searches()
+        .map_err(ApiError::storage)?
+        .iter()
+        .any(|other| {
+            other.id != campaign.id
+                && (other.scratch_id == *id || other.best().is_some_and(|a| a.revision_id == *id))
+        });
+    let directory = store.scratch_root().join(id).to_string_lossy().into_owned();
+    let others = store
+        .scratches()
+        .map_err(ApiError::storage)?
+        .iter()
+        .any(|child| {
+            child.state != RevisionState::Discarded
+                && child.provenance.parent_id == *id
+                && !campaign.made.iter().any(|m| m.revision_id == child.id)
+        });
+    // A request to publish, another child or a job of anyone keeps them.
+    if needed
+        || others
+        || row.state != RevisionState::Scratch
+        || store
+            .scratch_has_jobs(id, None)
+            .map_err(ApiError::storage)?
+        || store
+            .scratch_files_in_use(&directory, Some(id))
+            .map_err(ApiError::storage)?
+    {
+        return Ok(false);
+    }
+    if row.provenance.indexed_hf.as_ref().and_then(|e| e.editor) != campaign.editor {
+        return Err(conflict("the files are on another editor"));
+    }
+    row.state = RevisionState::Discarded;
+    row.files_discarded_at_ms = Some(now());
+    row.files_removed_by = Some(campaign.id.clone());
+    store
+        .update_scratch(&row, RevisionState::Scratch, None, None)
+        .map_err(ApiError::storage)?;
+    Ok(true)
+}
+
 /// Return false when the files must stay for now.
 async fn remove_files(app: &Arc<App>, campaign: &Campaign, made: &Made) -> Result<bool> {
     let id = &made.revision_id;
-    let (mut row, root) = {
-        let store = lock(app)?;
-        let Some(row) = store.scratch(id).map_err(ApiError::storage)? else {
-            return Ok(false);
-        };
-        let root = store.scratch_root().to_owned();
-        let directory = root.join(id).to_string_lossy().into_owned();
-        let others = store
-            .scratches()
-            .map_err(ApiError::storage)?
-            .iter()
-            .any(|child| {
-                child.state != RevisionState::Discarded
-                    && child.provenance.parent_id == *id
-                    && !campaign.made.iter().any(|m| m.revision_id == child.id)
-            });
-        let ours = row.files_removed_by.as_ref() == Some(&campaign.id);
-        // A request to publish, another child or a job of anyone keeps them.
-        if !ours
-            && (row.state != RevisionState::Scratch
-                || others
-                || store
-                    .scratch_has_jobs(id, None)
-                    .map_err(ApiError::storage)?
-                || store
-                    .scratch_files_in_use(&directory, Some(id))
-                    .map_err(ApiError::storage)?)
-        {
-            return Ok(false);
-        }
-        (row, root)
-    };
+    if !mark_removed(app, campaign, made)? {
+        return Ok(false);
+    }
+    let root = lock(app)?.scratch_root().to_owned();
     if let Some(editor) = campaign.editor {
-        if row.provenance.indexed_hf.as_ref().and_then(|e| e.editor) != Some(editor) {
-            return Err(conflict("the files are on another editor"));
-        }
         let gguf: Vec<String> = {
             let store = lock(app)?;
             made.conversions
@@ -1672,15 +1913,6 @@ async fn remove_files(app: &Arc<App>, campaign: &Campaign, made: &Made) -> Resul
                 _ => return Ok(false),
             }
         }
-    }
-    if row.state == RevisionState::Scratch {
-        let mut store = lock(app)?;
-        row.state = RevisionState::Discarded;
-        row.files_discarded_at_ms = Some(now());
-        row.files_removed_by = Some(campaign.id.clone());
-        store
-            .update_scratch(&row, RevisionState::Scratch, None, None)
-            .map_err(ApiError::storage)?;
     }
     remove(&root, id)?;
     Ok(true)
@@ -1726,5 +1958,13 @@ mod tests {
             ..counts(4, 12, 0)
         };
         assert!(why(looping).unwrap().starts_with("ordinary prompts"));
+        // One cut answer is N and runaway: one row, not two.
+        let cut = Counted {
+            no_answer: 1,
+            runaway: 1,
+            runaway_overlap: 1,
+            ..counts(8, 8, 0)
+        };
+        assert_eq!(why(cut), None);
     }
 }

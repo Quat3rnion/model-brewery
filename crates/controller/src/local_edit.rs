@@ -490,6 +490,16 @@ impl Lane {
         self.scratch_gpu_admission.is_some()
     }
 
+    /// What a conversion of this lane keeps free on top of its estimate.
+    pub fn converter_reserve(&self) -> u64 {
+        let set = &self.worker_config["engine_env"][brewery_worker::disk::CONVERTER_RESERVE];
+        let env = set.as_str().and_then(|v| v.parse().ok()).unwrap_or(0);
+        self.worker_config["disk_reserve_bytes"]
+            .as_u64()
+            .unwrap_or(0)
+            .max(env)
+    }
+
     pub fn scratch_disk_reserve(&self) -> u64 {
         self.worker_config["disk_reserve_bytes"]
             .as_u64()

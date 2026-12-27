@@ -32,6 +32,11 @@ if sys.argv[2] == "start":
         print(json.dumps({"state": "failed", "progress": "failed", "error": "the mock failed"}))
         sys.exit()
     o = job["options"]
+    expected = o.get("stock", {}).get("judge_identity")
+    if expected and expected != plan["identity"]:
+        print(json.dumps({"state": "failed", "progress": "failed",
+                          "error": "The judge changed since the search started"}))
+        sys.exit()
     if job["kind"] == "scratch_neuron_score":
         step = plan["scores"][min(number, len(plan["scores"]) - 1)]
         column = len(o.get("taken", []))
@@ -321,6 +326,27 @@ fn a_search_runs_rounds_with_one_review_and_tests_the_best_on_separate_rows() {
         .unwrap();
     assert!((left - 0.22).abs() < 1e-9, "{left}");
     assert_eq!(scores[1]["options"]["taken"], json!([[1, 0], [1, 1]]));
+    // Every check compares with the start revision, and says so.
+    let last = done["rounds"][2]["revision_id"].as_str().unwrap();
+    let runs = ok_get(&s.t, &format!("/api/scratch/{last}/answer-runs"));
+    for run in runs.as_array().unwrap() {
+        assert_eq!(run["parent_sha256"], s.ready.scratch["sha256"], "{run}");
+    }
+    assert!(
+        checks
+            .iter()
+            .all(|job| job["options"]["cap_tokens"] == 8192)
+    );
+    // The time of the rounds stops when they end.
+    s.database()
+        .execute(
+            "UPDATE rotation_searches SET body = json_set(body,
+                 '$.created_at_ms', json_extract(body,'$.created_at_ms') - 3600000,
+                 '$.rounds_ended_ms', json_extract(body,'$.rounds_ended_ms') - 3600000)",
+            [],
+        )
+        .unwrap();
+    assert_eq!(s.get(&id)["elapsed_minutes"], 0);
     no_text_in_controller(&s.t);
 }
 
@@ -341,7 +367,13 @@ fn a_restart_in_any_step_repeats_nothing() {
         if search["status"] == "finished" {
             break search;
         }
-        if seen.insert(state) {
+        // The mock worker cannot take a stop in the middle of a launch.
+        let launched = search["step"]["id"].as_str().is_some_and(|job| {
+            let (status, job) = s.t.request(&format!("/api/jobs/{job}"), "", None);
+            // A dense rotation is a revision, not a job.
+            status == 404 || job["state"] != "queued" && job["progress"] != "Dispatching to worker"
+        });
+        if (launched || search["status"] != "running") && seen.insert(state) {
             // Lose the record of the submitted step, as a killed controller
             // can: the same key must find the same job again.
             s.t.stop();
@@ -694,6 +726,11 @@ fn a_search_is_refused_when_it_cannot_keep_the_final_rows_apart() {
     // The marker set has one tune row for each side.
     refused(json!({"set":"garden"}), 400, "its own rows");
     refused(json!({"final_rows_per_side":9}), 400, "screen rows");
+    refused(
+        json!({"set":"garden","rows_per_side":u64::MAX}),
+        400,
+        "its own rows",
+    );
     refused(json!({"rows_per_side":17}), 400, "fit rows");
     refused(json!({"sha256":"0".repeat(64)}), 409, "current hash");
     fs::write(s.t.root.path().join("protocol"), "6").unwrap();
@@ -719,4 +756,186 @@ fn a_step_that_a_restart_left_unstarted_is_submitted_again_a_few_times() {
     assert_eq!(done["status"], "failed", "{done}");
     assert_eq!(lost().lines().count(), 5, "the first try and three more");
     assert!(s.sent("scratch_answer_check").is_empty());
+}
+
+/// Start a search whose first job does not end, and wait for that step.
+fn held(s: &Search) -> (String, String) {
+    s.flag("hold", true);
+    let id = s.start(json!({}))["id"].as_str().unwrap().to_owned();
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        let search = s.get(&id);
+        // Wait for the worker to answer: a stop must not cut its launch.
+        if let Some(job) = search["step"]["id"].as_str()
+            && ok_get(&s.t, &format!("/api/jobs/{job}"))["progress"] == "held"
+        {
+            return (id, job.to_owned());
+        }
+        assert!(Instant::now() < until, "{search}");
+        sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_step_that_was_submitted_but_not_saved_is_adopted_before_limits_and_cancel() {
+    let (judged, scores) = good();
+    let mut s = Search::new(judged, scores);
+    let (id, job) = held(&s);
+    // The controller stopped after the job was committed. No time is left.
+    s.t.stop();
+    s.database()
+        .execute(
+            "UPDATE rotation_searches SET body =
+                 json_set(json_remove(body,'$.step'), '$.request.max_hours', 1e-9)",
+            [],
+        )
+        .unwrap();
+    s.t.launch();
+    sleep(Duration::from_millis(400));
+    let search = s.get(&id);
+    assert_eq!(search["status"], "running", "{search}");
+    assert_eq!(search["step"]["id"], job, "{search}");
+    s.flag("hold", false);
+    let done = s.until(&id, "finished");
+    assert!(
+        done["reason"].as_str().unwrap().contains("time limit"),
+        "{done}"
+    );
+
+    // A cancel before the search saw its step cancels that job too.
+    let (id, job) = held(&s);
+    s.t.stop();
+    s.database()
+        .execute(
+            "UPDATE rotation_searches SET body = json_set(json_remove(body,'$.step'),
+                 '$.status', 'awaiting_review') WHERE id = ?1",
+            [&id],
+        )
+        .unwrap();
+    s.restart();
+    s.act(&id, "cancel");
+    let job = settle(&s.t, &json!({"id":job}));
+    assert_eq!(job["state"], "cancelled", "{job}");
+}
+
+#[test]
+fn a_cancel_during_restart_reconciliation_is_not_submitted_again() {
+    let (judged, scores) = good();
+    let mut s = Search::new(judged, scores);
+    let (id, job) = held(&s);
+    s.t.stop();
+    s.database()
+        .execute(
+            "UPDATE jobs SET state = 'failed', body = json_set(body, '$.state', 'failed',
+                 '$.cancel_requested', json('true'), '$.error',
+                 'Interrupted job was not running on its worker; not restarted automatically')
+             WHERE id = ?1",
+            [&job],
+        )
+        .unwrap();
+    s.t.launch();
+    let done = s.until(&id, "cancelled");
+    assert!(done["reason"].as_str().unwrap().contains(&job), "{done}");
+    assert_eq!(s.sent("scratch_answer_check").len(), 1);
+}
+
+#[test]
+fn a_search_behind_a_hundred_newer_records_still_runs_and_holds_its_worker() {
+    let (judged, scores) = good();
+    let s = Search::new(judged, scores);
+    let (id, _) = held(&s);
+    s.database()
+        .execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100)
+             INSERT INTO rotation_searches(id, body)
+             SELECT 'newer-' || i, json_set(body, '$.id', 'newer-' || i, '$.status', 'cancelled')
+             FROM rotation_searches, n",
+            [],
+        )
+        .unwrap();
+    ok(&s.t, &s.route(), s.request(json!({})), 409);
+    s.flag("hold", false);
+    s.until(&id, "awaiting_review");
+}
+
+#[test]
+fn a_changed_judge_ends_the_rounds_and_leaves_the_result_untested() {
+    let (judged, scores) = good();
+    let s = Search::new(judged, scores);
+    let id = s.start(json!({}))["id"].as_str().unwrap().to_owned();
+    s.until(&id, "awaiting_review");
+    let path = s.t.root.path().join("search-plan.json");
+    let mut plan: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let first = plan["identity"].clone();
+    plan["identity"] = json!("0".repeat(64));
+    fs::write(&path, plan.to_string()).unwrap();
+    s.act(&id, "continue");
+    let done = s.until(&id, "finished");
+    assert!(
+        done["reason"].as_str().unwrap().contains("judge changed"),
+        "{done}"
+    );
+    assert_eq!(done["final_test"]["tested"], false, "{done}");
+    assert!(
+        done["final_test"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("judge changed")
+    );
+    let checks = s.sent("scratch_answer_check");
+    assert!(
+        checks[1..]
+            .iter()
+            .all(|job| job["options"]["stock"]["judge_identity"] == first)
+    );
+}
+
+#[test]
+fn the_start_revision_of_another_search_keeps_its_files() {
+    let s = Search::new(
+        vec![
+            targets(8),
+            targets(6),
+            targets(6),
+            targets(4),
+            targets(2),
+            targets(0),
+            targets(0),
+        ],
+        vec![
+            score(1.0, 0.01),
+            score(1.01, 0.01),
+            score(1.02, 0.01),
+            score(1.03, 0.01),
+        ],
+    );
+    let id = s.start(json!({"rounds":4,"target_refusal_rate":0.0}))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let paused = s.until(&id, "awaiting_review");
+    let first = paused["made"][0]["revision_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let row = s.revision(&first);
+    // A second search starts from the first revision of this one.
+    let mut body = s.request(json!({"target_refusal_rate":0.9}));
+    body["sha256"] = row["sha256"].clone();
+    let other = ok(
+        &s.t,
+        &format!("/api/scratch/{first}/search_rotations"),
+        body,
+        202,
+    );
+    s.until(other["id"].as_str().unwrap(), "finished");
+    s.act(&id, "continue");
+    s.until(&id, "finished");
+    let until = Instant::now() + Duration::from_secs(10);
+    while s.get(&id)["made"][1]["files_removed"] != true {
+        assert!(Instant::now() < until, "{}", s.get(&id));
+        sleep(Duration::from_millis(30));
+    }
+    assert_eq!(s.get(&id)["made"][0]["files_removed"], false);
+    assert!(s.revision(&first).get("files_removed_by").is_none());
 }
