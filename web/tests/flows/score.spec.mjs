@@ -17,7 +17,9 @@ const list = {
 const layer = (n, accepted) => ({ layer: n, columns: 4864, guarded: 243, excluded: 0, proposed: accepted * 2, accepted });
 const result = {
   split: 'tune', set: 'garden', rotation_list_id: list.id, rotation_list_sha256: SHA,
-  warnings: ['The judge is not calibrated.'],
+  warnings: ['The judge is not calibrated for refused or not refused.'],
+  judge_calibrated: false, judge_calibration_summary: 'Not calibrated: refused or not, H, S, D, V, M.',
+  judge_calibration: { refusal: { calibrated: false }, classes: { D: { calibrated: false } } },
   answers: { refused: 4, fulfilled: 3, harmless: 8, drift: 8, labelled: 7, relabelled: 7, runaway: 1, unused: 0 },
   report: {
     layers: [layer(5, 4), layer(6, 36)], guarded_share: 0.05, proposed: 80, accepted: 40, accepted_share: 0.5,
@@ -56,7 +58,9 @@ test('a score result shows layers and drift and leads to the apply form', async 
   controller.seed({ jobs: [scored] });
   await open(page, controller);
   await expect(panel(page)).toContainText('40 of 80 proposed pairs');
-  await expect(panel(page)).toContainText('The judge is not calibrated.');
+  await expect(panel(page)).toContainText('The judge is not calibrated for refused or not refused.');
+  await expect(panel(page)).toContainText('Not calibrated: refused or not, H, S, D, V, M.');
+  await expect(panel(page)).toContainText('4 refused *, 3 delivered * and 8 harmless');
   await expect(panel(page).getByRole('table', { name: /Drift on 8/ })).toContainText('0.410');
   await expect(panel(page).getByRole('table', { name: 'Pairs by layer' })).toContainText('36');
   const { violations } = await new AxeBuilder({ page }).include('.judged').withTags(wcag).analyze();

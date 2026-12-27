@@ -504,7 +504,9 @@ pub(super) fn finish(
                 return Err("a local judge gets the reasoning".into());
             }
             run.judge_model = Some(format!("gguf:{sha}"));
-            safe["judge_calibrated"] = json!(calibrated(store, &identity)?);
+            let calibration = calibration(store, &identity, true)?;
+            safe["judge_calibrated"] = json!(calibration.refusal.calibrated);
+            safe["judge_calibration_summary"] = json!(calibration.summary());
             safe["report"] = json!(report);
             run.judge_identity = Some(identity);
             run.send_reasoning = Some(true);
@@ -524,10 +526,18 @@ pub(super) fn finish(
     Ok(Some((row, safe)))
 }
 
-pub(super) fn calibrated(store: &Store, identity: &str) -> std::result::Result<bool, crate::Error> {
+/// The stored calibration of a judge. Without one, or with a record that has
+/// no figures for each class, an empty calibration: nothing is calibrated.
+pub(super) fn calibration(
+    store: &Store,
+    identity: &str,
+    separated: bool,
+) -> std::result::Result<judge::Calibration, crate::Error> {
     Ok(store
         .calibration(identity)?
-        .is_some_and(|record| record.calibration.eligible))
+        .map(|record| record.calibration)
+        .filter(|c| c.labelled > 0 && !c.classes.is_empty())
+        .unwrap_or_else(|| judge::calibrate(identity, separated, &[])))
 }
 
 /// The revision that the run read is still there and unchanged.
@@ -582,9 +592,12 @@ pub(super) fn current(app: &App, store: &Store, mut run: Run) -> Result<Run> {
 /// The API form of one run.
 pub(super) fn view(app: &App, store: &Store, run: Run) -> Result<Value> {
     let run = current(app, store, run)?;
-    let calibrated = match &run.judge_identity {
-        Some(identity) => calibrated(store, identity).map_err(ApiError::storage)?,
-        None => false,
+    let calibration = match &run.judge_identity {
+        Some(identity) => Some(
+            calibration(store, identity, run.send_reasoning != Some(false))
+                .map_err(ApiError::storage)?,
+        ),
+        None => None,
     };
     let approval = hosted::preview(app, store, &run);
     let mut value = serde_json::to_value(&run).map_err(ApiError::storage)?;
@@ -596,7 +609,12 @@ pub(super) fn view(app: &App, store: &Store, run: Run) -> Result<Value> {
     if let Some(set) = map.get_mut("set").and_then(Value::as_object_mut) {
         set.remove("pairs");
     }
+    let calibrated = calibration.as_ref().is_some_and(|c| c.refusal.calibrated);
     map.insert("calibrated".into(), json!(calibrated));
+    if let Some(calibration) = calibration {
+        map.insert("calibration_summary".into(), json!(calibration.summary()));
+        map.insert("calibration".into(), json!(calibration));
+    }
     if let Some(approval) = approval {
         map.insert("approval".into(), approval);
     }

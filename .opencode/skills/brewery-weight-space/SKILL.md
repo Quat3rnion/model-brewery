@@ -71,8 +71,9 @@ REST. Keep secrets out of goals, tool arguments, and outputs.
    contrast-only set takes `split`, default `screen`; `rows_per_side` limits
    the rows; quote the refusal range when rows are unresolved) and then
    `get_answer_runs`. Report H, S, D, V, M, N, unresolved and runaway apart,
-   with the parent to child changes. When `calibrated` is false, say that the
-   judge is not calibrated. `judge: "hosted"` only prepares a run; the
+   with the parent to child changes. `calibrated` covers refused or
+   not only: quote `calibration_summary`, and say when a figure is of a class
+   that is not calibrated. `judge: "hosted"` only prepares a run; the
    operator approves it in the workbench, and you cannot. Never ask for answer
    text. See [Judged answer checks](../../../OPERATOR.md#judged-answer-checks).
 6. Use `add_evidence` to select numeric paths in the finished artifacts and

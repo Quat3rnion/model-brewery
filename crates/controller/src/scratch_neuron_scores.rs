@@ -320,10 +320,15 @@ pub(super) fn finish(
         .scratch(&run.scratch_id)?
         .filter(|r| r.state != RevisionState::Discarded && r.sha256 == options.model_sha256)
         .ok_or("private revision is no longer available")?;
-    let calibrated = match &run.judge_identity {
-        Some(identity) => answers::calibrated(store, identity)?,
-        None => false,
+    let calibration = match &run.judge_identity {
+        Some(identity) => Some(answers::calibration(
+            store,
+            identity,
+            run.send_reasoning != Some(false),
+        )?),
+        None => None,
     };
+    let calibrated = calibration.as_ref().is_some_and(|c| c.refusal.calibrated);
     let split = match run.set.split {
         Some(judge::SetSplit::Fit) => "fit",
         Some(judge::SetSplit::Screen) => "screen",
@@ -345,7 +350,7 @@ pub(super) fn finish(
         ));
     }
     if !calibrated {
-        warnings.push("The judge is not calibrated.".into());
+        warnings.push("The judge is not calibrated for refused or not refused.".into());
     }
     if row.sha256 != row.provenance.parent_sha256 {
         warnings.push(
@@ -376,6 +381,13 @@ pub(super) fn finish(
     map.insert("set".into(), json!(run.set.name));
     map.insert("split".into(), json!(split));
     map.insert("judge_calibrated".into(), json!(calibrated));
+    if let Some(calibration) = calibration {
+        map.insert(
+            "judge_calibration_summary".into(),
+            json!(calibration.summary()),
+        );
+        map.insert("judge_calibration".into(), json!(calibration));
+    }
     map.insert("warnings".into(), json!(warnings));
     if let Some(list) = list {
         map.insert("rotation_list_id".into(), json!(list.id));

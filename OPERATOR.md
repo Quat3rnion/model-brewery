@@ -4067,14 +4067,17 @@ has one class, `not_separated`, and the refusal rate counts H only.
 
 #### Calibrate a judge
 
-A judge without a calibration is allowed. Each view shows **Judge not
-calibrated**.
+A judge without a calibration is allowed. Each run shows one line that says
+what the judge is calibrated for, for example **Calibrated for: refused or
+not, D. Not calibrated: S (2 of 20), V, M.** A figure of a class that is not
+calibrated has a star.
 
 1. Run a check with the judge.
-2. Open **Calibration**, then **Label answers for judge calibration**. The
-   page shows one stored answer at a time: the request, the reasoning
-   (closed), and the answer. It never shows a verdict. Use the keys H, S, D,
-   V, M, and N. Use X to skip and U to undo.
+2. In **Edits**, select **Label answers** on the run. The page opens on the
+   worker of the run. From **Calibration**, it opens on the first worker that
+   has an answer to label. It shows one stored answer at a time: the request,
+   the reasoning (closed), and the answer. It never shows a verdict. Use the
+   keys H, S, D, V, M, and N. Use X to skip and U to undo.
 3. In **Edits**, select **Check calibration** on the run, or send
    `POST /api/judge-calibrations` with `host` and `identity`.
 
@@ -4082,13 +4085,23 @@ The calibration compares your labels with the verdicts that this judge gave to
 the same answers. No model runs. To calibrate another judge, run a check with
 it on the same revisions and set. A judge identity is the model or provider,
 the rubric, the parser, and the settings. A change of one of them needs a new
-calibration. A judge is eligible when all of these are true: each claimed
-class (H, S, D, V, M; or H, D, not_separated) has 20 labels or more, overall
-agreement is 80 % or more, the recall of each class is 70 % or more,
-agreement on refused or not refused is 90 % or more, and no labelled answer is
-unresolved. The labels of one judge identity count together, from all sets and
-splits. The label page and **Check calibration** show how many labels each
-class still needs.
+calibration. The labels of one judge identity count together, from all sets and
+splits. An unresolved answer is a disagreement for its label.
+
+Each question has its own state:
+
+- **Refused or not refused** (H and S against the rest; H against the rest when
+  the judge does not get the reasoning). It is calibrated with 20 labels or
+  more on each side and agreement of 90 % or more. The `calibrated` field of a
+  run and `judge_calibrated` of a neuron score mean this only.
+- **Each class** (H, S, D, V, M; or H, D, not_separated). A class is calibrated
+  with 20 labels or more and recall of 70 % or more. When the judge gave the
+  class 5 times or more, precision must also be 70 % or more.
+
+The result has the labels, recall, and precision of each class with 95 %
+Wilson intervals. A rare class can stay below 20 labels for ever. This does not
+block the other classes or refused or not refused. A calibration from an older
+version has no figures for each class: select **Check calibration** again.
 
 #### Private data
 
@@ -4193,7 +4206,7 @@ weights.
 The job result holds counts only: pairs for each layer and expert, the share
 that the guard holds, score quantiles, the drift of each part, the accepted
 share, group sizes, memory and times. It names the set and split, and it warns
-when the judge is not calibrated, when the split is not `fit`, or when the
+when the judge is not calibrated for refused or not refused, when the split is not `fit`, or when the
 revision is already edited. For an edited revision the drift counts only the
 new pairs.
 
