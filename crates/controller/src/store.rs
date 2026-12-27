@@ -25,6 +25,7 @@ pub(crate) mod history;
 mod interventions;
 mod registered_evaluation;
 mod rotation;
+mod rotation_search;
 mod sae;
 mod scratch;
 
@@ -221,6 +222,7 @@ impl Store {
              CREATE INDEX IF NOT EXISTS scratch_parent ON scratch_revisions(parent_id, state);",
         )?;
         answers::install(&conn)?;
+        rotation_search::install(&conn)?;
         history::install(&conn)?;
         crate::feed::install(&conn)?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;

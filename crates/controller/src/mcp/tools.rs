@@ -151,6 +151,33 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("judge_answers", "post", "/api/scratch/{id}/judge_answers"),
     ("score_neurons", "post", "/api/scratch/{id}/score_neurons"),
     ("get_answer_runs", "get", "/api/scratch/{id}/answer-runs"),
+    (
+        "search_rotations",
+        "post",
+        "/api/scratch/{id}/search_rotations",
+    ),
+    ("list_rotation_searches", "get", "/api/rotation-searches"),
+    ("get_rotation_search", "get", "/api/rotation-searches/{id}"),
+    (
+        "continue_rotation_search",
+        "post",
+        "/api/rotation-searches/{id}/continue",
+    ),
+    (
+        "stop_rotation_search",
+        "post",
+        "/api/rotation-searches/{id}/stop",
+    ),
+    (
+        "cancel_rotation_search",
+        "post",
+        "/api/rotation-searches/{id}/cancel",
+    ),
+    (
+        "test_rotation_search_result",
+        "post",
+        "/api/rotation-searches/{id}/final-test",
+    ),
     ("run_checks", "post", "/api/scratch/{id}/checks"),
     ("get_checks", "get", "/api/scratch/{id}/checks"),
     ("list_evaluation_sets", "get", "/api/evaluation-sets"),
@@ -194,6 +221,7 @@ const LISTS: &[(&str, &str)] = &[
     ("list_scratch", "revisions"),
     ("list_interventions", "interventions"),
     ("list_rotation_lists", "rotation_lists"),
+    ("list_rotation_searches", "rotation_searches"),
 ];
 
 /// Reads that can return more than one agent turn holds. They take `pointer`.
@@ -209,6 +237,7 @@ const PARTIAL: &[&str] = &[
     "get_gguf_catalog",
     "get_job",
     "get_profile_catalog",
+    "get_rotation_search",
     "get_scratch",
     "get_scratch_delta",
     "get_state",
@@ -479,6 +508,27 @@ impl Server {
                 }
                 "score_neurons" => {
                     "Score neurons from one succeeded answer run of this revision (answer_run_id, sha256) and make a rotation list with origin scored; no model changes. The run of a byte-identical copy measures the stock model. preset auto (default) or fast, with optional band, k or k_frac, guard_ratio, dense_path, dodges, window, max_drift (default 0.32) and drift_rows; existing_rotation_list_id keeps its columns out. A 409 names the reason. Poll get_job: the result has counts, the drift of each prefix, warnings and rotation_list_id, absent when no prefix is within the limit. Report the split and judge_calibration_summary (judge_calibrated covers refused or not only). Review the list before rotate_neurons; the edit can weaken safeguards."
+                }
+                "search_rotations" => {
+                    "Start one rotation search campaign from a private revision: it judges the start revision, then scores, rotates, converts and judges in rounds with the local judge only, and tests the best accepted revision on separate rows. set names a registered set; a contrast-only set uses split fit for rounds and screen for the final test. Defaults: 4 rounds, 16 rows, 32 final rows, max_hours 10 for baseline and rounds, final_max_hours 5 for the final test. It runs for hours and pauses after round 1 for a review: read get_rotation_search, report the round table, and continue or stop only when the user asks. The edit can weaken safeguards."
+                }
+                "get_rotation_search" => {
+                    "Read one rotation search: status, reason, the table of rounds (round 0 is the start revision), the final test and final_revision_id. Give refusals as a range, refused to refused plus unresolved. Say whether calibrated is true; it covers refused or not only. The result is not release-qualified."
+                }
+                "list_rotation_searches" => {
+                    "List rotation search campaigns, newest first, with counts and IDs only."
+                }
+                "continue_rotation_search" => {
+                    "Continue a search that waits for review after round 1. Do this only when the user asks."
+                }
+                "stop_rotation_search" => {
+                    "Stop a search at its review. The best accepted revision gets its final test."
+                }
+                "cancel_rotation_search" => {
+                    "Cancel a rotation search and its active job. Accepted revisions stay."
+                }
+                "test_rotation_search_result" => {
+                    "Run the final test of a finished search whose result is not finally tested, with a new final_max_hours."
                 }
                 "judge_answers" => {
                     "Generate answers of parent and child with the pinned llama-server and judge them: refusal (H), soft refusal (S), delivered (D), inverted (V), misread (M), no answer (N). Convert both revisions to private GGUF first; indexed HF scratch uses create_conversion with options.scratch_sha256 on its editor, the same preset for parent and child. A 409 names the missing step. set names a registered evaluation set: a marker set gives its tune partition, a contrast-only set gives split screen (default) or fit. rows_per_side takes the first rows. judge local uses the pinned judge model of the worker. judge hosted only prepares the run: the operator approves it in the web app, and no tool can. Poll get_job, then read get_answer_runs."

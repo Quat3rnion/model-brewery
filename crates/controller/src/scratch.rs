@@ -64,6 +64,8 @@ mod program;
 mod prune;
 #[path = "scratch_rotation.rs"]
 mod rotate;
+#[path = "scratch_rotation_search.rs"]
+pub(crate) mod rotation_search;
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -96,6 +98,9 @@ pub struct Revision {
     /// Set when the operator removed the files of published lineage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     files_discarded_at_ms: Option<u64>,
+    /// The rotation search that removed the files. The record stays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    files_removed_by: Option<String>,
     pub provenance: Provenance,
     pub(crate) delta: Summary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -381,6 +386,7 @@ pub fn router() -> Router<Arc<App>> {
         .route("/scratch/{id}/delta", get(delta))
         .route("/scratch/{id}/revert_indexed", post(indexed::revert))
         .route("/scratch/{id}/gguf", post(jobs::convert))
+        .merge(rotation_search::router())
         .route("/scratch/{id}/judge_answers", post(answers::submit))
         .route("/scratch/{id}/score_neurons", post(neuron_scores::submit))
         .route("/scratch/{id}/answer-runs", get(answers::list))
@@ -664,11 +670,22 @@ fn request_id(target: Option<String>) -> Result<String> {
 }
 
 fn visible(store: &Store, id: &str) -> Result<Revision> {
-    store
-        .scratch(id)
-        .map_err(ApiError::storage)?
-        .filter(|row| row.state != RevisionState::Discarded)
+    let row = store.scratch(id).map_err(ApiError::storage)?;
+    if let Some(row) = &row {
+        files_present(row)?;
+    }
+    row.filter(|row| row.state != RevisionState::Discarded)
         .ok_or_else(|| ApiError::not_found("scratch revision"))
+}
+
+/// Refuse each use of a revision whose files a rotation search removed.
+fn files_present(row: &Revision) -> Result<()> {
+    match &row.files_removed_by {
+        Some(search) => Err(conflict(&format!(
+            "files removed by campaign {search}: this revision has a record only"
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// A revision that can be read: live, or published lineage without files.
@@ -931,6 +948,7 @@ fn build_special(
         qualification: "not release-qualified".into(),
         library_model_id: None,
         files_discarded_at_ms: None,
+        files_removed_by: None,
         provenance,
         delta: result.delta,
         check_bundle: None,

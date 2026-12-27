@@ -1,5 +1,8 @@
 //! Judged answer checks against a mock local worker and a recording provider.
 use super::{agent, *};
+
+#[path = "rotation_search.rs"]
+mod search;
 use brewery_worker::judge::{self, Class, Finish, Judged, Role, Row, Side, Verdict};
 
 const SECRET_ANSWER: &str = "PRIVATE-ANSWER";

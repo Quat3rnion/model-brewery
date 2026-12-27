@@ -1613,7 +1613,7 @@ async fn save_profile(
     Ok((StatusCode::OK, Json(existing)))
 }
 
-async fn add_conversion(
+pub(crate) async fn add_conversion(
     State(app): State<Shared>,
     headers: HeaderMap,
     payload: std::result::Result<Json<NewConversion>, JsonRejection>,

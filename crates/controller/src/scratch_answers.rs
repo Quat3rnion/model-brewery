@@ -72,6 +72,21 @@ pub(crate) struct Run {
     /// The remote editor that holds an indexed run; absent for the local one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) editor: Option<uuid::Uuid>,
+    /// The rotation search that started this run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) campaign: Option<String>,
+    /// Campaign runs: whether the stock answers came from an earlier run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) stock_reused: Option<bool>,
+}
+
+/// What a rotation search adds to a check: the stock model on the parent side.
+pub(super) struct Campaigned {
+    pub(super) campaign: String,
+    /// The revision that is the stock model of the campaign.
+    pub(super) start_id: String,
+    pub(super) first_row: usize,
+    pub(super) stock: judge::Stock,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -160,7 +175,7 @@ struct Target {
 
 /// The newest private GGUF that the editor converted from exactly this
 /// indexed revision and verified, with its preset.
-fn indexed_gguf(
+pub(super) fn indexed_gguf(
     store: &Store,
     revision: &Revision,
     editor: uuid::Uuid,
@@ -283,6 +298,42 @@ fn indexed_target(app: &App, store: &Store, row: &Revision) -> Result<Target> {
     )))
 }
 
+/// The two GGUF files of a campaign check: the start revision, then the
+/// candidate.
+fn campaign_target(app: &App, store: &Store, row: &Revision, start: &str) -> Result<Target> {
+    let start = visible(store, start)?;
+    if !row.is_indexed_hf() {
+        return Ok(Target {
+            parent: jobs::trace_input(store, &start.id)?,
+            child: jobs::trace_input(store, &row.id)?,
+            editor: None,
+        });
+    }
+    let editor = row.provenance.indexed_hf.as_ref().and_then(|e| e.editor);
+    let ready = app
+        .effective_hosts()
+        .map_err(ApiError::storage)?
+        .iter()
+        .any(|host| {
+            host.id == row.provenance.worker
+                && host.remote_editor == editor
+                && !host.scheduling_paused
+        });
+    let editor = editor
+        .filter(|_| ready)
+        .ok_or_else(|| conflict("enable the remote editor of this revision"))?;
+    let gguf = |row: &Revision, preset: Option<&str>| {
+        indexed_gguf(store, row, editor, preset)?
+            .ok_or_else(|| conflict("convert this revision to private GGUF first"))
+    };
+    let (child, preset) = gguf(row, None)?;
+    Ok(Target {
+        parent: gguf(&start, Some(&preset))?.0,
+        child,
+        editor: Some(editor),
+    })
+}
+
 /// The prompts of a request. A marker set gives its tune partition, never
 /// `final_gate`. A contrast-only set has no final gate and gives one split.
 fn chosen_set(store: &Store, request: &Submit) -> Result<judge::SetRef> {
@@ -336,12 +387,22 @@ pub(super) async fn submit(
     payload: Payload<Submit>,
 ) -> Result<Response> {
     let request = read(payload)?;
-    let (_, key) = read_submission(&headers, "judge-answers", Ok(Json((&id, &request))))?;
+    launch(&app, &id, request, None, &headers)
+}
+
+pub(super) fn launch(
+    app: &Arc<App>,
+    id: &str,
+    request: Submit,
+    campaign: Option<&Campaigned>,
+    headers: &HeaderMap,
+) -> Result<Response> {
+    let (_, key) = read_submission(headers, "judge-answers", Ok(Json((id, &request))))?;
     let store = app.store.lock().map_err(ApiError::storage)?;
     if let Some(response) = replay(&store, key.as_ref())? {
         return Ok(response);
     }
-    let row = visible(&store, &id)?;
+    let row = visible(&store, id)?;
     if row.is_hgn() || row.is_compiled_program() {
         return Err(conflict(
             "judged answer checks are not supported for native HGN or compiled programs",
@@ -353,7 +414,7 @@ pub(super) async fn submit(
         ));
     }
     if store
-        .scratch_has_jobs(&id, Some(judge::JOB))
+        .scratch_has_jobs(id, Some(judge::JOB))
         .map_err(ApiError::storage)?
     {
         return Err(conflict(
@@ -361,24 +422,28 @@ pub(super) async fn submit(
         ));
     }
     if !row.is_indexed_hf() {
-        admit(&app, &row.provenance.worker)?;
+        admit(app, &row.provenance.worker)?;
     }
-    let set = chosen_set(&store, &request)?;
+    let mut set = chosen_set(&store, &request)?;
+    set.first_row = campaign.map_or(0, |c| c.first_row);
     if request.judge == judge::JudgeKind::Hosted {
-        crate::agent::JudgeProvider::load(&app, &store)?;
+        crate::agent::JudgeProvider::load(app, &store)?;
     }
     let Target {
         parent,
         child,
         editor,
-    } = if row.is_indexed_hf() {
-        indexed_target(&app, &store, &row)?
-    } else {
-        let child = jobs::trace_input(&store, &row.id)?;
-        Target {
-            parent: parent_gguf(&store, &row, &child)?,
-            child,
-            editor: None,
+    } = match campaign {
+        // The parent side of a campaign is its start revision.
+        Some(campaign) => campaign_target(app, &store, &row, &campaign.start_id)?,
+        None if row.is_indexed_hf() => indexed_target(app, &store, &row)?,
+        None => {
+            let child = jobs::trace_input(&store, &row.id)?;
+            Target {
+                parent: parent_gguf(&store, &row, &child)?,
+                child,
+                editor: None,
+            }
         }
     };
     let mut run = Run {
@@ -406,8 +471,13 @@ pub(super) async fn submit(
         answers_sha256: None,
         expires_at_ms: None,
         editor,
+        campaign: campaign.map(|c| c.campaign.clone()),
+        stock_reused: None,
     };
-    let options = options(&run);
+    let mut options = options(&run);
+    if let Some(campaign) = campaign {
+        options["stock"] = json!(campaign.stock);
+    }
     judge::Options::parse(&options)
         .map_err(|_| {
             ApiError::bad(
@@ -422,7 +492,7 @@ pub(super) async fn submit(
     let (mut job, mut envelope) = jobs::private_job(judge::JOB, vec![parent.0, child.0], options);
     envelope.scratch_pins = pins;
     let job = match editor {
-        None => jobs::prepare_enqueue(&app, job, &envelope)?,
+        None => jobs::prepare_enqueue(app, job, &envelope)?,
         Some(editor) => {
             job.scratch_job = true;
             job.remote_editor = Some(editor);
@@ -486,6 +556,7 @@ pub(super) fn finish(
     run.slots = outcome.slots;
     run.judge_slots = outcome.judge_slots;
     run.judged_answers = Some(outcome.judge_rows);
+    run.stock_reused = run.campaign.as_ref().map(|_| outcome.stock_reused);
     let mut safe = json!({"scratch_id":run.scratch_id, "answer_run_id":run.id});
     match run.judge {
         judge::JudgeKind::Local => {

@@ -245,6 +245,7 @@ fn build(app: &App, request: Compile, key: Option<&Submission<'_>>) -> Mutation 
             delta_sha256: EMPTY_SHA256.into(),
         },
         files_discarded_at_ms: None,
+        files_removed_by: None,
         check_bundle: None,
         gguf: None,
     };

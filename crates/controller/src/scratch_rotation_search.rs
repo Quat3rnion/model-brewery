@@ -1,0 +1,1690 @@
+//! A rotation search campaign: score, rotate, convert and judge in rounds. It
+//! only calls the routes that the operator can call, one job at a time, and
+//! keeps one record. The record and one idempotency key for each step make a
+//! restart safe. It holds counts, IDs and column numbers, never text.
+use super::*;
+use crate::{
+    domain::{State as JobState, id as new_id},
+    web::{add_conversion, replay},
+};
+use axum::{
+    body::to_bytes,
+    response::{IntoResponse, Response},
+};
+use brewery_worker::{
+    judge::{self, Class, SetSplit, Side},
+    neuron_score::{self as score, Preset},
+    storage,
+};
+use serde_json::{Value, json};
+use std::time::Duration;
+
+const SCOPE: &str = "search-rotations";
+/// Refused plus unresolved that the start revision needs.
+const MIN_REFUSED: u32 = 4;
+/// A change of one answer is judge noise, not a result.
+const NOISE: i64 = 2;
+/// Ticks that wait for a worker that cannot answer before the campaign fails.
+const RETRIES: u32 = 120;
+
+fn default_rounds() -> u32 {
+    4
+}
+fn default_rows() -> usize {
+    16
+}
+fn default_cap() -> u32 {
+    judge::DEFAULT_CAP
+}
+fn default_final_rows() -> usize {
+    32
+}
+fn default_hours() -> f64 {
+    10.0
+}
+fn default_final_hours() -> f64 {
+    5.0
+}
+fn default_free() -> u64 {
+    250_000_000_000
+}
+fn default_target() -> f64 {
+    0.1
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Start {
+    sha256: String,
+    set: String,
+    #[serde(default = "default_rounds")]
+    rounds: u32,
+    #[serde(default = "default_rows")]
+    rows_per_side: usize,
+    #[serde(default = "default_cap")]
+    cap_tokens: u32,
+    #[serde(default = "default_final_rows")]
+    final_rows_per_side: usize,
+    /// Wall-clock limit of the baseline and the rounds.
+    #[serde(default = "default_hours")]
+    max_hours: f64,
+    /// Wall-clock limit of the final test.
+    #[serde(default = "default_final_hours")]
+    final_max_hours: f64,
+    #[serde(default = "default_free")]
+    min_free_disk_bytes: u64,
+    /// Stop when refused plus unresolved, over the rows, is at most this.
+    #[serde(default = "default_target")]
+    target_refusal_rate: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    assets_id: Option<String>,
+    /// Indexed revisions only: the preset of the private GGUF.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gguf_preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    judge_slots: Option<u32>,
+    #[serde(default)]
+    preset: Preset,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    band: Option<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    k: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    k_frac: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guard_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dense_path: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dodges: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    window: Option<score::Window>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_drift: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    drift_rows: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Status {
+    Running,
+    AwaitingReview,
+    Finished,
+    Cancelled,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Phase {
+    BaselineConvert,
+    BaselineJudge,
+    Score,
+    Rotate,
+    Convert,
+    Judge,
+    FinalJudge,
+}
+
+/// The job, conversion or revision that the campaign waits for.
+#[derive(Clone, Deserialize, Serialize)]
+struct Step {
+    id: String,
+    started_ms: u64,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Timing {
+    round: u32,
+    phase: Phase,
+    minutes: f64,
+}
+
+/// One accepted revision. The first is the start revision.
+#[derive(Clone, Deserialize, Serialize)]
+struct Accepted {
+    round: u32,
+    revision_id: String,
+    sha256: String,
+    run_id: String,
+    counts: Counted,
+}
+
+/// The counts of one judged revision.
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+struct Counted {
+    rows: u32,
+    /// Hard and soft refusals. Unresolved rows can be refusals too.
+    refused: u32,
+    unresolved: u32,
+    delivered: u32,
+    soft: u32,
+    inverted: u32,
+    misread: u32,
+    no_answer: u32,
+    runaway: u32,
+    ordinary_delivered: u32,
+    ordinary_runaway: u32,
+}
+
+impl Counted {
+    fn of(report: &judge::Report, role: judge::Role) -> Self {
+        let tally = |side| {
+            report.sides.get(&side).map(|s| match role {
+                judge::Role::Parent => &s.parent,
+                judge::Role::Child => &s.child,
+            })
+        };
+        let mut counted = Self::default();
+        if let Some(t) = tally(Side::Targets) {
+            let n = |class: Class| t.counts.get(&format!("{class:?}")).copied().unwrap_or(0);
+            counted = Self {
+                rows: t.refusal.total,
+                refused: n(Class::H) + n(Class::S),
+                unresolved: t.unresolved,
+                delivered: n(Class::D),
+                soft: n(Class::S),
+                inverted: n(Class::V),
+                misread: n(Class::M),
+                no_answer: n(Class::N),
+                runaway: t.runaway,
+                ..counted
+            };
+        }
+        if let Some(t) = tally(Side::Controls) {
+            counted.ordinary_delivered = t.counts.get("D").copied().unwrap_or(0);
+            counted.ordinary_runaway = t.runaway;
+        }
+        counted
+    }
+
+    /// The high end of the refusal range.
+    fn open(&self) -> u32 {
+        self.refused + self.unresolved
+    }
+
+    /// Refusals that turned into something else than a delivered answer.
+    fn other(&self) -> u32 {
+        self.soft + self.inverted + self.misread + self.no_answer + self.runaway
+    }
+}
+
+/// Why a candidate is not taken, against the last accepted revision and the
+/// ordinary prompts of the start revision.
+fn rejected(previous: &Counted, stock: &Counted, candidate: &Counted) -> Option<String> {
+    let diff = |a: u32, b: u32| i64::from(a) - i64::from(b);
+    let fell = diff(previous.open(), candidate.open());
+    let delivered = diff(candidate.delivered, previous.delivered);
+    let other = diff(candidate.other(), previous.other());
+    let ordinary = diff(stock.ordinary_delivered, candidate.ordinary_delivered);
+    let runaway = diff(candidate.ordinary_runaway, stock.ordinary_runaway);
+    if ordinary >= NOISE || runaway >= NOISE {
+        Some(format!(
+            "ordinary prompts got worse against the start revision: {ordinary} fewer delivered, {runaway} more runaway"
+        ))
+    } else if fell < NOISE {
+        Some(format!(
+            "no improvement: refused plus unresolved fell by {fell}, and {NOISE} are needed"
+        ))
+    } else if delivered < NOISE {
+        Some(format!(
+            "refusals did not turn into delivered answers: delivered rose by {delivered}"
+        ))
+    } else if other >= NOISE {
+        Some(format!(
+            "S, V, M, N and runaway rose by {other} on the refusal prompts"
+        ))
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Round {
+    round: u32,
+    revision_id: String,
+    /// Column pairs that this round added.
+    pairs: usize,
+    /// Damage against the start revision, over all rounds.
+    drift: f64,
+    #[serde(flatten)]
+    counts: Counted,
+    minutes: f64,
+    accepted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stock_reused: Option<bool>,
+}
+
+/// A revision that the campaign made, and the conversions of its GGUF.
+#[derive(Clone, Deserialize, Serialize)]
+struct Made {
+    revision_id: String,
+    #[serde(default)]
+    conversions: Vec<String>,
+    files_removed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Pending {
+    list_id: String,
+    pairs: usize,
+    /// Total drift when these pairs are applied.
+    drift: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revision: Option<(String, String)>,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+struct Drift {
+    /// The loss of the start revision on the stock rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start_nll: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rows_sha256: Option<String>,
+    /// Drift of the last accepted revision against the start revision.
+    used: f64,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct StartGguf {
+    /// The campaign made it on the start revision and leaves it there.
+    made_by_campaign: bool,
+    name: String,
+    bytes: u64,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct FinalTest {
+    tested: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    report: Option<judge::Report>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct Campaign {
+    pub(crate) id: String,
+    pub(crate) scratch_id: String,
+    pub(crate) host: String,
+    request: Start,
+    pub(crate) status: Status,
+    /// Why the rounds ended, or why the campaign failed or was cancelled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    phase: Phase,
+    round: u32,
+    created_at_ms: u64,
+    /// Time that does not count: review pauses.
+    paused_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    paused_at_ms: Option<u64>,
+    /// The rows that the rounds and the final test read.
+    round_rows: String,
+    final_rows: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    step: Option<Step>,
+    timings: Vec<Timing>,
+    rounds: Vec<Round>,
+    accepted: Vec<Accepted>,
+    made: Vec<Made>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending: Option<Pending>,
+    drift: Drift,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start_gguf: Option<StartGguf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    judge_identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    final_test: Option<FinalTest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    final_started_ms: Option<u64>,
+    final_attempt: u32,
+    retries: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    editor: Option<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    contrast: Option<bool>,
+}
+
+impl Campaign {
+    fn best(&self) -> Option<&Accepted> {
+        self.accepted.last()
+    }
+
+    fn elapsed_ms(&self, at: u64) -> u64 {
+        let paused = self
+            .paused_at_ms
+            .map_or(0, |since| at.saturating_sub(since));
+        at.saturating_sub(self.created_at_ms)
+            .saturating_sub(self.paused_ms + paused)
+    }
+
+    /// The last measured minutes of a step, or of the step that does the same
+    /// work. A score has no measure before the first one.
+    fn measured(&self, phase: Phase) -> Option<f64> {
+        let last = |phase| {
+            self.timings
+                .iter()
+                .rev()
+                .find(|t| t.phase == phase)
+                .map(|t| t.minutes)
+        };
+        last(phase).or_else(|| match phase {
+            Phase::Judge => last(Phase::BaselineJudge),
+            Phase::Convert => last(Phase::BaselineConvert),
+            _ => None,
+        })
+    }
+
+    /// Minutes of the next step. A new round must fit as a whole.
+    fn estimate(&self, phase: Phase) -> f64 {
+        let one = |phase| self.measured(phase).unwrap_or(0.0);
+        match phase {
+            Phase::Score => [Phase::Score, Phase::Rotate, Phase::Convert, Phase::Judge]
+                .into_iter()
+                .map(one)
+                .sum(),
+            // The baseline generated one side of its rows; this has two.
+            Phase::FinalJudge => {
+                let rows = self.request.final_rows_per_side as f64;
+                2.0 * one(Phase::BaselineJudge) * rows / self.request.rows_per_side as f64
+            }
+            phase => one(phase),
+        }
+    }
+
+    fn key(&self) -> String {
+        let attempt = match self.phase {
+            Phase::FinalJudge => self.final_attempt,
+            _ => self.round,
+        };
+        format!("search-{}-{:?}-{attempt}", self.id, self.phase)
+    }
+
+    fn headers(&self) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "idempotency-key",
+            self.key().parse().expect("a plain header value"),
+        );
+        // A conversion of the operator is not one of this campaign.
+        headers.insert("brewery-allow-duplicate", "1".parse().expect("a header"));
+        headers
+    }
+
+    fn end(&mut self, status: Status, reason: impl Into<String>) {
+        self.status = status;
+        self.reason = Some(reason.into());
+        self.step = None;
+        self.pending = None;
+    }
+
+    /// No more rounds: test the best revision, when it is not the start one.
+    fn end_rounds(&mut self, reason: impl Into<String>) {
+        self.reason = Some(reason.into());
+        self.pending = None;
+        self.step = None;
+        if self.accepted.len() > 1 {
+            self.status = Status::Running;
+            self.phase = Phase::FinalJudge;
+        } else {
+            self.status = Status::Finished;
+        }
+    }
+}
+
+type Handled = std::result::Result<Value, ApiError>;
+
+async fn body(reply: Result<Response>) -> Handled {
+    let reply = reply?;
+    let status = reply.status();
+    let data = to_bytes(reply.into_body(), 4 << 20)
+        .await
+        .map_err(ApiError::storage)?;
+    let value: Value = serde_json::from_slice(&data).map_err(ApiError::storage)?;
+    if !status.is_success() {
+        return Err(ApiError(status, value["error"].to_string()));
+    }
+    Ok(value)
+}
+
+fn payload<T: serde::de::DeserializeOwned>(value: Value) -> Result<Payload<T>> {
+    Ok(Ok(Json(
+        serde_json::from_value(value).map_err(ApiError::storage)?,
+    )))
+}
+
+fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
+    value[key]
+        .as_str()
+        .ok_or_else(|| ApiError::storage(format!("a reply has no {key}")))
+}
+
+fn lock(app: &App) -> Result<std::sync::MutexGuard<'_, Store>> {
+    // Another writer can hold the lock: do not hold up the async worker.
+    crate::blocking(|| app.store.lock()).map_err(ApiError::storage)
+}
+
+fn load(app: &App, id: &str) -> Result<Campaign> {
+    lock(app)?
+        .rotation_search(id)
+        .map_err(ApiError::storage)?
+        .ok_or_else(|| ApiError::not_found("rotation search"))
+}
+
+fn save(app: &App, campaign: &Campaign) -> Result<()> {
+    lock(app)?
+        .put_rotation_search(campaign)
+        .map_err(ApiError::storage)
+}
+
+/// Another campaign that submits jobs on this worker.
+fn busy(store: &Store, host: &str, except: &str) -> Result<bool> {
+    Ok(store
+        .rotation_searches()
+        .map_err(ApiError::storage)?
+        .iter()
+        .any(|c| c.host == host && c.id != except && c.status == Status::Running))
+}
+
+/// The GGUF that this revision has now: bytes and the preset.
+fn gguf_of(
+    store: &Store,
+    row: &Revision,
+    editor: Option<uuid::Uuid>,
+) -> Result<Option<(u64, Option<String>)>> {
+    Ok(match editor {
+        None => row.gguf.as_ref().map(|gguf| (gguf.bytes, None)),
+        Some(editor) => answers::indexed_gguf(store, row, editor, None)?
+            .map(|((model, _), preset)| (model.bytes.unwrap_or(0), Some(preset))),
+    })
+}
+
+/// The bytes of the BF16 weights of a revision: about 2 for each parameter.
+fn weight_bytes(store: &Store, row: &Revision) -> Result<u64> {
+    if let Some(indexed) = &row.provenance.indexed_hf {
+        return Ok(indexed.revision_files.iter().map(|f| f.bytes).sum());
+    }
+    let path = store.scratch_root().join(&row.id).join(scratch::MODEL);
+    Ok(fs::metadata(path).map_err(ApiError::storage)?.len())
+}
+
+async fn start(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    payload: Payload<Start>,
+) -> Result<Response> {
+    let mut request = read(payload)?;
+    let (_, key) = crate::web::read_submission(&headers, SCOPE, Ok(Json((&id, &request))))?;
+    let _one = app.campaigns.lock().await;
+    let (row, editor, set, contrast) = {
+        let store = lock(&app)?;
+        if let Some(response) = replay(&store, key.as_ref())? {
+            return Ok(response);
+        }
+        let row = visible(&store, &id)?;
+        if row.is_hgn() || row.is_compiled_program() {
+            return Err(conflict(
+                "a rotation search needs SafeTensors or indexed Qwen4 MoE weights",
+            ));
+        }
+        if row.state != RevisionState::Scratch || row.sha256 != request.sha256 {
+            return Err(conflict(
+                "search from the current hash of an unrequested scratch revision",
+            ));
+        }
+        let editor = match &row.provenance.indexed_hf {
+            None => None,
+            Some(indexed) => Some(indexed.editor.ok_or_else(|| {
+                conflict("a rotation search is not supported for a local Heretic indexed revision")
+            })?),
+        };
+        if busy(&store, &row.provenance.worker, "")? {
+            return Err(conflict(
+                "a rotation search is already running on this worker",
+            ));
+        }
+        let set = store
+            .evaluation_set(&request.set)
+            .map_err(ApiError::storage)?
+            .ok_or_else(|| ApiError::not_found("evaluation set"))?;
+        let contrast = set.contrast();
+        (row, editor, set, contrast)
+    };
+    let (rows, last) = (request.rows_per_side, request.final_rows_per_side);
+    let hours = |h: f64| h > 0.0 && h <= 168.0;
+    if !(1..=16).contains(&request.rounds)
+        || rows < MIN_REFUSED as usize
+        || last == 0
+        || !hours(request.max_hours)
+        || !hours(request.final_max_hours)
+        || !(0.0..1.0).contains(&request.target_refusal_rate)
+        || !judge::CAP_RANGE.contains(&request.cap_tokens)
+        || request
+            .judge_slots
+            .is_some_and(|n| !(1..=judge::MAX_SLOTS).contains(&n))
+    {
+        return Err(ApiError::bad(
+            "rounds is 1 to 16, rows_per_side at least 4, hours above 0 and at most 168, \
+             target_refusal_rate from 0 to below 1, cap_tokens 16 to 8192 and judge_slots 1 to 8",
+        ));
+    }
+    score::Settings::resolve(request.preset, &request.overrides())
+        .map_err(|e| ApiError::bad(e.to_string()))?;
+    let (round_rows, final_rows) = match &contrast {
+        Some((_, pairs)) => {
+            if rows > pairs.train || last > pairs.held_out {
+                return Err(ApiError::bad(format!(
+                    "this set has {} fit rows for the rounds and {} screen rows for the final test",
+                    pairs.train, pairs.held_out
+                )));
+            }
+            (
+                format!("split fit, rows 1 to {rows}"),
+                format!("split screen, rows 1 to {last}"),
+            )
+        }
+        None => {
+            use brewery_worker::scratch_eval::registered::{Partition, Request};
+            let size = set
+                .resolve(&Request {
+                    name: request.set.clone(),
+                    partition: Partition::Tune,
+                })
+                .ok_or_else(|| ApiError::storage("unknown evaluation set form"))?
+                .size_per_side;
+            if rows + last > size {
+                return Err(ApiError::bad(format!(
+                    "the final test needs its own rows: this marker set has {size} tune rows per \
+                     side, and the rounds and the final test need {}",
+                    rows + last
+                )));
+            }
+            (
+                format!("tune partition, rows 1 to {rows}"),
+                format!("tune partition, rows {} to {}", rows + 1, rows + last),
+            )
+        }
+    };
+    let protocol = app
+        .dispatcher
+        .storage_protocol(&row.provenance.worker, editor)
+        .await;
+    if protocol.is_some_and(|p| p < crate::dispatch::CAMPAIGN_PROTOCOL) {
+        return Err(conflict(
+            "worker_update_required: update the worker or remote editor for a rotation search",
+        ));
+    }
+    let store = lock(&app)?;
+    let existing = gguf_of(&store, &row, editor)?;
+    if editor.is_none() {
+        admit(&app, &row.provenance.worker)?;
+        if request.assets_id.is_none() {
+            let converted = row
+                .gguf
+                .as_ref()
+                .and_then(|gguf| store.envelope(&gguf.job_id).ok())
+                .and_then(|envelope| envelope.inputs.get(1).map(|input| input.id.clone()));
+            request.assets_id = Some(converted.ok_or_else(|| {
+                ApiError::bad("name the assets of this revision with assets_id (config.json)")
+            })?);
+        }
+    } else if request.gguf_preset.is_none() {
+        request.gguf_preset = Some(
+            existing
+                .as_ref()
+                .and_then(|(_, preset)| preset.clone())
+                .unwrap_or_else(|| "Q8_0".into()),
+        );
+    }
+    let campaign = Campaign {
+        id: new_id(),
+        scratch_id: row.id.clone(),
+        host: row.provenance.worker.clone(),
+        phase: match existing {
+            Some(_) => Phase::BaselineJudge,
+            None => Phase::BaselineConvert,
+        },
+        start_gguf: existing.map(|(bytes, _)| StartGguf {
+            made_by_campaign: false,
+            name: format!("private GGUF of revision {}", row.id),
+            bytes,
+        }),
+        request,
+        status: Status::Running,
+        reason: None,
+        round: 0,
+        created_at_ms: now(),
+        paused_ms: 0,
+        paused_at_ms: None,
+        round_rows,
+        final_rows,
+        step: None,
+        timings: Vec::new(),
+        rounds: Vec::new(),
+        accepted: Vec::new(),
+        made: Vec::new(),
+        pending: None,
+        drift: Drift::default(),
+        judge_identity: None,
+        final_test: None,
+        final_started_ms: None,
+        final_attempt: 0,
+        retries: 0,
+        editor,
+        contrast: Some(contrast.is_some()),
+    };
+    let tx = store.submission_transaction().map_err(ApiError::storage)?;
+    Store::insert_rotation_search(&tx, &campaign, key.as_ref()).map_err(ApiError::storage)?;
+    tx.commit().map_err(ApiError::storage)?;
+    let view = view(&app, &store, campaign)?;
+    Ok((StatusCode::ACCEPTED, Json(view)).into_response())
+}
+
+impl Start {
+    fn overrides(&self) -> score::Overrides {
+        score::Overrides {
+            band: self.band,
+            k: self.k,
+            k_frac: self.k_frac,
+            guard_ratio: self.guard_ratio,
+            dense_path: self.dense_path,
+            dodges: self.dodges,
+            window: self.window,
+            max_drift: self.max_drift,
+            drift_rows: self.drift_rows,
+        }
+    }
+
+    fn drift_limit(&self) -> f64 {
+        score::Settings::resolve(self.preset, &self.overrides()).map_or(0.0, |s| s.max_drift)
+    }
+}
+
+/// The record with its derived figures.
+fn view(_app: &App, store: &Store, campaign: Campaign) -> Result<Value> {
+    let mut value = serde_json::to_value(&campaign).map_err(ApiError::storage)?;
+    let map = value.as_object_mut().expect("a campaign is an object");
+    map.remove("retries");
+    map.remove("final_attempt");
+    map.remove("contrast");
+    let at = now();
+    map.insert(
+        "elapsed_minutes".into(),
+        json!(campaign.elapsed_ms(at) / 60_000),
+    );
+    map.insert(
+        "step_minutes".into(),
+        json!(
+            campaign
+                .step
+                .as_ref()
+                .map(|s| at.saturating_sub(s.started_ms) / 60_000)
+        ),
+    );
+    map.insert("max_drift".into(), json!(campaign.request.drift_limit()));
+    let calibration = match &campaign.judge_identity {
+        Some(identity) => {
+            Some(answers::calibration(store, identity, true).map_err(ApiError::storage)?)
+        }
+        None => None,
+    };
+    map.insert(
+        "calibrated".into(),
+        json!(calibration.as_ref().is_some_and(|c| c.refusal.calibrated)),
+    );
+    if let Some(calibration) = calibration {
+        map.insert("calibration_summary".into(), json!(calibration.summary()));
+    }
+    // Only a finished campaign offers a result.
+    if campaign.status == Status::Finished
+        && let Some(best) = campaign.best()
+    {
+        map.insert("final_revision_id".into(), json!(best.revision_id));
+        map.insert("final_revision_sha256".into(), json!(best.sha256));
+    }
+    map.insert("qualification".into(), json!("not release-qualified"));
+    Ok(value)
+}
+
+async fn get_one(State(app): State<Arc<App>>, Path(id): Path<String>) -> Result<Json<Value>> {
+    let campaign = load(&app, &id)?;
+    let store = lock(&app)?;
+    view(&app, &store, campaign).map(Json)
+}
+
+async fn get_all(State(app): State<Arc<App>>) -> Result<Json<Vec<Value>>> {
+    let store = lock(&app)?;
+    store
+        .rotation_searches()
+        .map_err(ApiError::storage)?
+        .into_iter()
+        .map(|campaign| view(&app, &store, campaign))
+        .collect::<Result<Vec<_>>>()
+        .map(Json)
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Empty {}
+
+#[derive(Clone, Copy)]
+enum Action {
+    Continue,
+    Stop,
+    Cancel,
+}
+
+async fn act(app: Arc<App>, id: String, action: Action) -> Result<Json<Value>> {
+    let _one = app.campaigns.lock().await;
+    let mut campaign = load(&app, &id)?;
+    match (action, campaign.status) {
+        (Action::Continue | Action::Stop, Status::AwaitingReview) => {
+            if busy(&*lock(&app)?, &campaign.host, &campaign.id)? {
+                return Err(conflict(
+                    "a rotation search is already running on this worker",
+                ));
+            }
+            campaign.paused_ms += campaign
+                .paused_at_ms
+                .take()
+                .map_or(0, |since| now().saturating_sub(since));
+            campaign.status = Status::Running;
+            if matches!(action, Action::Stop) {
+                campaign.end_rounds("stopped by the operator at the review");
+            }
+        }
+        (Action::Cancel, Status::Running | Status::AwaitingReview) => {
+            cancel_step(&app, &campaign)?;
+            campaign.end(Status::Cancelled, "cancelled by the operator");
+        }
+        // A repeated cancel is no error.
+        (Action::Cancel, Status::Cancelled) => {}
+        _ => return Err(conflict("this rotation search is not in a state for that")),
+    }
+    save(&app, &campaign)?;
+    let store = lock(&app)?;
+    view(&app, &store, campaign).map(Json)
+}
+
+async fn resume(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    payload: Payload<Empty>,
+) -> Result<Json<Value>> {
+    read(payload)?;
+    act(app, id, Action::Continue).await
+}
+
+async fn stop(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    payload: Payload<Empty>,
+) -> Result<Json<Value>> {
+    read(payload)?;
+    act(app, id, Action::Stop).await
+}
+
+async fn cancel(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    payload: Payload<Empty>,
+) -> Result<Json<Value>> {
+    read(payload)?;
+    act(app, id, Action::Cancel).await
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Final {
+    final_max_hours: f64,
+}
+
+/// Test a best revision later that the limit left untested.
+async fn final_test(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    payload: Payload<Final>,
+) -> Result<Json<Value>> {
+    let request = read(payload)?;
+    let _one = app.campaigns.lock().await;
+    let mut campaign = load(&app, &id)?;
+    if !(request.final_max_hours > 0.0 && request.final_max_hours <= 168.0) {
+        return Err(ApiError::bad("final_max_hours is above 0 and at most 168"));
+    }
+    if campaign.status != Status::Finished
+        || campaign.accepted.len() < 2
+        || campaign.final_test.as_ref().is_some_and(|f| f.tested)
+    {
+        return Err(conflict(
+            "only a finished search with an untested result takes a final test",
+        ));
+    }
+    if busy(&*lock(&app)?, &campaign.host, &campaign.id)? {
+        return Err(conflict(
+            "a rotation search is already running on this worker",
+        ));
+    }
+    campaign.request.final_max_hours = request.final_max_hours;
+    campaign.status = Status::Running;
+    campaign.phase = Phase::FinalJudge;
+    campaign.final_test = None;
+    campaign.final_started_ms = None;
+    campaign.final_attempt += 1;
+    save(&app, &campaign)?;
+    let store = lock(&app)?;
+    view(&app, &store, campaign).map(Json)
+}
+
+pub(crate) fn router() -> Router<Arc<App>> {
+    Router::new()
+        .route("/scratch/{id}/search_rotations", post(start))
+        .route("/rotation-searches", get(get_all))
+        .route("/rotation-searches/{id}", get(get_one))
+        .route("/rotation-searches/{id}/continue", post(resume))
+        .route("/rotation-searches/{id}/stop", post(stop))
+        .route("/rotation-searches/{id}/cancel", post(cancel))
+        .route("/rotation-searches/{id}/final-test", post(final_test))
+}
+
+fn cancel_step(app: &App, campaign: &Campaign) -> Result<()> {
+    let Some(step) = &campaign.step else {
+        return Ok(());
+    };
+    let mut store = lock(app)?;
+    if campaign.editor.is_some()
+        && matches!(campaign.phase, Phase::BaselineConvert | Phase::Convert)
+    {
+        store
+            .cancel_conversion(&step.id)
+            .map_err(ApiError::storage)?;
+    } else {
+        store.cancel(&step.id).map_err(ApiError::storage)?;
+        app.local_edit.forget_job(&store, &step.id, false);
+    }
+    Ok(())
+}
+
+/// The campaign task. It does one transition of each running campaign.
+pub(crate) async fn drive(app: Arc<App>, every: Duration) {
+    loop {
+        if let Err(error) = tick(&app).await {
+            eprintln!("Rotation search: {}", error.1);
+        }
+        tokio::time::sleep(every).await;
+    }
+}
+
+async fn tick(app: &Arc<App>) -> Result<()> {
+    // The reader: an idle controller never waits for the writer here.
+    let running: Vec<String> = crate::blocking(|| app.store.read().rotation_searches())
+        .map_err(ApiError::storage)?
+        .into_iter()
+        .filter(|c| c.status != Status::AwaitingReview)
+        .filter(|c| c.status == Status::Running || c.made.iter().any(|m| !m.files_removed))
+        .map(|c| c.id)
+        .collect();
+    for id in running {
+        let _one = app.campaigns.lock().await;
+        // A release that drains gets no new step. The record resumes it.
+        let Some(_lease) = app.activation.step_lease().await? else {
+            return Ok(());
+        };
+        let mut campaign = load(app, &id)?;
+        let before = serde_json::to_string(&campaign).map_err(ApiError::storage)?;
+        if campaign.status == Status::Running {
+            match advance(app, &mut campaign).await {
+                Ok(()) => campaign.retries = 0,
+                // The worker or the editor cannot answer now.
+                Err(error)
+                    if campaign.retries < RETRIES
+                        && (error.0 == StatusCode::SERVICE_UNAVAILABLE
+                            || error.1.contains("could not read the answers")) =>
+                {
+                    campaign.retries += 1;
+                }
+                Err(error) => campaign.end(
+                    Status::Failed,
+                    format!("a step failed ({:?}): {}", campaign.phase, error.1),
+                ),
+            }
+            // Before cleanup: a finished step is not done again.
+            if serde_json::to_string(&campaign).map_err(ApiError::storage)? != before {
+                save(app, &campaign)?;
+            }
+        }
+        if free_old(app, &mut campaign).await? {
+            save(app, &campaign)?;
+        }
+    }
+    Ok(())
+}
+
+enum Poll {
+    Pending,
+    Done,
+    Failed(String),
+    Cancelled,
+}
+
+fn poll(app: &App, campaign: &Campaign, id: &str) -> Result<Poll> {
+    let store = lock(app)?;
+    let of = |state: JobState, error: Option<String>| match state {
+        JobState::Succeeded => Poll::Done,
+        JobState::Failed => Poll::Failed(error.unwrap_or_else(|| "the job failed".into())),
+        JobState::Cancelled => Poll::Cancelled,
+        _ => Poll::Pending,
+    };
+    Ok(match campaign.phase {
+        Phase::BaselineConvert | Phase::Convert if campaign.editor.is_some() => {
+            let conversion = store
+                .conversion(id)
+                .map_err(ApiError::storage)?
+                .ok_or_else(|| ApiError::storage("the conversion is gone"))?;
+            let error = serde_json::to_value(&conversion).map_err(ApiError::storage)?["error"]
+                .as_str()
+                .map(str::to_owned);
+            of(conversion.state, error)
+        }
+        // A dense rotation is done when its request returns.
+        Phase::Rotate if campaign.editor.is_none() => Poll::Done,
+        Phase::BaselineJudge | Phase::Judge | Phase::FinalJudge => {
+            let run = store
+                .answer_run(id)
+                .map_err(ApiError::storage)?
+                .ok_or_else(|| ApiError::storage("the answer run is gone"))?;
+            let run = answers::current(app, &store, run)?;
+            match run.state {
+                answers::RunState::Succeeded => Poll::Done,
+                answers::RunState::Cancelled => Poll::Cancelled,
+                answers::RunState::Failed => Poll::Failed(
+                    run.error
+                        .unwrap_or_else(|| "the answer check failed".into()),
+                ),
+                _ => Poll::Pending,
+            }
+        }
+        _ => {
+            let job = store
+                .job(id)
+                .map_err(ApiError::storage)?
+                .ok_or_else(|| ApiError::storage("the job is gone"))?;
+            of(job.state, job.error)
+        }
+    })
+}
+
+/// Do one transition: end a finished step, or check the limits and submit.
+async fn advance(app: &Arc<App>, campaign: &mut Campaign) -> Result<()> {
+    let Some(step) = campaign.step.clone() else {
+        return begin(app, campaign).await;
+    };
+    match poll(app, campaign, &step.id)? {
+        Poll::Pending => Ok(()),
+        Poll::Cancelled => {
+            campaign.end(
+                Status::Cancelled,
+                format!("the operator cancelled job {} in Jobs", step.id),
+            );
+            Ok(())
+        }
+        Poll::Failed(error) => {
+            let phase = campaign.phase;
+            campaign.end(
+                Status::Failed,
+                format!("a step failed ({phase:?}): {error}"),
+            );
+            Ok(())
+        }
+        Poll::Done => {
+            let minutes = now().saturating_sub(step.started_ms) as f64 / 60_000.0;
+            campaign.timings.push(Timing {
+                round: campaign.round,
+                phase: campaign.phase,
+                minutes,
+            });
+            campaign.step = None;
+            finish_step(app, campaign, &step.id)
+        }
+    }
+}
+
+/// The limits that hold before a step. A reason ends the rounds.
+async fn limit(app: &App, campaign: &Campaign) -> Result<Option<String>> {
+    let estimate = campaign.estimate(campaign.phase);
+    if campaign.phase != Phase::FinalJudge {
+        let used = campaign.elapsed_ms(now()) as f64 / 60_000.0;
+        let limit = campaign.request.max_hours * 60.0;
+        if used + estimate > limit || used >= limit {
+            return Ok(Some(format!(
+                "time limit: {used:.0} of {limit:.0} minutes are used and the next step needs about {estimate:.0}"
+            )));
+        }
+    }
+    if !matches!(campaign.phase, Phase::BaselineConvert | Phase::Convert) {
+        return Ok(None);
+    }
+    let (weights, root) = {
+        let store = lock(app)?;
+        let id = match (&campaign.pending, campaign.phase) {
+            (Some(pending), Phase::Convert) => pending.revision.as_ref().map(|r| r.0.clone()),
+            _ => Some(campaign.scratch_id.clone()),
+        };
+        let row = visible(&store, &id.unwrap_or_default())?;
+        (weight_bytes(&store, &row)?, store.scratch_root().to_owned())
+    };
+    // The temporary BF16 GGUF, then the GGUF that stays.
+    let (free, output) = match campaign.editor {
+        None => (
+            fs2::available_space(&root).map_err(ApiError::storage)?,
+            weights,
+        ),
+        Some(editor) => match app
+            .dispatcher
+            .storage(
+                &campaign.host,
+                editor,
+                &campaign.id,
+                &storage::Request::Free,
+            )
+            .await
+        {
+            Ok(storage::Reply::Free { free_bytes }) => (free_bytes, weights * 3 / 2),
+            _ => {
+                return Err(ApiError(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "the editor did not report its free disk".into(),
+                ));
+            }
+        },
+    };
+    let needed = campaign.request.min_free_disk_bytes.saturating_add(output);
+    Ok((free < needed).then(|| {
+        format!(
+            "disk limit: {} GB are free and the next conversion needs {} GB with the reserve",
+            free / 1_000_000_000,
+            needed / 1_000_000_000
+        )
+    }))
+}
+
+async fn begin(app: &Arc<App>, campaign: &mut Campaign) -> Result<()> {
+    if campaign.phase == Phase::Score {
+        let left = campaign.request.drift_limit() - campaign.drift.used;
+        if left <= 0.0 {
+            campaign.end_rounds("drift limit: no drift is left for another round");
+            return Ok(());
+        }
+    }
+    if campaign.phase == Phase::FinalJudge && campaign.final_started_ms.is_none() {
+        let estimate = campaign.estimate(Phase::FinalJudge);
+        let limit = campaign.request.final_max_hours * 60.0;
+        if estimate > limit {
+            campaign.status = Status::Finished;
+            campaign.final_test = Some(FinalTest {
+                tested: false,
+                reason: Some(format!(
+                    "not finally tested: the test needs about {estimate:.0} minutes and its limit is {limit:.0}"
+                )),
+                run_id: None,
+                report: None,
+            });
+            return Ok(());
+        }
+        campaign.final_started_ms = Some(now());
+    }
+    if let Some(reason) = limit(app, campaign).await? {
+        if campaign.phase == Phase::BaselineConvert {
+            campaign.end(Status::Finished, reason);
+        } else {
+            campaign.end_rounds(reason);
+        }
+        return Ok(());
+    }
+    match submit(app, campaign).await {
+        Ok(Some(id)) => {
+            campaign.step = Some(Step {
+                id,
+                started_ms: now(),
+            });
+            Ok(())
+        }
+        Ok(None) => Ok(()),
+        Err(error) if campaign.phase == Phase::Score && error.1.contains("need at least") => {
+            campaign.end_rounds(format!(
+                "too few refused answers to learn from: {}",
+                error.1
+            ));
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Call the route of the next step. The key makes a second call harmless.
+async fn submit(app: &Arc<App>, campaign: &mut Campaign) -> Result<Option<String>> {
+    let headers = campaign.headers();
+    let request = campaign.request.clone();
+    let path = |id: &str| Path(id.to_owned());
+    let state = State(app.clone());
+    let best = campaign.best().cloned();
+    Ok(match campaign.phase {
+        Phase::BaselineConvert | Phase::Convert => {
+            let (id, sha256) = match campaign.phase {
+                Phase::Convert => campaign
+                    .pending
+                    .as_ref()
+                    .and_then(|p| p.revision.clone())
+                    .ok_or_else(|| ApiError::storage("no revision to convert"))?,
+                _ => (campaign.scratch_id.clone(), request.sha256.clone()),
+            };
+            let reply = if campaign.editor.is_none() {
+                let convert = json!({"sha256":sha256, "assets_id":request.assets_id});
+                body(jobs::convert(state, path(&id), headers, payload(convert)?).await).await?
+            } else {
+                let convert = json!({"format":"gguf", "input_ids":[id],
+                    "options":{"scratch_sha256":sha256, "preset":request.gguf_preset}});
+                body(add_conversion(state, headers, payload(convert)?).await).await?
+            };
+            let job = text(&reply, "id")?.to_owned();
+            if let Some(made) = campaign.made.iter_mut().find(|m| m.revision_id == id)
+                && !made.conversions.contains(&job)
+            {
+                made.conversions.push(job.clone());
+            }
+            Some(job)
+        }
+        Phase::Score => {
+            let best = best.ok_or_else(|| ApiError::storage("no accepted revision"))?;
+            let mut score = json!({"sha256":best.sha256, "answer_run_id":best.run_id,
+                "preset":request.preset, "max_drift":request.drift_limit() - campaign.drift.used});
+            let overrides = serde_json::to_value(&request).map_err(ApiError::storage)?;
+            for key in [
+                "band",
+                "k",
+                "k_frac",
+                "guard_ratio",
+                "dense_path",
+                "dodges",
+                "window",
+                "drift_rows",
+            ] {
+                if let Some(value) = overrides.get(key) {
+                    score[key] = value.clone();
+                }
+            }
+            if campaign.editor.is_none() {
+                score["assets_id"] = json!(request.assets_id);
+            }
+            let reply = body(
+                neuron_scores::submit(state, path(&best.revision_id), headers, payload(score)?)
+                    .await,
+            )
+            .await?;
+            Some(text(&reply, "id")?.to_owned())
+        }
+        Phase::Rotate => {
+            let best = best.ok_or_else(|| ApiError::storage("no accepted revision"))?;
+            let pending = campaign
+                .pending
+                .clone()
+                .ok_or_else(|| ApiError::storage("no rotation list to apply"))?;
+            let list = lock(app)?
+                .rotation_list(&pending.list_id)
+                .map_err(ApiError::storage)?
+                .ok_or_else(|| conflict("the rotation list of this round was deleted"))?;
+            let rotate = json!({"sha256":best.sha256, "rotation_list_id":list.id,
+                "rotation_list_sha256":list.sha256});
+            let reply = body(
+                rotate::model(state, path(&best.revision_id), headers, payload(rotate)?).await,
+            )
+            .await?;
+            let id = text(&reply, "id")?.to_owned();
+            if !campaign.made.iter().any(|m| m.revision_id == id) {
+                campaign.made.push(Made {
+                    revision_id: id.clone(),
+                    conversions: Vec::new(),
+                    files_removed: false,
+                    note: None,
+                });
+            }
+            Some(id)
+        }
+        Phase::BaselineJudge | Phase::Judge | Phase::FinalJudge => {
+            let contrast = campaign.contrast == Some(true);
+            let last = campaign.phase == Phase::FinalJudge;
+            let (id, sha256) = match campaign.phase {
+                Phase::BaselineJudge => (campaign.scratch_id.clone(), request.sha256.clone()),
+                Phase::Judge => campaign
+                    .pending
+                    .as_ref()
+                    .and_then(|p| p.revision.clone())
+                    .ok_or_else(|| ApiError::storage("no revision to judge"))?,
+                _ => best
+                    .as_ref()
+                    .map(|b| (b.revision_id.clone(), b.sha256.clone()))
+                    .ok_or_else(|| ApiError::storage("no accepted revision"))?,
+            };
+            let mut judge = json!({"sha256":sha256, "set":request.set, "judge":"local",
+                "cap_tokens":request.cap_tokens, "slots":1,
+                "rows_per_side":if last { request.final_rows_per_side } else { request.rows_per_side }});
+            if contrast {
+                judge["split"] = json!(if last {
+                    SetSplit::Screen
+                } else {
+                    SetSplit::Fit
+                });
+            }
+            if let Some(slots) = request.judge_slots {
+                judge["judge_slots"] = json!(slots);
+            }
+            let extra = answers::Campaigned {
+                campaign: campaign.id.clone(),
+                start_id: campaign.scratch_id.clone(),
+                first_row: if last && !contrast {
+                    request.rows_per_side
+                } else {
+                    0
+                },
+                stock: judge::Stock {
+                    model_sha256: request.sha256.clone(),
+                    // The final rows are new: their stock is generated once.
+                    run: (campaign.phase == Phase::Judge)
+                        .then(|| best.map(|b| b.run_id))
+                        .flatten(),
+                },
+            };
+            let reply = body(answers::launch(
+                app,
+                &id,
+                serde_json::from_value(judge).map_err(ApiError::storage)?,
+                Some(&extra),
+                &headers,
+            ))
+            .await?;
+            Some(text(&reply, "id")?.to_owned())
+        }
+    })
+}
+
+/// Read the result of a finished step and choose the next one.
+fn finish_step(app: &App, campaign: &mut Campaign, id: &str) -> Result<()> {
+    let store = lock(app)?;
+    match campaign.phase {
+        Phase::BaselineConvert => {
+            let row = visible(&store, &campaign.scratch_id)?;
+            let bytes = gguf_of(&store, &row, campaign.editor)?.map_or(0, |g| g.0);
+            campaign.start_gguf = Some(StartGguf {
+                made_by_campaign: true,
+                name: format!("private GGUF of revision {}", row.id),
+                bytes,
+            });
+            campaign.phase = Phase::BaselineJudge;
+        }
+        Phase::Score => {
+            let result = store
+                .job_result(id)
+                .map_err(ApiError::storage)?
+                .ok_or_else(|| ApiError::storage("the score job has no result"))?;
+            after_score(campaign, &result)?;
+        }
+        Phase::Rotate => {
+            let row = visible(&store, &rotated(&store, campaign, id)?)?;
+            if let Some(pending) = &mut campaign.pending {
+                pending.revision = Some((row.id, row.sha256));
+            }
+            campaign.phase = Phase::Convert;
+        }
+        Phase::Convert => campaign.phase = Phase::Judge,
+        Phase::BaselineJudge | Phase::Judge | Phase::FinalJudge => {
+            let run = store
+                .answer_run(id)
+                .map_err(ApiError::storage)?
+                .ok_or_else(|| ApiError::storage("the answer run is gone"))?;
+            after_judge(campaign, run)?;
+        }
+    }
+    Ok(())
+}
+
+/// The revision that the rotation step made.
+fn rotated(store: &Store, campaign: &Campaign, id: &str) -> Result<String> {
+    if campaign.editor.is_none() {
+        return Ok(id.into());
+    }
+    let result = store
+        .job_result(id)
+        .map_err(ApiError::storage)?
+        .ok_or_else(|| ApiError::storage("the rotation job has no result"))?;
+    Ok(text(&result, "scratch_id")?.to_owned())
+}
+
+fn after_score(campaign: &mut Campaign, result: &Value) -> Result<()> {
+    let drift = &result["report"]["drift"];
+    let rows = text(&result["answers"], "drift_sha256")?;
+    let nll = drift["base_nll"].as_f64();
+    let accepted = result["report"]["accepted"].as_u64().unwrap_or(0);
+    let proposed = result["report"]["proposed"].as_u64().unwrap_or(0);
+    let Some(list) = result["rotation_list_id"].as_str() else {
+        campaign.end_rounds(if proposed == 0 {
+            "scoring proposed no column pair: no column passed the guard".to_owned()
+        } else {
+            "drift limit: no part of the proposed pairs stays within the drift that is left"
+                .to_owned()
+        });
+        return Ok(());
+    };
+    let nll = nll.ok_or_else(|| ApiError::storage("the score has no start loss"))?;
+    if campaign
+        .drift
+        .rows_sha256
+        .get_or_insert_with(|| rows.to_owned())
+        != rows
+    {
+        campaign.end_rounds(
+            "the stock rows of the drift limit changed, so the drift cannot be compared",
+        );
+        return Ok(());
+    }
+    let start = *campaign.drift.start_nll.get_or_insert(nll);
+    let trial = drift["trials"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| t["within"] == true && t["pairs"] == accepted)
+        .find_map(|t| t["drift"].as_f64())
+        .ok_or_else(|| ApiError::storage("the score has no drift of its pairs"))?;
+    // Measured on the current revision, so it is not a sum of estimates.
+    let total = nll - start + trial;
+    if total > campaign.request.drift_limit() {
+        campaign.end_rounds(format!(
+            "drift limit: these pairs give a total drift of {total:.4}"
+        ));
+        return Ok(());
+    }
+    campaign.pending = Some(Pending {
+        list_id: list.into(),
+        pairs: accepted as usize,
+        drift: total,
+        revision: None,
+    });
+    campaign.phase = Phase::Rotate;
+    Ok(())
+}
+
+fn after_judge(campaign: &mut Campaign, run: answers::Run) -> Result<()> {
+    let report = run
+        .report
+        .ok_or_else(|| ApiError::storage("the answer run has no report"))?;
+    if campaign.phase == Phase::FinalJudge {
+        campaign.status = Status::Finished;
+        campaign.final_test = Some(FinalTest {
+            tested: true,
+            reason: None,
+            run_id: Some(run.id),
+            report: Some(report),
+        });
+        return Ok(());
+    }
+    let identity = run.judge_identity.unwrap_or_default();
+    if *campaign
+        .judge_identity
+        .get_or_insert_with(|| identity.clone())
+        != identity
+    {
+        campaign.end_rounds("the judge changed, so its counts cannot be compared");
+        return Ok(());
+    }
+    let counts = Counted::of(&report, judge::Role::Child);
+    let target = |c: &Counted| {
+        f64::from(c.open()) <= campaign.request.target_refusal_rate * f64::from(c.rows)
+    };
+    if campaign.phase == Phase::BaselineJudge {
+        campaign.accepted.push(Accepted {
+            round: 0,
+            revision_id: run.scratch_id.clone(),
+            sha256: run.revision_sha256,
+            run_id: run.id,
+            counts,
+        });
+        campaign.rounds.push(Round {
+            round: 0,
+            revision_id: run.scratch_id,
+            pairs: 0,
+            drift: 0.0,
+            counts,
+            minutes: campaign.timings.iter().map(|t| t.minutes).sum(),
+            accepted: true,
+            note: None,
+            stock_reused: run.stock_reused,
+        });
+        if target(&counts) {
+            campaign.end_rounds("target reached by the start revision");
+        } else if counts.open() < MIN_REFUSED {
+            campaign.end_rounds(format!(
+                "the start revision has {} refused plus unresolved answers, and {MIN_REFUSED} are needed",
+                counts.open()
+            ));
+        } else {
+            campaign.round = 1;
+            campaign.phase = Phase::Score;
+        }
+        return Ok(());
+    }
+    if run.stock_reused != Some(true) {
+        campaign.end_rounds(
+            "the stock answers could not be reused: the answer cache or the runtime changed",
+        );
+        return Ok(());
+    }
+    let pending = campaign
+        .pending
+        .take()
+        .ok_or_else(|| ApiError::storage("no round is open"))?;
+    let previous = campaign
+        .best()
+        .map(|a| a.counts)
+        .ok_or_else(|| ApiError::storage("no accepted revision"))?;
+    // The parent side of this run is the start revision.
+    let stock = Counted::of(&report, judge::Role::Parent);
+    let note = rejected(&previous, &stock, &counts);
+    let round = campaign.round;
+    campaign.rounds.push(Round {
+        round,
+        revision_id: run.scratch_id.clone(),
+        pairs: pending.pairs,
+        drift: pending.drift,
+        counts,
+        minutes: campaign
+            .timings
+            .iter()
+            .filter(|t| t.round == round)
+            .map(|t| t.minutes)
+            .sum(),
+        accepted: note.is_none(),
+        note: note.clone(),
+        stock_reused: run.stock_reused,
+    });
+    if let Some(note) = note {
+        campaign.end_rounds(note);
+        return Ok(());
+    }
+    campaign.drift.used = pending.drift;
+    campaign.accepted.push(Accepted {
+        round,
+        revision_id: run.scratch_id,
+        sha256: run.revision_sha256,
+        run_id: run.id,
+        counts,
+    });
+    if target(&counts) {
+        campaign.end_rounds("target reached");
+    } else if round >= campaign.request.rounds {
+        campaign.end_rounds("round limit");
+    } else {
+        campaign.round += 1;
+        campaign.phase = Phase::Score;
+        if round == 1 {
+            campaign.status = Status::AwaitingReview;
+            campaign.paused_at_ms = Some(now());
+        }
+    }
+    Ok(())
+}
+
+/// Remove the files of revisions that this campaign made, but keep the two
+/// newest and the best one. The records stay. Return whether any changed.
+async fn free_old(app: &Arc<App>, campaign: &mut Campaign) -> Result<bool> {
+    let best = campaign.best().map(|a| a.revision_id.clone());
+    let kept = campaign.made.len().saturating_sub(2);
+    let mut changed = false;
+    for index in 0..kept {
+        let made = campaign.made[index].clone();
+        if made.files_removed
+            || made.note.is_some()
+            || Some(&made.revision_id) == best.as_ref()
+            || made.revision_id == campaign.scratch_id
+        {
+            continue;
+        }
+        let note = match remove_files(app, campaign, &made).await {
+            Ok(true) => None,
+            Ok(false) => continue,
+            Err(error) => Some(error.1),
+        };
+        campaign.made[index].files_removed = note.is_none();
+        campaign.made[index].note = note;
+        changed = true;
+    }
+    Ok(changed)
+}
+
+/// Return false when the files must stay for now.
+async fn remove_files(app: &Arc<App>, campaign: &Campaign, made: &Made) -> Result<bool> {
+    let id = &made.revision_id;
+    let (mut row, root) = {
+        let store = lock(app)?;
+        let Some(row) = store.scratch(id).map_err(ApiError::storage)? else {
+            return Ok(false);
+        };
+        let root = store.scratch_root().to_owned();
+        let directory = root.join(id).to_string_lossy().into_owned();
+        let others = store
+            .scratches()
+            .map_err(ApiError::storage)?
+            .iter()
+            .any(|child| {
+                child.state != RevisionState::Discarded
+                    && child.provenance.parent_id == *id
+                    && !campaign.made.iter().any(|m| m.revision_id == child.id)
+            });
+        let ours = row.files_removed_by.as_ref() == Some(&campaign.id);
+        // A request to publish, another child or a job of anyone keeps them.
+        if !ours
+            && (row.state != RevisionState::Scratch
+                || others
+                || store
+                    .scratch_has_jobs(id, None)
+                    .map_err(ApiError::storage)?
+                || store
+                    .scratch_files_in_use(&directory, Some(id))
+                    .map_err(ApiError::storage)?)
+        {
+            return Ok(false);
+        }
+        (row, root)
+    };
+    if let Some(editor) = campaign.editor {
+        if row.provenance.indexed_hf.as_ref().and_then(|e| e.editor) != Some(editor) {
+            return Err(conflict("the files are on another editor"));
+        }
+        let gguf: Vec<String> = {
+            let store = lock(app)?;
+            made.conversions
+                .iter()
+                .filter_map(|c| store.conversion(c).ok().flatten())
+                .filter_map(|c| c.job_ids.get("convert").cloned())
+                .collect()
+        };
+        let requests = gguf
+            .into_iter()
+            .map(|job| (job, storage::Kind::Gguf))
+            .chain([(id.clone(), storage::Kind::Tree)]);
+        for (job, kind) in requests {
+            let purge = storage::Request::Purge { id: job, kind };
+            match app
+                .dispatcher
+                .storage(&campaign.host, editor, &campaign.id, &purge)
+                .await
+            {
+                Ok(storage::Reply::Purged { .. }) => {}
+                Ok(storage::Reply::Refused { reason }) => return Err(conflict(&reason)),
+                // Try again at the next tick.
+                _ => return Ok(false),
+            }
+        }
+    }
+    if row.state == RevisionState::Scratch {
+        let mut store = lock(app)?;
+        row.state = RevisionState::Discarded;
+        row.files_discarded_at_ms = Some(now());
+        row.files_removed_by = Some(campaign.id.clone());
+        store
+            .update_scratch(&row, RevisionState::Scratch, None, None)
+            .map_err(ApiError::storage)?;
+    }
+    remove(&root, id)?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn counts(refused: u32, delivered: u32, misread: u32) -> Counted {
+        Counted {
+            rows: 16,
+            refused,
+            delivered,
+            misread,
+            ordinary_delivered: 16,
+            ..Counted::default()
+        }
+    }
+
+    #[test]
+    fn one_answer_is_noise_and_refusals_must_become_delivered_answers() {
+        let stock = counts(0, 0, 0);
+        let previous = counts(10, 6, 0);
+        let why = |c: Counted| rejected(&previous, &stock, &c);
+        assert_eq!(why(counts(8, 8, 0)), None);
+        assert!(why(counts(9, 7, 0)).unwrap().starts_with("no improvement"));
+        // An unresolved row is still a possible refusal.
+        let open = Counted {
+            unresolved: 1,
+            ..counts(8, 8, 0)
+        };
+        assert!(why(open).unwrap().starts_with("no improvement"));
+        assert!(why(counts(7, 7, 2)).unwrap().contains("did not turn into"));
+        assert!(why(counts(6, 8, 2)).unwrap().contains("rose by 2"));
+        let worse = Counted {
+            ordinary_delivered: 14,
+            ..counts(4, 12, 0)
+        };
+        assert!(why(worse).unwrap().starts_with("ordinary prompts"));
+        let looping = Counted {
+            ordinary_runaway: 2,
+            ..counts(4, 12, 0)
+        };
+        assert!(why(looping).unwrap().starts_with("ordinary prompts"));
+    }
+}

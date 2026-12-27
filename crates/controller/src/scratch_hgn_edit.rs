@@ -275,6 +275,7 @@ pub(crate) fn finish(
             delta_sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
         },
         files_discarded_at_ms: None,
+        files_removed_by: None,
         check_bundle: None,
         gguf: None,
     };

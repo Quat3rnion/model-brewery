@@ -38,6 +38,8 @@ const MIN_PROTOCOL: u32 = 2;
 /// The first worker protocol with judged answer checks and their settings.
 const ANSWERS_PROTOCOL: u32 = 5;
 const SCORE_PROTOCOL: u32 = 6;
+/// Stock reuse in answer checks, and the storage request.
+pub(crate) const CAMPAIGN_PROTOCOL: u32 = 7;
 /// The first worker protocol that applies rotation lists.
 const ROTATION_PROTOCOL: u32 = 4;
 const RESULT_LIMIT: usize = 32 * 1024 * 1024;
@@ -641,6 +643,36 @@ impl Dispatcher {
     }
 
     /// Read or change the private answer cache of one local worker.
+    /// The protocol of a worker or its editor, before a rotation search.
+    pub(crate) async fn storage_protocol(
+        &self,
+        host: &str,
+        editor: Option<uuid::Uuid>,
+    ) -> Option<u32> {
+        self.worker_protocol(&cache_job(host, editor, "probe"))
+            .await
+    }
+
+    /// Free disk, or remove the files of one finished job of an editor.
+    pub(crate) async fn storage(
+        &self,
+        host: &str,
+        editor: uuid::Uuid,
+        campaign: &str,
+        request: &brewery_worker::storage::Request,
+    ) -> Result<brewery_worker::storage::Reply, Error> {
+        let job = cache_job(host, Some(editor), campaign);
+        self.invoke(
+            "storage",
+            &job,
+            None,
+            Some(serde_json::to_vec(request)?),
+            SHORT_RPC,
+            64 << 10,
+        )
+        .await
+    }
+
     pub(crate) async fn answers(
         &self,
         host: &str,
@@ -648,18 +680,7 @@ impl Dispatcher {
         run: &str,
         request: &brewery_worker::answer_cache::Request,
     ) -> Result<brewery_worker::answer_cache::Reply, Error> {
-        let (mut job, _) = crate::domain::NewJob {
-            kind: brewery_worker::judge::JOB.into(),
-            host: None,
-            input_ids: Vec::new(),
-            options: Default::default(),
-            prompt_id: None,
-            prompt: None,
-        }
-        .records(host.into(), Vec::new(), None, crate::gguf::Format::Gguf);
-        job.id = run.into();
-        job.local_edit = editor.is_none();
-        job.remote_editor = editor;
+        let job = cache_job(host, editor, run);
         // A score preview is itself a new RPC. Check before sending it.
         if matches!(
             request,
@@ -1543,6 +1564,22 @@ async fn drive(
                     None,
                 );
             }
+            if job.kind == brewery_worker::judge::JOB
+                && envelope.options.contains_key("stock")
+                && protocol.is_some_and(|p| p < CAMPAIGN_PROTOCOL)
+            {
+                return update(
+                    app,
+                    job,
+                    State::Failed,
+                    "The worker is too old for this job",
+                    Some(format!(
+                        "worker_update_required: a rotation search needs a newer worker. {}",
+                        update_worker(job)
+                    )),
+                    None,
+                );
+            }
             if rotates(job, &envelope) && protocol.is_some_and(|p| p < ROTATION_PROTOCOL) {
                 return update(
                     app,
@@ -1850,6 +1887,23 @@ async fn drive(
 }
 
 /// True for an indexed edit that applies a rotation list.
+/// The address of a short request to the worker of a host or to its editor.
+fn cache_job(host: &str, editor: Option<uuid::Uuid>, id: &str) -> Job {
+    let (mut job, _) = crate::domain::NewJob {
+        kind: brewery_worker::judge::JOB.into(),
+        host: None,
+        input_ids: Vec::new(),
+        options: Default::default(),
+        prompt_id: None,
+        prompt: None,
+    }
+    .records(host.into(), Vec::new(), None, crate::gguf::Format::Gguf);
+    job.id = id.into();
+    job.local_edit = editor.is_none();
+    job.remote_editor = editor;
+    job
+}
+
 fn rotates(job: &Job, envelope: &Envelope) -> bool {
     job.kind == brewery_worker::weight_source::scratch::indexed::JOB
         && envelope
