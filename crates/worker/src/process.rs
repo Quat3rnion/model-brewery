@@ -902,11 +902,21 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         )?;
     }
     if job.kind == judge::JOB
-        && let Some(run) = judge::Options::parse(&job.options)?
-            .stock
-            .and_then(|stock| stock.run)
+        && let Some(stock) = judge::Options::parse(&job.options)?.stock
     {
-        answer_cache::stock_input(&w.cfg.root, &run, &work)?;
+        // The engine checks that the file has this pin.
+        let configured = w
+            .cfg
+            .engine_env
+            .get(judge::JUDGE_PIN)
+            .map(|sha| judge::local_identity(sha, brewery_worker::gguf_quality::REVISION));
+        ensure!(
+            stock.judge_identity.is_none() || stock.judge_identity == configured,
+            judge::CHANGED
+        );
+        if let Some(run) = &stock.run {
+            answer_cache::stock_input(&w.cfg.root, run, &work)?;
+        }
     }
     let jobfile = base.join("engine-input.json");
     let mut engine_job;

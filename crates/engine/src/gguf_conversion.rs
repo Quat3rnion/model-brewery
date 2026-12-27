@@ -496,9 +496,7 @@ fn run_inner(job: &Job, cwd: &Path, progress: &Progress, probe: bool) -> Result<
         if supported && (probe || verify || kind == "convert") {
             let export_dir = work.join("hf-export");
             if !probe {
-                let estimate = ids[0]
-                    .bytes
-                    .checked_mul(4)
+                let estimate = brewery_worker::disk::export_bytes(ids[0].bytes)
                     .context("HF disk estimate overflow")?;
                 ensure!(
                     converter::disk_preflight(cwd, estimate)?["fits"] == true,

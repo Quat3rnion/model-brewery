@@ -5,6 +5,7 @@ pub mod circuit;
 pub mod compiled_program;
 pub mod damage;
 pub mod direction_model;
+pub mod disk;
 pub mod exl3_layer;
 pub mod heretic;
 pub mod hf_download;

@@ -425,5 +425,9 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
             .map(|identity| judge::report(&stored.rows, identity, true, &stored.set)),
         release_qualified: false,
         stock_reused,
+        runaway_overlap: stored
+            .pins
+            .as_ref()
+            .map_or(0, |_| judge::runaway_overlap(&stored.rows)),
     })?)
 }

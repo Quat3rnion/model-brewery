@@ -149,6 +149,7 @@ if [ "$1" = protocol ]; then printf '{{"protocol":%s}}\n' "$(cat {root}/protocol
         report: (!hosted).then(|| judge::report(&rows, &local, true, &garden())),
         release_qualified: false,
         stock_reused: false,
+        runaway_overlap: 0,
     };
     let zero = "0".repeat(64);
     let calibration = judge::calibrate(

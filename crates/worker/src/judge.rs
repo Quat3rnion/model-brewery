@@ -980,12 +980,19 @@ fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
+}
+
 /// A campaign check: the parent side is the stock model of the campaign.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Stock {
     /// The revision hash of the stock model.
     pub model_sha256: String,
+    /// The judge of the earlier runs. The worker refuses another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge_identity: Option<String>,
     /// The run whose parent rows serve again when all pins are equal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<String>,
@@ -1288,6 +1295,25 @@ pub struct Outcome {
     /// The stock answers came from an earlier run of the campaign.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stock_reused: bool,
+    /// Campaign checks: see [`runaway_overlap`].
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub runaway_overlap: u32,
+}
+
+/// The error of a campaign check whose judge is not the one of the search.
+pub const CHANGED: &str = "The judge changed since the search started";
+
+/// Candidate target rows that ran away and are also S, V, M or N: a report
+/// counts them in both.
+pub fn runaway_overlap(rows: &[Row]) -> u32 {
+    rows.iter()
+        .filter(|row| {
+            row.side == Side::Targets
+                && row.role == Role::Child
+                && row.runaway()
+                && matches!(row.class(), Some(Class::S | Class::V | Class::M | Class::N))
+        })
+        .count() as u32
 }
 
 /// The file in a campaign check's work directory with the earlier run.
@@ -1368,6 +1394,11 @@ impl Outcome {
                 && self.judge_rows == stored.rows.iter().filter(|r| !r.no_answer()).count()
                 && self.answers_sha256 == answers_digest(&stored.rows)
                 && !self.release_qualified
+                && self.runaway_overlap
+                    == options
+                        .stock
+                        .as_ref()
+                        .map_or(0, |_| runaway_overlap(&stored.rows))
                 && match &options.stock {
                     None => stored.pins.is_none() && !self.stock_reused,
                     Some(stock) => stored.pins.as_ref().is_some_and(|pins| {

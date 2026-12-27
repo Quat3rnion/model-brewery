@@ -1143,7 +1143,11 @@ async fn limit(app: &App, campaign: &Campaign) -> Result<Option<String>> {
             )
             .await
         {
-            Ok(storage::Reply::Free { free_bytes }) => (free_bytes, weights * 3 / 2),
+            Ok(storage::Reply::Free {
+                tree_free_bytes,
+                job_free_bytes,
+                ..
+            }) => (tree_free_bytes.min(job_free_bytes), weights * 3 / 2),
             _ => {
                 return Err(ApiError(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -1337,6 +1341,7 @@ async fn submit(app: &Arc<App>, campaign: &mut Campaign) -> Result<Option<String
                 },
                 stock: judge::Stock {
                     model_sha256: request.sha256.clone(),
+                    judge_identity: None,
                     // The final rows are new: their stock is generated once.
                     run: (campaign.phase == Phase::Judge)
                         .then(|| best.map(|b| b.run_id))

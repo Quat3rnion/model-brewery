@@ -23,12 +23,17 @@ pub enum Request {
 #[serde(tag = "reply", content = "data", rename_all = "snake_case")]
 pub enum Reply {
     Free {
-        free_bytes: u64,
+        /// Where indexed trees and their deltas go.
+        tree_free_bytes: u64,
+        /// Where jobs, and so GGUF conversions, go.
+        job_free_bytes: u64,
+        one_filesystem: bool,
+        /// What a conversion keeps free on top of its own estimate.
+        converter_reserve_bytes: u64,
     },
     /// `bytes` is 0 when the files were already gone.
     Purged {
         bytes: u64,
-        free_bytes: u64,
     },
     Refused {
         reason: String,

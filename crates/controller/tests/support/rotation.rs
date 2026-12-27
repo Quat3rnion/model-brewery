@@ -447,6 +447,7 @@ fn an_indexed_revision_is_judged_on_its_private_gguf_against_its_parent() {
         )),
         release_qualified: false,
         stock_reused: false,
+        runaway_overlap: 0,
     };
     fs::write(
         app.path("answer-outcome.json"),
@@ -525,8 +526,9 @@ if action == "storage":
     with (root / "storage-calls").open("a") as log:
         log.write(body + "\n")
     if request["op"] == "free":
-        reply({"reply": "free", "data": {"free_bytes": 10**12}})
-    reply({"reply": "purged", "data": {"bytes": 1, "free_bytes": 10**12}})
+        reply({"reply": "free", "data": {"tree_free_bytes": 10**12, "job_free_bytes": 10**12,
+               "one_filesystem": False, "converter_reserve_bytes": 0}})
+    reply({"reply": "purged", "data": {"bytes": 1}})
 if action != "start":
     pass
 else:

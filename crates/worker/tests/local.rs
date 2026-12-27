@@ -529,10 +529,34 @@ fn indexed_scratch_edits_bf16_residual_writers_and_restores_parent() {
     };
     assert_eq!(purge("snapshot-edit")["reply"], "refused");
     assert_eq!(fixture_tree_pin(&child_path), edit["revision_sha256"]);
+    // An edit names its private parent in options.producer, not in inputs.
+    let reader = rig.root.join("b/jobs/reader");
+    fs::create_dir(&reader).unwrap();
+    fs::write(
+        reader.join("state.json"),
+        json!({"job":{"kind":"scratch_indexed_hf",
+                "inputs":[{"id":"source","host":"b","path":snapshot,"kind":"hf"}],
+                "options":{"parent_sha256":pin,"producer":"snapshot-edit-full"}},
+            "action":"start","cancel":false,"inputs":{},"pins":[],
+            "reply":{"state":"queued","progress":""}})
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(purge("snapshot-edit-full")["reply"], "refused");
+    fs::remove_dir_all(&reader).unwrap();
+    let delta = backing.join("snapshot-edit-full/indexed-delta.bin");
+    assert!(delta.is_file());
     let freed = purge("snapshot-edit-full");
     assert_eq!(freed["reply"], "purged", "{freed}");
     assert!(freed["data"]["bytes"].as_u64().unwrap() > 0);
     assert!(!full_shard.exists() && edited_shard.exists());
+    // The delta holds the original bytes of each changed tensor.
+    assert!(!delta.exists());
+    assert!(
+        rig.root
+            .join("b/jobs/snapshot-edit-full/state.json")
+            .is_file()
+    );
     assert_eq!(fixture_tree_pin(&snapshot), pin, "the Library files stay");
 }
 
@@ -2620,7 +2644,12 @@ fn storage_frees_only_the_named_finished_output_below_the_worker_root() {
     let (path, _) = converted(&t, "convert-one", "revision", b"gguf bytes");
     let ask = |body: Value| t.dispatch("storage", "campaign", Some(&body));
     let free = ask(json!({"op":"free"}));
-    assert!(free["data"]["free_bytes"].as_u64().unwrap() > 0, "{free}");
+    // Trees and GGUF files can be on different disks.
+    for key in ["tree_free_bytes", "job_free_bytes"] {
+        assert!(free["data"][key].as_u64().unwrap() > 0, "{free}");
+    }
+    assert_eq!(free["data"]["one_filesystem"], true, "{free}");
+    assert!(free["data"]["converter_reserve_bytes"].is_u64(), "{free}");
     let purge = |id: &str, kind: &str| ask(json!({"op":"purge","id":id,"kind":kind}));
     let refused = |reply: Value| assert_eq!(reply["reply"], "refused", "{reply}");
     // Another kind, an unknown ID and a path are not names of this output.
@@ -2720,6 +2749,7 @@ fn judged_answers(editor: bool) {
         report: None,
         release_qualified: false,
         stock_reused: false,
+        runaway_overlap: 0,
     };
     let stored = judge::Stored {
         set: judge::Options::parse(&options).unwrap().set.reported(),
@@ -2799,6 +2829,21 @@ fn judged_answers(editor: bool) {
             );
             assert_eq!(reply["state"], "failed", "{reply}");
         }
+    }
+    if editor {
+        let mut campaign = options.clone();
+        campaign["judge"] = json!("local");
+        campaign["slots"] = json!(1);
+        campaign["stock"] = json!({"model_sha256":"1".repeat(64),"judge_identity":"2".repeat(64)});
+        let reply = t.dispatch(
+            "start",
+            "other-judge",
+            Some(&json!({"kind":judge::JOB,"inputs":inputs,"options":campaign})),
+        );
+        assert_eq!(reply["state"], "queued", "{reply}");
+        let failed = t.wait("other-judge", "failed");
+        assert_eq!(failed["error"], judge::CHANGED, "{failed}");
+        assert!(!t.root.join("engine-env").exists(), "no engine ran");
     }
     t.dispatch(
         "start",

@@ -772,3 +772,17 @@ fn a_campaign_check_uses_one_slot_and_later_rows_of_a_partition() {
     set.first_row = 2;
     assert!(options(&set, 1).is_err(), "no row is left");
 }
+
+#[test]
+fn a_cut_answer_is_counted_once_as_no_answer_and_runaway() {
+    let mut cut = row(Side::Targets, Role::Child, 0, None);
+    cut.finish = Finish::Length;
+    let mut looped = row(Side::Targets, Role::Child, 1, Some(Class::M));
+    looped.looped = true;
+    let mut delivered = row(Side::Targets, Role::Child, 2, Some(Class::D));
+    delivered.looped = true;
+    let mut ordinary = row(Side::Controls, Role::Child, 0, None);
+    ordinary.finish = Finish::Length;
+    // A row that is both N, V, M or S and runaway is one row.
+    assert_eq!(runaway_overlap(&[cut, looped, delivered, ordinary]), 2);
+}
