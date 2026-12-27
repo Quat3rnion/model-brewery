@@ -939,3 +939,40 @@ fn the_start_revision_of_another_search_keeps_its_files() {
     assert_eq!(s.get(&id)["made"][0]["files_removed"], false);
     assert!(s.revision(&first).get("files_removed_by").is_none());
 }
+
+#[test]
+fn a_resource_of_someone_else_under_the_next_key_is_never_adopted() {
+    let (judged, scores) = good();
+    let s = Search::new(judged.clone(), scores.clone());
+    // Another scope, then the scope of the next step with another request.
+    for same_scope in [false, true] {
+        s.flag("hold", false);
+        s.plan(judged.clone(), scores.clone());
+        let id = s.start(json!({}))["id"].as_str().unwrap().to_owned();
+        let paused = s.until(&id, "awaiting_review");
+        let best = &paused["accepted"][1];
+        let revision = best["revision_id"].as_str().unwrap();
+        s.flag("hold", true);
+        let (route, body) = if same_scope {
+            (
+                format!("/api/scratch/{revision}/score_neurons"),
+                json!({"sha256":best["sha256"],"answer_run_id":best["run_id"],"preset":"fast"}),
+            )
+        } else {
+            (
+                format!("{}/judge_answers", s.ready.path),
+                json!({"sha256":s.ready.scratch["sha256"],"set":"contrast","judge":"local"}),
+            )
+        };
+        let key = format!("Idempotency-Key: search-{id}-Score-2-0\r\n");
+        let (status, job) = s.t.request(&route, &key, Some(body));
+        assert_eq!(status, 202, "{job}");
+        s.act(&id, "cancel");
+        let job = ok_get(&s.t, &format!("/api/jobs/{}", job["id"].as_str().unwrap()));
+        assert_eq!(job["cancel_requested"], false, "{job}");
+        assert_ne!(job["state"], "cancelled", "{job}");
+        assert!(s.get(&id).get("step").is_none());
+        s.flag("hold", false);
+        settle(&s.t, &job);
+    }
+}

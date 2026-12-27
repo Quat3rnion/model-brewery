@@ -610,15 +610,21 @@ impl Conversion {
         Ok(selection)
     }
 
-    /// Run again after a stage that never started.
-    pub fn resume(&mut self, job: &Job) {
-        // The end of the workflow gave up on a quality check that waits.
-        if self.quality_status == Some(QualityStatus::NotChecked)
-            && self.quality_reason.as_deref() == Some(QUALITY_ENDED)
-        {
+    /// Before a lost stage is built again: its end gave up on a quality check
+    /// that waits, or failed the one that never ran.
+    pub fn reopen_quality(&mut self) {
+        let ended = self.quality_status == Some(QualityStatus::NotChecked)
+            && self.quality_reason.as_deref() == Some(QUALITY_ENDED);
+        let lost =
+            self.quality_status == Some(QualityStatus::Failed) && self.stage == gguf_quality::STAGE;
+        if ended || lost {
             self.quality_status = Some(QualityStatus::Pending);
             self.quality_reason = None;
         }
+    }
+
+    /// Run again after a stage that never started.
+    pub fn resume(&mut self, job: &Job) {
         self.state = State::Running;
         self.error = None;
         self.finished_at = None;

@@ -676,7 +676,11 @@ impl Store {
     }
     /// Build the stage of a failed conversion again from its finished
     /// producers, when a restart left only that stage unstarted.
-    pub(crate) fn resume_conversion(&mut self, id: &str) -> Result<bool> {
+    pub(crate) fn resume_conversion(
+        &mut self,
+        id: &str,
+        editor: Option<uuid::Uuid>,
+    ) -> Result<std::result::Result<bool, String>> {
         const STAGES: [&str; 5] = [
             "inspect",
             "plan",
@@ -685,10 +689,10 @@ impl Store {
             brewery_worker::gguf_quality::STAGE,
         ];
         let Some(mut row) = self.conversion(id)? else {
-            return Ok(false);
+            return Ok(Ok(false));
         };
         let Some(lost) = self.job(row.current_job())? else {
-            return Ok(false);
+            return Ok(Ok(false));
         };
         let previous = STAGES
             .iter()
@@ -700,27 +704,38 @@ impl Store {
                     .find_map(|stage| row.job_ids.get(*stage))
             });
         let Some(previous) = previous.cloned() else {
-            return Ok(false);
+            return Ok(Ok(false));
         };
         if row.indexed_editor.is_none()
             || row.state != State::Failed
             || lost.cancel_requested
             || lost.error.as_deref() != Some(crate::dispatch::NEVER_RAN)
         {
-            return Ok(false);
+            return Ok(Ok(false));
+        }
+        // The revision can have changed since the stage before this one.
+        let source = row.input_ids.first().ok_or("conversion has no source")?;
+        let pin = self.envelope(&lost.id)?.scratch_pins.into_values().next();
+        match crate::scratch::indexed::gguf_source(self, source, &pin.unwrap_or_default()) {
+            Err(error) => return Ok(Err(error.1)),
+            Ok((_, made)) if row.indexed_editor != Some(made) || editor != Some(made) => {
+                return Ok(Err("the remote editor of the revision changed".into()));
+            }
+            Ok(_) => {}
         }
         let producer = self
             .job(&previous)?
             .ok_or("conversion producer is missing")?;
+        row.reopen_quality();
         let Ok(Some((next, envelope, None))) = self.next_conversion(&row, &producer)? else {
-            return Ok(false);
+            return Ok(Ok(false));
         };
         row.resume(&next);
         let tx = self.conn.transaction()?;
         insert_job(&tx, &next, &envelope)?;
         save_conversion(&tx, &row)?;
         tx.commit()?;
-        Ok(true)
+        Ok(Ok(true))
     }
     fn advance_conversion(&mut self, mut row: Conversion) -> Result<()> {
         let job = self

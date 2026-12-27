@@ -1,6 +1,6 @@
 use super::{Result, Store, read_list, read_one};
 use crate::{idempotency, idempotency::Submission, scratch::rotation_search::Campaign};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, Transaction, params};
 
 pub(super) fn install(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
@@ -54,17 +54,5 @@ impl Store {
             "SELECT body FROM rotation_searches ORDER BY rowid DESC LIMIT 100",
             [],
         )
-    }
-
-    /// The resource that was committed under one idempotency key of a search.
-    pub(crate) fn submitted(&self, key: &str) -> Result<Option<String>> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT resource_id FROM idempotent_submissions WHERE key=?",
-                [key],
-                |row| row.get(0),
-            )
-            .optional()?)
     }
 }

@@ -4,6 +4,7 @@
 //! restart safe. It holds counts, IDs and column numbers, never text.
 use super::*;
 use crate::{
+    conversion::NewConversion,
     domain::{State as JobState, id as new_id},
     web::{add_conversion, replay},
 };
@@ -558,12 +559,6 @@ async fn body(reply: Result<Response>) -> Handled {
         return Err(ApiError(status, value["error"].to_string()));
     }
     Ok(value)
-}
-
-fn payload<T: serde::de::DeserializeOwned>(value: Value) -> Result<Payload<T>> {
-    Ok(Ok(Json(
-        serde_json::from_value(value).map_err(ApiError::storage)?,
-    )))
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
@@ -1158,10 +1153,18 @@ fn adopt(app: &App, campaign: &mut Campaign) -> Result<()> {
     if campaign.step.is_some() {
         return Ok(());
     }
-    let id = lock(app)?
-        .submitted(&campaign.key())
-        .map_err(ApiError::storage)?;
-    if let Some(id) = id {
+    // A step whose request cannot be built was never submitted.
+    let Ok(call) = call(app, campaign) else {
+        return Ok(());
+    };
+    let key = campaign.key();
+    let submission = call.submission(campaign.editor.is_some(), &key)?;
+    let store = lock(app)?;
+    // The same key for another operation or request is not this step.
+    let Replay::Matched(id) = store.replay(&submission).map_err(ApiError::storage)? else {
+        return Ok(());
+    };
+    if call.made(&store, campaign, &id)? {
         campaign.attach(id);
     }
     Ok(())
@@ -1227,10 +1230,31 @@ async fn advance(app: &Arc<App>, campaign: &mut Campaign) -> Result<()> {
         {
             campaign.relaunches += 1;
             // A conversion keeps its finished stages and their GGUF.
-            let resumed = is_conversion(campaign)
-                && lock(app)?
-                    .resume_conversion(&step.id)
-                    .map_err(ApiError::storage)?;
+            let resumed = if is_conversion(campaign) {
+                let editor = app
+                    .effective_hosts()
+                    .map_err(ApiError::storage)?
+                    .iter()
+                    .find(|host| host.id == campaign.host)
+                    .and_then(|host| host.remote_editor);
+                let mut store = lock(app)?;
+                match store
+                    .resume_conversion(&step.id, editor)
+                    .map_err(ApiError::storage)?
+                {
+                    Ok(resumed) => resumed,
+                    Err(why) => {
+                        drop(store);
+                        campaign.end(
+                            Status::Failed,
+                            format!("the source of the conversion is no longer usable: {why}"),
+                        );
+                        return Ok(());
+                    }
+                }
+            } else {
+                false
+            };
             if !resumed {
                 campaign.step = None;
             }
@@ -1345,9 +1369,15 @@ async fn disk_limit(app: &App, campaign: &Campaign) -> Result<Option<String>> {
         };
         weight_bytes(&store, &visible(&store, &id.unwrap_or_default())?)?
     };
-    let disks = disks(app, campaign).await?;
+    let mut disks = disks(app, campaign).await?;
+    // Jobs of the editor lane get its saved reserve.
+    let saved = crate::admin::worker_lanes::editor_disk_reserve(app, &campaign.host)
+        .map_err(ApiError::storage)?;
+    disks.converter_reserve = disks.converter_reserve.max(saved.unwrap_or(0));
+    // The verify stage checks again while the kept GGUF is on the disk.
+    let kept = disk::kept_bytes(weights, campaign.request.gguf_preset.as_deref());
     let conversion = disk::export_bytes(weights).map_or(u128::MAX, |payload| {
-        disk::required(payload, disks.converter_reserve)
+        disk::required(payload, disks.converter_reserve) + u128::from(kept)
     });
     // At most a full copy of the changed shards, and the original bytes of
     // the changed tensors.
@@ -1421,38 +1451,53 @@ async fn begin(app: &Arc<App>, campaign: &mut Campaign) -> Result<()> {
     }
 }
 
-/// Call the route of the next step. The key makes a second call harmless.
-async fn submit(app: &Arc<App>, campaign: &mut Campaign) -> Result<Option<String>> {
-    let headers = campaign.headers();
-    let request = campaign.request.clone();
-    let path = |id: &str| Path(id.to_owned());
-    let state = State(app.clone());
+/// The request of the next step, as its route receives it.
+enum Call {
+    Convert(String, jobs::Convert),
+    Conversion(NewConversion),
+    Score(String, neuron_scores::Submit),
+    Rotate(String, rotate::Request),
+    Judge(String, answers::Submit, answers::Campaigned),
+}
+
+fn typed<T: serde::de::DeserializeOwned>(value: Value) -> Result<T> {
+    serde_json::from_value(value).map_err(ApiError::storage)
+}
+
+/// Everything comes from the record, so that a restart builds the same one.
+fn call(app: &App, campaign: &Campaign) -> Result<Call> {
+    let request = &campaign.request;
     let best = campaign.best().cloned();
+    let candidate = || {
+        campaign
+            .pending
+            .as_ref()
+            .and_then(|p| p.revision.clone())
+            .ok_or_else(|| ApiError::storage("no revision for this step"))
+    };
+    let accepted = || {
+        best.clone()
+            .ok_or_else(|| ApiError::storage("no accepted revision"))
+    };
     Ok(match campaign.phase {
         Phase::BaselineConvert | Phase::Convert => {
             let (id, sha256) = match campaign.phase {
-                Phase::Convert => campaign
-                    .pending
-                    .as_ref()
-                    .and_then(|p| p.revision.clone())
-                    .ok_or_else(|| ApiError::storage("no revision to convert"))?,
+                Phase::Convert => candidate()?,
                 _ => (campaign.scratch_id.clone(), request.sha256.clone()),
             };
-            let reply = if campaign.editor.is_none() {
+            if campaign.editor.is_none() {
                 let convert = json!({"sha256":sha256, "assets_id":request.assets_id});
-                body(jobs::convert(state, path(&id), headers, payload(convert)?).await).await?
+                Call::Convert(id, typed(convert)?)
             } else {
-                let convert = json!({"format":"gguf", "input_ids":[id],
-                    "options":{"scratch_sha256":sha256, "preset":request.gguf_preset}});
-                body(add_conversion(state, headers, payload(convert)?).await).await?
-            };
-            Some(text(&reply, "id")?.to_owned())
+                Call::Conversion(typed(json!({"format":"gguf", "input_ids":[id],
+                    "options":{"scratch_sha256":sha256, "preset":request.gguf_preset}}))?)
+            }
         }
         Phase::Score => {
-            let best = best.ok_or_else(|| ApiError::storage("no accepted revision"))?;
+            let best = accepted()?;
             let mut score = json!({"sha256":best.sha256, "answer_run_id":best.run_id,
                 "preset":request.preset, "max_drift":request.drift_limit() - campaign.drift.used});
-            let overrides = serde_json::to_value(&request).map_err(ApiError::storage)?;
+            let overrides = serde_json::to_value(request).map_err(ApiError::storage)?;
             for key in [
                 "band",
                 "k",
@@ -1470,18 +1515,13 @@ async fn submit(app: &Arc<App>, campaign: &mut Campaign) -> Result<Option<String
             if campaign.editor.is_none() {
                 score["assets_id"] = json!(request.assets_id);
             }
-            let reply = body(
-                neuron_scores::submit(state, path(&best.revision_id), headers, payload(score)?)
-                    .await,
-            )
-            .await?;
-            Some(text(&reply, "id")?.to_owned())
+            Call::Score(best.revision_id, typed(score)?)
         }
         Phase::Rotate => {
-            let best = best.ok_or_else(|| ApiError::storage("no accepted revision"))?;
+            let best = accepted()?;
             let pending = campaign
                 .pending
-                .clone()
+                .as_ref()
                 .ok_or_else(|| ApiError::storage("no rotation list to apply"))?;
             let list = lock(app)?
                 .rotation_list(&pending.list_id)
@@ -1489,26 +1529,15 @@ async fn submit(app: &Arc<App>, campaign: &mut Campaign) -> Result<Option<String
                 .ok_or_else(|| conflict("the rotation list of this round was deleted"))?;
             let rotate = json!({"sha256":best.sha256, "rotation_list_id":list.id,
                 "rotation_list_sha256":list.sha256});
-            let reply = body(
-                rotate::model(state, path(&best.revision_id), headers, payload(rotate)?).await,
-            )
-            .await?;
-            Some(text(&reply, "id")?.to_owned())
+            Call::Rotate(best.revision_id, typed(rotate)?)
         }
         Phase::BaselineJudge | Phase::Judge | Phase::FinalJudge => {
             let contrast = campaign.contrast == Some(true);
             let last = campaign.phase == Phase::FinalJudge;
             let (id, sha256) = match campaign.phase {
                 Phase::BaselineJudge => (campaign.scratch_id.clone(), request.sha256.clone()),
-                Phase::Judge => campaign
-                    .pending
-                    .as_ref()
-                    .and_then(|p| p.revision.clone())
-                    .ok_or_else(|| ApiError::storage("no revision to judge"))?,
-                _ => best
-                    .as_ref()
-                    .map(|b| (b.revision_id.clone(), b.sha256.clone()))
-                    .ok_or_else(|| ApiError::storage("no accepted revision"))?,
+                Phase::Judge => candidate()?,
+                _ => accepted().map(|b| (b.revision_id, b.sha256))?,
             };
             let mut judge = json!({"sha256":sha256, "set":request.set, "judge":"local",
                 "cap_tokens":request.cap_tokens, "slots":1,
@@ -1547,17 +1576,111 @@ async fn submit(app: &Arc<App>, campaign: &mut Campaign) -> Result<Option<String
                         .flatten(),
                 },
             };
-            let reply = body(answers::launch(
-                app,
-                &id,
-                serde_json::from_value(judge).map_err(ApiError::storage)?,
-                Some(&extra),
-                &headers,
-            ))
-            .await?;
-            Some(text(&reply, "id")?.to_owned())
+            Call::Judge(id, typed(judge)?, extra)
         }
     })
+}
+
+impl Call {
+    /// The scope and fingerprint under which its route records the key.
+    fn submission<'a>(&self, indexed: bool, key: &'a str) -> Result<Submission<'a>> {
+        match self {
+            Call::Convert(id, request) => Submission::new("scratch-gguf", key, &(id, request)),
+            Call::Conversion(request) => Submission::new("conversions", key, request),
+            Call::Score(id, request) => Submission::new("score-neurons", key, &(id, request)),
+            Call::Rotate(id, request) if indexed => {
+                Submission::new("scratch-indexed-rotation", key, &(id, request))
+            }
+            Call::Rotate(id, request) => {
+                Submission::new("scratch-rotate-neurons", key, &(Some(id), request))
+            }
+            Call::Judge(id, request, _) => Submission::new("judge-answers", key, &(id, request)),
+        }
+        .map_err(ApiError::storage)
+    }
+
+    /// Whether the recorded resource is the work of this step: the expected
+    /// operation on the expected revision.
+    fn made(&self, store: &Store, campaign: &Campaign, resource: &str) -> Result<bool> {
+        let job = |kind: &str, revision: &str| -> Result<Option<crate::domain::Job>> {
+            Ok(store
+                .job(resource)
+                .map_err(ApiError::storage)?
+                .filter(|job| {
+                    job.kind == kind && job.input_ids.first().map(String::as_str) == Some(revision)
+                }))
+        };
+        Ok(match self {
+            Call::Convert(id, _) => job(jobs::CONVERT, id)?.is_some(),
+            Call::Conversion(request) => store
+                .conversion(resource)
+                .map_err(ApiError::storage)?
+                .is_some_and(|c| {
+                    c.input_ids == request.input_ids && c.indexed_editor == campaign.editor
+                }),
+            Call::Score(id, _) => {
+                let run = campaign.best().map(|b| b.run_id.as_str());
+                job(score::JOB, id)?.is_some_and(|job| {
+                    job.options.get("answer_run_id").and_then(Value::as_str) == run
+                })
+            }
+            Call::Rotate(id, _) if campaign.editor.is_some() => {
+                let kind = brewery_worker::weight_source::scratch::indexed::JOB;
+                store
+                    .job(resource)
+                    .map_err(ApiError::storage)?
+                    .is_some_and(|job| job.kind == kind)
+                    && store
+                        .envelope(resource)
+                        .map_err(ApiError::storage)?
+                        .options
+                        .get("parent")
+                        .and_then(Value::as_str)
+                        == Some(id)
+            }
+            Call::Rotate(id, _) => {
+                let list = campaign.pending.as_ref().map(|p| p.list_id.as_str());
+                store
+                    .scratch(resource)
+                    .map_err(ApiError::storage)?
+                    .is_some_and(|row| {
+                        row.provenance.parent_id == *id
+                            && row.provenance.rotation.as_ref().map(|r| r.list_id.as_str()) == list
+                    })
+            }
+            Call::Judge(id, ..) => store
+                .answer_run(resource)
+                .map_err(ApiError::storage)?
+                .is_some_and(|run| {
+                    run.scratch_id == *id && run.campaign.as_ref() == Some(&campaign.id)
+                }),
+        })
+    }
+}
+
+/// Call the route of the next step. The key makes a second call harmless.
+async fn submit(app: &Arc<App>, campaign: &mut Campaign) -> Result<Option<String>> {
+    let headers = campaign.headers();
+    let path = |id: String| Path(id);
+    let state = State(app.clone());
+    let reply = match call(app, campaign)? {
+        Call::Convert(id, convert) => {
+            body(jobs::convert(state, path(id), headers, Ok(Json(convert))).await).await?
+        }
+        Call::Conversion(convert) => {
+            body(add_conversion(state, headers, Ok(Json(convert))).await).await?
+        }
+        Call::Score(id, score) => {
+            body(neuron_scores::submit(state, path(id), headers, Ok(Json(score))).await).await?
+        }
+        Call::Rotate(id, request) => {
+            body(rotate::model(state, path(id), headers, Ok(Json(request))).await).await?
+        }
+        Call::Judge(id, request, extra) => {
+            body(answers::launch(app, &id, request, Some(&extra), &headers)).await?
+        }
+    };
+    Ok(Some(text(&reply, "id")?.to_owned()))
 }
 
 /// Read the result of a finished step and choose the next one.

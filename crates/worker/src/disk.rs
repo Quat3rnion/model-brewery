@@ -15,3 +15,12 @@ pub fn required(payload: u64, reserve: u64) -> u128 {
     let payload = u128::from(payload);
     payload + payload / 20 + (64 << 20) + u128::from(reserve)
 }
+
+/// An upper bound of the GGUF that stays: BF16 and F16 keep two bytes for each
+/// parameter, a quantized preset at most Q8_0, 34 bytes for 32 parameters.
+pub fn kept_bytes(weights: u64, preset: Option<&str>) -> u64 {
+    match preset {
+        None | Some("BF16" | "F16") => weights,
+        Some(_) => weights / 16 * 9 + (weights % 16 * 9) / 16,
+    }
+}

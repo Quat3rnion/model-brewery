@@ -543,6 +543,12 @@ else:
     lost = root / f"never-ran-{kind}"
     if lost.exists() and (kind != "scratch_indexed_hf" or options.get("rotation")):
         lost.unlink()
+        if (root / "break-source").exists():
+            import sqlite3
+            db = sqlite3.connect(root / "state/controller.db", timeout=10)
+            db.execute("UPDATE scratch_revisions SET body=json_set(body,'$.sha256',?) WHERE id=?",
+                       ("0" * 64, job["inputs"][0]["id"]))
+            db.commit()
         finish_as = {"state": "failed", "progress": "failed", "error":
                      "Interrupted job was not running on its worker; not restarted automatically"}
         (root / f"{job_id}.json").write_text(json.dumps(finish_as))
@@ -616,6 +622,11 @@ else:
 
 /// An editor with a contrast set and one private copy of the Library root.
 fn campaign_rig() -> (Fixture, String, Value) {
+    rig_with(false)
+}
+
+/// With `quality`, the editor runs the runtime stage of each conversion.
+fn rig_with(quality: bool) -> (Fixture, String, Value) {
     use brewery_worker::judge;
     let mut app = Fixture::new();
     app.stop();
@@ -635,6 +646,9 @@ fn campaign_rig() -> (Fixture, String, Value) {
     let config = app.path("dispatch.json");
     let mut hosts: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
     hosts["hosts"]["beta"]["capabilities"]["qwen4_direction"] = json!(true);
+    if quality {
+        hosts["hosts"]["beta"]["capabilities"]["gguf_quality"] = json!(true);
+    }
     fs::write(config, hosts.to_string()).unwrap();
     let (model, request, _) = indexed_with(&mut app, &env);
     fs::write(app.path("protocol"), brewery_worker::PROTOCOL.to_string()).unwrap();
@@ -845,6 +859,27 @@ fn each_disk_is_charged_for_what_goes_to_it() {
     free(10_u64.pow(12), conversion - 1, false);
     let done = run();
     assert!(reason(&done).contains("disk limit: the job disk"), "{done}");
+    // The verify stage exports again while the kept Q8_0 GGUF is on the disk.
+    free(10_u64.pow(12), conversion + 5, false);
+    let done = run();
+    assert!(reason(&done).contains("disk limit: the job disk"), "{done}");
+    // A saved reserve of the editor lane is the one that its jobs get.
+    let reserve = |bytes: Option<u64>| {
+        let db = rusqlite::Connection::open(app.path("state/admin.db")).unwrap();
+        let lanes = bytes
+            .map(|bytes| json!({"editor":{"revision":1,"overrides":{"disk_reserve_bytes":bytes}}}));
+        db.execute(
+            "UPDATE infra_host_policy SET body = json_set(body, '$.lanes', json(?1))
+             WHERE worker = 'beta'",
+            [lanes.unwrap_or_else(|| json!({})).to_string()],
+        )
+        .unwrap();
+    };
+    reserve(Some(1 << 30));
+    free(10_u64.pow(12), conversion + 1_000_000, false);
+    let done = run();
+    assert!(reason(&done).contains("disk limit: the job disk"), "{done}");
+    reserve(None);
     // A conversion does not use the tree disk; the rotation does.
     free(5, 10_u64.pow(12), false);
     let done = run();
@@ -952,4 +987,47 @@ fn an_indexed_search_converts_on_its_editor_and_frees_old_files_there() {
         error.to_string().contains("files removed by campaign"),
         "{error}"
     );
+}
+
+#[test]
+fn a_lost_runtime_stage_runs_again_without_another_gguf() {
+    let (app, start, sha) = rig_with(true);
+    app.touch("never-ran-runtime");
+    let path = start_search(&app, &start, &sha, json!({"rounds":1}));
+    let done = follow(&app, &path, true, |s| s["status"] != "running");
+    assert_eq!(done["status"], "finished", "{done}");
+    assert!(
+        !app.path("never-ran-runtime").exists(),
+        "the runtime stage ran"
+    );
+    // The start revision and one round: one GGUF each.
+    assert_eq!(jobs_of(&app, "convert"), 2);
+    let conversion = app.json(
+        "GET",
+        &format!(
+            "/api/conversions/{}",
+            done["start_conversion"].as_str().unwrap()
+        ),
+        None,
+        200,
+    );
+    assert_eq!(conversion["quality_status"], "passed", "{conversion}");
+}
+
+#[test]
+fn a_lost_stage_is_not_resumed_from_a_source_that_changed() {
+    let (app, start, sha) = campaign_rig();
+    app.touch("never-ran-verify");
+    app.touch("break-source");
+    let path = start_search(&app, &start, &sha, json!({"rounds":1}));
+    let done = follow(&app, &path, true, |s| s["status"] != "running");
+    assert_eq!(done["status"], "failed", "{done}");
+    assert!(
+        done["reason"]
+            .as_str()
+            .unwrap()
+            .contains("no longer usable"),
+        "{done}"
+    );
+    assert_eq!(jobs_of(&app, "verify"), 1, "no stage was inserted");
 }

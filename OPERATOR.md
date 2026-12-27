@@ -4354,8 +4354,10 @@ The search checks each disk for what goes to it, and keeps
 - Before a rotation, the disk of the indexed trees needs 1.5 times the weights:
   at most a copy of the changed shards, and the delta.
 - Before a conversion, the job disk needs what the converter itself checks: 4
-  times the weights, plus 5 %, 64 MiB and the converter reserve of the worker.
-  This is the same for each preset.
+  times the weights, plus 5 %, 64 MiB and the converter reserve. The reserve is
+  the saved one of the weight editor lane when that is larger. The verify stage
+  checks again with the GGUF on the disk, so the search adds the GGUF: at most
+  9/16 of the weights for a quantized preset, else the weights.
 - When both are one filesystem, the rotation check counts the sum.
 
 #### Judge
