@@ -142,7 +142,7 @@
 <section class="stack search" aria-labelledby="{uid}-h">
   <h3 id="{uid}-h" tabindex="-1" bind:this={heading}>Rotation search</h3>
   <p class="small muted">
-    Scores neurons, rotates them, converts and judges in rounds, with the local judge only. It pauses after round 1 for your review. It can weaken safeguards. Not release-qualified.
+    Scores neurons, rotates them, converts and judges in rounds, with the local judge only. It pauses after round 1 for your review. The edits can remove protections of the model. Not release-qualified.
   </p>
   {#if readError}<p class="note bad small" role="alert">Could not read rotation searches: {readError}</p>{/if}
   {#if actionError}<p class="note bad small" role="alert">{actionError}</p>{/if}
