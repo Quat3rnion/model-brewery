@@ -185,6 +185,36 @@ class GatewayTest(unittest.TestCase):
             ) as response:
                 self.assertEqual(response.status, 403)
 
+    def test_a_link_on_another_page_opens_only_the_start_page(self):
+        def visit(site="cross-site", mode="navigate", dest="document"):
+            return [("Sec-Fetch-Site", site), ("Sec-Fetch-Mode", mode), ("Sec-Fetch-Dest", dest)]
+
+        for headers in (visit(), visit(site="same-site")):
+            with self.subTest(headers=headers), self.request(headers=headers) as response:
+                self.assertEqual(response.status, 200)
+        origin = ("Origin", "https://elsewhere.invalid")
+        for method, path, headers in [
+            ("GET", "/api/state", visit()),
+            ("GET", "/api/answer-labels?host=worker", visit()),
+            ("GET", "/mcp", visit()),
+            ("GET", "/?x=1", visit()),
+            ("GET", "//", visit()),
+            ("GET", "/%2e", visit()),
+            ("POST", "/", [*visit(), ("Content-Type", "application/json")]),
+            ("GET", "/", visit(dest="iframe")),
+            ("GET", "/", visit(dest="empty")),
+            ("GET", "/", visit(mode="no-cors")),
+            ("GET", "/", visit(mode="cors")),
+            ("GET", "/", [("Sec-Fetch-Site", "cross-site")]),
+            ("GET", "/", [*visit(), ("Sec-Fetch-Site", "same-origin")]),
+            ("GET", "/", [*visit(), ("Sec-Fetch-Dest", "iframe")]),
+            ("GET", "/", [*visit(), origin]),
+        ]:
+            with self.subTest(method=method, path=path, headers=headers), self.request(
+                method, path, headers=headers,
+            ) as response:
+                self.assertEqual(response.status, 403)
+
     def test_browser_and_cli_post(self):
         for headers, status in [
             ([], 415),

@@ -20,9 +20,11 @@ https://:8443 {
 		header Origin *
 		expression `{http.request.header.Origin} != "https://" + {http.request.hostport}`
 	}
+	# A link on another page may open the start page in a tab. It gives no data
+	# and changes nothing; the page then makes its own same-origin requests.
 	@bad_fetch_site {
 		header Sec-Fetch-Site *
-		expression `{http.request.header.Sec-Fetch-Site} != "same-origin" && {http.request.header.Sec-Fetch-Site} != "none"`
+		expression `{http.request.header.Sec-Fetch-Site} != "same-origin" && {http.request.header.Sec-Fetch-Site} != "none" && !({http.request.header.Sec-Fetch-Site} in ["cross-site", "same-site"] && {http.request.method} == "GET" && {http.request.orig_uri} == "/" && {http.request.header.Sec-Fetch-Mode} == "navigate" && {http.request.header.Sec-Fetch-Dest} == "document")`
 	}
 	# Do not let a hop-by-hop Connection option remove a CSRF signal.
 	@hop_by_hop_signal expression `{http.request.header.Connection}.matches("(?i)(^|,)[ \t]*(origin|sec-fetch-site|content-type)[ \t]*(,|$)")`
