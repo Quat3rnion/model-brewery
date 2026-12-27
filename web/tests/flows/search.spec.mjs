@@ -38,6 +38,8 @@ test('the start form shows both time limits and the estimate, then starts a sear
   await panel(page).locator('summary', { hasText: 'Search rotations' }).click();
   await expect(panel(page).getByLabel('Hours for baseline and rounds')).toHaveValue('10');
   await expect(panel(page).getByLabel('Hours for the final test')).toHaveValue('5');
+  await expect(panel(page).getByLabel('Token cap of one answer')).toHaveValue('8192');
+  await expect(panel(page)).toContainText('At 2048 many answers of a reasoning model are cut.');
   await expect(panel(page)).toContainText('About 8.3 h for the baseline and 4 rounds, and 4.5 h for the final test: 12.8 h in total');
   await panel(page).getByRole('button', { name: 'Start the search' }).click({ force: true });
   expect(controller.requests('POST')).toEqual([]);
@@ -49,7 +51,7 @@ test('the start form shows both time limits and the estimate, then starts a sear
   await expect.poll(() => controller.requests('POST').length).toBe(1);
   expect(controller.requests('POST')[0].body).toEqual({
     sha256: SHA, set: 'contrast', rounds: 4, rows_per_side: 16, final_rows_per_side: 32, max_hours: 10, final_max_hours: 5,
-    min_free_disk_bytes: 250000000000, target_refusal_rate: 0.1,
+    cap_tokens: 8192, min_free_disk_bytes: 250000000000, target_refusal_rate: 0.1,
   });
   await accessible(page);
   await noOverflow(page);

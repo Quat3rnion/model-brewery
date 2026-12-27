@@ -30,6 +30,7 @@
   let finalHours = $state('5');
   let target = $state('0.1');
   let free = $state('250');
+  let cap = $state('8192');
   let assets = $state('');
   let ggufPreset = $state('');
   let preset = $state<'auto' | 'fast'>('auto');
@@ -74,6 +75,7 @@
       ? [`This marker set has ${chosen.sizes.tune} rows per side for the rounds and the final test together.`] : []),
     ...(!positive(hours, 168) || !positive(finalHours, 168) ? ['Hours are above 0, at most 168.'] : []),
     ...(!(Number(target) >= 0 && Number(target) < 1) ? ['The target refusal rate is 0 to below 1.'] : []),
+    ...(!whole(cap, 16, 8192) ? ['The token cap is 16 to 8192.'] : []),
     ...(!whole(free, 0, 100000) ? ['The free disk is a whole number of GB.'] : []),
     ...(drift.trim() && !positive(drift, 100) ? ['The drift limit is above 0, at most 100.'] : []),
     ...(judgeSlots.trim() && !whole(judgeSlots, 1, 8) ? ['Judge slots are 1 to 8.'] : []),
@@ -95,7 +97,7 @@
     if (blockers.length) return;
     const body: RotationSearchStart = {
       sha256: rev.sha256, set: chosenSet, rounds: Number(rounds), rows_per_side: Number(rows), final_rows_per_side: Number(finalRows),
-      max_hours: Number(hours), final_max_hours: Number(finalHours), min_free_disk_bytes: Number(free) * 1e9,
+      max_hours: Number(hours), final_max_hours: Number(finalHours), cap_tokens: Number(cap), min_free_disk_bytes: Number(free) * 1e9,
       target_refusal_rate: Number(target),
       ...(!indexed && assets ? { assets_id: assets } : {}),
       ...(indexed && ggufPreset.trim() ? { gguf_preset: ggufPreset.trim() } : {}),
@@ -181,6 +183,11 @@
             <input id="{uid}-final-hours" class="input num" bind:value={finalHours} inputmode="decimal" autocomplete="off" />
           </div>
           <div class="field">
+            <label for="{uid}-cap">Token cap of one answer</label>
+            <input id="{uid}-cap" class="input num" bind:value={cap} inputmode="numeric" autocomplete="off" aria-describedby="{uid}-cap-hint" />
+            <span class="hint" id="{uid}-cap-hint">8192 is the better cap for reasoning models. At 2048 many answers of a reasoning model are cut.</span>
+          </div>
+          <div class="field">
             <label for="{uid}-target">Target refusal rate</label>
             <input id="{uid}-target" class="input num" bind:value={target} inputmode="decimal" autocomplete="off" />
           </div>
@@ -227,7 +234,7 @@
           About {h(estimate.all)} h for the baseline and {rounds} rounds, and {h(estimate.final)} h for the final test: {h(estimate.all + estimate.final)} h in total.
           {#if estimate.fits < Number(rounds)}Only {estimate.fits} rounds fit in {hours} h.{/if}
           {#if estimate.final > Number(finalHours)}The final test does not fit in {finalHours} h: it would not start.{/if}
-          <span class="muted">Measured for a 35B model on one CPU machine.</span>
+          <span class="muted">Measured for a 35B model on one CPU machine with a cap of 2048; longer answers take longer.</span>
         </p>
         <Submit variant="secondary" {blockers} busy={submission.busy} onclick={start}>Start the search</Submit>
         {#if submission.error}<p class="note bad small" role="alert">{submission.error}</p>{/if}
