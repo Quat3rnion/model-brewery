@@ -4151,7 +4151,8 @@ it to a private child, and check refusal behavior and general quality.
   parent. Hand labels count.
 - The pinned Qwen4 CPU runtime, also for dense models. Set
   `BREWERY_QWEN4_DIRECTION_RUNTIME`, or select **Qwen4 direction runtime** in
-  the worker settings.
+  the worker settings. For a remote editor, the saved setting also enables
+  the jobs. Other workers need `qwen4_direction` in their capabilities.
 - A dense model: standalone BF16 SafeTensors scratch and its assets
   (`config.json`, `tokenizer.json`). The job uses the assets of the GGUF
   conversion of the revision. Set `assets_id` if there is none.

@@ -567,7 +567,7 @@ pub(crate) fn source_changed(
     Ok(())
 }
 
-/// Offer the editor formats that the saved settings switch.
+/// Offer the editor formats and runtime that the saved settings switch.
 pub(super) fn apply_formats(db: &Connection, host: &mut Host, lanes: &BTreeMap<String, LaneRow>) {
     if let Some(row) = lanes.get(lane_key(Lane::Editor))
         && let Ok((_, overrides)) = job_overrides(db, &host.id, Lane::Editor, row)
@@ -599,6 +599,18 @@ pub(crate) fn switch_formats(host: &mut Host, overrides: &Overrides) {
             }
             None => {}
         }
+    }
+    // An SSH worker has no installation entry that could declare this runtime.
+    let runtime = brewery_worker::worker_settings::ToolId::Qwen4DirectionRuntime;
+    if host.remote_editor.is_some()
+        && overrides
+            .tools
+            .as_ref()
+            .is_some_and(|tools| tools.contains_key(&runtime))
+    {
+        let cap = brewery_worker::qwen4_direction::CAPABILITY;
+        host.capabilities.insert(cap.into(), true);
+        host.reasons.remove(cap);
     }
 }
 
@@ -1748,4 +1760,28 @@ pub(super) fn view(
         lanes.push(lane);
     }
     Ok(lanes)
+}
+
+#[cfg(test)]
+mod runtime_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_qwen4_runtime_of_a_remote_editor_enables_its_jobs() {
+        let cap = brewery_worker::qwen4_direction::CAPABILITY;
+        let choice: Overrides = serde_json::from_value(
+            json!({"tools":{"qwen4_direction_runtime":{"path":"/srv/qwen4/runtime"}}}),
+        )
+        .unwrap();
+        let mut host = Host::from_config("gpu", &json!({})).unwrap();
+        // Without a remote editor the installation decides.
+        switch_formats(&mut host, &choice);
+        assert!(!host.capabilities[cap]);
+        host.remote_editor = Some(Uuid::nil());
+        switch_formats(&mut host, &Overrides::default());
+        assert!(!host.capabilities[cap]);
+        switch_formats(&mut host, &choice);
+        assert!(host.capabilities[cap] && !host.reasons.contains_key(cap));
+    }
 }
