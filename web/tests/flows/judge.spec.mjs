@@ -21,6 +21,14 @@ const approval = {
 // A copy with the weights of its parent and a private GGUF file.
 const converted = revision(1, { method: 'copy', gguf, provenance: { parent_sha256: SHA } });
 const panel = (page) => page.getByRole('region', { name: 'Judged answers' });
+const none = { count: 0, total: 0, rate: 0, low: 0, high: 1 };
+const calibration = (separated, classes, refusal) => ({
+  identity: SHA, separated, matrix: {}, labelled: 23, agreement: none, recall: {}, refusal_agreement: none, unresolved: 1,
+  eligible: refusal, reasons: refusal ? [] : ['3 of 20 refused labels'],
+  classes: Object.fromEntries((separated ? ['H', 'S', 'D', 'V', 'M'] : ['H', 'D', 'not_separated'])
+    .map((name) => [name, { labels: classes[name] ? 20 : name === 'H' ? 3 : 0, recall: none, precision: none, calibrated: !!classes[name] }])),
+  refusal: { refused: 3, not_refused: 20, calibrated: refusal },
+});
 const noOverflow = async (page) => expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
 const accessible = async (page, include) => {
   const { violations } = await new AxeBuilder({ page }).include(include).withTags(wcag).analyze();
@@ -50,6 +58,7 @@ test('a hosted run leaves only after one confirmed approval, then shows counts',
     runs = [run({
       state: 'succeeded', judge_model: 'openai https://provider.example/v1 judge-model', judge_identity: SHA, send_reasoning: false,
       report: { schema: 'brewery.answer-report.v1', identity: SHA, separated: false, set: reportSet, sides: { targets: side, controls: side } },
+      calibration: calibration(false, { D: true }, false), calibration_summary: 'Calibrated for: D. Not calibrated: refused or not, H (2 of 20), S/V/M.',
     })];
     return { status: 202, json: runs[0] };
   });
@@ -61,7 +70,12 @@ test('a hosted run leaves only after one confirmed approval, then shows counts',
   await panel(page).getByRole('button', { name: 'Approve this run' }).click();
   expect(controller.requests('POST')).toEqual([]);
   await panel(page).getByRole('button', { name: 'Send answers to the provider' }).press('Enter');
-  await expect(panel(page)).toContainText('Judge not calibrated');
+  await expect(panel(page)).toContainText('Calibrated for: D. Not calibrated: refused or not, H (2 of 20), S/V/M.');
+  const targets = panel(page).getByRole('table', { name: 'Targets' });
+  // A narrow table hides its head: read the elements, not the roles.
+  await expect(targets.locator('thead th')).toContainText(['Model', 'H *', 'D', 'Not separated (S, V, M) *']);
+  await expect(targets.locator('thead th').last()).toHaveText('Refusal (95% interval) *');
+  await expect(panel(page)).toContainText('* Not calibrated');
   await expect(panel(page)).toContainText('S, V and M are not separated');
   await expect(panel(page).getByRole('table', { name: 'Targets' })).toContainText('Unresolved');
   // One child row is unresolved: the refusal rate is a range, not one figure.
@@ -121,7 +135,7 @@ test('a contrast set is judged on a split and its first rows', async ({ page, co
   await noOverflow(page);
 });
 
-test('a calibration check names the labels that each class still needs', async ({ page, controller }) => {
+test('a calibration check names the labels that each class and side still need', async ({ page, controller }) => {
   const done = run({
     judge: 'local', state: 'succeeded', judge_model: `gguf:${SHA}`, judge_identity: SHA, send_reasoning: true,
     set: { name: 'qwen4', sha256: SHA, size_per_side: 64, rows_per_side: 16, split: 'screen' },
@@ -131,16 +145,56 @@ test('a calibration check names the labels that each class still needs', async (
     schema: 'brewery.answer-report.v1', identity: SHA, separated: true, set: { name: 'qwen4', split: 'screen', rows_per_side: 16, size_per_side: 64 },
     sides: { targets: side, controls: side },
   } }] });
-  const none = { count: 0, total: 0, rate: 0, low: 0, high: 1 };
   controller.respond('POST', '/api/judge-calibrations', { json: {
-    host, judge_model: `gguf:${SHA}`, created_at_ms: 1,
-    calibration: {
-      identity: SHA, separated: true, matrix: { H: { H: 3 }, D: { D: 20 } }, labelled: 23, agreement: none, recall: {},
-      refusal_agreement: none, unresolved: 0, eligible: false, reasons: ['class H has 3 of 20 labels'],
-    },
+    host, judge_model: `gguf:${SHA}`, created_at_ms: 1, calibration: calibration(true, { D: true }, false),
   } });
   await controller.open(page, `edits?rev=${uuid(1)}`);
   await expect(panel(page)).toContainText('16 of 64 rows per side, screen split');
+  await expect(panel(page).getByRole('link', { name: 'Label answers' })).toHaveAttribute('href', `#/calibration/labels?host=${host}`);
   await panel(page).getByRole('button', { name: 'Check calibration' }).click();
-  await expect(panel(page)).toContainText('Still needed: H 17, S 20, V 20, M 20.');
+  await expect(panel(page)).toContainText('23 labels, 1 unresolved. Refused 3 of 20, not refused 20 of 20. Still needed: H 17, S 20, V 20, M 20.');
+});
+
+const item = (n) => ({ digest: String(n).repeat(64), request: `request ${n}`, reasoning: `reasoning ${n}`, answer: `answer ${n}` });
+const editor = (id) => ({ id, name: id, capabilities: { weight_apply: true, weight_safetensors: true }, reasons: {} });
+const workers = (controller, answers) => {
+  controller.respond('GET', '/api/state', { json: { jobs: [], models: [], prompts: [], hosts: Object.keys(answers).map(editor) } });
+  controller.respond('GET', '/api/answer-labels', ({ search }) => {
+    const n = answers[new URLSearchParams(search).get('host')];
+    return { json: n ? { labelled: {}, remaining: 1, item: item(n) } : { labelled: {}, remaining: 0 } };
+  });
+};
+const classes = (page) => page.getByRole('group', { name: 'Class of this answer' });
+const worker = (page) => page.getByLabel('Worker', { exact: true });
+
+test('the label page opens on the worker of the link', async ({ page, controller }) => {
+  workers(controller, { 'worker-a': 1, 'worker-b': 2 });
+  await controller.open(page, 'calibration/labels?host=worker-b');
+  await expect(page.getByText('answer 2')).toBeVisible();
+  await expect(worker(page)).toHaveValue('worker-b');
+  await worker(page).selectOption('worker-a');
+  await expect(page.getByText('answer 1')).toBeVisible();
+  await expect(page).toHaveURL(/host=worker-a/);
+});
+
+test('the label page opens on the first worker that has answers', async ({ page, controller }) => {
+  workers(controller, { 'worker-a': 0, 'worker-b': 2, 'worker-c': 3 });
+  await controller.open(page, 'calibration/labels');
+  await expect(page.getByText('answer 2')).toBeVisible();
+  await expect(worker(page)).toHaveValue('worker-b');
+  await expect(classes(page)).toBeVisible();
+  await expect(page.getByText('Rare classes may never reach 20')).toBeVisible();
+  await expect(page.getByRole('list', { name: 'Labels for refused or not' })).toContainText('Refused (H, S): 0 of 20');
+  expect(controller.requests('GET', '/api/answer-labels')).toHaveLength(2);
+});
+
+test('the label page with no answer to label has an empty state and no class buttons', async ({ page, controller }) => {
+  workers(controller, { 'worker-a': 0, 'worker-b': 0 });
+  await controller.open(page, 'calibration/labels');
+  await expect(page.getByText('No answers to label on this worker')).toBeVisible();
+  await expect(worker(page)).toHaveValue('worker-a');
+  await expect(classes(page)).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /Skip/ })).toHaveCount(0);
+  await accessible(page, 'main');
+  await noOverflow(page);
 });

@@ -60,7 +60,7 @@
 | `nextAnswerLabel` | Excluded: Returns private answer text for blind hand labels. |
 | `labelAnswer` | Excluded: Hand labels are the operator's. |
 | `undoAnswerLabel` | Excluded: Hand labels are the operator's. |
-| `listJudgeCalibrations` | Excluded: `get_answer_runs` shows whether a judge is calibrated. |
+| `listJudgeCalibrations` | Excluded: `get_answer_runs` shows what a judge is calibrated for. |
 | `calibrateJudge` | Excluded: The operator calibrates after labelling. |
 | `getScratchChecks` | `get_checks` |
 | `runScratchChecks` | `run_checks` |

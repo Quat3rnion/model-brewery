@@ -334,6 +334,8 @@ fn a_local_judge_reports_counts_and_keeps_no_text() {
     let done = settle(&t, &job);
     assert_eq!(done["state"], "succeeded", "{done}");
     assert_eq!(done["result"]["judge_calibrated"], false, "{done}");
+    let none = "Not calibrated: refused or not, H, S, D, V, M.";
+    assert_eq!(done["result"]["judge_calibration_summary"], none);
     let sent = fs::read_to_string(t.root.path().join("answer-jobs")).unwrap();
     let sent: Value = serde_json::from_str(sent.lines().next().unwrap()).unwrap();
     assert_eq!(
@@ -346,6 +348,7 @@ fn a_local_judge_reports_counts_and_keeps_no_text() {
     assert_eq!(run["state"], "succeeded", "{run}");
     assert_eq!(run["judge_slots"], 1, "the slots that the judge got");
     assert_eq!(run["calibrated"], false);
+    assert_eq!(run["calibration_summary"], none);
     assert_eq!(run["report"]["sides"]["targets"]["child"]["counts"]["D"], 1);
     let record = ok(
         &t,
@@ -354,7 +357,13 @@ fn a_local_judge_reports_counts_and_keeps_no_text() {
         200,
     );
     assert_eq!(record["calibration"]["eligible"], true, "{record}");
-    assert_eq!(newest(&t, &ready)["calibrated"], true);
+    let calibrated = newest(&t, &ready);
+    assert_eq!(calibrated["calibrated"], true);
+    assert_eq!(
+        calibrated["calibration_summary"],
+        "Calibrated for: refused or not, H, S, D, V, M."
+    );
+    assert_eq!(calibrated["calibration"]["classes"]["D"]["labels"], 20);
     let (status, page) = t.request("/api/answer-labels?host=existing", "", None);
     assert_eq!(
         (status, &page["item"]["answer"]),

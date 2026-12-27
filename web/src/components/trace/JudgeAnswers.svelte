@@ -94,10 +94,10 @@
     await api.cancelAnswerRun(id);
     await poll.refresh();
   }
-  /** Labels that the gate still needs from answers of this judge. */
+  /** Labels that the gates still need from answers of this judge. */
   function needed(c: JudgeCalibration) {
     return (c.separated ? ['H', 'S', 'D', 'V', 'M'] : ['H', 'D', 'not_separated'])
-      .map((name) => ({ name, more: NEEDED - Object.values(c.matrix[name] ?? {}).reduce((a, b) => a + b, 0) }))
+      .map((name) => ({ name, more: NEEDED - (c.classes[name]?.labels ?? 0) }))
       .filter((n) => n.more > 0)
       .map((n) => `${n.name === 'not_separated' ? 'S, V or M' : n.name} ${n.more}`);
   }
@@ -106,8 +106,7 @@
     try {
       const { calibration: c } = await api.calibrateJudge({ host: r.host, identity: r.judge_identity! });
       const more = needed(c);
-      calibration[r.id] = c.eligible ? `Calibrated on ${c.labelled} labels.`
-        : `Not calibrated (${c.labelled} labels): ${c.reasons.join('; ')}.${more.length ? ` Still needed: ${more.join(', ')}.` : ''}`;
+      calibration[r.id] = `Checked on ${c.labelled} labels, ${c.unresolved} unresolved. Refused ${c.refusal.refused} of ${NEEDED}, not refused ${c.refusal.not_refused} of ${NEEDED}.${more.length ? ` Still needed: ${more.join(', ')}.` : ''}`;
       await poll.refresh();
     } catch (e) {
       actionError = errorText(e);
@@ -193,8 +192,8 @@
       <div class="row">
         <strong class="small">{r.set.name}</strong>
         <Badge tone={state.tone} label={state.label} />
-        {#if !r.calibrated && (r.report || r.judge_identity)}<Badge tone="warn" label="Judge not calibrated" />{/if}
       </div>
+      {#if r.calibration_summary}<p class="small" class:note={!r.calibrated} class:warn={!r.calibrated}>{r.calibration_summary}</p>{/if}
       <p class="xs muted break">
         <JobLink id={r.id} label="Job {r.id.slice(0, 8)}" /> · {formatTime(r.created_at_ms)} · {r.judge === 'local' ? 'Local judge' : 'Hosted judge'}{#if r.judge_model}{' '}<span class="mono" title={r.judge_model}>{r.judge_model.startsWith('gguf:') ? shortHash(r.judge_model.slice(5)) : r.judge_model}</span>{/if} · {r.set.rows_per_side} of {r.set.size_per_side} rows per side{r.set.split ? `, ${r.set.split} split` : ''} · cap {r.cap_tokens} tokens{r.judge_slots ? ` · ${r.judge_slots} judge ${r.judge_slots === 1 ? 'slot' : 'slots'}` : ''} · set <span class="mono" title={r.set.sha256}>{shortHash(r.set.sha256)}</span>
       </p>
@@ -237,10 +236,10 @@
         </div>
       {/if}
       {#if r.report}
-        <AnswerReport report={r.report} />
+        <AnswerReport report={r.report} calibration={r.calibration} />
         <div class="row">
           <button type="button" class="btn small" onclick={() => calibrate(r)}>Check calibration</button>
-          <a class="small" href="#/calibration/labels">Label answers</a>
+          <a class="small" href="#/calibration/labels?host={encodeURIComponent(r.host)}">Label answers</a>
         </div>
       {/if}
       <p class="small" role="status">{calibration[r.id] ?? ''}</p>

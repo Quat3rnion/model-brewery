@@ -154,7 +154,9 @@ Phrase matches miss soft refusals and off-target answers. Use `judge_answers`
 with judge `local` for judged classes, then read `get_answer_runs`. It never
 reads `final_gate`. With unresolved rows, give the refusal rate as a range.
 Report H, S, D, V, M and N apart, and the parent to
-child changes. When calibrated is false, say that the judge is not calibrated.
+child changes. The calibrated field covers refused or not only. Quote the
+calibration summary with the figures, and say so when you quote a figure of a
+class that is not calibrated.
 Use `score_neurons` to make a rotation list from the judged answers of one
 revision. It changes no model. Report the split, the drift and the warnings.
 Review the list with `get_rotation_list` before `rotate_neurons`.

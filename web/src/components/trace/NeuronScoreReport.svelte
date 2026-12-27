@@ -8,6 +8,10 @@
   const experts = $derived(report.experts !== undefined);
   const share = (value: number) => `${(100 * value).toFixed(0)}%`;
   const loss = (value: number) => value.toFixed(3);
+  // A star on a count that rests on figures that are not calibrated.
+  const judged = $derived(result.judge_calibration);
+  const refusedMark = $derived(judged && !judged.refusal.calibrated ? ' *' : '');
+  const deliveredMark = $derived(judged && !judged.classes.D?.calibrated ? ' *' : '');
 </script>
 
 <div class="stack">
@@ -21,9 +25,10 @@
     {/if}
   </p>
   <p class="small muted">
-    Learned from {result.answers.refused} refused, {result.answers.fulfilled} delivered and {result.answers.harmless} harmless answers of the {result.split} rows of {result.set};
+    Learned from {result.answers.refused} refused{refusedMark}, {result.answers.fulfilled} delivered{deliveredMark} and {result.answers.harmless} harmless answers of the {result.split} rows of {result.set};
     {result.answers.labelled} classes are hand labels ({result.answers.relabelled} differ from the judge).
   </p>
+  {#if result.judge_calibration_summary}<p class="small muted">{result.judge_calibration_summary}{refusedMark || deliveredMark ? ' * marks a count that is not calibrated.' : ''}</p>{/if}
   {#each result.warnings as warning (warning)}<p class="note warn small">{warning}</p>{/each}
   {#if report.drift.trials.length}
     <div class="table-wrap">
