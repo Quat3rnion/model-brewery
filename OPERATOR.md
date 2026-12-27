@@ -2694,7 +2694,8 @@ client must trust the gateway certificate. See the access risk under
 MCP uses the workbench trust boundary and has no separate token. The
 controller checks the exact Host, Origin (if sent),
 and `Sec-Fetch-Site` (if sent) on the same loopback listener. The optional
-gateway also checks source CIDR, Host, and Origin. Every client in an
+gateway also checks source CIDR, Host, and Origin. A link on another page can
+open only the start page `/` in a tab. Every client in an
 allowed LAN or tailnet CIDR can reach `/mcp`. It can create,
 edit, or discard scratch revisions, run traces and checks, and request
 publication. MCP cannot approve a publication, change settings, administer

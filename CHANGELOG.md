@@ -23,6 +23,7 @@ This file records the notable changes to Model Brewery. The format follows [Keep
 
 ### Fixed
 
+- A link on another page opens the workbench through the LAN gateway. It got HTTP 403 before. Links to the API, frames and requests of other sites stay refused.
 - A weight view of a source that changed since the page was opened now says to reload the page.
 - Heretic jobs load the model on a GPU again. Transformers looked for GPU kernels on the Hub, but the job has no network. Run `tools/heretic/setup.sh` again to install the new launcher.
 
