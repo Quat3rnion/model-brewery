@@ -8,6 +8,7 @@ use crate::weight_source::scratch::rotation::{self, Pair};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 pub const JOB: &str = "scratch_neuron_score";
@@ -234,6 +235,10 @@ pub struct Counts {
     pub fulfilled: u32,
     pub harmless: u32,
     pub drift: u32,
+    /// The tokens of the drift rows: two runs measure the same damage only
+    /// when this is equal.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub drift_sha256: String,
     /// Target answers whose class is a hand label, not the judge's.
     pub labelled: u32,
     /// Of these, the ones where the label differs from the judge.
@@ -337,6 +342,15 @@ pub fn prepare(
         }
     }
     counts.drift = input.drift_rows.len() as u32;
+    let tokens: Vec<_> = input
+        .drift_rows
+        .iter()
+        .map(|row| (&row.prompt_ids, &row.completion_ids))
+        .collect();
+    counts.drift_sha256 = format!(
+        "{:x}",
+        Sha256::digest(serde_json::json!(tokens).to_string())
+    );
     input.counts = counts.clone();
     (input, counts)
 }
@@ -463,6 +477,27 @@ mod tests {
     }
 
     #[test]
+    fn the_drift_digest_covers_the_tokens_of_every_stock_row() {
+        let settings = Settings::resolve(Default::default(), &Default::default()).unwrap();
+        let digest = |tokens: Vec<u32>| {
+            let mut stored = Stored {
+                set: Default::default(),
+                identity: None,
+                separated: true,
+                rows: vec![answer(Side::Controls, Role::Parent, 0, None, Finish::Stop)],
+                pins: None,
+            };
+            stored.rows[0].completion_ids = tokens;
+            prepare(&stored, &Default::default(), &settings)
+                .1
+                .drift_sha256
+        };
+        assert!(crate::is_digest(&digest(vec![1, 2])));
+        assert_eq!(digest(vec![1, 2]), digest(vec![1, 2]));
+        assert_ne!(digest(vec![1, 2]), digest(vec![1, 3]));
+    }
+
+    #[test]
     fn a_hand_label_wins_and_runaways_and_the_parent_targets_are_left_out() {
         use Role::{Child, Parent};
         use Side::{Controls, Targets};
@@ -488,6 +523,7 @@ mod tests {
             identity: None,
             separated: true,
             rows,
+            pins: None,
         };
         let settings = Settings::resolve(
             Preset::Auto,
@@ -505,6 +541,7 @@ mod tests {
                 fulfilled: 0,
                 harmless: 3,
                 drift: 2,
+                drift_sha256: counts.drift_sha256.clone(),
                 labelled: 2,
                 relabelled: 2,
                 runaway: 1,

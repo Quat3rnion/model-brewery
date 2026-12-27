@@ -86,21 +86,35 @@ struct Models<'a> {
     judge: Option<(&'a Path, String)>,
 }
 
+/// How a campaign check gets its stock (parent) side.
+#[derive(Default)]
+struct StockSide {
+    /// Rows of an earlier run, verdicts included. They are not generated.
+    rows: Option<Vec<judge::Row>>,
+    /// The revision is the stock model: its rows are a copy.
+    copy: bool,
+}
+
 fn check(
     options: &judge::Options,
     prompts: &[judge::Prompt],
     models: &Models<'_>,
+    stock: StockSide,
     helper: &mut Helper<'_>,
 ) -> Result<judge::Stored> {
     let asked: Vec<_> = prompts
         .iter()
         .map(|p| json!({"system":p.system,"user":p.user}))
         .collect();
-    let mut rows = Vec::new();
-    for (role, model) in [
-        (judge::Role::Parent, models.parent),
-        (judge::Role::Child, models.child),
-    ] {
+    let mut roles = vec![];
+    if stock.rows.is_none() {
+        roles.push((judge::Role::Parent, models.parent));
+    }
+    if !stock.copy {
+        roles.push((judge::Role::Child, models.child));
+    }
+    let mut rows = stock.rows.unwrap_or_default();
+    for (role, model) in roles {
         let reply = helper(
             model,
             json!({"kind":"answers","slots":options.slots,"cap":options.cap_tokens,"prompts":asked}),
@@ -159,11 +173,23 @@ fn check(
             Some(identity.clone())
         }
     };
+    if stock.copy {
+        // Copied after the judge: the same answer has one verdict.
+        let copies: Vec<_> = rows
+            .iter()
+            .map(|row| judge::Row {
+                role: judge::Role::Child,
+                ..row.clone()
+            })
+            .collect();
+        rows.extend(copies);
+    }
     Ok(judge::Stored {
         set: options.set.reported(),
         identity,
         separated: true,
         rows,
+        pins: None,
     })
 }
 
@@ -328,14 +354,44 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         fs::remove_dir_all(&work)?;
         serde_json::from_slice(&data).map_err(|_| anyhow::anyhow!("invalid inference receipt"))
     };
+    let identity = judge_model
+        .as_ref()
+        .map(|(_, sha, _)| judge::local_identity(sha, revision));
+    let mut side = StockSide::default();
+    let pins = options.stock.as_ref().map(|stock| judge::Pins {
+        model_sha256: stock.model_sha256.clone(),
+        gguf_sha256: ids[0].sha256.clone(),
+        set_sha256: options.set.sha256.clone(),
+        split: options.set.split,
+        first_row: options.set.first_row,
+        rows_per_side: options.set.rows_per_side,
+        cap_tokens: options.cap_tokens,
+        slots: options.slots,
+        llama_server_sha256: server.1.to_owned(),
+        runtime_revision: revision.into(),
+    });
+    if let Some(pins) = &pins {
+        side.copy = ids[0].sha256 == ids[1].sha256;
+        let earlier = cwd.join(judge::STOCK);
+        if earlier.exists() {
+            let data = private_bytes(&earlier, RESULT_LIMIT, "earlier run")?;
+            let stored: judge::Stored = serde_json::from_slice(&data)
+                .map_err(|_| anyhow::anyhow!("invalid earlier run"))?;
+            side.rows = stored.stock_rows(pins, &prompts, identity.as_deref());
+            fs::remove_file(&earlier)?;
+        }
+    }
+    let stock_reused = side.rows.is_some();
     let models = Models {
         parent: &job.inputs[0].path,
         child: &job.inputs[1].path,
         judge: judge_model
             .as_ref()
-            .map(|(path, sha, _)| (path.as_path(), judge::local_identity(sha, revision))),
+            .zip(identity.clone())
+            .map(|((path, _, _), identity)| (path.as_path(), identity)),
     };
-    let stored = check(&options, &prompts, &models, &mut helper)?;
+    let mut stored = check(&options, &prompts, &models, side, &mut helper)?;
+    stored.pins = pins;
     for id in &ids {
         id.check()?;
     }
@@ -368,5 +424,6 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
             .as_ref()
             .map(|identity| judge::report(&stored.rows, identity, true, &stored.set)),
         release_qualified: false,
+        stock_reused,
     })?)
 }

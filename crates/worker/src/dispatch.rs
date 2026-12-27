@@ -708,6 +708,12 @@ fn run() -> Wire<Value> {
                 decode_limited(std::io::stdin().lock(), 8 << 20)?;
             cfg.rpc(dest, Rpc::Answers { request })
         }
+        [action, dest, id] if action == "storage" => {
+            token(id)?;
+            let cfg = config(dest)?;
+            let request: storage::Request = decode_limited(std::io::stdin().lock(), 4096)?;
+            cfg.rpc(dest, Rpc::Storage { request })
+        }
         [action, dest, id] if action == "direction-model" => {
             token(id)?;
             let cfg = config(dest)?;

@@ -2596,6 +2596,64 @@ fn converted(t: &Rig, producer: &str, revision: &str, content: &[u8]) -> (PathBu
     (path, sha)
 }
 
+#[test]
+fn storage_frees_only_the_named_finished_output_below_the_worker_root() {
+    let t = Rig::new();
+    let mut config: Value = serde_json::from_slice(&fs::read(&t.b).unwrap()).unwrap();
+    config["weight_editor_host"] = json!("b");
+    fs::write(&t.b, config.to_string()).unwrap();
+    let (path, _) = converted(&t, "convert-one", "revision", b"gguf bytes");
+    let ask = |body: Value| t.dispatch("storage", "campaign", Some(&body));
+    let free = ask(json!({"op":"free"}));
+    assert!(free["data"]["free_bytes"].as_u64().unwrap() > 0, "{free}");
+    let purge = |id: &str, kind: &str| ask(json!({"op":"purge","id":id,"kind":kind}));
+    let refused = |reply: Value| assert_eq!(reply["reply"], "refused", "{reply}");
+    // Another kind, an unknown ID and a path are not names of this output.
+    refused(purge("convert-one", "tree"));
+    refused(purge("convert-unknown", "gguf"));
+    refused(purge("../jobs/convert-one", "gguf"));
+    // A link is refused and its target stays.
+    let kept = t.root.join("kept");
+    fs::write(&kept, "keep").unwrap();
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&kept, &path).unwrap();
+    refused(purge("convert-one", "gguf"));
+    assert_eq!(fs::read_to_string(&kept).unwrap(), "keep");
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, b"gguf bytes").unwrap();
+    // An unfinished producer is refused.
+    let state = t.root.join("b/jobs/convert-one/state.json");
+    let done = fs::read_to_string(&state).unwrap();
+    fs::write(&state, done.replace("\"succeeded\"", "\"queued\"")).unwrap();
+    refused(purge("convert-one", "gguf"));
+    fs::write(&state, &done).unwrap();
+    // A queued job that reads the file keeps it.
+    let reader = t.root.join("b/jobs/reader");
+    fs::create_dir(&reader).unwrap();
+    fs::write(
+        reader.join("state.json"),
+        json!({"job":{"kind":"verify","options":{},"inputs":[{"host":"b","kind":"gguf","path":path,"id":"x"}]},
+            "action":"start","cancel":false,"inputs":{},"pins":[],
+            "reply":{"state":"queued","progress":""}})
+        .to_string(),
+    )
+    .unwrap();
+    refused(purge("convert-one", "gguf"));
+    fs::remove_dir_all(&reader).unwrap();
+    let foreign = path.with_file_name("foreign");
+    fs::write(&foreign, "mine").unwrap();
+    let removed = purge("convert-one", "gguf");
+    assert_eq!(removed["reply"], "purged", "{removed}");
+    assert_eq!(removed["data"]["bytes"], 10);
+    assert!(!path.exists() && foreign.exists() && state.exists());
+    // Again: nothing to do, not an error.
+    let again = purge("convert-one", "gguf");
+    assert_eq!(
+        (&again["reply"], &again["data"]["bytes"]),
+        (&json!("purged"), &json!(0))
+    );
+}
+
 fn judged_answers(editor: bool) {
     use brewery_worker::judge;
     let t = Rig::new();
@@ -2646,12 +2704,14 @@ fn judged_answers(editor: bool) {
         judge_sha256: None,
         report: None,
         release_qualified: false,
+        stock_reused: false,
     };
     let stored = judge::Stored {
         set: judge::Options::parse(&options).unwrap().set.reported(),
         identity: None,
         separated: true,
         rows,
+        pins: None,
     };
     let answers = t.root.join("answers-fixture.json");
     fs::write(&answers, serde_json::to_vec(&stored).unwrap()).unwrap();
@@ -2796,6 +2856,7 @@ fn judged_cache(t: &Rig, model_sha256: &str) -> Value {
         identity: None,
         separated: true,
         rows,
+        pins: None,
     };
     fs::create_dir_all(t.root.join("b")).unwrap();
     fs::set_permissions(t.root.join("b"), fs::Permissions::from_mode(0o700)).unwrap();

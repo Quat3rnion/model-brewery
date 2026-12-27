@@ -144,6 +144,7 @@ fn options(run: &Run) -> Value {
         slots: run.slots,
         judge: run.judge,
         judge_slots: run.judge_slots,
+        stock: None,
     })
 }
 
@@ -322,6 +323,7 @@ fn chosen_set(store: &Store, request: &Submit) -> Result<judge::SetRef> {
         sha256,
         size_per_side,
         rows_per_side,
+        first_row: 0,
         split,
         pairs,
     })

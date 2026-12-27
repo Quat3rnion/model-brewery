@@ -11,6 +11,7 @@ fn garden() -> judge::ReportSet {
         name: "garden".into(),
         split: None,
         rows_per_side: 1,
+        first_row: 0,
         size_per_side: 1,
     }
 }
@@ -104,7 +105,7 @@ fn mock_answers(t: &Test) {
     let branch = format!(
         r#"set -eu
 if [ "$1" = answers ]; then exec python3 {root}/mock-answers.py {root} rpc; fi
-if [ "$1" = protocol ]; then printf '{{"protocol":%s}}\n' "$(cat {root}/protocol 2>/dev/null || echo 6)"; exit; fi
+if [ "$1" = protocol ]; then printf '{{"protocol":%s}}\n' "$(cat {root}/protocol 2>/dev/null || echo 7)"; exit; fi
 "#
     );
     let mut script = script.replacen("set -eu\n", &branch, 1);
@@ -144,6 +145,7 @@ if [ "$1" = protocol ]; then printf '{{"protocol":%s}}\n' "$(cat {root}/protocol
         judge_sha256: (!hosted).then(|| JUDGE_SHA.into()),
         report: (!hosted).then(|| judge::report(&rows, &local, true, &garden())),
         release_qualified: false,
+        stock_reused: false,
     };
     let zero = "0".repeat(64);
     let calibration = judge::calibrate(

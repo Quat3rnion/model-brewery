@@ -441,10 +441,12 @@ fn an_indexed_revision_is_judged_on_its_private_gguf_against_its_parent() {
                 name: "garden".into(),
                 split: None,
                 rows_per_side: 1,
+                first_row: 0,
                 size_per_side: 1,
             },
         )),
         release_qualified: false,
+        stock_reused: false,
     };
     fs::write(
         app.path("answer-outcome.json"),
