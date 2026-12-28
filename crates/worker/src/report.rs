@@ -28,7 +28,18 @@ fn tail(base: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(b).into_owned())
 }
 
+/// The job started through the GPU queue.
+pub const GPU_QUEUED: &str = "gpu-queued";
+/// The queue admitted it: the engine started.
+pub const ADMITTED: &str = "admitted";
+
 pub fn live(base: &Path, kind: &str, admission: bool, started: u64) -> String {
+    if base.join(GPU_QUEUED).exists() && !base.join(ADMITTED).exists() {
+        return format!(
+            "Waiting for the GPU queue ({}s elapsed)",
+            now().saturating_sub(started)
+        );
+    }
     let log = tail(base).unwrap_or_default();
     let known = log.split_inclusive('\n').rev().find_map(|line| {
         let line = line.strip_suffix('\n')?.trim_end_matches('\r');

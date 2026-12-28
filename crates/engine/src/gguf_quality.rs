@@ -469,14 +469,19 @@ fn bwrap(
                 .env("ROCR_VISIBLE_DEVICES", "");
         }
     }
-    for path in device::libraries(runtime)? {
-        cmd.arg("--ro-bind").arg(path.canonicalize()?).arg(path);
-    }
     for library in library_paths(libraries)? {
         // Use the loader's expected filename, even if the host uses a symlink.
         cmd.arg("--ro-bind")
             .arg(library.canonicalize()?)
             .arg(library);
+    }
+    // Only a GPU run gets the GPU libraries, after the files above, so that a
+    // library that is also in a bound folder stays visible. Each path was
+    // checked to be canonical and is mounted as checked.
+    if gpu.is_some() {
+        for path in device::libraries(runtime)? {
+            cmd.arg("--ro-bind").arg(path).arg(path);
+        }
     }
     for (source, destination) in inputs {
         integrity::canonical(source)?;
@@ -634,9 +639,9 @@ mod tests {
         };
         let (cpu, hidden) = described(None);
         assert!(!cpu.contains("kfd") && !cpu.contains("/sys"), "{cpu}");
-        // A GPU build links its libraries, also when it runs on the CPU.
+        // Only a GPU sandbox gets the GPU libraries: no other job sees them.
         let folder = format!("--ro-bind {} {}", rocm.display(), rocm.display());
-        assert!(cpu.contains(&folder), "{cpu}");
+        assert!(!cpu.contains(&folder), "{cpu}");
         assert_eq!(hidden.len(), 4, "{hidden:?}");
         let (with, hidden) = described(Some(&gpu));
         let at = |path: &str| root.join(path).display().to_string();
@@ -649,6 +654,9 @@ mod tests {
             let wanted = format!("{} {} {}", bind[0], at(bind[1]), at(bind[1]));
             assert!(with.contains(&wanted), "{wanted} in {with}");
         }
+        assert!(with.contains(&folder), "{with}");
+        // A file that is bound again must not hide inside the bound folder.
+        assert!(with.find(&folder) > with.find("libfixture.so"), "{with}");
         for closed in [
             "--unshare-net",
             "--unshare-pid",

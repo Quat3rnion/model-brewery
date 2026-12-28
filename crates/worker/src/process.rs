@@ -16,6 +16,7 @@ const LOCK_FD: &str = "BREWERY_SUPERVISOR_LOCK_FD";
 const EXIT_GRACE: Duration = Duration::from_secs(5);
 /// Consecutive unreadable state polls (100 ms each) before the engine stops.
 const STATE_READ_FAILURES: u32 = 50;
+const DEVICE_PROBE_LIMIT: Duration = Duration::from_secs(60);
 
 /// What the engine of an answer check gets from the worker environment.
 const ANSWER_KEYS: &[&str] = &[
@@ -36,7 +37,7 @@ const ANSWER_KEYS: &[&str] = &[
 /// The device of one answer check. The pinned engine asks `llama-server` from
 /// inside its sandbox; listing devices loads no model. Without approved GPU
 /// libraries and without a request for the GPU, the CPU serves.
-fn answer_device(w: &Worker, job: &Job, work: &Path) -> Result<Device> {
+fn answer_device(w: &Worker, id: &str, job: &Job, work: &Path) -> Result<Device> {
     let env = &w.cfg.engine_env;
     let options = judge::Options::parse(&job.options)?;
     let wanted = device::required(
@@ -61,54 +62,121 @@ fn answer_device(w: &Worker, job: &Job, work: &Path) -> Result<Device> {
     if let Some(wanted) = wanted {
         probe.env(device::SETTING, wanted.name());
     }
-    let done = supervised::capture(
-        &mut probe,
-        supervised::Limits {
-            // The pinned files are hashed first.
-            deadline: Duration::from_secs(600),
-            stall: None,
-            stdout: 4096,
-        },
-    )?;
-    let reason = String::from_utf8_lossy(&done.stderr);
+    let (stdout, stderr) = (work.join("device.json"), work.join("device.log"));
+    probe
+        .stdout(File::create(&stdout)?)
+        .stderr(File::create(&stderr)?);
+    supervised::isolate(&mut probe);
+    let mut child = probe.spawn()?;
+    let started = Instant::now();
+    // Listing devices loads no model; hashing the pinned files is all the work.
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        let cancelled = stop_requested() || w.require(id).is_ok_and(|r| r.cancel);
+        if cancelled || started.elapsed() >= DEVICE_PROBE_LIMIT {
+            supervised::signal_group(child.id(), libc::SIGKILL);
+            child.wait()?;
+            ensure!(!cancelled, "cancel requested");
+            bail!(
+                "the device probe did not end in {} s",
+                DEVICE_PROBE_LIMIT.as_secs()
+            );
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    let reason = fs::read_to_string(&stderr).unwrap_or_default();
     ensure!(
-        done.status.success(),
+        status.success(),
         "{}",
         reason.lines().last().unwrap_or("the device probe failed")
     );
-    let reply: Value = serde_json::from_slice(&done.stdout).context("invalid device probe")?;
+    let mut reply = Vec::new();
+    File::open(&stdout)?.take(4096).read_to_end(&mut reply)?;
+    fs::remove_file(stdout)?;
+    fs::remove_file(stderr)?;
+    let reply: Value = serde_json::from_slice(&reply).context("invalid device probe")?;
     reply["device"]
         .as_str()
         .map(Device::of)
         .context("invalid device probe")
 }
 
-/// The command of an engine that answers on the GPU: it starts when it holds
-/// the GPU.
-fn gpu_answers(w: &Worker, id: &str) -> Result<Command> {
-    let queue = w
+/// What reserves the GPU of this host for one job. The worker owns this
+/// admission: nothing holds the `gpu` resource around a job.
+struct Reservation {
+    program: PathBuf,
+    args: Vec<String>,
+}
+
+/// The GPU queue, else, on a worker with GPU libraries, the build queue
+/// program or the admission wrapper.
+fn gpu_reservation(w: &Worker, id: &str) -> Option<Reservation> {
+    let libraries = w
         .cfg
-        .exl3_gpu_queue
+        .engine_env
+        .get(device::LIBRARIES)
+        .is_some_and(|l| !l.is_empty());
+    let queue = w.cfg.exl3_gpu_queue.as_ref().or(w
+        .cfg
+        .hf_gguf_build_queue
         .as_ref()
-        .or(w.cfg.hf_gguf_build_queue.as_ref());
-    let mut command = if let Some(queue) = queue {
-        let mut c = Command::new(queue);
-        c.args(["run", "--resource", "gpu", "--exclusive", "--flock", "gpu"])
-            .arg("--holder")
-            .arg(format!("brewery-answers-{}-{id}", std::process::id()))
-            .args(["--purpose", "Brewery answers and judge on the GPU"])
-            .args(["--wait", "7200", "--max-hold", "86400", "--"]);
-        c
-    } else {
-        let wrapper = w.cfg.admission.as_ref().context(
-            "answers on the GPU need exl3_gpu_queue, hf_gguf_build_queue or admission on this worker",
-        )?;
-        let mut c = Command::new(wrapper);
-        c.args(["--wait", "--"]);
-        c
-    };
-    command.arg(&w.cfg.engine);
-    Ok(command)
+        .filter(|_| libraries));
+    if let Some(queue) = queue {
+        let holder = format!("brewery-gpu-{}-{id}", std::process::id());
+        return Some(Reservation {
+            program: queue.clone(),
+            args: [
+                "run",
+                "--resource",
+                "gpu",
+                "--exclusive",
+                "--flock",
+                "gpu",
+                "--holder",
+                &holder,
+                "--purpose",
+                "Brewery model work on the GPU",
+                "--wait",
+                "7200",
+                "--max-hold",
+                "86400",
+                "--",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+        });
+    }
+    let wrapper = w.cfg.admission.as_ref().filter(|_| libraries)?;
+    Some(Reservation {
+        program: wrapper.clone(),
+        args: vec!["--wait".into(), "--".into()],
+    })
+}
+
+impl Reservation {
+    /// The queue keeps the launch environment of the supervisor, which it
+    /// needs to find its programs and its store. The engine gets only the
+    /// environment of `engine`. `admitted` marks the end of the wait.
+    fn command(&self, engine: &Command, admitted: &Path) -> Command {
+        let mut command = Command::new(&self.program);
+        command.args(&self.args).args(["/usr/bin/env", "-i"]);
+        for (key, value) in engine.get_envs() {
+            if let Some(value) = value {
+                let mut pair = key.to_owned();
+                pair.push("=");
+                pair.push(value);
+                command.arg(pair);
+            }
+        }
+        command
+            .args(["/bin/sh", "-c", r#": > "$1"; shift; exec "$@""#, "sh"])
+            .arg(admitted)
+            .arg(engine.get_program())
+            .args(engine.get_args());
+        command
+    }
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -1043,8 +1111,18 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
     }
     // The device chooses the queue: a GPU run holds the GPU lock.
     let answers = (job.kind == judge::JOB)
-        .then(|| answer_device(w, job, &work))
+        .then(|| answer_device(w, id, job, &work))
         .transpose()?;
+    // A cancel during the probe takes no place in the queue.
+    ensure!(!w.require(id)?.cancel, "cancel requested");
+    // Scoring needs most of a unified memory, so it reserves the GPU too.
+    let reservation = match answers {
+        Some(Device::Gpu) => Some(gpu_reservation(w, id).context(
+            "answers on the GPU need exl3_gpu_queue (the GPU queue), hf_gguf_build_queue or admission on this worker",
+        )?),
+        None if job.kind == neuron_score::JOB => gpu_reservation(w, id),
+        _ => None,
+    };
     let mut command = if job.kind == qsa::JOB {
         let qsa = w
             .cfg
@@ -1090,8 +1168,9 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
                 .arg(&w.cfg.engine);
             c
         }
-    } else if answers == Some(Device::Gpu) {
-        gpu_answers(w, id)?
+    } else if reservation.is_some() {
+        // The reservation wraps this command when its environment is complete.
+        Command::new(&w.cfg.engine)
     } else if let Some(plan) = &w.cfg.hy4_plan {
         ensure!(
             plan.validate("start", job),
@@ -1309,7 +1388,7 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
     }
     command
         .current_dir(&work)
-        .stdin(File::open(jobfile)?)
+        .stdin(File::open(&jobfile)?)
         .stdout(File::create(&output)?);
     // Append mode lets the supervisor cut a log that grows past its cap.
     File::create(&stderr)?;
@@ -1352,6 +1431,7 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
                 .context("QSA disk reserve overflow")?,
         )?;
     }
+    let mut cpu_cap = None;
     if w.resource_enabled() && resources::engine_job(&job.kind) {
         let bounds = w.cfg.resource_bounds.unwrap_or_default();
         let set = w.setting("cpu_threads");
@@ -1383,6 +1463,7 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
                 configured.as_deref(),
                 slot,
             )?;
+            cpu_cap = Some((requested.min(ceiling), configured, slot));
         }
         let reserve_set = w.setting("disk_reserve_bytes").is_some();
         if matches!(job.kind.as_str(), gguf_quality::JOB | gguf_quality::STAGE)
@@ -1530,6 +1611,20 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
             command.env("BREWERY_BASELINE_CONFIG", config);
         }
     }
+    let queued = reservation.is_some();
+    if let Some(reservation) = &reservation {
+        let mut queue = reservation.command(&command, &base.join(report::ADMITTED));
+        if let Some((requested, configured, slot)) = &cpu_cap {
+            resources::cap_cpu(&mut queue, *requested, configured.as_deref(), *slot)?;
+        }
+        queue
+            .current_dir(&work)
+            .stdin(File::open(&jobfile)?)
+            .stdout(File::create(&output)?)
+            .stderr(fs::OpenOptions::new().append(true).open(&stderr)?);
+        File::create(base.join(report::GPU_QUEUED))?;
+        command = queue;
+    }
     // Redirected regular files avoid pipe backpressure and keep remote login FDs closed.
     supervised::isolate(&mut command);
     let wrapped = command.get_program() != w.cfg.engine.as_os_str();
@@ -1556,10 +1651,17 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
     let mut next_sample = started + interval;
     let mut activity = supervised::Activity::default();
     let progress_file = work.join("progress.json");
+    // The deadline and the stall limit start when the queue admits the job.
+    let mut waiting = queued;
+    let mut admitted_at = started;
     loop {
+        if waiting && base.join(report::ADMITTED).exists() {
+            waiting = false;
+            admitted_at = Instant::now();
+        }
         let limit = if qwen4_direction && started.elapsed() >= Duration::from_secs(6 * 3600) {
             Some("Qwen4 direction exceeded its six-hour runtime limit".to_owned())
-        } else if started.elapsed() >= deadline {
+        } else if !waiting && admitted_at.elapsed() >= deadline {
             Some(format!(
                 "Engine exceeded the worker deadline of {} s (engine_deadline_secs)",
                 deadline.as_secs()
@@ -1645,7 +1747,10 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
                 let idle = activity.idle(&descendants, &[&stderr, &output, &progress_file]);
                 // Waiting in an admission queue uses no CPU and is not a stall.
                 let state = report::live(base, &job.kind, wrapped, report::now());
-                if state.starts_with("Waiting") || state.starts_with("Starting admission") {
+                if waiting
+                    || state.starts_with("Waiting")
+                    || state.starts_with("Starting admission")
+                {
                     activity.reset();
                 } else if idle >= stall {
                     monitor_error = Some(format!(
@@ -1657,7 +1762,9 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
             }
         }
         if let Some(start) = stopping {
-            let signal = if start.elapsed() < Duration::from_secs(2) {
+            // A queue stops its command and gives its ticket back first.
+            let grace = Duration::from_secs(if queued { 20 } else { 2 });
+            let signal = if start.elapsed() < grace {
                 libc::SIGTERM
             } else {
                 libc::SIGKILL
@@ -1680,7 +1787,7 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
     if !status.success() {
         bail!("{}", report::engine_exit(base, status));
     }
-    let value: Value = match load(&output) {
+    let mut value: Value = match load(&output) {
         Ok(value) => value,
         Err(_) => bail!(
             "Engine output is not a single bounded JSON result; check private engine-output.json"
@@ -1690,6 +1797,10 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         value.is_object(),
         "Engine output is not a JSON object; check private engine-output.json"
     );
+    let queued_secs = admitted_at.duration_since(started).as_secs();
+    if matches!(job.kind.as_str(), judge::JOB | neuron_score::JOB) && queued_secs > 0 {
+        value["queued_secs"] = json!(queued_secs);
+    }
     if let Some(req) = hgn_request {
         ensure!(
             value["kind"] == hgn_edit::JOB && value.as_object().is_some_and(|o| o.len() == 2),

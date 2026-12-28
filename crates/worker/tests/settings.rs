@@ -1129,3 +1129,48 @@ fn settings_change_nothing_for_a_worker_without_them() {
         .unwrap();
     assert!(!bytes.is_empty());
 }
+
+#[test]
+fn the_answer_device_and_gpu_libraries_pass_the_real_settings_probe() {
+    let rig = Rig::new(|_, config| {
+        config["weight_editor_host"] = json!("b");
+    });
+    let libraries = rig.root.join("rocm");
+    fs::create_dir(&libraries).unwrap();
+    let overrides = |value: Value| serde_json::from_value::<Overrides>(value).unwrap();
+    for device in ["gpu", "cpu"] {
+        let effective = rig.probe(overrides(json!({ "answer_device": device })));
+        assert_eq!(
+            effective["values"]["answer_device"],
+            json!({"value":device,"source":"override"})
+        );
+        let supported = effective["supported"].as_array().unwrap();
+        for name in [
+            "answer_device",
+            "gpu_libraries",
+            "answer_cache_bytes",
+            "tools.exl3_gpu_queue",
+        ] {
+            assert!(supported.contains(&json!(name)), "{name}: {supported:?}");
+        }
+    }
+    let effective = rig.probe(overrides(json!({"gpu_libraries":[libraries]})));
+    assert_eq!(
+        effective["values"]["gpu_libraries"],
+        json!({"value":libraries,"source":"override"})
+    );
+    // A folder that others can write is never mounted.
+    fs::set_permissions(&libraries, fs::Permissions::from_mode(0o770)).unwrap();
+    let refused = rig.dispatcher(
+        &["settings-probe", "b"],
+        Some(
+            &serde_json::to_value(settings(
+                overrides(json!({"gpu_libraries":[libraries]})),
+                None,
+            ))
+            .unwrap(),
+        ),
+    );
+    assert!(refused.to_string().contains("gpu_libraries"), "{refused}");
+    assert!(refused.to_string().contains("writable"), "{refused}");
+}

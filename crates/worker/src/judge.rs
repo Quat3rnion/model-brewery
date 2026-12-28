@@ -987,6 +987,10 @@ fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
+fn is_zero_secs(n: &u64) -> bool {
+    *n == 0
+}
+
 fn is_zero_u32(n: &u32) -> bool {
     *n == 0
 }
@@ -1323,6 +1327,9 @@ pub struct Outcome {
     /// The device of the answers and of the local judge.
     #[serde(default = "cpu")]
     pub device: String,
+    /// Seconds that the job waited for the GPU queue: no part of its rate.
+    #[serde(default, skip_serializing_if = "is_zero_secs")]
+    pub queued_secs: u64,
     /// GPU check of the stock model against itself: see [`noise`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub noise: Option<Noise>,

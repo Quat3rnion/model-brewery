@@ -191,6 +191,39 @@ impl Gpu {
     }
 }
 
+/// A library or folder that may be mounted: the path itself, with no link in
+/// it, and each parent belong to root or this user, and no one else can write
+/// them.
+pub fn trusted(path: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let shown = path.display();
+    ensure!(
+        path.canonicalize().is_ok_and(|real| real == path),
+        "{shown} does not exist or is not a canonical path"
+    );
+    let user = unsafe { libc::geteuid() };
+    for part in path.ancestors() {
+        let md = fs::symlink_metadata(part)?;
+        ensure!(
+            md.is_file() || md.is_dir(),
+            "{shown} is not a file or folder"
+        );
+        ensure!(
+            md.uid() == 0 || md.uid() == user,
+            "{} has an untrusted owner",
+            part.display()
+        );
+        // A sticky folder of root, as /tmp, does not let others replace a child.
+        let sticky = part != path && md.uid() == 0 && md.mode() & 0o1000 != 0;
+        ensure!(
+            md.mode() & 0o022 == 0 || sticky,
+            "{} is writable by the group or by others",
+            part.display()
+        );
+    }
+    Ok(())
+}
+
 /// The files and folders of [`LIBRARIES`].
 pub fn libraries(value: &str) -> Result<Vec<&Path>> {
     if value.is_empty() {
@@ -206,10 +239,12 @@ pub fn libraries(value: &str) -> Result<Vec<&Path>> {
                     && !path
                         .to_str()
                         .is_none_or(|p| p.split('/').any(|part| matches!(part, "." | "..")))
-                    && path.exists()
             }),
         "configure {LIBRARIES} as a colon-separated list of library files and folders, each at least two levels deep"
     );
+    for path in &paths {
+        trusted(path).with_context(|| format!("{LIBRARIES}"))?;
+    }
     Ok(paths)
 }
 
@@ -398,5 +433,43 @@ mod tests {
         for bad in ["/", "/usr", "usr/lib", "/usr/lib/..", "/usr/none-here", ":"] {
             assert!(libraries(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_gpu_library_and_its_parents_belong_to_a_trusted_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let folder = root.join("rocm/lib");
+        fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("lib.so");
+        fs::write(&file, "").unwrap();
+        let mode = |path: &Path, mode| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(&folder, 0o755);
+        mode(&file, 0o644);
+        let check = |path: &Path| libraries(path.to_str().unwrap()).map(|_| ());
+        check(&file).unwrap();
+        check(&folder).unwrap();
+        std::os::unix::fs::symlink(&folder, root.join("link")).unwrap();
+        for (path, change, restore) in [
+            (&file, 0o664, 0o644),
+            (&file, 0o646, 0o644),
+            (&folder, 0o775, 0o755),
+            (&root.join("rocm"), 0o757, 0o755),
+        ] {
+            mode(path, change);
+            let error = format!("{:#}", check(&file).unwrap_err());
+            assert!(error.contains("writable"), "{error}");
+            mode(path, restore);
+        }
+        for link in [root.join("link"), root.join("link/lib.so")] {
+            assert!(check(&link).is_err(), "{}", link.display());
+        }
+        assert!(
+            check(Path::new("/dev/null")).is_err(),
+            "not a file or folder"
+        );
     }
 }

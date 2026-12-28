@@ -117,6 +117,7 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     };
     let (tensors, _) = file_digest(&scores, "scores".into())?;
     let outcome = score::Outcome {
+        queued_secs: 0,
         kind: score::JOB.into(),
         schema_version: score::VERSION,
         release_qualified: false,

@@ -298,7 +298,7 @@ pub const NOT_EDITABLE: &[(&str, &str)] = &[
     ),
     (
         "BREWERY_GPU_LIBRARIES",
-        "read-only GPU runtime files that the installation approves",
+        "set by the worker from gpu_libraries",
     ),
     (
         "BREWERY_OFFLINE_SYSTEM_LIBRARIES",
@@ -419,6 +419,9 @@ pub struct Overrides {
     /// GPU when `llama-server` reports a GPU.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer_device: Option<crate::device::Device>,
+    /// Files and folders that only the sandbox of a GPU answer check gets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_libraries: Option<Vec<PathBuf>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_deadline_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -487,6 +490,17 @@ impl Overrides {
                     format!("use at most {MAX_DIRECTORIES} different absolute paths"),
                 ));
             }
+        }
+        if self.gpu_libraries.as_ref().is_some_and(|paths| {
+            paths.len() > 128
+                || !paths
+                    .iter()
+                    .all(|p| path_ok(p) && p.components().count() >= 3)
+        }) {
+            return Err(invalid(
+                "gpu_libraries",
+                "use at most 128 absolute paths, each at least two levels deep",
+            ));
         }
         for (id, choice) in self.tools.iter().flatten() {
             let field = tool_name(*id);
@@ -888,6 +902,23 @@ pub fn apply(baseline: &Baseline, overrides: &Overrides) -> Result<(Baseline, Ef
         EffectiveValue {
             value: json!(out.engine_env.get(crate::device::SETTING)),
             source: if overrides.answer_device.is_some() {
+                Source::Override
+            } else {
+                Source::Baseline
+            },
+        },
+    );
+
+    if let Some(paths) = &overrides.gpu_libraries {
+        let joined: Vec<_> = paths.iter().filter_map(|p| p.to_str()).collect();
+        out.engine_env
+            .insert(crate::device::LIBRARIES.into(), joined.join(":"));
+    }
+    values.insert(
+        "gpu_libraries".to_string(),
+        EffectiveValue {
+            value: json!(out.engine_env.get(crate::device::LIBRARIES)),
+            source: if overrides.gpu_libraries.is_some() {
                 Source::Override
             } else {
                 Source::Baseline

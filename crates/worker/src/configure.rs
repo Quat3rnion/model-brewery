@@ -443,6 +443,12 @@ fn sample(name: &str) -> Result<Overrides> {
             directories: Some(vec!["/brewery-probe".into()]),
             ..Overrides::default()
         },
+        None if name == "answer_device" => serde_json::from_value(json!({name:"cpu"}))?,
+        None if name == "gpu_libraries" => {
+            serde_json::from_value(json!({name:["/brewery-probe/library"]}))?
+        }
+        // The smallest value of its range.
+        None if name == "answer_cache_bytes" => serde_json::from_value(json!({name:1 << 20}))?,
         None if name == "engine_log_cap_bytes" => {
             serde_json::from_value(json!({name:worker_settings::MIN_LOG_BYTES}))?
         }
@@ -536,6 +542,23 @@ pub fn build(
         }
     }
     overlay(&mut cfg, &out);
+    let mut private = private_state(&cfg);
+    private.extend(out.source_roots.iter().cloned());
+    for library in overrides.gpu_libraries.iter().flatten() {
+        let refused = |reason: String| Invalid {
+            field: "gpu_libraries".into(),
+            reason,
+        };
+        brewery_worker::device::trusted(library).map_err(|e| refused(e.to_string()))?;
+        if private
+            .iter()
+            .any(|p| library.starts_with(p) || p.starts_with(library))
+        {
+            return Err(
+                refused("a path overlaps private worker state or a model folder".into()).into(),
+            );
+        }
+    }
     cfg.validate(&path, overrides.directories.is_some())
         .context("settings are not valid for this worker installation")?;
 

@@ -2750,6 +2750,7 @@ fn judged_answers(editor: bool) {
         release_qualified: false,
         stock_reused: false,
         runaway_overlap: 0,
+        queued_secs: 0,
         device: "cpu".into(),
         noise: None,
     };
@@ -3021,8 +3022,32 @@ fn a_remote_editor_scores_an_indexed_revision_with_a_closed_environment() {
     let refused = t.dispatch("start", "wrong-pin", Some(&job(&snapshot, &"0".repeat(64))));
     assert_eq!(refused["state"], "failed", "{refused}");
     assert!(!t.root.join("engine-env").exists());
+    // Scoring reserves the GPU too: its weights fill most of a unified memory.
+    let queue = t.root.join("gpu-queue");
+    fs::write(
+        &queue,
+        format!(
+            "#!/bin/sh\nset -eu\necho \"$*\" > {}\nsleep 1.2\n\
+             while [ \"$1\" != -- ]; do shift; done; shift; exec \"$@\"\n",
+            t.root.join("queue-args").display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&queue, fs::Permissions::from_mode(0o700)).unwrap();
+    config["exl3_gpu_queue"] = json!(queue);
+    fs::write(&t.b, config.to_string()).unwrap();
     t.dispatch("start", "score", Some(&job(&snapshot, &pin)));
     let input = check_score_run(&t, "score");
+    let args = fs::read_to_string(t.root.join("queue-args")).unwrap();
+    assert!(
+        args.contains("--resource gpu --exclusive --flock gpu"),
+        "{args}"
+    );
+    let done = t.dispatch("status", "score", None);
+    assert!(
+        done["result"]["queued_secs"].as_u64().unwrap() >= 1,
+        "{done}"
+    );
     // The engine reads the private tree of the producer, staged by the worker.
     assert!(
         Path::new(input["inputs"][0]["path"].as_str().unwrap()).starts_with(&backing),
@@ -3233,4 +3258,171 @@ fn an_answer_check_holds_the_gpu_only_for_a_gpu_run_and_never_falls_back() {
         Some("cpu"),
     );
     assert!(!queued.exists() && engine_env().contains("BREWERY_ANSWER_DEVICE=cpu\n"));
+}
+
+/// A remote editor `b` with two private GGUF files, a GPU queue that is found
+/// through `PATH`, and an engine that answers the device probe.
+struct GpuRig {
+    t: Rig,
+    inputs: Vec<Value>,
+}
+
+impl GpuRig {
+    fn script(&self, name: &str, body: &str) -> PathBuf {
+        let path = self.t.root.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    fn at(&self, name: &str) -> PathBuf {
+        self.t.root.join(name)
+    }
+
+    fn new() -> Self {
+        let t = Rig::new();
+        fs::create_dir(t.root.join("private")).unwrap();
+        let inputs = ["parent", "child"]
+            .map(|n| {
+                let (path, sha) = converted(&t, &format!("convert-{n}"), n, n.as_bytes());
+                json!({"kind":"gguf","host":"b","path":path,"sha256":sha,"id":n})
+            })
+            .to_vec();
+        let rig = Self { t, inputs };
+        // The probe can be slow; a run waits for `release`, then ends.
+        rig.script(
+            "engine",
+            &format!(
+                "#!/bin/sh\nset -eu\ncd_=$PWD\n\
+                 if [ \"${{1:-}}\" = --answer-device ]; then\n\
+                 if [ -f {root}/probe-hangs ]; then touch {root}/probing; exec sleep 60; fi\n\
+                 printf '%s\\n' '{{\"device\":\"gpu: Test GPU\"}}'; exit; fi\n\
+                 cat >/dev/null; env > {root}/engine-env; exit 1\n",
+                root = rig.t.root.display()
+            ),
+        );
+        // A queue is a script that finds its interpreter and tools by PATH.
+        rig.script(
+            "bin/queue-interpreter",
+            &format!(
+                "#!/bin/sh\nset -eu\nshift\necho \"$*\" >> {root}/queue-args\n\
+                 echo \"$HOST_QUEUE_CONFIG\" > {root}/queue-config\n\
+                 if [ -f {root}/busy ]; then\n\
+                 echo 'resource-queue: ticket gpu-1: waiting, position 1, about 9 s' >&2\n\
+                 trap 'touch {root}/ticket-cancelled; exit 1' TERM\n\
+                 while [ -f {root}/busy ]; do sleep .05; done; fi\n\
+                 while [ \"$1\" != -- ]; do shift; done; shift; exec \"$@\"\n",
+                root = rig.t.root.display()
+            ),
+        );
+        rig.script("gpu-queue", "#!/usr/bin/env queue-interpreter\n");
+        rig
+    }
+
+    fn configure(&self, extra: Value) {
+        let private = self.at("private");
+        let file = |name: &str| {
+            let path = private.join(name);
+            fs::write(&path, name).unwrap();
+            path
+        };
+        let python = self.at("python");
+        fs::create_dir_all(python.join("bin")).unwrap();
+        fs::create_dir_all(python.join("lib/python3.12")).unwrap();
+        fs::write(python.join("bin/python"), "").unwrap();
+        let mut config: Value = serde_json::from_slice(&fs::read(&self.t.b).unwrap()).unwrap();
+        config["weight_editor_host"] = json!("b");
+        config["exl3_gpu_queue"] = json!(self.at("gpu-queue"));
+        config["engine_env"] = json!({
+            "BREWERY_RUNTIME_EVAL": file("helper"), "BREWERY_RUNTIME_EVAL_SHA256": "c".repeat(64),
+            "BREWERY_RUNTIME_EVAL_PYTHON": python.join("bin/python"),
+            "BREWERY_RUNTIME_EVAL_PYTHON_SHA256": "c".repeat(64),
+            "BREWERY_GGUF_LLAMA_SERVER": file("llama-server"),
+            "BREWERY_GGUF_LLAMA_SERVER_SHA256": "c".repeat(64),
+            "BREWERY_OFFLINE_SYSTEM_LIBRARIES": file("libfixture.so"),
+            "BREWERY_OFFLINE_PYTHON_STDLIB": python.join("lib/python3.12"),
+            "BREWERY_REGISTERED_EVALUATION_CACHE": private,
+            "BREWERY_JUDGE_GGUF": file("judge.gguf"),
+            "BREWERY_JUDGE_GGUF_SHA256": "c".repeat(64),
+            "BREWERY_GPU_LIBRARIES": private
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            config["engine_env"][key] = value.clone();
+        }
+        fs::write(&self.t.b, config.to_string()).unwrap();
+        fs::set_permissions(&self.t.b, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    /// Start through a dispatcher whose environment is the one of a login.
+    fn start(&self, id: &str) {
+        let body = json!({"kind":brewery_worker::judge::JOB,"inputs":self.inputs,
+            "options":{"set":{"name":"garden","sha256":"a".repeat(64),"size_per_side":1,
+            "rows_per_side":1},"cap_tokens":64,"judge":"local"}});
+        let mut command = Command::new(env!("CARGO_BIN_EXE_brewery-dispatch"));
+        command
+            .env("BREWERY_DISPATCH_CONFIG", &self.t.dispatch)
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", self.at("bin").display()),
+            )
+            .env("HOST_QUEUE_CONFIG", "private-store")
+            .args(["start", "b", id]);
+        let reply = output(command, Some(&body));
+        assert_eq!(reply["state"], "queued", "{reply}");
+    }
+
+    fn until(&self, what: impl Fn() -> bool) {
+        let until = Instant::now() + Duration::from_secs(8);
+        while !what() {
+            assert!(Instant::now() < until, "timed out");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+#[test]
+fn the_gpu_queue_gets_the_login_environment_and_the_engine_does_not() {
+    let rig = GpuRig::new();
+    rig.configure(json!({}));
+    rig.start("queued-run");
+    rig.t.wait("queued-run", "failed");
+    let config = fs::read_to_string(rig.at("queue-config")).unwrap();
+    assert_eq!(config, "private-store\n");
+    let env = fs::read_to_string(rig.at("engine-env")).unwrap();
+    assert!(env.contains("BREWERY_ANSWER_DEVICE=gpu\n"), "{env}");
+    assert!(!env.contains("HOST_QUEUE_CONFIG"), "{env}");
+    assert!(!env.contains(&rig.at("bin").display().to_string()), "{env}");
+}
+
+#[test]
+fn a_job_that_waits_for_the_gpu_says_so_and_can_be_cancelled() {
+    let rig = GpuRig::new();
+    rig.configure(json!({}));
+    fs::write(rig.at("busy"), "").unwrap();
+    rig.start("waiting");
+    rig.until(|| {
+        rig.t.dispatch("status", "waiting", None)["progress"]
+            .as_str()
+            .is_some_and(|p| p.starts_with("Waiting for the GPU queue"))
+    });
+    rig.t.dispatch("cancel", "waiting", None);
+    rig.t.wait("waiting", "cancelled");
+    assert!(
+        rig.at("ticket-cancelled").exists(),
+        "the queue saw the stop"
+    );
+    assert!(!rig.at("engine-env").exists(), "no engine ran");
+}
+
+#[test]
+fn a_cancel_during_the_device_probe_takes_no_gpu() {
+    let rig = GpuRig::new();
+    rig.configure(json!({}));
+    fs::write(rig.at("probe-hangs"), "").unwrap();
+    rig.start("probing");
+    rig.until(|| rig.at("probing").exists());
+    rig.t.dispatch("cancel", "probing", None);
+    rig.t.wait("probing", "cancelled");
+    assert!(!rig.at("queue-args").exists(), "nothing was admitted");
 }

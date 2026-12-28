@@ -236,6 +236,41 @@ pub(crate) fn available_memory() -> Result<u64> {
     Ok(available.saturating_sub(reserve))
 }
 
+/// The receipt that the helper writes beside its reply.
+const RECEIPT: &str = "receipt.json";
+const RECEIPT_PROTOCOL: u32 = 2;
+
+/// A GPU run counts only when the server that ran reported this device and
+/// all of its layers on it. `--list-devices` says nothing about a run.
+fn check_receipt(work: &Path, gpu: Option<&str>) -> Result<()> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Receipt {
+        protocol: u32,
+        device: Option<String>,
+        layers: Option<[u32; 2]>,
+    }
+    let Some(gpu) = gpu else {
+        return Ok(());
+    };
+    let receipt: Receipt = private_bytes(&work.join(RECEIPT), 4096, "device receipt")
+        .and_then(|data| Ok(serde_json::from_slice(&data)?))
+        .context(
+            "the helper gave no device receipt; install the current brewery-runtime-eval.py and set its SHA-256",
+        )?;
+    ensure!(
+        receipt.protocol == RECEIPT_PROTOCOL
+            && receipt.device.as_deref() == Some(gpu)
+            && receipt
+                .layers
+                .is_some_and(|[offloaded, all]| all > 0 && offloaded == all),
+        "the model did not run on {gpu}: llama-server reported device {} and layers {:?}",
+        receipt.device.as_deref().unwrap_or("none"),
+        receipt.layers
+    );
+    Ok(())
+}
+
 /// The most slots of each model that a GPU run takes by itself.
 const GPU_SLOTS: u32 = judge::MAX_SLOTS;
 const GPU_JUDGE_SLOTS: u32 = judge::MAX_JUDGE_SLOTS;
@@ -264,8 +299,12 @@ fn fit_memory(
     for path in tested {
         slots = memory(path)?.slots(slots, context, limit)?;
     }
-    // The earlier stock answers of a search have their slots as a pin.
-    let pinned = options.stock.as_ref().is_some_and(|s| s.run.is_some());
+    // After its baseline, which names its device, a search keeps its slots:
+    // for the reused stock answers, and for the final test.
+    let pinned = options
+        .stock
+        .as_ref()
+        .is_some_and(|s| s.run.is_some() || s.device.is_some());
     ensure!(
         !pinned || options.slots.is_none_or(|n| n == slots),
         "not enough memory: the search uses {} slots and only {slots} fit ({})",
@@ -407,6 +446,7 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
             runtime.capture(&mut command, &work)
         })
         .with_context(|| format!("the model run on {} failed", choice.record))?;
+        check_receipt(&work, choice.gpu.as_ref().map(|(_, id)| id.as_str()))?;
         let data = private_bytes(&work.join("result.json"), RESULT_LIMIT, "inference reply")?;
         fs::remove_dir_all(&work)?;
         serde_json::from_slice(&data).map_err(|_| anyhow::anyhow!("invalid inference receipt"))
@@ -494,6 +534,7 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
             .as_ref()
             .map_or(0, |_| judge::runaway_overlap(&stored.rows)),
         device: choice.record.clone(),
+        queued_secs: 0,
         noise,
     })?)
 }

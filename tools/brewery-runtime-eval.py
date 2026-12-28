@@ -225,16 +225,38 @@ def server_request(method, route, timeout, payload=None, limit=1 << 20):
         conn.close()
 
 
+# The version of `receipt.json`: what the server itself reported about its device.
+RECEIPT_PROTOCOL = 2
+DEVICE_LINE = re.compile(rb"llama_prepare_model_devices: using device (\S+) \(")
+OFFLOAD_LINE = re.compile(rb"load_tensors: offloaded (\d+)/(\d+) layers to GPU")
+
+
+def watch(log, found):
+    """Keep the device and the offloaded layers of the server log. Drop the rest."""
+    for line in log:
+        if match := DEVICE_LINE.search(line):
+            found["device"] = match[1].decode("ascii", "replace")
+        elif match := OFFLOAD_LINE.search(line):
+            found["layers"] = [int(match[1]), int(match[2])]
+
+
 @contextmanager
 def llama_server(server, model, threads, *flags, device=None):
-    # `device` is the GPU that the engine put in the sandbox. All layers go there.
-    layers = ["-ngl", "99", "-fa", "on", "--device", device] if device else ["-ngl", "0"]
+    # `device` is the GPU that the engine put in the sandbox. All layers go
+    # there, and the server log at level 4 says where they went.
+    layers = (["-ngl", "999", "-fa", "on", "--device", device, "-lv", "4"] if device
+              else ["-ngl", "0", "--log-disable"])
+    found = {"device": None, "layers": None}
     with subprocess.Popen(
         [server, "-m", model, "-t", str(threads), *layers,
          "--fit", "off", "--offline", "--jinja", "--no-warmup", "--no-context-shift",
-         "--host", "inference.sock", "--no-webui", "--timeout", "7200", "--log-disable", *flags],
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+         "--host", "inference.sock", "--no-webui", "--timeout", "7200", *flags],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE if device else subprocess.DEVNULL,
     ) as process:
+        watcher = threading.Thread(target=watch, args=(process.stderr, found), daemon=True) if device else None
+        if watcher:
+            watcher.start()
         try:
             deadline = time.monotonic() + 7200
             while process.poll() is None and time.monotonic() < deadline:
@@ -250,9 +272,17 @@ def llama_server(server, model, threads, *flags, device=None):
                 time.sleep(0.1)
             else:
                 raise ValueError("llama-server did not become ready")
+            # The load lines precede readiness; the reader can lag behind.
+            deadline = time.monotonic() + 10
+            while device and None in found.values() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            Path("receipt.json").write_text(json.dumps(
+                {"protocol": RECEIPT_PROTOCOL, "device": found["device"], "layers": found["layers"]}))
             yield
         finally:
             process.kill()
+            if watcher:
+                watcher.join(10)
     Path("inference.sock").unlink(missing_ok=True)
 
 

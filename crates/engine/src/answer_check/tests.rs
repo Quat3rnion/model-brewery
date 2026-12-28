@@ -345,6 +345,18 @@ fn memory_comes_from_the_gguf_metadata() {
         error.contains("the search uses 8 slots and only 5 fit (MemAvailable 9.0 GiB)"),
         "{error}"
     );
+    // The final test has no earlier run; the device of the search pins it.
+    let last = judge::Options {
+        stock: Some(judge::Stock {
+            model_sha256: "a".repeat(64),
+            judge_identity: None,
+            run: None,
+            device: Some("gpu: Test".into()),
+        }),
+        ..options.clone()
+    };
+    let bytes = (1 << 30) + (400 << 20);
+    assert!(fit_memory(&last, [&path, &path], None, 12, true, &limit(bytes)).is_err());
 }
 
 #[test]
@@ -371,4 +383,42 @@ fn the_counts_of_a_helper_run_become_progress() {
     fs::remove_file(work.join("counts.json")).unwrap();
     std::os::unix::fs::symlink("/proc/meminfo", work.join("counts.json")).unwrap();
     assert_eq!(read_count(&work), None);
+}
+
+#[test]
+fn a_gpu_run_needs_the_receipt_of_the_process_that_ran() {
+    let dir = tempfile::tempdir().unwrap();
+    let check = |receipt: Option<Value>| {
+        let path = dir.path().join("receipt.json");
+        match receipt {
+            Some(receipt) => fs::write(&path, receipt.to_string()).unwrap(),
+            None => {
+                let _ = fs::remove_file(&path);
+            }
+        }
+        check_receipt(dir.path(), Some("ROCm0"))
+    };
+    check(Some(
+        json!({"protocol":2,"device":"ROCm0","layers":[29,29]}),
+    ))
+    .unwrap();
+    // An earlier helper ignores the device and writes no receipt.
+    let error = format!("{:#}", check(None).unwrap_err());
+    assert!(
+        error.contains("install the current brewery-runtime-eval.py"),
+        "{error}"
+    );
+    for receipt in [
+        json!({"protocol":2,"device":"ROCm0","layers":[0,29]}),
+        json!({"protocol":2,"device":"ROCm0","layers":[28,29]}),
+        json!({"protocol":2,"device":"ROCm0","layers":[0,0]}),
+        json!({"protocol":2,"device":"ROCm0","layers":null}),
+        json!({"protocol":2,"device":null,"layers":null}),
+        json!({"protocol":2,"device":"ROCm1","layers":[29,29]}),
+        json!({"protocol":1,"device":"ROCm0","layers":[29,29]}),
+    ] {
+        assert!(check(Some(receipt.clone())).is_err(), "{receipt}");
+    }
+    let _ = fs::remove_file(dir.path().join("receipt.json"));
+    check_receipt(dir.path(), None).unwrap();
 }
