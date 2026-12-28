@@ -1,9 +1,13 @@
-//! Neuron scores of one revision from its judged answers. The pinned CPU
-//! runtime of the Qwen4 direction runs `neuron_score.py`, without network.
-//! The worker put the private rows into the work directory.
+//! Neuron scores of one revision from its judged answers. A pinned runtime of
+//! the Qwen4 direction runs `neuron_score.py` without network: the CPU one, or
+//! the ROCm one on the GPU that the worker chose. The worker put the private
+//! rows into the work directory.
 use crate::{file_digest, progress::Progress, Job};
 use anyhow::{ensure, Context, Result};
-use brewery_worker::{neuron_score as score, qwen4_direction as qwen};
+use brewery_worker::{
+    device::{self, Device},
+    neuron_score as score, qwen4_direction as qwen,
+};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -43,7 +47,21 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     };
     let input: score::Input = serde_json::from_slice(&bounded(&cwd.join(score::INPUT), 256 << 20)?)
         .map_err(|_| anyhow::anyhow!("invalid answer rows"))?;
-    let runtime = crate::qwen4_direction::Python::verified()?;
+    // The worker chose the device and took the GPU queue for it.
+    let gpu = (crate::runtime_eval::device_setting()? == Some(Device::Gpu))
+        .then(|| device::find(Path::new("/")))
+        .transpose()?;
+    let runtime = match gpu {
+        Some(_) => crate::qwen4_direction::Python::verified_rocm()?,
+        None => crate::qwen4_direction::Python::verified()?,
+    };
+    let memory_limit = match &gpu {
+        Some(gpu) => {
+            let (available, reserve) = crate::answer_check::memory()?;
+            gpu.limit(available, reserve)?.bytes
+        }
+        None => crate::answer_check::available_memory()?,
+    };
     let work = tempfile::Builder::new()
         .prefix(".neuron-score-")
         .permissions(fs::Permissions::from_mode(0o700))
@@ -63,11 +81,15 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
             "taken": options.taken,
             "rows": input.rows,
             "drift_rows": input.drift_rows,
-            "memory_limit_bytes": crate::answer_check::available_memory()?,
+            "memory_limit_bytes": memory_limit,
+            "device": gpu.as_ref().map_or(Device::Cpu, |_| Device::Gpu),
         }),
     )?;
     let scores = cwd.join(score::SCORES);
-    let mut command = runtime.command(work.path(), &script)?;
+    let mut command = match &gpu {
+        Some(gpu) => runtime.gpu_command(gpu, cwd, work.path(), &script)?,
+        None => runtime.command(work.path(), &script)?,
+    };
     command
         .arg(&view)
         .arg(&request)
@@ -75,7 +97,12 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         .arg(crate::child_threads(None)?.to_string());
     let log = cwd.join("neuron-score.log");
     let mut execute = || -> Result<Value> {
-        let phase = progress.start("cpu_inference", "items", None);
+        let device = if gpu.is_some() {
+            "gpu_inference"
+        } else {
+            "cpu_inference"
+        };
+        let phase = progress.start(device, "items", None);
         let (value, _) = crate::native_json(&mut command, &log)?;
         drop(phase);
         Ok(value)
@@ -115,6 +142,15 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
             .and_then(|o| o.remove(key))
             .with_context(|| format!("neuron score result has no {key}"))
     };
+    let report = take(&mut result, "report")?;
+    let ran_on = result["device"].as_str().unwrap_or_default().to_owned();
+    ensure!(
+        !ran_on.is_empty()
+            && Device::of(&ran_on) == gpu.as_ref().map_or(Device::Cpu, |_| Device::Gpu),
+        "neuron scores ran on {ran_on:?} and not on the chosen device"
+    );
+    let precision = result["precision"].as_str().unwrap_or_default().to_owned();
+    ensure!(precision == "float32", "neuron scores need float32");
     let (tensors, _) = file_digest(&scores, "scores".into())?;
     let outcome = score::Outcome {
         queued_secs: 0,
@@ -126,11 +162,13 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         answers_sha256: options.answers_sha256.clone(),
         settings: options.settings.clone(),
         answers: input.counts,
-        report: take(&mut result, "report")?,
+        report,
         pairs: serde_json::from_value(take(&mut result, "pairs")?)?,
         scores_sha256: tensors.sha256,
+        device: ran_on,
+        precision,
         runtime: score::Runtime {
-            runtime_sha256: qwen::RUNTIME_SHA256.into(),
+            runtime_sha256: runtime.lock.into(),
             python_sha256: runtime.python_sha256.clone(),
             torch: serde_json::from_value(take(&mut result, "torch")?)?,
             transformers: serde_json::from_value(take(&mut result, "transformers")?)?,

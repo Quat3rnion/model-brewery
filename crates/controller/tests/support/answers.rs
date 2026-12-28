@@ -34,7 +34,7 @@ if sys.argv[2] == "start":
         result = {"kind": job["kind"], "schema_version": 1, "release_qualified": False,
                   "model_sha256": o["model_sha256"], "answer_run_id": o["answer_run_id"],
                   "answers_sha256": o["answers_sha256"], "settings": o["settings"],
-                  "answers": data["counts"], "pairs": pairs, "scores_sha256": "9" * 64,
+                  "answers": data["counts"], "pairs": pairs, "scores_sha256": "9" * 64, "device": o.get("device", "cpu"), "precision": "float32",
                   "report": {"warnings": ["Check the termination guard."], "accepted": 1, "drift": {"trials": [{"pairs": 1, "drift": 0.1}]}},
                   "runtime": {"runtime_sha256": "1" * 64, "python_sha256": "2" * 64,
                               "torch": "t", "transformers": "f"}}
@@ -108,7 +108,7 @@ fn mock_answers(t: &Test) {
     let branch = format!(
         r#"set -eu
 if [ "$1" = answers ]; then exec python3 {root}/mock-answers.py {root} rpc; fi
-if [ "$1" = protocol ]; then printf '{{"protocol":%s}}\n' "$(cat {root}/protocol 2>/dev/null || echo 8)"; exit; fi
+if [ "$1" = protocol ]; then printf '{{"protocol":%s}}\n' "$(cat {root}/protocol 2>/dev/null || echo 9)"; exit; fi
 "#
     );
     let mut script = script.replacen("set -eu\n", &branch, 1);
@@ -928,6 +928,8 @@ fn score_checks_protocol_and_digest_before_queueing() {
     let run = wait_state(&t, &r, "succeeded");
     for (file, content, reason) in [
         ("protocol", "5", "worker_update_required"),
+        // Protocol 8 refuses the device of a score.
+        ("protocol", "8", "worker_update_required"),
         ("changed", "", "digest"),
     ] {
         fs::write(t.root.path().join(file), content).unwrap();
@@ -1034,8 +1036,8 @@ fn the_local_scratch_editor_gets_the_device_the_libraries_and_the_queue() {
     let ready = ready_with(&mut t, |root| {
         let config = root.join("scratch-worker.json");
         let mut worker: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
-        worker["engine_env"] =
-            json!({"BREWERY_ANSWER_DEVICE":"gpu","BREWERY_GPU_LIBRARIES":"/opt/rocm/lib"});
+        worker["engine_env"] = json!({"BREWERY_ANSWER_DEVICE":"gpu","BREWERY_GPU_LIBRARIES":"/opt/rocm/lib",
+                "BREWERY_QWEN4_ROCM_RUNTIME":"/opt/rocm-runtime"});
         worker["exl3_gpu_queue"] = json!("/opt/gpu-queue");
         worker["hf_gguf_build_queue"] = json!("/opt/build-queue");
         // A wrapper of GPU weight edits, on a worker without that permission.
@@ -1052,6 +1054,10 @@ fn the_local_scratch_editor_gets_the_device_the_libraries_and_the_queue() {
     assert_eq!(
         answers["engine_env"]["BREWERY_GPU_LIBRARIES"],
         "/opt/rocm/lib"
+    );
+    assert_eq!(
+        answers["engine_env"]["BREWERY_QWEN4_ROCM_RUNTIME"],
+        "/opt/rocm-runtime"
     );
     assert_eq!(
         answers["gpu_admission"],
@@ -1071,7 +1077,11 @@ fn the_local_scratch_editor_gets_the_device_the_libraries_and_the_queue() {
     ] {
         assert!(convert.get(key).is_none(), "{key}: {convert}");
     }
-    for key in ["BREWERY_ANSWER_DEVICE", "BREWERY_GPU_LIBRARIES"] {
+    for key in [
+        "BREWERY_ANSWER_DEVICE",
+        "BREWERY_GPU_LIBRARIES",
+        "BREWERY_QWEN4_ROCM_RUNTIME",
+    ] {
         assert!(convert["engine_env"].get(key).is_none(), "{key}: {convert}");
     }
 }

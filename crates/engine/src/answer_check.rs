@@ -215,7 +215,7 @@ fn load_prompts(cache: &Path, set: &judge::SetRef) -> Result<Vec<judge::Prompt>>
 }
 
 /// MemAvailable and the reserve of the worker.
-fn memory() -> Result<(u64, u64)> {
+pub(crate) fn memory() -> Result<(u64, u64)> {
     let meminfo = fs::read_to_string("/proc/meminfo")?;
     let available = meminfo
         .lines()
@@ -260,7 +260,7 @@ fn refuse_ternary(models: &[&Path]) -> Result<()> {
                 .tensors
                 .values()
                 .any(|tensor| TERNARY.contains(&tensor.ty)),
-            "the GPU cannot run TQ1_0 or TQ2_0 weights; set Device for answers and judge to CPU"
+            "the GPU cannot run TQ1_0 or TQ2_0 weights; set Device for model work to CPU"
         );
     }
     Ok(())

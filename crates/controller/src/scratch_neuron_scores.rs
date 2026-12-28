@@ -207,7 +207,17 @@ pub(super) async fn submit(
     headers: HeaderMap,
     payload: Payload<Submit>,
 ) -> Result<Response> {
-    let request = read(payload)?;
+    launch(app, id, headers, read(payload)?, None).await
+}
+
+/// `device` is the one that a search asks for, `cpu` or `gpu: name`.
+pub(super) async fn launch(
+    app: Arc<App>,
+    id: String,
+    headers: HeaderMap,
+    request: Submit,
+    device: Option<String>,
+) -> Result<Response> {
     let (_, key) = read_submission(&headers, "score-neurons", Ok(Json((&id, &request))))?;
     let settings = score::Settings::resolve(
         request.preset,
@@ -277,6 +287,7 @@ pub(super) async fn submit(
         answers_sha256,
         settings,
         taken,
+        device,
     };
     let store = app.store.lock().map_err(ApiError::storage)?;
     if let Some(response) = replay(&store, key.as_ref())? {

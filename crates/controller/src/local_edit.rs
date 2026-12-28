@@ -327,6 +327,7 @@ impl Lanes {
             let answer_env = [
                 brewery_worker::device::SETTING,
                 brewery_worker::device::LIBRARIES,
+                brewery_worker::qwen4_direction::ROCM_RUNTIME_ENV,
             ]
             .into_iter()
             .filter_map(|name| {

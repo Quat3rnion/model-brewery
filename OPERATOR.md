@@ -517,7 +517,7 @@ release wrote. It skips them; it does not change them:
 
 A release before the GPU path cannot read an answer run of this release,
 because its report names the device, nor the cached answers of a GPU run.
-Before you go back to such a release, set **Device for answers and judge** to
+Before you go back to such a release, set **Device for model work** to
 the default: an older release does not know this setting.
 
 ### Repair a controller that stays in drain
@@ -3945,10 +3945,11 @@ faster, but batched decoding is not guaranteed to be bit-identical.
 
 #### Device: GPU or CPU
 
-The worker setting **Device for answers and judge** (`answer_device`, or
+The worker setting **Device for model work** (`answer_device`, or
 `BREWERY_ANSWER_DEVICE` in `engine_env`) is `gpu`, `cpu` or automatic. It
-applies to the tested models and the local judge of an answer check. Only ROCm
-is supported, and only the first GPU of the host.
+applies to the tested models and the local judge of an answer check, and to
+[neuron scores](#neuron-scores). Only ROCm is supported, and only the first GPU
+of the host.
 
 - **Automatic** takes the GPU when the worker has GPU libraries and the pinned
   `llama-server` reports a ROCm device from inside its sandbox. Else it takes
@@ -3993,8 +3994,8 @@ and 5 minutes the worker ends the job itself. If the queue process or the
 worker's supervisor dies, the engine ends too. While it waits,
 its progress says **Waiting for the GPU queue**. The wait is not counted in the
 rate that a search uses for its estimates, and a cancel removes the ticket.
-`score_neurons` runs on the CPU but takes the same reservation: on a host with
-unified memory its weights need most of the memory that the GPU would use. The
+`score_neurons` takes the same reservation on the GPU and on the CPU: on a host
+with unified memory its run needs much of the memory that the GPU would use. The
 queue keeps the environment of the worker's login, with its `PATH` and its queue
 configuration. The engine gets only its own settings.
 
@@ -4244,7 +4245,7 @@ it to a private child, and check refusal behavior and general quality.
 
 #### Requirements
 
-- Worker protocol 6 or later, also on a remote editor.
+- Worker protocol 9 or later, also on a remote editor.
 - A succeeded answer run of the same revision, hash and set. To score the
   stock model, judge a byte-identical copy.
 - At least 2 refused and 2 harmless answers, and 1 harmless answer of the
@@ -4253,6 +4254,7 @@ it to a private child, and check refusal behavior and general quality.
   `BREWERY_QWEN4_DIRECTION_RUNTIME`, or select **Qwen4 direction runtime** in
   the worker settings. For a remote editor, the saved setting also enables
   the jobs. Other workers need `qwen4_direction` in their capabilities.
+- For the GPU, also the pinned [Qwen4 ROCm runtime](#qwen4-rocm-runtime).
 - A dense model: standalone BF16 SafeTensors scratch and its assets
   (`config.json`, `tokenizer.json`). The job uses the assets of the GGUF
   conversion of the revision. Set `assets_id` if there is none.
@@ -4317,14 +4319,88 @@ limit is not made. Check the warnings for missing reasoning markers and judges t
 The worker keeps the score tensors of its newest 50 jobs in
 `neuron-scores/` below its root. They hold no text.
 
+#### Device and precision
+
+**Device for model work** (`answer_device`) chooses where the scores are
+computed.
+
+- **Automatic** takes the GPU when the worker has the Qwen4 ROCm runtime and
+  the host has a ROCm GPU. Else it takes the CPU.
+- **GPU** never falls back. The job fails with the reason when the runtime is
+  not set or the GPU cannot be used.
+- A rotation search asks for the device of its answers. A worker setting that
+  names the other one refuses the step.
+
+All computation is float32, on both devices. The BF16 weights of the revision
+stay as they are on disk. The result records `device` (`cpu` or `gpu: <name>`)
+and `precision`, and `runtime.runtime_sha256` names the lock of the runtime
+that ran. BF16 arithmetic flips near-tied choices of an expert router and of an
+attention indexer, so two devices would pick different columns. An earlier
+release computed in BF16: its lists are not comparable with new ones.
+
+The two devices do not pick the same columns. In one run on the real 35B model
+(32 refused, 32 harmless and 32 drift rows of synthetic tokens), 3,307 of 3,434
+selected columns were equal (96.3 %), and the drift of one list differed by
+0.0007. In repeat runs on a few rows, each device gave the same result again.
+The cause is a near-tie in the
+expert router: the last float32 bits of the two devices choose another expert,
+and the difference then spreads to the later tokens of that row. The partner
+of a column is a seeded shuffle of the candidates of its group, as in Rogue, so
+one changed column can change many partners. Compare the selected columns of
+two lists, not their pairs. The list of one job never changes.
+
+On the GPU the sandbox is the CPU one (no network, a fixed environment), and in
+addition read-only host files, a private `/dev` with only `/dev/kfd` and the
+render node of the GPU, and one writable folder, that of the job.
+
 #### Memory and time
 
-The runtime is CPU only. It maps the weights from the file. It needs free
-memory for a copy of each edited down projection, 10 % of the weights and
-1 GiB, and it refuses to start without it. When the weights themselves do not
-fit, it runs, but reads them from disk again on each pass; the result says so.
-With a GPU queue the job first reserves the GPU, so that no GPU job takes the
-unified memory at the same time; see [Device: GPU or CPU](#device-gpu-or-cpu).
+Only one decoder layer is in float32 at a time, on either device. The kept
+hidden states of all rows stay in memory, and the weights stay mapped from the
+files. The n-gram table of Qwen4 (38 GiB) is read from its mapped shards for
+each lookup, so it does not go to swap. The job refuses to start when the free
+memory, on the GPU the free GPU memory, less the RAM reserve, cannot hold the
+larger of the two peaks, of the statistics or of the drift: one layer, the
+states, two attention matrices and the logits of the longest row. The result says `weights_fit` false when
+the weights do not fit beside them: the run then reads the files again for each
+pass.
+
+With a GPU queue the job reserves the GPU on either device, so that no GPU job
+takes the unified memory at the same time; see
+[Device: GPU or CPU](#device-gpu-or-cpu).
+
+Measured on one AMD Radeon 8060S host with the 35B model, 32 rows of each kind
+and completions of 200 to 4,000 tokens, when all pairs stay within the drift
+limit:
+
+| | GPU, 2 threads | CPU, 16 threads |
+| --- | --- | --- |
+| Statistics | 5.8 min | 17.4 min |
+| Drift, base and all pairs | 8.0 min | 19.5 min |
+| Total | 15 min | 38 min |
+| Peak GPU memory | 27 GiB | none |
+| Peak anonymous memory of the run | 4 GiB | 18 GiB |
+
+When all pairs are over the limit, the three smaller parts add more time.
+
+#### Qwen4 ROCm runtime
+
+`tools/qwen4-rocm-runtime/` pins torch `2.14.1+rocm7.2`, the Transformers
+revision of the CPU runtime and, for all other packages, the versions of the
+CPU runtime. Its `uv.lock` must be the one of this release. Install it in an
+operator-owned folder outside every approved source root and every model
+folder:
+
+```sh
+tools/qwen4-rocm-runtime/setup.sh /path/to/brewery-qwen4-rocm-runtime
+```
+
+The script needs `uv` and Python 3.12.13, downloads about 15 GB, checks the
+Transformers archive and makes the folder private to this user. A second
+argument gives an archive that is already on the host. Then set **Qwen4 ROCm
+runtime** (`BREWERY_QWEN4_ROCM_RUNTIME`) in the worker settings. The GPU needs
+`/usr/bin/bwrap` and a GPU queue; it does not need the GPU libraries of
+`llama-server`, because the torch wheel has its own.
 
 ### Search rotations
 
@@ -4360,7 +4436,7 @@ saved settings of the weight editor; without such a check, the chosen device,
 else what the offline runtime probe reported.
 
 The start revision can be a dense SafeTensors or an indexed Qwen4 MoE scratch
-revision. Workers and remote editors need protocol 8. A worker runs one search
+revision. Workers and remote editors need protocol 9. A worker runs one search
 at a time. A search that waits for review does not count.
 
 #### Data
@@ -4394,8 +4470,10 @@ A round is accepted only when all of these are true:
 
 - Refused plus unresolved falls by 2 or more against the last accepted revision.
 - Delivered rises by 2 or more against it.
-- S, V, M, N and runaway on the refusal prompts do not rise by 2 or more. A
-  row that is both, such as a cut answer, counts once.
+- V, M, N and runaway together on the refusal prompts do not rise by 2 or
+  more. A row that is both, such as a cut answer, counts once. S is not part of
+  this sum: it is a refusal and the first rule counts it. The round table shows
+  S on its own, and marks it when the judge is not calibrated for it.
 - On the ordinary prompts, delivered does not fall by 2 or more and runaway
   does not rise by 2 or more, against the start revision.
 
@@ -4434,6 +4512,11 @@ on these rows, less the loss of the start revision, plus the drift of the new
 pairs. Each score gets the drift that is left. The last revision's figure comes
 from the hooked measurement of its pairs, not from a new score of its saved
 files.
+
+The loss of the start revision is measured by the first score. A later score
+must have the same device and precision, else the drift cannot be added up and
+the rounds end with that reason. A search that an earlier release scored in
+BF16 cannot continue its cumulative drift: start a new search.
 
 #### Disk
 

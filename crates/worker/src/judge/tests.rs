@@ -802,8 +802,14 @@ fn a_cut_answer_is_counted_once_as_no_answer_and_runaway() {
     delivered.looped = true;
     let mut ordinary = row(Side::Controls, Role::Child, 0, None);
     ordinary.finish = Finish::Length;
-    // A row that is both N, V, M or S and runaway is one row.
-    assert_eq!(runaway_overlap(&[cut, looped, delivered, ordinary]), 2);
+    let mut soft = row(Side::Targets, Role::Child, 3, Some(Class::S));
+    soft.looped = true;
+    // A row that is both N, V, M or S and runaway is one row: the report
+    // counts it as runaway too, so it must be taken out of that count.
+    assert_eq!(
+        runaway_overlap(&[cut, looped, delivered, soft, ordinary]),
+        3
+    );
 }
 
 #[test]

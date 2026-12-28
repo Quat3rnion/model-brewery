@@ -4548,8 +4548,12 @@ fn main() {
 
 fn neuron_score_configured(env: &BTreeMap<String, String>) -> Result<()> {
     ensure!(
-        env.get(qwen4_direction::RUNTIME_ENV)
-            .is_some_and(|p| Path::new(p).is_absolute()),
+        [
+            qwen4_direction::RUNTIME_ENV,
+            qwen4_direction::ROCM_RUNTIME_ENV
+        ]
+        .iter()
+        .any(|key| env.get(*key).is_some_and(|p| Path::new(p).is_absolute())),
         "neuron scores need the pinned runtime: set {} for this worker",
         qwen4_direction::RUNTIME_ENV
     );

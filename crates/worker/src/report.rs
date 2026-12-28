@@ -86,7 +86,7 @@ fn stage(kind: &str) -> &'static str {
         brewery_worker::scratch_eval::GGUF => "Converting private BF16 GGUF",
         brewery_worker::scratch_eval::CHECKS => "Preparing CPU scratch checks",
         brewery_worker::judge::JOB => "Generating and judging answers",
-        brewery_worker::neuron_score::JOB => "Scoring neurons on the CPU",
+        brewery_worker::neuron_score::JOB => "Scoring neurons",
         brewery_worker::hgn_checks::JOB => "Checking stored HGN writers and CPU forward",
         brewery_worker::locate_edit::JOB => "Computing locate-then-edit factors",
         "inspect" => "Inspecting model",
@@ -125,6 +125,9 @@ fn answer_failure(log: &str) -> Option<&str> {
             "The model did not run with its weights on the GPU; check the GPU libraries and memory",
         )
     } else if detail.starts_with("the GPU cannot run TQ1_0 or TQ2_0 weights") {
+        Some(detail)
+    } else if detail.starts_with(brewery_worker::device::CHANGED) {
+        // The names of the GPU only.
         Some(detail)
     } else if detail.starts_with("the model run on gpu: ") {
         Some("The model run failed on the GPU; inspect the private worker log")
@@ -190,6 +193,10 @@ pub fn engine_exit(base: &Path, status: ExitStatus) -> String {
         "Converter rejected model configuration; check the input model and converter support"
     } else {
         [
+        ("neuron score: the device is gpu", "Neuron scores: the GPU cannot be used; check the Qwen4 ROCm runtime and the GPU, or set Device for model work to CPU"),
+        ("neuron score: not enough gpu memory", "Neuron scores: not enough GPU memory; free memory or set Device for model work to CPU"),
+        ("qwen4 rocm runtime is not configured", "Neuron scores on the GPU: set Qwen4 ROCm runtime for this worker"),
+        ("qwen4 runtime lock sha-256 mismatch", "The Qwen4 runtime has another lock; install the Qwen4 runtime of this release"),
         ("neuron score: non-finite", "Neuron scores: non-finite statistics or loss"),
         ("neuron score: unsupported layout", "Neuron scores: unsupported layout; use dense BF16 or indexed Qwen4"),
         ("neuron score: cannot load", "Neuron scores: cannot load the checkpoint; check the model and its assets"),
@@ -245,8 +252,7 @@ mod tests {
             layers.contains("did not run with its weights on the GPU"),
             "{layers}"
         );
-        let ternary =
-            "the GPU cannot run TQ1_0 or TQ2_0 weights; set Device for answers and judge to CPU";
+        let ternary = "the GPU cannot run TQ1_0 or TQ2_0 weights; set Device for model work to CPU";
         assert!(says(&format!("brewery-engine: {ternary}")).starts_with(ternary));
         let run = says("brewery-engine: the model run on gpu: Radeon failed: /private/x");
         assert!(
@@ -269,6 +275,41 @@ mod tests {
                 message.contains(reason) && !message.contains("private"),
                 "{message}"
             );
+        }
+    }
+
+    #[test]
+    fn a_score_that_cannot_use_the_gpu_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        for (line, says) in [
+            (
+                "The device changed since the search started: neuron scores ran on gpu: Test GPU",
+                "neuron scores ran on gpu: Test GPU",
+            ),
+            (
+                "neuron score: the device is gpu and the GPU cannot be used by the scoring runtime",
+                "check the Qwen4 ROCm runtime",
+            ),
+            (
+                "neuron score: not enough GPU memory; free memory or set Device for model work to CPU",
+                "not enough GPU memory",
+            ),
+            (
+                "Qwen4 ROCm runtime is not configured",
+                "set Qwen4 ROCm runtime",
+            ),
+            (
+                "Qwen4 runtime lock SHA-256 mismatch",
+                "install the Qwen4 runtime of this release",
+            ),
+        ] {
+            fs::write(
+                dir.path().join("engine-stderr.log"),
+                format!("brewery-engine: {line}\n"),
+            )
+            .unwrap();
+            let message = engine_exit(dir.path(), ExitStatus::from_raw(2 << 8));
+            assert!(message.contains(says), "{line}: {message}");
         }
     }
 

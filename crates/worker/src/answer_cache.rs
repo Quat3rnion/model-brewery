@@ -715,6 +715,7 @@ mod tests {
             answers_sha256: judge::answers_digest(&run.rows),
             settings: Settings::resolve(Default::default(), &Default::default()).unwrap(),
             taken: vec![],
+            device: None,
         };
         // Unjudged rows teach nothing.
         let error = score_input(dir.path(), &options, work.path()).unwrap_err();

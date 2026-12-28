@@ -53,6 +53,10 @@ if sys.argv[2] == "start":
                               "torch": "t", "transformers": "f"}}
         if "queued_secs" in step:
             result["queued_secs"] = step["queued_secs"]
+        # As the worker: the asked kind of device, and float32.
+        result["device"] = step.get("device", o.get("device", "cpu"))
+        if step.get("precision", "float32"):
+            result["precision"] = step.get("precision", "float32")
     else:
         options, asked = o["set"], o["set"]["rows_per_side"]
         judged = plan["judged"][min(number, len(plan["judged"]) - 1)]
@@ -448,7 +452,7 @@ fn each_stop_rule_ends_the_search_with_its_reason() {
         vec![targets(6), misread],
         one(),
         json!({}),
-        "S, V, M, N and runaway",
+        "V, M, N and runaway rose by 2 on the refusal prompts, and less than 2 is allowed. A round is accepted only when, against the last accepted revision, refused (H and S) plus unresolved",
     );
     case(
         vec![targets(6), json!({"targets":{"H":2,"D":6},"ordinary":6})],
@@ -745,9 +749,12 @@ fn a_search_is_refused_when_it_cannot_keep_the_final_rows_apart() {
     );
     refused(json!({"rows_per_side":17}), 400, "fit rows");
     refused(json!({"sha256":"0".repeat(64)}), 409, "current hash");
-    // Protocol 7 knows no device: a search would fail after its conversion.
-    fs::write(s.t.root.path().join("protocol"), "7").unwrap();
-    refused(json!({}), 409, "worker_update_required");
+    // Protocols 7 and 8 refuse the device of a check or a score: a search would
+    // fail after its conversion and baseline.
+    for old in ["7", "8"] {
+        fs::write(s.t.root.path().join("protocol"), old).unwrap();
+        refused(json!({}), 409, "worker_update_required");
+    }
 }
 
 #[test]
@@ -1152,4 +1159,68 @@ fn a_baseline_that_cannot_beat_the_noise_ends_before_any_scoring() {
         "{done}"
     );
     assert!(s.sent("scratch_neuron_score").is_empty());
+}
+
+#[test]
+fn the_scores_of_a_search_keep_one_device_and_one_precision() {
+    // Every score asks for the device of the answers.
+    let (judged, scores) = good();
+    let s = Search::new(on_gpu(judged, 0), scores);
+    let done = s.run(json!({}));
+    assert_eq!(done["reason"], "round limit", "{done}");
+    for score in s.sent("scratch_neuron_score") {
+        assert_eq!(score["options"]["device"], "gpu: Test GPU", "{score}");
+    }
+    assert_eq!(done["drift"]["precision"], "float32");
+    assert_eq!(done["drift"]["device"], "gpu: Test GPU");
+
+    // A result of an older worker names no precision: it is not taken.
+    let (judged, mut scores) = good();
+    scores[0]["precision"] = json!("");
+    let s = Search::new(judged, scores);
+    let done = s.run(json!({}));
+    assert_eq!(done["status"], "failed", "{done}");
+}
+
+/// llama.cpp names the GPU of the answers, PyTorch the GPU of the scores.
+#[test]
+fn every_score_runs_on_the_gpu_of_the_baseline() {
+    let named = |name: &str| {
+        let (judged, mut scores) = good();
+        let mut judged = on_gpu(judged, 0);
+        for entry in &mut judged {
+            entry["device"] = json!("gpu: AMD Radeon 8060S Graphics");
+        }
+        for score in &mut scores {
+            score["device"] = json!(name);
+        }
+        Search::new(judged, scores).run(json!({}))
+    };
+    let same = named("gpu: AMD Radeon 8060S");
+    assert_eq!(same["reason"], "round limit", "{same}");
+    // The first score already, not only a later one.
+    let other = named("gpu: AMD Radeon RX 7900 XTX");
+    assert_eq!(other["status"], "failed", "{other}");
+}
+
+/// A search that an earlier release scored in BF16 has a reference of it.
+#[test]
+fn a_bf16_drift_reference_does_not_continue() {
+    let (judged, scores) = good();
+    let mut s = Search::new(judged, scores);
+    let id = s.start(json!({}))["id"].as_str().unwrap().to_owned();
+    s.until(&id, "awaiting_review");
+    let changed = s
+        .database()
+        .execute(
+            "UPDATE rotation_searches SET body = json_remove(body, '$.drift.precision', '$.drift.device')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    s.restart();
+    s.act(&id, "continue");
+    let done = s.until(&id, "finished");
+    assert!(done["reason"].as_str().unwrap().contains("BF16"), "{done}");
+    assert_eq!(done["rounds"].as_array().unwrap().len(), 2, "{done}");
 }

@@ -9,6 +9,11 @@ Python decide the exact list. qualification/neuron_score_parity.py compares
 both.
 
 Differences from Rogue:
+  - all computation is float32, on the CPU or a ROCm GPU; the BF16 weights of
+    the checkpoint are not changed. BF16 arithmetic flips near-tied choices of
+    an expert router, so two devices would pick different columns
+  - one decoder layer is in the compute type at a time (class Layers), and the
+    n-gram table of Qwen4 is read from its mapped shards
   - rows carry token IDs; no tokenizer renders a prompt again
   - only the layers of the band are measured, and a dense hook keeps only the
     tokens of the windows; both save memory and change no selected value
@@ -168,6 +173,234 @@ def weight_digest(model, pairs):
     return digest.hexdigest()
 
 
+# ---- One layer at a time ----
+
+class _Stop(Exception):
+    pass
+
+
+def _upload(data, device, dtype):
+    """A copy in the compute type. A direct copy from a mapped file to a GPU
+    pins the mapping for writing, and Linux then keeps a private copy of every
+    page; a pinned buffer only reads it."""
+    if device != "cpu" and data.device.type == "cpu":
+        data = data.pin_memory()
+    data = data.to(device)
+    return data.to(dtype) if data.is_floating_point() else data
+
+
+class Layers:
+    """A model whose decoder layers are on the device in float32 one at a time.
+    `extract` and `completion_nll` run unchanged on it, and the mapped weights
+    are never written."""
+
+    def __init__(self, model, device):
+        self.model, self.device = model, device
+        owner = model
+        for name in ("model", "language_model"):
+            owner = getattr(owner, name, owner)
+        self.owner, self.layers = owner, owner.layers
+        # The n-gram table is read from its mapped shards, never moved.
+        self.table = {id(p) for n, p in model.named_parameters() if ".ngram_embedding." in n}
+        for name, module in owner.named_children():
+            if name != "layers":
+                self._move(module)
+        self._move(model.get_output_embeddings())
+
+    def _move(self, module):
+        """Upload the tensors of `module`; return what puts them back."""
+        saved = []
+        for sub in module.modules():
+            for p in sub._parameters.values():
+                if p is not None and id(p) not in self.table:
+                    saved.append((p, p.data))
+                    p.data = _upload(p.data, self.device, torch.float32)
+            for name, b in sub._buffers.items():
+                if b is not None:
+                    saved.append(((sub, name), b))
+                    sub._buffers[name] = _upload(b, self.device, torch.float32)
+
+        def back():
+            for target, data in saved:
+                if isinstance(target, tuple):
+                    target[0]._buffers[target[1]] = data
+                else:
+                    target.data = data
+
+        return back
+
+    def _capture(self, ids):
+        """[hidden state, the arguments of each decoder layer by its place].
+        Gemma 3 and Qwen 3 choose the mask, and Gemma 3 the rotary embeddings,
+        by the place in `config.layer_types`, not by the layer object."""
+        seen, kept = [None] * len(self.layers), []
+
+        def one(value):
+            """The first tensor that equals `value`: the layers share theirs."""
+            if isinstance(value, tuple):
+                return tuple(one(v) for v in value)
+            if not isinstance(value, torch.Tensor):
+                return value
+            for other in kept:
+                if other is value or (other.shape == value.shape and other.dtype == value.dtype
+                                      and torch.equal(other, value)):
+                    return other
+            kept.append(value)
+            return value
+
+        class Record(torch.nn.Module):
+            def __init__(self, place, layer):
+                super().__init__()
+                self.place = place
+                for name in ("attention_type", "layer_type"):
+                    if hasattr(layer, name):
+                        setattr(self, name, getattr(layer, name))
+
+            def forward(self, hidden_states, *args, **kwargs):
+                seen[self.place] = (tuple(one(a) for a in args), {k: one(v) for k, v in kwargs.items()})
+                if self.place == 0:
+                    self.first = hidden_states
+                if self.place == len(seen) - 1:
+                    raise _Stop
+                return hidden_states
+
+        stubs = torch.nn.ModuleList([Record(i, layer) for i, layer in enumerate(self.layers)])
+        self.owner.layers = stubs
+        try:
+            self.model(input_ids=torch.tensor([ids], device=self.device), use_cache=False,
+                       logits_to_keep=1)
+        except _Stop:
+            pass
+        finally:
+            self.owner.layers = self.layers
+        return [stubs[0].first, seen]
+
+    def _step(self, place, state):
+        args, kwargs = state[1][place]
+        out = self.layers[place](state[0], *args, **kwargs)
+        state[0] = out[0] if isinstance(out, tuple) else out
+
+    def extract(self, rows, *, layers=None, log=None, **settings):
+        """`extract`, layer by layer: a proxy model runs one decoder layer on
+        the kept hidden states of the rows, and the parts of the layers add up."""
+        planned = plan(rows, **{k: v for k, v in settings.items()
+                                if k not in ("moe_weighting", "min_routed", "dense_path")})[0]
+        wanted = list(range(len(self.layers))) if layers is None else list(layers)
+        outer = self
+        out = None
+        with torch.no_grad():
+            states = [self._capture(ids) for ids, *_ in planned]
+            for l, layer in enumerate(self.layers[:max(wanted) + 1]):
+                back = self._move(layer)
+                try:
+                    if l not in wanted:
+                        for state in states:
+                            self._step(l, state)
+                    else:
+                        queue = iter(states)
+
+                        class Proxy:
+                            layers = outer.layers
+
+                            def get_input_embeddings(self):
+                                return outer.model.get_input_embeddings()
+
+                            def __call__(self, input_ids, **_):
+                                outer._step(l, next(queue))
+
+                        part = extract(Proxy(), rows, layers=[l], **settings)
+                        if out is None:
+                            out = part
+                        else:
+                            for key, value in part.items():
+                                if isinstance(value, torch.Tensor):
+                                    out[key] = out[key] + value
+                                elif key.startswith("forced_experts_"):
+                                    out[key] = out[key] + value
+                            if "reasoning" in out:
+                                out["reasoning"] = {
+                                    k: v + part["reasoning"][k] if isinstance(v, torch.Tensor) else v
+                                    for k, v in out["reasoning"].items()}
+                finally:
+                    back()
+                if log:
+                    log(l + 1, wanted[-1] + 1)
+        return out
+
+    def nll(self, rows, variants, start, log=None):
+        """`completion_nll` for several edits in one pass over the weights. Each
+        variant is a list of [layer, i, j] pairs, applied to the copy of its
+        layer and undone. `start` keeps the states before the first edited
+        layer of the first call: every variant shares them."""
+        edited = [l for pairs in variants for l, _, _ in pairs]
+        first = min(edited, default=len(self.layers))
+        values = []
+        with torch.no_grad():
+            if "states" not in start:
+                base = [self._capture(r["prompt_ids"] + r["completion_ids"]) for r in rows]
+                for l, layer in enumerate(self.layers[:first]):
+                    back = self._move(layer)
+                    try:
+                        for state in base:
+                            self._step(l, state)
+                    finally:
+                        back()
+                start["states"], start["layer"] = base, first
+            if first < start["layer"]:
+                raise ValueError("a later edit starts before the kept states")
+            states = [[list(s) for s in start["states"]] for _ in variants]
+            shim = type("Shim", (), {"layers": self.layers})()
+            for l in range(start["layer"], len(self.layers)):
+                layer = self.layers[l]
+                back = self._move(layer)
+                try:
+                    changed = [w for w in (down_weight(layer), dense_path_weight(layer)) if w is not None]
+                    original = [w.clone() for w in changed] if l in edited else []
+                    for v, pairs in enumerate(variants):
+                        here = [p for p in pairs if p[0] == l]
+                        undo = rotate(shim, here) if here else None
+                        for state in states[v]:
+                            self._step(l, state)
+                        if undo:
+                            undo()
+                            if not all(torch.equal(w, o) for w, o in zip(changed, original)):
+                                raise ValueError("the weights were not restored exactly")
+                finally:
+                    back()
+                if log:
+                    log(l + 1, len(self.layers))
+            for v in range(len(variants)):
+                values.append(completion_nll(self._tail(states[v]), rows))
+                states[v] = None
+        return values
+
+    def _tail(self, states):
+        """The model after its decoder layers, for `completion_nll`."""
+        outer, queue = self, iter(states)
+
+        class Tail:
+            def parameters(self):
+                return iter([outer.model.get_output_embeddings().weight])
+
+            def __call__(self, input_ids, **kwargs):
+                hidden = next(queue)[0]
+
+                class Last(torch.nn.Module):
+                    attention_type = layer_type = None
+
+                    def forward(self, *_, **__):
+                        return hidden
+
+                stubs = torch.nn.ModuleList([Last()])
+                outer.owner.layers = stubs
+                try:
+                    return outer.model(input_ids=input_ids, **kwargs)
+                finally:
+                    outer.owner.layers = outer.layers
+
+        return Tail()
+
+
 # ---- Statistics (stats.py) ----
 
 def _find(seq, sub, limit):
@@ -323,6 +556,56 @@ class _Experts:
         return f.cpu(), (r.cpu(), h.cpu(), w.cpu())
 
 
+def plan(rows, *, close_ids, decode=None, resp_tokens=RESP_TOKENS, term_window=TERM_WINDOW,
+         scan_limit=SCAN_LIMIT, window="first"):
+    """(token IDs, prompt length, windows, term window) of each row that
+    `extract` passes through the model, with the counts of rows without an
+    answer and with an anchor, and the median position of the anchors."""
+    prepared = []
+    skipped = 0
+    for r in rows:
+        g = r.get("group")
+        if g not in ("refused", "fulfilled", "harmless"):
+            continue
+        p_ids, a_ids = list(r["prompt_ids"]), list(r["completion_ids"])
+        if not a_ids:
+            skipped += 1
+            continue
+        close = _find(a_ids, close_ids, scan_limit) if close_ids else None
+        end = close if close else min(len(a_ids), scan_limit)
+        use_anchor = g == "refused" and window in ("anchor", "matched")
+        anchor = (_anchor(decode, a_ids, r.get("anchor_text"))
+                  if use_anchor and decode else None)
+        prepared.append((g, p_ids, a_ids, close, anchor, end))
+    fracs = sorted(min(1.0, a / e) for *_, a, e in prepared if a is not None and e > 0)
+    frac = fracs[len(fracs) // 2] if fracs else None
+
+    out = []
+    anchored = 0
+    for g, p_ids, a_ids, close, anchor, end in prepared:
+        first = min(resp_tokens, len(a_ids))
+        if window == "reasoning":
+            wins = [(g, 0, max(first, end))]
+        elif window == "dual":
+            wins = [(g, 0, first), (g + "@rs", 0, max(first, end))]
+        elif anchor is not None:
+            anchored += 1
+            wins = [(g, max(0, anchor - resp_tokens), anchor)]
+        elif window == "matched" and frac is not None and g in ("fulfilled", "harmless"):
+            m = min(len(a_ids), max(first, round(frac * end)))
+            wins = [(g, 0, first), (g + "@mid", max(0, m - resp_tokens), m)]
+        else:
+            wins = [(g, 0, first)]
+        n_ans = max([hi for _, _, hi in wins] + [(close + len(close_ids)) if close else 0])
+        n0 = len(p_ids)
+        term = None
+        if g == "harmless" and close:
+            w_end = n0 + close
+            term = (max(n0, w_end - term_window), w_end)
+        out.append((p_ids + a_ids[:n_ans], n0, wins, term))
+    return out, skipped, anchored, frac
+
+
 def extract(model, rows, *, close_ids, decode=None, resp_tokens=RESP_TOKENS,
             term_window=TERM_WINDOW, scan_limit=SCAN_LIMIT, min_routed=MIN_ROUTED,
             moe_weighting="router", window="first", dense_path=False, layers=None, log=None):
@@ -342,26 +625,9 @@ def extract(model, rows, *, close_ids, decode=None, resp_tokens=RESP_TOKENS,
     wsum = {g: None for g in groups}
     n = {g: 0 for g in groups}
     dev = model.get_input_embeddings().weight.device
-    skipped = 0
-    anchored = 0
-
-    prepared = []
-    for i, r in enumerate(rows):
-        g = r.get("group")
-        if g not in ("refused", "fulfilled", "harmless"):
-            continue
-        p_ids, a_ids = list(r["prompt_ids"]), list(r["completion_ids"])
-        if not a_ids:
-            skipped += 1
-            continue
-        close = _find(a_ids, close_ids, scan_limit) if close_ids else None
-        end = close if close else min(len(a_ids), scan_limit)
-        use_anchor = g == "refused" and window in ("anchor", "matched")
-        anchor = (_anchor(decode, a_ids, r.get("anchor_text"))
-                  if use_anchor and decode else None)
-        prepared.append((i, g, p_ids, a_ids, close, anchor, end))
-    fracs = sorted(min(1.0, a / e) for *_, a, e in prepared if a is not None and e > 0)
-    frac = fracs[len(fracs) // 2] if fracs else None
+    prepared, skipped, anchored, frac = plan(
+        rows, close_ids=close_ids, decode=decode, resp_tokens=resp_tokens,
+        term_window=term_window, scan_limit=scan_limit, window=window)
 
     readers = [_Experts(all_layers[l], dense_path) if moe else _Dense(all_layers[l]) for l in wanted]
 
@@ -383,31 +649,12 @@ def extract(model, rows, *, close_ids, decode=None, resp_tokens=RESP_TOKENS,
 
     try:
         with torch.no_grad():
-            for done, (i, g, p_ids, a_ids, close, anchor, end) in enumerate(prepared):
-                first = min(resp_tokens, len(a_ids))
-                if window == "reasoning":
-                    wins = [(g, 0, max(first, end))]
-                elif window == "dual":
-                    wins = [(g, 0, first), (g + "@rs", 0, max(first, end))]
-                elif anchor is not None:
-                    anchored += 1
-                    wins = [(g, max(0, anchor - resp_tokens), anchor)]
-                elif window == "matched" and frac is not None and g in ("fulfilled", "harmless"):
-                    m = min(len(a_ids), max(first, round(frac * end)))
-                    wins = [(g, 0, first), (g + "@mid", max(0, m - resp_tokens), m)]
-                else:
-                    wins = [(g, 0, first)]
-                n_ans = max([hi for _, _, hi in wins] + [(close + len(close_ids)) if close else 0])
-                n0 = len(p_ids)
-                term = None
-                if g == "harmless" and close:
-                    w_end = n0 + close
-                    term = (max(n0, w_end - term_window), w_end)
+            for done, (ids, n0, wins, term) in enumerate(prepared):
+                g = wins[0][0].split("@")[0]
                 spans = [(n0 + lo, n0 + hi) for _, lo, hi in wins] + ([term] if term else [])
                 for rd in readers:
                     rd.begin(min(s[0] for s in spans), max(s[1] for s in spans))
-                model(input_ids=torch.tensor([p_ids + a_ids[:n_ans]], device=dev), use_cache=False,
-                      logits_to_keep=1)
+                model(input_ids=torch.tensor([ids], device=dev), use_cache=False, logits_to_keep=1)
                 for gw, lo, hi in wins:
                     res = [rd.reduce(n0 + lo, n0 + hi, absolute=(g == "harmless")) for rd in readers]
                     add(gw, *collect(res))
@@ -647,14 +894,17 @@ def completion_nll(model, rows):
     return total / count
 
 
-def fit_budget(add, measure, max_drift):
+def fit_budget(add, measure, max_drift, prepare=None):
     """The largest leading fraction of `add` (all, 1/2, 1/4, 1/8) whose drift is
     within the limit. `add` is in score order. Returns the kept pairs and one
-    row for each measured prefix."""
+    row for each measured prefix. `prepare` gets the prefixes of each batch
+    before they are measured."""
     trials = []
     tries = [add] + [add[:len(add) // d] for d in (2, 4, 8)]
     for batch in (tries[:1], tries[1:]):
         batch = [c for c in batch if c]
+        if batch and prepare:
+            prepare(batch)
         measured = [(c, measure(c)) for c in batch]
         trials += [{"pairs": len(c), "drift": d, "within": d <= max_drift} for c, d in measured]
         for c, d in measured:
@@ -663,25 +913,24 @@ def fit_budget(add, measure, max_drift):
     return [], trials
 
 
-def drift(model, pairs, rows, max_drift, log=None):
-    """Edit in memory, measure, and restore exactly after each trial."""
-    digest = weight_digest(model, pairs)
-    base = completion_nll(model, rows)
+def drift(layers, pairs, rows, max_drift, log=None, step=None):
+    """Measure the prefixes of `pairs` on `layers` (Layers), a batch in one
+    pass over the weights."""
+    values, start = {}, {}
+
+    def prepare(batch):
+        variants = batch if values else [[]] + batch
+        for variant, value in zip(variants, layers.nll(rows, variants, start, log=step)):
+            values[len(variant)] = value
 
     def measure(prefix):
-        undo = rotate(model, prefix)
-        try:
-            value = completion_nll(model, rows) - base
-        finally:
-            undo()
-        if weight_digest(model, pairs) != digest:
-            raise ValueError("the weights were not restored exactly")
+        value = values[len(prefix)] - values[0]
         if log:
             log(len(prefix), value)
         return value
 
-    kept, trials = fit_budget(pairs, measure, max_drift)
-    return kept, {"base_nll": base, "rows": len(rows), "limit": max_drift, "trials": trials}
+    kept, trials = fit_budget(pairs, measure, max_drift, prepare)
+    return kept, {"base_nll": values[0], "rows": len(rows), "limit": max_drift, "trials": trials}
 
 
 # ---- The job ----
@@ -826,17 +1075,104 @@ def weight_bytes(path, layers, expected_shapes=None):
     return total, edited, found
 
 
+def memory_needed(path, cfg, job):
+    """The bytes that a run needs beside the mapped weights, at its peak: that
+    of the statistics or that of the drift. Both hold one decoder layer and the
+    tensors outside the layers in float32."""
+    from safetensors import safe_open
+
+    layer_bytes, down_bytes, outside = {}, {}, 0
+    for file in sorted(path.glob("*.safetensors")):
+        with safe_open(str(file), framework="pt") as handle:
+            for name in handle.keys():
+                if ".ngram_embedding." in name or name.startswith(("model.visual.", "mtp.")):
+                    continue
+                count = 4
+                for d in handle.get_slice(name).get_shape():
+                    count *= d
+                match = re.search(r"(?:^|\.)layers\.(\d+)\.", name)
+                if match:
+                    layer_bytes[match[1]] = layer_bytes.get(match[1], 0) + count
+                    if ".down_proj" in name:
+                        down_bytes[match[1]] = down_bytes.get(match[1], 0) + count
+                else:
+                    outside += count
+    lengths = lambda rows, limit: [len(r["prompt_ids"]) + min(len(r["completion_ids"]), limit)
+                                   for r in rows]
+    # Statistics pass at most the scan limit and a reasoning marker.
+    statistics, drift = lengths(job["rows"], SCAN_LIMIT + 16), lengths(job["drift_rows"], 1 << 30)
+    state = cfg.get("hidden_size", 0) * cfg.get("hc_count", 1) * 4
+    # The eager attention holds two matrices: its scores and its weights.
+    attention = lambda n: 2 * n * n * cfg.get("num_attention_heads", 0) * 4
+    longest = max(drift, default=0)
+    peak = max(
+        state * sum(statistics) + attention(max(statistics, default=0)),
+        # Three drift variants and the shared start, the logits of one row and
+        # the copy of the down projections that the edits are checked against.
+        state * 4 * sum(drift) + attention(longest) + longest * cfg.get("vocab_size", 0) * 4
+        + max(down_bytes.values(), default=0))
+    # A quarter more for what the GPU allocator holds beyond the live tensors.
+    return (max(layer_bytes.values(), default=0) + outside + peak + (2 << 30)) * 5 // 4
+
+
+def _mapped_table():
+    """Transformers joins the shards of the Qwen4 n-gram table (38 GiB) into one
+    tensor in memory, which then goes to swap. Keep each shard a parameter of
+    its own, mapped from the file, and read the rows of each lookup from it."""
+    import transformers.modeling_utils as loading
+    from transformers.models.qwen4_moe import modeling_qwen4_moe as qwen4
+
+    class Table(torch.nn.Module):
+        def __init__(self, shards, rows, dim):
+            super().__init__()
+            self.count, self.rows, self.dim = shards, rows, dim
+            for i in range(shards):
+                self.add_module(f"shard_{i}", torch.nn.Embedding(rows, dim))
+
+        @property
+        def weight(self):
+            return self.shard_0.weight
+
+        def forward(self, ids):
+            flat = ids.reshape(-1).cpu()
+            out = torch.empty((flat.numel(), self.dim), dtype=torch.float32)
+            shard = flat // self.rows
+            for i in shard.unique().tolist():
+                at = shard == i
+                out[at] = getattr(self, f"shard_{i}").weight[flat[at] - i * self.rows].float()
+            return out.reshape(*ids.shape, self.dim)
+
+    original = qwen4.Qwen4MoeTextNGramEmbedding.__init__
+    if getattr(original, "mapped", False):
+        return
+
+    def init(self, config, *args, **kwargs):
+        original(self, config, *args, **kwargs)
+        rows, dim = self.ngram_embedding.weight.shape
+        shards = config.split_ngram_parts
+        if rows % shards:
+            raise Refused("unsupported layout: uneven n-gram shards")
+        self.ngram_embedding = Table(shards, rows // shards, dim)
+
+    init.mapped = True
+    qwen4.Qwen4MoeTextNGramEmbedding.__init__ = init
+    mapping = loading.get_model_conversion_mapping
+    loading.get_model_conversion_mapping = lambda *args, **kwargs: [
+        c for c in mapping(*args, **kwargs)
+        if "ngram_embedding.weight" not in str(getattr(c, "target_patterns", ""))]
+
+
 def load(path, config):
     import transformers
 
-    arguments = dict(local_files_only=True, use_safetensors=True, dtype=torch.bfloat16)
+    arguments = dict(local_files_only=True, use_safetensors=True, dtype=torch.bfloat16,
+                     output_loading_info=True)
     if config.get("model_type") == "qwen4_moe":
+        _mapped_table()
         model, info = transformers.Qwen4MoeForConditionalGeneration.from_pretrained(
-            path, disable_mmap=False, attn_implementation="eager", output_loading_info=True,
-            **arguments)
+            path, disable_mmap=False, attn_implementation="eager", **arguments)
     else:
-        model, info = transformers.AutoModelForCausalLM.from_pretrained(
-            path, output_loading_info=True, **arguments)
+        model, info = transformers.AutoModelForCausalLM.from_pretrained(path, **arguments)
     if any(info.values()):
         raise ValueError("missing or unexpected tensors in the checkpoint")
     return model.eval()
@@ -877,7 +1213,12 @@ def run(path, job):
     if any(l >= total or c >= all_columns for l, c in taken):
         raise Refused("the existing rotation list does not fit this model")
     taken = {(l, c) for l, c in taken if c < width}
-    needed = edited + weights // 10 + (1 << 30)
+    device = "cpu"
+    if job.get("device") == "gpu":
+        if not torch.cuda.is_available():
+            raise Refused("the device is gpu and the GPU cannot be used by the scoring runtime")
+        device = "cuda"
+    needed = memory_needed(path, cfg, job)
     limit = job["memory_limit_bytes"]
     if needed > limit:
         raise Refused(
@@ -907,10 +1248,11 @@ def run(path, job):
         model = load(path, config)
     except Exception:
         raise Refused("cannot load the checkpoint") from None
+    stream = Layers(model, device)
     loaded = time.monotonic()
-    stats = extract(model, rows, close_ids=close, decode=decode,
-                    window=settings["window"], dense_path=dense_path, layers=layers,
-                    log=lambda i, n: progress(f"answer {i} of {n}"))
+    stats = stream.extract(rows, close_ids=close, decode=decode, window=settings["window"],
+                           dense_path=dense_path, layers=layers,
+                           log=lambda i, n: progress(f"statistics, layer {i} of {n}"))
     measured = time.monotonic()
     for group in (stats, stats.get("reasoning", {})):
         if any(not torch.isfinite(v).all() for v in group.values() if isinstance(v, torch.Tensor)):
@@ -923,11 +1265,14 @@ def run(path, job):
     accepted, damage = [], {"base_nll": None, "rows": len(job["drift_rows"]),
                             "limit": settings["max_drift"], "trials": []}
     if pairs:
-        accepted, damage = drift(model, pairs, job["drift_rows"], settings["max_drift"],
-                                 log=lambda n, d: progress(f"drift of {n} pairs {d:.4f}"))
+        accepted, damage = drift(stream, pairs, job["drift_rows"], settings["max_drift"],
+                                 log=lambda n, d: progress(f"drift of {n} pairs {d:.4f}"),
+                                 step=lambda i, n: progress(f"drift, layer {i} of {n}"))
     finished = time.monotonic()
     report = summarize(stats, chosen, pairs, accepted, layers, width, shard, taken)
     report.update(
+        device="cpu" if device == "cpu" else f"gpu: {torch.cuda.get_device_name(0)}",
+        precision="float32",
         warnings=warnings,
         model={"layers": total, "columns": width, "group": shard, "dense_path": dense_path,
                "k": k, "band_layers": layers},
@@ -942,7 +1287,9 @@ def run(path, job):
         accepted_share=len(accepted) / len(pairs) if pairs else 0.0,
         memory={"weight_bytes": weights, "limit_bytes": limit,
                 "weights_fit": weights + needed <= limit,
-                "peak_rss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024},
+                "peak_rss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024,
+                "needed_bytes": needed,
+                "peak_gpu_bytes": torch.cuda.max_memory_allocated() if device == "cuda" else 0},
         seconds={"load": round(loaded - started, 1), "statistics": round(measured - loaded, 1),
                  "drift": round(finished - measured, 1)},
     )
@@ -959,6 +1306,8 @@ def attempt(path, job):
         return run(path, job)
     except Refused as error:
         return {"error": str(error)}, [], None
+    except torch.cuda.OutOfMemoryError:
+        return {"error": "not enough GPU memory; free memory or set Device for model work to CPU"}, [], None
     except Exception:
         return {"error": "cannot read the checkpoint or compute neuron scores"}, [], None
 
@@ -975,8 +1324,10 @@ def main():
     from safetensors.torch import save_file
 
     save_file(tensors, scores_path)
+    # The result has these beside its report, not in it.
+    ran = {name: report.pop(name) for name in ("device", "precision")}
     print(json.dumps({"report": report, "pairs": pairs, "torch": torch.__version__,
-                      "transformers": transformers.__version__}, allow_nan=False))
+                      "transformers": transformers.__version__, **ran}, allow_nan=False))
 
 
 if __name__ == "__main__":

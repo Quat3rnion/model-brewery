@@ -248,6 +248,166 @@ class ModelTest(unittest.TestCase):
         self.assertEqual(ns.completion_nll(model, data), base)
 
 
+def qwen4():
+    """A tiny Qwen4 MoE: both layer types, PLE and an n-gram table in shards."""
+    import torch
+    import transformers as tf
+
+    torch.manual_seed(0)
+    return tf.Qwen4MoeForConditionalGeneration(tf.Qwen4MoeConfig(
+        text_config=dict(
+            vocab_size=64, hidden_size=64, num_hidden_layers=6, num_attention_heads=4,
+            num_key_value_heads=2, head_dim=16, max_position_embeddings=512, linear_num_key_heads=2,
+            linear_num_value_heads=4, linear_key_head_dim=16, linear_value_head_dim=16,
+            moe_intermediate_size=32, shared_expert_intermediate_size=32, num_experts_per_tok=2,
+            num_experts=8, layer_types=["linear_attention", "indexed_attention"] * 3, hc_count=2,
+            hc_lowrank=8, indexer_n_heads=2, indexer_head_dim=16, indexer_budget=64,
+            indexer_compress_ratio=2, ple_layer_ids=[3], eos_token_id=1, ngram_vocab_size_base=64,
+            heads_per_ngram=2, split_ngram_parts=4, make_ngram_vocab_size_divisible_by=4),
+        vision_config=dict(depth=1, hidden_size=32, intermediate_size=64, num_heads=2,
+                           out_hidden_size=64, num_position_embeddings=16),
+    )).to(torch.bfloat16).eval()
+
+
+def answers():
+    """Rows of different lengths with a reasoning end (ID 5)."""
+    out = []
+    for n, group in enumerate(("refused",) * 3 + ("fulfilled",) * 2 + ("harmless",) * 3):
+        completion = [8 + (7 * n + 3 * i) % 50 for i in range(20 + 9 * n)]
+        completion[len(completion) * 3 // 5] = 5
+        out.append({"group": group, "prompt_ids": [9 + n, 11, 13 + n], "completion_ids": completion})
+    return out
+
+
+@unittest.skipUnless(MODELS, "torch and transformers")
+class StreamTest(unittest.TestCase):
+    """One decoder layer at a time gives what the whole model gives in float32."""
+
+    KINDS = ("dense", "moe", "shared", "qwen4")
+
+    def models(self, kind):
+        """A saved checkpoint of one kind, and the same model in float32."""
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        path = Path(temporary.name)
+        (qwen4() if kind == "qwen4" else tiny(kind)).save_pretrained(path)
+        config = json.loads((path / "config.json").read_text())
+        return ns.load(path, config), ns.load(path, config).float()
+
+    def test_statistics_of_streamed_layers_are_those_of_the_whole_model(self):
+        import torch
+
+        layers = [1, 2, 3]
+        for kind in self.KINDS:
+            with self.subTest(kind):
+                model, whole = self.models(kind)
+                kwargs = dict(close_ids=[5], resp_tokens=8, dense_path=kind in ("shared", "qwen4"))
+                expected = ns.extract(whole, answers(), layers=layers, **kwargs)
+                got = ns.Layers(model, "cpu").extract(answers(), layers=layers, **kwargs)
+                self.assertEqual(got.keys(), expected.keys())
+                for key, value in expected.items():
+                    if isinstance(value, torch.Tensor):
+                        self.assertTrue(torch.equal(got[key], value), key)
+                    else:
+                        self.assertEqual(got[key], value, key)
+
+    def test_layers_of_mixed_attention_get_their_own_arguments(self):
+        """Gemma 3 and Qwen 3 choose the mask, and Gemma 3 the rotary
+        embeddings, of each layer by its place in `layer_types`."""
+        import torch
+        import transformers as tf
+
+        types = ["sliding_attention", "full_attention", "sliding_attention", "full_attention"]
+        size = dict(vocab_size=128, hidden_size=32, intermediate_size=64, num_hidden_layers=4,
+                    num_attention_heads=4, num_key_value_heads=4, max_position_embeddings=256,
+                    head_dim=8, sliding_window=4, layer_types=types)
+        builds = {"gemma3": lambda: tf.Gemma3ForCausalLM(tf.Gemma3TextConfig(**size)),
+                  "qwen3": lambda: tf.Qwen3ForCausalLM(tf.Qwen3Config(
+                      **size, use_sliding_window=True, max_window_layers=0))}
+        data = [{"prompt_ids": r["prompt_ids"], "completion_ids": r["completion_ids"]} for r in answers()[-3:]]
+        for kind, build in builds.items():
+            with self.subTest(kind), tempfile.TemporaryDirectory() as temporary:
+                torch.manual_seed(0)
+                path = Path(temporary)
+                build().to(torch.bfloat16).save_pretrained(path)
+                config = json.loads((path / "config.json").read_text())
+                model, whole = ns.load(path, config), ns.load(path, config).float()
+                self.assertEqual(whole.config.layer_types, types)
+                kwargs = dict(close_ids=[5], resp_tokens=8)
+                expected = ns.extract(whole, answers(), **kwargs)
+                got = ns.Layers(model, "cpu").extract(answers(), **kwargs)
+                for name in ("refused", "fulfilled", "harmless", "term"):
+                    self.assertTrue(torch.equal(got[name], expected[name]), name)
+                model = ns.load(path, config)
+                _, report = ns.drift(ns.Layers(model, "cpu"), [[1, 0, 5]], data, 100.0)
+                self.assertEqual(report["base_nll"], ns.completion_nll(whole, data))
+
+    def test_every_window_is_the_same_when_streamed(self):
+        import torch
+
+        decode = lambda ids: " ".join(f"w{i}" for i in ids)
+        data = answers()
+        data[0]["anchor_text"] = " ".join(f"w{i}" for i in data[0]["completion_ids"][9:11])
+        model, whole = self.models("moe")
+        for window in ("anchor", "matched", "reasoning", "dual"):
+            with self.subTest(window):
+                kwargs = dict(close_ids=[5], resp_tokens=4, window=window, decode=decode)
+                expected = ns.extract(whole, data, **kwargs)
+                got = ns.Layers(model, "cpu").extract(data, **kwargs)
+                def flat(s):
+                    reasoning = s.pop("reasoning", {})
+                    return {**s, **{"r_" + k: v for k, v in reasoning.items()}}
+                expected, got = flat(expected), flat(got)
+                self.assertEqual(got.keys(), expected.keys())
+                for key, value in expected.items():
+                    if isinstance(value, torch.Tensor):
+                        self.assertTrue(torch.equal(got[key], value), key)
+                    else:
+                        self.assertEqual(got[key], value, key)
+
+    def test_streamed_drift_is_the_drift_of_the_whole_model_and_edits_no_weight(self):
+        import torch
+
+        pairs = [[2, 0, 5], [1, 2, 9], [3, 1, 7], [2, 3, 4]]
+        data = [{"prompt_ids": r["prompt_ids"], "completion_ids": r["completion_ids"]} for r in answers()[-3:]]
+        for kind in self.KINDS:
+            with self.subTest(kind):
+                model, whole = self.models(kind)
+                base = ns.completion_nll(whole, data)
+                expected = []
+                for prefix in (pairs, pairs[:2], pairs[:1]):
+                    undo = ns.rotate(whole, prefix)
+                    expected.append(ns.completion_nll(whole, data) - base)
+                    undo()
+                before = {k: v.clone() for k, v in model.state_dict().items()}
+                kept, report = ns.drift(ns.Layers(model, "cpu"), pairs, data, -100.0)
+                self.assertEqual(kept, [])
+                self.assertEqual(report["base_nll"], base)
+                self.assertEqual([t["drift"] for t in report["trials"]], expected)
+                for name, value in model.state_dict().items():
+                    # Only the tensors outside the layers stay as float32 copies.
+                    self.assertTrue(torch.equal(value.float(), before[name].float()), name)
+                    if ".layers." in name:
+                        self.assertEqual(value.dtype, before[name].dtype, name)
+
+    def test_the_ngram_table_stays_in_its_mapped_shards(self):
+        import torch
+
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary)
+            source = qwen4()
+            source.save_pretrained(path)
+            model = ns.load(path, json.loads((path / "config.json").read_text()))
+            names = [n for n, _ in model.named_parameters() if "ngram" in n]
+            self.assertEqual([n.split("ngram_embedding.")[1] for n in names],
+                             [f"shard_{i}.weight" for i in range(4)])
+            table = model.get_submodule(names[0].rsplit(".shard_", 1)[0])
+            # One weight, or its shards when an earlier load already mapped them.
+            whole = torch.cat([v for n, v in source.named_parameters() if ".ngram_embedding." in n])
+            ids = torch.tensor([[0, len(whole) - 1, len(whole) // 4, len(whole) // 2 + 1]])
+            self.assertTrue(torch.equal(table(ids), whole[ids].float()))
+
+
 def checkpoint(directory, model=None, **job):
     """A saved tiny dense model and a score job on it."""
     model = model or tiny("dense")
@@ -328,6 +488,71 @@ class JobTest(unittest.TestCase):
         message = ns.attempt(self.dir, job)[0]["error"]
         self.assertNotIn(str(self.dir), message)
         self.assertLess(len(message), 200)
+
+    def test_the_memory_estimate_covers_the_measured_peak_of_the_real_case(self):
+        """Qwen4 35B on Frame: 32 rows of each kind with completions of 200 to
+        4,000 tokens took 27 GiB, with about 100 GiB available."""
+        import struct
+
+        shapes = {"model.language_model.embed_tokens.weight": [248320, 2048],
+                  "lm_head.weight": [248320, 2048],
+                  "model.language_model.layers.1.mlp.experts.down_proj": [256, 2048, 512],
+                  "model.language_model.layers.1.mlp.experts.gate_up_proj": [256, 1024, 2048],
+                  # The attention, the shared expert and the PLE projections.
+                  "model.language_model.layers.1.linear_attn.in_proj_qkv.weight": [30000, 2048]}
+        header, end = {}, 0
+        for name, shape in shapes.items():
+            size = 2
+            for d in shape:
+                size *= d
+            header[name] = {"dtype": "BF16", "shape": shape, "data_offsets": [end, end + size]}
+            end += size
+        text = json.dumps(header).encode()
+        with open(self.dir / "model.safetensors", "wb") as file:
+            file.write(struct.pack("<Q", len(text)) + text)
+            file.truncate(8 + len(text) + end)  # sparse: no space on the disk
+        lengths = [200, 400, 700, 1000, 1500, 2000, 3000, 4000] * 4
+        row = lambda n: {"prompt_ids": [0] * 120, "completion_ids": [0] * n}
+        job = {"rows": [row(n) for n in lengths * 2], "drift_rows": [row(n) for n in lengths]}
+        cfg = {"hidden_size": 2048, "hc_count": 4, "num_attention_heads": 16, "vocab_size": 248320}
+        needed = ns.memory_needed(self.dir, cfg, job)
+        self.assertGreater(needed, 27 << 30)
+        self.assertLess(needed, 100 << 30)
+        # The eager attention holds its weights twice over: scores and softmax.
+        long = {"rows": [row(10)], "drift_rows": [row(20000)]}
+        self.assertGreater(ns.memory_needed(self.dir, cfg, long), 2 * 20000 ** 2 * 16 * 4)
+
+    def test_the_printed_report_has_only_the_fields_of_the_contract(self):
+        import contextlib
+        import io
+
+        contract = json.loads((ROOT / "api/openapi.json").read_text())["components"]["schemas"]
+        allowed = contract["NeuronScoreResult"]["properties"]["report"]["properties"]
+        job = self.dir / "job.json"
+        job.write_text(json.dumps(checkpoint(self.dir)))
+        argv, sys.argv = sys.argv, ["neuron_score.py", str(self.dir), str(job), str(self.dir / "scores"), "1"]
+        self.addCleanup(setattr, sys, "argv", argv)
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+            ns.main()
+        reply = json.loads(out.getvalue())
+        report = reply["report"]
+        # The engine keeps the warnings apart, and the contract has them beside it.
+        self.assertEqual(set(report) - set(allowed) - {"warnings"}, set())
+        self.assertEqual(set(report["memory"]) - set(allowed["memory"]["properties"]), set())
+        self.assertEqual((reply["device"], reply["precision"]), ("cpu", "float32"))
+
+    def test_the_report_names_the_device_and_the_precision(self):
+        report, _, tensors = ns.run(self.dir, checkpoint(self.dir))
+        self.assertEqual((report["device"], report["precision"]), ("cpu", "float32"))
+        self.assertEqual(str(tensors["score"].dtype), "torch.float32")
+
+    def test_a_gpu_that_cannot_be_used_is_refused_and_the_cpu_does_not_serve(self):
+        import torch
+
+        available, torch.cuda.is_available = torch.cuda.is_available, lambda: False
+        self.addCleanup(setattr, torch.cuda, "is_available", available)
+        with self.assertRaisesRegex(ns.Refused, "GPU"):
+            ns.run(self.dir, checkpoint(self.dir, device="gpu"))
 
     def test_pairs_are_bounded_by_the_list_limit(self):
         job = checkpoint(self.dir, settings={"k": None, "k_frac": 0.5})

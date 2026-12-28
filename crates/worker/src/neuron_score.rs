@@ -154,6 +154,9 @@ pub struct Options {
     /// Excluded [layer, column] entries from prior rotations and the optional list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub taken: Vec<[u32; 2]>,
+    /// A search asks for the device of its earlier rounds, `cpu` or `gpu: name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
 }
 
 impl Options {
@@ -386,6 +389,10 @@ pub struct Outcome {
     pub pairs: Vec<Pair>,
     pub scores_sha256: String,
     pub runtime: Runtime,
+    /// `cpu` or `gpu: name`.
+    pub device: String,
+    /// The type of the computation: `float32`.
+    pub precision: String,
 }
 
 impl Outcome {
@@ -401,6 +408,20 @@ impl Outcome {
                 && self.settings == options.settings
                 && crate::is_digest(&self.scores_sha256),
             "neuron score result does not match the job"
+        );
+        ensure!(
+            self.precision == "float32",
+            "neuron scores need float32, not {:?}",
+            self.precision
+        );
+        ensure!(
+            options
+                .device
+                .as_deref()
+                .is_none_or(|wanted| crate::device::same(wanted, &self.device)),
+            "{}: neuron scores ran on {}",
+            crate::device::CHANGED,
+            self.device
         );
         self.answers.check()?;
         let accepted = self.pairs.len();
@@ -602,6 +623,7 @@ mod tests {
             answers_sha256: "b".repeat(64),
             settings: settings.clone(),
             taken: vec![[1, 0], [1, 1]],
+            device: None,
         };
         let outcome = |pairs: Vec<Pair>, drift: f64| Outcome {
             queued_secs: 0,
@@ -622,6 +644,8 @@ mod tests {
                 "drift":{"trials":[{"pairs":pairs.len(),"drift":drift}]}}),
             pairs,
             scores_sha256: "c".repeat(64),
+            device: "cpu".into(),
+            precision: "float32".into(),
             runtime: Runtime {
                 runtime_sha256: String::new(),
                 python_sha256: String::new(),

@@ -181,6 +181,7 @@ tools! {
     Qwen4Imatrix => pinned("BREWERY_QWEN4_IMATRIX", "BREWERY_QWEN4_IMATRIX_SHA256"),
     Qwen4ReviewedTokenizer => env("BREWERY_QWEN4_REVIEWED_TOKENIZER"),
     Qwen4DirectionRuntime => env("BREWERY_QWEN4_DIRECTION_RUNTIME"),
+    Qwen4RocmRuntime => env("BREWERY_QWEN4_ROCM_RUNTIME"),
     RuntimeEval => pinned("BREWERY_RUNTIME_EVAL", "BREWERY_RUNTIME_EVAL_SHA256"),
     RuntimeEvalPython => pinned("BREWERY_RUNTIME_EVAL_PYTHON", "BREWERY_RUNTIME_EVAL_PYTHON_SHA256"),
     ScratchChecksRunner => pinned("BREWERY_SCRATCH_CHECKS_RUNNER", "BREWERY_SCRATCH_CHECKS_RUNNER_SHA256"),
@@ -416,7 +417,7 @@ pub struct Overrides {
     pub answer_cache_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer_cache_days: Option<u64>,
-    /// Device for answers and judge. Absent: the baseline, and without one the
+    /// Device for model work. Absent: the baseline, and without one the
     /// GPU when `llama-server` reports a GPU.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer_device: Option<crate::device::Device>,

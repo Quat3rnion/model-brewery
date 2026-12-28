@@ -2931,6 +2931,7 @@ fn judged_cache(t: &Rig, model_sha256: &str) -> Value {
         answers_sha256,
         settings: neuron_score::Settings::resolve(Default::default(), &Default::default()).unwrap(),
         taken: vec![],
+        device: None,
     })
 }
 
@@ -2950,9 +2951,14 @@ fn score_engine(t: &Rig, options: &Value) {
         t.root.join("engine"),
         format!(
             "#!/bin/sh\nset -eu\ncat > {input}\nenv > {env}\ntest -f answers-input.json\n\
-             printf scores > scores.safetensors\nprintf '%s\\n' '{outcome}'\n",
+             printf scores > scores.safetensors\n\
+             ran=cpu; [ \"${{BREWERY_ANSWER_DEVICE:-}}\" != gpu ] || ran='gpu: Test GPU'\n\
+             [ ! -f {root}/ran-on ] || ran=$(cat {root}/ran-on)\n\
+             says=',\"precision\":\"float32\"'; [ ! -f {root}/says ] || says=$(cat {root}/says)\n\
+             printf '%s' '{outcome}' | sed \"s/}}$/,\\\"device\\\":\\\"$ran\\\"$says}}/\"\necho\n",
             input = t.root.join("engine-input").display(),
             env = t.root.join("engine-env").display(),
+            root = t.root.display(),
         ),
     )
     .unwrap();
@@ -3068,6 +3074,127 @@ fn a_remote_editor_scores_an_indexed_revision_with_a_closed_environment() {
         Ok(())
     })
     .unwrap();
+}
+
+/// A local editor's private score job, with a GPU queue and the ROCm runtime.
+struct ScoreRig {
+    t: Rig,
+    options: Value,
+    job: Value,
+}
+
+impl ScoreRig {
+    fn new() -> Self {
+        use brewery_worker::neuron_score;
+        let t = Rig::new();
+        let private = t.root.join("private");
+        fs::create_dir(&private).unwrap();
+        let model = private.join("model.safetensors");
+        fs::write(&model, b"weights").unwrap();
+        let pin = format!("{:x}", Sha256::digest(b"weights"));
+        let assets = t.src.join("assets");
+        fs::create_dir(&assets).unwrap();
+        fs::write(assets.join("config.json"), "{}").unwrap();
+        let options = judged_cache(&t, &pin);
+        score_engine(&t, &options);
+        let queue = t.root.join("gpu-queue");
+        fs::write(
+            &queue,
+            format!(
+                "#!/bin/sh\nset -eu\necho \"$*\" > {}\n\
+                 while [ \"$1\" != -- ]; do shift; done; shift; exec \"$@\"\n",
+                t.root.join("queue-args").display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&queue, fs::Permissions::from_mode(0o700)).unwrap();
+        let job = json!({"kind":neuron_score::JOB,"options":options,"inputs":[
+            {"id":"scratch","host":"b","path":model,"kind":"safetensors"},
+            {"id":"assets","host":"b","path":assets,"kind":"assets"}]});
+        Self { t, options, job }
+    }
+
+    fn start(&self, id: &str, env: Value, options: Value) -> Value {
+        let model = self.job["inputs"][0]["path"].clone();
+        let pin = self.options["model_sha256"].clone();
+        let mut config: Value = serde_json::from_slice(&fs::read(&self.t.b).unwrap()).unwrap();
+        config["engine_env"] = env;
+        config["gpu_admission"] = json!({"queue": self.t.root.join("gpu-queue")});
+        config["scratch_access"] = json!({"job_id":id,"paths":{(model.as_str().unwrap()):pin}});
+        fs::write(&self.t.b, config.to_string()).unwrap();
+        fs::set_permissions(&self.t.b, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut job = self.job.clone();
+        job["options"] = options;
+        self.t.dispatch("start", id, Some(&job))
+    }
+
+    fn env(&self, device: &str, rocm: bool) -> Value {
+        let mut env = json!({"BREWERY_QWEN4_DIRECTION_RUNTIME":self.t.root.join("runtime")});
+        if rocm {
+            env["BREWERY_QWEN4_ROCM_RUNTIME"] = json!(self.t.root.join("rocm"));
+        }
+        if !device.is_empty() {
+            env["BREWERY_ANSWER_DEVICE"] = json!(device);
+        }
+        env
+    }
+}
+
+#[test]
+fn a_score_on_the_gpu_gets_the_rocm_runtime_the_device_and_the_queue() {
+    let rig = ScoreRig::new();
+    rig.start("score", rig.env("gpu", true), rig.options.clone());
+    rig.t.wait("score", "succeeded");
+    let env = fs::read_to_string(rig.t.root.join("engine-env")).unwrap();
+    assert!(env.contains("BREWERY_ANSWER_DEVICE=gpu\n"), "{env}");
+    assert!(env.contains("BREWERY_QWEN4_ROCM_RUNTIME="), "{env}");
+    let args = fs::read_to_string(rig.t.root.join("queue-args")).unwrap();
+    assert!(args.contains("--resource gpu"), "{args}");
+}
+
+#[test]
+fn a_score_takes_the_device_that_is_asked_and_never_another_one() {
+    let rig = ScoreRig::new();
+    // The CPU needs no ROCm runtime and names its device to the engine.
+    rig.start("cpu", rig.env("cpu", true), rig.options.clone());
+    rig.t.wait("cpu", "succeeded");
+    let env = fs::read_to_string(rig.t.root.join("engine-env")).unwrap();
+    assert!(env.contains("BREWERY_ANSWER_DEVICE=cpu\n"), "{env}");
+    fs::remove_file(rig.t.root.join("engine-env")).unwrap();
+    rig.start("no-runtime", rig.env("gpu", false), rig.options.clone());
+    let failed = rig.t.wait("no-runtime", "failed").to_string();
+    assert!(failed.contains("Qwen4 ROCm runtime"), "{failed}");
+    // A search asks for the device of its earlier rounds.
+    let mut pinned = rig.options.clone();
+    pinned["device"] = json!("gpu: Test GPU");
+    rig.start("changed", rig.env("cpu", true), pinned);
+    let failed = rig.t.wait("changed", "failed").to_string();
+    assert!(failed.contains("The device changed"), "{failed}");
+    assert!(!rig.t.root.join("engine-env").exists());
+}
+
+#[test]
+fn a_score_result_must_name_the_chosen_device_and_float32() {
+    let rig = ScoreRig::new();
+    let fails = |id: &str, ran_on: &str, says: &str| {
+        fs::write(rig.t.root.join("ran-on"), ran_on).unwrap();
+        fs::write(rig.t.root.join("says"), says).unwrap();
+        rig.start(id, rig.env("gpu", true), rig.options.clone());
+        let failed = rig.t.wait(id, "failed");
+        assert!(
+            !rig.t
+                .root
+                .join("b/neuron-scores")
+                .join(format!("{id}.json"))
+                .exists(),
+            "{failed}"
+        );
+    };
+    let float32 = ",\"precision\":\"float32\"";
+    // The GPU was chosen, and a standalone score pins no device.
+    fails("cpu", "cpu", float32);
+    fails("no-type", "gpu: Test GPU", "");
+    fails("bf16", "gpu: Test GPU", ",\"precision\":\"bfloat16\"");
 }
 
 #[test]

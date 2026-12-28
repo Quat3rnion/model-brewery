@@ -54,6 +54,23 @@ pub fn label(name: &str) -> String {
     format!("gpu: {name}")
 }
 
+/// Whether two records name one device. llama.cpp and PyTorch name one GPU
+/// differently: "AMD Radeon 8060S Graphics" and "AMD Radeon 8060S".
+pub fn same(a: &str, b: &str) -> bool {
+    let plain = |record: &str| {
+        let name = record
+            .to_ascii_lowercase()
+            .replace("(tm)", " ")
+            .replace("(r)", " ");
+        let mut words: Vec<_> = name.split_whitespace().map(str::to_owned).collect();
+        if words.last().is_some_and(|word| word == "graphics") {
+            words.pop();
+        }
+        words
+    };
+    plain(a) == plain(b)
+}
+
 /// The device that a run must take. A campaign asks for the device of its
 /// records; a setting that names the other one refuses the run.
 pub fn required(setting: Option<Device>, record: Option<&str>) -> Result<Option<Device>> {

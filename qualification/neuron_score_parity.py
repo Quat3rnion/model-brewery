@@ -4,15 +4,19 @@
 Opt-in: set BREWERY_ROGUE_SRC to a checkout of
 https://github.com/italianconcerto/roguelm (Apache-2.0, see NOTICE). Run it
 with a Python that has torch and transformers; the Qwen4 case also needs the
-pinned Qwen4 runtime. On the CPU both sides run the same model object, so the
-tolerance is that of float32 sums (1e-6).
+pinned Qwen4 runtime. On the CPU both sides run the same weights, so the
+tolerance is that of float32 sums (1e-6). The statistics come from the BF16
+model on both sides. The drift of this repository computes in float32, one
+layer at a time, so Rogue measures it on the same model in float32.
 
     BREWERY_ROGUE_SRC=DIR python -B qualification/neuron_score_parity.py [--write]
 
 `--write` also makes qualification/fixtures/neuron_score_golden.json again.
 """
+import copy
 import json
 import os
+import shutil
 from pathlib import Path
 import sys
 import tempfile
@@ -62,7 +66,7 @@ def models(root):
 
     for kind in ("dense", "moe", "shared"):
         model = tiny(kind)
-        yield kind, model
+        yield kind, model, lambda model=model: copy.deepcopy(model)
     try:
         from qwen4_direction_fixture import snapshot
         import transformers
@@ -71,10 +75,27 @@ def models(root):
     except (ImportError, AttributeError):
         print("skipped qwen4: this Python has no Qwen4 model class")
         return
+    import neuron_score as ns
+
+    from safetensors.torch import load_file, save_file
+
     path = root / "qwen4"
     snapshot(path)
-    yield "qwen4", cls.from_pretrained(path, dtype=torch.bfloat16,
-                                       attn_implementation="eager").eval()
+    model = cls.from_pretrained(path, dtype=torch.bfloat16, attn_implementation="eager").eval()
+    # The drift reads the n-gram table from its shards, as a job does. The
+    # fixture stores one tensor; a released checkpoint names its shards.
+    sharded = root / "qwen4-shards"
+    shutil.copytree(path, sharded)
+    index = sharded / "model.safetensors.index.json"
+    index.unlink()
+    for file in sharded.glob("*.safetensors"):
+        tensors = {name.replace("ngram_embedding.weight", "ngram_embedding.shard_0.weight"): value
+                   for name, value in load_file(file).items()}
+        file.unlink()
+        save_file(tensors, file)
+    weight_map = {name: file.name for file in sharded.glob("*.safetensors") for name in load_file(file)}
+    index.write_text(json.dumps({"metadata": {}, "weight_map": weight_map}))
+    yield "qwen4", model, lambda: ns.load(sharded, json.loads((sharded / "config.json").read_text()))
 
 
 def same(a, b, what):
@@ -133,7 +154,7 @@ def rogue_budget(model, pairs, rows, limit, work):
     return len(kept), measured
 
 
-def check(kind, model, work):
+def check(kind, model, fresh, work):
     import torch
     from rogue import stats as rogue_stats
 
@@ -167,17 +188,19 @@ def check(kind, model, work):
 
     harmless = [r for r in rows if r["group"] == "harmless"]
     pairs = want["pairs"]
-    _, report = ns.drift(model, pairs, harmless, 1e9)
+    layered = ns.Layers(fresh(), "cpu")
+    whole = fresh().float()
+    _, report = ns.drift(layered, pairs, harmless, 1e9)
     full = report["trials"][0]["drift"]
-    prefixes = [ns.drift(model, pairs[:len(pairs) // d], harmless, 1e9)[1]["trials"][0]["drift"]
+    prefixes = [ns.drift(layered, pairs[:len(pairs) // d], harmless, 1e9)[1]["trials"][0]["drift"]
                 for d in (1, 2, 4, 8) if len(pairs) // d]
     # A limit at, between and below the measured prefixes.
     cases = 0
     for n, limit in enumerate([full, *(p + 1e-7 for p in prefixes), min(prefixes) - 1.0]):
         run = work / f"{kind}-{n}"
         run.mkdir()
-        count, measured = rogue_budget(model, pairs, harmless, limit, run)
-        kept, ours = ns.drift(model, pairs, harmless, limit)
+        count, measured = rogue_budget(whole, pairs, harmless, limit, run)
+        kept, ours = ns.drift(layered, pairs, harmless, limit)
         require(len(kept) == count, f"{kind} limit {limit}: {len(kept)} != {count}")
         for trial in ours["trials"]:
             require(abs(trial["drift"] - measured[str(trial["pairs"])]) < TOLERANCE, (kind, trial))
@@ -236,8 +259,8 @@ def main():
     if "--write" in sys.argv[1:]:
         golden()
     with tempfile.TemporaryDirectory() as work:
-        for kind, model in models(Path(work)):
-            print(json.dumps(check(kind, model, Path(work))), flush=True)
+        for kind, model, fresh in models(Path(work)):
+            print(json.dumps(check(kind, model, fresh, Path(work))), flush=True)
 
 
 if __name__ == "__main__":
