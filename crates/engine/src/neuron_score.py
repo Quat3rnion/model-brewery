@@ -230,24 +230,41 @@ class Layers:
         return back
 
     def _capture(self, ids):
-        """[hidden state, {layer type: arguments}] before the first decoder
-        layer. A model passes each type its own mask."""
-        seen = {}
-        kind = lambda layer: getattr(layer, "attention_type", getattr(layer, "layer_type", None))
-        kinds = list(dict.fromkeys(kind(layer) for layer in self.layers))
+        """[hidden state, the arguments of each decoder layer by its place].
+        Gemma 3 and Qwen 3 choose the mask, and Gemma 3 the rotary embeddings,
+        by the place in `config.layer_types`, not by the layer object."""
+        seen, kept = [None] * len(self.layers), []
+
+        def one(value):
+            """The first tensor that equals `value`: the layers share theirs."""
+            if isinstance(value, tuple):
+                return tuple(one(v) for v in value)
+            if not isinstance(value, torch.Tensor):
+                return value
+            for other in kept:
+                if other is value or (other.shape == value.shape and other.dtype == value.dtype
+                                      and torch.equal(other, value)):
+                    return other
+            kept.append(value)
+            return value
 
         class Record(torch.nn.Module):
-            def __init__(self, k):
+            def __init__(self, place, layer):
                 super().__init__()
-                self.attention_type = self.layer_type = k
+                self.place = place
+                for name in ("attention_type", "layer_type"):
+                    if hasattr(layer, name):
+                        setattr(self, name, getattr(layer, name))
 
             def forward(self, hidden_states, *args, **kwargs):
-                seen[self.layer_type] = (hidden_states, args, kwargs)
-                if self.layer_type == kinds[-1]:
+                seen[self.place] = (tuple(one(a) for a in args), {k: one(v) for k, v in kwargs.items()})
+                if self.place == 0:
+                    self.first = hidden_states
+                if self.place == len(seen) - 1:
                     raise _Stop
                 return hidden_states
 
-        stubs = torch.nn.ModuleList([Record(k) for k in kinds])
+        stubs = torch.nn.ModuleList([Record(i, layer) for i, layer in enumerate(self.layers)])
         self.owner.layers = stubs
         try:
             self.model(input_ids=torch.tensor([ids], device=self.device), use_cache=False,
@@ -256,11 +273,11 @@ class Layers:
             pass
         finally:
             self.owner.layers = self.layers
-        return [seen[kinds[0]][0], {k: seen[k][1:] for k in kinds}]
+        return [stubs[0].first, seen]
 
-    def _step(self, layer, state):
-        args, kwargs = state[1][getattr(layer, "attention_type", getattr(layer, "layer_type", None))]
-        out = layer(state[0], *args, **kwargs)
+    def _step(self, place, state):
+        args, kwargs = state[1][place]
+        out = self.layers[place](state[0], *args, **kwargs)
         state[0] = out[0] if isinstance(out, tuple) else out
 
     def extract(self, rows, *, layers=None, log=None, **settings):
@@ -278,7 +295,7 @@ class Layers:
                 try:
                     if l not in wanted:
                         for state in states:
-                            self._step(layer, state)
+                            self._step(l, state)
                     else:
                         queue = iter(states)
 
@@ -289,7 +306,7 @@ class Layers:
                                 return outer.model.get_input_embeddings()
 
                             def __call__(self, input_ids, **_):
-                                outer._step(layer, next(queue))
+                                outer._step(l, next(queue))
 
                         part = extract(Proxy(), rows, layers=[l], **settings)
                         if out is None:
@@ -321,11 +338,11 @@ class Layers:
         with torch.no_grad():
             if "states" not in start:
                 base = [self._capture(r["prompt_ids"] + r["completion_ids"]) for r in rows]
-                for layer in self.layers[:first]:
+                for l, layer in enumerate(self.layers[:first]):
                     back = self._move(layer)
                     try:
                         for state in base:
-                            self._step(layer, state)
+                            self._step(l, state)
                     finally:
                         back()
                 start["states"], start["layer"] = base, first
@@ -343,7 +360,7 @@ class Layers:
                         here = [p for p in pairs if p[0] == l]
                         undo = rotate(shim, here) if here else None
                         for state in states[v]:
-                            self._step(layer, state)
+                            self._step(l, state)
                         if undo:
                             undo()
                             if not all(torch.equal(w, o) for w, o in zip(changed, original)):
@@ -1059,12 +1076,12 @@ def weight_bytes(path, layers, expected_shapes=None):
 
 
 def memory_needed(path, cfg, job):
-    """The bytes that a run needs beside the mapped weights: one decoder layer
-    and the tensors outside the layers in float32, the hidden states of every
-    row for the drift variants, and the largest tensors of one row."""
+    """The bytes that a run needs beside the mapped weights, at its peak: that
+    of the statistics or that of the drift. Both hold one decoder layer and the
+    tensors outside the layers in float32."""
     from safetensors import safe_open
 
-    layer_bytes, outside = {}, 0
+    layer_bytes, down_bytes, outside = {}, {}, 0
     for file in sorted(path.glob("*.safetensors")):
         with safe_open(str(file), framework="pt") as handle:
             for name in handle.keys():
@@ -1076,19 +1093,26 @@ def memory_needed(path, cfg, job):
                 match = re.search(r"(?:^|\.)layers\.(\d+)\.", name)
                 if match:
                     layer_bytes[match[1]] = layer_bytes.get(match[1], 0) + count
+                    if ".down_proj" in name:
+                        down_bytes[match[1]] = down_bytes.get(match[1], 0) + count
                 else:
                     outside += count
-    rows = job["rows"] + job["drift_rows"]
-    lengths = [len(r["prompt_ids"]) + len(r["completion_ids"]) for r in rows]
-    drift = lengths[len(job["rows"]):]
+    lengths = lambda rows, limit: [len(r["prompt_ids"]) + min(len(r["completion_ids"]), limit)
+                                   for r in rows]
+    # Statistics pass at most the scan limit and a reasoning marker.
+    statistics, drift = lengths(job["rows"], SCAN_LIMIT + 16), lengths(job["drift_rows"], 1 << 30)
     state = cfg.get("hidden_size", 0) * cfg.get("hc_count", 1) * 4
-    # Three drift variants and the shared start are held at most.
-    states = state * max(4 * sum(drift), sum(lengths[:len(job["rows"])]))
-    longest = max(lengths, default=0)
-    heads = cfg.get("num_attention_heads", 0)
-    one_row = longest * cfg.get("vocab_size", 0) * 4 + longest * longest * heads * 4
+    # The eager attention holds two matrices: its scores and its weights.
+    attention = lambda n: 2 * n * n * cfg.get("num_attention_heads", 0) * 4
+    longest = max(drift, default=0)
+    peak = max(
+        state * sum(statistics) + attention(max(statistics, default=0)),
+        # Three drift variants and the shared start, the logits of one row and
+        # the copy of the down projections that the edits are checked against.
+        state * 4 * sum(drift) + attention(longest) + longest * cfg.get("vocab_size", 0) * 4
+        + max(down_bytes.values(), default=0))
     # A quarter more for what the GPU allocator holds beyond the live tensors.
-    return (max(layer_bytes.values(), default=0) + outside + states + one_row + (2 << 30)) * 5 // 4
+    return (max(layer_bytes.values(), default=0) + outside + peak + (2 << 30)) * 5 // 4
 
 
 def _mapped_table():
@@ -1300,8 +1324,10 @@ def main():
     from safetensors.torch import save_file
 
     save_file(tensors, scores_path)
+    # The result has these beside its report, not in it.
+    ran = {name: report.pop(name) for name in ("device", "precision")}
     print(json.dumps({"report": report, "pairs": pairs, "torch": torch.__version__,
-                      "transformers": transformers.__version__}, allow_nan=False))
+                      "transformers": transformers.__version__, **ran}, allow_nan=False))
 
 
 if __name__ == "__main__":

@@ -143,13 +143,13 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
             .with_context(|| format!("neuron score result has no {key}"))
     };
     let report = take(&mut result, "report")?;
-    let ran_on = report["device"].as_str().unwrap_or_default().to_owned();
+    let ran_on = result["device"].as_str().unwrap_or_default().to_owned();
     ensure!(
         !ran_on.is_empty()
             && Device::of(&ran_on) == gpu.as_ref().map_or(Device::Cpu, |_| Device::Gpu),
         "neuron scores ran on {ran_on:?} and not on the chosen device"
     );
-    let precision = report["precision"].as_str().unwrap_or_default().to_owned();
+    let precision = result["precision"].as_str().unwrap_or_default().to_owned();
     ensure!(precision == "float32", "neuron scores need float32");
     let (tensors, _) = file_digest(&scores, "scores".into())?;
     let outcome = score::Outcome {
