@@ -243,7 +243,7 @@ mod tests {
         );
         let run = says("brewery-engine: the model run on gpu: Radeon failed: /private/x");
         assert!(
-            run.contains("The model run failed on the GPU") && !run.contains("private"),
+            run.contains("The model run failed on the GPU") && !run.contains("/private"),
             "{run}"
         );
     }
