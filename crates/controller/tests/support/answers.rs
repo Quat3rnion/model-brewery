@@ -1034,8 +1034,8 @@ fn the_local_scratch_editor_gets_the_device_the_libraries_and_the_queue() {
     let ready = ready_with(&mut t, |root| {
         let config = root.join("scratch-worker.json");
         let mut worker: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
-        worker["engine_env"] =
-            json!({"BREWERY_ANSWER_DEVICE":"gpu","BREWERY_GPU_LIBRARIES":"/opt/rocm/lib"});
+        worker["engine_env"] = json!({"BREWERY_ANSWER_DEVICE":"gpu","BREWERY_GPU_LIBRARIES":"/opt/rocm/lib",
+                "BREWERY_QWEN4_ROCM_RUNTIME":"/opt/rocm-runtime"});
         worker["exl3_gpu_queue"] = json!("/opt/gpu-queue");
         worker["hf_gguf_build_queue"] = json!("/opt/build-queue");
         // A wrapper of GPU weight edits, on a worker without that permission.
@@ -1052,6 +1052,10 @@ fn the_local_scratch_editor_gets_the_device_the_libraries_and_the_queue() {
     assert_eq!(
         answers["engine_env"]["BREWERY_GPU_LIBRARIES"],
         "/opt/rocm/lib"
+    );
+    assert_eq!(
+        answers["engine_env"]["BREWERY_QWEN4_ROCM_RUNTIME"],
+        "/opt/rocm-runtime"
     );
     assert_eq!(
         answers["gpu_admission"],
@@ -1071,7 +1075,11 @@ fn the_local_scratch_editor_gets_the_device_the_libraries_and_the_queue() {
     ] {
         assert!(convert.get(key).is_none(), "{key}: {convert}");
     }
-    for key in ["BREWERY_ANSWER_DEVICE", "BREWERY_GPU_LIBRARIES"] {
+    for key in [
+        "BREWERY_ANSWER_DEVICE",
+        "BREWERY_GPU_LIBRARIES",
+        "BREWERY_QWEN4_ROCM_RUNTIME",
+    ] {
         assert!(convert["engine_env"].get(key).is_none(), "{key}: {convert}");
     }
 }

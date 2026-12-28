@@ -509,7 +509,7 @@ fn a_ternary_model_is_refused_on_the_gpu() {
         let error = refuse_ternary(&[&plain, &ternary]).unwrap_err().to_string();
         assert!(
             error.starts_with("the GPU cannot run TQ1_0 or TQ2_0 weights")
-                && error.contains("set Device for answers and judge to CPU"),
+                && error.contains("set Device for model work to CPU"),
             "{error}"
         );
     }

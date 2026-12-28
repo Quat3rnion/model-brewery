@@ -29,6 +29,9 @@
     {result.answers.labelled} classes are hand labels ({result.answers.relabelled} differ from the judge).
   </p>
   {#if result.judge_calibration_summary}<p class="small muted">{result.judge_calibration_summary}{refusedMark || deliveredMark ? ' * marks a count that is not calibrated.' : ''}</p>{/if}
+  <p class="small muted">
+    {result.precision ? `Computed in ${result.precision} on ${result.device === 'cpu' ? 'the CPU' : result.device}.` : 'Computed in BF16 by an earlier release.'}
+  </p>
   {#each result.warnings as warning (warning)}<p class="note warn small">{warning}</p>{/each}
   {#if report.drift.trials.length}
     <div class="table-wrap">

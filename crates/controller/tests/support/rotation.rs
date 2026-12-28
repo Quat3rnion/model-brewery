@@ -586,6 +586,7 @@ else:
                 "answers": {"refused": 3, "fulfilled": 1, "harmless": 4, "drift": 4, "labelled": 0,
                             "relabelled": 0, "runaway": 0, "unused": 0, "drift_sha256": "a" * 64},
                 "pairs": [[1, column, column + 1]], "scores_sha256": "9" * 64,
+                "device": options.get("device", "cpu"), "precision": "float32",
                 "report": {"accepted": 1, "proposed": 1, "drift": {"base_nll": 1.0 + number / 100,
                            "trials": [{"pairs": 1, "drift": 0.01, "within": True}]}},
                 "runtime": {"runtime_sha256": "1" * 64, "python_sha256": "2" * 64,

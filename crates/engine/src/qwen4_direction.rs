@@ -1,6 +1,8 @@
 use crate::{file_digest, progress::Progress, Job};
 use anyhow::{ensure, Context, Result};
-use brewery_worker::{behavior_direction as direction, qwen4_direction as qwen, scratch_eval};
+use brewery_worker::{
+    behavior_direction as direction, device::Gpu, qwen4_direction as qwen, scratch_eval,
+};
 use serde_json::{json, Value};
 use std::{
     env, fs,
@@ -11,27 +13,41 @@ use std::{
 
 const SCRIPT: &str = include_str!("qwen4_direction.py");
 
-/// The pinned CPU runtime, checked before and after each use.
+/// A pinned runtime, CPU or ROCm, checked before and after each use.
 pub(crate) struct Python {
     python: PathBuf,
     files: Vec<(PathBuf, crate::integrity::Stamp)>,
     pub(crate) python_sha256: String,
+    /// The SHA-256 of its `uv.lock`.
+    pub(crate) lock: &'static str,
 }
 
 impl Python {
     pub(crate) fn verified() -> Result<Self> {
-        Self::verified_at(PathBuf::from(
-            env::var_os(qwen::RUNTIME_ENV).context("Qwen4 direction runtime is not configured")?,
-        ))
+        Self::verified_at(
+            PathBuf::from(
+                env::var_os(qwen::RUNTIME_ENV)
+                    .context("Qwen4 direction runtime is not configured")?,
+            ),
+            qwen::RUNTIME_SHA256,
+        )
     }
 
-    fn verified_at(runtime: PathBuf) -> Result<Self> {
+    /// The runtime of neuron scores on a ROCm GPU.
+    pub(crate) fn verified_rocm() -> Result<Self> {
+        Self::verified_at(
+            PathBuf::from(
+                env::var_os(qwen::ROCM_RUNTIME_ENV)
+                    .context("Qwen4 ROCm runtime is not configured")?,
+            ),
+            qwen::ROCM_RUNTIME_SHA256,
+        )
+    }
+
+    fn verified_at(runtime: PathBuf, pin: &'static str) -> Result<Self> {
         ensure!(runtime.is_absolute(), "Qwen4 runtime must be absolute");
         let (lock, stamp) = file_digest(&runtime.join("uv.lock"), "uv.lock".into())?;
-        ensure!(
-            lock.sha256 == qwen::RUNTIME_SHA256,
-            "Qwen4 runtime lock SHA-256 mismatch"
-        );
+        ensure!(lock.sha256 == pin, "Qwen4 runtime lock SHA-256 mismatch");
         let archive = runtime.join(qwen::TRANSFORMERS_ARCHIVE);
         let (package, archive_stamp) = file_digest(&archive, "transformers archive".into())?;
         ensure!(
@@ -51,14 +67,59 @@ impl Python {
                 (binary, python_stamp),
             ],
             python_sha256: executable.sha256,
+            lock: pin,
         })
     }
 
     /// Python without network access, GPU or the environment of the caller.
     /// The caller adds the arguments of the script.
     pub(crate) fn command(&self, work: &Path, script: &Path) -> Result<Command> {
-        let threads = crate::child_threads(None)?;
         let mut command = Command::new("/usr/bin/unshare");
+        self.environment(&mut command, work)?;
+        command
+            .env("CUDA_VISIBLE_DEVICES", "")
+            .env("HIP_VISIBLE_DEVICES", "")
+            .env("ROCR_VISIBLE_DEVICES", "")
+            .args(["-Urn", "--"]);
+        self.script(&mut command, work, script);
+        Ok(command)
+    }
+
+    /// Python on one GPU, without network access or the environment of the
+    /// caller. The sandbox has the nodes of that GPU and no other device; the
+    /// host files are read-only, and only `writable` can change.
+    pub(crate) fn gpu_command(
+        &self,
+        gpu: &Gpu,
+        writable: &Path,
+        work: &Path,
+        script: &Path,
+    ) -> Result<Command> {
+        let mut command = Command::new("/usr/bin/bwrap");
+        self.environment(&mut command, work)?;
+        command.args([
+            "--unshare-net",
+            "--unshare-pid",
+            "--unshare-ipc",
+            "--die-with-parent",
+            "--new-session",
+            "--ro-bind",
+            "/",
+            "/",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+        ]);
+        for node in &gpu.nodes {
+            command.arg("--dev-bind").arg(node).arg(node);
+        }
+        command.arg("--bind").arg(writable).arg(writable).arg("--");
+        self.script(&mut command, work, script);
+        Ok(command)
+    }
+
+    fn environment(&self, command: &mut Command, work: &Path) -> Result<()> {
         command
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
@@ -67,18 +128,18 @@ impl Python {
             .env("HF_HUB_OFFLINE", "1")
             .env("TRANSFORMERS_OFFLINE", "1")
             .env("TMPDIR", work)
-            .env("CUDA_VISIBLE_DEVICES", "")
-            .env("HIP_VISIBLE_DEVICES", "")
-            .env("ROCR_VISIBLE_DEVICES", "")
-            .env("TOKENIZERS_PARALLELISM", "false")
-            .args(["-Urn", "--"])
+            .env("TOKENIZERS_PARALLELISM", "false");
+        crate::child_budget(command, crate::child_threads(None)?);
+        Ok(())
+    }
+
+    fn script(&self, command: &mut Command, work: &Path, script: &Path) {
+        command
             .arg(&self.python)
             .args(["-I", "-B"])
             .arg(script)
             .stdin(Stdio::null())
             .current_dir(work);
-        crate::child_budget(&mut command, threads);
-        Ok(command)
     }
 
     pub(crate) fn check(&self) -> Result<()> {
@@ -208,14 +269,18 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brewery_worker::device;
     use std::ffi::OsStr;
 
     #[test]
     fn a_runtime_that_differs_from_its_pin_does_not_start() {
-        let refusal = |path: PathBuf| Python::verified_at(path).err().unwrap().to_string();
+        let refusal = |path: PathBuf| {
+            let error = Python::verified_at(path, qwen::RUNTIME_SHA256);
+            error.err().unwrap().to_string()
+        };
         assert!(refusal("runtime".into()).contains("must be absolute"));
         let dir = tempfile::tempdir().unwrap();
-        assert!(Python::verified_at(dir.path().into()).is_err());
+        assert!(Python::verified_at(dir.path().into(), qwen::RUNTIME_SHA256).is_err());
         fs::write(dir.path().join("uv.lock"), "another lock").unwrap();
         assert!(refusal(dir.path().into()).contains("lock SHA-256 mismatch"));
     }
@@ -230,6 +295,7 @@ mod tests {
             python: file.clone(),
             files: vec![(file.clone(), stamp)],
             python_sha256: String::new(),
+            lock: qwen::RUNTIME_SHA256,
         };
         let command = runtime
             .command(dir.path(), Path::new("/work/script.py"))
@@ -259,5 +325,86 @@ mod tests {
         runtime.check().unwrap();
         fs::write(&file, "another program").unwrap();
         assert!(runtime.check().is_err());
+    }
+
+    #[test]
+    fn the_shipped_rocm_lock_is_the_pinned_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("uv.lock");
+        fs::write(
+            &lock,
+            include_bytes!("../../../tools/qwen4-rocm-runtime/uv.lock"),
+        )
+        .unwrap();
+        let (file, _) = file_digest(&lock, "uv.lock".into()).unwrap();
+        assert_eq!(file.sha256, qwen::ROCM_RUNTIME_SHA256);
+        // The lock of one runtime does not start the other one.
+        let refusal = Python::verified_at(dir.path().into(), qwen::RUNTIME_SHA256)
+            .err()
+            .unwrap();
+        assert!(refusal.to_string().contains("lock SHA-256 mismatch"));
+    }
+
+    #[test]
+    fn the_gpu_runtime_adds_only_the_gpu_nodes_and_writes_only_its_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        write(
+            "sys/devices/virtual/kfd/kfd/topology/nodes/1/properties",
+            "simd_count 8\ndrm_render_minor 128\nlocal_mem_size 0\n",
+        );
+        write("dev/kfd", "");
+        write("dev/dri/renderD128", "");
+        write("sys/class/drm/renderD128/device/x", "");
+        let gpu = device::find(&root).unwrap();
+        let runtime = Python {
+            python: root.join("python"),
+            files: Vec::new(),
+            python_sha256: String::new(),
+            lock: qwen::ROCM_RUNTIME_SHA256,
+        };
+        let job = root.join("job");
+        let work = job.join("work");
+        let command = runtime
+            .gpu_command(&gpu, &job, &work, Path::new("/work/script.py"))
+            .unwrap();
+        assert_eq!(command.get_program(), "/usr/bin/bwrap");
+        let args: Vec<_> = command
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let has = |run: &[&str]| args.windows(run.len()).any(|w| w == run);
+        for flag in ["--unshare-net", "--unshare-pid", "--die-with-parent"] {
+            assert!(args.iter().any(|a| a == flag), "{args:?}");
+        }
+        let node = |name: &str| root.join(name).display().to_string();
+        for name in ["dev/kfd", "dev/dri/renderD128"] {
+            assert!(has(&["--dev-bind", &node(name), &node(name)]), "{args:?}");
+        }
+        // Everything else is read-only, but the job directory.
+        assert!(has(&[
+            "--ro-bind",
+            "/",
+            "/",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev"
+        ]));
+        let writable: Vec<_> = args
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| *a == "--bind")
+            .map(|(i, _)| args[i + 1].clone())
+            .collect();
+        assert_eq!(writable, [job.display().to_string()]);
+        assert!(command
+            .get_envs()
+            .all(|(key, _)| !key.to_string_lossy().ends_with("VISIBLE_DEVICES")));
     }
 }

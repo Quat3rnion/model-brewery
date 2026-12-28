@@ -153,6 +153,31 @@ fn answer_device(w: &Worker, id: &str, job: &Job, work: &Path) -> Result<Device>
     .map(|record| Device::of(&record))
 }
 
+/// The device of one neuron score run. The GPU needs the ROCm runtime;
+/// without a setting and a pin, it serves when that runtime and a GPU are
+/// there. A run that must use the GPU never takes the CPU.
+fn score_device(cfg: &Config, job: &Job) -> Result<Device> {
+    let options = neuron_score::Options::parse(&job.options)?;
+    let wanted = device::required(setting_of(cfg)?, options.device.as_deref())?;
+    let runtime = cfg
+        .engine_env
+        .get(qwen4_direction::ROCM_RUNTIME_ENV)
+        .is_some_and(|p| Path::new(p).is_absolute());
+    match wanted {
+        Some(Device::Cpu) => Ok(Device::Cpu),
+        Some(Device::Gpu) => {
+            ensure!(
+                runtime,
+                "neuron scores on the GPU need the Qwen4 ROCm runtime: set {} for this worker or set Device for model work to CPU",
+                qwen4_direction::ROCM_RUNTIME_ENV
+            );
+            Ok(Device::Gpu)
+        }
+        None if runtime && device::find(Path::new("/")).is_ok() => Ok(Device::Gpu),
+        None => Ok(Device::Cpu),
+    }
+}
+
 /// Add to a settings check the device that answers of these settings would run
 /// on. It is absent for a worker without the answer runtime, and when a
 /// requested GPU cannot be used.
@@ -186,12 +211,12 @@ struct Reservation {
 
 /// The GPU queue, else, on a worker with GPU libraries, the build queue
 /// program or the admission wrapper.
-fn gpu_reservation(w: &Worker, id: &str) -> Option<Reservation> {
-    let libraries = w
-        .cfg
-        .engine_env
-        .get(device::LIBRARIES)
-        .is_some_and(|l| !l.is_empty());
+fn gpu_reservation(w: &Worker, id: &str, on_gpu: bool) -> Option<Reservation> {
+    let libraries = on_gpu
+        || w.cfg
+            .engine_env
+            .get(device::LIBRARIES)
+            .is_some_and(|l| !l.is_empty());
     let scoped = w.cfg.gpu_admission.as_ref();
     let queue = w
         .cfg
@@ -1261,15 +1286,23 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
     let answers = (job.kind == judge::JOB)
         .then(|| answer_device(w, id, job, &work))
         .transpose()?;
+    let scores = (job.kind == neuron_score::JOB)
+        .then(|| score_device(&w.cfg, job))
+        .transpose()?;
     // A cancel during the probe takes no place in the queue.
     ensure!(!w.require(id)?.cancel, "cancel requested");
     // Scoring needs most of a unified memory, so it reserves the GPU too.
     let reservation = match answers {
-        Some(Device::Gpu) => Some(gpu_reservation(w, id).context(
+        Some(Device::Gpu) => Some(gpu_reservation(w, id, false).context(
             "answers on the GPU need exl3_gpu_queue (the GPU queue), hf_gguf_build_queue or admission on this worker",
         )?),
-        None if job.kind == neuron_score::JOB => gpu_reservation(w, id),
-        _ => None,
+        _ => match scores {
+            Some(Device::Gpu) => Some(gpu_reservation(w, id, true).context(
+                "neuron scores on the GPU need exl3_gpu_queue (the GPU queue), hf_gguf_build_queue or admission on this worker",
+            )?),
+            Some(Device::Cpu) => gpu_reservation(w, id, false),
+            None => None,
+        },
     };
     let mut command = if job.kind == qsa::JOB {
         let qsa = w
@@ -1431,7 +1464,10 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
             [trace::EXECUTABLE, trace::LIB_DIR]
         };
         let keys: &[&str] = match job.kind.as_str() {
-            neuron_score::JOB => &[qwen4_direction::RUNTIME_ENV],
+            neuron_score::JOB => &[
+                qwen4_direction::RUNTIME_ENV,
+                qwen4_direction::ROCM_RUNTIME_ENV,
+            ],
             _ if qwen4_direction => &[
                 qwen4_direction::RUNTIME_ENV,
                 scratch_eval::registered::CACHE,
@@ -1638,7 +1674,7 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
             }
         }
     }
-    if let Some(device) = answers {
+    if let Some(device) = answers.or(scores) {
         command.env(device::SETTING, device.name());
     }
     if matches!(job.kind.as_str(), judge::JOB | neuron_score::JOB) {

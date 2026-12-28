@@ -53,6 +53,10 @@ if sys.argv[2] == "start":
                               "torch": "t", "transformers": "f"}}
         if "queued_secs" in step:
             result["queued_secs"] = step["queued_secs"]
+        # As the worker: the asked kind of device, and float32.
+        result["device"] = step.get("device", o.get("device", "cpu"))
+        if step.get("precision", "float32"):
+            result["precision"] = step.get("precision", "float32")
     else:
         options, asked = o["set"], o["set"]["rows_per_side"]
         judged = plan["judged"][min(number, len(plan["judged"]) - 1)]
@@ -1152,4 +1156,61 @@ fn a_baseline_that_cannot_beat_the_noise_ends_before_any_scoring() {
         "{done}"
     );
     assert!(s.sent("scratch_neuron_score").is_empty());
+}
+
+#[test]
+fn the_scores_of_a_search_keep_one_device_and_one_precision() {
+    // Every score asks for the device of the answers.
+    let (judged, scores) = good();
+    let s = Search::new(on_gpu(judged, 0), scores);
+    let done = s.run(json!({}));
+    assert_eq!(done["reason"], "round limit", "{done}");
+    for score in s.sent("scratch_neuron_score") {
+        assert_eq!(score["options"]["device"], "gpu: Test GPU", "{score}");
+    }
+    assert_eq!(done["drift"]["precision"], "float32");
+    assert_eq!(done["drift"]["device"], "gpu: Test GPU");
+
+    // An older worker computed in BF16 and names no precision.
+    let (judged, mut scores) = good();
+    scores[0]["precision"] = json!("");
+    let s = Search::new(judged, scores);
+    let done = s.run(json!({}));
+    assert!(done["reason"].as_str().unwrap().contains("BF16"), "{done}");
+    assert_eq!(done["rounds"].as_array().unwrap().len(), 1, "{done}");
+
+    // Another GPU measures another reference.
+    let (judged, mut scores) = good();
+    scores[0]["device"] = json!("gpu: Test GPU");
+    scores[1]["device"] = json!("gpu: Another GPU");
+    let s = Search::new(on_gpu(judged, 0), scores);
+    let done = s.run(json!({}));
+    let reason = done["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("drift") && reason.contains("gpu: Another GPU"),
+        "{done}"
+    );
+    assert_eq!(done["rounds"].as_array().unwrap().len(), 2, "{done}");
+}
+
+/// A search that an earlier release scored in BF16 has a reference of it.
+#[test]
+fn a_bf16_drift_reference_does_not_continue() {
+    let (judged, scores) = good();
+    let mut s = Search::new(judged, scores);
+    let id = s.start(json!({}))["id"].as_str().unwrap().to_owned();
+    s.until(&id, "awaiting_review");
+    let changed = s
+        .database()
+        .execute(
+            "UPDATE rotation_searches SET body = json_remove(body, '$.drift.precision', '$.drift.device')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    s.restart();
+    s.act(&id, "continue");
+    let done = s.until(&id, "finished");
+    assert!(done["reason"].as_str().unwrap().contains("BF16"), "{done}");
+    assert_eq!(done["rounds"].as_array().unwrap().len(), 2, "{done}");
 }

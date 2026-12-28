@@ -58,6 +58,7 @@ test('a score result shows layers and drift and leads to the apply form', async 
   controller.seed({ jobs: [scored] });
   await open(page, controller);
   await expect(panel(page)).toContainText('40 of 80 proposed pairs');
+  await expect(page.getByText('Computed in BF16 by an earlier release.')).toBeVisible();
   await expect(panel(page)).toContainText('The judge is not calibrated for refused or not refused.');
   await expect(panel(page)).toContainText('Not calibrated: refused or not, H, S, D, V, M.');
   await expect(panel(page)).toContainText('4 refused *, 3 delivered * and 8 harmless');
@@ -71,4 +72,10 @@ test('a score result shows layers and drift and leads to the apply form', async 
   await expect(picker).toBeFocused();
   await expect(picker).toHaveValue(list.id);
   expect(controller.requests('POST')).toEqual([]);
+});
+
+test('a score result names the device and the type that computed it', async ({ page, controller }) => {
+  controller.seed({ jobs: [{ ...scored, result: { ...result, device: 'gpu: AMD Radeon 8060S', precision: 'float32' } }] });
+  await open(page, controller);
+  await expect(panel(page)).toContainText('Computed in float32 on gpu: AMD Radeon 8060S.');
 });

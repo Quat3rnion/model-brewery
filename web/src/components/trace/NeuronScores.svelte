@@ -75,7 +75,7 @@
     <summary><span class="small t">Score neurons</span></summary>
     <div class="stack body">
       <p class="small muted">
-        Finds the MLP columns that write when the answers of this run refuse, and proposes pairs to rotate. It changes no model. It runs the model on the CPU.
+        Finds the MLP columns that write when the answers of this run refuse, and proposes pairs to rotate. It changes no model. It runs the model on the device of the worker setting Device for model work, in float32.
       </p>
       <div class="field">
         <label for="{uid}-preset">Preset</label>

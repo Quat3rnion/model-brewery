@@ -12,6 +12,10 @@ pub const RUNTIME_ENV: &str = "BREWERY_QWEN4_DIRECTION_RUNTIME";
 pub const STAGING_ROOT_ENV: &str = "BREWERY_QWEN4_DIRECTION_STAGING";
 pub const STAGE_ENV: &str = "BREWERY_QWEN4_DIRECTION_STAGE";
 pub const RUNTIME_SHA256: &str = "824aa16281063599ce1372b49c6467a5491f734f0a0e4421320fe2b32f070874";
+/// The GPU runtime of neuron scores: tools/qwen4-rocm-runtime.
+pub const ROCM_RUNTIME_ENV: &str = "BREWERY_QWEN4_ROCM_RUNTIME";
+pub const ROCM_RUNTIME_SHA256: &str =
+    "0b3f5139fe7ed7c971016d239bcae783d64c49739cd03a15401c72bdb2ffedde";
 pub const TRANSFORMERS_REVISION: &str = "c7dbc44b01662fbf53f9e39bd0ab1902f3e4a20c";
 pub const TRANSFORMERS_ARCHIVE: &str =
     "transformers-c7dbc44b01662fbf53f9e39bd0ab1902f3e4a20c.tar.gz";

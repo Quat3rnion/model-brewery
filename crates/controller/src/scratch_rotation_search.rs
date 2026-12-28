@@ -330,6 +330,12 @@ struct Drift {
     rows_sha256: Option<String>,
     /// Drift of the last accepted revision against the start revision.
     used: f64,
+    /// Where `start_nll` was measured. Only losses of one device and one
+    /// precision can be compared. Absent with a reference: BF16.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    precision: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -1554,7 +1560,8 @@ async fn begin(app: &Arc<App>, campaign: &mut Campaign) -> Result<()> {
 enum Call {
     Convert(String, jobs::Convert),
     Conversion(NewConversion),
-    Score(String, neuron_scores::Submit),
+    /// With the device that the scores must take.
+    Score(String, neuron_scores::Submit, Option<String>),
     Rotate(String, rotate::Request),
     Judge(String, answers::Submit, answers::Campaigned),
 }
@@ -1614,7 +1621,7 @@ fn call(app: &App, campaign: &Campaign) -> Result<Call> {
             if campaign.editor.is_none() {
                 score["assets_id"] = json!(request.assets_id);
             }
-            Call::Score(best.revision_id, typed(score)?)
+            Call::Score(best.revision_id, typed(score)?, campaign.required_device())
         }
         Phase::Rotate => {
             let best = accepted()?;
@@ -1690,7 +1697,7 @@ impl Call {
         match self {
             Call::Convert(id, request) => Submission::new("scratch-gguf", key, &(id, request)),
             Call::Conversion(request) => Submission::new("conversions", key, request),
-            Call::Score(id, request) => Submission::new("score-neurons", key, &(id, request)),
+            Call::Score(id, request, _) => Submission::new("score-neurons", key, &(id, request)),
             Call::Rotate(id, request) if indexed => {
                 Submission::new("scratch-indexed-rotation", key, &(id, request))
             }
@@ -1721,7 +1728,7 @@ impl Call {
                 .is_some_and(|c| {
                     c.input_ids == request.input_ids && c.indexed_editor == campaign.editor
                 }),
-            Call::Score(id, _) => {
+            Call::Score(id, ..) => {
                 let run = campaign.best().map(|b| b.run_id.as_str());
                 job(score::JOB, id)?.is_some_and(|job| {
                     job.options.get("answer_run_id").and_then(Value::as_str) == run
@@ -1773,8 +1780,8 @@ async fn submit(app: &Arc<App>, campaign: &mut Campaign) -> Result<Option<String
         Call::Conversion(convert) => {
             body(add_conversion(state, headers, Ok(Json(convert))).await).await?
         }
-        Call::Score(id, score) => {
-            body(neuron_scores::submit(state, path(id), headers, Ok(Json(score))).await).await?
+        Call::Score(id, score, device) => {
+            body(neuron_scores::launch(app.clone(), id, headers, score, device).await).await?
         }
         Call::Rotate(id, request) => {
             body(rotate::model(state, path(id), headers, Ok(Json(request))).await).await?
@@ -1878,6 +1885,31 @@ fn after_score(campaign: &mut Campaign, result: &Value) -> Result<()> {
         );
         return Ok(());
     }
+    let Some(precision) = result["precision"].as_str() else {
+        campaign.end_rounds(
+            "the worker scored in BF16; update the worker or remote editor, then start a new search",
+        );
+        return Ok(());
+    };
+    let device = result["device"].as_str().unwrap_or(device::CPU);
+    if campaign.drift.start_nll.is_some() {
+        let reference = campaign
+            .drift
+            .precision
+            .as_deref()
+            .zip(campaign.drift.device.as_deref());
+        if reference != Some((precision, device)) {
+            let reference = reference.map_or("BF16 by an earlier release".to_owned(), |(p, d)| {
+                format!("{p} on {d}")
+            });
+            campaign.end_rounds(format!(
+                "the drift reference was measured in {reference} and this score in {precision} on {device}, so the drift cannot be added up; start a new search"
+            ));
+            return Ok(());
+        }
+    }
+    campaign.drift.device = Some(device.to_owned());
+    campaign.drift.precision = Some(precision.to_owned());
     let start = *campaign.drift.start_nll.get_or_insert(nll);
     let trial = drift["trials"]
         .as_array()
