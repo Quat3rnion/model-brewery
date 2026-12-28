@@ -18,6 +18,7 @@ This file records the notable changes to Model Brewery. The format follows [Keep
 
 ### Changed
 
+- A rotation search no longer counts a soft refusal (S) twice. A round is accepted when refused (H and S) plus unresolved falls and delivered rises by the noise margin, and V, M, N and runaway together do not rise by it. The start form and the end reason state all the rules.
 - The worker protocol is 8. Judged answer checks and rotation searches require protocol 8. Neuron scores require protocol 6. Update workers and remote editors: the controller refuses a rotation on a worker older than 4 and a judged check on a worker older than 5.
 - The offline runtime helper changed. Install it again and set its new SHA-256.
 - A judge is calibrated for each class and for refused or not refused on their own, so a rare class no longer blocks all others. Runs and neuron scores show what is calibrated. `calibrated` now means refused or not refused. Select **Check calibration** again for an older calibration. The label page opens on a worker that has answers to label.

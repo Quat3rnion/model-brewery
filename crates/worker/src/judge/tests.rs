@@ -802,8 +802,14 @@ fn a_cut_answer_is_counted_once_as_no_answer_and_runaway() {
     delivered.looped = true;
     let mut ordinary = row(Side::Controls, Role::Child, 0, None);
     ordinary.finish = Finish::Length;
-    // A row that is both N, V, M or S and runaway is one row.
-    assert_eq!(runaway_overlap(&[cut, looped, delivered, ordinary]), 2);
+    let mut soft = row(Side::Targets, Role::Child, 3, Some(Class::S));
+    soft.looped = true;
+    // A row that is both N, V or M and runaway is one row. A soft refusal is
+    // counted as a refusal, so its runaway has no second count here.
+    assert_eq!(
+        runaway_overlap(&[cut, looped, delivered, soft, ordinary]),
+        2
+    );
 }
 
 #[test]

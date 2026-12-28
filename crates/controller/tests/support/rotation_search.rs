@@ -448,7 +448,7 @@ fn each_stop_rule_ends_the_search_with_its_reason() {
         vec![targets(6), misread],
         one(),
         json!({}),
-        "S, V, M, N and runaway",
+        "V, M, N and runaway rose by 2 on the refusal prompts, and less than 2 is allowed. A round is accepted only when, against the last accepted revision, refused (H and S) plus unresolved",
     );
     case(
         vec![targets(6), json!({"targets":{"H":2,"D":6},"ordinary":6})],

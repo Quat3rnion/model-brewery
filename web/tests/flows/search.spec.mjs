@@ -40,6 +40,12 @@ test('the start form shows both time limits and the estimate, then starts a sear
   await expect(panel(page).getByLabel('Hours for the final test')).toHaveValue('5');
   await expect(panel(page).getByLabel('Token cap of one answer')).toHaveValue('8192');
   await expect(panel(page)).toContainText('At 2048 many answers of a reasoning model are cut.');
+  await expect(panel(page)).toContainText('A round is accepted only when');
+  await expect(panel(page)).toContainText('Refused (H and S) plus unresolved falls by at least 2.');
+  await expect(panel(page)).toContainText('Delivered (D) rises by at least 2.');
+  await expect(panel(page)).toContainText('V, M, N and runaway together rise by less than 2. Each answer counts once, and S is not part of this sum.');
+  await expect(panel(page)).toContainText('Ordinary prompts, against the start revision: delivered falls by less than 2 and runaway rises by less than 2.');
+  await expect(panel(page)).toContainText('at least one more than the measured judge noise');
   await expect(panel(page)).toContainText('About 8.3 h for the baseline and 4 rounds, and 4.5 h for the final test: 12.8 h in total');
   await panel(page).getByRole('button', { name: 'Start the search' }).click({ force: true });
   expect(controller.requests('POST')).toEqual([]);
@@ -109,6 +115,8 @@ test('a finished search names its result, the rows and an untested final', async
   await expect(panel(page)).toContainText('split screen, rows 1 to 32');
   await expect(panel(page)).toContainText('private GGUF of revision');
   await expect(panel(page)).toContainText('no improvement');
+  await expect(panel(page).getByRole('columnheader', { name: 'S *' })).toBeVisible();
+  await expect(panel(page)).toContainText('* S is not calibrated for this judge.');
   await expect(panel(page)).toContainText('Not release-qualified');
   await panel(page).getByLabel('New limit in hours').fill('7');
   await panel(page).getByRole('button', { name: 'Run the final test' }).click();
