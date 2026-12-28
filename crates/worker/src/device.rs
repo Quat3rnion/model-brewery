@@ -429,7 +429,7 @@ mod tests {
     #[test]
     fn gpu_libraries_are_deep_existing_paths() {
         assert!(libraries("").unwrap().is_empty());
-        assert_eq!(libraries("/usr/lib:/usr/bin/env").unwrap().len(), 2);
+        assert_eq!(libraries("/usr/lib:/etc/passwd").unwrap().len(), 2);
         for bad in ["/", "/usr", "usr/lib", "/usr/lib/..", "/usr/none-here", ":"] {
             assert!(libraries(bad).is_err(), "{bad}");
         }
