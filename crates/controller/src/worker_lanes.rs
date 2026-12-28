@@ -431,19 +431,36 @@ fn job_overrides(
         .unwrap_or((row.revision, Overrides::default())))
 }
 
+/// What the saved editor settings say about the answer device of a host: a
+/// chosen device, or with GPU libraries the GPU. The offline probe runs with
+/// the installed configuration and does not see them.
+pub(crate) fn editor_answers_on_gpu(app: &App, host: &str) -> Result<Option<bool>, Error> {
+    let overrides = editor_overrides(app, host)?;
+    Ok(match overrides.answer_device {
+        Some(device) => Some(device == brewery_worker::device::Device::Gpu),
+        None => overrides
+            .gpu_libraries
+            .is_some_and(|libraries| !libraries.is_empty())
+            .then_some(true),
+    })
+}
+
 /// The disk reserve that the saved settings give the editor jobs of a host.
 pub(crate) fn editor_disk_reserve(app: &App, host: &str) -> Result<Option<u64>, Error> {
+    Ok(editor_overrides(app, host)?.disk_reserve_bytes)
+}
+
+/// The settings that the editor jobs of a host get now.
+fn editor_overrides(app: &App, host: &str) -> Result<Overrides, Error> {
     let Some(admin) = &app.admin else {
-        return Ok(None);
+        return Ok(Overrides::default());
     };
     let db = admin.db.lock().map_err(|_| "admin storage unavailable")?;
     let row = Policy::load(&db, host)?
         .lanes
         .remove(lane_key(Lane::Editor))
         .unwrap_or_default();
-    Ok(job_overrides(&db, host, Lane::Editor, &row)?
-        .1
-        .disk_reserve_bytes)
+    Ok(job_overrides(&db, host, Lane::Editor, &row)?.1)
 }
 
 /// Whether a saved directory list holds this path. The list is the full list

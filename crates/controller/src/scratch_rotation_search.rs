@@ -708,13 +708,18 @@ async fn start(
     if request.rows_per_side == 0 {
         // A GPU is fast enough for twice the rows.
         let host = visible(&*lock(&app)?, &id)?.provenance.worker;
-        let gpu = app
-            .effective_hosts()
-            .map_err(ApiError::storage)?
-            .iter()
-            .find(|h| h.id == host)
-            .and_then(|h| h.answer_device.as_deref())
-            .is_some_and(|d| device::Device::of(d) == device::Device::Gpu);
+        let saved = crate::admin::worker_lanes::editor_answers_on_gpu(&app, &host)
+            .map_err(ApiError::storage)?;
+        let gpu = match saved {
+            Some(gpu) => gpu,
+            None => app
+                .effective_hosts()
+                .map_err(ApiError::storage)?
+                .iter()
+                .find(|h| h.id == host)
+                .and_then(|h| h.answer_device.as_deref())
+                .is_some_and(|d| device::Device::of(d) == device::Device::Gpu),
+        };
         request.rows_per_side = if gpu { 32 } else { 16 };
     }
     let (row, editor, set, contrast) = {

@@ -1034,3 +1034,44 @@ fn a_lost_stage_is_not_resumed_from_a_source_that_changed() {
     );
     assert_eq!(jobs_of(&app, "verify"), 1, "no stage was inserted");
 }
+
+#[test]
+fn the_saved_device_of_the_editor_chooses_the_default_rows() {
+    let (app, start, sha) = campaign_rig();
+    // The offline probe does not see what the web app saved.
+    let save = |overrides: Value| {
+        let db = rusqlite::Connection::open(app.path("state/admin.db")).unwrap();
+        db.execute(
+            "UPDATE infra_host_policy SET body = json_set(body, '$.lanes', json(?1))
+             WHERE worker = 'beta'",
+            [json!({"editor":{"revision":1,"overrides":overrides}}).to_string()],
+        )
+        .unwrap();
+    };
+    let started = |overrides: Value, status: u16| {
+        save(overrides);
+        let body = json!({"sha256":sha,"set":"contrast","final_rows_per_side":4,"rounds":1});
+        app.json(
+            "POST",
+            &format!("/api/scratch/{start}/search_rotations"),
+            Some(body),
+            status,
+        )
+    };
+    // The set has 16 fit rows: the 32 default rows of a GPU do not fit.
+    for overrides in [
+        json!({"answer_device":"gpu"}),
+        json!({"gpu_libraries":["/opt/rocm/lib"]}),
+    ] {
+        let reply = started(overrides, 400);
+        assert!(
+            reply["error"].as_str().unwrap().contains("fit rows"),
+            "{reply}"
+        );
+    }
+    let reply = started(
+        json!({"answer_device":"cpu","gpu_libraries":["/opt/rocm/lib"]}),
+        202,
+    );
+    assert_eq!(reply["request"]["rows_per_side"], 16);
+}
