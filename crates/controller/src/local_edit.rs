@@ -45,6 +45,8 @@ pub struct Lane {
     scratch_env: BTreeMap<String, Value>,
     scratch_gpu_admission: Option<PathBuf>,
     scratch_gpu_env: BTreeMap<String, Value>,
+    /// The admission programs of the original worker, for private jobs.
+    gpu_queues: BTreeMap<String, Value>,
 }
 
 #[derive(Deserialize)]
@@ -287,6 +289,8 @@ impl Lanes {
                 brewery_worker::runtime_eval::LLAMA_PIN,
                 brewery_worker::runtime_eval::OFFLINE_SYSTEM_LIBRARIES,
                 brewery_worker::runtime_eval::OFFLINE_PYTHON_STDLIB,
+                brewery_worker::device::SETTING,
+                brewery_worker::device::LIBRARIES,
                 brewery_worker::judge::JUDGE,
                 brewery_worker::judge::JUDGE_PIN,
                 brewery_worker::heretic::RUNTIME,
@@ -318,6 +322,12 @@ impl Lanes {
                     .filter(|path| {
                         path.is_absolute() && original["engine_env"][locate_edit::GPU_GATE] == "1"
                     });
+            // The worker owns GPU admission: its queues serve private jobs too.
+            let gpu_queues = ["exl3_gpu_queue", "hf_gguf_build_queue", "admission"]
+                .into_iter()
+                .filter(|key| original[*key].is_string())
+                .map(|key| (key.into(), original[key].clone()))
+                .collect();
             let scratch_gpu_env = [Backend::Cuda, Backend::Rocm]
                 .into_iter()
                 .flat_map(Backend::env_keys)
@@ -363,6 +373,7 @@ impl Lanes {
                     scratch_env,
                     scratch_gpu_admission,
                     scratch_gpu_env,
+                    gpu_queues,
                 },
             );
         }
@@ -594,6 +605,11 @@ impl Lane {
                     .ok_or("Missing scratch GPU admission")?
             );
         }
+        for (key, value) in &self.gpu_queues {
+            if worker_config[key].is_null() {
+                worker_config[key] = value.clone();
+            }
+        }
         worker_config["scratch_access"] = json!({"job_id":id,"paths":pins});
         let mut file = fs::OpenOptions::new()
             .write(true)
@@ -763,6 +779,7 @@ mod job_file_tests {
             scratch_env: BTreeMap::new(),
             scratch_gpu_admission: None,
             scratch_gpu_env: BTreeMap::new(),
+            gpu_queues: BTreeMap::new(),
         };
         let jobs = [
             ("running", "weight_propose", State::Running, true),

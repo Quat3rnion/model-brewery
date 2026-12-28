@@ -45,6 +45,9 @@ pub(crate) struct Run {
     /// `cpu` or `gpu: name`. A run of an earlier release has none: the CPU.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) device: Option<String>,
+    /// Seconds that the run waited for the GPU queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) queued_secs: Option<u64>,
     /// GPU runs of the start revision against itself: see [`judge::Noise`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) noise: Option<judge::Noise>,
@@ -492,6 +495,7 @@ pub(super) fn launch(
         slots: request.slots,
         device: None,
         noise: None,
+        queued_secs: None,
         judge: request.judge,
         judge_slots: request.judge_slots,
         state: RunState::Generating,
@@ -594,6 +598,7 @@ pub(super) fn finish(
     run.slots = Some(outcome.slots);
     run.device = Some(outcome.device.clone());
     run.noise = outcome.noise;
+    run.queued_secs = (outcome.queued_secs > 0).then_some(outcome.queued_secs);
     run.judge_slots = outcome.judge_slots;
     run.judged_answers = Some(outcome.judge_rows);
     run.stock_reused = run.campaign.as_ref().map(|_| outcome.stock_reused);

@@ -70,6 +70,11 @@ fn settings_are_saved_verified_and_kept_over_a_failed_check_and_a_restart() {
     assert_eq!(before["status"], "checking", "the first request checks it");
     assert_eq!(before["revision"], 0);
     assert_eq!(field(&before, "root")["editable"], false);
+    // Visible, with the reason why the web app cannot change them.
+    let system = field(&before, "offline_system_libraries");
+    assert_eq!(system["editable"], false);
+    assert!(system["reason"].as_str().unwrap().contains("installation"));
+    field(&before, "gpu_libraries");
     assert_eq!(field(&before, "directories")["editable"], false);
     for name in ["tools.weight_edit", "tools.admission", "tools.gguf_split"] {
         let tool = field(&before, name);

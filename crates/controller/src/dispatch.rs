@@ -38,7 +38,7 @@ const MIN_PROTOCOL: u32 = 2;
 /// The first worker protocol with judged answer checks and their settings.
 const ANSWERS_PROTOCOL: u32 = 5;
 /// Answer checks name their device from this protocol.
-const DEVICE_PROTOCOL: u32 = 8;
+pub(crate) const DEVICE_PROTOCOL: u32 = 8;
 const SCORE_PROTOCOL: u32 = 6;
 /// The error of a job that a restart left unstarted. Nothing runs for it.
 pub(crate) const NEVER_RAN: &str =

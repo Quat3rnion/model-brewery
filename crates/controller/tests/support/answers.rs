@@ -116,6 +116,7 @@ if [ "$1" = protocol ]; then printf '{{"protocol":%s}}\n' "$(cat {root}/protocol
         "body=$(cat)\n",
         &format!(
             r#"body=$(cat)
+    cp "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["hosts"]["existing"]["config"])' "$BREWERY_DISPATCH_CONFIG")" {root}/job-config.json
     if echo "$body" | grep -Eq '"kind":"scratch_(answer_check|neuron_score)"'; then
         dir=${{BREWERY_DISPATCH_CONFIG%/*}}/worker/jobs/$3/work
         mkdir -p "$dir"
@@ -150,6 +151,7 @@ if [ "$1" = protocol ]; then printf '{{"protocol":%s}}\n' "$(cat {root}/protocol
         release_qualified: false,
         stock_reused: false,
         runaway_overlap: 0,
+        queued_secs: 0,
         device: "cpu".into(),
         noise: None,
     };
@@ -188,6 +190,11 @@ struct Ready {
 
 /// A converted byte-identical copy and a registered set.
 fn ready(t: &mut Test) -> Ready {
+    ready_with(t, |_| {})
+}
+
+/// [`ready`], with a change to the files before the controller starts.
+fn ready_with(t: &mut Test, change: impl FnOnce(&std::path::Path)) -> Ready {
     let source = fixture(t, &[1., 2., 3., 4., 5., 6.]);
     let header = br#"{"model.layers.1.mlp.down_proj.weight":{"dtype":"BF16","shape":[1,8],"data_offsets":[0,16]}}"#;
     let mut data = (header.len() as u64).to_le_bytes().to_vec();
@@ -204,6 +211,7 @@ fn ready(t: &mut Test) -> Ready {
     )
     .unwrap();
     fs::set_permissions(credentials, fs::Permissions::from_mode(0o600)).unwrap();
+    change(t.root.path());
     t.launch();
     enable_editor(t);
     let model = |kind, path: &std::path::Path| {
@@ -1013,4 +1021,26 @@ fn score_excludes_both_ancestor_lists() {
         missing.to_string().contains("ancestor is missing"),
         "{missing}"
     );
+}
+
+#[test]
+fn the_local_scratch_editor_gets_the_device_the_libraries_and_the_queue() {
+    let mut t = Test::new();
+    let ready = ready_with(&mut t, |root| {
+        let config = root.join("scratch-worker.json");
+        let mut worker: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        worker["engine_env"] =
+            json!({"BREWERY_ANSWER_DEVICE":"gpu","BREWERY_GPU_LIBRARIES":"/opt/rocm/lib"});
+        worker["exl3_gpu_queue"] = json!("/opt/gpu-queue");
+        fs::write(config, worker.to_string()).unwrap();
+    });
+    settle(&t, &start(&t, &ready, "local"));
+    let config: Value =
+        serde_json::from_slice(&fs::read(t.root.path().join("job-config.json")).unwrap()).unwrap();
+    assert_eq!(config["engine_env"]["BREWERY_ANSWER_DEVICE"], "gpu");
+    assert_eq!(
+        config["engine_env"]["BREWERY_GPU_LIBRARIES"],
+        "/opt/rocm/lib"
+    );
+    assert_eq!(config["exl3_gpu_queue"], "/opt/gpu-queue");
 }

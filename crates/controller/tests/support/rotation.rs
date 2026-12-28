@@ -448,6 +448,7 @@ fn an_indexed_revision_is_judged_on_its_private_gguf_against_its_parent() {
         release_qualified: false,
         stock_reused: false,
         runaway_overlap: 0,
+        queued_secs: 0,
         device: "cpu".into(),
         noise: None,
     };

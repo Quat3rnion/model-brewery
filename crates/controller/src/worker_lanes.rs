@@ -1469,6 +1469,10 @@ const INSTALLATION: &[(&str, &str)] = &[
     ("host_key", "pinned SSH host key"),
     ("forced_command", "limits of the SSH forced command"),
     ("runtime_pins", "mandated runtime pins of the installation"),
+    (
+        "offline_system_libraries",
+        "exact loader and library files that the installation pins in its worker configuration",
+    ),
     ("trust_roots", "trust roots of the installation"),
 ];
 
@@ -1511,6 +1515,7 @@ fn fields(app: &App, target: &Target, effective: Option<&Value>) -> Vec<Value> {
     }
     if !download {
         add("answer_device", "resources", unsupported("answer_device"));
+        add("gpu_libraries", "resources", unsupported("gpu_libraries"));
     }
     let mut numbers = Vec::new();
     for (name, group, unit, min, max) in [
