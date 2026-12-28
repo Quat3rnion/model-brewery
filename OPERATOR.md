@@ -4341,7 +4341,8 @@ release computed in BF16: its lists are not comparable with new ones.
 The two devices do not pick the same columns. In one run on the real 35B model
 (32 refused, 32 harmless and 32 drift rows of synthetic tokens), 3,307 of 3,434
 selected columns were equal (96.3 %), and the drift of one list differed by
-0.0007. Each device gives the same result again. The cause is a near-tie in the
+0.0007. In repeat runs on a few rows, each device gave the same result again.
+The cause is a near-tie in the
 expert router: the last float32 bits of the two devices choose another expert,
 and the difference then spreads to the later tokens of that row. The partner
 of a column is a seeded shuffle of the candidates of its group, as in Rogue, so
