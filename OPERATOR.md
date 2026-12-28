@@ -4245,7 +4245,7 @@ it to a private child, and check refusal behavior and general quality.
 
 #### Requirements
 
-- Worker protocol 6 or later, also on a remote editor.
+- Worker protocol 9 or later, also on a remote editor.
 - A succeeded answer run of the same revision, hash and set. To score the
   stock model, judge a byte-identical copy.
 - At least 2 refused and 2 harmless answers, and 1 harmless answer of the
@@ -4359,8 +4359,9 @@ Only one decoder layer is in float32 at a time, on either device. The kept
 hidden states of all rows stay in memory, and the weights stay mapped from the
 files. The n-gram table of Qwen4 (38 GiB) is read from its mapped shards for
 each lookup, so it does not go to swap. The job refuses to start when the free
-memory, on the GPU the free GPU memory, cannot hold one layer, the states and
-the largest row, less the RAM reserve. The result says `weights_fit` false when
+memory, on the GPU the free GPU memory, less the RAM reserve, cannot hold the
+larger of the two peaks, of the statistics or of the drift: one layer, the
+states, two attention matrices and the logits of the longest row. The result says `weights_fit` false when
 the weights do not fit beside them: the run then reads the files again for each
 pass.
 
@@ -4435,7 +4436,7 @@ saved settings of the weight editor; without such a check, the chosen device,
 else what the offline runtime probe reported.
 
 The start revision can be a dense SafeTensors or an indexed Qwen4 MoE scratch
-revision. Workers and remote editors need protocol 8. A worker runs one search
+revision. Workers and remote editors need protocol 9. A worker runs one search
 at a time. A search that waits for review does not count.
 
 #### Data
