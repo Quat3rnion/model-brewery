@@ -1321,7 +1321,7 @@ pub struct Outcome {
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub runaway_overlap: u32,
     /// The device of the answers and of the local judge.
-    #[serde(default = "cpu", skip_serializing_if = "is_cpu")]
+    #[serde(default = "cpu")]
     pub device: String,
     /// GPU check of the stock model against itself: see [`noise`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1508,12 +1508,10 @@ impl Outcome {
                         && sha != Some(&self.revision_gguf_sha256)
                         && stored.identity.as_ref() == Some(&identity)
                         && stored.separated
-                        && self.report.as_ref().is_some_and(|r| r.same_counts(&report(
-                            &stored.rows,
-                            &identity,
-                            true,
-                            &stored.set
-                        ))),
+                        && self.report.as_ref().is_some_and(|r| r.same_counts(&Report {
+                            device: Some(self.device.clone()),
+                            ..report(&stored.rows, &identity, true, &stored.set)
+                        })),
                     "local judge result does not match its rows"
                 );
             }

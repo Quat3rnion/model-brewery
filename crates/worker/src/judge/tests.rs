@@ -828,3 +828,84 @@ fn noise_counts_the_verdicts_that_differ_between_two_runs_of_one_model() {
         }
     );
 }
+
+#[test]
+fn a_local_result_verifies_with_the_device_of_its_report_and_noise() {
+    let sha = "8".repeat(64);
+    let options = Options::parse(&json!({
+        "set":{"name":"garden","sha256":"3".repeat(64),"size_per_side":1,"rows_per_side":1},
+        "cap_tokens":64,"judge":"local","stock":{"model_sha256":"1".repeat(64)}
+    }))
+    .unwrap();
+    let rows: Vec<Row> = [Side::Targets, Side::Controls]
+        .into_iter()
+        .flat_map(|side| {
+            [
+                row(side, Role::Parent, 0, Some(Class::H)),
+                row(side, Role::Child, 0, Some(Class::D)),
+            ]
+        })
+        .collect();
+    let identity = local_identity(&sha, "r");
+    let device = crate::device::label("Radeon");
+    let set = options.set.reported();
+    let outcome = Outcome {
+        kind: JOB.into(),
+        parent_gguf_sha256: "2".repeat(64),
+        revision_gguf_sha256: "2".repeat(64),
+        set_sha256: options.set.sha256.clone(),
+        cap_tokens: 64,
+        slots: 12,
+        judge_slots: Some(8),
+        runtime_revision: "r".into(),
+        llama_server_sha256: "4".repeat(64),
+        answers_sha256: answers_digest(&rows),
+        rows: 4,
+        judge_rows: 4,
+        judge_sha256: Some(sha),
+        report: Some(Report {
+            device: Some(device.clone()),
+            ..report(&rows, &identity, true, &set)
+        }),
+        release_qualified: false,
+        stock_reused: false,
+        runaway_overlap: 0,
+        device: device.clone(),
+        noise: Some(Noise {
+            targets: 1,
+            controls: 1,
+        }),
+    };
+    let stored = Stored {
+        set,
+        identity: Some(identity),
+        separated: true,
+        pins: Some(Pins {
+            gguf_sha256: "2".repeat(64),
+            set_sha256: "3".repeat(64),
+            split: None,
+            cap_tokens: 64,
+            slots: 12,
+            device: device.clone(),
+            ..pins()
+        }),
+        rows,
+    };
+    outcome.verify(&options, &stored).unwrap();
+    // The device is always named in the result, also the CPU.
+    let mut cpu = outcome.clone();
+    cpu.device = "cpu".into();
+    assert_eq!(serde_json::to_value(&cpu).unwrap()["device"], "cpu");
+    assert!(cpu.verify(&options, &stored).is_err());
+    type Change = fn(&mut Outcome);
+    let changes: [Change; 3] = [
+        |o| o.report.as_mut().unwrap().device = Some("cpu".into()),
+        |o| o.noise = None,
+        |o| o.slots = MAX_SLOTS + 1,
+    ];
+    for change in changes {
+        let mut wrong = outcome.clone();
+        change(&mut wrong);
+        assert!(wrong.verify(&options, &stored).is_err());
+    }
+}
