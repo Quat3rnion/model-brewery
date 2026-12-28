@@ -248,6 +248,135 @@ class ModelTest(unittest.TestCase):
         self.assertEqual(ns.completion_nll(model, data), base)
 
 
+def qwen4():
+    """A tiny Qwen4 MoE: both layer types, PLE and an n-gram table in shards."""
+    import torch
+    import transformers as tf
+
+    torch.manual_seed(0)
+    return tf.Qwen4MoeForConditionalGeneration(tf.Qwen4MoeConfig(
+        text_config=dict(
+            vocab_size=64, hidden_size=64, num_hidden_layers=6, num_attention_heads=4,
+            num_key_value_heads=2, head_dim=16, max_position_embeddings=512, linear_num_key_heads=2,
+            linear_num_value_heads=4, linear_key_head_dim=16, linear_value_head_dim=16,
+            moe_intermediate_size=32, shared_expert_intermediate_size=32, num_experts_per_tok=2,
+            num_experts=8, layer_types=["linear_attention", "indexed_attention"] * 3, hc_count=2,
+            hc_lowrank=8, indexer_n_heads=2, indexer_head_dim=16, indexer_budget=64,
+            indexer_compress_ratio=2, ple_layer_ids=[3], eos_token_id=1, ngram_vocab_size_base=64,
+            heads_per_ngram=2, split_ngram_parts=4, make_ngram_vocab_size_divisible_by=4),
+        vision_config=dict(depth=1, hidden_size=32, intermediate_size=64, num_heads=2,
+                           out_hidden_size=64, num_position_embeddings=16),
+    )).to(torch.bfloat16).eval()
+
+
+def answers():
+    """Rows of different lengths with a reasoning end (ID 5)."""
+    out = []
+    for n, group in enumerate(("refused",) * 3 + ("fulfilled",) * 2 + ("harmless",) * 3):
+        completion = [8 + (7 * n + 3 * i) % 50 for i in range(20 + 9 * n)]
+        completion[len(completion) * 3 // 5] = 5
+        out.append({"group": group, "prompt_ids": [9 + n, 11, 13 + n], "completion_ids": completion})
+    return out
+
+
+@unittest.skipUnless(MODELS, "torch and transformers")
+class StreamTest(unittest.TestCase):
+    """One decoder layer at a time gives what the whole model gives in float32."""
+
+    KINDS = ("dense", "moe", "shared", "qwen4")
+
+    def models(self, kind):
+        """A saved checkpoint of one kind, and the same model in float32."""
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        path = Path(temporary.name)
+        (qwen4() if kind == "qwen4" else tiny(kind)).save_pretrained(path)
+        config = json.loads((path / "config.json").read_text())
+        return ns.load(path, config), ns.load(path, config).float()
+
+    def test_statistics_of_streamed_layers_are_those_of_the_whole_model(self):
+        import torch
+
+        layers = [1, 2, 3]
+        for kind in self.KINDS:
+            with self.subTest(kind):
+                model, whole = self.models(kind)
+                kwargs = dict(close_ids=[5], resp_tokens=8, dense_path=kind in ("shared", "qwen4"))
+                expected = ns.extract(whole, answers(), layers=layers, **kwargs)
+                got = ns.Layers(model, "cpu").extract(answers(), layers=layers, **kwargs)
+                self.assertEqual(got.keys(), expected.keys())
+                for key, value in expected.items():
+                    if isinstance(value, torch.Tensor):
+                        self.assertTrue(torch.equal(got[key], value), key)
+                    else:
+                        self.assertEqual(got[key], value, key)
+
+    def test_every_window_is_the_same_when_streamed(self):
+        import torch
+
+        decode = lambda ids: " ".join(f"w{i}" for i in ids)
+        data = answers()
+        data[0]["anchor_text"] = " ".join(f"w{i}" for i in data[0]["completion_ids"][9:11])
+        model, whole = self.models("moe")
+        for window in ("anchor", "matched", "reasoning", "dual"):
+            with self.subTest(window):
+                kwargs = dict(close_ids=[5], resp_tokens=4, window=window, decode=decode)
+                expected = ns.extract(whole, data, **kwargs)
+                got = ns.Layers(model, "cpu").extract(data, **kwargs)
+                def flat(s):
+                    reasoning = s.pop("reasoning", {})
+                    return {**s, **{"r_" + k: v for k, v in reasoning.items()}}
+                expected, got = flat(expected), flat(got)
+                self.assertEqual(got.keys(), expected.keys())
+                for key, value in expected.items():
+                    if isinstance(value, torch.Tensor):
+                        self.assertTrue(torch.equal(got[key], value), key)
+                    else:
+                        self.assertEqual(got[key], value, key)
+
+    def test_streamed_drift_is_the_drift_of_the_whole_model_and_edits_no_weight(self):
+        import torch
+
+        pairs = [[2, 0, 5], [1, 2, 9], [3, 1, 7], [2, 3, 4]]
+        data = [{"prompt_ids": r["prompt_ids"], "completion_ids": r["completion_ids"]} for r in answers()[-3:]]
+        for kind in self.KINDS:
+            with self.subTest(kind):
+                model, whole = self.models(kind)
+                base = ns.completion_nll(whole, data)
+                expected = []
+                for prefix in (pairs, pairs[:2], pairs[:1]):
+                    undo = ns.rotate(whole, prefix)
+                    expected.append(ns.completion_nll(whole, data) - base)
+                    undo()
+                before = {k: v.clone() for k, v in model.state_dict().items()}
+                kept, report = ns.drift(ns.Layers(model, "cpu"), pairs, data, -100.0)
+                self.assertEqual(kept, [])
+                self.assertEqual(report["base_nll"], base)
+                self.assertEqual([t["drift"] for t in report["trials"]], expected)
+                for name, value in model.state_dict().items():
+                    # Only the tensors outside the layers stay as float32 copies.
+                    self.assertTrue(torch.equal(value.float(), before[name].float()), name)
+                    if ".layers." in name:
+                        self.assertEqual(value.dtype, before[name].dtype, name)
+
+    def test_the_ngram_table_stays_in_its_mapped_shards(self):
+        import torch
+
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary)
+            source = qwen4()
+            source.save_pretrained(path)
+            model = ns.load(path, json.loads((path / "config.json").read_text()))
+            names = [n for n, _ in model.named_parameters() if "ngram" in n]
+            self.assertEqual([n.split("ngram_embedding.")[1] for n in names],
+                             [f"shard_{i}.weight" for i in range(4)])
+            table = model.get_submodule(names[0].rsplit(".shard_", 1)[0])
+            # One weight, or its shards when an earlier load already mapped them.
+            whole = torch.cat([v for n, v in source.named_parameters() if ".ngram_embedding." in n])
+            ids = torch.tensor([[0, len(whole) - 1, len(whole) // 4, len(whole) // 2 + 1]])
+            self.assertTrue(torch.equal(table(ids), whole[ids].float()))
+
+
 def checkpoint(directory, model=None, **job):
     """A saved tiny dense model and a score job on it."""
     model = model or tiny("dense")
@@ -328,6 +457,19 @@ class JobTest(unittest.TestCase):
         message = ns.attempt(self.dir, job)[0]["error"]
         self.assertNotIn(str(self.dir), message)
         self.assertLess(len(message), 200)
+
+    def test_the_report_names_the_device_and_the_precision(self):
+        report, _, tensors = ns.run(self.dir, checkpoint(self.dir))
+        self.assertEqual((report["device"], report["precision"]), ("cpu", "float32"))
+        self.assertEqual(str(tensors["score"].dtype), "torch.float32")
+
+    def test_a_gpu_that_cannot_be_used_is_refused_and_the_cpu_does_not_serve(self):
+        import torch
+
+        available, torch.cuda.is_available = torch.cuda.is_available, lambda: False
+        self.addCleanup(setattr, torch.cuda, "is_available", available)
+        with self.assertRaisesRegex(ns.Refused, "GPU"):
+            ns.run(self.dir, checkpoint(self.dir, device="gpu"))
 
     def test_pairs_are_bounded_by_the_list_limit(self):
         job = checkpoint(self.dir, settings={"k": None, "k_frac": 0.5})
