@@ -10,7 +10,10 @@ use crate::{
     Job,
 };
 use anyhow::{ensure, Context, Result};
-use brewery_worker::gguf_quality::*;
+use brewery_worker::{
+    device::{self, Gpu},
+    gguf_quality::*,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -405,18 +408,32 @@ fn stage_corpus(work: &Path, requested: Option<&str>) -> Result<String> {
 }
 
 pub(crate) fn sandbox(work: &Path, inputs: &[(&Path, &Path)]) -> Result<Command> {
-    sandbox_with_masks(work, inputs, &[])
+    sandbox_with_masks(work, inputs, &[], None)
 }
 
 pub(crate) fn sandbox_with_masks(
     work: &Path,
     inputs: &[(&Path, &Path)],
     empty_dirs: &[PathBuf],
+    gpu: Option<&Gpu>,
+) -> Result<Command> {
+    use brewery_worker::runtime_eval::OFFLINE_SYSTEM_LIBRARIES;
+    let libraries = env::var(OFFLINE_SYSTEM_LIBRARIES).unwrap_or_default();
+    let runtime = env::var(device::LIBRARIES).unwrap_or_default();
+    bwrap(&libraries, &runtime, work, inputs, empty_dirs, gpu)
+}
+
+fn bwrap(
+    libraries: &str,
+    runtime: &str,
+    work: &Path,
+    inputs: &[(&Path, &Path)],
+    empty_dirs: &[PathBuf],
+    gpu: Option<&Gpu>,
 ) -> Result<Command> {
     // Provision the loader and individual system libraries used by the pinned tools.
     // Shared system directories and files from any other job stay outside the namespace.
-    use brewery_worker::runtime_eval::{library_paths, OFFLINE_SYSTEM_LIBRARIES};
-    let libraries = env::var(OFFLINE_SYSTEM_LIBRARIES).unwrap_or_default();
+    use brewery_worker::runtime_eval::library_paths;
     let mut cmd = Command::new("/usr/bin/bwrap");
     cmd.current_dir(work)
         .env_clear()
@@ -424,9 +441,6 @@ pub(crate) fn sandbox_with_masks(
         .env("HOME", work)
         .env("TMPDIR", work)
         .env("LC_ALL", "C.UTF-8")
-        .env("CUDA_VISIBLE_DEVICES", "")
-        .env("HIP_VISIBLE_DEVICES", "")
-        .env("ROCR_VISIBLE_DEVICES", "")
         .env("GGML_VK_VISIBLE_DEVICES", "")
         .args([
             "--unshare-net",
@@ -439,11 +453,35 @@ pub(crate) fn sandbox_with_masks(
             "--dev",
             "/dev",
         ]);
-    for library in library_paths(&libraries)? {
+    match gpu {
+        // HIP also reads CUDA_VISIBLE_DEVICES: an empty value hides the GPU.
+        Some(gpu) => {
+            for node in &gpu.nodes {
+                cmd.arg("--dev-bind").arg(node).arg(node);
+            }
+            for part in &gpu.sys {
+                cmd.arg("--ro-bind").arg(part).arg(part);
+            }
+        }
+        None => {
+            cmd.env("CUDA_VISIBLE_DEVICES", "")
+                .env("HIP_VISIBLE_DEVICES", "")
+                .env("ROCR_VISIBLE_DEVICES", "");
+        }
+    }
+    for library in library_paths(libraries)? {
         // Use the loader's expected filename, even if the host uses a symlink.
         cmd.arg("--ro-bind")
             .arg(library.canonicalize()?)
             .arg(library);
+    }
+    // Only a GPU run gets the GPU libraries, after the files above, so that a
+    // library that is also in a bound folder stays visible. Each path was
+    // checked to be canonical and is mounted as checked.
+    if gpu.is_some() {
+        for path in device::libraries(runtime)? {
+            cmd.arg("--ro-bind").arg(path).arg(path);
+        }
     }
     for (source, destination) in inputs {
         integrity::canonical(source)?;
@@ -470,6 +508,18 @@ fn output(tool: &Tool, cmd: &mut Command, work: &Path) -> Result<String> {
         String::from_utf8(stdout)?,
         String::from_utf8(stderr)?
     ))
+}
+
+/// The first GPU that this server reports from inside its sandbox. Listing
+/// devices loads no model.
+pub(crate) fn listed_gpu(tool: &Tool, work: &Path) -> Result<(Gpu, device::Listed)> {
+    let gpu = device::find(Path::new("/"))?;
+    let mut cmd = sandbox_with_masks(work, &[], &[], Some(&gpu))?;
+    let log = output(tool, cmd.arg(tool.path()).arg("--list-devices"), work)?;
+    let listed = device::listed(&log).context(
+        "llama-server reports no ROCm device; it needs a ROCm build and its libraries in BREWERY_GPU_LIBRARIES",
+    )?;
+    Ok((gpu, listed))
 }
 
 pub(crate) fn check_revision(tool: &Tool, work: &Path, threads: usize) -> Result<()> {
@@ -538,4 +588,85 @@ fn check_logits(path: &Path, ctx: u64, chunks: u64, vocab: u64) -> Result<()> {
         "incomplete reference logits"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_gpu_sandbox_gets_the_gpu_and_the_network_stays_off() {
+        let host = tempfile::tempdir().unwrap();
+        let root = host.path();
+        let nodes = root.join("sys/devices/virtual/kfd/kfd/topology/nodes/1");
+        fs::create_dir_all(&nodes).unwrap();
+        fs::write(
+            nodes.join("properties"),
+            "simd_count 8\ndrm_render_minor 128\nlocal_mem_size 0\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("dev/dri")).unwrap();
+        fs::write(root.join("dev/kfd"), "").unwrap();
+        fs::write(root.join("dev/dri/renderD128"), "").unwrap();
+        fs::create_dir_all(root.join("sys/class/drm/renderD128/device")).unwrap();
+        let gpu = device::find(root).unwrap();
+        let library = root.join("libfixture.so");
+        fs::write(&library, "").unwrap();
+        let rocm = root.join("rocm");
+        fs::create_dir(&rocm).unwrap();
+        let described = |gpu| {
+            let cmd = bwrap(
+                library.to_str().unwrap(),
+                rocm.to_str().unwrap(),
+                root,
+                &[],
+                &[],
+                gpu,
+            )
+            .unwrap();
+            let args: Vec<_> = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            let hidden: Vec<_> = cmd
+                .get_envs()
+                .filter_map(|(key, value)| {
+                    let key = key.to_string_lossy().into_owned();
+                    (key.ends_with("VISIBLE_DEVICES") && value == Some("".as_ref())).then_some(key)
+                })
+                .collect();
+            (args.join(" "), hidden)
+        };
+        let (cpu, hidden) = described(None);
+        assert!(!cpu.contains("kfd") && !cpu.contains("/sys"), "{cpu}");
+        // Only a GPU sandbox gets the GPU libraries: no other job sees them.
+        let folder = format!("--ro-bind {} {}", rocm.display(), rocm.display());
+        assert!(!cpu.contains(&folder), "{cpu}");
+        assert_eq!(hidden.len(), 4, "{hidden:?}");
+        let (with, hidden) = described(Some(&gpu));
+        let at = |path: &str| root.join(path).display().to_string();
+        for bind in [
+            ["--dev-bind", "dev/kfd"],
+            ["--dev-bind", "dev/dri/renderD128"],
+            ["--ro-bind", "sys/devices/virtual/kfd"],
+            ["--ro-bind", "sys/dev/char"],
+        ] {
+            let wanted = format!("{} {} {}", bind[0], at(bind[1]), at(bind[1]));
+            assert!(with.contains(&wanted), "{wanted} in {with}");
+        }
+        assert!(with.contains(&folder), "{with}");
+        // A file that is bound again must not hide inside the bound folder.
+        assert!(with.find(&folder) > with.find("libfixture.so"), "{with}");
+        for closed in [
+            "--unshare-net",
+            "--unshare-pid",
+            "--unshare-ipc",
+            "--dev /dev",
+        ] {
+            assert!(with.contains(closed), "{closed}");
+        }
+        assert!(!with.contains("--share-net"), "{with}");
+        // HIP also reads CUDA_VISIBLE_DEVICES.
+        assert_eq!(hidden, ["GGML_VK_VISIBLE_DEVICES"]);
+    }
 }

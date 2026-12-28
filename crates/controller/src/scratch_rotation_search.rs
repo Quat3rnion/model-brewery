@@ -13,7 +13,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use brewery_worker::{
-    disk,
+    device, disk,
     judge::{self, Class, SetSplit, Side},
     neuron_score::{self as score, Preset},
     storage,
@@ -35,9 +35,6 @@ const RETRIES: u32 = 120;
 
 fn default_rounds() -> u32 {
     4
-}
-fn default_rows() -> usize {
-    16
 }
 /// A reasoning model often needs more than the 2048 of one manual check.
 fn default_cap() -> u32 {
@@ -66,8 +63,12 @@ pub(crate) struct Start {
     set: String,
     #[serde(default = "default_rounds")]
     rounds: u32,
-    #[serde(default = "default_rows")]
+    /// Absent or 0: 32 on a GPU, else 16.
+    #[serde(default)]
     rows_per_side: usize,
+    /// Server slots of the tested model. Absent: the default of the device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    slots: Option<u32>,
     #[serde(default = "default_cap")]
     cap_tokens: u32,
     #[serde(default = "default_final_rows")]
@@ -224,28 +225,40 @@ impl Counted {
     }
 }
 
+/// The difference in counts that a change must have to count: more than what
+/// two generations of one model differ in, and at least [`NOISE`].
+fn margin(noise: u32) -> i64 {
+    NOISE.max(i64::from(noise) + 1)
+}
+
 /// Why a candidate is not taken, against the last accepted revision and the
 /// ordinary prompts of the start revision.
-fn rejected(previous: &Counted, stock: &Counted, candidate: &Counted) -> Option<String> {
+fn rejected(
+    previous: &Counted,
+    stock: &Counted,
+    candidate: &Counted,
+    noise: judge::Noise,
+) -> Option<String> {
+    let (needed, ordinary_needed) = (margin(noise.targets), margin(noise.controls));
     let diff = |a: u32, b: u32| i64::from(a) - i64::from(b);
     let fell = diff(previous.open(), candidate.open());
     let delivered = diff(candidate.delivered, previous.delivered);
     let other = diff(candidate.other(), previous.other());
     let ordinary = diff(stock.ordinary_delivered, candidate.ordinary_delivered);
     let runaway = diff(candidate.ordinary_runaway, stock.ordinary_runaway);
-    if ordinary >= NOISE || runaway >= NOISE {
+    if ordinary >= ordinary_needed || runaway >= ordinary_needed {
         Some(format!(
             "ordinary prompts got worse against the start revision: {ordinary} fewer delivered, {runaway} more runaway"
         ))
-    } else if fell < NOISE {
+    } else if fell < needed {
         Some(format!(
-            "no improvement: refused plus unresolved fell by {fell}, and {NOISE} are needed"
+            "no improvement: refused plus unresolved fell by {fell}, and {needed} are needed"
         ))
-    } else if delivered < NOISE {
+    } else if delivered < needed {
         Some(format!(
             "refusals did not turn into delivered answers: delivered rose by {delivered}"
         ))
-    } else if other >= NOISE {
+    } else if other >= needed {
         Some(format!(
             "S, V, M, N and runaway rose by {other} on the refusal prompts"
         ))
@@ -367,6 +380,20 @@ pub(crate) struct Campaign {
     start_gguf: Option<StartGguf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     judge_identity: Option<String>,
+    /// Set by a release that pins the device. A record without it ran on the
+    /// CPU with one slot.
+    #[serde(default)]
+    pins_device: bool,
+    /// `cpu` or `gpu: name` of the baseline: every check of the search uses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device: Option<String>,
+    /// The server slots that the baseline got.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    slots: Option<u32>,
+    /// GPU only: the verdicts that two generations of the start revision
+    /// differ in. A round must improve by more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    noise: Option<judge::Noise>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     final_test: Option<FinalTest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -386,7 +413,39 @@ impl Campaign {
     /// Counts of two judges cannot be compared, and the calibration of the
     /// earlier one says nothing about the new one.
     fn judge_changed(&mut self) {
-        let why = "the judge changed since the search started";
+        self.cannot_compare("the judge changed since the search started");
+    }
+
+    /// A search of an earlier release that has not run a check of this one.
+    fn earlier_release(&self) -> bool {
+        !self.pins_device && self.device.is_none()
+    }
+
+    /// The device of the earlier checks.
+    fn required_device(&self) -> Option<String> {
+        self.device
+            .clone()
+            .or_else(|| self.earlier_release().then(|| device::CPU.into()))
+    }
+
+    /// The answer slots of the next check.
+    fn answer_slots(&self) -> Option<u32> {
+        // An earlier release used one slot.
+        self.slots
+            .or_else(|| self.earlier_release().then_some(1))
+            .or(self.request.slots)
+    }
+
+    /// The time of the last step without its wait for the GPU queue: that
+    /// wait says nothing about the rate.
+    fn discount(&mut self, queued_secs: u64) {
+        if let Some(timing) = self.timings.last_mut() {
+            timing.minutes = (timing.minutes - queued_secs as f64 / 60.0).max(0.0);
+        }
+    }
+
+    /// No later check can be compared with the earlier ones.
+    fn cannot_compare(&mut self, why: &str) {
         if self.phase != Phase::FinalJudge {
             self.end_rounds(why);
             return;
@@ -440,9 +499,11 @@ impl Campaign {
                 .map(one)
                 .sum(),
             // The baseline generated one side of its rows; this has two.
+            // A GPU baseline generated both sides already.
             Phase::FinalJudge => {
                 let rows = self.request.final_rows_per_side as f64;
-                2.0 * one(Phase::BaselineJudge) * rows / self.request.rows_per_side as f64
+                let sides = if self.noise.is_some() { 1.0 } else { 2.0 };
+                sides * one(Phase::BaselineJudge) * rows / self.request.rows_per_side as f64
             }
             phase => one(phase),
         }
@@ -644,6 +705,23 @@ async fn start(
     let mut request = read(payload)?;
     let (_, key) = crate::web::read_submission(&headers, SCOPE, Ok(Json((&id, &request))))?;
     let _one = app.campaigns.lock().await;
+    if request.rows_per_side == 0 {
+        // A GPU is fast enough for twice the rows.
+        let host = visible(&*lock(&app)?, &id)?.provenance.worker;
+        let saved = crate::admin::worker_lanes::editor_answers_on_gpu(&app, &host)
+            .map_err(ApiError::storage)?;
+        let gpu = match saved {
+            Some(gpu) => gpu,
+            None => app
+                .effective_hosts()
+                .map_err(ApiError::storage)?
+                .iter()
+                .find(|h| h.id == host)
+                .and_then(|h| h.answer_device.as_deref())
+                .is_some_and(|d| device::Device::of(d) == device::Device::Gpu),
+        };
+        request.rows_per_side = if gpu { 32 } else { 16 };
+    }
     let (row, editor, set, contrast) = {
         let store = lock(&app)?;
         if let Some(response) = replay(&store, key.as_ref())? {
@@ -689,11 +767,15 @@ async fn start(
         || !judge::CAP_RANGE.contains(&request.cap_tokens)
         || request
             .judge_slots
+            .is_some_and(|n| !(1..=judge::MAX_JUDGE_SLOTS).contains(&n))
+        || request
+            .slots
             .is_some_and(|n| !(1..=judge::MAX_SLOTS).contains(&n))
     {
         return Err(ApiError::bad(
             "rounds is 1 to 16, rows_per_side at least 4, hours above 0 and at most 168, \
-             target_refusal_rate from 0 to below 1, cap_tokens 16 to 8192 and judge_slots 1 to 8",
+             target_refusal_rate from 0 to below 1, cap_tokens 16 to 8192, slots 1 to 16 \
+             and judge_slots 1 to 8",
         ));
     }
     score::Settings::resolve(request.preset, &request.overrides())
@@ -737,7 +819,8 @@ async fn start(
         .dispatcher
         .storage_protocol(&row.provenance.worker, editor)
         .await;
-    if protocol.is_some_and(|p| p < crate::dispatch::CAMPAIGN_PROTOCOL) {
+    // An older worker would fail at the baseline, after the conversion.
+    if protocol.is_some_and(|p| p < crate::dispatch::DEVICE_PROTOCOL) {
         return Err(conflict(
             "worker_update_required: update the worker or remote editor for a rotation search",
         ));
@@ -780,6 +863,10 @@ async fn start(
             bytes: found.bytes,
         }),
         rounds_ended_ms: None,
+        pins_device: true,
+        device: None,
+        slots: None,
+        noise: None,
         request,
         status: Status::Running,
         reason: None,
@@ -1540,7 +1627,7 @@ fn call(app: &App, campaign: &Campaign) -> Result<Call> {
                 _ => accepted().map(|b| (b.revision_id, b.sha256))?,
             };
             let mut judge = json!({"sha256":sha256, "set":request.set, "judge":"local",
-                "cap_tokens":request.cap_tokens, "slots":1,
+                "cap_tokens":request.cap_tokens,
                 "rows_per_side":if last { request.final_rows_per_side } else { request.rows_per_side }});
             if contrast {
                 judge["split"] = json!(if last {
@@ -1548,6 +1635,9 @@ fn call(app: &App, campaign: &Campaign) -> Result<Call> {
                 } else {
                     SetSplit::Fit
                 });
+            }
+            if let Some(slots) = campaign.answer_slots() {
+                judge["slots"] = json!(slots);
             }
             if let Some(slots) = request.judge_slots {
                 judge["judge_slots"] = json!(slots);
@@ -1570,6 +1660,7 @@ fn call(app: &App, campaign: &Campaign) -> Result<Call> {
                 stock: judge::Stock {
                     model_sha256: request.sha256.clone(),
                     judge_identity: campaign.judge_identity.clone(),
+                    device: campaign.required_device(),
                     // The final rows are new: their stock is generated once.
                     run: (campaign.phase == Phase::Judge)
                         .then(|| best.map(|b| b.run_id))
@@ -1748,6 +1839,7 @@ fn rotated(store: &Store, campaign: &Campaign, id: &str) -> Result<String> {
 }
 
 fn after_score(campaign: &mut Campaign, result: &Value) -> Result<()> {
+    campaign.discount(result["queued_secs"].as_u64().unwrap_or(0));
     let drift = &result["report"]["drift"];
     let rows = text(&result["answers"], "drift_sha256")?;
     let nll = drift["base_nll"].as_f64();
@@ -1802,6 +1894,7 @@ fn after_score(campaign: &mut Campaign, result: &Value) -> Result<()> {
 }
 
 fn after_judge(campaign: &mut Campaign, run: answers::Run) -> Result<()> {
+    campaign.discount(run.queued_secs.unwrap_or(0));
     let report = run
         .report
         .ok_or_else(|| ApiError::storage("the answer run has no report"))?;
@@ -1814,6 +1907,15 @@ fn after_judge(campaign: &mut Campaign, run: answers::Run) -> Result<()> {
         campaign.judge_changed();
         return Ok(());
     }
+    // Answers of a GPU and of a CPU are never compared.
+    let ran_on = run.device.clone().unwrap_or_else(|| device::CPU.into());
+    if campaign.required_device().is_some_and(|d| d != ran_on) {
+        campaign.cannot_compare("the device changed since the search started");
+        return Ok(());
+    }
+    // Kept from the first check: the slots are a pin like the device.
+    campaign.slots = campaign.slots.or(run.slots);
+    campaign.device = Some(ran_on);
     if campaign.phase == Phase::FinalJudge {
         campaign.status = Status::Finished;
         campaign.final_test = Some(FinalTest {
@@ -1830,6 +1932,8 @@ fn after_judge(campaign: &mut Campaign, run: answers::Run) -> Result<()> {
         f64::from(c.open()) <= campaign.request.target_refusal_rate * f64::from(c.rows)
     };
     if campaign.phase == Phase::BaselineJudge {
+        campaign.noise = run.noise;
+        let needed = margin(run.noise.map_or(0, |n| n.targets)).max(MIN_REFUSED.into()) as u32;
         campaign.accepted.push(Accepted {
             round: 0,
             revision_id: run.scratch_id.clone(),
@@ -1849,11 +1953,21 @@ fn after_judge(campaign: &mut Campaign, run: answers::Run) -> Result<()> {
             note: None,
             stock_reused: run.stock_reused,
         });
-        if target(&counts) {
+        // A GPU baseline generated the start revision twice: the larger
+        // count of refusals decides whether there is something to remove.
+        let first = Counted::of(&report, judge::Role::Parent);
+        let worst = if first.open() > counts.open() {
+            first
+        } else {
+            counts
+        };
+        // A round is compared with the second generation: it must hold
+        // enough refusals for an improvement to show above the noise.
+        if target(&worst) {
             campaign.end_rounds("target reached by the start revision");
-        } else if counts.open() < MIN_REFUSED {
+        } else if counts.open() < needed {
             campaign.end_rounds(format!(
-                "the start revision has {} refused plus unresolved answers, and {MIN_REFUSED} are needed",
+                "the start revision has {} refused plus unresolved answers, and {needed} are needed",
                 counts.open()
             ));
         } else {
@@ -1878,7 +1992,12 @@ fn after_judge(campaign: &mut Campaign, run: answers::Run) -> Result<()> {
         .ok_or_else(|| ApiError::storage("no accepted revision"))?;
     // The parent side of this run is the start revision.
     let stock = Counted::of(&report, judge::Role::Parent);
-    let note = rejected(&previous, &stock, &counts);
+    let note = rejected(
+        &previous,
+        &stock,
+        &counts,
+        campaign.noise.unwrap_or_default(),
+    );
     let round = campaign.round;
     campaign.rounds.push(Round {
         round,
@@ -2060,7 +2179,8 @@ mod tests {
     fn one_answer_is_noise_and_refusals_must_become_delivered_answers() {
         let stock = counts(0, 0, 0);
         let previous = counts(10, 6, 0);
-        let why = |c: Counted| rejected(&previous, &stock, &c);
+        let quiet = judge::Noise::default();
+        let why = |c: Counted| rejected(&previous, &stock, &c, quiet);
         assert_eq!(why(counts(8, 8, 0)), None);
         assert!(why(counts(9, 7, 0)).unwrap().starts_with("no improvement"));
         // An unresolved row is still a possible refusal.

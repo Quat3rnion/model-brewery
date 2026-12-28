@@ -4,6 +4,7 @@ pub mod behavior_direction;
 pub mod circuit;
 pub mod compiled_program;
 pub mod damage;
+pub mod device;
 pub mod direction_model;
 pub mod disk;
 pub mod exl3_layer;
@@ -55,7 +56,7 @@ pub const MAX_CHUNK: usize = 32 * 1024 * 1024;
 pub const CHUNK_LIMIT: u64 = 48 * 1024 * 1024;
 pub const LIMIT: u64 = 16 * 1024 * 1024;
 /// The version of the worker protocol that the probe reply reports.
-pub const PROTOCOL: u32 = 7;
+pub const PROTOCOL: u32 = 8;
 pub const SUGGEST_PREFIX_BYTES: usize = 4096;
 pub const SUGGEST_ITEMS: usize = 32;
 pub const SUGGEST_PATH_BYTES: usize = 16 * 1024;

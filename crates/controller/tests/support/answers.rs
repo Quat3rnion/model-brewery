@@ -108,7 +108,7 @@ fn mock_answers(t: &Test) {
     let branch = format!(
         r#"set -eu
 if [ "$1" = answers ]; then exec python3 {root}/mock-answers.py {root} rpc; fi
-if [ "$1" = protocol ]; then printf '{{"protocol":%s}}\n' "$(cat {root}/protocol 2>/dev/null || echo 7)"; exit; fi
+if [ "$1" = protocol ]; then printf '{{"protocol":%s}}\n' "$(cat {root}/protocol 2>/dev/null || echo 8)"; exit; fi
 "#
     );
     let mut script = script.replacen("set -eu\n", &branch, 1);
@@ -116,6 +116,7 @@ if [ "$1" = protocol ]; then printf '{{"protocol":%s}}\n' "$(cat {root}/protocol
         "body=$(cat)\n",
         &format!(
             r#"body=$(cat)
+    cp "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["hosts"]["existing"]["config"])' "$BREWERY_DISPATCH_CONFIG")" "{root}/job-config-$(printf '%s' "$body" | python3 -c 'import json,sys; print(json.load(sys.stdin)["kind"])').json"
     if echo "$body" | grep -Eq '"kind":"scratch_(answer_check|neuron_score)"'; then
         dir=${{BREWERY_DISPATCH_CONFIG%/*}}/worker/jobs/$3/work
         mkdir -p "$dir"
@@ -150,6 +151,10 @@ if [ "$1" = protocol ]; then printf '{{"protocol":%s}}\n' "$(cat {root}/protocol
         release_qualified: false,
         stock_reused: false,
         runaway_overlap: 0,
+        queued_secs: 0,
+        cpu_memory: vec!["answers_parent: 515 MiB in CPU memory: token_embd.weight".into()],
+        device: "cpu".into(),
+        noise: None,
     };
     let zero = "0".repeat(64);
     let calibration = judge::calibrate(
@@ -186,6 +191,11 @@ struct Ready {
 
 /// A converted byte-identical copy and a registered set.
 fn ready(t: &mut Test) -> Ready {
+    ready_with(t, |_| {})
+}
+
+/// [`ready`], with a change to the files before the controller starts.
+fn ready_with(t: &mut Test, change: impl FnOnce(&std::path::Path)) -> Ready {
     let source = fixture(t, &[1., 2., 3., 4., 5., 6.]);
     let header = br#"{"model.layers.1.mlp.down_proj.weight":{"dtype":"BF16","shape":[1,8],"data_offsets":[0,16]}}"#;
     let mut data = (header.len() as u64).to_le_bytes().to_vec();
@@ -202,6 +212,7 @@ fn ready(t: &mut Test) -> Ready {
     )
     .unwrap();
     fs::set_permissions(credentials, fs::Permissions::from_mode(0o600)).unwrap();
+    change(t.root.path());
     t.launch();
     enable_editor(t);
     let model = |kind, path: &std::path::Path| {
@@ -324,7 +335,7 @@ fn a_local_judge_reports_counts_and_keeps_no_text() {
         ("set", json!("missing"), 404),
         ("sha256", json!("0".repeat(64)), 409),
         ("cap_tokens", json!(8), 400),
-        ("slots", json!(9), 400),
+        ("slots", json!(17), 400),
         ("judge_slots", json!(9), 400),
     ] {
         let mut bad = body.clone();
@@ -340,6 +351,10 @@ fn a_local_judge_reports_counts_and_keeps_no_text() {
     let done = settle(&t, &job);
     assert_eq!(done["state"], "succeeded", "{done}");
     assert_eq!(done["result"]["judge_calibrated"], false, "{done}");
+    assert_eq!(
+        done["result"]["cpu_memory"],
+        json!(["answers_parent: 515 MiB in CPU memory: token_embd.weight"])
+    );
     let none = "Not calibrated: refused or not, H, S, D, V, M.";
     assert_eq!(done["result"]["judge_calibration_summary"], none);
     let sent = fs::read_to_string(t.root.path().join("answer-jobs")).unwrap();
@@ -1011,4 +1026,52 @@ fn score_excludes_both_ancestor_lists() {
         missing.to_string().contains("ancestor is missing"),
         "{missing}"
     );
+}
+
+#[test]
+fn the_local_scratch_editor_gets_the_device_the_libraries_and_the_queue() {
+    let mut t = Test::new();
+    let ready = ready_with(&mut t, |root| {
+        let config = root.join("scratch-worker.json");
+        let mut worker: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        worker["engine_env"] =
+            json!({"BREWERY_ANSWER_DEVICE":"gpu","BREWERY_GPU_LIBRARIES":"/opt/rocm/lib"});
+        worker["exl3_gpu_queue"] = json!("/opt/gpu-queue");
+        worker["hf_gguf_build_queue"] = json!("/opt/build-queue");
+        // A wrapper of GPU weight edits, on a worker without that permission.
+        worker["admission"] = json!("/opt/admission");
+        fs::write(config, worker.to_string()).unwrap();
+    });
+    settle(&t, &start(&t, &ready, "local"));
+    let config = |kind: &str| -> Value {
+        let path = t.root.path().join(format!("job-config-{kind}.json"));
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    };
+    let answers = config(judge::JOB);
+    assert_eq!(answers["engine_env"]["BREWERY_ANSWER_DEVICE"], "gpu");
+    assert_eq!(
+        answers["engine_env"]["BREWERY_GPU_LIBRARIES"],
+        "/opt/rocm/lib"
+    );
+    assert_eq!(
+        answers["gpu_admission"],
+        json!({"queue":"/opt/gpu-queue","build_queue":"/opt/build-queue","wrapper":"/opt/admission"})
+    );
+    // The names that the worker checks as execution policies stay away.
+    for key in ["admission", "exl3_gpu_queue", "hf_gguf_build_queue"] {
+        assert!(answers.get(key).is_none(), "{key}: {answers}");
+    }
+    // A job without GPU work gets the configuration that it got before.
+    let convert = config("scratch_gguf");
+    for key in [
+        "gpu_admission",
+        "admission",
+        "exl3_gpu_queue",
+        "hf_gguf_build_queue",
+    ] {
+        assert!(convert.get(key).is_none(), "{key}: {convert}");
+    }
+    for key in ["BREWERY_ANSWER_DEVICE", "BREWERY_GPU_LIBRARIES"] {
+        assert!(convert["engine_env"].get(key).is_none(), "{key}: {convert}");
+    }
 }

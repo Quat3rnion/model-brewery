@@ -371,6 +371,9 @@ pub struct Runtime {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Outcome {
+    /// Seconds that the job waited for the GPU queue: no part of its rate.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub queued_secs: u64,
     pub kind: String,
     pub schema_version: u32,
     pub release_qualified: bool,
@@ -601,6 +604,7 @@ mod tests {
             taken: vec![[1, 0], [1, 1]],
         };
         let outcome = |pairs: Vec<Pair>, drift: f64| Outcome {
+            queued_secs: 0,
             kind: JOB.into(),
             schema_version: VERSION,
             release_qualified: false,
@@ -630,4 +634,8 @@ mod tests {
         assert!(outcome(vec![[1, 2, 3]], 0.4).verify(&options).is_err());
         assert!(outcome(vec![[1, 1, 3]], 0.1).verify(&options).is_err());
     }
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }

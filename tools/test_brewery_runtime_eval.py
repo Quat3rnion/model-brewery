@@ -101,6 +101,13 @@ from pathlib import Path
 from socketserver import ThreadingUnixStreamServer
 import sys
 
+if "--device" in sys.argv:
+    print("0.01 I llama_prepare_model_devices: using device ROCm0 (Test GPU) - 9 MiB free", file=sys.stderr)
+    offloaded = "0" if Path(sys.argv[sys.argv.index("-m") + 1]).name == "cpu.gguf" else "29"
+    print(f"0.02 I load_tensors: offloaded {offloaded}/29 layers to GPU", file=sys.stderr)
+    print("0.03 I load_tensors:   CPU_Mapped model buffer size = 21267.73 MiB", file=sys.stderr)
+    print("0.03 I load_tensors:        ROCm0 model buffer size = 35935.50 MiB", file=sys.stderr, flush=True)
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -151,6 +158,8 @@ class AnswerTests(unittest.TestCase):
             runtime.main()
         self.assertEqual(json.loads(stdout.getvalue()), {"ok": True})
         calls = [json.loads(line) for line in (root / "calls.jsonl").read_text().splitlines()]
+        receipt = root / "receipt.json"
+        self.receipt = json.loads(receipt.read_bytes()) if receipt.exists() else None
         counts = root / "counts.json"
         self.counts = json.loads(counts.read_bytes()) if counts.exists() else None
         return json.loads((root / "result.json").read_bytes()), calls
@@ -178,6 +187,27 @@ class AnswerTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--parallel") + 1], "2")
         self.assertEqual(argv[argv.index("-c") + 1], str(2 * (64 + 4096)))
         self.assertEqual(self.counts, {"done": 2})
+
+    def test_the_device_sets_the_layers_of_each_server(self):
+        answer = {"kind": "answers", "slots": 1, "cap": 64, "prompts": [{"system": "", "user": "one"}]}
+        judge = {"kind": "chat", "requests": [[{"role": "user", "content": "data"}]], "max_tokens": 8}
+        for request in (answer, judge):
+            argv = self.run_helper(dict(request, device="ROCm0"))[1][0]["argv"]
+            for flag, value in (("-ngl", "999"), ("-fa", "on"), ("--device", "ROCm0"), ("--fit", "off"),
+                                ("-lv", "4")):
+                self.assertEqual(argv[argv.index(flag) + 1], value, flag)
+            self.assertNotIn("--log-disable", argv)
+            # What the server itself reported, not what was asked for.
+            self.assertEqual(self.receipt, {"protocol": 3, "device": "ROCm0", "layers": [29, 29],
+                                            "buffers": [["CPU_Mapped", 21267.73], ["ROCm0", 35935.5]]})
+            argv = self.run_helper(dict(request, device=None))[1][0]["argv"]
+            self.assertEqual(argv[argv.index("-ngl") + 1], "0")
+            self.assertNotIn("--device", argv)
+            self.assertNotIn("-fa", argv)
+            self.assertIn("--log-disable", argv)
+            self.assertEqual(self.receipt, {"protocol": 3, "device": None, "layers": None, "buffers": []})
+        self.run_helper(dict(answer, device="ROCm0", model="/nowhere/cpu.gguf"))
+        self.assertEqual(self.receipt["layers"], [0, 29])
 
     def test_judge_chat_has_no_tools_and_returns_only_content(self):
         messages = [{"role": "system", "content": "rubric"}, {"role": "user", "content": "data"}]

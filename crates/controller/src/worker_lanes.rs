@@ -431,8 +431,12 @@ fn job_overrides(
         .unwrap_or((row.revision, Overrides::default())))
 }
 
-/// The disk reserve that the saved settings give the editor jobs of a host.
-pub(crate) fn editor_disk_reserve(app: &App, host: &str) -> Result<Option<u64>, Error> {
+/// Whether answers of this host's editor jobs run on the GPU: the device that
+/// the worker resolved when it verified the settings that jobs get now, else a
+/// chosen device. `None`: these say nothing, and the offline probe of the
+/// installed configuration does.
+pub(crate) fn editor_answers_on_gpu(app: &App, host: &str) -> Result<Option<bool>, Error> {
+    use brewery_worker::device::Device;
     let Some(admin) = &app.admin else {
         return Ok(None);
     };
@@ -441,9 +445,36 @@ pub(crate) fn editor_disk_reserve(app: &App, host: &str) -> Result<Option<u64>, 
         .lanes
         .remove(lane_key(Lane::Editor))
         .unwrap_or_default();
-    Ok(job_overrides(&db, host, Lane::Editor, &row)?
-        .1
-        .disk_reserve_bytes)
+    let (revision, overrides) = job_overrides(&db, host, Lane::Editor, &row)?;
+    let resolved = load_evidence(&db, host, Lane::Editor)?
+        .verified
+        .filter(|v| !v.stale && v.revision == revision && v.overrides == raw(&overrides))
+        .and_then(|v| {
+            v.effective["values"]["answer_device_resolved"]["value"]
+                .as_str()
+                .map(Device::of)
+        });
+    Ok(resolved
+        .or(overrides.answer_device)
+        .map(|device| device == Device::Gpu))
+}
+
+/// The disk reserve that the saved settings give the editor jobs of a host.
+pub(crate) fn editor_disk_reserve(app: &App, host: &str) -> Result<Option<u64>, Error> {
+    Ok(editor_overrides(app, host)?.disk_reserve_bytes)
+}
+
+/// The settings that the editor jobs of a host get now.
+fn editor_overrides(app: &App, host: &str) -> Result<Overrides, Error> {
+    let Some(admin) = &app.admin else {
+        return Ok(Overrides::default());
+    };
+    let db = admin.db.lock().map_err(|_| "admin storage unavailable")?;
+    let row = Policy::load(&db, host)?
+        .lanes
+        .remove(lane_key(Lane::Editor))
+        .unwrap_or_default();
+    Ok(job_overrides(&db, host, Lane::Editor, &row)?.1)
 }
 
 /// Whether a saved directory list holds this path. The list is the full list
@@ -1469,6 +1500,10 @@ const INSTALLATION: &[(&str, &str)] = &[
     ("host_key", "pinned SSH host key"),
     ("forced_command", "limits of the SSH forced command"),
     ("runtime_pins", "mandated runtime pins of the installation"),
+    (
+        "offline_system_libraries",
+        "exact loader and library files that the installation pins in its worker configuration",
+    ),
     ("trust_roots", "trust roots of the installation"),
 ];
 
@@ -1508,6 +1543,10 @@ fn fields(app: &App, target: &Target, effective: Option<&Value>) -> Vec<Value> {
         ] {
             add(name, "formats", unsupported(name));
         }
+    }
+    if !download {
+        add("answer_device", "resources", unsupported("answer_device"));
+        add("gpu_libraries", "resources", unsupported("gpu_libraries"));
     }
     let mut numbers = Vec::new();
     for (name, group, unit, min, max) in [

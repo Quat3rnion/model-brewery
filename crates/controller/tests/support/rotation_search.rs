@@ -51,6 +51,8 @@ if sys.argv[2] == "start":
                              "trials": [{"pairs": len(pairs), "drift": step["drift"], "within": bool(pairs)}]}},
                   "runtime": {"runtime_sha256": "1" * 64, "python_sha256": "2" * 64,
                               "torch": "t", "transformers": "f"}}
+        if "queued_secs" in step:
+            result["queued_secs"] = step["queued_secs"]
     else:
         options, asked = o["set"], o["set"]["rows_per_side"]
         judged = plan["judged"][min(number, len(plan["judged"]) - 1)]
@@ -72,17 +74,25 @@ if sys.argv[2] == "start":
             return (tally(targets),
                     tally({"D": ordinary, "M": asked - ordinary}, entry.get("runaway", 0)))
 
-        stock, child = of(plan["judged"][0]), of(judged)
+        # A baseline judges the start revision on both sides; a GPU generates it
+        # twice, and `parent` is the first time.
+        baseline = "device" not in o["stock"] and "run" not in o["stock"]
+        base = judged if baseline else plan["judged"][0]
+        stock, child = of(base.get("parent", base)), of(judged)
         reported = {k: options[k] for k in ["name", "split", "rows_per_side", "size_per_side", "first_row"] if k in options}
         report = {"schema": "brewery.answer-report.v1", "identity": plan["identity"], "separated": True, "set": reported,
                   "sides": {"targets": side(stock[0], child[0]), "controls": side(stock[1], child[1])}}
         sha = hashlib.sha256(b"GGUFmock").hexdigest()
         result = {"kind": job["kind"], "parent_gguf_sha256": sha, "revision_gguf_sha256": sha,
-                  "set_sha256": options["sha256"], "cap_tokens": o["cap_tokens"], "slots": 1, "judge_slots": 1,
+                  "set_sha256": options["sha256"], "cap_tokens": o["cap_tokens"],
+                  "slots": o.get("slots", judged.get("slots", 1)), "judge_slots": 1,
                   "runtime_revision": "revision", "llama_server_sha256": "c" * 64, "answers_sha256": "e" * 64,
                   "rows": 4 * asked, "judge_rows": 4 * asked, "judge_sha256": plan["judge"], "report": report,
                   "release_qualified": False,
                   "stock_reused": "run" in o["stock"] and not (root / "no-reuse").exists()}
+        for key in ["device", "noise", "queued_secs"]:
+            if key in judged:
+                result[key] = judged[key]
     print(json.dumps({"state": "succeeded", "progress": "done", "result": result}))
     sys.exit()
 request = json.load(sys.stdin)
@@ -314,8 +324,10 @@ fn a_search_runs_rounds_with_one_review_and_tests_the_best_on_separate_rows() {
         .map(|job| job["options"]["stock"]["run"].is_string())
         .collect();
     assert_eq!(runs, [false, true, true, false]);
-    assert!(checks.iter().all(|job| job["options"]["slots"] == 1
-        && job["options"]["judge"] == "local"
+    // The device chooses the slots of the baseline; later checks keep them.
+    assert!(checks[0]["options"].get("slots").is_none());
+    assert!(checks[1..].iter().all(|job| job["options"]["slots"] == 1));
+    assert!(checks.iter().all(|job| job["options"]["judge"] == "local"
         && job["options"]["stock"]["model_sha256"] == s.ready.scratch["sha256"]));
     assert_eq!(done["rounds"][2]["stock_reused"], true);
     let scores = s.sent("scratch_neuron_score");
@@ -733,7 +745,8 @@ fn a_search_is_refused_when_it_cannot_keep_the_final_rows_apart() {
     );
     refused(json!({"rows_per_side":17}), 400, "fit rows");
     refused(json!({"sha256":"0".repeat(64)}), 409, "current hash");
-    fs::write(s.t.root.path().join("protocol"), "6").unwrap();
+    // Protocol 7 knows no device: a search would fail after its conversion.
+    fs::write(s.t.root.path().join("protocol"), "7").unwrap();
     refused(json!({}), 409, "worker_update_required");
 }
 
@@ -975,4 +988,168 @@ fn a_resource_of_someone_else_under_the_next_key_is_never_adopted() {
         s.flag("hold", false);
         settle(&s.t, &job);
     }
+}
+
+/// The judged entries of a GPU search: a device, its slots, and at the
+/// baseline the noise of two generations.
+fn on_gpu(mut judged: Vec<Value>, noise: u32) -> Vec<Value> {
+    for entry in &mut judged {
+        entry["device"] = json!("gpu: Test GPU");
+        entry["slots"] = json!(12);
+    }
+    judged[0]["noise"] = json!({"targets":noise,"controls":0});
+    judged
+}
+
+#[test]
+fn a_gpu_search_needs_more_than_its_noise_and_keeps_its_device_and_slots() {
+    let (judged, scores) = good();
+    // The first round falls by 2 of 8 rows, and two runs of one model by 2.
+    let s = Search::new(on_gpu(judged, 2), scores);
+    let id = s.start(json!({}))["id"].as_str().unwrap().to_owned();
+    let done = s.until(&id, "finished");
+    assert_eq!(done["device"], "gpu: Test GPU");
+    assert_eq!(done["slots"], 12);
+    assert_eq!(done["noise"]["targets"], 2);
+    let note = done["rounds"][1]["note"].as_str().unwrap();
+    assert!(note.ends_with("fell by 2, and 3 are needed"), "{note}");
+    assert_eq!(done["accepted"].as_array().unwrap().len(), 1);
+    let checks = s.sent("scratch_answer_check");
+    assert!(
+        checks[0]["options"].get("slots").is_none(),
+        "the device chooses"
+    );
+    assert!(checks[0]["options"]["stock"].get("device").is_none());
+    for check in &checks[1..] {
+        assert_eq!(check["options"]["slots"], 12, "{check}");
+        assert_eq!(check["options"]["stock"]["device"], "gpu: Test GPU");
+    }
+    let start = done["scratch_id"].as_str().unwrap();
+    let runs = ok_get(&s.t, &format!("/api/scratch/{start}/answer-runs"));
+    assert!(
+        runs.as_array()
+            .unwrap()
+            .iter()
+            .all(|run| run["device"] == "gpu: Test GPU"
+                && run["report"]["device"] == "gpu: Test GPU"),
+        "{runs}"
+    );
+}
+
+#[test]
+fn a_search_never_compares_answers_of_two_devices() {
+    let (judged, scores) = good();
+    let mut judged = on_gpu(judged, 0);
+    judged[1]["device"] = json!("cpu");
+    let s = Search::new(judged, scores);
+    let id = s.start(json!({"slots":4}))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let done = s.until(&id, "finished");
+    assert_eq!(done["device"], "gpu: Test GPU");
+    assert_eq!(
+        done["reason"],
+        "the device changed since the search started"
+    );
+    assert_eq!(done["rounds"].as_array().unwrap().len(), 1);
+    assert_eq!(done["accepted"].as_array().unwrap().len(), 1);
+    assert_eq!(s.sent("scratch_answer_check")[0]["options"]["slots"], 4);
+}
+
+#[test]
+fn a_gpu_search_needs_both_generations_of_its_baseline_at_the_target() {
+    let (judged, scores) = good();
+    let mut judged = on_gpu(judged, 0);
+    // The second generation alone would reach the target.
+    let second = judged[0].clone();
+    judged[0] = targets(4);
+    judged[0]["device"] = second["device"].clone();
+    judged[0]["noise"] = second["noise"].clone();
+    judged[0]["parent"] = targets(6);
+    let s = Search::new(judged, scores);
+    let id = s.start(json!({"rounds":1,"target_refusal_rate":0.6}))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let done = s.until(&id, "finished");
+    assert_ne!(
+        done["reason"], "target reached by the start revision",
+        "{done}"
+    );
+    assert!(!s.sent("scratch_neuron_score").is_empty());
+}
+
+#[test]
+fn the_time_in_the_gpu_queue_is_no_rate_of_a_step() {
+    let (mut judged, mut scores) = good();
+    for entry in judged.iter_mut().chain(scores.iter_mut()) {
+        entry["queued_secs"] = json!(100_000);
+    }
+    let s = Search::new(judged, scores);
+    let done = s.run(json!({}));
+    assert_eq!(done["reason"], "round limit", "{done}");
+    for timing in done["timings"].as_array().unwrap() {
+        if matches!(
+            timing["phase"].as_str(),
+            Some("baseline_judge" | "judge" | "score" | "final_judge")
+        ) {
+            assert_eq!(timing["minutes"], 0.0, "{done}");
+        }
+    }
+}
+
+#[test]
+fn a_search_of_an_earlier_release_stays_on_the_cpu_with_one_slot() {
+    let (judged, scores) = good();
+    let mut s = Search::new(judged, scores);
+    let (id, _) = held(&s);
+    s.t.stop();
+    // As protocol 7 left it: in its baseline, with no record of a device rule.
+    let db = s.database();
+    db.execute(
+        "UPDATE rotation_searches SET body = json_remove(body, '$.step', '$.pins_device')",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "DELETE FROM idempotent_submissions WHERE key LIKE 'search-%'",
+        [],
+    )
+    .unwrap();
+    db.execute("DELETE FROM jobs", []).unwrap();
+    drop(db);
+    s.flag("hold", false);
+    let _ = fs::remove_file(s.t.root.path().join("answer-jobs"));
+    s.t.launch();
+    s.until(&id, "awaiting_review");
+    s.act(&id, "continue");
+    let done = s.until(&id, "finished");
+    assert_eq!(done["device"], "cpu", "{done}");
+    for check in s.sent("scratch_answer_check") {
+        assert_eq!(check["options"]["slots"], 1, "{check}");
+        assert_eq!(check["options"]["stock"]["device"], "cpu", "{check}");
+    }
+}
+
+#[test]
+fn a_baseline_that_cannot_beat_the_noise_ends_before_any_scoring() {
+    let (judged, scores) = good();
+    let mut judged = on_gpu(judged, 0);
+    // The first generation has refusals, the second one of the comparison few.
+    let second = judged[0].clone();
+    judged[0] = targets(2);
+    for key in ["device", "noise", "slots"] {
+        judged[0][key] = second[key].clone();
+    }
+    judged[0]["parent"] = targets(6);
+    let s = Search::new(judged, scores);
+    let id = s.start(json!({}))["id"].as_str().unwrap().to_owned();
+    let done = s.until(&id, "finished");
+    assert_eq!(
+        done["reason"],
+        "the start revision has 2 refused plus unresolved answers, and 4 are needed",
+        "{done}"
+    );
+    assert!(s.sent("scratch_neuron_score").is_empty());
 }

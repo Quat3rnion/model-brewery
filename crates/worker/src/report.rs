@@ -28,7 +28,18 @@ fn tail(base: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(b).into_owned())
 }
 
+/// The job started through the GPU queue.
+pub const GPU_QUEUED: &str = "gpu-queued";
+/// The queue admitted it: the engine started.
+pub const ADMITTED: &str = "admitted";
+
 pub fn live(base: &Path, kind: &str, admission: bool, started: u64) -> String {
+    if base.join(GPU_QUEUED).exists() && !base.join(ADMITTED).exists() {
+        return format!(
+            "Waiting for the GPU queue ({}s elapsed)",
+            now().saturating_sub(started)
+        );
+    }
     let log = tail(base).unwrap_or_default();
     let known = log.split_inclusive('\n').rev().find_map(|line| {
         let line = line.strip_suffix('\n')?.trim_end_matches('\r');
@@ -96,8 +107,38 @@ fn stage(kind: &str) -> &'static str {
     }
 }
 
+/// The reasons of a failed answer check that are safe to show: fixed texts, and
+/// the memory figures of the engine, which hold no path.
+fn answer_failure(log: &str) -> Option<&str> {
+    let detail = log
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("brewery-engine: "))?;
+    if detail.starts_with("not enough memory: ") {
+        Some(detail)
+    } else if detail.starts_with("the helper gave no device receipt") {
+        Some(
+            "GPU answers need a device receipt; install the current brewery-runtime-eval.py and set its SHA-256",
+        )
+    } else if detail.starts_with("the model did not run on ") {
+        Some(
+            "The model did not run with its weights on the GPU; check the GPU libraries and memory",
+        )
+    } else if detail.starts_with("the GPU cannot run TQ1_0 or TQ2_0 weights") {
+        Some(detail)
+    } else if detail.starts_with("the model run on gpu: ") {
+        Some("The model run failed on the GPU; inspect the private worker log")
+    } else {
+        None
+    }
+}
+
 pub fn engine_exit(base: &Path, status: ExitStatus) -> String {
-    let log = tail(base).unwrap_or_default().to_ascii_lowercase();
+    let text = tail(base).unwrap_or_default();
+    if let Some(reason) = answer_failure(&text) {
+        return format!("{reason} ({status}; engine-stderr.log)");
+    }
+    let log = text.to_ascii_lowercase();
     let action = if log.lines().any(|s| {
         (s.starts_with("cuda error:")
             || s.starts_with("ggml_cuda")
@@ -178,6 +219,41 @@ pub fn engine_exit(base: &Path, status: ExitStatus) -> String {
 mod tests {
     use super::*;
     use std::os::unix::process::ExitStatusExt as _;
+
+    #[test]
+    fn a_refused_answer_check_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let says = |line: &str| {
+            fs::write(dir.path().join("engine-stderr.log"), format!("{line}\n")).unwrap();
+            engine_exit(dir.path(), ExitStatus::from_raw(2 << 8))
+        };
+        // Figures only: the whole text is safe, and it names both memories.
+        let memory = "not enough memory: the model needs about 9.0 GiB with one slot and the worker can give 3.0 GiB (free GTT 4.0 GiB, MemAvailable 5.0 GiB, reserve 2.0 GiB); lower cap_tokens, use a smaller GGUF or free memory";
+        assert!(says(&format!("brewery-engine: {memory}")).starts_with(memory));
+        let receipt = says(
+            "brewery-engine: the helper gave no device receipt; install the current brewery-runtime-eval.py and set its SHA-256: open /private/receipt.json",
+        );
+        assert!(
+            receipt.contains("install the current brewery-runtime-eval.py")
+                && !receipt.contains("private"),
+            "{receipt}"
+        );
+        let layers = says(
+            "brewery-engine: the model did not run on ROCm0: llama-server reported device ROCm0 and layers Some([0, 29])",
+        );
+        assert!(
+            layers.contains("did not run with its weights on the GPU"),
+            "{layers}"
+        );
+        let ternary =
+            "the GPU cannot run TQ1_0 or TQ2_0 weights; set Device for answers and judge to CPU";
+        assert!(says(&format!("brewery-engine: {ternary}")).starts_with(ternary));
+        let run = says("brewery-engine: the model run on gpu: Radeon failed: /private/x");
+        assert!(
+            run.contains("The model run failed on the GPU") && !run.contains("/private"),
+            "{run}"
+        );
+    }
 
     #[test]
     fn score_failures_do_not_echo_private_details() {

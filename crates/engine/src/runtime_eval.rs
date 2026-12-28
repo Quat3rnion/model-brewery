@@ -3,7 +3,10 @@ use crate::{
     progress::Progress, Job,
 };
 use anyhow::{ensure, Context, Result};
-use brewery_worker::runtime_eval::*;
+use brewery_worker::{
+    device::{self, Choice, Device, Gpu},
+    runtime_eval::*,
+};
 use serde_json::{json, Value};
 use std::{
     env, fs,
@@ -257,6 +260,22 @@ impl Runtime {
         work: &Path,
         resources: &[PathBuf],
     ) -> Result<std::process::Command> {
+        self.command_on(work, resources, None)
+    }
+
+    /// The device that the pinned server can serve. `dir` holds its copy.
+    pub(crate) fn device(&self, dir: &Path, wanted: Option<Device>) -> Result<Choice> {
+        let server = self.server.as_ref().context("missing llama-server")?;
+        device::choose(wanted, || gguf_quality::listed_gpu(server, dir))
+    }
+
+    /// [`Runtime::command`], with the GPU in the sandbox when one is given.
+    pub(crate) fn command_on(
+        &self,
+        work: &Path,
+        resources: &[PathBuf],
+        gpu: Option<&Gpu>,
+    ) -> Result<std::process::Command> {
         let mut mounts: Vec<_> = resources
             .iter()
             .map(|path| (path.as_path(), path.as_path()))
@@ -270,7 +289,7 @@ impl Runtime {
         }
         let unreviewed = ["site-packages", "dist-packages"].map(|name| self.stdlib.join(name));
         let masks: Vec<_> = unreviewed.into_iter().filter(|p| p.exists()).collect();
-        let mut cmd = gguf_quality::sandbox_with_masks(work, &mounts, &masks)?;
+        let mut cmd = gguf_quality::sandbox_with_masks(work, &mounts, &masks, gpu)?;
         if let Some((archive, packages)) = self.archive.as_ref().zip(self.packages.as_ref()) {
             cmd.env("BREWERY_VERIFIED_HF_ARCHIVE", archive)
                 .env("BREWERY_VERIFIED_HF_PACKAGES", packages);
@@ -296,21 +315,38 @@ pub(crate) fn probe(kind: &str) -> Result<Value> {
     let folder = tempfile::tempdir_in(env::current_dir()?)?;
     let work = folder.path().join("work");
     fs::create_dir(&work)?;
-    let (field, digest) = match kind {
-        "quality" => ("llama_perplexity_sha256", gguf_quality::probe(&work)?),
+    let (field, digest, answers) = match kind {
+        "quality" => ("llama_perplexity_sha256", gguf_quality::probe(&work)?, None),
         "gguf" | "hf" => probe_inference(kind, &work)?,
         _ => unreachable!(),
     };
-    Ok(json!({
+    let mut receipt = json!({
         "schema_version": 1,
         "kind": kind,
         "engine_version": env!("CARGO_PKG_VERSION"),
         "sandboxed": true,
         "pins": { (field): digest },
-    }))
+    });
+    // What an answer check of this worker would run on now.
+    if let Some(answers) = answers {
+        receipt["answer_device"] = json!(answers);
+    }
+    Ok(receipt)
 }
 
-fn probe_inference(kind: &str, work: &Path) -> Result<(&'static str, String)> {
+/// The device of an answer check with the setting of this environment.
+pub(crate) fn answer_device() -> Result<Value> {
+    let folder = tempfile::tempdir_in(env::current_dir()?)?;
+    let runtime = Runtime::prepare("gguf", folder.path())?;
+    let choice = runtime.device(folder.path(), device_setting()?)?;
+    Ok(json!({"device": choice.record}))
+}
+
+pub(crate) fn device_setting() -> Result<Option<Device>> {
+    Device::parse(env::var(device::SETTING).ok().as_deref())
+}
+
+fn probe_inference(kind: &str, work: &Path) -> Result<(&'static str, String, Option<String>)> {
     let runtime = Runtime::prepare(kind, work)?;
     let check = || -> Result<()> {
         let mut command = runtime.command(work, &[])?;
@@ -330,14 +366,21 @@ fn probe_inference(kind: &str, work: &Path) -> Result<(&'static str, String)> {
             "{OFFLINE_SYSTEM_LIBRARIES} or {OFFLINE_PYTHON_STDLIB} cannot load the pinned runtime"
         )
     })?;
-    if let Some(server) = runtime.server {
-        Ok(("llama_server_sha256", server.sha))
+    if runtime.server.is_some() {
+        let answers = runtime.device(work, device_setting()?).ok();
+        let server = runtime.server.context("missing llama-server")?;
+        Ok((
+            "llama_server_sha256",
+            server.sha,
+            answers.map(|choice| choice.record),
+        ))
     } else {
         Ok((
             "hf_records_sha256",
             runtime
                 .records_pin
                 .context("missing verified HF RECORD pin")?,
+            None,
         ))
     }
 }

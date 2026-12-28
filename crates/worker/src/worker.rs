@@ -32,6 +32,9 @@ struct Config {
     #[serde(default)]
     source_grant_protected: Vec<PathBuf>,
     scratch_access: Option<ScratchAccess>,
+    /// The GPU admission of one private answer check or score. It is apart
+    /// from `admission`, which needs the GPU permission of weight edits.
+    gpu_admission: Option<GpuAdmission>,
     hgn_edit: Option<hgn_edit::Config>,
     indexed_scratch_root: Option<PathBuf>,
     engine: PathBuf,
@@ -60,6 +63,17 @@ struct Config {
     engine_stall_secs: u64,
     #[serde(default = "engine_log_cap")]
     engine_log_cap_bytes: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GpuAdmission {
+    /// As `exl3_gpu_queue`.
+    queue: Option<PathBuf>,
+    /// As `hf_gguf_build_queue`.
+    build_queue: Option<PathBuf>,
+    /// As `admission`.
+    wrapper: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -411,6 +425,18 @@ impl Config {
                 "invalid HGN build wrapper"
             );
             hgn_edit::read_key(&edit.grant_key_file)?;
+        }
+        if let Some(gpu) = &cfg.gpu_admission {
+            ensure!(
+                cfg.scratch_access.is_some(),
+                "gpu_admission belongs to one private job"
+            );
+            for path in [&gpu.queue, &gpu.build_queue, &gpu.wrapper]
+                .into_iter()
+                .flatten()
+            {
+                absolute(path)?;
+            }
         }
         if let Some(access) = &cfg.scratch_access {
             token(&access.job_id)?;
@@ -4353,6 +4379,9 @@ fn main() {
     let result = (|| -> Result<Option<Value>> {
         let args: Vec<_> = env::args().skip(1).collect();
         match args.as_slice() {
+            [op, supervisor, marker, engine @ ..] if op == "admitted" => {
+                process::admitted(supervisor.parse()?, Path::new(marker), engine)
+            }
             [op] if op == "rpc" => {
                 // Only a transfer chunk can be larger than other requests.
                 let mut body = Vec::new();
@@ -4371,7 +4400,8 @@ fn main() {
                     Rpc::Protocol => json!({"protocol": PROTOCOL}),
                     // Read-only: it creates no state and starts no job.
                     Rpc::SettingsProbe { settings } => {
-                        let (_, _, applied) = configure::build(&settings, true, None)?;
+                        let (cfg, _, mut applied) = configure::build(&settings, true, None)?;
+                        process::resolve_device(&cfg, &mut applied.snapshot.effective);
                         to_value(worker_settings::ProbeReply {
                             digest: settings.digest.clone(),
                             effective: applied.snapshot.effective,

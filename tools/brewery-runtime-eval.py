@@ -1,4 +1,4 @@
-"""Offline CPU generation adapter. The engine supplies the verified model and inputs."""
+"""Offline generation adapter. The engine supplies the verified model, inputs and device."""
 
 import base64
 import csv
@@ -225,14 +225,42 @@ def server_request(method, route, timeout, payload=None, limit=1 << 20):
         conn.close()
 
 
+# The version of `receipt.json`: what the server itself reported about its device.
+RECEIPT_PROTOCOL = 3
+DEVICE_LINE = re.compile(rb"llama_prepare_model_devices: using device (\S+) \(")
+# The offload count only repeats the request. The buffers say where weights are.
+OFFLOAD_LINE = re.compile(rb"load_tensors: offloaded (\d+)/(\d+) layers to GPU")
+BUFFER_LINE = re.compile(rb"load_tensors:\s+(\S+) model buffer size =\s+(\d+\.\d+) MiB")
+
+
+def watch(log, found):
+    """Keep the device, the offloaded layers and the weight buffers of the server log. Drop the rest."""
+    for line in log:
+        if match := DEVICE_LINE.search(line):
+            found["device"] = match[1].decode("ascii", "replace")
+        elif match := OFFLOAD_LINE.search(line):
+            found["layers"] = [int(match[1]), int(match[2])]
+        elif match := BUFFER_LINE.search(line):
+            found["buffers"].append([match[1].decode("ascii", "replace"), float(match[2])])
+
+
 @contextmanager
-def llama_server(server, model, threads, *flags):
+def llama_server(server, model, threads, *flags, device=None):
+    # `device` is the GPU that the engine put in the sandbox. All layers go
+    # there, and the server log at level 4 says where they went.
+    layers = (["-ngl", "999", "-fa", "on", "--device", device, "-lv", "4"] if device
+              else ["-ngl", "0", "--log-disable"])
+    found = {"device": None, "layers": None, "buffers": []}
     with subprocess.Popen(
-        [server, "-m", model, "-t", str(threads), "-ngl", "0",
+        [server, "-m", model, "-t", str(threads), *layers,
          "--fit", "off", "--offline", "--jinja", "--no-warmup", "--no-context-shift",
-         "--host", "inference.sock", "--no-webui", "--timeout", "7200", "--log-disable", *flags],
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+         "--host", "inference.sock", "--no-webui", "--timeout", "7200", *flags],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE if device else subprocess.DEVNULL,
     ) as process:
+        watcher = threading.Thread(target=watch, args=(process.stderr, found), daemon=True) if device else None
+        if watcher:
+            watcher.start()
         try:
             deadline = time.monotonic() + 7200
             while process.poll() is None and time.monotonic() < deadline:
@@ -248,9 +276,16 @@ def llama_server(server, model, threads, *flags):
                 time.sleep(0.1)
             else:
                 raise ValueError("llama-server did not become ready")
+            # The load lines precede readiness; the reader can lag behind.
+            deadline = time.monotonic() + 10
+            while device and (None in found.values() or not found["buffers"]) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            Path("receipt.json").write_text(json.dumps({"protocol": RECEIPT_PROTOCOL, **found}))
             yield
         finally:
             process.kill()
+            if watcher:
+                watcher.join(10)
     Path("inference.sock").unlink(missing_ok=True)
 
 
@@ -341,7 +376,7 @@ def answers(request):
 
     with llama_server(request["server"], Path(request["model"]), request["threads"], "--special",
                       "-c", str(slots * (cap + PROMPT_TOKENS)), "--parallel", str(slots),
-                      "--threads-http", str(slots + 1)):
+                      "--threads-http", str(slots + 1), device=request.get("device")):
         return counted(answer, request["prompts"], slots)
 
 
@@ -358,7 +393,8 @@ def judge_chat(request):
     # No prompt copies in more RAM: the memory estimate does not count them.
     with llama_server(request["server"], Path(request["model"]), request["threads"],
                       "-c", str(32768 * slots), "--parallel", str(slots),
-                      "--threads-http", str(slots + 1), "--cache-ram", "0", "--ctx-checkpoints", "2"):
+                      "--threads-http", str(slots + 1), "--cache-ram", "0", "--ctx-checkpoints", "2",
+                      device=request.get("device")):
         return counted(reply, request["requests"], slots)
 
 

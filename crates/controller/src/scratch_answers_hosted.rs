@@ -316,7 +316,8 @@ async fn relay(
         false => Some(keep(&app, &run, verdicts).await),
     };
     match (result, kept) {
-        (Some(Ok(())), Some(Ok(report))) => {
+        (Some(Ok(())), Some(Ok(mut report))) => {
+            report.device = run.device.clone();
             run.report = Some(report);
             run.state = RunState::Succeeded;
         }

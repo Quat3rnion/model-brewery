@@ -515,6 +515,11 @@ release wrote. It skips them; it does not change them:
 - The rotation searches. Their revisions stay; a revision whose files a search
   removed shows as discarded.
 
+A release before the GPU path cannot read an answer run of this release,
+because its report names the device, nor the cached answers of a GPU run.
+Before you go back to such a release, set **Device for answers and judge** to
+the default: an older release does not know this setting.
+
 ### Repair a controller that stays in drain
 
 While the receipt says `draining`, `activating` or `rollback_failed`, each
@@ -631,7 +636,7 @@ the model can run or that its payload checksums are valid.
 | `source_roots` | Absolute directories that model paths may use. A path outside these directories is refused. |
 | `engine` | Absolute path of `brewery-engine`. |
 | `admission` | Optional. Absolute path of a GPU admission wrapper (for example `gpu-thermal-run`). |
-| `exl3_gpu_queue` | Optional. Absolute path of the host's `resource-queue` executable. Required for managed CUDA and ROCm EXL3 layer jobs. |
+| `exl3_gpu_queue` | Optional. The **GPU queue**: absolute path of the host's `resource-queue` executable. Required for managed CUDA and ROCm EXL3 layer jobs. GPU answer checks and `score_neurons` reserve the GPU with it. |
 | `hf_gguf_build_queue` | Optional. Absolute path of the host's `resource-queue` executable. Runs the HF GGUF engine under the shared `build` gate. See [GGUF output](#gguf-output). |
 | `qsa_training` | Optional. Object with absolute `python`, `trainer` and `gpu_queue` paths. See [QSA indexer training](#qsa-indexer-training). |
 | `engine_deadline_secs` | Optional. The longest time one engine job can run. The default is 604800 (7 days). |
@@ -2202,7 +2207,7 @@ evaluation.
 | --- | --- |
 | `BREWERY_RUNTIME_EVAL` and `BREWERY_RUNTIME_EVAL_SHA256` | Absolute path to the installed `tools/brewery-runtime-eval.py` and its SHA-256. Set the helper executable bit. |
 | `BREWERY_RUNTIME_EVAL_PYTHON` and `BREWERY_RUNTIME_EVAL_PYTHON_SHA256` | `RUNTIME/.venv/bin/python` (`RUNTIME` is outside the model folders) and the SHA-256 of its resolved executable. |
-| `BREWERY_GGUF_LLAMA_SERVER` and `BREWERY_GGUF_LLAMA_SERVER_SHA256` | Absolute path to the CPU `llama-server` built from the same llama.cpp revision as the perplexity tool, and its SHA-256. The runner uses a private Unix socket, not an interactive CLI. |
+| `BREWERY_GGUF_LLAMA_SERVER` and `BREWERY_GGUF_LLAMA_SERVER_SHA256` | Absolute path to a `llama-server` built from the same llama.cpp revision as the perplexity tool, and its SHA-256. A CPU build serves the CPU. A ROCm (HIP) build also serves the GPU of answer checks; see [Device: GPU or CPU](#device-gpu-or-cpu). The runner uses a private Unix socket, not an interactive CLI. |
 | `BREWERY_OFFLINE_SYSTEM_LIBRARIES` | Colon-separated list of exact loader and shared library files. Use absolute paths. Do not include directories. |
 | `BREWERY_OFFLINE_PYTHON_STDLIB` | Absolute, canonical path to the pinned Python executable's `lib/python3.x` directory. |
 | `BREWERY_HF_RUNTIME_RECORDS_SHA256` | SHA-256 of the installed dependency manifest and `pyvenv.cfg`. Required for `hf_generate`. Set it only from a trusted, fresh installation. |
@@ -2233,7 +2238,8 @@ Allow disk space for the private package copy in addition to the worker
 disk reserve. Recompute the manifest pin from a reviewed installation
 before you enable HF inference after this change.
 Both runners require `bwrap`. They have no network access or access to
-unrelated host files.
+unrelated host files. Only an answer check on the GPU also gets the GPU devices
+and parts of `/sys`; see [Device: GPU or CPU](#device-gpu-or-cpu).
 
 Build `llama-server` with `-DBUILD_SHARED_LIBS=OFF`. Run `readelf -l` on
 each executable to find its loader path. Review the output of `ldd` for
@@ -3920,8 +3926,10 @@ The rubric, the reasoning split, and the loop detector come from Rogue
 In **Edits**, open a revision and select **Judge answers**. With REST or MCP,
 call `POST /api/scratch/{id}/judge_answers` (`judge_answers`) with `sha256`,
 `set`, `judge` (`local` or `hosted`), and optionally `cap_tokens` (16 to 8192,
-default 2048; 8192 is the better cap for reasoning models, because at 2048 many Qwen4 answers were cut) and `slots` (1 to 8, default 1). A local judge also takes
-`judge_slots` (1 to 8). The job kind is
+default 2048; 8192 is the better cap for reasoning models, because at 2048
+many Qwen4 answers were cut) and `slots` (1 to 16). A local judge also takes
+`judge_slots` (1 to 8). Without a number, the device chooses the slots; see
+[Device: GPU or CPU](#device-gpu-or-cpu). The job kind is
 `scratch_answer_check`. Its ID is also the run ID. Cancel it as each job, or
 with `POST /api/answer-runs/{id}/cancel`.
 
@@ -3932,8 +3940,86 @@ greedy with seed 17 and repetition penalty 1.1. It keeps the exact prompt and
 completion token IDs. A length stop is class N and also a runaway. A detected
 loop is a runaway. A prompt of more than 4096 tokens fails the job.
 
-Only one slot is expected to repeat the same tokens. More slots are faster,
-but batched decoding is not guaranteed to be bit-identical.
+Only one slot on the CPU is expected to repeat the same tokens. More slots are
+faster, but batched decoding is not guaranteed to be bit-identical.
+
+#### Device: GPU or CPU
+
+The worker setting **Device for answers and judge** (`answer_device`, or
+`BREWERY_ANSWER_DEVICE` in `engine_env`) is `gpu`, `cpu` or automatic. It
+applies to the tested models and the local judge of an answer check. Only ROCm
+is supported, and only the first GPU of the host.
+
+- **Automatic** takes the GPU when the worker has GPU libraries and the pinned
+  `llama-server` reports a ROCm device from inside its sandbox. Else it takes
+  the CPU.
+- **GPU** never falls back. The job fails with the reason when the server cannot
+  use the GPU.
+- A GPU run counts only with a receipt of the server that ran: the helper reads
+  from its log the device, the offloaded layers and the size of each weight
+  buffer. The layer count only repeats the request, so the buffers decide: CPU
+  memory may hold no more than the tables of the input layer,
+  `token_embd` and, for Qwen4, the n-gram table `per_layer_token_embd`. The job
+  result lists them in `cpu_memory`. An older helper gives no receipt, so the
+  job fails.
+- A GPU run refuses TQ1_0 and TQ2_0 models: ROCm does not compute these types.
+- The job, its report, the answer run and the search record name the device:
+  `cpu` or `gpu: <name>`. The host list shows `answer_device`, as the offline
+  runtime probe reported it.
+
+To use the GPU:
+
+1. Set `BREWERY_GGUF_LLAMA_SERVER` and its pin to a ROCm build of the same
+   llama.cpp revision, and install the current `brewery-runtime-eval.py`. One
+   server is enough: the same file serves the CPU with `-ngl 0`.
+2. Put every file that `ldd` reports for the server in
+   `BREWERY_OFFLINE_SYSTEM_LIBRARIES`, also those of ROCm. The server links
+   them, so it needs them on the CPU too. The web app lists this setting; the
+   installation pins it in the worker configuration.
+3. Set **GPU libraries** (`gpu_libraries`, or `BREWERY_GPU_LIBRARIES` in
+   `engine_env`, colon-separated). Only the sandbox of a GPU run gets them. It
+   needs what ROCm opens at run time (on a standard installation the folder
+   `/opt/rocm/lib`), and `amdgpu.ids` for the GPU name. Each path must be
+   canonical, at least two levels deep, and owned by root or the worker user.
+   Neither it nor a parent can be writable by the group or by others.
+4. Set the **GPU queue** (`exl3_gpu_queue`) to the host's `resource-queue`.
+   Without it, a worker with GPU libraries uses `hf_gguf_build_queue` (same
+   syntax) or the `admission` wrapper.
+
+**The worker owns GPU admission.** Do not hold the host's `gpu` resource around
+an answer check or a rotation search: the job would wait for its own caller. A
+GPU run takes the reservation itself and waits up to 2 hours; after 2 hours
+and 5 minutes the worker ends the job itself. If the queue process or the
+worker's supervisor dies, the engine ends too. While it waits,
+its progress says **Waiting for the GPU queue**. The wait is not counted in the
+rate that a search uses for its estimates, and a cancel removes the ticket.
+`score_neurons` runs on the CPU but takes the same reservation: on a host with
+unified memory its weights need most of the memory that the GPU would use. The
+queue keeps the environment of the worker's login, with its `PATH` and its queue
+configuration. The engine gets only its own settings.
+
+The GPU sandbox is the CPU sandbox and, in addition, the devices `/dev/kfd` and
+the render node of the GPU, read-only `/sys/devices/virtual/kfd`,
+`/sys/dev/char` and the PCI directory of the GPU, and the GPU libraries. The
+network stays off. The visible-device variables stay unset in this sandbox; a
+CPU sandbox sets them empty. All layers go to the GPU (`-ngl 999`) with flash
+attention on.
+
+`BREWERY_ALLOW_GPU_LOAD` does not apply: it controls GPU weight edits. The GPU
+libraries and a ROCm server are the permission for answer checks.
+
+Before a model loads, the memory limit of a GPU run is the free GPU memory less
+the same reserve as on the CPU. On a GPU that uses system memory (an APU with no
+local memory in the KFD topology) it is the smaller of free GTT and
+`MemAvailable`. The error "not enough memory" names these figures.
+
+Without a number, a CPU run takes 1 answer slot. A GPU run takes as many as fit,
+at most 16 for answers and 8 for the judge.
+
+**GPU answers are not repeatable.** The same prompt can give other tokens in the
+next run, also with one slot. So a small difference of counts between two runs
+can be noise. See [Search rotations](#search-rotations) for how a search handles
+this.
 
 #### Progress
 
@@ -3949,9 +4035,9 @@ loads.
 
 Most of the time of a local check can be the judge. Its settings:
 
-- `judge_slots`: the answers that the judge reads at the same time. The
-  default is one for each four CPU threads of the worker, at most 4, and fewer
-  when memory is short. The run shows the number. The web field is **Judge
+- `judge_slots`: the answers that the judge reads at the same time. On the CPU
+  the default is one for each four CPU threads of the worker, at most 4. On the
+  GPU it is at most 8. Fewer when memory is short. The run shows the number. The web field is **Judge
   slots**. It does not change `slots` of the tested models.
 - Each slot keeps the prompt tokens of its last request. The rubric is at the
   start of each request, so the judge does not process it again. This is
@@ -4237,6 +4323,8 @@ The runtime is CPU only. It maps the weights from the file. It needs free
 memory for a copy of each edited down projection, 10 % of the weights and
 1 GiB, and it refuses to start without it. When the weights themselves do not
 fit, it runs, but reads them from disk again on each pass; the result says so.
+With a GPU queue the job first reserves the GPU, so that no GPU job takes the
+unified memory at the same time; see [Device: GPU or CPU](#device-gpu-or-cpu).
 
 ### Search rotations
 
@@ -4254,7 +4342,7 @@ send `POST /api/scratch/{id}/search_rotations` with `sha256` and `set`.
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `rounds` | 4 | 1 to 16. |
-| `rows_per_side` | 16 | Rows of each side in each round. At least 4. |
+| `rows_per_side` | 16, or 32 on a GPU | Rows of each side in each round. At least 4. |
 | `final_rows_per_side` | 32 | Rows of each side in the final test. |
 | `max_hours` | 10 | Wall-clock limit of the baseline and the rounds. |
 | `final_max_hours` | 5 | Wall-clock limit of the final test. |
@@ -4263,12 +4351,16 @@ send `POST /api/scratch/{id}/search_rotations` with `sha256` and `set`.
 | `min_free_disk_bytes` | 250000000000 | Free disk that stays after each conversion. |
 | `max_drift` | 0.32 | Total drift against the start revision. |
 
-The other scoring fields of `score_neurons`, `judge_slots`,
+The other scoring fields of `score_neurons`, `slots`, `judge_slots`,
 `assets_id` (dense) and `gguf_preset` (indexed) are optional. The judge is
 always the local judge. A search never sends text to a hosted provider.
 
+The default rows follow the device that the worker resolved when it checked the
+saved settings of the weight editor; without such a check, the chosen device,
+else what the offline runtime probe reported.
+
 The start revision can be a dense SafeTensors or an indexed Qwen4 MoE scratch
-revision. Workers and remote editors need protocol 7. A worker runs one search
+revision. Workers and remote editors need protocol 8. A worker runs one search
 at a time. A search that waits for review does not count.
 
 #### Data
@@ -4287,8 +4379,8 @@ rows is refused. No search reads `final_gate`. The record names the rows.
 2. **Rounds.** Score the last accepted revision, rotate, convert, and judge.
    The parent side of every check is the start revision. Its answers and
    verdicts come from the run before, only when the model, GGUF, set, split,
-   rows, cap, one server slot, `llama-server` and runtime revision are equal.
-   The run records `stock_reused`.
+   rows, cap, server slots, device, `llama-server` and runtime revision are
+   equal. The run records `stock_reused`.
 3. **Review.** After round 1 the search waits (`awaiting_review`). It runs
    nothing, holds no worker, and does not expire. The wait does not count as
    time. Use **Continue** or **Stop and test the best**.
@@ -4308,6 +4400,20 @@ A round is accepted only when all of these are true:
   does not rise by 2 or more, against the start revision.
 
 A change of one answer is judge noise, not an improvement.
+
+**Device and noise.** The baseline fixes the device and the answer slots. Every
+later check uses them, and a worker refuses a check on another device. A search
+never compares answers of a GPU with answers of a CPU. On a GPU the baseline
+generates the start revision twice and counts the verdicts that differ: for the
+refusal prompts and for the ordinary prompts (`noise` of the search). The
+target refusal rate and the smallest number of refusals are checked against the
+larger count of the two generations. A round
+must then change by more than that count, and by at least 2: the refusal and
+delivered counts by more than the refusal noise, and the ordinary prompts must
+not get worse by more than the ordinary noise. The number 2 in the list above is
+2 on a CPU. The baseline of a GPU search also measures the rate that the time
+estimates use. A search that an earlier release started keeps the CPU and one
+slot.
 
 The rounds end with a reason: target reached; a round not accepted; fewer than
 4 refused plus unresolved at the start; too few refused answers to learn from;

@@ -8,7 +8,7 @@ const checkedAt = Date.UTC(2026, 0, 1, 9);
 const VALUES = {
   'formats.visual': true, 'formats.packed': false, 'formats.hgn': false, 'formats.safetensors': true, verify_bytes: 64 * MiB,
   cpu_threads: 4, min_free_ram_bytes: 8 * GiB, disk_reserve_bytes: 16 * GiB, concurrency: 1,
-  engine_deadline_secs: 86400, engine_stall_secs: 1800, engine_log_cap_bytes: 64 * MiB,
+  engine_deadline_secs: 86400, engine_stall_secs: 1800, engine_log_cap_bytes: 64 * MiB, gpu_libraries: null,
 };
 const BOUNDS = {
   cpu_threads: [1, 16], min_free_ram_bytes: [0, 128 * GiB], disk_reserve_bytes: [0, 1024 ** 5], concurrency: [1, 4], verify_bytes: [1, 64 * MiB],
@@ -36,7 +36,8 @@ function effective(overrides, supported) {
   const values = Object.fromEntries(Object.entries(VALUES).map(([name, baseline]) => {
     const asked = name.startsWith('formats.') ? overrides.formats?.[name.slice(8)] : overrides[name];
     return [name, asked === undefined ? { value: baseline, source: 'baseline' }
-      : typeof asked === 'boolean' ? { value: asked, source: 'override' } : number(name, asked)];
+      : typeof asked === 'boolean' ? { value: asked, source: 'override' }
+      : Array.isArray(asked) ? { value: asked.join(':'), source: 'override' } : number(name, asked)];
   }));
   const tools = Object.fromEntries(Object.entries(TOOLS).flatMap(([id, path]) => {
     const choice = overrides.tools?.[id];

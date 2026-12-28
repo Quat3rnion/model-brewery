@@ -507,6 +507,10 @@ fn main() {
         return;
     }
     let result = match args.as_slice() {
+        [probe] if probe == "--answer-device" => runtime_eval::answer_device().map(|value| {
+            println!("{value}");
+            0
+        }),
         [probe] if probe == "--qsa-probe" => qsa::probe().map(|value| {
             println!("{value}");
             0

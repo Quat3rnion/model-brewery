@@ -448,6 +448,10 @@ fn an_indexed_revision_is_judged_on_its_private_gguf_against_its_parent() {
         release_qualified: false,
         stock_reused: false,
         runaway_overlap: 0,
+        queued_secs: 0,
+        cpu_memory: vec![],
+        device: "cpu".into(),
+        noise: None,
     };
     fs::write(
         app.path("answer-outcome.json"),
@@ -1030,4 +1034,75 @@ fn a_lost_stage_is_not_resumed_from_a_source_that_changed() {
         "{done}"
     );
     assert_eq!(jobs_of(&app, "verify"), 1, "no stage was inserted");
+}
+
+#[test]
+fn the_verified_device_of_the_editor_chooses_the_default_rows() {
+    let (app, start, sha) = campaign_rig();
+    let db = || rusqlite::Connection::open(app.path("state/admin.db")).unwrap();
+    // The settings that jobs get, and what the worker answered for them.
+    let save = |overrides: Value, verified: Option<(u64, &str)>| {
+        db().execute(
+            "UPDATE infra_host_policy SET body = json_set(body, '$.lanes', json(?1))
+             WHERE worker = 'beta'",
+            [json!({"editor":{"revision":2,"overrides":overrides}}).to_string()],
+        )
+        .unwrap();
+        db().execute(
+            "DELETE FROM infra_lane_evidence WHERE worker = 'beta' AND lane = 'editor'",
+            [],
+        )
+        .unwrap();
+        if let Some((revision, device)) = verified {
+            let body = json!({"verified":{"revision":revision,"binding":"b","checked_at_ms":1,
+                "overrides":overrides,
+                "effective":{"values":{"answer_device_resolved":{"value":device,"source":"baseline"}}}}});
+            db().execute(
+                "INSERT INTO infra_lane_evidence(worker,lane,body) VALUES('beta','editor',?1)",
+                [body.to_string()],
+            )
+            .unwrap();
+        }
+    };
+    // The set has 16 fit rows: the 32 default rows of a GPU do not fit.
+    let started = |status: u16| {
+        let body = json!({"sha256":sha,"set":"contrast","final_rows_per_side":4,"rounds":1});
+        app.json(
+            "POST",
+            &format!("/api/scratch/{start}/search_rotations"),
+            Some(body),
+            status,
+        )
+    };
+    let libraries = json!({"gpu_libraries":["/opt/rocm/lib"]});
+    for (overrides, verified) in [
+        (libraries.clone(), Some((2, "gpu: Radeon"))),
+        (json!({"answer_device":"gpu"}), None),
+    ] {
+        save(overrides, verified);
+        let reply = started(400);
+        assert!(
+            reply["error"].as_str().unwrap().contains("fit rows"),
+            "{reply}"
+        );
+    }
+    // A check of other settings, and a list of libraries alone, say nothing.
+    for (overrides, verified) in [
+        (libraries.clone(), Some((1, "gpu: Radeon"))),
+        (libraries.clone(), None),
+        (libraries, Some((2, "cpu"))),
+    ] {
+        save(overrides, verified);
+        let reply = started(202);
+        assert_eq!(reply["request"]["rows_per_side"], 16, "{reply}");
+        app.json(
+            "POST",
+            &format!(
+                "/api/rotation-searches/{}/cancel",
+                reply["id"].as_str().unwrap()
+            ),
+            Some(json!({})),
+            200,
+        );
+    }
 }

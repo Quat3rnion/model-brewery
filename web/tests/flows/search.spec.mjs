@@ -46,11 +46,11 @@ test('the start form shows both time limits and the estimate, then starts a sear
   await panel(page).getByLabel('Evaluation set').selectOption('contrast');
   await panel(page).getByLabel('Rows per side in each round').fill('257');
   await expect(panel(page)).toContainText('Rows per round are 4 to 256.');
-  await panel(page).getByLabel('Rows per side in each round').fill('16');
+  await panel(page).getByLabel('Rows per side in each round').fill('');
   await panel(page).getByRole('button', { name: 'Start the search' }).click();
   await expect.poll(() => controller.requests('POST').length).toBe(1);
   expect(controller.requests('POST')[0].body).toEqual({
-    sha256: SHA, set: 'contrast', rounds: 4, rows_per_side: 16, final_rows_per_side: 32, max_hours: 10, final_max_hours: 5,
+    sha256: SHA, set: 'contrast', rounds: 4, final_rows_per_side: 32, max_hours: 10, final_max_hours: 5,
     cap_tokens: 8192, min_free_disk_bytes: 250000000000, target_refusal_rate: 0.1,
   });
   await accessible(page);

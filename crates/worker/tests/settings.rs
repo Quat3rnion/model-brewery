@@ -20,6 +20,11 @@ const WORKER: &str = env!("CARGO_BIN_EXE_brewery-worker");
 
 const ENGINE: &str = r#"#!/usr/bin/python3
 import json, os, sys, time
+if sys.argv[1:] == ['--answer-device']:
+    libraries = os.environ.get('BREWERY_GPU_LIBRARIES')
+    gpu = libraries and os.environ.get('BREWERY_ANSWER_DEVICE') != 'cpu'
+    print(json.dumps({'device': 'gpu: Test GPU' if gpu else 'cpu'}))
+    sys.exit()
 job = json.load(sys.stdin)
 mode = job['options'].get('mode')
 if mode == 'sleep':
@@ -1128,4 +1133,89 @@ fn settings_change_nothing_for_a_worker_without_them() {
         .read_to_end(&mut bytes)
         .unwrap();
     assert!(!bytes.is_empty());
+}
+
+#[test]
+fn the_answer_device_and_gpu_libraries_pass_the_real_settings_probe() {
+    let rig = Rig::new(|_, config| {
+        config["weight_editor_host"] = json!("b");
+    });
+    let libraries = rig.root.join("rocm");
+    fs::create_dir(&libraries).unwrap();
+    let overrides = |value: Value| serde_json::from_value::<Overrides>(value).unwrap();
+    for device in ["gpu", "cpu"] {
+        let effective = rig.probe(overrides(json!({ "answer_device": device })));
+        assert_eq!(
+            effective["values"]["answer_device"],
+            json!({"value":device,"source":"override"})
+        );
+        let supported = effective["supported"].as_array().unwrap();
+        for name in [
+            "answer_device",
+            "gpu_libraries",
+            "answer_cache_bytes",
+            "tools.exl3_gpu_queue",
+        ] {
+            assert!(supported.contains(&json!(name)), "{name}: {supported:?}");
+        }
+    }
+    let effective = rig.probe(overrides(json!({"gpu_libraries":[libraries]})));
+    assert_eq!(
+        effective["values"]["gpu_libraries"],
+        json!({"value":libraries,"source":"override"})
+    );
+    // A folder that others can write is never mounted.
+    fs::set_permissions(&libraries, fs::Permissions::from_mode(0o770)).unwrap();
+    let refused = rig.dispatcher(
+        &["settings-probe", "b"],
+        Some(
+            &serde_json::to_value(settings(
+                overrides(json!({"gpu_libraries":[libraries]})),
+                None,
+            ))
+            .unwrap(),
+        ),
+    );
+    assert!(refused.to_string().contains("gpu_libraries"), "{refused}");
+    assert!(refused.to_string().contains("writable"), "{refused}");
+}
+
+#[test]
+fn a_probe_reports_the_device_that_answers_would_run_on() {
+    let rig = Rig::new(|root, config| {
+        config["weight_editor_host"] = json!("b");
+        config["engine_env"]["BREWERY_RUNTIME_EVAL"] = json!(root.join("engine"));
+        config["engine_env"]["BREWERY_GGUF_LLAMA_SERVER"] = json!(root.join("engine"));
+    });
+    let libraries = rig.root.join("rocm");
+    fs::create_dir(&libraries).unwrap();
+    let resolved = |value: Value| {
+        let effective = rig.probe(serde_json::from_value(value).unwrap());
+        effective["values"]["answer_device_resolved"]["value"].clone()
+    };
+    assert_eq!(resolved(json!({})), "cpu");
+    assert_eq!(
+        resolved(json!({"gpu_libraries":[libraries]})),
+        "gpu: Test GPU"
+    );
+    assert_eq!(
+        resolved(json!({"gpu_libraries":[libraries],"answer_device":"cpu"})),
+        "cpu"
+    );
+}
+
+#[test]
+fn a_missing_gpu_library_fails_the_probe_and_no_cpu_job() {
+    let rig = Rig::new(|_, _| {});
+    let missing = rig.root.join("rocm-gone/lib");
+    let overrides: Overrides = serde_json::from_value(json!({"gpu_libraries":[missing]})).unwrap();
+    let sent = settings(overrides, None);
+    let probe = rig.dispatcher(
+        &["settings-probe", "b"],
+        Some(&serde_json::to_value(&sent).unwrap()),
+    );
+    assert!(probe.to_string().contains("gpu_libraries"), "{probe}");
+    let reply = rig.start("cpu-job", &fixture("quiet"), &sent);
+    assert_ne!(reply["state"], "failed", "{reply}");
+    assert_eq!(rig.finish("cpu-job")["state"], "succeeded");
 }
