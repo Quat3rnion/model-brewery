@@ -39,7 +39,8 @@ const MIN_PROTOCOL: u32 = 2;
 const ANSWERS_PROTOCOL: u32 = 5;
 /// Answer checks name their device from this protocol.
 pub(crate) const DEVICE_PROTOCOL: u32 = 8;
-const SCORE_PROTOCOL: u32 = 6;
+/// Scores of a chosen device in float32.
+pub(crate) const SCORE_PROTOCOL: u32 = 9;
 /// The error of a job that a restart left unstarted. Nothing runs for it.
 pub(crate) const NEVER_RAN: &str =
     "Interrupted job was not running on its worker; not restarted automatically";

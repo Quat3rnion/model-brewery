@@ -2951,9 +2951,14 @@ fn score_engine(t: &Rig, options: &Value) {
         t.root.join("engine"),
         format!(
             "#!/bin/sh\nset -eu\ncat > {input}\nenv > {env}\ntest -f answers-input.json\n\
-             printf scores > scores.safetensors\nprintf '%s\\n' '{outcome}'\n",
+             printf scores > scores.safetensors\n\
+             ran=cpu; [ \"${{BREWERY_ANSWER_DEVICE:-}}\" != gpu ] || ran='gpu: Test GPU'\n\
+             [ ! -f {root}/ran-on ] || ran=$(cat {root}/ran-on)\n\
+             says=',\"precision\":\"float32\"'; [ ! -f {root}/says ] || says=$(cat {root}/says)\n\
+             printf '%s' '{outcome}' | sed \"s/}}$/,\\\"device\\\":\\\"$ran\\\"$says}}/\"\necho\n",
             input = t.root.join("engine-input").display(),
             env = t.root.join("engine-env").display(),
+            root = t.root.display(),
         ),
     )
     .unwrap();
@@ -3166,6 +3171,30 @@ fn a_score_takes_the_device_that_is_asked_and_never_another_one() {
     let failed = rig.t.wait("changed", "failed").to_string();
     assert!(failed.contains("The device changed"), "{failed}");
     assert!(!rig.t.root.join("engine-env").exists());
+}
+
+#[test]
+fn a_score_result_must_name_the_chosen_device_and_float32() {
+    let rig = ScoreRig::new();
+    let fails = |id: &str, ran_on: &str, says: &str| {
+        fs::write(rig.t.root.join("ran-on"), ran_on).unwrap();
+        fs::write(rig.t.root.join("says"), says).unwrap();
+        rig.start(id, rig.env("gpu", true), rig.options.clone());
+        let failed = rig.t.wait(id, "failed");
+        assert!(
+            !rig.t
+                .root
+                .join("b/neuron-scores")
+                .join(format!("{id}.json"))
+                .exists(),
+            "{failed}"
+        );
+    };
+    let float32 = ",\"precision\":\"float32\"";
+    // The GPU was chosen, and a standalone score pins no device.
+    fails("cpu", "cpu", float32);
+    fails("no-type", "gpu: Test GPU", "");
+    fails("bf16", "gpu: Test GPU", ",\"precision\":\"bfloat16\"");
 }
 
 #[test]

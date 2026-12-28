@@ -390,16 +390,9 @@ pub struct Outcome {
     pub scores_sha256: String,
     pub runtime: Runtime,
     /// `cpu` or `gpu: name`.
-    #[serde(default = "cpu")]
     pub device: String,
-    /// The type of the computation, `float32`. Empty: a result of an earlier
-    /// release, which computed in BF16.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    /// The type of the computation: `float32`.
     pub precision: String,
-}
-
-fn cpu() -> String {
-    crate::device::CPU.into()
 }
 
 impl Outcome {
@@ -417,10 +410,18 @@ impl Outcome {
             "neuron score result does not match the job"
         );
         ensure!(
-            options.device.as_deref().is_none_or(|wanted| {
-                crate::device::Device::of(wanted) == crate::device::Device::of(&self.device)
-            }),
-            "neuron scores ran on another device than asked"
+            self.precision == "float32",
+            "neuron scores need float32, not {:?}",
+            self.precision
+        );
+        ensure!(
+            options
+                .device
+                .as_deref()
+                .is_none_or(|wanted| crate::device::same(wanted, &self.device)),
+            "{}: neuron scores ran on {}",
+            crate::device::CHANGED,
+            self.device
         );
         self.answers.check()?;
         let accepted = self.pairs.len();

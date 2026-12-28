@@ -669,7 +669,9 @@ else:
         (root / "score-envelope.json").write_text(json.dumps(envelope))
         opts = dict(envelope["options"])
         opts.pop("taken", None)
+        ran_on = opts.pop("device", "cpu")
         result = dict(**opts, kind=envelope["kind"], schema_version=1, release_qualified=False,
+                      device=ran_on, precision="float32",
                       answers=score_counts, report=dict(accepted=0), pairs=[], scores_sha256="a" * 64,
                       runtime=dict(runtime_sha256="", python_sha256="", torch="", transformers=""))
     if action == "start" and envelope["kind"] == "scratch_answer_check":

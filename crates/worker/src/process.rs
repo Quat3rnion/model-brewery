@@ -1978,6 +1978,19 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         value.is_object(),
         "Engine output is not a JSON object; check private engine-output.json"
     );
+    if let Some(chosen) = scores {
+        // A standalone score pins no device: the chosen one must have run.
+        ensure!(
+            value["device"]
+                .as_str()
+                .is_some_and(|ran| Device::of(ran) == chosen)
+                && value["precision"] == "float32",
+            "neuron scores need float32 on the {}, and the engine reported {} on {}",
+            chosen.name(),
+            value["precision"],
+            value["device"]
+        );
+    }
     let queued_secs = admitted_at.duration_since(started).as_secs();
     if matches!(job.kind.as_str(), judge::JOB | neuron_score::JOB) && queued_secs > 0 {
         value["queued_secs"] = json!(queued_secs);

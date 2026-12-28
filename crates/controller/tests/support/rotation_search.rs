@@ -749,9 +749,12 @@ fn a_search_is_refused_when_it_cannot_keep_the_final_rows_apart() {
     );
     refused(json!({"rows_per_side":17}), 400, "fit rows");
     refused(json!({"sha256":"0".repeat(64)}), 409, "current hash");
-    // Protocol 7 knows no device: a search would fail after its conversion.
-    fs::write(s.t.root.path().join("protocol"), "7").unwrap();
-    refused(json!({}), 409, "worker_update_required");
+    // Protocols 7 and 8 refuse the device of a check or a score: a search would
+    // fail after its conversion and baseline.
+    for old in ["7", "8"] {
+        fs::write(s.t.root.path().join("protocol"), old).unwrap();
+        refused(json!({}), 409, "worker_update_required");
+    }
 }
 
 #[test]
@@ -1171,26 +1174,33 @@ fn the_scores_of_a_search_keep_one_device_and_one_precision() {
     assert_eq!(done["drift"]["precision"], "float32");
     assert_eq!(done["drift"]["device"], "gpu: Test GPU");
 
-    // An older worker computed in BF16 and names no precision.
+    // A result of an older worker names no precision: it is not taken.
     let (judged, mut scores) = good();
     scores[0]["precision"] = json!("");
     let s = Search::new(judged, scores);
     let done = s.run(json!({}));
-    assert!(done["reason"].as_str().unwrap().contains("BF16"), "{done}");
-    assert_eq!(done["rounds"].as_array().unwrap().len(), 1, "{done}");
+    assert_eq!(done["status"], "failed", "{done}");
+}
 
-    // Another GPU measures another reference.
-    let (judged, mut scores) = good();
-    scores[0]["device"] = json!("gpu: Test GPU");
-    scores[1]["device"] = json!("gpu: Another GPU");
-    let s = Search::new(on_gpu(judged, 0), scores);
-    let done = s.run(json!({}));
-    let reason = done["reason"].as_str().unwrap();
-    assert!(
-        reason.contains("drift") && reason.contains("gpu: Another GPU"),
-        "{done}"
-    );
-    assert_eq!(done["rounds"].as_array().unwrap().len(), 2, "{done}");
+/// llama.cpp names the GPU of the answers, PyTorch the GPU of the scores.
+#[test]
+fn every_score_runs_on_the_gpu_of_the_baseline() {
+    let named = |name: &str| {
+        let (judged, mut scores) = good();
+        let mut judged = on_gpu(judged, 0);
+        for entry in &mut judged {
+            entry["device"] = json!("gpu: AMD Radeon 8060S Graphics");
+        }
+        for score in &mut scores {
+            score["device"] = json!(name);
+        }
+        Search::new(judged, scores).run(json!({}))
+    };
+    let same = named("gpu: AMD Radeon 8060S");
+    assert_eq!(same["reason"], "round limit", "{same}");
+    // The first score already, not only a later one.
+    let other = named("gpu: AMD Radeon RX 7900 XTX");
+    assert_eq!(other["status"], "failed", "{other}");
 }
 
 /// A search that an earlier release scored in BF16 has a reference of it.

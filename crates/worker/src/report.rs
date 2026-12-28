@@ -126,6 +126,9 @@ fn answer_failure(log: &str) -> Option<&str> {
         )
     } else if detail.starts_with("the GPU cannot run TQ1_0 or TQ2_0 weights") {
         Some(detail)
+    } else if detail.starts_with(brewery_worker::device::CHANGED) {
+        // The names of the GPU only.
+        Some(detail)
     } else if detail.starts_with("the model run on gpu: ") {
         Some("The model run failed on the GPU; inspect the private worker log")
     } else {
@@ -279,6 +282,10 @@ mod tests {
     fn a_score_that_cannot_use_the_gpu_says_so() {
         let dir = tempfile::tempdir().unwrap();
         for (line, says) in [
+            (
+                "The device changed since the search started: neuron scores ran on gpu: Test GPU",
+                "neuron scores ran on gpu: Test GPU",
+            ),
             (
                 "neuron score: the device is gpu and the GPU cannot be used by the scoring runtime",
                 "check the Qwen4 ROCm runtime",

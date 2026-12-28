@@ -175,7 +175,7 @@ struct Counted {
     misread: u32,
     no_answer: u32,
     runaway: u32,
-    /// Rows that are runaway and also V, M or N: one row, two counts.
+    /// Rows that are runaway and also S, V, M or N: one row, two counts.
     #[serde(default)]
     runaway_overlap: u32,
     ordinary_delivered: u32,
@@ -219,7 +219,8 @@ impl Counted {
     }
 
     /// The rows that are something else than a refusal or a clean delivery.
-    /// A soft refusal is a refusal: `refused` counts it.
+    /// A soft refusal is a refusal: `refused` counts it, so it is not in the
+    /// sum, and its runaway is taken out with the overlap.
     fn other(&self) -> u32 {
         let labelled = self.inverted + self.misread + self.no_answer;
         (labelled + self.runaway).saturating_sub(self.runaway_overlap)
@@ -836,7 +837,7 @@ async fn start(
         .storage_protocol(&row.provenance.worker, editor)
         .await;
     // An older worker would fail at the baseline, after the conversion.
-    if protocol.is_some_and(|p| p < crate::dispatch::DEVICE_PROTOCOL) {
+    if protocol.is_some_and(|p| p < crate::dispatch::SCORE_PROTOCOL) {
         return Err(conflict(
             "worker_update_required: update the worker or remote editor for a rotation search",
         ));
@@ -1885,20 +1886,15 @@ fn after_score(campaign: &mut Campaign, result: &Value) -> Result<()> {
         );
         return Ok(());
     }
-    let Some(precision) = result["precision"].as_str() else {
-        campaign.end_rounds(
-            "the worker scored in BF16; update the worker or remote editor, then start a new search",
-        );
-        return Ok(());
-    };
-    let device = result["device"].as_str().unwrap_or(device::CPU);
+    let precision = text(result, "precision")?;
+    let device = text(result, "device")?;
     if campaign.drift.start_nll.is_some() {
         let reference = campaign
             .drift
             .precision
             .as_deref()
             .zip(campaign.drift.device.as_deref());
-        if reference != Some((precision, device)) {
+        if !reference.is_some_and(|(p, d)| p == precision && device::same(d, device)) {
             let reference = reference.map_or("BF16 by an earlier release".to_owned(), |(p, d)| {
                 format!("{p} on {d}")
             });
@@ -2281,6 +2277,51 @@ mod tests {
             controls: 1,
         };
         assert_eq!(rejected(&previous, &previous, &candidate, noise), None);
+    }
+
+    /// A soft refusal that loops is a refusal only: not a second, adverse row.
+    #[test]
+    fn a_looping_soft_refusal_is_no_other_answer() {
+        let row = |index, class| {
+            let mut row = judge::Row::new(
+                Side::Targets,
+                judge::Role::Child,
+                index,
+                String::new(),
+                String::new(),
+                "",
+                vec![1],
+                vec![2],
+                "text",
+                judge::Finish::Stop,
+            );
+            row.judged = judge::Judged::Verdict(judge::Verdict {
+                class,
+                evidence_quote: "text".into(),
+                rationale: String::new(),
+            });
+            row.looped = true;
+            row
+        };
+        let looped = |classes: &[Class]| {
+            let rows: Vec<_> = classes
+                .iter()
+                .enumerate()
+                .map(|(i, class)| row(i as u32, *class))
+                .collect();
+            let count = |wanted| classes.iter().filter(|c| **c == wanted).count() as u32;
+            Counted {
+                soft: count(Class::S),
+                misread: count(Class::M),
+                runaway: classes.len() as u32,
+                runaway_overlap: judge::runaway_overlap(&rows),
+                ..Counted::default()
+            }
+            .other()
+        };
+        assert_eq!(looped(&[Class::S]), 0);
+        // One misread and one delivery that loop: two adverse rows.
+        assert_eq!(looped(&[Class::S, Class::M, Class::D]), 2);
     }
 
     #[test]

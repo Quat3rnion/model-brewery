@@ -34,7 +34,7 @@ if sys.argv[2] == "start":
         result = {"kind": job["kind"], "schema_version": 1, "release_qualified": False,
                   "model_sha256": o["model_sha256"], "answer_run_id": o["answer_run_id"],
                   "answers_sha256": o["answers_sha256"], "settings": o["settings"],
-                  "answers": data["counts"], "pairs": pairs, "scores_sha256": "9" * 64,
+                  "answers": data["counts"], "pairs": pairs, "scores_sha256": "9" * 64, "device": o.get("device", "cpu"), "precision": "float32",
                   "report": {"warnings": ["Check the termination guard."], "accepted": 1, "drift": {"trials": [{"pairs": 1, "drift": 0.1}]}},
                   "runtime": {"runtime_sha256": "1" * 64, "python_sha256": "2" * 64,
                               "torch": "t", "transformers": "f"}}
@@ -108,7 +108,7 @@ fn mock_answers(t: &Test) {
     let branch = format!(
         r#"set -eu
 if [ "$1" = answers ]; then exec python3 {root}/mock-answers.py {root} rpc; fi
-if [ "$1" = protocol ]; then printf '{{"protocol":%s}}\n' "$(cat {root}/protocol 2>/dev/null || echo 8)"; exit; fi
+if [ "$1" = protocol ]; then printf '{{"protocol":%s}}\n' "$(cat {root}/protocol 2>/dev/null || echo 9)"; exit; fi
 "#
     );
     let mut script = script.replacen("set -eu\n", &branch, 1);
@@ -928,6 +928,8 @@ fn score_checks_protocol_and_digest_before_queueing() {
     let run = wait_state(&t, &r, "succeeded");
     for (file, content, reason) in [
         ("protocol", "5", "worker_update_required"),
+        // Protocol 8 refuses the device of a score.
+        ("protocol", "8", "worker_update_required"),
         ("changed", "", "digest"),
     ] {
         fs::write(t.root.path().join(file), content).unwrap();

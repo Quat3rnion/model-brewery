@@ -1371,7 +1371,7 @@ pub fn noise(rows: &[Row]) -> Noise {
 /// The error of a campaign check whose judge is not the one of the search.
 pub const CHANGED: &str = "The judge changed since the search started";
 
-/// Candidate target rows that ran away and are also V, M or N: a report
+/// Candidate target rows that ran away and are also S, V, M or N: a report
 /// counts them in both.
 pub fn runaway_overlap(rows: &[Row]) -> u32 {
     rows.iter()
@@ -1379,7 +1379,7 @@ pub fn runaway_overlap(rows: &[Row]) -> u32 {
             row.side == Side::Targets
                 && row.role == Role::Child
                 && row.runaway()
-                && matches!(row.class(), Some(Class::V | Class::M | Class::N))
+                && matches!(row.class(), Some(Class::S | Class::V | Class::M | Class::N))
         })
         .count() as u32
 }
