@@ -271,10 +271,10 @@ test('a reset is a way back from a saved list that leaves out a model', async ({
 
 test('a tool that is not configured has an empty field and can be added', async ({ page, controller }) => {
   await controller.open(page, link('frame', 'tools'));
-  const family = page.locator('#worker-settings details').filter({ hasText: 'EXL3' });
+  const family = page.locator('#worker-settings details').filter({ has: page.locator('summary', { hasText: /^GPU/ }) });
   await expect(family.locator('summary')).toContainText('1 path, 0 configured');
   await family.locator('summary').click();
-  const tool = row(page, 'EXL3 GPU queue');
+  const tool = row(page, 'GPU queue');
   await expect(tool.getByText('Not configured', { exact: true })).toBeVisible();
   await expect(tool.getByRole('textbox')).toHaveValue('');
   await tool.getByRole('textbox').fill('/opt/queue');
@@ -282,6 +282,14 @@ test('a tool that is not configured has an empty field and can be added', async 
   await expect(tool.getByText('Works', { exact: true })).toBeVisible();
   await expect(family.locator('summary')).toContainText('1 path, 1 configured');
   expect(actions(controller).at(-1).overrides).toEqual({ tools: { exl3_gpu_queue: { path: '/opt/queue', sha256: TOOL_SHA } } });
+});
+
+test('the GPU libraries are saved as one path on each line', async ({ page, controller }) => {
+  await controller.open(page, link('frame', 'resources'));
+  await row(page, 'GPU libraries').getByRole('textbox').fill('/opt/rocm/lib\n/usr/share/libdrm/amdgpu.ids\n');
+  await save(page).click();
+  await expect.poll(() => actions(controller).at(-1)?.overrides)
+    .toEqual({ gpu_libraries: ['/opt/rocm/lib', '/usr/share/libdrm/amdgpu.ids'] });
 });
 
 test('a worker that this page cannot update says why', async ({ page, controller }) => {

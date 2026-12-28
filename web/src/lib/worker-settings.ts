@@ -5,7 +5,7 @@ import { isActive, isSafeSource, newestFirst, type Tone } from './format';
 import { obj } from './reports';
 import type { JobSummary, Model } from './types';
 
-export type SettingKind = 'switch' | 'count' | 'bytes' | 'duration' | 'choice';
+export type SettingKind = 'switch' | 'count' | 'bytes' | 'duration' | 'choice' | 'paths';
 export type SettingSection = 'weight-reading' | 'resources' | 'job-limits';
 export interface Setting {
   name: string; section: SettingSection; kind: SettingKind; label: string; help: string;
@@ -29,6 +29,7 @@ export const SETTINGS: Setting[] = [
   { name: 'answer_cache_bytes', section: 'resources', kind: 'bytes', label: 'Answer cache quota', help: 'The private cache of judged answers. The oldest runs leave first. Hand labels stay.', units: ['MiB', 'GiB'], unit: 'MiB', min: 1024 ** 2, max: 1024 ** 4, words: 'judge answers privacy storage' },
   { name: 'answer_cache_days', section: 'resources', kind: 'count', label: 'Answer cache retention (days)', help: 'The worker removes stored answers after this time.', min: 1, max: 3650, words: 'judge answers privacy storage' },
   { name: 'answer_device', section: 'resources', kind: 'choice', label: 'Device for answers and judge', help: 'Where answer checks generate and judge. The automatic choice is the GPU when llama-server reports one. A run on the GPU fails if it cannot use it. GPU answers vary between runs.', choices: [{ value: 'gpu', label: 'GPU' }, { value: 'cpu', label: 'CPU' }], words: 'rocm llama server judge' },
+  { name: 'gpu_libraries', section: 'resources', kind: 'paths', label: 'GPU libraries', help: 'Files and folders that only an answer check on the GPU sees, read-only: the ROCm libraries, also those opened at run time. One absolute path on each line. Root or the worker user owns each, and nobody else can write it.', words: 'rocm sandbox hip' },
   { name: 'cpu_threads', section: 'resources', kind: 'count', label: 'CPU threads', help: 'Threads that one job can use.', min: 1, max: 64, words: 'cores processor' },
   { name: 'min_free_ram_bytes', section: 'resources', kind: 'bytes', label: 'Free RAM to keep', help: 'A job does not start when the worker has less free memory than this.', units: ['MiB', 'GiB', 'TiB'], unit: 'GiB', min: 0, max: 16 * 1024 ** 4, words: 'memory minimum' },
   { name: 'disk_reserve_bytes', section: 'resources', kind: 'bytes', label: 'Disk reserve', help: 'Free space that a job must leave on the disk.', units: ['MiB', 'GiB', 'TiB'], unit: 'GiB', min: 0, max: 1024 ** 5, words: 'storage space' },
@@ -67,7 +68,11 @@ export function fromQuantity(s: Setting, { text, unit }: Quantity): number | nul
   return Number.isSafeInteger(n) ? n : null;
 }
 /** A stored value as text with its unit, for example "24 hours". */
-export function showValue(s: Setting, value: number | boolean | string | null | undefined): string {
+export function showValue(s: Setting, value: number | boolean | string | string[] | null | undefined): string {
+  if (Array.isArray(value) || s.kind === 'paths') {
+    const list = Array.isArray(value) ? value : String(value ?? '').split(':').filter(Boolean);
+    return list.length ? list.join(', ') : 'Not set';
+  }
   if (s.choices) return s.choices.find((c) => c.value === value)?.label ?? 'Automatic';
   if (value === null || value === undefined) return 'Not set';
   if (typeof value === 'boolean') return value ? 'On' : 'Off';
@@ -121,7 +126,7 @@ export function laneForSection(lanes: WorkerLane[], section: string, current: st
 export const isCurrent = (lane: WorkerLane) => lane.status === 'verified' && lane.verified?.revision === lane.revision;
 /** The worker takes no settings at all. The controller lists a single unsupported field as not editable. */
 export const tooOld = (lane: WorkerLane) => lane.status === 'unsupported';
-export function verifiedText(s: Setting, v: WorkerEffectiveValue | undefined, asked?: number | boolean | string): string {
+export function verifiedText(s: Setting, v: WorkerEffectiveValue | undefined, asked?: number | boolean | string | string[]): string {
   if (!v) return 'Not reported';
   const shown = showValue(s, v.value);
   if (v.source === 'clamped') return `${shown}, limited by the worker${asked === undefined ? '' : ` (you asked for ${showValue(s, asked)})`}`;
@@ -135,12 +140,16 @@ const ACRONYMS: Record<string, string> = {
   advbench: 'AdvBench', thinkingcap: 'ThinkingCap', stdlib: 'standard library', lib: 'library', dir: 'folder',
 };
 export const toolId = (name: string) => name.replace(/^tools\./, '');
+// The wire name of the GPU queue is older than its use.
+const TOOL_NAMES: Record<string, string> = { exl3_gpu_queue: 'GPU queue' };
 export function toolLabel(id: string): string {
+  if (Object.hasOwn(TOOL_NAMES, id)) return TOOL_NAMES[id];
   const text = id.split('_').map((w) => ACRONYMS[w] ?? w).join(' ').replace('llama cpp', 'llama.cpp');
   return /^(llama|hfr)/.test(text) ? text : text[0].toUpperCase() + text.slice(1);
 }
 const FAMILIES: [string, RegExp][] = [
   ['Weight editing', /^(weight_|compiled_program_|layer_hgn_helper)/],
+  ['GPU', /^exl3_gpu_queue$/],
   ['EXL3', /^exl3_/],
   ['Conversion', /converter|^admission$|_admission$|_build_queue$/],
   ['GGUF and llama.cpp', /^(gguf_|llama_cpp)/],
@@ -190,8 +199,12 @@ export function editValue(lane: WorkerLane, name: string, edit: Edit): { value?:
   if (edit === null) return {};
   if (typeof edit === 'boolean' || typeof edit === 'string') return { value: edit };
   if (Array.isArray(edit)) {
-    const wrong = edit.find(badPath);
-    return wrong === undefined ? { value: edit } : { error: pathProblem(wrong) };
+    // A typed list of paths can have empty lines; an empty one asks for the default.
+    const typed = known.get(name)?.kind === 'paths';
+    const list = typed ? edit.map((path) => path.trim()).filter(Boolean) : edit;
+    if (typed && !list.length) return {};
+    const wrong = list.find(badPath);
+    return wrong === undefined ? { value: list } : { error: pathProblem(wrong) };
   }
   if ('path' in edit) {
     if (!edit.path) return {};
@@ -246,7 +259,8 @@ export function toolAnswer(check: WorkerDraftCheck | undefined, name: string, pa
   const state = check?.effective?.tools[toolId(name)];
   return state && state.requested_path === path ? state : null;
 }
-export const settingLabel = (name: string) => known.get(name)?.label ?? (name === 'directories' ? 'Model directories' : name.startsWith('tools.') ? toolLabel(toolId(name)) : name);
+const FIXED_NAMES: Record<string, string> = { offline_system_libraries: 'System libraries of the offline tools' };
+export const settingLabel = (name: string) => known.get(name)?.label ?? FIXED_NAMES[name] ?? (name === 'directories' ? 'Model directories' : name.startsWith('tools.') ? toolLabel(toolId(name)) : name);
 
 const below = (root: string, path: string) => path === root || path.startsWith(`${root}/`);
 export const holds = (folder: string, path: string) => !path.split('/').includes('..') && below(folder.replace(/\/+$/, ''), path);

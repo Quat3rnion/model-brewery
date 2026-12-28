@@ -19,7 +19,9 @@
   let picked = $state<string>();
   let input = $state<HTMLInputElement>();
   let select = $state<HTMLSelectElement>();
-  const saved = $derived(savedValue(lane.requested, s.name) as number | boolean | string | undefined);
+  let area = $state<HTMLTextAreaElement>();
+  const saved = $derived(savedValue(lane.requested, s.name) as number | boolean | string | string[] | undefined);
+  const lines = $derived(Array.isArray(edit) ? edit : edit === null ? [] : Array.isArray(saved) ? saved : []);
   const seen = $derived(lane.verified?.effective.values[s.name]);
   const old = $derived(tooOld(lane));
   const base = $derived(typeof saved === 'number' && edit !== null ? saved : typeof seen?.value === 'number' ? seen.value : undefined);
@@ -42,7 +44,7 @@
     set(null);
     settle();
     await tick();
-    (input ?? select)?.focus();
+    (input ?? select ?? area)?.focus();
   }
 </script>
 
@@ -52,7 +54,12 @@
     <p class="xs muted" id="{uid}-help">{s.help}</p>
   </div>
   <div class="ask">
-    {#if s.kind === 'choice'}
+    {#if s.kind === 'paths'}
+      <textarea bind:this={area} id={uid} class="input mono" rows="3" value={lines.join('\n')} placeholder={typeof seen?.value === 'string' && seen.source === 'baseline' ? seen.value.split(':').join('\n') : 'Default'} spellcheck="false" autocomplete="off"
+        disabled={disabled || old} aria-invalid={error ? 'true' : undefined} aria-describedby="{error ? `${uid}-error ` : ''}{uid}-help {uid}-seen"
+        oninput={(e) => set(e.currentTarget.value.split('\n'))} onchange={settle} onblur={() => touched = true}></textarea>
+      <FieldError id="{uid}-error" {error} />
+    {:else if s.kind === 'choice'}
       <select bind:this={select} id={uid} class="input" value={typeof edit === 'string' ? edit : edit === null ? '' : typeof saved === 'string' ? saved : ''}
         disabled={disabled || old} aria-describedby="{uid}-help {uid}-seen"
         onchange={(e) => { set(e.currentTarget.value || null); settle(); }}>
@@ -114,6 +121,10 @@
     align-items: flex-start;
     gap: var(--s-2);
     min-width: 0;
+  }
+  textarea {
+    width: 100%;
+    resize: vertical;
   }
   .quantity {
     display: flex;
