@@ -45,8 +45,10 @@ pub struct Lane {
     scratch_env: BTreeMap<String, Value>,
     scratch_gpu_admission: Option<PathBuf>,
     scratch_gpu_env: BTreeMap<String, Value>,
-    /// The admission programs of the original worker, for private jobs.
-    gpu_queues: BTreeMap<String, Value>,
+    /// Settings of the original worker that answer checks and scores get.
+    answer_env: BTreeMap<String, Value>,
+    /// Its GPU admission programs, for the same jobs.
+    gpu_admission: serde_json::Map<String, Value>,
 }
 
 #[derive(Deserialize)]
@@ -289,8 +291,6 @@ impl Lanes {
                 brewery_worker::runtime_eval::LLAMA_PIN,
                 brewery_worker::runtime_eval::OFFLINE_SYSTEM_LIBRARIES,
                 brewery_worker::runtime_eval::OFFLINE_PYTHON_STDLIB,
-                brewery_worker::device::SETTING,
-                brewery_worker::device::LIBRARIES,
                 brewery_worker::judge::JUDGE,
                 brewery_worker::judge::JUDGE_PIN,
                 brewery_worker::heretic::RUNTIME,
@@ -322,12 +322,28 @@ impl Lanes {
                     .filter(|path| {
                         path.is_absolute() && original["engine_env"][locate_edit::GPU_GATE] == "1"
                     });
-            // The worker owns GPU admission: its queues serve private jobs too.
-            let gpu_queues = ["exl3_gpu_queue", "hf_gguf_build_queue", "admission"]
-                .into_iter()
-                .filter(|key| original[*key].is_string())
-                .map(|key| (key.into(), original[key].clone()))
-                .collect();
+            // What only an answer check or a score gets. The worker owns GPU
+            // admission: its queues serve private jobs under their own names.
+            let answer_env = [
+                brewery_worker::device::SETTING,
+                brewery_worker::device::LIBRARIES,
+            ]
+            .into_iter()
+            .filter_map(|name| {
+                original["engine_env"][name]
+                    .as_str()
+                    .map(|v| (name.into(), json!(v)))
+            })
+            .collect();
+            let gpu_admission = [
+                ("queue", "exl3_gpu_queue"),
+                ("build_queue", "hf_gguf_build_queue"),
+                ("wrapper", "admission"),
+            ]
+            .into_iter()
+            .filter(|(_, key)| original[*key].is_string())
+            .map(|(name, key)| (name.into(), original[key].clone()))
+            .collect();
             let scratch_gpu_env = [Backend::Cuda, Backend::Rocm]
                 .into_iter()
                 .flat_map(Backend::env_keys)
@@ -373,7 +389,8 @@ impl Lanes {
                     scratch_env,
                     scratch_gpu_admission,
                     scratch_gpu_env,
-                    gpu_queues,
+                    answer_env,
+                    gpu_admission,
                 },
             );
         }
@@ -582,6 +599,7 @@ impl Lane {
         id: &str,
         pins: &BTreeMap<String, String>,
         backend: Backend,
+        kind: &str,
     ) -> Result<(), Error> {
         use std::io::Write as _;
         let config = self
@@ -605,9 +623,14 @@ impl Lane {
                     .ok_or("Missing scratch GPU admission")?
             );
         }
-        for (key, value) in &self.gpu_queues {
-            if worker_config[key].is_null() {
-                worker_config[key] = value.clone();
+        if matches!(
+            kind,
+            brewery_worker::judge::JOB | brewery_worker::neuron_score::JOB
+        ) {
+            let env = worker_config["engine_env"].as_object_mut().unwrap();
+            env.extend(self.answer_env.clone());
+            if !self.gpu_admission.is_empty() {
+                worker_config["gpu_admission"] = json!(self.gpu_admission);
             }
         }
         worker_config["scratch_access"] = json!({"job_id":id,"paths":pins});
@@ -779,7 +802,8 @@ mod job_file_tests {
             scratch_env: BTreeMap::new(),
             scratch_gpu_admission: None,
             scratch_gpu_env: BTreeMap::new(),
-            gpu_queues: BTreeMap::new(),
+            answer_env: BTreeMap::new(),
+            gpu_admission: Default::default(),
         };
         let jobs = [
             ("running", "weight_propose", State::Running, true),

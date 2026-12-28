@@ -17,6 +17,39 @@ const EXIT_GRACE: Duration = Duration::from_secs(5);
 /// Consecutive unreadable state polls (100 ms each) before the engine stops.
 const STATE_READ_FAILURES: u32 = 50;
 const DEVICE_PROBE_LIMIT: Duration = Duration::from_secs(60);
+/// How long the GPU queue lets a job wait, in seconds.
+const GPU_QUEUE_WAIT: u64 = 7200;
+/// The worker's own end of that wait: the queue did not keep its limit.
+const ADMISSION_LIMIT: Duration = Duration::from_secs(GPU_QUEUE_WAIT + 300);
+const SCORE_LIMIT: Duration = Duration::from_secs(6 * 3600);
+
+/// Why a running job has to stop now. A job that still waits for admission has
+/// only the limit of that wait; the others start when it is admitted.
+fn run_limit(
+    scoring: bool,
+    waiting: bool,
+    since_start: Duration,
+    since_admitted: Duration,
+    deadline: Duration,
+) -> Option<String> {
+    if waiting {
+        (since_start >= ADMISSION_LIMIT).then(|| {
+            format!(
+                "The job waited {} s for the GPU queue and was not admitted",
+                ADMISSION_LIMIT.as_secs()
+            )
+        })
+    } else if scoring && since_admitted >= SCORE_LIMIT {
+        Some("Qwen4 direction exceeded its six-hour runtime limit".to_owned())
+    } else {
+        (since_admitted >= deadline).then(|| {
+            format!(
+                "Engine exceeded the worker deadline of {} s (engine_deadline_secs)",
+                deadline.as_secs()
+            )
+        })
+    }
+}
 
 /// What the engine of an answer check gets from the worker environment.
 const ANSWER_KEYS: &[&str] = &[
@@ -34,21 +67,22 @@ const ANSWER_KEYS: &[&str] = &[
     scratch_eval::registered::CACHE,
 ];
 
-/// The device of one answer check. The pinned engine asks `llama-server` from
-/// inside its sandbox; listing devices loads no model. Without approved GPU
-/// libraries and without a request for the GPU, the CPU serves.
-fn answer_device(w: &Worker, id: &str, job: &Job, work: &Path) -> Result<Device> {
-    let env = &w.cfg.engine_env;
-    let options = judge::Options::parse(&job.options)?;
-    let wanted = device::required(
-        Device::parse(env.get(device::SETTING).map(String::as_str))?,
-        options.stock.as_ref().and_then(|s| s.device.as_deref()),
-    )?;
+/// The device of one answer check, `cpu` or `gpu: name`. The pinned engine
+/// asks `llama-server` from inside its sandbox; listing devices loads no model.
+/// Without approved GPU libraries and without a request for the GPU, the CPU
+/// serves.
+fn probe_device(
+    cfg: &Config,
+    wanted: Option<Device>,
+    work: &Path,
+    cancelled: impl Fn() -> bool,
+) -> Result<String> {
+    let env = &cfg.engine_env;
     let libraries = env.get(device::LIBRARIES).is_some_and(|l| !l.is_empty());
     if wanted == Some(Device::Cpu) || wanted.is_none() && !libraries {
-        return Ok(Device::Cpu);
+        return Ok(device::CPU.into());
     }
-    let mut probe = Command::new(&w.cfg.engine);
+    let mut probe = Command::new(&cfg.engine);
     probe
         .arg("--answer-device")
         .current_dir(work)
@@ -74,11 +108,11 @@ fn answer_device(w: &Worker, id: &str, job: &Job, work: &Path) -> Result<Device>
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        let cancelled = stop_requested() || w.require(id).is_ok_and(|r| r.cancel);
-        if cancelled || started.elapsed() >= DEVICE_PROBE_LIMIT {
+        let stop = cancelled();
+        if stop || started.elapsed() >= DEVICE_PROBE_LIMIT {
             supervised::signal_group(child.id(), libc::SIGKILL);
             child.wait()?;
-            ensure!(!cancelled, "cancel requested");
+            ensure!(!stop, "cancel requested");
             bail!(
                 "the device probe did not end in {} s",
                 DEVICE_PROBE_LIMIT.as_secs()
@@ -99,8 +133,48 @@ fn answer_device(w: &Worker, id: &str, job: &Job, work: &Path) -> Result<Device>
     let reply: Value = serde_json::from_slice(&reply).context("invalid device probe")?;
     reply["device"]
         .as_str()
-        .map(Device::of)
+        .map(str::to_owned)
         .context("invalid device probe")
+}
+
+fn setting_of(cfg: &Config) -> Result<Option<Device>> {
+    Device::parse(cfg.engine_env.get(device::SETTING).map(String::as_str))
+}
+
+fn answer_device(w: &Worker, id: &str, job: &Job, work: &Path) -> Result<Device> {
+    let options = judge::Options::parse(&job.options)?;
+    let wanted = device::required(
+        setting_of(&w.cfg)?,
+        options.stock.as_ref().and_then(|s| s.device.as_deref()),
+    )?;
+    probe_device(&w.cfg, wanted, work, || {
+        stop_requested() || w.require(id).is_ok_and(|r| r.cancel)
+    })
+    .map(|record| Device::of(&record))
+}
+
+/// Add to a settings check the device that answers of these settings would run
+/// on. It is absent for a worker without the answer runtime, and when a
+/// requested GPU cannot be used.
+pub fn resolve_device(cfg: &Config, effective: &mut worker_settings::Effective) {
+    if ![runtime_eval::HELPER, runtime_eval::LLAMA]
+        .iter()
+        .all(|key| cfg.engine_env.contains_key(*key))
+    {
+        return;
+    }
+    let resolved = tempfile::tempdir()
+        .map_err(anyhow::Error::from)
+        .and_then(|work| probe_device(cfg, setting_of(cfg)?, work.path(), || false));
+    if let Ok(record) = resolved {
+        effective.values.insert(
+            "answer_device_resolved".into(),
+            worker_settings::EffectiveValue {
+                value: json!(record),
+                source: worker_settings::Source::Baseline,
+            },
+        );
+    }
 }
 
 /// What reserves the GPU of this host for one job. The worker owns this
@@ -118,11 +192,19 @@ fn gpu_reservation(w: &Worker, id: &str) -> Option<Reservation> {
         .engine_env
         .get(device::LIBRARIES)
         .is_some_and(|l| !l.is_empty());
-    let queue = w.cfg.exl3_gpu_queue.as_ref().or(w
+    let scoped = w.cfg.gpu_admission.as_ref();
+    let queue = w
         .cfg
-        .hf_gguf_build_queue
+        .exl3_gpu_queue
         .as_ref()
-        .filter(|_| libraries));
+        .or_else(|| scoped?.queue.as_ref())
+        .or_else(|| {
+            w.cfg
+                .hf_gguf_build_queue
+                .as_ref()
+                .or_else(|| scoped?.build_queue.as_ref())
+                .filter(|_| libraries)
+        });
     if let Some(queue) = queue {
         let holder = format!("brewery-gpu-{}-{id}", std::process::id());
         return Some(Reservation {
@@ -139,7 +221,7 @@ fn gpu_reservation(w: &Worker, id: &str) -> Option<Reservation> {
                 "--purpose",
                 "Brewery model work on the GPU",
                 "--wait",
-                "7200",
+                &GPU_QUEUE_WAIT.to_string(),
                 "--max-hold",
                 "86400",
                 "--",
@@ -148,7 +230,12 @@ fn gpu_reservation(w: &Worker, id: &str) -> Option<Reservation> {
             .to_vec(),
         });
     }
-    let wrapper = w.cfg.admission.as_ref().filter(|_| libraries)?;
+    let wrapper = w
+        .cfg
+        .admission
+        .as_ref()
+        .or_else(|| scoped?.wrapper.as_ref())
+        .filter(|_| libraries)?;
     Some(Reservation {
         program: wrapper.clone(),
         args: vec!["--wait".into(), "--".into()],
@@ -159,7 +246,7 @@ impl Reservation {
     /// The queue keeps the launch environment of the supervisor, which it
     /// needs to find its programs and its store. The engine gets only the
     /// environment of `engine`. `admitted` marks the end of the wait.
-    fn command(&self, engine: &Command, admitted: &Path) -> Command {
+    fn command(&self, worker: &Path, engine: &Command, admitted: &Path) -> Command {
         let mut command = Command::new(&self.program);
         command.args(&self.args).args(["/usr/bin/env", "-i"]);
         for (key, value) in engine.get_envs() {
@@ -171,12 +258,73 @@ impl Reservation {
             }
         }
         command
-            .args(["/bin/sh", "-c", r#": > "$1"; shift; exec "$@""#, "sh"])
+            .arg(worker)
+            .arg("admitted")
+            .arg(std::process::id().to_string())
             .arg(admitted)
             .arg(engine.get_program())
             .args(engine.get_args());
         command
     }
+}
+
+/// The admitted end of a queued job. The queue starts it in a session of its
+/// own, which a dead supervisor or queue does not reach. So it watches the
+/// queue process, a child of the supervisor, and ends the engine with it.
+pub fn admitted(supervisor: u32, marker: &Path, engine: &[String]) -> Result<Option<Value>> {
+    let mut queue = std::process::id();
+    while ppid(queue).context("the supervisor of this job ended")? != supervisor {
+        queue = ppid(queue)
+            .filter(|pid| *pid > 1)
+            .context("the supervisor of this job ended")?;
+    }
+    // Readable when the queue process has ended.
+    let watched = unsafe { libc::syscall(libc::SYS_pidfd_open, queue, 0) };
+    ensure!(watched >= 0, "cannot watch the GPU queue");
+    let watched = unsafe { std::os::fd::OwnedFd::from_raw_fd(watched as i32) };
+    ensure!(
+        queue == std::process::id() || ppid(queue) == Some(supervisor),
+        "the supervisor of this job ended"
+    );
+    let (program, args) = engine.split_first().context("no engine")?;
+    File::create(marker)?;
+    let parent = std::process::id() as libc::pid_t;
+    let mut command = Command::new(program);
+    command.args(args);
+    // SAFETY: prctl and getppid are safe after fork.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0
+                || libc::getppid() != parent
+            {
+                return Err(std::io::Error::other("the admitted process ended"));
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn()?;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        let mut ended = libc::pollfd {
+            fd: watched.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // When this process is the queue itself, it cannot have ended.
+        if unsafe { libc::poll(&mut ended, 1, 100) } > 0 {
+            child.kill()?;
+            child.wait()?;
+            std::process::exit(1);
+        }
+    };
+    use std::os::unix::process::ExitStatusExt as _;
+    std::process::exit(
+        status
+            .code()
+            .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)),
+    )
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -1613,7 +1761,8 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
     }
     let queued = reservation.is_some();
     if let Some(reservation) = &reservation {
-        let mut queue = reservation.command(&command, &base.join(report::ADMITTED));
+        let mut queue =
+            reservation.command(&env::current_exe()?, &command, &base.join(report::ADMITTED));
         if let Some((requested, configured, slot)) = &cpu_cap {
             resources::cap_cpu(&mut queue, *requested, configured.as_deref(), *slot)?;
         }
@@ -1659,18 +1808,14 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
             waiting = false;
             admitted_at = Instant::now();
         }
-        let limit = if qwen4_direction && started.elapsed() >= Duration::from_secs(6 * 3600) {
-            Some("Qwen4 direction exceeded its six-hour runtime limit".to_owned())
-        } else if !waiting && admitted_at.elapsed() >= deadline {
-            Some(format!(
-                "Engine exceeded the worker deadline of {} s (engine_deadline_secs)",
-                deadline.as_secs()
-            ))
-        } else if stop_requested() {
-            Some("Worker supervisor was asked to stop".to_owned())
-        } else {
-            None
-        };
+        let limit = run_limit(
+            qwen4_direction,
+            waiting,
+            started.elapsed(),
+            admitted_at.elapsed(),
+            deadline,
+        )
+        .or_else(|| stop_requested().then(|| "Worker supervisor was asked to stop".to_owned()));
         if let Some(reason) = limit
             && stopping.is_none()
         {
@@ -2405,5 +2550,36 @@ fn reap_adopted() {
         if unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } <= 0 {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    #[test]
+    fn a_wait_for_admission_ends_and_the_run_limits_start_at_admission() {
+        let hours = |h: u64| Duration::from_secs(h * 3600);
+        let deadline = hours(12);
+        let limit = |scoring, waiting, since_start, since_admitted| {
+            run_limit(scoring, waiting, since_start, since_admitted, deadline)
+        };
+        let wait = Duration::from_secs(GPU_QUEUE_WAIT);
+        assert_eq!(limit(false, true, wait, wait), None);
+        let error = limit(true, true, ADMISSION_LIMIT, ADMISSION_LIMIT).unwrap();
+        assert!(error.contains("GPU queue"), "{error}");
+        // Two hours in the queue take nothing from the six hours of scoring.
+        assert_eq!(limit(true, false, hours(7), hours(5)), None);
+        assert!(
+            limit(true, false, hours(8), hours(6))
+                .unwrap()
+                .contains("six-hour")
+        );
+        assert_eq!(limit(false, false, hours(14), hours(11)), None);
+        assert!(
+            limit(false, false, hours(14), hours(12))
+                .unwrap()
+                .contains("deadline")
+        );
     }
 }

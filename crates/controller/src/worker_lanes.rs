@@ -431,18 +431,32 @@ fn job_overrides(
         .unwrap_or((row.revision, Overrides::default())))
 }
 
-/// What the saved editor settings say about the answer device of a host: a
-/// chosen device, or with GPU libraries the GPU. The offline probe runs with
-/// the installed configuration and does not see them.
+/// Whether answers of this host's editor jobs run on the GPU: the device that
+/// the worker resolved when it verified the settings that jobs get now, else a
+/// chosen device. `None`: these say nothing, and the offline probe of the
+/// installed configuration does.
 pub(crate) fn editor_answers_on_gpu(app: &App, host: &str) -> Result<Option<bool>, Error> {
-    let overrides = editor_overrides(app, host)?;
-    Ok(match overrides.answer_device {
-        Some(device) => Some(device == brewery_worker::device::Device::Gpu),
-        None => overrides
-            .gpu_libraries
-            .is_some_and(|libraries| !libraries.is_empty())
-            .then_some(true),
-    })
+    use brewery_worker::device::Device;
+    let Some(admin) = &app.admin else {
+        return Ok(None);
+    };
+    let db = admin.db.lock().map_err(|_| "admin storage unavailable")?;
+    let row = Policy::load(&db, host)?
+        .lanes
+        .remove(lane_key(Lane::Editor))
+        .unwrap_or_default();
+    let (revision, overrides) = job_overrides(&db, host, Lane::Editor, &row)?;
+    let resolved = load_evidence(&db, host, Lane::Editor)?
+        .verified
+        .filter(|v| !v.stale && v.revision == revision && v.overrides == raw(&overrides))
+        .and_then(|v| {
+            v.effective["values"]["answer_device_resolved"]["value"]
+                .as_str()
+                .map(Device::of)
+        });
+    Ok(resolved
+        .or(overrides.answer_device)
+        .map(|device| device == Device::Gpu))
 }
 
 /// The disk reserve that the saved settings give the editor jobs of a host.

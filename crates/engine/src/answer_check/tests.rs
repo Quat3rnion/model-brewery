@@ -388,6 +388,8 @@ fn the_counts_of_a_helper_run_become_progress() {
 #[test]
 fn a_gpu_run_needs_the_receipt_of_the_process_that_ran() {
     let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().canonicalize().unwrap().join("m.gguf");
+    weights(&model, &[("blk.0.ffn_down.weight", 0, 16)]);
     let check = |receipt: Option<Value>| {
         let path = dir.path().join("receipt.json");
         match receipt {
@@ -396,10 +398,10 @@ fn a_gpu_run_needs_the_receipt_of_the_process_that_ran() {
                 let _ = fs::remove_file(&path);
             }
         }
-        check_receipt(dir.path(), Some("ROCm0"))
+        check_receipt(dir.path(), Some("ROCm0"), &model)
     };
     check(Some(
-        json!({"protocol":2,"device":"ROCm0","layers":[29,29]}),
+        json!({"protocol":3,"device":"ROCm0","layers":[29,29],"buffers":[["ROCm0",1.0]]}),
     ))
     .unwrap();
     // An earlier helper ignores the device and writes no receipt.
@@ -408,17 +410,107 @@ fn a_gpu_run_needs_the_receipt_of_the_process_that_ran() {
         error.contains("install the current brewery-runtime-eval.py"),
         "{error}"
     );
+    let on_gpu = json!([["ROCm0", 1.0]]);
     for receipt in [
-        json!({"protocol":2,"device":"ROCm0","layers":[0,29]}),
-        json!({"protocol":2,"device":"ROCm0","layers":[28,29]}),
-        json!({"protocol":2,"device":"ROCm0","layers":[0,0]}),
-        json!({"protocol":2,"device":"ROCm0","layers":null}),
-        json!({"protocol":2,"device":null,"layers":null}),
-        json!({"protocol":2,"device":"ROCm1","layers":[29,29]}),
-        json!({"protocol":1,"device":"ROCm0","layers":[29,29]}),
+        json!({"protocol":3,"device":"ROCm0","layers":[0,29],"buffers":on_gpu}),
+        json!({"protocol":3,"device":"ROCm0","layers":[28,29],"buffers":on_gpu}),
+        json!({"protocol":3,"device":"ROCm0","layers":[0,0],"buffers":on_gpu}),
+        json!({"protocol":3,"device":"ROCm0","layers":null,"buffers":on_gpu}),
+        json!({"protocol":3,"device":null,"layers":null,"buffers":[]}),
+        json!({"protocol":3,"device":"ROCm1","layers":[29,29],"buffers":on_gpu}),
+        // The offload count alone, as the receipt before this one had.
+        json!({"protocol":2,"device":"ROCm0","layers":[29,29]}),
     ] {
         assert!(check(Some(receipt.clone())).is_err(), "{receipt}");
     }
     let _ = fs::remove_file(dir.path().join("receipt.json"));
-    check_receipt(dir.path(), None).unwrap();
+    assert_eq!(check_receipt(dir.path(), None, &model).unwrap(), None);
+}
+
+/// A GGUF with these tensors: name, GGML type and rows of 256 values.
+fn weights(path: &Path, tensors: &[(&str, u32, u64)]) {
+    let mut data = b"GGUF".to_vec();
+    data.extend(3u32.to_le_bytes());
+    data.extend((tensors.len() as u64).to_le_bytes());
+    data.extend(1u64.to_le_bytes());
+    let string = |data: &mut Vec<u8>, text: &str| {
+        data.extend((text.len() as u64).to_le_bytes());
+        data.extend(text.as_bytes());
+    };
+    string(&mut data, "general.architecture");
+    data.extend(8u32.to_le_bytes());
+    string(&mut data, "toy");
+    let mut offset = 0u64;
+    for (name, ty, rows) in tensors {
+        string(&mut data, name);
+        data.extend(2u32.to_le_bytes());
+        data.extend(256u64.to_le_bytes());
+        data.extend(rows.to_le_bytes());
+        data.extend(ty.to_le_bytes());
+        data.extend(offset.to_le_bytes());
+        // F32 is the largest type of these tests.
+        offset += 1024 * rows;
+    }
+    data.resize(data.len().next_multiple_of(32), 0);
+    data.resize(data.len() + offset as usize, 0);
+    fs::write(path, data).unwrap();
+}
+
+#[test]
+fn only_the_input_tables_may_stay_in_cpu_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().canonicalize().unwrap().join("m.gguf");
+    // F32 tables of 4 MiB and 1 MiB, and a layer of 4 MiB.
+    weights(
+        &model,
+        &[
+            ("per_layer_token_embd.weight", 0, 4096),
+            ("token_embd.weight", 0, 1024),
+            ("blk.0.ffn_down.weight", 0, 4096),
+        ],
+    );
+    let check = |buffers: Value| {
+        let receipt = json!({"protocol":3,"device":"ROCm0","layers":[29,29],"buffers":buffers});
+        fs::write(dir.path().join("receipt.json"), receipt.to_string()).unwrap();
+        check_receipt(dir.path(), Some("ROCm0"), &model)
+    };
+    let stays = check(json!([["CPU_Mapped", 5.0], ["ROCm0", 4.0]]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stays,
+        "5 MiB in CPU memory: per_layer_token_embd.weight, token_embd.weight"
+    );
+    assert_eq!(check(json!([["ROCm0", 9.0]])).unwrap(), None);
+    // The layer too, in a CPU or a pinned host buffer: all layers "offloaded".
+    for buffers in [
+        json!([["CPU_Mapped", 45.0], ["ROCm0", 4.0]]),
+        json!([["CPU_Mapped", 5.0], ["ROCm_Host", 40.0], ["ROCm0", 4.0]]),
+        json!([["CPU", 45.0]]),
+        json!([]),
+    ] {
+        let error = format!("{:#}", check(buffers.clone()).unwrap_err());
+        assert!(
+            error.starts_with("the model did not run on ROCm0"),
+            "{buffers}: {error}"
+        );
+    }
+}
+
+#[test]
+fn a_ternary_model_is_refused_on_the_gpu() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (plain, ternary) = (root.join("plain.gguf"), root.join("ternary.gguf"));
+    weights(&plain, &[("blk.0.ffn_down.weight", 8, 4)]);
+    refuse_ternary(&[&plain]).unwrap();
+    for ty in [34, 35] {
+        weights(&ternary, &[("blk.0.ffn_down.weight", ty, 4)]);
+        let error = refuse_ternary(&[&plain, &ternary]).unwrap_err().to_string();
+        assert!(
+            error.starts_with("the GPU cannot run TQ1_0 or TQ2_0 weights")
+                && error.contains("set Device for answers and judge to CPU"),
+            "{error}"
+        );
+    }
 }

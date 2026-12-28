@@ -20,6 +20,11 @@ const WORKER: &str = env!("CARGO_BIN_EXE_brewery-worker");
 
 const ENGINE: &str = r#"#!/usr/bin/python3
 import json, os, sys, time
+if sys.argv[1:] == ['--answer-device']:
+    libraries = os.environ.get('BREWERY_GPU_LIBRARIES')
+    gpu = libraries and os.environ.get('BREWERY_ANSWER_DEVICE') != 'cpu'
+    print(json.dumps({'device': 'gpu: Test GPU' if gpu else 'cpu'}))
+    sys.exit()
 job = json.load(sys.stdin)
 mode = job['options'].get('mode')
 if mode == 'sleep':
@@ -1173,4 +1178,44 @@ fn the_answer_device_and_gpu_libraries_pass_the_real_settings_probe() {
     );
     assert!(refused.to_string().contains("gpu_libraries"), "{refused}");
     assert!(refused.to_string().contains("writable"), "{refused}");
+}
+
+#[test]
+fn a_probe_reports_the_device_that_answers_would_run_on() {
+    let rig = Rig::new(|root, config| {
+        config["weight_editor_host"] = json!("b");
+        config["engine_env"]["BREWERY_RUNTIME_EVAL"] = json!(root.join("engine"));
+        config["engine_env"]["BREWERY_GGUF_LLAMA_SERVER"] = json!(root.join("engine"));
+    });
+    let libraries = rig.root.join("rocm");
+    fs::create_dir(&libraries).unwrap();
+    let resolved = |value: Value| {
+        let effective = rig.probe(serde_json::from_value(value).unwrap());
+        effective["values"]["answer_device_resolved"]["value"].clone()
+    };
+    assert_eq!(resolved(json!({})), "cpu");
+    assert_eq!(
+        resolved(json!({"gpu_libraries":[libraries]})),
+        "gpu: Test GPU"
+    );
+    assert_eq!(
+        resolved(json!({"gpu_libraries":[libraries],"answer_device":"cpu"})),
+        "cpu"
+    );
+}
+
+#[test]
+fn a_missing_gpu_library_fails_the_probe_and_no_cpu_job() {
+    let rig = Rig::new(|_, _| {});
+    let missing = rig.root.join("rocm-gone/lib");
+    let overrides: Overrides = serde_json::from_value(json!({"gpu_libraries":[missing]})).unwrap();
+    let sent = settings(overrides, None);
+    let probe = rig.dispatcher(
+        &["settings-probe", "b"],
+        Some(&serde_json::to_value(&sent).unwrap()),
+    );
+    assert!(probe.to_string().contains("gpu_libraries"), "{probe}");
+    let reply = rig.start("cpu-job", &fixture("quiet"), &sent);
+    assert_ne!(reply["state"], "failed", "{reply}");
+    assert_eq!(rig.finish("cpu-job")["state"], "succeeded");
 }

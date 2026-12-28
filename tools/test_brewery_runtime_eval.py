@@ -104,7 +104,9 @@ import sys
 if "--device" in sys.argv:
     print("0.01 I llama_prepare_model_devices: using device ROCm0 (Test GPU) - 9 MiB free", file=sys.stderr)
     offloaded = "0" if Path(sys.argv[sys.argv.index("-m") + 1]).name == "cpu.gguf" else "29"
-    print(f"0.02 I load_tensors: offloaded {offloaded}/29 layers to GPU", file=sys.stderr, flush=True)
+    print(f"0.02 I load_tensors: offloaded {offloaded}/29 layers to GPU", file=sys.stderr)
+    print("0.03 I load_tensors:   CPU_Mapped model buffer size = 21267.73 MiB", file=sys.stderr)
+    print("0.03 I load_tensors:        ROCm0 model buffer size = 35935.50 MiB", file=sys.stderr, flush=True)
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -196,13 +198,14 @@ class AnswerTests(unittest.TestCase):
                 self.assertEqual(argv[argv.index(flag) + 1], value, flag)
             self.assertNotIn("--log-disable", argv)
             # What the server itself reported, not what was asked for.
-            self.assertEqual(self.receipt, {"protocol": 2, "device": "ROCm0", "layers": [29, 29]})
+            self.assertEqual(self.receipt, {"protocol": 3, "device": "ROCm0", "layers": [29, 29],
+                                            "buffers": [["CPU_Mapped", 21267.73], ["ROCm0", 35935.5]]})
             argv = self.run_helper(dict(request, device=None))[1][0]["argv"]
             self.assertEqual(argv[argv.index("-ngl") + 1], "0")
             self.assertNotIn("--device", argv)
             self.assertNotIn("-fa", argv)
             self.assertIn("--log-disable", argv)
-            self.assertEqual(self.receipt, {"protocol": 2, "device": None, "layers": None})
+            self.assertEqual(self.receipt, {"protocol": 3, "device": None, "layers": None, "buffers": []})
         self.run_helper(dict(answer, device="ROCm0", model="/nowhere/cpu.gguf"))
         self.assertEqual(self.receipt["layers"], [0, 29])
 

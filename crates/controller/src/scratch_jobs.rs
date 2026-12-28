@@ -192,8 +192,14 @@ pub(crate) fn prepare_enqueue(app: &App, mut job: Job, envelope: &Envelope) -> R
     } else {
         locate_edit::Backend::Cpu
     };
-    lane.snapshot_scratch(&job.host, &job.id, &envelope.scratch_pins, backend)
-        .map_err(ApiError::storage)?;
+    lane.snapshot_scratch(
+        &job.host,
+        &job.id,
+        &envelope.scratch_pins,
+        backend,
+        &job.kind,
+    )
+    .map_err(ApiError::storage)?;
     Ok(job)
 }
 

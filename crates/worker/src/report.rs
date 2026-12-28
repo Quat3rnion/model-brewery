@@ -121,7 +121,11 @@ fn answer_failure(log: &str) -> Option<&str> {
             "GPU answers need a device receipt; install the current brewery-runtime-eval.py and set its SHA-256",
         )
     } else if detail.starts_with("the model did not run on ") {
-        Some("The model did not run with all layers on the GPU; check the GPU libraries and memory")
+        Some(
+            "The model did not run with its weights on the GPU; check the GPU libraries and memory",
+        )
+    } else if detail.starts_with("the GPU cannot run TQ1_0 or TQ2_0 weights") {
+        Some(detail)
     } else if detail.starts_with("the model run on gpu: ") {
         Some("The model run failed on the GPU; inspect the private worker log")
     } else {
@@ -238,9 +242,12 @@ mod tests {
             "brewery-engine: the model did not run on ROCm0: llama-server reported device ROCm0 and layers Some([0, 29])",
         );
         assert!(
-            layers.contains("did not run with all layers on the GPU"),
+            layers.contains("did not run with its weights on the GPU"),
             "{layers}"
         );
+        let ternary =
+            "the GPU cannot run TQ1_0 or TQ2_0 weights; set Device for answers and judge to CPU";
+        assert!(says(&format!("brewery-engine: {ternary}")).starts_with(ternary));
         let run = says("brewery-engine: the model run on gpu: Radeon failed: /private/x");
         assert!(
             run.contains("The model run failed on the GPU") && !run.contains("/private"),

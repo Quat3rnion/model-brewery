@@ -1330,6 +1330,9 @@ pub struct Outcome {
     /// Seconds that the job waited for the GPU queue: no part of its rate.
     #[serde(default, skip_serializing_if = "is_zero_secs")]
     pub queued_secs: u64,
+    /// GPU runs: the weights of each model run that stayed in CPU memory.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cpu_memory: Vec<String>,
     /// GPU check of the stock model against itself: see [`noise`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub noise: Option<Noise>,

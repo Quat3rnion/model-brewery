@@ -2751,6 +2751,7 @@ fn judged_answers(editor: bool) {
         stock_reused: false,
         runaway_overlap: 0,
         queued_secs: 0,
+        cpu_memory: vec![],
         device: "cpu".into(),
         noise: None,
     };
@@ -3425,4 +3426,99 @@ fn a_cancel_during_the_device_probe_takes_no_gpu() {
     rig.t.dispatch("cancel", "probing", None);
     rig.t.wait("probing", "cancelled");
     assert!(!rig.at("queue-args").exists(), "nothing was admitted");
+}
+
+/// A local editor's private answer check: the scratch config names its GPU
+/// admission apart from the `admission` of GPU weight edits.
+#[test]
+fn a_scratch_answer_check_takes_its_scoped_gpu_admission() {
+    let rig = GpuRig::new();
+    rig.configure(json!({"BREWERY_ALLOW_GPU_LOAD":"0"}));
+    let mut config: Value = serde_json::from_slice(&fs::read(&rig.t.b).unwrap()).unwrap();
+    let object = config.as_object_mut().unwrap();
+    object.remove("weight_editor_host");
+    object.remove("exl3_gpu_queue");
+    config["gpu_admission"] = json!({"queue": rig.at("gpu-queue")});
+    // Pinned private files outside the worker state, as scratch revisions.
+    let inputs: Vec<_> = ["parent", "child"]
+        .iter()
+        .map(|name| {
+            let path = rig.at("private").join(format!("{name}.gguf"));
+            fs::write(&path, name).unwrap();
+            let sha = format!("{:x}", Sha256::digest(name.as_bytes()));
+            json!({"kind":"gguf","host":"b","path":path,"sha256":sha,"id":"scratch"})
+        })
+        .collect();
+    let paths: serde_json::Map<_, _> = inputs
+        .iter()
+        .map(|i| (i["path"].as_str().unwrap().to_owned(), i["sha256"].clone()))
+        .collect();
+    config["scratch_access"] = json!({"job_id":"private-run","paths":paths});
+    fs::write(&rig.t.b, config.to_string()).unwrap();
+    let rig = GpuRig { inputs, ..rig };
+    rig.start("private-run");
+    rig.t.wait("private-run", "failed");
+    let args = fs::read_to_string(rig.at("queue-args")).unwrap();
+    assert!(args.contains("--resource gpu"), "{args}");
+    assert!(rig.at("engine-env").exists(), "the engine ran");
+}
+
+/// The queue starts the engine in a session of its own, so the end of the
+/// supervisor does not reach it through any process group.
+#[test]
+fn a_killed_supervisor_leaves_no_engine_and_no_queue() {
+    let rig = GpuRig::new();
+    rig.configure(json!({}));
+    rig.script(
+        "engine",
+        &format!(
+            "#!/bin/sh\nif [ \"${{1:-}}\" = --answer-device ]; then\n\
+             printf '%s\\n' '{{\"device\":\"gpu: Test GPU\"}}'; exit; fi\n\
+             cat >/dev/null; echo $$ > {root}/engine-pid; exec sleep 60\n",
+            root = rig.t.root.display()
+        ),
+    );
+    // As resource-queue: the command runs in a new session under the queue.
+    rig.script(
+        "bin/queue-interpreter",
+        &format!(
+            "#!/bin/sh\necho $$ > {root}/queue-pid\n\
+             while [ \"$1\" != -- ]; do shift; done; shift; setsid --wait \"$@\"\n",
+            root = rig.t.root.display()
+        ),
+    );
+    rig.start("orphan");
+    let pid = |name: &str| {
+        fs::read_to_string(rig.at(name))
+            .ok()
+            .and_then(|text| text.trim().parse::<i32>().ok())
+    };
+    rig.until(|| pid("engine-pid").is_some());
+    let (engine, queue) = (pid("engine-pid").unwrap(), pid("queue-pid").unwrap());
+    let stat = |pid: i32| fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    let supervisor: i32 = stat(queue)
+        .rsplit(") ")
+        .next()
+        .and_then(|rest| rest.split(' ').nth(1))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        stat(supervisor).contains("brewery-worker"),
+        "{}",
+        stat(supervisor)
+    );
+    assert_eq!(unsafe { libc::kill(supervisor, libc::SIGKILL) }, 0);
+    let gone = |pid: i32| {
+        let stat = stat(pid);
+        stat.is_empty() || stat.contains(") Z ")
+    };
+    let until = Instant::now() + Duration::from_secs(8);
+    while !(gone(engine) && gone(queue)) {
+        if Instant::now() >= until {
+            unsafe { libc::kill(engine, libc::SIGKILL) };
+            panic!("engine gone {}, queue gone {}", gone(engine), gone(queue));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
 }

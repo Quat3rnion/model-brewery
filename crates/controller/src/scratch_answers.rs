@@ -604,6 +604,9 @@ pub(super) fn finish(
     run.stock_reused = run.campaign.as_ref().map(|_| outcome.stock_reused);
     run.runaway_overlap = run.campaign.as_ref().map(|_| outcome.runaway_overlap);
     let mut safe = json!({"scratch_id":run.scratch_id, "answer_run_id":run.id});
+    if !outcome.cpu_memory.is_empty() {
+        safe["cpu_memory"] = json!(outcome.cpu_memory);
+    }
     match run.judge {
         judge::JudgeKind::Local => {
             let sha = outcome

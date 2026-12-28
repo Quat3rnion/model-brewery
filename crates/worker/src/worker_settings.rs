@@ -234,6 +234,7 @@ pub const NOT_EDITABLE: &[(&str, &str)] = &[
     ("source_grant_host", "installation identity"),
     ("source_grant_protected", "trust root"),
     ("scratch_access", "pinned inputs of one job"),
+    ("gpu_admission", "GPU admission of one private job"),
     ("hgn_edit", "installation identity and grant key"),
     ("indexed_scratch_root", "private state location"),
     (

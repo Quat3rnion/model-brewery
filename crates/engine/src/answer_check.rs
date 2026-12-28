@@ -1,6 +1,7 @@
 //! Judged answer checks: generate with the parent, then with the revision, then
 //! (local judge) read the answers with a second pinned model. Each model is
 //! its own helper run, so the tested model is unloaded before the judge loads.
+use crate::gguf_conversion::inventory::{Model, Namespace};
 use crate::{
     child_budget, child_threads, integrity, progress::Progress, runtime_eval::Runtime, Job,
 };
@@ -238,20 +239,49 @@ pub(crate) fn available_memory() -> Result<u64> {
 
 /// The receipt that the helper writes beside its reply.
 const RECEIPT: &str = "receipt.json";
-const RECEIPT_PROTOCOL: u32 = 2;
+const RECEIPT_PROTOCOL: u32 = 3;
+/// The tables of the input layer. llama.cpp keeps that layer in CPU memory
+/// with every offload request; `per_layer_token_embd` is the n-gram table of
+/// Qwen4.
+const CPU_INPUT: [&str; 4] = [
+    "token_embd.weight",
+    "token_embd.scale",
+    "per_layer_token_embd.weight",
+    "per_layer_token_embd.scale",
+];
+/// GGML types TQ1_0 and TQ2_0: the ROCm backend does not compute them.
+const TERNARY: [u64; 2] = [34, 35];
 
-/// A GPU run counts only when the server that ran reported this device and
-/// all of its layers on it. `--list-devices` says nothing about a run.
-fn check_receipt(work: &Path, gpu: Option<&str>) -> Result<()> {
+/// Refuse models that a GPU run would compute on the CPU.
+fn refuse_ternary(models: &[&Path]) -> Result<()> {
+    for path in models {
+        ensure!(
+            !Model::open(path, Namespace::Stock)?
+                .tensors
+                .values()
+                .any(|tensor| TERNARY.contains(&tensor.ty)),
+            "the GPU cannot run TQ1_0 or TQ2_0 weights; set Device for answers and judge to CPU"
+        );
+    }
+    Ok(())
+}
+
+/// A GPU run counts only when the server that ran reported this device, all
+/// layers on it, and weight buffers outside it that hold no more than the input
+/// tables of `model`. Returns what stays in CPU memory. `--list-devices` says
+/// nothing about a run, and the offload count only repeats the request.
+fn check_receipt(work: &Path, gpu: Option<&str>, model: &Path) -> Result<Option<String>> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Receipt {
         protocol: u32,
         device: Option<String>,
         layers: Option<[u32; 2]>,
+        #[serde(default)]
+        buffers: Vec<(String, f64)>,
     }
     let Some(gpu) = gpu else {
-        return Ok(());
+        return Ok(None);
     };
     let receipt: Receipt = private_bytes(&work.join(RECEIPT), 4096, "device receipt")
         .and_then(|data| Ok(serde_json::from_slice(&data)?))
@@ -263,12 +293,39 @@ fn check_receipt(work: &Path, gpu: Option<&str>) -> Result<()> {
             && receipt.device.as_deref() == Some(gpu)
             && receipt
                 .layers
-                .is_some_and(|[offloaded, all]| all > 0 && offloaded == all),
-        "the model did not run on {gpu}: llama-server reported device {} and layers {:?}",
+                .is_some_and(|[offloaded, all]| all > 0 && offloaded == all)
+            && receipt
+                .buffers
+                .iter()
+                .any(|(name, mib)| name == gpu && *mib > 0.0),
+        "the model did not run on {gpu}: llama-server reported device {}, layers {:?} and buffers {:?}",
         receipt.device.as_deref().unwrap_or("none"),
-        receipt.layers
+        receipt.layers,
+        receipt.buffers
     );
-    Ok(())
+    let file = Model::open(model, Namespace::Stock)?;
+    let mut names = Vec::new();
+    let mut allowed = 0;
+    for name in CPU_INPUT {
+        if let Some(tensor) = file.tensors.get(name) {
+            allowed += tensor.bytes(tensor.ty, Namespace::Stock)?;
+            names.push(name);
+        }
+    }
+    names.sort_unstable();
+    let outside: f64 = receipt
+        .buffers
+        .iter()
+        .filter(|(name, _)| name != gpu)
+        .map(|(_, mib)| mib)
+        .sum();
+    // Alignment inside the mapped ranges.
+    let allowed = allowed as f64 / f64::from(1 << 20);
+    ensure!(
+        outside <= allowed * 1.01 + 32.0,
+        "the model did not run on {gpu}: {outside:.0} MiB of weights are in CPU memory, and only the input tables, {allowed:.0} MiB, may be"
+    );
+    Ok((outside > 0.0).then(|| format!("{outside:.0} MiB in CPU memory: {}", names.join(", "))))
 }
 
 /// The most slots of each model that a GPU run takes by itself.
@@ -416,6 +473,11 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     )?;
     let choice = runtime.device(&runtime_dir, wanted)?;
     let gpu = choice.gpu.as_ref().map(|(gpu, _)| gpu);
+    if gpu.is_some() {
+        let mut models = vec![job.inputs[0].path.as_path(), &job.inputs[1].path];
+        models.extend(judge_model.as_ref().map(|(path, _, _)| path.as_path()));
+        refuse_ternary(&models)?;
+    }
     let options = fit_memory(
         &options,
         [&job.inputs[0].path, &job.inputs[1].path],
@@ -427,6 +489,7 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     let slots = options.slots.unwrap_or(1);
     let revision = brewery_worker::gguf_quality::REVISION;
     let mut run = 0;
+    let mut cpu_memory = Vec::new();
     let mut helper = |model: &Path, mut request: Value, phase, total| -> Result<Value> {
         run += 1;
         let work = scratch.path().join(format!("run-{run}"));
@@ -446,7 +509,12 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
             runtime.capture(&mut command, &work)
         })
         .with_context(|| format!("the model run on {} failed", choice.record))?;
-        check_receipt(&work, choice.gpu.as_ref().map(|(_, id)| id.as_str()))?;
+        let gpu_id = choice.gpu.as_ref().map(|(_, id)| id.as_str());
+        if let Some(stays) = check_receipt(&work, gpu_id, model)? {
+            let stays = format!("{phase}: {stays}");
+            eprintln!("brewery-engine: {stays}");
+            cpu_memory.push(stays);
+        }
         let data = private_bytes(&work.join("result.json"), RESULT_LIMIT, "inference reply")?;
         fs::remove_dir_all(&work)?;
         serde_json::from_slice(&data).map_err(|_| anyhow::anyhow!("invalid inference receipt"))
@@ -535,6 +603,7 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
             .map_or(0, |_| judge::runaway_overlap(&stored.rows)),
         device: choice.record.clone(),
         queued_secs: 0,
+        cpu_memory,
         noise,
     })?)
 }

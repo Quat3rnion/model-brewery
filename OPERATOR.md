@@ -3956,8 +3956,13 @@ is supported, and only the first GPU of the host.
 - **GPU** never falls back. The job fails with the reason when the server cannot
   use the GPU.
 - A GPU run counts only with a receipt of the server that ran: the helper reads
-  from its log which device it used and how many layers it put there. All layers
-  must be on the GPU. An older helper gives no receipt, so the job fails.
+  from its log the device, the offloaded layers and the size of each weight
+  buffer. The layer count only repeats the request, so the buffers decide: CPU
+  memory may hold no more than the tables of the input layer,
+  `token_embd` and, for Qwen4, the n-gram table `per_layer_token_embd`. The job
+  result lists them in `cpu_memory`. An older helper gives no receipt, so the
+  job fails.
+- A GPU run refuses TQ1_0 and TQ2_0 models: ROCm does not compute these types.
 - The job, its report, the answer run and the search record name the device:
   `cpu` or `gpu: <name>`. The host list shows `answer_device`, as the offline
   runtime probe reported it.
@@ -3983,7 +3988,9 @@ To use the GPU:
 
 **The worker owns GPU admission.** Do not hold the host's `gpu` resource around
 an answer check or a rotation search: the job would wait for its own caller. A
-GPU run takes the reservation itself and waits up to 2 hours. While it waits,
+GPU run takes the reservation itself and waits up to 2 hours; after 2 hours
+and 5 minutes the worker ends the job itself. If the queue process or the
+worker's supervisor dies, the engine ends too. While it waits,
 its progress says **Waiting for the GPU queue**. The wait is not counted in the
 rate that a search uses for its estimates, and a cancel removes the ticket.
 `score_neurons` runs on the CPU but takes the same reservation: on a host with
@@ -4347,6 +4354,10 @@ send `POST /api/scratch/{id}/search_rotations` with `sha256` and `set`.
 The other scoring fields of `score_neurons`, `slots`, `judge_slots`,
 `assets_id` (dense) and `gguf_preset` (indexed) are optional. The judge is
 always the local judge. A search never sends text to a hosted provider.
+
+The default rows follow the device that the worker resolved when it checked the
+saved settings of the weight editor; without such a check, the chosen device,
+else what the offline runtime probe reported.
 
 The start revision can be a dense SafeTensors or an indexed Qwen4 MoE scratch
 revision. Workers and remote editors need protocol 8. A worker runs one search

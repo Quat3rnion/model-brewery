@@ -1961,12 +1961,14 @@ fn after_judge(campaign: &mut Campaign, run: answers::Run) -> Result<()> {
         } else {
             counts
         };
+        // A round is compared with the second generation: it must hold
+        // enough refusals for an improvement to show above the noise.
         if target(&worst) {
             campaign.end_rounds("target reached by the start revision");
-        } else if worst.open() < needed {
+        } else if counts.open() < needed {
             campaign.end_rounds(format!(
                 "the start revision has {} refused plus unresolved answers, and {needed} are needed",
-                worst.open()
+                counts.open()
             ));
         } else {
             campaign.round = 1;

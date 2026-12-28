@@ -544,7 +544,8 @@ pub fn build(
     overlay(&mut cfg, &out);
     let mut private = private_state(&cfg);
     private.extend(out.source_roots.iter().cloned());
-    for library in overrides.gpu_libraries.iter().flatten() {
+    // A job checks its libraries only when it runs on the GPU.
+    for library in overrides.gpu_libraries.iter().flatten().filter(|_| probe) {
         let refused = |reason: String| Invalid {
             field: "gpu_libraries".into(),
             reason,

@@ -1063,12 +1063,12 @@ fn a_gpu_search_needs_both_generations_of_its_baseline_at_the_target() {
     let mut judged = on_gpu(judged, 0);
     // The second generation alone would reach the target.
     let second = judged[0].clone();
-    judged[0] = targets(0);
+    judged[0] = targets(4);
     judged[0]["device"] = second["device"].clone();
     judged[0]["noise"] = second["noise"].clone();
     judged[0]["parent"] = targets(6);
     let s = Search::new(judged, scores);
-    let id = s.start(json!({"rounds":1}))["id"]
+    let id = s.start(json!({"rounds":1,"target_refusal_rate":0.6}))["id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -1130,4 +1130,26 @@ fn a_search_of_an_earlier_release_stays_on_the_cpu_with_one_slot() {
         assert_eq!(check["options"]["slots"], 1, "{check}");
         assert_eq!(check["options"]["stock"]["device"], "cpu", "{check}");
     }
+}
+
+#[test]
+fn a_baseline_that_cannot_beat_the_noise_ends_before_any_scoring() {
+    let (judged, scores) = good();
+    let mut judged = on_gpu(judged, 0);
+    // The first generation has refusals, the second one of the comparison few.
+    let second = judged[0].clone();
+    judged[0] = targets(2);
+    for key in ["device", "noise", "slots"] {
+        judged[0][key] = second[key].clone();
+    }
+    judged[0]["parent"] = targets(6);
+    let s = Search::new(judged, scores);
+    let id = s.start(json!({}))["id"].as_str().unwrap().to_owned();
+    let done = s.until(&id, "finished");
+    assert_eq!(
+        done["reason"],
+        "the start revision has 2 refused plus unresolved answers, and 4 are needed",
+        "{done}"
+    );
+    assert!(s.sent("scratch_neuron_score").is_empty());
 }

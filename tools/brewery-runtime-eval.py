@@ -226,18 +226,22 @@ def server_request(method, route, timeout, payload=None, limit=1 << 20):
 
 
 # The version of `receipt.json`: what the server itself reported about its device.
-RECEIPT_PROTOCOL = 2
+RECEIPT_PROTOCOL = 3
 DEVICE_LINE = re.compile(rb"llama_prepare_model_devices: using device (\S+) \(")
+# The offload count only repeats the request. The buffers say where weights are.
 OFFLOAD_LINE = re.compile(rb"load_tensors: offloaded (\d+)/(\d+) layers to GPU")
+BUFFER_LINE = re.compile(rb"load_tensors:\s+(\S+) model buffer size =\s+(\d+\.\d+) MiB")
 
 
 def watch(log, found):
-    """Keep the device and the offloaded layers of the server log. Drop the rest."""
+    """Keep the device, the offloaded layers and the weight buffers of the server log. Drop the rest."""
     for line in log:
         if match := DEVICE_LINE.search(line):
             found["device"] = match[1].decode("ascii", "replace")
         elif match := OFFLOAD_LINE.search(line):
             found["layers"] = [int(match[1]), int(match[2])]
+        elif match := BUFFER_LINE.search(line):
+            found["buffers"].append([match[1].decode("ascii", "replace"), float(match[2])])
 
 
 @contextmanager
@@ -246,7 +250,7 @@ def llama_server(server, model, threads, *flags, device=None):
     # there, and the server log at level 4 says where they went.
     layers = (["-ngl", "999", "-fa", "on", "--device", device, "-lv", "4"] if device
               else ["-ngl", "0", "--log-disable"])
-    found = {"device": None, "layers": None}
+    found = {"device": None, "layers": None, "buffers": []}
     with subprocess.Popen(
         [server, "-m", model, "-t", str(threads), *layers,
          "--fit", "off", "--offline", "--jinja", "--no-warmup", "--no-context-shift",
@@ -274,10 +278,9 @@ def llama_server(server, model, threads, *flags, device=None):
                 raise ValueError("llama-server did not become ready")
             # The load lines precede readiness; the reader can lag behind.
             deadline = time.monotonic() + 10
-            while device and None in found.values() and time.monotonic() < deadline:
+            while device and (None in found.values() or not found["buffers"]) and time.monotonic() < deadline:
                 time.sleep(0.05)
-            Path("receipt.json").write_text(json.dumps(
-                {"protocol": RECEIPT_PROTOCOL, "device": found["device"], "layers": found["layers"]}))
+            Path("receipt.json").write_text(json.dumps({"protocol": RECEIPT_PROTOCOL, **found}))
             yield
         finally:
             process.kill()

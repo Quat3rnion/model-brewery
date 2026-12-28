@@ -871,6 +871,7 @@ fn a_local_result_verifies_with_the_device_of_its_report_and_noise() {
         stock_reused: false,
         runaway_overlap: 0,
         queued_secs: 0,
+        cpu_memory: vec![],
         device: device.clone(),
         noise: Some(Noise {
             targets: 1,
