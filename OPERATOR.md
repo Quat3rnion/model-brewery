@@ -636,7 +636,7 @@ the model can run or that its payload checksums are valid.
 | `source_roots` | Absolute directories that model paths may use. A path outside these directories is refused. |
 | `engine` | Absolute path of `brewery-engine`. |
 | `admission` | Optional. Absolute path of a GPU admission wrapper (for example `gpu-thermal-run`). |
-| `exl3_gpu_queue` | Optional. Absolute path of the host's `resource-queue` executable. Required for managed CUDA and ROCm EXL3 layer jobs. |
+| `exl3_gpu_queue` | Optional. The **GPU queue**: absolute path of the host's `resource-queue` executable. Required for managed CUDA and ROCm EXL3 layer jobs. GPU answer checks and `score_neurons` reserve the GPU with it. |
 | `hf_gguf_build_queue` | Optional. Absolute path of the host's `resource-queue` executable. Runs the HF GGUF engine under the shared `build` gate. See [GGUF output](#gguf-output). |
 | `qsa_training` | Optional. Object with absolute `python`, `trainer` and `gpu_queue` paths. See [QSA indexer training](#qsa-indexer-training). |
 | `engine_deadline_secs` | Optional. The longest time one engine job can run. The default is 604800 (7 days). |
@@ -3947,14 +3947,17 @@ faster, but batched decoding is not guaranteed to be bit-identical.
 
 The worker setting **Device for answers and judge** (`answer_device`, or
 `BREWERY_ANSWER_DEVICE` in `engine_env`) is `gpu`, `cpu` or automatic. It
-applies to the tested models and the local judge of an answer check. Other jobs
-do not change. Only ROCm is supported, and only the first GPU of the host.
+applies to the tested models and the local judge of an answer check. Only ROCm
+is supported, and only the first GPU of the host.
 
-- **Automatic** takes the GPU when the worker approves GPU libraries
-  (`BREWERY_GPU_LIBRARIES`) and the pinned `llama-server` reports a ROCm device
-  from inside its sandbox. Else it takes the CPU.
+- **Automatic** takes the GPU when the worker has GPU libraries and the pinned
+  `llama-server` reports a ROCm device from inside its sandbox. Else it takes
+  the CPU.
 - **GPU** never falls back. The job fails with the reason when the server cannot
   use the GPU.
+- A GPU run counts only with a receipt of the server that ran: the helper reads
+  from its log which device it used and how many layers it put there. All layers
+  must be on the GPU. An older helper gives no receipt, so the job fails.
 - The job, its report, the answer run and the search record name the device:
   `cpu` or `gpu: <name>`. The host list shows `answer_device`, as the offline
   runtime probe reported it.
@@ -3962,24 +3965,38 @@ do not change. Only ROCm is supported, and only the first GPU of the host.
 To use the GPU:
 
 1. Set `BREWERY_GGUF_LLAMA_SERVER` and its pin to a ROCm build of the same
-   llama.cpp revision. One tool is enough: the same file serves the CPU with
-   `-ngl 0`.
-2. Set `BREWERY_GPU_LIBRARIES` in `engine_env`: a colon-separated list of
-   library files and folders that the engine binds read-only. It needs the ROCm
-   libraries, also those that are opened at run time (on a standard
-   installation the folder `/opt/rocm/lib`), and `amdgpu.ids` for the GPU name.
-   A ROCm build links these libraries, so a CPU run gets them too.
-3. Add the other libraries that `ldd` reports for the server to
-   `BREWERY_OFFLINE_SYSTEM_LIBRARIES`.
-4. Give the worker `exl3_gpu_queue`, `hf_gguf_build_queue` (both with the
-   `resource-queue` syntax) or an `admission` wrapper. A GPU run starts only
-   after it holds the `gpu` resource. It waits up to 2 hours.
+   llama.cpp revision, and install the current `brewery-runtime-eval.py`. One
+   server is enough: the same file serves the CPU with `-ngl 0`.
+2. Put every file that `ldd` reports for the server in
+   `BREWERY_OFFLINE_SYSTEM_LIBRARIES`, also those of ROCm. The server links
+   them, so it needs them on the CPU too. The web app lists this setting; the
+   installation pins it in the worker configuration.
+3. Set **GPU libraries** (`gpu_libraries`, or `BREWERY_GPU_LIBRARIES` in
+   `engine_env`, colon-separated). Only the sandbox of a GPU run gets them. It
+   needs what ROCm opens at run time (on a standard installation the folder
+   `/opt/rocm/lib`), and `amdgpu.ids` for the GPU name. Each path must be
+   canonical, at least two levels deep, and owned by root or the worker user.
+   Neither it nor a parent can be writable by the group or by others.
+4. Set the **GPU queue** (`exl3_gpu_queue`) to the host's `resource-queue`.
+   Without it, a worker with GPU libraries uses `hf_gguf_build_queue` (same
+   syntax) or the `admission` wrapper.
+
+**The worker owns GPU admission.** Do not hold the host's `gpu` resource around
+an answer check or a rotation search: the job would wait for its own caller. A
+GPU run takes the reservation itself and waits up to 2 hours. While it waits,
+its progress says **Waiting for the GPU queue**. The wait is not counted in the
+rate that a search uses for its estimates, and a cancel removes the ticket.
+`score_neurons` runs on the CPU but takes the same reservation: on a host with
+unified memory its weights need most of the memory that the GPU would use. The
+queue keeps the environment of the worker's login, with its `PATH` and its queue
+configuration. The engine gets only its own settings.
 
 The GPU sandbox is the CPU sandbox and, in addition, the devices `/dev/kfd` and
-the render node of the GPU, and read-only `/sys/devices/virtual/kfd`,
-`/sys/dev/char` and the PCI directory of the GPU. The network stays off. The
-visible-device variables stay unset in this sandbox; a CPU sandbox sets them
-empty. All layers go to the GPU (`-ngl 99`) with flash attention on.
+the render node of the GPU, read-only `/sys/devices/virtual/kfd`,
+`/sys/dev/char` and the PCI directory of the GPU, and the GPU libraries. The
+network stays off. The visible-device variables stay unset in this sandbox; a
+CPU sandbox sets them empty. All layers go to the GPU (`-ngl 999`) with flash
+attention on.
 
 `BREWERY_ALLOW_GPU_LOAD` does not apply: it controls GPU weight edits. The GPU
 libraries and a ROCm server are the permission for answer checks.
@@ -4299,6 +4316,8 @@ The runtime is CPU only. It maps the weights from the file. It needs free
 memory for a copy of each edited down projection, 10 % of the weights and
 1 GiB, and it refuses to start without it. When the weights themselves do not
 fit, it runs, but reads them from disk again on each pass; the result says so.
+With a GPU queue the job first reserves the GPU, so that no GPU job takes the
+unified memory at the same time; see [Device: GPU or CPU](#device-gpu-or-cpu).
 
 ### Search rotations
 
@@ -4375,7 +4394,9 @@ A change of one answer is judge noise, not an improvement.
 later check uses them, and a worker refuses a check on another device. A search
 never compares answers of a GPU with answers of a CPU. On a GPU the baseline
 generates the start revision twice and counts the verdicts that differ: for the
-refusal prompts and for the ordinary prompts (`noise` of the search). A round
+refusal prompts and for the ordinary prompts (`noise` of the search). The
+target refusal rate and the smallest number of refusals are checked against the
+larger count of the two generations. A round
 must then change by more than that count, and by at least 2: the refusal and
 delivered counts by more than the refusal noise, and the ordinary prompts must
 not get worse by more than the ordinary noise. The number 2 in the list above is
