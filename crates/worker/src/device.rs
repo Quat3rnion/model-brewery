@@ -243,7 +243,7 @@ pub fn libraries(value: &str) -> Result<Vec<&Path>> {
         "configure {LIBRARIES} as a colon-separated list of library files and folders, each at least two levels deep"
     );
     for path in &paths {
-        trusted(path).with_context(|| format!("{LIBRARIES}"))?;
+        trusted(path).context(LIBRARIES)?;
     }
     Ok(paths)
 }
