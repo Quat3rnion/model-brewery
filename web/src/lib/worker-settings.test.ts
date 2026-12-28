@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { WorkerLane } from './contract.gen';
 import { ApiError, api, rejectedSubmission } from './api';
-import { SETTINGS, changedFields, compose, convert, fromQuantity, isCheckOf, laneForSection, matches, needsRecord, outsideModels, preparation, readLanes, showValue, toQuantity, tooOld, toolAnswer, toolFamilies, toolLabel, uncheckedTools, verifiedText, weightFix } from './worker-settings';
+import { SETTINGS, changedFields, compose, convert, editValue, fromQuantity, isCheckOf, laneForSection, matches, needsRecord, outsideModels, preparation, readLanes, showValue, toQuantity, tooOld, toolAnswer, toolFamilies, toolLabel, uncheckedTools, verifiedText, weightFix } from './worker-settings';
 
 const GiB = 1024 ** 3;
 const setting = (name: string) => SETTINGS.find((s) => s.name === name)!;
@@ -136,4 +136,13 @@ it('an error reply keeps its code and field', async () => {
     expect(error).toMatchObject({ code: 'invalid_setting', field: 'cpu_threads' });
     expect(rejectedSubmission(error)).toBe(true);
   } finally { globalThis.fetch = fetch; }
+});
+
+it('names the device choice and keeps the automatic one', () => {
+  const device = SETTINGS.find((s) => s.name === 'answer_device')!;
+  expect(['gpu', 'cpu', null, undefined].map((v) => showValue(device, v))).toEqual(['GPU', 'CPU', 'Automatic', 'Automatic']);
+  const lane = { requested: {}, fields: [] } as unknown as Parameters<typeof editValue>[0];
+  expect(editValue(lane, 'answer_device', 'gpu')).toEqual({ value: 'gpu' });
+  expect(editValue(lane, 'answer_device', null)).toEqual({});
+  expect(compose(lane, { answer_device: 'cpu' }).overrides).toEqual({ answer_device: 'cpu' });
 });

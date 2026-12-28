@@ -5,10 +5,12 @@ import { isActive, isSafeSource, newestFirst, type Tone } from './format';
 import { obj } from './reports';
 import type { JobSummary, Model } from './types';
 
-export type SettingKind = 'switch' | 'count' | 'bytes' | 'duration';
+export type SettingKind = 'switch' | 'count' | 'bytes' | 'duration' | 'choice';
 export type SettingSection = 'weight-reading' | 'resources' | 'job-limits';
 export interface Setting {
   name: string; section: SettingSection; kind: SettingKind; label: string; help: string;
+  /** Values of a choice, with their names. Without one the worker decides. */
+  choices?: { value: string; label: string }[];
   /** Unit names of the menu, and the one to use when there is no value yet. */
   units?: string[]; unit?: string;
   /** Limits when neither the controller nor the worker reports them. */
@@ -26,6 +28,7 @@ export const SETTINGS: Setting[] = [
   { name: 'verify_bytes', section: 'weight-reading', kind: 'bytes', label: 'Verification limit', help: 'The largest SafeTensors source that the worker checks in full for each read. A larger source needs a preparation record.', units: ['KiB', 'MiB'], unit: 'MiB', min: 1, max: 64 * 1024 ** 2, words: 'hash size inspect' },
   { name: 'answer_cache_bytes', section: 'resources', kind: 'bytes', label: 'Answer cache quota', help: 'The private cache of judged answers. The oldest runs leave first. Hand labels stay.', units: ['MiB', 'GiB'], unit: 'MiB', min: 1024 ** 2, max: 1024 ** 4, words: 'judge answers privacy storage' },
   { name: 'answer_cache_days', section: 'resources', kind: 'count', label: 'Answer cache retention (days)', help: 'The worker removes stored answers after this time.', min: 1, max: 3650, words: 'judge answers privacy storage' },
+  { name: 'answer_device', section: 'resources', kind: 'choice', label: 'Device for answers and judge', help: 'Where answer checks generate and judge. The automatic choice is the GPU when llama-server reports one. A run on the GPU fails if it cannot use it. GPU answers vary between runs.', choices: [{ value: 'gpu', label: 'GPU' }, { value: 'cpu', label: 'CPU' }], words: 'rocm llama server judge' },
   { name: 'cpu_threads', section: 'resources', kind: 'count', label: 'CPU threads', help: 'Threads that one job can use.', min: 1, max: 64, words: 'cores processor' },
   { name: 'min_free_ram_bytes', section: 'resources', kind: 'bytes', label: 'Free RAM to keep', help: 'A job does not start when the worker has less free memory than this.', units: ['MiB', 'GiB', 'TiB'], unit: 'GiB', min: 0, max: 16 * 1024 ** 4, words: 'memory minimum' },
   { name: 'disk_reserve_bytes', section: 'resources', kind: 'bytes', label: 'Disk reserve', help: 'Free space that a job must leave on the disk.', units: ['MiB', 'GiB', 'TiB'], unit: 'GiB', min: 0, max: 1024 ** 5, words: 'storage space' },
@@ -64,10 +67,11 @@ export function fromQuantity(s: Setting, { text, unit }: Quantity): number | nul
   return Number.isSafeInteger(n) ? n : null;
 }
 /** A stored value as text with its unit, for example "24 hours". */
-export function showValue(s: Setting, value: number | boolean | null | undefined): string {
+export function showValue(s: Setting, value: number | boolean | string | null | undefined): string {
+  if (s.choices) return s.choices.find((c) => c.value === value)?.label ?? 'Automatic';
   if (value === null || value === undefined) return 'Not set';
   if (typeof value === 'boolean') return value ? 'On' : 'Off';
-  if (!s.units) return String(value);
+  if (!s.units || typeof value === 'string') return String(value);
   if (s.kind === 'bytes' && value > 0 && value < 1024) return `${value} ${value === 1 ? 'byte' : 'bytes'}`;
   const { unit } = toQuantity(s, value);
   const text = round(value / FACTORS[unit]);
@@ -117,7 +121,7 @@ export function laneForSection(lanes: WorkerLane[], section: string, current: st
 export const isCurrent = (lane: WorkerLane) => lane.status === 'verified' && lane.verified?.revision === lane.revision;
 /** The worker takes no settings at all. The controller lists a single unsupported field as not editable. */
 export const tooOld = (lane: WorkerLane) => lane.status === 'unsupported';
-export function verifiedText(s: Setting, v: WorkerEffectiveValue | undefined, asked?: number | boolean): string {
+export function verifiedText(s: Setting, v: WorkerEffectiveValue | undefined, asked?: number | boolean | string): string {
   if (!v) return 'Not reported';
   const shown = showValue(s, v.value);
   if (v.source === 'clamped') return `${shown}, limited by the worker${asked === undefined ? '' : ` (you asked for ${showValue(s, asked)})`}`;
@@ -159,7 +163,7 @@ export function toolFamilies(names: string[]): { family: string; tools: string[]
 
 // ---- Drafts. ----
 /** One changed field. Null asks for the worker's default. */
-export type Edit = null | boolean | Quantity | string[] | WorkerToolChoice;
+export type Edit = null | boolean | string | Quantity | string[] | WorkerToolChoice;
 export type Edits = Record<string, Edit>;
 
 /** The saved override of one field. Undefined means that the worker's default applies. */
@@ -184,7 +188,7 @@ export const rangeText = (lane: WorkerLane, s: Setting) => {
 /** The value that an edit asks for, or the reason that it is not valid. */
 export function editValue(lane: WorkerLane, name: string, edit: Edit): { value?: unknown; error?: string } {
   if (edit === null) return {};
-  if (typeof edit === 'boolean') return { value: edit };
+  if (typeof edit === 'boolean' || typeof edit === 'string') return { value: edit };
   if (Array.isArray(edit)) {
     const wrong = edit.find(badPath);
     return wrong === undefined ? { value: edit } : { error: pathProblem(wrong) };

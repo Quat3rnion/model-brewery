@@ -1509,6 +1509,9 @@ fn fields(app: &App, target: &Target, effective: Option<&Value>) -> Vec<Value> {
             add(name, "formats", unsupported(name));
         }
     }
+    if !download {
+        add("answer_device", "resources", unsupported("answer_device"));
+    }
     let mut numbers = Vec::new();
     for (name, group, unit, min, max) in [
         ("cpu_threads", "resources", "threads", 1, 64),

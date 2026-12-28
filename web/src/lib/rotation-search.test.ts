@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { api, ApiError, errorText, submissionError } from './api';
 import type { AnswerReport, EvaluationSetSummary, RotationSearch, RotationSearchRound } from './contract.gen';
 import {
-  estimate, finalCounts, ggufSize, madeRevisions, progressText, roundCells, running, searchesOf, setOption, short,
+  deviceText, estimate, finalCounts, ggufSize, onGpu, madeRevisions, progressText, roundCells, running, searchesOf, setOption, short,
   START_FORM, startBlockers, startBody, STATE, validHours, type StartForm,
 } from './rotation-search';
 import { RotationPanel } from './rotation-panel.svelte';
@@ -49,8 +49,10 @@ describe('start form', () => {
   });
 
   it('sends the typed limits, and an optional field only when it is set', () => {
+    // The controller chooses the rows from the device when none are typed.
+    expect(startBody(form({ rows: '12', slots: '6' }), sha, false)).toMatchObject({ rows_per_side: 12, slots: 6 });
     expect(startBody(form(), sha, false)).toEqual({
-      sha256: sha, set: 'contrast', rounds: 4, rows_per_side: 16, final_rows_per_side: 32, max_hours: 10, final_max_hours: 5,
+      sha256: sha, set: 'contrast', rounds: 4, final_rows_per_side: 32, max_hours: 10, final_max_hours: 5,
       cap_tokens: 8192, min_free_disk_bytes: 250_000_000_000, target_refusal_rate: 0.1,
     });
     const full = form({ assets: 'assets-1', ggufPreset: ' Q4_K_M ', preset: 'fast', drift: '0.5', judgeSlots: '2' });
@@ -58,6 +60,18 @@ describe('start form', () => {
     expect(startBody(full, sha, false)).not.toHaveProperty('gguf_preset');
     expect(startBody(full, sha, true)).toMatchObject({ gguf_preset: 'Q4_K_M' });
     expect(startBody(full, sha, true)).not.toHaveProperty('assets_id');
+  });
+
+  it('takes the rows of a GPU from the device that the worker reports', () => {
+    expect([onGpu('gpu: Radeon'), onGpu('cpu'), onGpu(undefined)]).toEqual([true, false, false]);
+    expect(startBlockers(form({ finalRows: '24' }), marker)).toEqual([]);
+    // 32 rows of a GPU and 24 final rows do not fit in 40.
+    expect(startBlockers(form({ finalRows: '24' }), marker, true))
+      .toEqual(['This marker set has 40 rows per side for the rounds and the final test together.']);
+    expect(startBlockers(form({ slots: '17' }), split)).toEqual(['Answer slots are 1 to 16.']);
+    expect(estimate(form(), true)).toEqual({
+      total: 'The worker answers on its GPU. The search measures its steps in the baseline; there is no estimate before that.', warnings: [],
+    });
   });
 
   it('estimates the total time', () => {
@@ -71,7 +85,7 @@ describe('start form', () => {
       .toEqual(['Only 2 rounds fit in 5 h.', 'The final test does not fit in 4 h: it would not start.']);
     expect(estimate(form({ hours: '0.1' })).warnings).toEqual(['Only 0 rounds fit in 0.1 h.']);
     // An empty field counts as the default rows, and as no round and no final row.
-    expect(estimate(form({ rows: '', rounds: '', finalRows: '' })).total)
+    expect(estimate(form({ rounds: '', finalRows: '' })).total)
       .toBe('About 1.5 h for the baseline and  rounds, and 0.0 h for the final test: 1.5 h in total.');
   });
 
@@ -130,6 +144,14 @@ describe('one search', () => {
   it('has no final counts for a search that was not finally tested', () => {
     expect(finalCounts(search())).toBeNull();
     expect(finalCounts(search({ final_test: { tested: false, reason: 'not finally tested: no time' } }))).toBeNull();
+  });
+
+  it('names the device, the slots and the noise that a round must beat', () => {
+    expect(deviceText(search({ request: { sha256: sha, set: 'x' } }))).toBeNull();
+    expect(deviceText(search({ device: 'cpu', slots: 1 }))).toBe('Answers and judge on the CPU, 1 answer slot.');
+    expect(deviceText(search({ device: 'gpu: Radeon', slots: 12, noise: { targets: 3, controls: 0 } }))).toBe(
+      'Answers and judge on gpu: Radeon, 12 answer slots. GPU answers vary between runs: two runs of the start revision differed in 3 refusal and 0 ordinary verdicts, so a round must change by 4 and 2.',
+    );
   });
 
   it('shows disk sizes in GB and short IDs', () => {

@@ -18,7 +18,8 @@
   let touched = $state(false);
   let picked = $state<string>();
   let input = $state<HTMLInputElement>();
-  const saved = $derived(savedValue(lane.requested, s.name) as number | boolean | undefined);
+  let select = $state<HTMLSelectElement>();
+  const saved = $derived(savedValue(lane.requested, s.name) as number | boolean | string | undefined);
   const seen = $derived(lane.verified?.effective.values[s.name]);
   const old = $derived(tooOld(lane));
   const base = $derived(typeof saved === 'number' && edit !== null ? saved : typeof seen?.value === 'number' ? seen.value : undefined);
@@ -41,7 +42,7 @@
     set(null);
     settle();
     await tick();
-    input?.focus();
+    (input ?? select)?.focus();
   }
 </script>
 
@@ -51,7 +52,14 @@
     <p class="xs muted" id="{uid}-help">{s.help}</p>
   </div>
   <div class="ask">
-    {#if s.kind === 'switch'}
+    {#if s.kind === 'choice'}
+      <select bind:this={select} id={uid} class="input" value={typeof edit === 'string' ? edit : edit === null ? '' : typeof saved === 'string' ? saved : ''}
+        disabled={disabled || old} aria-describedby="{uid}-help {uid}-seen"
+        onchange={(e) => { set(e.currentTarget.value || null); settle(); }}>
+        <option value="">Automatic</option>
+        {#each s.choices ?? [] as c (c.value)}<option value={c.value}>{c.label}</option>{/each}
+      </select>
+    {:else if s.kind === 'switch'}
       <span class="switch small">
         <input bind:this={input} id={uid} type="checkbox" checked={on === true} indeterminate={on === undefined || on === null} disabled={disabled || old} aria-describedby="{uid}-help {uid}-seen"
           onchange={(e) => { set(e.currentTarget.checked); settle(); }} />
@@ -79,7 +87,7 @@
     {:else if !lane.verified}<span class="muted">Not checked yet</span>
     {:else}
       <span class="xs muted">{isCurrent(lane) ? 'Worker uses' : 'At the last check'}</span>
-      <span class="num break">{verifiedText(s, seen, typeof saved === 'boolean' || typeof saved === 'number' ? saved : undefined)}</span>
+      <span class="num break">{verifiedText(s, seen, saved)}</span>
     {/if}
     {#if dirty}
       <span class="unsaved"><Badge tone="warn" label="Unsaved" /><span class="xs muted">Saved: {saved === undefined ? 'the worker’s default' : showValue(s, saved)}</span></span>

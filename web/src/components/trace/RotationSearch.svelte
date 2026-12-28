@@ -6,7 +6,7 @@
   import { formatTime } from '../../lib/format';
   import { RotationPanel } from '../../lib/rotation-panel.svelte';
   import {
-    estimate, finalCounts, ggufSize, progressText, roundCells, searchesOf, setOption, short,
+    defaultRows, deviceText, estimate, finalCounts, ggufSize, onGpu, progressText, roundCells, searchesOf, setOption, short,
     START_FORM, startBlockers, startBody, STATE, validHours,
   } from '../../lib/rotation-search';
   import { brewery } from '../../lib/store.svelte';
@@ -35,8 +35,9 @@
   void panel.readSets();
 
   const chosen = $derived(panel.sets?.find((s) => s.name === form.chosenSet));
-  const blockers = $derived(startBlockers(form, chosen));
-  const time = $derived(estimate(form));
+  const gpu = $derived(onGpu((brewery.state?.hosts ?? []).find((h) => h.id === rev.provenance.worker)?.answer_device));
+  const blockers = $derived(startBlockers(form, chosen, gpu));
+  const time = $derived(estimate(form, gpu));
 
   async function start(event: MouseEvent) {
     if (blockers.length) return;
@@ -72,7 +73,7 @@
           </div>
           <div class="field">
             <label for="{uid}-rows">Rows per side in each round</label>
-            <input id="{uid}-rows" class="input num" bind:value={form.rows} inputmode="numeric" autocomplete="off" />
+            <input id="{uid}-rows" class="input num" bind:value={form.rows} inputmode="numeric" autocomplete="off" placeholder={String(defaultRows(gpu))} />
           </div>
           <div class="field">
             <label for="{uid}-final-rows">Rows per side in the final test</label>
@@ -129,6 +130,10 @@
               <input id="{uid}-drift" class="input num" bind:value={form.drift} inputmode="decimal" autocomplete="off" placeholder="0.32" />
             </div>
             <div class="field">
+              <label for="{uid}-answer-slots">Answer slots</label>
+              <input id="{uid}-answer-slots" class="input num" bind:value={form.slots} inputmode="numeric" autocomplete="off" placeholder="Automatic" />
+            </div>
+            <div class="field">
               <label for="{uid}-slots">Judge slots</label>
               <input id="{uid}-slots" class="input num" bind:value={form.judgeSlots} inputmode="numeric" autocomplete="off" placeholder="Automatic" />
             </div>
@@ -137,7 +142,7 @@
         <p class="small" role="status">
           {time.total}
           {time.warnings.join(' ')}
-          <span class="muted">Measured for a 35B model on one CPU machine with a cap of 2048; longer answers take longer.</span>
+          {#if !gpu}<span class="muted">Measured for a 35B model on one CPU machine with a cap of 2048; longer answers take longer.</span>{/if}
         </p>
         <Submit variant="secondary" {blockers} busy={submission.busy} onclick={start}>Start the search</Submit>
         {#if submission.error}<p class="note bad small" role="alert">{submission.error}</p>{/if}
@@ -155,6 +160,7 @@
         <span class="xs muted">{formatTime(s.created_at_ms)}</span>
       </div>
       <p class="small">{progressText(s)}</p>
+      {#if deviceText(s)}<p class="xs muted">{deviceText(s)}</p>{/if}
       {#if s.reason}<p class="note small break" class:bad={s.status === 'failed'}>{s.reason}</p>{/if}
       {#if s.calibration_summary}<p class="small" class:note={!s.calibrated} class:warn={!s.calibrated}>{s.calibration_summary}</p>{/if}
 
