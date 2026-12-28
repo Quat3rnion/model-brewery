@@ -297,6 +297,10 @@ pub const NOT_EDITABLE: &[(&str, &str)] = &[
         "trust root: source manifest",
     ),
     (
+        "BREWERY_GPU_LIBRARIES",
+        "read-only GPU runtime files that the installation approves",
+    ),
+    (
         "BREWERY_OFFLINE_SYSTEM_LIBRARIES",
         "exact library set that the installation pins",
     ),
@@ -332,6 +336,10 @@ pub const NOT_EDITABLE: &[(&str, &str)] = &[
         "bootstrap path of the dispatcher",
     ),
     // Brewery sets these for its child processes.
+    (
+        "BREWERY_ANSWER_DEVICE",
+        "set by the worker from answer_device",
+    ),
     (
         "BREWERY_ANSWER_CACHE_BYTES",
         "set by the worker from answer_cache_bytes",
@@ -407,6 +415,10 @@ pub struct Overrides {
     pub answer_cache_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer_cache_days: Option<u64>,
+    /// Device for answers and judge. Absent: the baseline, and without one the
+    /// GPU when `llama-server` reports a GPU.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_device: Option<crate::device::Device>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_deadline_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -866,6 +878,22 @@ pub fn apply(baseline: &Baseline, overrides: &Overrides) -> Result<(Baseline, Ef
     out.engine_deadline_secs = deadline.unwrap_or(out.engine_deadline_secs);
     out.engine_stall_secs = stall.unwrap_or(out.engine_stall_secs);
     out.engine_log_cap_bytes = log.unwrap_or(out.engine_log_cap_bytes);
+
+    if let Some(device) = overrides.answer_device {
+        out.engine_env
+            .insert(crate::device::SETTING.into(), device.name().into());
+    }
+    values.insert(
+        "answer_device".to_string(),
+        EffectiveValue {
+            value: json!(out.engine_env.get(crate::device::SETTING)),
+            source: if overrides.answer_device.is_some() {
+                Source::Override
+            } else {
+                Source::Baseline
+            },
+        },
+    );
 
     for (name, key, requested) in overrides.formats.unwrap_or_default().entries() {
         if let Some(on) = requested {

@@ -5,7 +5,7 @@ use crate::{
     child_budget, child_threads, integrity, progress::Progress, runtime_eval::Runtime, Job,
 };
 use anyhow::{ensure, Context, Result};
-use brewery_worker::{judge, scratch_eval::registered};
+use brewery_worker::{device, judge, scratch_eval::registered};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -117,7 +117,8 @@ fn check(
     for (role, model) in roles {
         let reply = helper(
             model,
-            json!({"kind":"answers","slots":options.slots,"cap":options.cap_tokens,"prompts":asked}),
+            json!({"kind":"answers","slots":options.slots.unwrap_or(1),"cap":options.cap_tokens,
+                "prompts":asked}),
             match role {
                 judge::Role::Parent => "answers_parent",
                 judge::Role::Child => "answers_revision",
@@ -212,8 +213,8 @@ fn load_prompts(cache: &Path, set: &judge::SetRef) -> Result<Vec<judge::Prompt>>
     judge::prompts(&data, set)
 }
 
-/// MemAvailable less the reserve of the worker.
-pub(crate) fn available_memory() -> Result<u64> {
+/// MemAvailable and the reserve of the worker.
+fn memory() -> Result<(u64, u64)> {
     let meminfo = fs::read_to_string("/proc/meminfo")?;
     let available = meminfo
         .lines()
@@ -226,18 +227,30 @@ pub(crate) fn available_memory() -> Result<u64> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
-    Ok(available.saturating_sub(judge::DEFAULT_RAM_RESERVE.max(reserve)))
+    Ok((available, judge::DEFAULT_RAM_RESERVE.max(reserve)))
 }
+
+/// MemAvailable less the reserve of the worker.
+pub(crate) fn available_memory() -> Result<u64> {
+    let (available, reserve) = memory()?;
+    Ok(available.saturating_sub(reserve))
+}
+
+/// The most slots of each model that a GPU run takes by itself.
+const GPU_SLOTS: u32 = judge::MAX_SLOTS;
+const GPU_JUDGE_SLOTS: u32 = judge::MAX_JUDGE_SLOTS;
 
 /// Lower the slots until both tested models fit, and refuse when one slot of
 /// a model does not fit. Only one model is loaded at a time. The judge gets its
-/// own slots: it does not have to repeat tokens.
+/// own slots. Without a request, one CPU slot repeats tokens and a GPU takes
+/// what its memory holds.
 fn fit_memory(
     options: &judge::Options,
     tested: [&Path; 2],
     judge: Option<&Path>,
     threads: usize,
-    limit: u64,
+    gpu: bool,
+    limit: &device::Limit,
 ) -> Result<judge::Options> {
     let memory = |path: &Path| -> Result<judge::ModelMemory> {
         Ok(judge::ModelMemory {
@@ -245,18 +258,51 @@ fn fit_memory(
             kv_bytes_per_token: crate::gguf::kv_bytes_per_token(path)?,
         })
     };
-    let mut options = options.clone();
+    let mut fitted = options.clone();
     let context = u64::from(options.cap_tokens) + judge::PROMPT_TOKENS;
+    let mut slots = options.slots.unwrap_or(if gpu { GPU_SLOTS } else { 1 });
     for path in tested {
-        options.slots = memory(path)?.slots(options.slots, context, limit)?;
+        slots = memory(path)?.slots(slots, context, limit)?;
     }
+    // The earlier stock answers of a search have their slots as a pin.
+    let pinned = options.stock.as_ref().is_some_and(|s| s.run.is_some());
+    ensure!(
+        !pinned || options.slots.is_none_or(|n| n == slots),
+        "not enough memory: the search uses {} slots and only {slots} fit ({})",
+        options.slots.unwrap_or(slots),
+        limit.figures
+    );
+    fitted.slots = Some(slots);
     if let Some(path) = judge {
-        let wanted = options
-            .judge_slots
-            .unwrap_or_else(|| judge::default_judge_slots(threads));
-        options.judge_slots = Some(memory(path)?.slots(wanted, judge::JUDGE_CONTEXT, limit)?);
+        let wanted = options.judge_slots.unwrap_or_else(|| {
+            if gpu {
+                GPU_JUDGE_SLOTS
+            } else {
+                judge::default_judge_slots(threads)
+            }
+        });
+        fitted.judge_slots = Some(memory(path)?.slots(wanted, judge::JUDGE_CONTEXT, limit)?);
     }
-    Ok(options)
+    Ok(fitted)
+}
+
+/// The memory that the run may use on its device, less the reserve.
+fn memory_limit(choice: &device::Choice) -> Result<device::Limit> {
+    let (available, reserve) = memory()?;
+    match &choice.gpu {
+        Some((gpu, _)) => gpu.limit(available, reserve),
+        None => {
+            let gib = |bytes: u64| bytes as f64 / f64::from(1 << 30);
+            Ok(device::Limit {
+                bytes: available.saturating_sub(reserve),
+                figures: format!(
+                    "MemAvailable {:.1} GiB, reserve {:.1} GiB",
+                    gib(available),
+                    gib(reserve)
+                ),
+            })
+        }
+    }
 }
 
 fn private_bytes(path: &Path, limit: u64, what: &str) -> Result<Vec<u8>> {
@@ -318,13 +364,6 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         );
     }
     let threads = child_threads(None)?;
-    let options = fit_memory(
-        &options,
-        [&job.inputs[0].path, &job.inputs[1].path],
-        judge_model.as_ref().map(|(path, _, _)| path.as_path()),
-        threads,
-        available_memory()?,
-    )?;
     let scratch = tempfile::Builder::new()
         .prefix(".answer-check-")
         .tempdir_in(cwd)?;
@@ -332,6 +371,21 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     fs::create_dir(&runtime_dir)?;
     let runtime = Runtime::prepare("gguf", &runtime_dir)?;
     let server = runtime.server().context("missing llama-server")?;
+    let wanted = device::required(
+        crate::runtime_eval::device_setting()?,
+        options.stock.as_ref().and_then(|s| s.device.as_deref()),
+    )?;
+    let choice = runtime.device(&runtime_dir, wanted)?;
+    let gpu = choice.gpu.as_ref().map(|(gpu, _)| gpu);
+    let options = fit_memory(
+        &options,
+        [&job.inputs[0].path, &job.inputs[1].path],
+        judge_model.as_ref().map(|(path, _, _)| path.as_path()),
+        threads,
+        gpu.is_some(),
+        &memory_limit(&choice)?,
+    )?;
+    let slots = options.slots.unwrap_or(1);
     let revision = brewery_worker::gguf_quality::REVISION;
     let mut run = 0;
     let mut helper = |model: &Path, mut request: Value, phase, total| -> Result<Value> {
@@ -342,14 +396,17 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         request["model"] = json!(model);
         request["threads"] = json!(threads);
         request["server"] = json!(server.0);
+        request["device"] = json!(choice.gpu.as_ref().map(|(_, id)| id));
         crate::write_json(&work.join("request.json"), &request)?;
         // The sandbox sees this run, the pinned helper and server copies of
         // `runtime_dir`, and the one model.
-        let mut command = runtime.command(&work, &[runtime_dir.clone(), model.to_owned()])?;
+        let mut command =
+            runtime.command_on(&work, &[runtime_dir.clone(), model.to_owned()], gpu)?;
         child_budget(&mut command, threads);
         counted(progress, phase, total, &work, || {
             runtime.capture(&mut command, &work)
-        })?;
+        })
+        .with_context(|| format!("the model run on {} failed", choice.record))?;
         let data = private_bytes(&work.join("result.json"), RESULT_LIMIT, "inference reply")?;
         fs::remove_dir_all(&work)?;
         serde_json::from_slice(&data).map_err(|_| anyhow::anyhow!("invalid inference receipt"))
@@ -366,12 +423,16 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         first_row: options.set.first_row,
         rows_per_side: options.set.rows_per_side,
         cap_tokens: options.cap_tokens,
-        slots: options.slots,
+        slots,
         llama_server_sha256: server.1.to_owned(),
         runtime_revision: revision.into(),
+        device: choice.record.clone(),
     });
+    // A GPU does not repeat tokens: its check of the stock model against
+    // itself generates both sides, so that the difference is measured.
+    let same = ids[0].sha256 == ids[1].sha256;
     if let Some(pins) = &pins {
-        side.copy = ids[0].sha256 == ids[1].sha256;
+        side.copy = same && gpu.is_none();
         let earlier = cwd.join(judge::STOCK);
         if earlier.exists() {
             let data = private_bytes(&earlier, RESULT_LIMIT, "earlier run")?;
@@ -405,13 +466,19 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         .open(cwd.join(ANSWERS))?;
     file.write_all(&serde_json::to_vec(&stored)?)?;
     file.sync_all()?;
+    let noise = (stored.pins.is_some() && gpu.is_some() && same && stored.identity.is_some())
+        .then(|| judge::noise(&stored.rows));
+    let report = stored.identity.as_ref().map(|identity| judge::Report {
+        device: Some(choice.record.clone()),
+        ..judge::report(&stored.rows, identity, true, &stored.set)
+    });
     Ok(serde_json::to_value(judge::Outcome {
         kind: judge::JOB.into(),
         parent_gguf_sha256: ids[0].sha256.clone(),
         revision_gguf_sha256: ids[1].sha256.clone(),
         set_sha256: options.set.sha256.clone(),
         cap_tokens: options.cap_tokens,
-        slots: options.slots,
+        slots,
         judge_slots: options.judge_slots,
         runtime_revision: revision.into(),
         llama_server_sha256: server.1.to_owned(),
@@ -419,15 +486,14 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         rows: stored.rows.len(),
         judge_rows: stored.rows.iter().filter(|r| !r.no_answer()).count(),
         judge_sha256: judge_model.as_ref().map(|(_, sha, _)| sha.clone()),
-        report: stored
-            .identity
-            .as_ref()
-            .map(|identity| judge::report(&stored.rows, identity, true, &stored.set)),
+        report,
         release_qualified: false,
         stock_reused,
         runaway_overlap: stored
             .pins
             .as_ref()
             .map_or(0, |_| judge::runaway_overlap(&stored.rows)),
+        device: choice.record.clone(),
+        noise,
     })?)
 }

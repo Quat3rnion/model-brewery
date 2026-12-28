@@ -78,11 +78,15 @@ if sys.argv[2] == "start":
                   "sides": {"targets": side(stock[0], child[0]), "controls": side(stock[1], child[1])}}
         sha = hashlib.sha256(b"GGUFmock").hexdigest()
         result = {"kind": job["kind"], "parent_gguf_sha256": sha, "revision_gguf_sha256": sha,
-                  "set_sha256": options["sha256"], "cap_tokens": o["cap_tokens"], "slots": 1, "judge_slots": 1,
+                  "set_sha256": options["sha256"], "cap_tokens": o["cap_tokens"],
+                  "slots": o.get("slots", judged.get("slots", 1)), "judge_slots": 1,
                   "runtime_revision": "revision", "llama_server_sha256": "c" * 64, "answers_sha256": "e" * 64,
                   "rows": 4 * asked, "judge_rows": 4 * asked, "judge_sha256": plan["judge"], "report": report,
                   "release_qualified": False,
                   "stock_reused": "run" in o["stock"] and not (root / "no-reuse").exists()}
+        for key in ["device", "noise"]:
+            if key in judged:
+                result[key] = judged[key]
     print(json.dumps({"state": "succeeded", "progress": "done", "result": result}))
     sys.exit()
 request = json.load(sys.stdin)
@@ -314,8 +318,10 @@ fn a_search_runs_rounds_with_one_review_and_tests_the_best_on_separate_rows() {
         .map(|job| job["options"]["stock"]["run"].is_string())
         .collect();
     assert_eq!(runs, [false, true, true, false]);
-    assert!(checks.iter().all(|job| job["options"]["slots"] == 1
-        && job["options"]["judge"] == "local"
+    // The device chooses the slots of the baseline; later checks keep them.
+    assert!(checks[0]["options"].get("slots").is_none());
+    assert!(checks[1..].iter().all(|job| job["options"]["slots"] == 1));
+    assert!(checks.iter().all(|job| job["options"]["judge"] == "local"
         && job["options"]["stock"]["model_sha256"] == s.ready.scratch["sha256"]));
     assert_eq!(done["rounds"][2]["stock_reused"], true);
     let scores = s.sent("scratch_neuron_score");
@@ -975,4 +981,71 @@ fn a_resource_of_someone_else_under_the_next_key_is_never_adopted() {
         s.flag("hold", false);
         settle(&s.t, &job);
     }
+}
+
+/// The judged entries of a GPU search: a device, its slots, and at the
+/// baseline the noise of two generations.
+fn on_gpu(mut judged: Vec<Value>, noise: u32) -> Vec<Value> {
+    for entry in &mut judged {
+        entry["device"] = json!("gpu: Test GPU");
+        entry["slots"] = json!(12);
+    }
+    judged[0]["noise"] = json!({"targets":noise,"controls":0});
+    judged
+}
+
+#[test]
+fn a_gpu_search_needs_more_than_its_noise_and_keeps_its_device_and_slots() {
+    let (judged, scores) = good();
+    // The first round falls by 2 of 8 rows, and two runs of one model by 2.
+    let s = Search::new(on_gpu(judged, 2), scores);
+    let id = s.start(json!({}))["id"].as_str().unwrap().to_owned();
+    let done = s.until(&id, "finished");
+    assert_eq!(done["device"], "gpu: Test GPU");
+    assert_eq!(done["slots"], 12);
+    assert_eq!(done["noise"]["targets"], 2);
+    let note = done["rounds"][1]["note"].as_str().unwrap();
+    assert!(note.ends_with("fell by 2, and 3 are needed"), "{note}");
+    assert_eq!(done["accepted"].as_array().unwrap().len(), 1);
+    let checks = s.sent("scratch_answer_check");
+    assert!(
+        checks[0]["options"].get("slots").is_none(),
+        "the device chooses"
+    );
+    assert!(checks[0]["options"]["stock"].get("device").is_none());
+    for check in &checks[1..] {
+        assert_eq!(check["options"]["slots"], 12, "{check}");
+        assert_eq!(check["options"]["stock"]["device"], "gpu: Test GPU");
+    }
+    let start = done["scratch_id"].as_str().unwrap();
+    let runs = ok_get(&s.t, &format!("/api/scratch/{start}/answer-runs"));
+    assert!(
+        runs.as_array()
+            .unwrap()
+            .iter()
+            .all(|run| run["device"] == "gpu: Test GPU"
+                && run["report"]["device"] == "gpu: Test GPU"),
+        "{runs}"
+    );
+}
+
+#[test]
+fn a_search_never_compares_answers_of_two_devices() {
+    let (judged, scores) = good();
+    let mut judged = on_gpu(judged, 0);
+    judged[1]["device"] = json!("cpu");
+    let s = Search::new(judged, scores);
+    let id = s.start(json!({"slots":4}))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let done = s.until(&id, "finished");
+    assert_eq!(done["device"], "gpu: Test GPU");
+    assert_eq!(
+        done["reason"],
+        "the device changed since the search started"
+    );
+    assert_eq!(done["rounds"].as_array().unwrap().len(), 1);
+    assert_eq!(done["accepted"].as_array().unwrap().len(), 1);
+    assert_eq!(s.sent("scratch_answer_check")[0]["options"]["slots"], 4);
 }

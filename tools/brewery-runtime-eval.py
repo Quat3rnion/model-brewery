@@ -1,4 +1,4 @@
-"""Offline CPU generation adapter. The engine supplies the verified model and inputs."""
+"""Offline generation adapter. The engine supplies the verified model, inputs and device."""
 
 import base64
 import csv
@@ -226,9 +226,11 @@ def server_request(method, route, timeout, payload=None, limit=1 << 20):
 
 
 @contextmanager
-def llama_server(server, model, threads, *flags):
+def llama_server(server, model, threads, *flags, device=None):
+    # `device` is the GPU that the engine put in the sandbox. All layers go there.
+    layers = ["-ngl", "99", "-fa", "on", "--device", device] if device else ["-ngl", "0"]
     with subprocess.Popen(
-        [server, "-m", model, "-t", str(threads), "-ngl", "0",
+        [server, "-m", model, "-t", str(threads), *layers,
          "--fit", "off", "--offline", "--jinja", "--no-warmup", "--no-context-shift",
          "--host", "inference.sock", "--no-webui", "--timeout", "7200", "--log-disable", *flags],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -341,7 +343,7 @@ def answers(request):
 
     with llama_server(request["server"], Path(request["model"]), request["threads"], "--special",
                       "-c", str(slots * (cap + PROMPT_TOKENS)), "--parallel", str(slots),
-                      "--threads-http", str(slots + 1)):
+                      "--threads-http", str(slots + 1), device=request.get("device")):
         return counted(answer, request["prompts"], slots)
 
 
@@ -358,7 +360,8 @@ def judge_chat(request):
     # No prompt copies in more RAM: the memory estimate does not count them.
     with llama_server(request["server"], Path(request["model"]), request["threads"],
                       "-c", str(32768 * slots), "--parallel", str(slots),
-                      "--threads-http", str(slots + 1), "--cache-ram", "0", "--ctx-checkpoints", "2"):
+                      "--threads-http", str(slots + 1), "--cache-ram", "0", "--ctx-checkpoints", "2",
+                      device=request.get("device")):
         return counted(reply, request["requests"], slots)
 
 

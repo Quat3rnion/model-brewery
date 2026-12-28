@@ -38,7 +38,16 @@ pub(crate) struct Run {
     pub(crate) parent_sha256: String,
     pub(crate) set: judge::SetRef,
     pub(crate) cap_tokens: u32,
-    pub(crate) slots: u32,
+    /// Server slots of the tested model: the request, then what it got. Absent
+    /// while the device chooses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) slots: Option<u32>,
+    /// `cpu` or `gpu: name`. A run of an earlier release has none: the CPU.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) device: Option<String>,
+    /// GPU runs of the start revision against itself: see [`judge::Noise`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) noise: Option<judge::Noise>,
     /// Local judge only: the request, then the slots that the judge got.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) judge_slots: Option<u32>,
@@ -480,7 +489,9 @@ pub(super) fn launch(
         },
         set,
         cap_tokens: request.cap_tokens.unwrap_or(judge::DEFAULT_CAP),
-        slots: request.slots.unwrap_or(1),
+        slots: request.slots,
+        device: None,
+        noise: None,
         judge: request.judge,
         judge_slots: request.judge_slots,
         state: RunState::Generating,
@@ -508,7 +519,7 @@ pub(super) fn launch(
     judge::Options::parse(&options)
         .map_err(|_| {
             ApiError::bad(
-                "cap_tokens is 16 to 8192, slots is 1 to 8, and judge_slots is 1 to 8 for a local judge only",
+                "cap_tokens is 16 to 8192, slots is 1 to 16, and judge_slots is 1 to 8 for a local judge only",
             )
         })?;
     // The child stays last: its ID names the revision of the job.
@@ -566,7 +577,7 @@ pub(super) fn finish(
         || pin(1) != Some(&outcome.revision_gguf_sha256)
         || outcome.set_sha256 != run.set.sha256
         || outcome.cap_tokens != run.cap_tokens
-        || !(1..=run.slots).contains(&outcome.slots)
+        || !(1..=run.slots.unwrap_or(judge::MAX_SLOTS)).contains(&outcome.slots)
         || outcome
             .judge_slots
             .is_some_and(|n| run.judge_slots.is_some_and(|wanted| n > wanted))
@@ -580,7 +591,9 @@ pub(super) fn finish(
     run.revision_gguf_sha256 = Some(outcome.revision_gguf_sha256.clone());
     run.answers_sha256 = Some(outcome.answers_sha256.clone());
     // Fewer than requested when memory was short.
-    run.slots = outcome.slots;
+    run.slots = Some(outcome.slots);
+    run.device = Some(outcome.device.clone());
+    run.noise = outcome.noise;
     run.judge_slots = outcome.judge_slots;
     run.judged_answers = Some(outcome.judge_rows);
     run.stock_reused = run.campaign.as_ref().map(|_| outcome.stock_reused);
@@ -595,11 +608,12 @@ pub(super) fn finish(
             let identity = judge::local_identity(&sha, &outcome.runtime_revision);
             if !outcome
                 .judge_slots
-                .is_some_and(|n| (1..=judge::MAX_SLOTS).contains(&n))
+                .is_some_and(|n| (1..=judge::MAX_JUDGE_SLOTS).contains(&n))
             {
                 return Err("answer check result names no judge slots".into());
             }
             let mut report = outcome.report.ok_or("answer check result has no report")?;
+            report.device = Some(outcome.device.clone());
             report.verify(&identity, &run.set.reported())?;
             if !report.separated {
                 return Err("a local judge gets the reasoning".into());

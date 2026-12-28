@@ -80,7 +80,7 @@ fn run_with(judged: bool, side: StockSide) -> (judge::Stored, Vec<String>, Count
             pairs: None,
         },
         cap_tokens: 64,
-        slots: 2,
+        slots: Some(2),
         judge: judge::JudgeKind::Local,
         judge_slots: Some(2),
         stock: None,
@@ -282,19 +282,69 @@ fn memory_comes_from_the_gguf_metadata() {
             pairs: None,
         },
         cap_tokens: 2048,
-        slots: 8,
+        slots: Some(8),
         judge: judge::JudgeKind::Local,
         judge_slots: None,
         stock: None,
     };
-    let fit = |limit| fit_memory(&options, [&path, &path], Some(&path), 12, limit);
-    assert_eq!(fit(16 << 30).unwrap().slots, 8);
+    let limit = |bytes| device::Limit {
+        bytes,
+        figures: "MemAvailable 9.0 GiB".into(),
+    };
+    let fit = |bytes| {
+        fit_memory(
+            &options,
+            [&path, &path],
+            Some(&path),
+            12,
+            false,
+            &limit(bytes),
+        )
+    };
+    assert_eq!(fit(16 << 30).unwrap().slots, Some(8));
     // 1 GiB of buffers and 72 MiB for each slot of 6144 tokens.
-    assert_eq!(fit((1 << 30) + (400 << 20)).unwrap().slots, 5);
+    assert_eq!(fit((1 << 30) + (400 << 20)).unwrap().slots, Some(5));
     // Judge slots: the threads give the default; each slot needs 384 MiB.
     assert_eq!(fit(16 << 30).unwrap().judge_slots, Some(3));
     assert_eq!(fit((1 << 30) + (800 << 20)).unwrap().judge_slots, Some(2));
     assert!(fit(1 << 30).is_err());
+    // Without a request one CPU slot repeats tokens; a GPU takes what fits.
+    let free = judge::Options {
+        slots: None,
+        ..options.clone()
+    };
+    let choose = |gpu, bytes| {
+        let fitted =
+            fit_memory(&free, [&path, &path], Some(&path), 12, gpu, &limit(bytes)).unwrap();
+        (fitted.slots.unwrap(), fitted.judge_slots.unwrap())
+    };
+    assert_eq!(choose(false, 16 << 30), (1, 3));
+    assert_eq!(choose(true, 16 << 30), (16, 8));
+    assert_eq!(choose(true, (1 << 30) + (800 << 20)), (11, 2));
+    // A search that reuses stock answers keeps its slots or says why not.
+    let pinned = judge::Options {
+        stock: Some(judge::Stock {
+            model_sha256: "a".repeat(64),
+            judge_identity: None,
+            run: Some("run".into()),
+            device: None,
+        }),
+        ..options.clone()
+    };
+    let error = fit_memory(
+        &pinned,
+        [&path, &path],
+        None,
+        12,
+        true,
+        &limit((1 << 30) + (400 << 20)),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("the search uses 8 slots and only 5 fit (MemAvailable 9.0 GiB)"),
+        "{error}"
+    );
 }
 
 #[test]

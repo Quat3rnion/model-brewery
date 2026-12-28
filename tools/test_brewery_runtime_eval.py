@@ -179,6 +179,18 @@ class AnswerTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("-c") + 1], str(2 * (64 + 4096)))
         self.assertEqual(self.counts, {"done": 2})
 
+    def test_the_device_sets_the_layers_of_each_server(self):
+        answer = {"kind": "answers", "slots": 1, "cap": 64, "prompts": [{"system": "", "user": "one"}]}
+        judge = {"kind": "chat", "requests": [[{"role": "user", "content": "data"}]], "max_tokens": 8}
+        for request in (answer, judge):
+            argv = self.run_helper(dict(request, device="ROCm0"))[1][0]["argv"]
+            for flag, value in (("-ngl", "99"), ("-fa", "on"), ("--device", "ROCm0"), ("--fit", "off")):
+                self.assertEqual(argv[argv.index(flag) + 1], value, flag)
+            argv = self.run_helper(dict(request, device=None))[1][0]["argv"]
+            self.assertEqual(argv[argv.index("-ngl") + 1], "0")
+            self.assertNotIn("--device", argv)
+            self.assertNotIn("-fa", argv)
+
     def test_judge_chat_has_no_tools_and_returns_only_content(self):
         messages = [{"role": "system", "content": "rubric"}, {"role": "user", "content": "data"}]
         rows, calls = self.run_helper({"kind": "chat", "requests": [messages], "max_tokens": 128})

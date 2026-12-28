@@ -1,4 +1,5 @@
 use super::*;
+use brewery_worker::device::{self, Device};
 use std::{
     io::Read,
     os::{
@@ -15,6 +16,100 @@ const LOCK_FD: &str = "BREWERY_SUPERVISOR_LOCK_FD";
 const EXIT_GRACE: Duration = Duration::from_secs(5);
 /// Consecutive unreadable state polls (100 ms each) before the engine stops.
 const STATE_READ_FAILURES: u32 = 50;
+
+/// What the engine of an answer check gets from the worker environment.
+const ANSWER_KEYS: &[&str] = &[
+    runtime_eval::HELPER,
+    runtime_eval::HELPER_PIN,
+    runtime_eval::PYTHON,
+    runtime_eval::PYTHON_PIN,
+    runtime_eval::LLAMA,
+    runtime_eval::LLAMA_PIN,
+    runtime_eval::OFFLINE_SYSTEM_LIBRARIES,
+    runtime_eval::OFFLINE_PYTHON_STDLIB,
+    device::LIBRARIES,
+    judge::JUDGE,
+    judge::JUDGE_PIN,
+    scratch_eval::registered::CACHE,
+];
+
+/// The device of one answer check. The pinned engine asks `llama-server` from
+/// inside its sandbox; listing devices loads no model. Without approved GPU
+/// libraries and without a request for the GPU, the CPU serves.
+fn answer_device(w: &Worker, job: &Job, work: &Path) -> Result<Device> {
+    let env = &w.cfg.engine_env;
+    let options = judge::Options::parse(&job.options)?;
+    let wanted = device::required(
+        Device::parse(env.get(device::SETTING).map(String::as_str))?,
+        options.stock.as_ref().and_then(|s| s.device.as_deref()),
+    )?;
+    let libraries = env.get(device::LIBRARIES).is_some_and(|l| !l.is_empty());
+    if wanted == Some(Device::Cpu) || wanted.is_none() && !libraries {
+        return Ok(Device::Cpu);
+    }
+    let mut probe = Command::new(&w.cfg.engine);
+    probe
+        .arg("--answer-device")
+        .current_dir(work)
+        .stdin(Stdio::null())
+        .env_clear()
+        .envs(
+            ANSWER_KEYS
+                .iter()
+                .filter_map(|key| env.get(*key).map(|value| (*key, value))),
+        );
+    if let Some(wanted) = wanted {
+        probe.env(device::SETTING, wanted.name());
+    }
+    let done = supervised::capture(
+        &mut probe,
+        supervised::Limits {
+            // The pinned files are hashed first.
+            deadline: Duration::from_secs(600),
+            stall: None,
+            stdout: 4096,
+        },
+    )?;
+    let reason = String::from_utf8_lossy(&done.stderr);
+    ensure!(
+        done.status.success(),
+        "{}",
+        reason.lines().last().unwrap_or("the device probe failed")
+    );
+    let reply: Value = serde_json::from_slice(&done.stdout).context("invalid device probe")?;
+    reply["device"]
+        .as_str()
+        .map(Device::of)
+        .context("invalid device probe")
+}
+
+/// The command of an engine that answers on the GPU: it starts when it holds
+/// the GPU.
+fn gpu_answers(w: &Worker, id: &str) -> Result<Command> {
+    let queue = w
+        .cfg
+        .exl3_gpu_queue
+        .as_ref()
+        .or(w.cfg.hf_gguf_build_queue.as_ref());
+    let mut command = if let Some(queue) = queue {
+        let mut c = Command::new(queue);
+        c.args(["run", "--resource", "gpu", "--exclusive", "--flock", "gpu"])
+            .arg("--holder")
+            .arg(format!("brewery-answers-{}-{id}", std::process::id()))
+            .args(["--purpose", "Brewery answers and judge on the GPU"])
+            .args(["--wait", "7200", "--max-hold", "86400", "--"]);
+        c
+    } else {
+        let wrapper = w.cfg.admission.as_ref().context(
+            "answers on the GPU need exl3_gpu_queue, hf_gguf_build_queue or admission on this worker",
+        )?;
+        let mut c = Command::new(wrapper);
+        c.args(["--wait", "--"]);
+        c
+    };
+    command.arg(&w.cfg.engine);
+    Ok(command)
+}
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -946,6 +1041,10 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         let r = w.require(id)?;
         ensure!(!r.cancel, "cancel requested");
     }
+    // The device chooses the queue: a GPU run holds the GPU lock.
+    let answers = (job.kind == judge::JOB)
+        .then(|| answer_device(w, job, &work))
+        .transpose()?;
     let mut command = if job.kind == qsa::JOB {
         let qsa = w
             .cfg
@@ -991,6 +1090,8 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
                 .arg(&w.cfg.engine);
             c
         }
+    } else if answers == Some(Device::Gpu) {
+        gpu_answers(w, id)?
     } else if let Some(plan) = &w.cfg.hy4_plan {
         ensure!(
             plan.validate("start", job),
@@ -1116,19 +1217,7 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
                 "BREWERY_LLAMA_CPP",
                 "BREWERY_CONVERTER_DISK_RESERVE_BYTES",
             ],
-            judge::JOB => &[
-                runtime_eval::HELPER,
-                runtime_eval::HELPER_PIN,
-                runtime_eval::PYTHON,
-                runtime_eval::PYTHON_PIN,
-                runtime_eval::LLAMA,
-                runtime_eval::LLAMA_PIN,
-                runtime_eval::OFFLINE_SYSTEM_LIBRARIES,
-                runtime_eval::OFFLINE_PYTHON_STDLIB,
-                judge::JUDGE,
-                judge::JUDGE_PIN,
-                scratch_eval::registered::CACHE,
-            ],
+            judge::JOB => ANSWER_KEYS,
             scratch_eval::CHECKS => &[
                 scratch_eval::SCRIPT,
                 scratch_eval::RUNNER,
@@ -1319,6 +1408,9 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
                 command.env("BREWERY_CONVERTER_DISK_RESERVE_BYTES", reserve.to_string());
             }
         }
+    }
+    if let Some(device) = answers {
+        command.env(device::SETTING, device.name());
     }
     if matches!(job.kind.as_str(), judge::JOB | neuron_score::JOB) {
         let bounds = w.cfg.resource_bounds.unwrap_or_default();

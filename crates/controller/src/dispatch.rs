@@ -37,6 +37,8 @@ const MAX_RELAUNCHES: u32 = 20;
 const MIN_PROTOCOL: u32 = 2;
 /// The first worker protocol with judged answer checks and their settings.
 const ANSWERS_PROTOCOL: u32 = 5;
+/// Answer checks name their device from this protocol.
+const DEVICE_PROTOCOL: u32 = 8;
 const SCORE_PROTOCOL: u32 = 6;
 /// The error of a job that a restart left unstarted. Nothing runs for it.
 pub(crate) const NEVER_RAN: &str =
@@ -90,7 +92,10 @@ enum ProbeState {
     Pending,
     Complete(Readiness),
 }
-pub(crate) type EditorReadiness = [Readiness; 2];
+/// What one offline probe says: readiness, and the device of answer checks.
+type Probed = (Readiness, Option<String>);
+/// The GGUF and quality probes of an indexed editor, and its answer device.
+pub(crate) type EditorReadiness = ([Readiness; 2], Option<String>);
 type ProbeResult = Arc<Mutex<ProbeState>>;
 #[derive(Default)]
 pub(crate) struct HfProbes(
@@ -120,9 +125,14 @@ pub(crate) fn describe_editor_readiness(host: &mut Host, readiness: Option<&Edit
         .into_iter()
         .enumerate()
     {
-        describe_readiness(host, capability, readiness.map_or(&unprobed, |r| &r[index]));
+        describe_readiness(
+            host,
+            capability,
+            readiness.map_or(&unprobed, |r| &r.0[index]),
+        );
     }
     describe_readiness(host, INDEXED_HF_GENERATE, &unprobed);
+    host.answer_device = readiness.and_then(|r| r.1.clone());
 }
 
 /// The input of `start-configured`.
@@ -393,14 +403,15 @@ impl Dispatcher {
                             offline_probe(&dispatch, &host, kind, config.as_deref(), SHORT_RPC)
                                 .await
                         }
-                        Err(_) => Err(OFFLINE_PROBE_FAILED.into()),
+                        Err(_) => (Err(OFFLINE_PROBE_FAILED.into()), None),
                     };
                     (index, capability, result)
                 });
             }
         }
-        while let Some(Ok((index, capability, result))) = probes.join_next().await {
+        while let Some(Ok((index, capability, (result, device)))) = probes.join_next().await {
             describe_readiness(&mut hosts[index], capability, &result);
+            hosts[index].answer_device = device.or_else(|| hosts[index].answer_device.take());
         }
     }
 
@@ -422,8 +433,8 @@ impl Dispatcher {
             self.start_hf_probe(host.to_owned(), Some(id), Ok(Some(config.clone())));
         }
         let probe = |kind| offline_probe(&self.command, host, kind, Some(&config), SHORT_RPC);
-        let (gguf, quality) = tokio::join!(probe("gguf"), probe("quality"));
-        [gguf, quality]
+        let ((gguf, device), (quality, _)) = tokio::join!(probe("gguf"), probe("quality"));
+        ([gguf, quality], device)
     }
 
     fn start_hf_probe(
@@ -444,7 +455,9 @@ impl Dispatcher {
         tokio::spawn(async move {
             let ready = match config {
                 Ok(config) => {
-                    offline_probe(&dispatch, &host, "hf", config.as_deref(), deadline).await
+                    offline_probe(&dispatch, &host, "hf", config.as_deref(), deadline)
+                        .await
+                        .0
                 }
                 Err(()) => Err(OFFLINE_PROBE_FAILED.into()),
             };
@@ -887,7 +900,7 @@ async fn offline_probe(
     kind: &str,
     config: Option<&std::path::Path>,
     deadline: Duration,
-) -> Readiness {
+) -> Probed {
     let read = async {
         let mut command = Command::new(dispatch);
         if let Some(config) = config {
@@ -918,22 +931,30 @@ async fn offline_probe(
     let result = match timeout(deadline, read).await {
         Ok(result) => result.ok().flatten(),
         Err(_) if kind == "hf" => {
-            return Err(format!(
-                "HF runtime probe timed out after {} s",
-                deadline.as_secs()
-            ));
+            let reason = format!("HF runtime probe timed out after {} s", deadline.as_secs());
+            return (Err(reason), None);
         }
         Err(_) => None,
     };
     if let Some(result) = result.as_ref().filter(|result| result["ready"] == true) {
-        validate_offline_receipt(result, kind)
+        let readiness = validate_offline_receipt(result, kind);
+        let device = result["receipt"]["answer_device"]
+            .as_str()
+            .filter(|device| {
+                readiness.is_ok()
+                    && device.len() <= 256
+                    && !device.chars().any(char::is_control)
+                    && (*device == "cpu" || device.starts_with("gpu: "))
+            })
+            .map(str::to_owned);
+        (readiness, device)
     } else {
-        Err(result
+        let reason = result
             .as_ref()
             .and_then(|value| value["reason"].as_str())
             .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
-            .unwrap_or(OFFLINE_PROBE_FAILED)
-            .into())
+            .unwrap_or(OFFLINE_PROBE_FAILED);
+        (Err(reason.into()), None)
     }
 }
 
@@ -1544,6 +1565,23 @@ async fn drive(
                     "The worker is too old for this job",
                     Some(format!(
                         "worker_update_required: score_neurons needs a newer worker. {}",
+                        update_worker(job)
+                    )),
+                    None,
+                );
+            }
+            let needs_device = job.kind == brewery_worker::judge::JOB
+                || settings
+                    .as_ref()
+                    .is_some_and(|s| s.overrides.answer_device.is_some());
+            if needs_device && protocol.is_some_and(|p| p < DEVICE_PROTOCOL) {
+                return update(
+                    app,
+                    job,
+                    State::Failed,
+                    "The worker is too old for this job",
+                    Some(format!(
+                        "worker_update_required: judged answer checks need a newer worker. {}",
                         update_worker(job)
                     )),
                     None,

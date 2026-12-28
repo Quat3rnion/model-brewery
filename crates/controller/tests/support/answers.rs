@@ -108,7 +108,7 @@ fn mock_answers(t: &Test) {
     let branch = format!(
         r#"set -eu
 if [ "$1" = answers ]; then exec python3 {root}/mock-answers.py {root} rpc; fi
-if [ "$1" = protocol ]; then printf '{{"protocol":%s}}\n' "$(cat {root}/protocol 2>/dev/null || echo 7)"; exit; fi
+if [ "$1" = protocol ]; then printf '{{"protocol":%s}}\n' "$(cat {root}/protocol 2>/dev/null || echo 8)"; exit; fi
 "#
     );
     let mut script = script.replacen("set -eu\n", &branch, 1);
@@ -150,6 +150,8 @@ if [ "$1" = protocol ]; then printf '{{"protocol":%s}}\n' "$(cat {root}/protocol
         release_qualified: false,
         stock_reused: false,
         runaway_overlap: 0,
+        device: "cpu".into(),
+        noise: None,
     };
     let zero = "0".repeat(64);
     let calibration = judge::calibrate(
@@ -324,7 +326,7 @@ fn a_local_judge_reports_counts_and_keeps_no_text() {
         ("set", json!("missing"), 404),
         ("sha256", json!("0".repeat(64)), 409),
         ("cap_tokens", json!(8), 400),
-        ("slots", json!(9), 400),
+        ("slots", json!(17), 400),
         ("judge_slots", json!(9), 400),
     ] {
         let mut bad = body.clone();

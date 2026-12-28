@@ -494,6 +494,10 @@ pub struct Host {
     pub quantization_backends: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub scheduling_paused: bool,
+    /// What an answer check would run on now, `cpu` or `gpu: name`. Absent
+    /// when the offline runtime probe has not said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_device: Option<String>,
     #[serde(default)]
     pub resource_bounds: Option<brewery_worker::resources::Bounds>,
     #[serde(default)]
@@ -1061,6 +1065,7 @@ impl Host {
             benchmarks,
             quantization_pool,
             quantization_backends,
+            answer_device: None,
             scheduling_paused: false,
             resource_bounds,
             resources: Default::default(),

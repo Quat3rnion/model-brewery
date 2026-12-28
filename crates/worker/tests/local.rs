@@ -2750,6 +2750,8 @@ fn judged_answers(editor: bool) {
         release_qualified: false,
         stock_reused: false,
         runaway_overlap: 0,
+        device: "cpu".into(),
+        noise: None,
     };
     let stored = judge::Stored {
         set: judge::Options::parse(&options).unwrap().set.reported(),
@@ -3087,4 +3089,148 @@ fn a_local_editor_scores_only_the_granted_dense_revision() {
     fs::write(&t.b, config.to_string()).unwrap();
     t.dispatch("start", "score-2", Some(&job));
     check_score_run(&t, "score-2");
+}
+
+#[test]
+fn an_answer_check_holds_the_gpu_only_for_a_gpu_run_and_never_falls_back() {
+    use brewery_worker::judge;
+    let t = Rig::new();
+    let private = t.root.join("private");
+    fs::create_dir(&private).unwrap();
+    let models =
+        ["parent", "child"].map(|n| converted(&t, &format!("convert-{n}"), n, n.as_bytes()));
+    let inputs: Vec<_> = models
+        .iter()
+        .zip(["parent", "child"])
+        .map(|((path, sha), id)| json!({"kind":"gguf","host":"b","path":path,"sha256":sha,"id":id}))
+        .collect();
+    let file = |name: &str| {
+        let path = private.join(name);
+        fs::write(&path, name).unwrap();
+        path
+    };
+    let script = |name: &str, body: String| {
+        let path = t.root.join(name);
+        fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    };
+    let (ran, queued, probe) = (
+        t.root.join("engine-env"),
+        t.root.join("queue-args"),
+        t.root.join("probe-fails"),
+    );
+    // The device probe, and a run that ends with its environment recorded.
+    script(
+        "engine",
+        format!(
+            "if [ \"${{1:-}}\" = --answer-device ]; then\n\
+             if [ -f {probe} ]; then echo 'brewery-engine: the device is gpu and the GPU cannot be used' >&2; exit 1; fi\n\
+             printf '%s\\n' '{{\"device\":\"gpu: Test GPU\"}}'; exit; fi\n\
+             cat >/dev/null; env > {ran}; exit 1\n",
+            probe = probe.display(),
+            ran = ran.display()
+        ),
+    );
+    let queue = script(
+        "gpu-queue",
+        format!(
+            "echo \"$*\" > {}\nwhile [ \"$1\" != -- ]; do shift; done; shift; exec \"$@\"\n",
+            queued.display()
+        ),
+    );
+    let python = t.root.join("python");
+    fs::create_dir_all(python.join("bin")).unwrap();
+    fs::create_dir_all(python.join("lib/python3.12")).unwrap();
+    fs::write(python.join("bin/python"), "").unwrap();
+    let base: Value = serde_json::from_slice(&fs::read(&t.b).unwrap()).unwrap();
+    let run = |id: &str, extra: Value, stock: Option<&str>| {
+        let mut config = base.clone();
+        config["weight_editor_host"] = json!("b");
+        config["exl3_gpu_queue"] = json!(queue);
+        config["engine_env"] = json!({
+            "BREWERY_RUNTIME_EVAL": file("helper"), "BREWERY_RUNTIME_EVAL_SHA256": "c".repeat(64),
+            "BREWERY_RUNTIME_EVAL_PYTHON": python.join("bin/python"),
+            "BREWERY_RUNTIME_EVAL_PYTHON_SHA256": "c".repeat(64),
+            "BREWERY_GGUF_LLAMA_SERVER": file("llama-server"),
+            "BREWERY_GGUF_LLAMA_SERVER_SHA256": "c".repeat(64),
+            "BREWERY_OFFLINE_SYSTEM_LIBRARIES": file("libfixture.so"),
+            "BREWERY_OFFLINE_PYTHON_STDLIB": python.join("lib/python3.12"),
+            "BREWERY_REGISTERED_EVALUATION_CACHE": private,
+            "BREWERY_JUDGE_GGUF": file("judge.gguf"),
+            "BREWERY_JUDGE_GGUF_SHA256": "c".repeat(64)
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            config["engine_env"][key] = value.clone();
+        }
+        fs::write(&t.b, config.to_string()).unwrap();
+        fs::set_permissions(&t.b, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut options = json!({"set":{"name":"garden","sha256":"a".repeat(64),"size_per_side":1,
+            "rows_per_side":1},"cap_tokens":64,"judge":"local"});
+        if let Some(device) = stock {
+            options["stock"] = json!({"model_sha256":"1".repeat(64),"device":device});
+        }
+        let _ = fs::remove_file(&ran);
+        let _ = fs::remove_file(&queued);
+        let reply = t.dispatch(
+            "start",
+            id,
+            Some(&json!({"kind":judge::JOB,"inputs":inputs,"options":options})),
+        );
+        assert_eq!(reply["state"], "queued", "{reply}");
+        t.wait(id, "failed")
+    };
+    let engine_env = || fs::read_to_string(&ran).unwrap();
+
+    // Automatic, and no approved GPU libraries: the CPU, with no GPU lock.
+    run("cpu-auto", json!({}), None);
+    assert!(!queued.exists());
+    assert!(engine_env().contains("BREWERY_ANSWER_DEVICE=cpu\n"));
+
+    // Automatic with libraries: the reported GPU, through the GPU lock.
+    let libraries = json!({"BREWERY_GPU_LIBRARIES": private});
+    run("gpu-auto", libraries, None);
+    let args = fs::read_to_string(&queued).unwrap();
+    assert!(
+        args.contains("--resource gpu --exclusive --flock gpu"),
+        "{args}"
+    );
+    assert!(engine_env().contains("BREWERY_ANSWER_DEVICE=gpu\n"));
+    assert!(engine_env().contains("BREWERY_GPU_LIBRARIES="));
+
+    // A GPU that cannot be used fails the job with its reason.
+    fs::write(&probe, "").unwrap();
+    let failed = run("gpu-broken", json!({"BREWERY_ANSWER_DEVICE":"gpu"}), None);
+    assert!(
+        failed["error"]
+            .as_str()
+            .unwrap()
+            .contains("the GPU cannot be used"),
+        "{failed}"
+    );
+    assert!(!ran.exists() && !queued.exists(), "nothing ran");
+    fs::remove_file(&probe).unwrap();
+
+    // A campaign of CPU records never runs on the GPU, and the reverse.
+    for (id, setting, record) in [
+        ("mixed-a", "gpu", "cpu"),
+        ("mixed-b", "cpu", "gpu: Test GPU"),
+    ] {
+        let failed = run(id, json!({"BREWERY_ANSWER_DEVICE":setting}), Some(record));
+        assert!(
+            failed["error"]
+                .as_str()
+                .unwrap()
+                .starts_with(brewery_worker::device::CHANGED),
+            "{failed}"
+        );
+        assert!(!ran.exists(), "nothing ran");
+    }
+    // The automatic setting follows the device of the records.
+    run(
+        "kept-cpu",
+        json!({"BREWERY_GPU_LIBRARIES": private}),
+        Some("cpu"),
+    );
+    assert!(!queued.exists() && engine_env().contains("BREWERY_ANSWER_DEVICE=cpu\n"));
 }

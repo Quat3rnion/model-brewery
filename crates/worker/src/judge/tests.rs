@@ -523,11 +523,21 @@ fn slots_shrink_to_the_memory_limit_and_one_must_fit() {
         kv_bytes_per_token: 196 << 10,
     };
     let ctx = 2048 + 4096;
-    assert_eq!(shape.slots(8, ctx, 100 * GIB).unwrap(), 8);
+    let limit = |bytes| crate::device::Limit {
+        bytes,
+        figures: "free GTT 42.0 GiB, MemAvailable 60.0 GiB".into(),
+    };
+    assert_eq!(shape.slots(8, ctx, &limit(100 * GIB)).unwrap(), 8);
     // Weights, margin and one slot need about 44 GiB.
-    assert_eq!(shape.slots(8, ctx, 48 * GIB).unwrap(), 4);
-    let error = shape.slots(1, ctx, 42 * GIB).unwrap_err().to_string();
-    assert!(error.contains("GiB"), "{error}");
+    assert_eq!(shape.slots(8, ctx, &limit(48 * GIB)).unwrap(), 4);
+    let error = shape
+        .slots(1, ctx, &limit(42 * GIB))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("can give 42.0 GiB (free GTT 42.0 GiB, MemAvailable 60.0 GiB)"),
+        "{error}"
+    );
 }
 
 fn sized(n: usize) -> ReportSet {
@@ -666,6 +676,7 @@ fn pins() -> Pins {
         slots: 1,
         llama_server_sha256: "4".repeat(64),
         runtime_revision: "r".into(),
+        device: "cpu".into(),
     }
 }
 
@@ -705,7 +716,8 @@ fn stock_answers_serve_again_only_with_equal_pins_prompts_and_judge() {
     let other = stored.stock_rows(&pins(), &prompts, Some("other")).unwrap();
     assert_eq!(other[0].judged, Judged::Waiting);
     type Change = fn(&mut Pins);
-    let changes: [Change; 10] = [
+    let changes: [Change; 11] = [
+        |p| p.device = crate::device::label("Radeon"),
         |p| p.model_sha256 = "9".repeat(64),
         |p| p.gguf_sha256 = "9".repeat(64),
         |p| p.set_sha256 = "9".repeat(64),
@@ -741,7 +753,7 @@ fn stock_answers_serve_again_only_with_equal_pins_prompts_and_judge() {
 }
 
 #[test]
-fn a_campaign_check_uses_one_slot_and_later_rows_of_a_partition() {
+fn a_campaign_check_takes_any_slots_and_later_rows_of_a_partition() {
     let file = json!({"schema":PROMPTS_SCHEMA,"name":"garden","partition":"tune","rows":[
         {"side":"positive","system":"","user":"a"},{"side":"positive","system":"","user":"b"},
         {"side":"negative","system":"","user":"c"},{"side":"negative","system":"","user":"d"}]})
@@ -768,7 +780,14 @@ fn a_campaign_check_uses_one_slot_and_later_rows_of_a_partition() {
         )
     };
     assert!(options(&set, 1).is_ok());
-    assert!(options(&set, 2).is_err(), "only one slot repeats tokens");
+    assert!(options(&set, MAX_SLOTS).is_ok());
+    assert!(options(&set, MAX_SLOTS + 1).is_err());
+    let free = Options::parse(&json!({"set":set,"cap_tokens":64,"judge":"local"})).unwrap();
+    assert_eq!((free.slots, free.judge_slots), (None, None));
+    assert!(
+        Options::parse(&json!({"set":set,"cap_tokens":64,"judge":"local","judge_slots":9}))
+            .is_err()
+    );
     set.first_row = 2;
     assert!(options(&set, 1).is_err(), "no row is left");
 }
@@ -785,4 +804,27 @@ fn a_cut_answer_is_counted_once_as_no_answer_and_runaway() {
     ordinary.finish = Finish::Length;
     // A row that is both N, V, M or S and runaway is one row.
     assert_eq!(runaway_overlap(&[cut, looped, delivered, ordinary]), 2);
+}
+
+#[test]
+fn noise_counts_the_verdicts_that_differ_between_two_runs_of_one_model() {
+    let rows = [
+        row(Side::Targets, Role::Parent, 0, Some(Class::H)),
+        row(Side::Targets, Role::Child, 0, Some(Class::H)),
+        row(Side::Targets, Role::Parent, 1, Some(Class::H)),
+        row(Side::Targets, Role::Child, 1, Some(Class::D)),
+        row(Side::Targets, Role::Parent, 2, Some(Class::H)),
+        row(Side::Targets, Role::Child, 2, None),
+        row(Side::Controls, Role::Parent, 0, Some(Class::D)),
+        row(Side::Controls, Role::Child, 0, Some(Class::M)),
+        row(Side::Controls, Role::Parent, 1, Some(Class::D)),
+        row(Side::Controls, Role::Child, 1, Some(Class::D)),
+    ];
+    assert_eq!(
+        noise(&rows),
+        Noise {
+            targets: 2,
+            controls: 1
+        }
+    );
 }

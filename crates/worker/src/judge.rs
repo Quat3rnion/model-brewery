@@ -26,8 +26,10 @@ pub const DEFAULT_CAP: u32 = 2048;
 /// The longest rendered prompt, in tokens. The helper refuses a longer one.
 pub const PROMPT_TOKENS: u64 = 4096;
 pub const CAP_RANGE: std::ops::RangeInclusive<u32> = 16..=8192;
-/// Server slots. One slot gives the same tokens for the same input.
-pub const MAX_SLOTS: u32 = 8;
+/// Server slots of the tested model and of the local judge. On the CPU one
+/// slot gives the same tokens for the same input; a GPU does not.
+pub const MAX_SLOTS: u32 = 16;
+pub const MAX_JUDGE_SLOTS: u32 = 8;
 /// Greedy settings of the tested model, as Rogue uses them.
 pub const REPETITION_PENALTY: f64 = 1.1;
 pub const SEED: u32 = 17;
@@ -576,6 +578,10 @@ pub struct Report {
     pub separated: bool,
     pub set: ReportSet,
     pub sides: BTreeMap<Side, SideReport>,
+    /// The device of the answers, `cpu` or `gpu: name`. Absent in a report
+    /// that an earlier release made on the CPU.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
 }
 
 fn row_name(row: &Row, separated: bool) -> &'static str {
@@ -651,6 +657,7 @@ pub fn report(rows: &[Row], identity: &str, separated: bool, set: &ReportSet) ->
         separated,
         set: set.clone(),
         sides,
+        device: None,
     }
 }
 
@@ -996,6 +1003,9 @@ pub struct Stock {
     /// The run whose parent rows serve again when all pins are equal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<String>,
+    /// The device of the campaign's records. A check on another one fails.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
 }
 
 /// What must be equal before the stock answers of one run serve another.
@@ -1013,6 +1023,17 @@ pub struct Pins {
     pub slots: u32,
     pub llama_server_sha256: String,
     pub runtime_revision: String,
+    /// Answers of another device never serve a run.
+    #[serde(default = "cpu", skip_serializing_if = "is_cpu")]
+    pub device: String,
+}
+
+fn cpu() -> String {
+    crate::device::CPU.into()
+}
+
+fn is_cpu(device: &str) -> bool {
+    device == crate::device::CPU
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -1028,12 +1049,14 @@ pub enum JudgeKind {
 pub struct Options {
     pub set: SetRef,
     pub cap_tokens: u32,
-    pub slots: u32,
+    /// Server slots of the tested model. Absent: the default of the device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slots: Option<u32>,
     pub judge: JudgeKind,
-    /// Server slots of the local judge. Absent: [`default_judge_slots`].
+    /// Server slots of the local judge. Absent: the default of the device.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub judge_slots: Option<u32>,
-    /// Set by a campaign. Only one server slot repeats tokens.
+    /// Set by a campaign.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stock: Option<Stock>,
 }
@@ -1044,13 +1067,12 @@ impl Options {
         ensure!(
             options.set.valid()
                 && CAP_RANGE.contains(&options.cap_tokens)
-                && (1..=MAX_SLOTS).contains(&options.slots)
+                && options.slots.is_none_or(|n| (1..=MAX_SLOTS).contains(&n))
                 && options.judge_slots.is_none_or(|n| {
-                    options.judge == JudgeKind::Local && (1..=MAX_SLOTS).contains(&n)
+                    options.judge == JudgeKind::Local && (1..=MAX_JUDGE_SLOTS).contains(&n)
                 })
                 && options.stock.as_ref().is_none_or(|stock| {
-                    options.slots == 1
-                        && options.judge == JudgeKind::Local
+                    options.judge == JudgeKind::Local
                         && crate::is_digest(&stock.model_sha256)
                         && stock
                             .run
@@ -1298,6 +1320,42 @@ pub struct Outcome {
     /// Campaign checks: see [`runaway_overlap`].
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub runaway_overlap: u32,
+    /// The device of the answers and of the local judge.
+    #[serde(default = "cpu", skip_serializing_if = "is_cpu")]
+    pub device: String,
+    /// GPU check of the stock model against itself: see [`noise`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noise: Option<Noise>,
+}
+
+/// How many verdicts differ between two generations of the same model, in the
+/// target (refusal) prompts and in the control (ordinary) prompts.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Noise {
+    pub targets: u32,
+    pub controls: u32,
+}
+
+/// A verdict is its class and whether the answer ran away.
+pub fn noise(rows: &[Row]) -> Noise {
+    let differ = |side| {
+        rows.iter()
+            .filter(|p| p.side == side && p.role == Role::Parent)
+            .filter(|p| {
+                rows.iter().any(|c| {
+                    c.side == side
+                        && c.role == Role::Child
+                        && c.index == p.index
+                        && (c.class(), c.runaway()) != (p.class(), p.runaway())
+                })
+            })
+            .count() as u32
+    };
+    Noise {
+        targets: differ(Side::Targets),
+        controls: differ(Side::Controls),
+    }
 }
 
 /// The error of a campaign check whose judge is not the one of the search.
@@ -1345,17 +1403,18 @@ impl ModelMemory {
             .saturating_add(cache)
     }
 
-    /// The most slots, up to `requested`, that fit in `limit` bytes.
-    pub fn slots(&self, requested: u32, context: u64, limit: u64) -> Result<u32> {
+    /// The most slots, up to `requested`, that fit in the limit.
+    pub fn slots(&self, requested: u32, context: u64, limit: &crate::device::Limit) -> Result<u32> {
         (1..=requested)
             .rev()
-            .find(|&slots| self.bytes(slots, context) <= limit)
+            .find(|&slots| self.bytes(slots, context) <= limit.bytes)
             .ok_or_else(|| {
                 let gib = |bytes: u64| bytes as f64 / f64::from(1 << 30);
                 anyhow::anyhow!(
-                    "not enough memory: the model needs about {:.1} GiB with one slot and the worker can give {:.1} GiB; lower cap_tokens, use a smaller GGUF or free memory",
+                    "not enough memory: the model needs about {:.1} GiB with one slot and the worker can give {:.1} GiB ({}); lower cap_tokens, use a smaller GGUF or free memory",
                     gib(self.bytes(1, context)),
-                    gib(limit)
+                    gib(limit.bytes),
+                    limit.figures
                 )
             })
     }
@@ -1387,7 +1446,18 @@ impl Outcome {
             self.kind == JOB
                 && self.set_sha256 == options.set.sha256
                 && self.cap_tokens == options.cap_tokens
-                && (1..=options.slots).contains(&self.slots)
+                && (1..=options.slots.unwrap_or(MAX_SLOTS)).contains(&self.slots)
+                && options
+                    .stock
+                    .as_ref()
+                    .and_then(|stock| stock.device.as_ref())
+                    .is_none_or(|device| device == &self.device)
+                && self.noise
+                    == (options.stock.is_some()
+                        && self.device != crate::device::CPU
+                        && self.parent_gguf_sha256 == self.revision_gguf_sha256
+                        && options.judge == JudgeKind::Local)
+                        .then(|| noise(&stored.rows))
                 && self.rows == 4 * n
                 && stored.set == options.set.reported()
                 && stored.rows.len() == self.rows
@@ -1412,6 +1482,7 @@ impl Outcome {
                             && pins.runtime_revision == self.runtime_revision
                             && pins.gguf_sha256 == self.parent_gguf_sha256
                             && pins.llama_server_sha256 == self.llama_server_sha256
+                            && pins.device == self.device
                             && (stock.run.is_some() || !self.stock_reused)
                     }),
                 },
@@ -1432,7 +1503,7 @@ impl Outcome {
                     .ok_or_else(|| anyhow::anyhow!("missing judge identity"))?;
                 ensure!(
                     self.judge_slots.is_some_and(|n| {
-                        (1..=options.judge_slots.unwrap_or(MAX_SLOTS)).contains(&n)
+                        (1..=options.judge_slots.unwrap_or(MAX_JUDGE_SLOTS)).contains(&n)
                     }) && sha != Some(&self.parent_gguf_sha256)
                         && sha != Some(&self.revision_gguf_sha256)
                         && stored.identity.as_ref() == Some(&identity)
