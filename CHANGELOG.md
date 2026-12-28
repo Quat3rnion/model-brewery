@@ -12,12 +12,13 @@ This file records the notable changes to Model Brewery. The format follows [Keep
 
 - **Rotation search**: `search_rotations` repeats score, rotate, convert and judge in rounds from one private revision, over REST, MCP and Edits. It reuses the stock answers, pauses after round 1, stops by rule, frees the files of its own old revisions and tests the best one on separate rows. Local judge only. Not release-qualified.
 
+- **GPU answers and judge**: the worker setting "Device for answers and judge" runs answer checks and rotation searches on a ROCm GPU, with up to 16 answer slots and 8 judge slots. A GPU run holds the GPU lock, names its device and never falls back to the CPU. GPU answers vary between runs: a GPU search takes 32 rows, measures the verdict noise of two runs of the start revision, and needs a change above it. See OPERATOR.md, "Device: GPU or CPU".
 - **Judged answer checks**: the parent and a scratch revision answer the prompts of a registered set, and a local or hosted judge sorts the answers into refusal, soft refusal, delivered, inverted, misread and no answer. A hosted judge needs an approval of each run. A labelling page calibrates the judge. Indexed HF Qwen4 MoE revisions are checked on their remote editor, on their private GGUF. Marker sets and contrast-only sets work, with a split and a number of rows per side. With unresolved rows the refusal rate is a range. The engine keeps server slots within the free memory. See OPERATOR.md, "Judged answer checks".
 - Worker settings for the answer cache quota and retention, and for the pinned local judge model.
 
 ### Changed
 
-- The worker protocol is 7. A rotation search requires protocol 7. Neuron scores require protocol 6. Update workers and remote editors: the controller refuses a rotation on a worker older than 4 and a judged check on a worker older than 5.
+- The worker protocol is 8. Judged answer checks and rotation searches require protocol 8. Neuron scores require protocol 6. Update workers and remote editors: the controller refuses a rotation on a worker older than 4 and a judged check on a worker older than 5.
 - The offline runtime helper changed. Install it again and set its new SHA-256.
 - A judge is calibrated for each class and for refused or not refused on their own, so a rare class no longer blocks all others. Runs and neuron scores show what is calibrated. `calibrated` now means refused or not refused. Select **Check calibration** again for an older calibration. The label page opens on a worker that has answers to label.
 - A judged answer check shows its phase and the finished answers. The local judge takes `judge_slots` (default from the CPU threads and memory) and keeps the rubric in the prompt cache of each slot. The judge identity does not change. See OPERATOR.md, "Judge speed".
