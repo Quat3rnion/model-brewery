@@ -53,8 +53,15 @@
   const RECENT = 5;
   let showOlder = $state(false);
 
+  function overridesEqual(a: Overrides, b: Overrides): boolean {
+    const keysA = Object.keys(a);
+    const keysB = Object.keys(b);
+    if (keysA.length !== keysB.length) return false;
+    for (const k of keysA) if (a[k] !== b[k]) return false;
+    return true;
+  }
   const startOverrides = $derived(from.kind === 'saved' ? from.p.overrides : {});
-  const dirty = $derived(editing && format === 'hgn' && (JSON.stringify(overrides) !== JSON.stringify(startOverrides)
+  const dirty = $derived(editing && format === 'hgn' && (!overridesEqual(overrides, startOverrides)
     || name.trim() !== (from.kind === 'saved' ? from.p.name : '')));
   const guard = unsavedChanges(() => dirty);
   $effect(() => { if (format !== 'hgn') editing = false; });
@@ -365,7 +372,7 @@
     border-radius: var(--r-tile);
     background: var(--surface-2);
     position: sticky;
-    top: 55px;
+    top: var(--pinned);
     z-index: 2;
   }
   .summary > div {

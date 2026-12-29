@@ -37,6 +37,10 @@
     else otherDrafts.delete(id);
   }
   const unsaved = $derived(Object.values(edits).some((edit) => hostDirty(edit.draft, edit.base)) || otherDrafts.size > 0);
+  const hostHasDraft = (id: string) => {
+    const e = edits[key(id)];
+    return (!!e && hostDirty(e.draft, e.base)) || [...otherDrafts.values()].includes(id);
+  };
   unsavedChanges(() => unsaved);
   function confirmRefresh(clearToken = false) {
     const message = clearToken && otherDrafts.has('token')
@@ -291,12 +295,14 @@
   {:else}
     <div class="layout">
       <nav class="hosts panel" aria-label="Workers">
+        <p class="xs muted hosts-note">Applies to evaluation and infrastructure below.</p>
         <ul>
           {#each saved as h (h.id)}
             <li>
               <button type="button" class="hb" disabled={saving} aria-current={h.id === selectedId ? 'true' : undefined} onclick={() => select(h.id)}>
                 <span class="hn">{h.name ?? h.id}</span>
                 {#if h.name && h.name !== h.id}<span class="xs muted">{h.id}</span>{/if}
+                {#if hostHasDraft(h.id)}<span class="xs draft-mark">Unsaved edits</span>{/if}
               </button>
             </li>
           {/each}
@@ -441,6 +447,14 @@
     list-style: none;
     margin: 0;
     padding: 4px;
+  }
+  .hosts-note {
+    padding: 8px 10px 4px;
+    border-bottom: 1px solid var(--line-soft);
+  }
+  .draft-mark {
+    color: var(--accent);
+    font-weight: 500;
   }
   .hb {
     display: flex;

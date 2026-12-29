@@ -15,6 +15,7 @@
   import { JobReader } from '../lib/job-reader.svelte';
   import LoadError from '../components/LoadError.svelte';
   import { lastQueue, placeText, queuePlaces } from '../lib/queue';
+  import { canCloneJob, openWithPrefill, prefillFromJob } from '../lib/job-prefill.svelte';
   import type { JobDetail, JobEvent } from '../lib/types';
 
   let { id }: { id: string } = $props();
@@ -39,6 +40,12 @@
   const prompt = $derived(job?.prompt_id ? prompts.find((p) => p.id === job.prompt_id) : null);
   const downloadId = $derived(job?.kind === 'hf_download' && job.state === 'succeeded' ? obj(job.result)?.library_model_id : null);
   const download = $derived(typeof downloadId === 'string' ? models.find((m) => m.id === downloadId) : null);
+  const cloneable = $derived(!!job && !notFound && canCloneJob(job.kind));
+  function cloneJob() {
+    if (!job) return;
+    const prefill = prefillFromJob(job);
+    if (prefill) openWithPrefill(prefill);
+  }
 
   function eventProgress(event: JobEvent) {
     const pd = readDetail(event.progress_detail);
@@ -55,6 +62,7 @@
       <!-- Keep the focus target mounted when the loading title changes. -->
       <h1 tabindex="-1">{#if notFound || !job}Job <span class="mono">{id}</span>{:else}{kindTitle(job.kind)}{/if}</h1>
       {#if job && !notFound}<JobState {job} />{/if}
+      {#if cloneable}<button type="button" class="btn small" onclick={cloneJob}>Clone / Retry</button>{/if}
     </div>
     {#if job && !notFound}
       <p class="xs muted mono break">{job.id}</p>
@@ -139,7 +147,7 @@
                   {#each job.input_ids as mid, i (i)}
                     {@const m = models.find((x) => x.id === mid)}
                     <li>
-                      <span>{entryLabel(m, brewery.jobs)}</span>
+                      {#if m}<a href="#/library?entry={encodeURIComponent(m.id)}">{entryLabel(m, brewery.jobs)}</a>{:else}<span>{entryLabel(m, brewery.jobs)}</span>{/if}
                       {#if m}<span class="xs muted"> · {kindLabel(m.kind)} · {hostName(hosts, m.host)}</span>{:else}<span class="xs muted mono"> {mid}</span>{/if}
                     </li>
                   {/each}

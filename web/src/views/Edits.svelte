@@ -94,6 +94,7 @@
 
   const forest = $derived(lineage(list ?? []));
   const all = $derived(forest.flatMap((t) => flatten(t.nodes)));
+  const allRevisions = $derived(all.map((n) => n.rev));
   const chained = $derived(all.some((n) => n.children.length));
   const pending = $derived(all.filter((n) => n.rev.state === 'publish_requested').length);
 
@@ -141,16 +142,19 @@
   // ---- Diffs of the selected revision against its parent (GET only) ----
   // Each result keeps the revision and check bundle it is for. A reply that
   // arrives after the selection changed is dropped.
+  const DIFF_PAGE = 100;
   type DiffKind = 'tensors' | 'behavior';
   let diffs = $state.raw<{ key: string; rows: Partial<Record<DiffKind, Record<string, unknown>[]>> }>({ key: '', rows: {} });
   let diffBusy = $state<'' | DiffKind>('');
   let diffError = $state<string | null>(null);
+  let tensorLimit = $state(DIFF_PAGE);
   let diffRequest: AbortController | undefined;
   const diffKey = $derived(selected ? `${selected.id}\u0000${selected.sha256}\u0000${selected.check_bundle?.id ?? ''}` : '');
   keyed(() => diffKey, (key) => {
     diffs = { key, rows: {} };
     diffBusy = '';
     diffError = null;
+    tensorLimit = DIFF_PAGE;
     return () => diffRequest?.abort();
   });
   async function runDiff(kind: DiffKind) {
@@ -174,6 +178,7 @@
     }
   }
   const tensorRows = $derived(diffs.key === diffKey ? diffs.rows.tensors : undefined);
+  const shownTensorRows = $derived(tensorRows ? tensorRows.slice(0, tensorLimit) : undefined);
   const metricRows = $derived(diffs.key === diffKey ? diffs.rows.behavior : undefined);
   const FLAG: Record<string, { label: string; tone: 'ok' | 'bad' | 'warn' | 'info' | 'muted' }> = {
     unchanged: { label: 'Unchanged', tone: 'muted' },
@@ -193,6 +198,8 @@
   let traceDiff = $state.raw<Record<string, unknown> | null>(null);
   let traceBusy = $state(false);
   let traceError = $state<string | null>(null);
+  let activationLimit = $state(DIFF_PAGE);
+  let logitLimit = $state(DIFF_PAGE);
   const traceBlock = $derived(!ta || !tb ? 'Select two traces.' : ta === tb ? 'Select two different traces.' : !Number.isInteger(tPrompt) || tPrompt < 1 || tPrompt > 4 ? 'The prompt must be 1 to 4.' : tLayer.trim() && !/^\d{1,4}$/.test(tLayer.trim()) ? 'The layer must be a whole number.' : '');
   let traceRequest: AbortController | undefined;
   keyed(() => JSON.stringify([ta, tb, tPrompt, tLayer.trim()]), () => {
@@ -200,6 +207,8 @@
     traceDiff = null;
     traceError = null;
     traceBusy = false;
+    activationLimit = DIFF_PAGE;
+    logitLimit = DIFF_PAGE;
     return () => traceRequest?.abort();
   });
   async function runTraceDiff() {
@@ -222,7 +231,9 @@
     }
   }
   const activations = $derived((traceDiff?.activations as Record<string, unknown>[] | undefined) ?? []);
+  const shownActivations = $derived(activations.slice(0, activationLimit));
   const logitShifts = $derived([...((traceDiff?.logit_lens as Record<string, unknown>[] | undefined) ?? []), ...((traceDiff?.model_logits as Record<string, unknown>[] | undefined) ?? [])]);
+  const shownLogitShifts = $derived(logitShifts.slice(0, logitLimit));
 
   // ---- Approval and discard ----
   /** The revision in the approval dialog. The dialog stays open when the revision changes under it. */
@@ -486,7 +497,7 @@
                     <caption class="sr-only">Changed tensors against the parent</caption>
                     <thead><tr><th scope="col">Tensor</th><th scope="col">Changed</th><th scope="col">Region</th><th scope="col">L2</th><th scope="col">L∞</th><th scope="col">Relative</th><th scope="col">Sample rank</th></tr></thead>
                     <tbody>
-                      {#each tensorRows as t (String(t.name))}
+                      {#each shownTensorRows ?? [] as t (String(t.name))}
                         {@const bounds = obj(t.bounds)}
                         {@const lr = obj(t.low_rank)}
                         <tr>
@@ -502,6 +513,12 @@
                     </tbody>
                   </table>
                 </div>
+                {#if tensorRows.length > tensorLimit}
+                  <div class="row">
+                    <button type="button" class="btn small" onclick={() => { tensorLimit += DIFF_PAGE; }}>Show more ({(tensorRows.length - tensorLimit).toLocaleString()} remaining)</button>
+                    <span class="xs muted num">Showing {shownTensorRows?.length.toLocaleString()} of {tensorRows.length.toLocaleString()} tensors.</span>
+                  </div>
+                {/if}
               {/if}
             {/if}
             {#if metricRows}
@@ -546,7 +563,7 @@
     </section>
   </div>
 
-  {#if selected && selected.files_discarded_at_ms === undefined && formatSteps(selected).spectra}<WeightHealth rev={selected} revisions={all.map((n) => n.rev)} />{/if}
+  {#if selected && selected.files_discarded_at_ms === undefined && formatSteps(selected).spectra}<WeightHealth rev={selected} revisions={allRevisions} />{/if}
 
   <RotationLists lists={rotations} error={rotationError} onchanged={loadRotations} />
 
@@ -595,7 +612,7 @@
               <caption class="sr-only">Activation shifts from A to B</caption>
               <thead><tr><th scope="col">Layer</th><th scope="col">Role</th><th scope="col">Position</th><th scope="col">L2</th><th scope="col">L∞</th><th scope="col">Cosine</th></tr></thead>
               <tbody>
-                {#each activations as a, i (i)}
+                {#each shownActivations as a, i (i)}
                   <tr>
                     <th scope="row">{String(a.layer)}</th>
                     <td data-label="Role" class="mono">{String(a.role)}</td>
@@ -608,6 +625,12 @@
               </tbody>
             </table>
           </div>
+          {#if activations.length > activationLimit}
+            <div class="row">
+              <button type="button" class="btn small" onclick={() => { activationLimit += DIFF_PAGE; }}>Show more activation rows ({(activations.length - activationLimit).toLocaleString()} remaining)</button>
+              <span class="xs muted num">Showing {shownActivations.length.toLocaleString()} of {activations.length.toLocaleString()} rows.</span>
+            </div>
+          {/if}
         {/if}
         {#if logitShifts.length}
           <div class="table-wrap tall">
@@ -615,7 +638,7 @@
               <caption class="sr-only">Top-k logit shifts from A to B</caption>
               <thead><tr><th scope="col">Layer</th><th scope="col">Position</th><th scope="col">Entered top-k</th><th scope="col">Left top-k</th><th scope="col">Shared</th><th scope="col">KL on shared</th></tr></thead>
               <tbody>
-                {#each logitShifts as l, i (i)}
+                {#each shownLogitShifts as l, i (i)}
                   <tr>
                     <th scope="row">{l.layer === null ? 'Model' : String(l.layer)}</th>
                     <td data-label="Position">{String(l.position)}</td>
@@ -628,6 +651,12 @@
               </tbody>
             </table>
           </div>
+          {#if logitShifts.length > logitLimit}
+            <div class="row">
+              <button type="button" class="btn small" onclick={() => { logitLimit += DIFF_PAGE; }}>Show more logit rows ({(logitShifts.length - logitLimit).toLocaleString()} remaining)</button>
+              <span class="xs muted num">Showing {shownLogitShifts.length.toLocaleString()} of {logitShifts.length.toLocaleString()} rows.</span>
+            </div>
+          {/if}
           <p class="xs muted">KL is on the shared top-k token IDs only, not on the full vocabulary.</p>
         {/if}
       {/if}

@@ -21,7 +21,9 @@
 </script>
 
 <script lang="ts">
+  import { untrack } from 'svelte';
   import Combobox from '../components/Combobox.svelte';
+  import { jobPrefill } from '../lib/job-prefill.svelte';
   import { promptOptions } from '../lib/pickers';
   import { brewery } from '../lib/store.svelte';
   import { Submitter } from '../lib/submit.svelte';
@@ -49,6 +51,30 @@
   const setup = $derived(globalJobEligibility(brewery.state, 'compare'));
 
   let promptText = $state('');
+
+  $effect(() => {
+    if (jobPrefill.pending?.target !== 'compare') return;
+    const p = untrack(() => jobPrefill.take('compare'));
+    if (!p) return;
+    untrack(() => {
+      if (p.a !== undefined) {
+        a = p.a;
+        if (b === p.a && p.b === undefined) b = '';
+      }
+      if (p.b !== undefined) b = p.b;
+      if (p.host !== undefined) host = p.host;
+      if (p.promptMode !== undefined) promptMode = p.promptMode;
+      if (p.promptId !== undefined) promptId = p.promptId;
+      if (p.promptText !== undefined) promptText = p.promptText;
+      if (p.n !== undefined) n = p.n;
+      if (p.threads !== undefined) threads = p.threads;
+      if (p.think !== undefined) think = p.think;
+      if (p.raw !== undefined) raw = p.raw;
+      if (p.useGpu !== undefined) useGpu = p.useGpu;
+      if (p.gpuDevice !== undefined) gpuDevice = p.gpuDevice;
+      if (p.gpuLayers !== undefined) gpuLayers = p.gpuLayers;
+    });
+  });
 
   const selectedPrompt = $derived(prompts.find((p) => p.id === promptId));
   const effectiveHost = $derived(host || models.find((m) => m.id === a)?.host || '');
