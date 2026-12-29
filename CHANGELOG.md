@@ -6,6 +6,9 @@ This file records the notable changes to Model Brewery. The format follows [Keep
 
 ### Added
 
+- **Job clone / retry and Library quick actions**: `JobView` and `Queue` now offer Clone / Retry actions that prefill the originating workflow form (`Compare`, `Trace`, `Convert`, `Evaluate`, `Benchmarks`, `Transfers`), `JobView` links input models to the Library, and Library model rows offer quick-launch links into compatible workflows.
+- **Form draft persistence**: `Trace`, `Evaluate`, `Benchmarks`, `Transfers`, and `Agent` now preserve unsaved form inputs across route switches.
+- **Concurrent baseline evaluation**: `brewery-eval` supports bounded concurrency via `BREWERY_EVAL_CONCURRENCY` (`1`–`32`, default `1`) while preserving deterministic output ordering.
 - **Rotate neurons**: import a list of 90 degree MLP column rotations (also a Rogue `edits.json`) and apply it to standalone SafeTensors or indexed Qwen4 MoE scratch, with `rotate_neurons` over REST, MCP and the Edits page. The edit can weaken safeguards and reduce accuracy.
 
 - **Neuron scores**: `score_neurons` makes a rotation list from the judged answers of one revision, over REST, MCP and the Edits page, with the Rogue score, guard, partner choice and drift limit. It runs on the pinned Qwen4 CPU runtime and changes no model. Not release-qualified.
@@ -18,6 +21,10 @@ This file records the notable changes to Model Brewery. The format follows [Keep
 
 ### Changed
 
+- **Controller & SQLite performance**: added SQLite `busy_timeout`, WAL mode on `admin.db`, `synchronous=NORMAL`, a 4-connection reader pool, host/eligibility/ETag caching, typed `/api/state` serialization, expression/partial indexes, event-driven SSE and dispatcher wakeups, and bounded retention on `idempotent_submissions` and `admin_audit`.
+- **MCP & built-in agent**: deduplicated MCP `tools/list` schemas with `$defs` (~40% smaller), stripped root-level `oneOf`/`anyOf`, added field names to validation errors, raised `get_job` SSE-backed `wait_ms` to 30s, exempted `load_tools`/`get_job` waits from `max_steps`, added proactive context compaction, and enabled concurrent read-only tool batches.
+- **Worker, engine & Python tool performance**: replaced fixed-batch staging relays with a work-stealing pool, narrowed per-file `Rpc::Write` locks, parallelized `hf_download` verification, throttled supervision `/proc` walks, shared read locks in `answer_cache`, and reduced redundant memmap/dequantization/hashing I/O in `hgn_trace`, `weight_edit`, `gguf-export-hf`, `portable_inspect`, and `release_activation`.
+- **Web frontend performance**: code-split all 19 views (~84% smaller initial JS), stopped 1.5s idle reactive cascades, added timeout/cancel/error handling to `WorkerSettings` probes, paginated/canvas-accelerated large heatmaps, scatter plots, and diff tables, and added desktop collapse for multi-job `ActiveJob` strips.
 - Neuron scores can run on a ROCm GPU, with the new pinned Qwen4 ROCm runtime (`tools/qwen4-rocm-runtime`) and worker setting. The setting "Device for model work" (`answer_device`) now covers answers, judge and scores, and a GPU run never falls back to the CPU. Scores are computed in float32 on both devices, one decoder layer at a time, and the n-gram table of Qwen4 is read from its mapped files. The result records device and precision. Lists and drift references of earlier BF16 runs are not comparable: a search that has one ends with that reason. The engine and the workers must be updated together.
 - A rotation search no longer counts a soft refusal (S) twice. A round is accepted when refused (H and S) plus unresolved falls and delivered rises by the noise margin, and V, M, N and runaway together do not rise by it. The start form and the end reason state all the rules.
 - The worker protocol is 9. Judged answer checks require protocol 8. Neuron scores and rotation searches require protocol 9. Update workers and remote editors: the controller refuses a rotation on a worker older than 4 and a judged check on a worker older than 5.
@@ -28,6 +35,11 @@ This file records the notable changes to Model Brewery. The format follows [Keep
 
 ### Fixed
 
+- Built-in agent sessions now accept Anthropic `thinking`/`redacted_thinking` blocks, tolerate missing `usage` and `finish_reason: "stop"` with `tool_calls` on OpenAI-compatible endpoints, detect reasoning models across proxies, and retry transient HTTP 408/429/5xx errors with backoff.
+- SSE state feeds no longer emit false `"stale"` resyncs on rolled-back SQLite `AUTOINCREMENT` gaps.
+- Worker `progress` now forwards `cpu_inference`, `gpu_inference`, `runtime_quality`, `imatrix`, `screen_hgn_marker`, and `verify_output`; `resources` now applies launch limits to `ablation_screen`, `heretic`, and `hgn_edit`/`hgn_checks`; `supervise` replaces whole-host `/proc` scans with child traversal and `pidfd` checks; and `process` bounds unkillable descendant waits.
+- `report::engine_exit`, `hfr`, and `brewery-eval` now surface actionable Hub, GGUF, pin-mismatch, and HTTP status errors without leaking secrets or private paths.
+- Fixed `Profiles` sticky bar offset (`var(--pinned)`), key-order-insensitive dirty checks, `Labels` reset button and host-switch race, `Agent` inline goal validation, `Trace` `Full dump` visibility, `brewery-agent` `localhost`/`BREWERY_URL`/`events` timeout, and removed machine-specific paths from `deploy/lan/model-brewery-lan-standby.service` and `tools/gguf-export-hf`.
 - The **Qwen4 direction runtime** setting of a remote editor now enables its jobs, such as `score_neurons`. For an SSH worker that was added in the app, the setting had no effect and the controller refused the jobs.
 - A link on another page opens the workbench through the LAN gateway. It got HTTP 403 before. Links to the API, frames and requests of other sites stay refused.
 - A weight view of a source that changed since the page was opened now says to reload the page.
