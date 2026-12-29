@@ -1483,6 +1483,7 @@ worker environment applies to jobs that run on that worker.
 | `BREWERY_HALOGEN_IMAGE_ID` | eval | Full local image ID, `sha256:` and 64 hex digits. Get it from `docker image inspect`. A tag is not accepted. |
 | `BREWERY_BASELINE_CONFIG` | eval | Absolute path of the reference endpoint JSON file. |
 | `BREWERY_BASELINE_TOKEN_*` | eval | Bearer token for a configured reference endpoint. |
+| `BREWERY_EVAL_CONCURRENCY` | eval | Maximum concurrent baseline endpoint requests (`1`–`32`, default `1`). Outputs remain deterministically ordered. |
 
 Each file retains its ordinary SHA-256 checksum. A single file uses one
 reader. Set the thread limit in the worker process environment on each
