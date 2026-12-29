@@ -21,6 +21,7 @@ use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use std::{
+    collections::HashMap,
     fs,
     os::unix::fs::DirBuilderExt as _,
     path::{Path as FsPath, PathBuf},
@@ -37,6 +38,8 @@ const MAX_KEY: usize = 1024;
 const MAX_GOAL: usize = 4096;
 const MAX_TOOL_RESULT: usize = 64 * 1024;
 const MAX_CONTEXT: usize = 1024 * 1024;
+const MAX_OVERHEAD_STEPS: u64 = 64;
+const MAX_OVERHEAD_CALLS: u64 = 128;
 const AUTH_DIRECTORY: &str = "agent-credentials";
 type Result<T> = std::result::Result<T, ApiError>;
 type Payload<T> = std::result::Result<Json<T>, JsonRejection>;
@@ -236,6 +239,27 @@ impl Provider {
     fn same_endpoint(&self, other: &Self) -> bool {
         self.kind == other.kind && self.base_url == other.base_url
     }
+
+    pub(super) fn uses_max_completion_tokens(&self) -> bool {
+        self.kind == Kind::Openai
+            && (self.base_url == "https://api.openai.com"
+                || self.base_url.starts_with("https://api.openai.com/")
+                || is_openai_reasoning_model(&self.model))
+    }
+}
+
+fn is_openai_reasoning_model(model: &str) -> bool {
+    let name = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    ["o1", "o3", "o4", "gpt-5"].iter().any(|prefix| {
+        name == *prefix
+            || name
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('-') || rest.starts_with('.'))
+    })
 }
 
 pub(crate) fn router(app: Arc<App>, mcp: Arc<Server>) -> Router {
@@ -269,14 +293,19 @@ fn valid_secret(key: &str) -> bool {
 }
 
 async fn settings(State(app): AppState) -> Result<Json<Settings>> {
-    let store = app.store.lock().map_err(ApiError::storage)?;
-    let provider = store.agent_provider().map_err(ApiError::storage)?;
-    let key_configured = provider.is_some()
-        && app
-            .agent
-            .secret()?
-            .configured()
-            .map_err(|_| secret_unavailable())?;
+    let provider = app
+        .read_store(|store| store.agent_provider())
+        .map_err(ApiError::storage)?;
+    let key_configured = if provider.is_some() {
+        crate::blocking(|| {
+            app.agent
+                .secret()?
+                .configured()
+                .map_err(|_| secret_unavailable())
+        })?
+    } else {
+        false
+    };
     Ok(Json(Settings {
         provider,
         key_configured,
@@ -289,32 +318,33 @@ async fn configure(
 ) -> Result<Json<Settings>> {
     let mut provider: Provider = read_hf_token_request(payload)?;
     provider.validate()?;
-    let store = app.store.lock().map_err(ApiError::storage)?;
-    no_active_session(&app)?;
-    let secret = app.agent.secret()?;
-    let key = secret
-        .read(MAX_KEY as u64)
-        .map_err(|_| secret_unavailable())?;
-    if key.as_deref().is_some_and(|key| {
-        valid_secret(key) && (provider.base_url.contains(key) || provider.model.contains(key))
-    }) {
-        return Err(ApiError::bad("Keep the API key out of the provider fields"));
-    }
-    let old = store.agent_provider().map_err(ApiError::storage)?;
-    let key_configured = if old.is_some_and(|old| provider.same_endpoint(&old)) {
-        key.is_some()
-    } else {
-        // Remove first. A failed settings write must not bind an old key to a new URL.
-        secret.change(None).map_err(|_| secret_unavailable())?;
-        false
-    };
-    store
-        .put_agent_provider(&provider)
-        .map_err(ApiError::storage)?;
-    Ok(Json(Settings {
-        provider: Some(provider),
-        key_configured,
-    }))
+    app.with_store(|store| {
+        no_active_session(&app)?;
+        let secret = app.agent.secret()?;
+        let key = secret
+            .read(MAX_KEY as u64)
+            .map_err(|_| secret_unavailable())?;
+        if key.as_deref().is_some_and(|key| {
+            valid_secret(key) && (provider.base_url.contains(key) || provider.model.contains(key))
+        }) {
+            return Err(ApiError::bad("Keep the API key out of the provider fields"));
+        }
+        let old = store.agent_provider().map_err(ApiError::storage)?;
+        let key_configured = if old.is_some_and(|old| provider.same_endpoint(&old)) {
+            key.is_some()
+        } else {
+            // Remove first. A failed settings write must not bind an old key to a new URL.
+            secret.change(None).map_err(|_| secret_unavailable())?;
+            false
+        };
+        store
+            .put_agent_provider(&provider)
+            .map_err(ApiError::storage)?;
+        Ok(Json(Settings {
+            provider: Some(provider),
+            key_configured,
+        }))
+    })
 }
 
 async fn set_key(State(app): AppState, payload: Payload<Box<RawValue>>) -> Result<Json<Settings>> {
@@ -330,29 +360,30 @@ async fn remove_key(State(app): AppState) -> Result<Json<Settings>> {
 }
 
 fn change_key(app: &App, key: Option<&str>) -> Result<Json<Settings>> {
-    let store = app.store.lock().map_err(ApiError::storage)?;
-    no_active_session(app)?;
-    let provider = store.agent_provider().map_err(ApiError::storage)?;
-    if let Some(key) = key {
-        let provider = provider.as_ref().ok_or_else(|| {
-            ApiError(
-                StatusCode::CONFLICT,
-                "Save a provider before you set its key".into(),
-            )
-        })?;
-        if provider.base_url.contains(key) || provider.model.contains(key) {
-            return Err(ApiError::bad("Keep the API key out of the provider fields"));
+    app.with_store(|store| {
+        no_active_session(app)?;
+        let provider = store.agent_provider().map_err(ApiError::storage)?;
+        if let Some(key) = key {
+            let provider = provider.as_ref().ok_or_else(|| {
+                ApiError(
+                    StatusCode::CONFLICT,
+                    "Save a provider before you set its key".into(),
+                )
+            })?;
+            if provider.base_url.contains(key) || provider.model.contains(key) {
+                return Err(ApiError::bad("Keep the API key out of the provider fields"));
+            }
         }
-    }
-    let key_configured = app
-        .agent
-        .secret()?
-        .change(key)
-        .map_err(|_| secret_unavailable())?;
-    Ok(Json(Settings {
-        provider,
-        key_configured,
-    }))
+        let key_configured = app
+            .agent
+            .secret()?
+            .change(key)
+            .map_err(|_| secret_unavailable())?;
+        Ok(Json(Settings {
+            provider,
+            key_configured,
+        }))
+    })
 }
 
 fn no_active_session(app: &App) -> Result<()> {
@@ -373,47 +404,77 @@ fn no_active_session(app: &App) -> Result<()> {
 
 async fn list(State(app): AppState, Query(page): Query<Page>) -> Result<Response> {
     let limit = page.limit()?;
-    let store = app.store.lock().map_err(ApiError::storage)?;
     let cursor = page.cursor.map(|id| id.to_string());
-    if let Some(cursor) = &cursor
-        && store
-            .agent_session(cursor)
-            .map_err(ApiError::storage)?
-            .is_none()
-    {
-        return Err(ApiError::bad("unknown cursor"));
-    }
-    let mut rows = store
-        .agent_sessions(cursor.as_deref(), limit + 1)
-        .map_err(ApiError::storage)?;
-    for row in &mut rows {
-        add_job_output(&store, row)?;
-    }
+    let rows = app.read_store(|store| -> Result<Vec<Summary>> {
+        if let Some(cursor) = &cursor
+            && store
+                .agent_session(cursor)
+                .map_err(ApiError::storage)?
+                .is_none()
+        {
+            return Err(ApiError::bad("unknown cursor"));
+        }
+        let mut rows = store
+            .agent_sessions(cursor.as_deref(), limit + 1)
+            .map_err(ApiError::storage)?;
+        add_job_outputs(store, &mut rows)?;
+        Ok(rows)
+    })?;
     Ok(page.respond(rows, limit, |row| &row.id))
 }
 
-/// Add what the session's jobs made after the tool call returned.
-fn add_job_output(store: &crate::store::Store, info: &mut Summary) -> Result<()> {
-    for id in &info.conversion_ids {
-        if let Some(conversion) = store.conversion(id).map_err(ApiError::storage)? {
-            let jobs = serde_json::to_value(conversion).map_err(ApiError::storage)?;
-            for job in jobs["job_ids"].as_object().into_iter().flatten() {
-                if let Some(job) = job.1.as_str()
-                    && !info.job_ids.iter().any(|id| id == job)
-                {
-                    info.job_ids.push(job.into());
+/// Add what sessions' conversions and jobs made after their tool calls returned.
+fn add_job_outputs(store: &crate::store::Store, rows: &mut [Summary]) -> Result<()> {
+    let mut conversion_jobs: HashMap<String, Vec<String>> = HashMap::new();
+    for info in rows.iter_mut() {
+        for id in &info.conversion_ids {
+            let jobs = match conversion_jobs.get(id) {
+                Some(jobs) => jobs,
+                None => {
+                    let loaded = store
+                        .conversion(id)
+                        .map_err(ApiError::storage)?
+                        .map(|conversion| conversion.job_ids.into_values().collect())
+                        .unwrap_or_default();
+                    conversion_jobs.entry(id.clone()).or_insert(loaded)
+                }
+            };
+            for job in jobs {
+                if !info.job_ids.iter().any(|existing| existing == job) {
+                    info.job_ids.push(job.clone());
                 }
             }
         }
     }
-    // A job that makes a revision gives the revision its own ID.
-    for id in &info.job_ids {
-        if !info.scratch_ids.contains(id) && store.scratch(id).map_err(ApiError::storage)?.is_some()
-        {
-            info.scratch_ids.push(id.clone());
+    let mut candidates = Vec::new();
+    for info in rows.iter() {
+        for id in &info.job_ids {
+            if !info.scratch_ids.contains(id) {
+                candidates.push(id.clone());
+            }
+        }
+    }
+    candidates.sort();
+    candidates.dedup();
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let existing_scratches = store
+        .existing_scratch_ids(&candidates)
+        .map_err(ApiError::storage)?;
+    for info in rows.iter_mut() {
+        // A job that makes a revision gives the revision its own ID.
+        for id in &info.job_ids {
+            if !info.scratch_ids.contains(id) && existing_scratches.contains(id) {
+                info.scratch_ids.push(id.clone());
+            }
         }
     }
     Ok(())
+}
+
+fn add_job_output(store: &crate::store::Store, info: &mut Summary) -> Result<()> {
+    add_job_outputs(store, std::slice::from_mut(info))
 }
 
 async fn detail(State(app): AppState, Path(id): Path<Uuid>) -> Result<Json<Session>> {
@@ -421,13 +482,24 @@ async fn detail(State(app): AppState, Path(id): Path<Uuid>) -> Result<Json<Sessi
 }
 
 fn read_session(app: &App, id: &str) -> Result<Session> {
-    let store = app.store.lock().map_err(ApiError::storage)?;
-    let mut row = store
-        .agent_session(id)
-        .map_err(ApiError::storage)?
-        .ok_or_else(|| ApiError::not_found("agent session"))?;
-    add_job_output(&store, &mut row.info)?;
-    Ok(row)
+    app.read_store(|store| {
+        let mut row = store
+            .agent_session(id)
+            .map_err(ApiError::storage)?
+            .ok_or_else(|| ApiError::not_found("agent session"))?;
+        add_job_output(store, &mut row.info)?;
+        Ok(row)
+    })
+}
+
+struct ActiveGuard(Arc<App>);
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.0.agent.active.lock() {
+            active.take();
+        }
+    }
 }
 
 async fn start(
@@ -445,106 +517,113 @@ async fn start(
         )
     })?;
     let (input, submission) = read_submission(&headers, "agent_sessions", Ok(Json(input)))?;
-    let mut store = app.store.lock().map_err(ApiError::storage)?;
-    if let Some(submission) = &submission {
-        match store.replay(submission).map_err(ApiError::storage)? {
-            Replay::Matched(id) => {
-                let row = store
-                    .agent_session(&id)
-                    .map_err(ApiError::storage)?
-                    .ok_or_else(|| ApiError::not_found("agent session"))?;
-                return Ok(Json(row).into_response());
+    let started = app.with_store(|store| {
+        if let Some(submission) = &submission {
+            match store.replay(submission).map_err(ApiError::storage)? {
+                Replay::Matched(id) => {
+                    let row = store
+                        .agent_session(&id)
+                        .map_err(ApiError::storage)?
+                        .ok_or_else(|| ApiError::not_found("agent session"))?;
+                    return Ok(Err(Json(row).into_response()));
+                }
+                Replay::Conflict => {
+                    return Err(ApiError(
+                        StatusCode::CONFLICT,
+                        "Idempotency-Key already used for a different request".into(),
+                    ));
+                }
+                Replay::New => {}
             }
-            Replay::Conflict => {
-                return Err(ApiError(
-                    StatusCode::CONFLICT,
-                    "Idempotency-Key already used for a different request".into(),
-                ));
-            }
-            Replay::New => {}
         }
-    }
-    if input.goal.trim().is_empty() || input.goal.len() > MAX_GOAL {
-        return Err(ApiError::bad("Enter a goal of 1 to 4096 bytes"));
-    }
-    if store
-        .model(&input.model_id)
-        .map_err(ApiError::storage)?
-        .is_none()
-    {
-        return Err(ApiError::not_found("Library model"));
-    }
-    let missing = || {
-        ApiError(
-            StatusCode::CONFLICT,
-            "Set a provider and its API key in Settings".into(),
-        )
-    };
-    let provider = store
-        .agent_provider()
-        .map_err(ApiError::storage)?
-        .ok_or_else(missing)?;
-    let key = app
-        .agent
-        .secret()?
-        .read(MAX_KEY as u64)
-        .map_err(|_| secret_unavailable())?
-        .filter(|key| valid_secret(key))
-        .ok_or_else(missing)?;
-    if input.goal.contains(&key)
-        || input.model_id.contains(&key)
-        || headers
-            .get("idempotency-key")
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.contains(&key))
-    {
-        return Err(ApiError::bad(
-            "Do not include the provider key in a session",
-        ));
-    }
-    let mut active = app.agent.active.lock().map_err(ApiError::storage)?;
-    if active.is_some() {
-        return Err(ApiError(
-            StatusCode::CONFLICT,
-            "An agent session or its last tool is still running".into(),
-        ));
-    }
-    let client = Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .no_proxy()
-        .timeout(Duration::from_secs(provider.request_timeout_seconds))
-        .build()
-        .map_err(|_| {
+        if input.goal.trim().is_empty() || input.goal.len() > MAX_GOAL {
+            return Err(ApiError::bad("Enter a goal of 1 to 4096 bytes"));
+        }
+        if store
+            .model(&input.model_id)
+            .map_err(ApiError::storage)?
+            .is_none()
+        {
+            return Err(ApiError::not_found("Library model"));
+        }
+        let missing = || {
             ApiError(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "The provider client is not available".into(),
+                StatusCode::CONFLICT,
+                "Set a provider and its API key in Settings".into(),
             )
-        })?;
-    let id = Uuid::new_v4().to_string();
-    let row = Session {
-        info: Summary {
-            id: id.clone(),
-            goal: input.goal,
-            model_id: input.model_id,
-            status: Status::Running,
-            steps: 0,
-            tokens: 0,
-            scratch_ids: vec![],
-            job_ids: vec![],
-            conversion_ids: vec![],
-            provider: Some(provider.clone()),
-            message: None,
-        },
-        entries: vec![],
+        };
+        let provider = store
+            .agent_provider()
+            .map_err(ApiError::storage)?
+            .ok_or_else(missing)?;
+        let key = app
+            .agent
+            .secret()?
+            .read(MAX_KEY as u64)
+            .map_err(|_| secret_unavailable())?
+            .filter(|key| valid_secret(key))
+            .ok_or_else(missing)?;
+        if input.goal.contains(&key)
+            || input.model_id.contains(&key)
+            || headers
+                .get("idempotency-key")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.contains(&key))
+        {
+            return Err(ApiError::bad(
+                "Do not include the provider key in a session",
+            ));
+        }
+        let mut active = app.agent.active.lock().map_err(ApiError::storage)?;
+        if active.is_some() {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "An agent session or its last tool is still running".into(),
+            ));
+        }
+        let client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .no_proxy()
+            .timeout(Duration::from_secs(provider.request_timeout_seconds))
+            .build()
+            .map_err(|_| {
+                ApiError(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "The provider client is not available".into(),
+                )
+            })?;
+        let id = Uuid::new_v4().to_string();
+        let row = Session {
+            info: Summary {
+                id: id.clone(),
+                goal: input.goal,
+                model_id: input.model_id,
+                status: Status::Running,
+                steps: 0,
+                tokens: 0,
+                scratch_ids: vec![],
+                job_ids: vec![],
+                conversion_ids: vec![],
+                provider: Some(provider.clone()),
+                message: None,
+            },
+            entries: vec![],
+        };
+        store
+            .add_agent_session(&row, submission.as_ref())
+            .map_err(ApiError::storage)?;
+        let (tx, rx) = watch::channel(());
+        *active = Some((id.clone(), tx));
+        Ok(Ok((id, row, provider, key, client, rx)))
+    })?;
+    let (id, row, provider, key, client, rx) = match started {
+        Ok(tuple) => tuple,
+        Err(replayed) => return Ok(replayed),
     };
-    store
-        .add_agent_session(&row, submission.as_ref())
-        .map_err(ApiError::storage)?;
-    let (tx, rx) = watch::channel(());
-    *active = Some((id.clone(), tx));
     let app = app.clone();
     tokio::spawn(async move {
+        let _guard = ActiveGuard(app.clone());
         if run(&app, &mcp, &id, provider, key, client, rx)
             .await
             .is_err()
@@ -553,40 +632,40 @@ async fn start(
                 finish(row, Status::Failed, "The session could not continue.");
             });
         }
-        if let Ok(mut active) = app.agent.active.lock() {
-            active.take();
-        }
     });
     Ok((StatusCode::CREATED, Json(row)).into_response())
 }
 
 async fn cancel(State(app): AppState, Path(id): Path<Uuid>) -> Result<Json<Session>> {
     let id = id.to_string();
-    let store = app.store.lock().map_err(ApiError::storage)?;
-    store.stop_agent_session(&id).map_err(ApiError::storage)?;
-    let active = app.agent.active.lock().map_err(ApiError::storage)?;
-    if let Some((running, tx)) = active.as_ref()
-        && *running == id
-    {
-        let _ = tx.send(());
-    }
-    let mut row = store
-        .agent_session(&id)
-        .map_err(ApiError::storage)?
-        .ok_or_else(|| ApiError::not_found("agent session"))?;
-    add_job_output(&store, &mut row.info)?;
+    let row = app.with_store(|store| {
+        store.stop_agent_session(&id).map_err(ApiError::storage)?;
+        let active = app.agent.active.lock().map_err(ApiError::storage)?;
+        if let Some((running, tx)) = active.as_ref()
+            && *running == id
+        {
+            let _ = tx.send(());
+        }
+        let mut row = store
+            .agent_session(&id)
+            .map_err(ApiError::storage)?
+            .ok_or_else(|| ApiError::not_found("agent session"))?;
+        add_job_output(store, &mut row.info)?;
+        Ok(row)
+    })?;
     Ok(Json(row))
 }
 
 fn update<T>(app: &App, id: &str, write: impl FnOnce(&mut Session) -> T) -> Result<T> {
-    let store = app.store.lock().map_err(ApiError::storage)?;
-    let mut row = store
-        .agent_session(id)
-        .map_err(ApiError::storage)?
-        .ok_or_else(|| ApiError::not_found("agent session"))?;
-    let value = write(&mut row);
-    store.put_agent_session(&row).map_err(ApiError::storage)?;
-    Ok(value)
+    app.with_store(|store| {
+        let mut row = store
+            .agent_session(id)
+            .map_err(ApiError::storage)?
+            .ok_or_else(|| ApiError::not_found("agent session"))?;
+        let value = write(&mut row);
+        store.put_agent_session(&row).map_err(ApiError::storage)?;
+        Ok(value)
+    })
 }
 
 fn finish(row: &mut Session, status: Status, message: &str) {
@@ -609,6 +688,35 @@ fn has_secret(value: &Value, secret: &str) -> bool {
 
 const TIME_LIMIT: &str = "The session reached its time limit.";
 
+/// Overhead tool calls (`load_tools` and `get_job` wait polls) do not burn the
+/// action step/call budget, while still remaining bounded by separate caps,
+/// session token limits, and the wall-clock deadline.
+fn is_overhead_call(call: &hosted::Call) -> bool {
+    call.name == hosted::LOAD_TOOLS
+        || (call.name == "get_job"
+            && call
+                .arguments
+                .get("wait_ms")
+                .and_then(Value::as_u64)
+                .is_some_and(|ms| ms > 0))
+}
+
+fn sanitize_tool_output(
+    hosted: &hosted::Conversation,
+    mut value: Value,
+    mut error: bool,
+) -> (Value, bool) {
+    if hosted.contains_secret(&value) {
+        value = json!({"error":"The tool result contains private data. It was not sent to the provider."});
+        error = true;
+    } else if serde_json::to_vec(&value).map_or(true, |v| v.len() > MAX_TOOL_RESULT) {
+        value =
+            json!({"error":"The result is too large for an agent turn. Request a smaller result."});
+        error = true;
+    }
+    (value, error)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run(
     app: &App,
@@ -621,15 +729,20 @@ async fn run(
 ) -> Result<()> {
     let start = read_session(app, id)?.info;
     let deadline = Instant::now() + Duration::from_secs(provider.timeout_seconds);
+    let catalog = mcp.list();
     let mut hosted =
-        hosted::Conversation::new(client, provider, key, &mcp.list(), mcp.job_kinds(), &start);
-    let mut calls = 0;
+        hosted::Conversation::new(client, provider, key, &catalog, mcp.job_kinds(), &start);
+    let mut budget_steps: u64 = 0;
+    let mut overhead_steps: u64 = 0;
+    let mut calls: u64 = 0;
+    let mut overhead_calls: u64 = 0;
     loop {
         let usage = update(app, id, |row| {
             if row.info.status != Status::Running {
                 return None;
             }
-            if row.info.steps >= hosted.provider.max_steps
+            if budget_steps >= hosted.provider.max_steps
+                || overhead_steps >= MAX_OVERHEAD_STEPS
                 || row.info.tokens >= hosted.provider.max_session_tokens
             {
                 finish(
@@ -673,6 +786,11 @@ async fn run(
                 return Ok(());
             }
         };
+        if !turn.calls.is_empty() && turn.calls.iter().all(is_overhead_call) {
+            overhead_steps += 1;
+        } else {
+            budget_steps += 1;
+        }
         if !update(app, id, |row| {
             row.info.tokens = row.info.tokens.saturating_add(turn.tokens);
             if row.info.status != Status::Running {
@@ -711,14 +829,129 @@ async fn run(
         })? {
             return Ok(());
         }
-        let mut results = Vec::new();
-        for call in turn.calls {
+        let mut results = Vec::with_capacity(turn.calls.len());
+        let mut pending_calls = turn.calls.into_iter().peekable();
+        while let Some(first) = pending_calls.next() {
+            let is_concurrent_read =
+                first.name != hosted::LOAD_TOOLS && !mcp.changes_state(&first.name);
+            if is_concurrent_read {
+                let mut batch = vec![first];
+                while let Some(next) = pending_calls.peek() {
+                    if next.name != hosted::LOAD_TOOLS && !mcp.changes_state(&next.name) {
+                        batch.push(pending_calls.next().unwrap());
+                    } else {
+                        break;
+                    }
+                }
+                // Admit the largest prefix of the read-only batch within budget.
+                let mut admitted = Vec::with_capacity(batch.len());
+                let mut exceeded = false;
+                for call in batch {
+                    let overhead = is_overhead_call(&call);
+                    if (!overhead && calls >= hosted.provider.max_steps)
+                        || (overhead && overhead_calls >= MAX_OVERHEAD_CALLS)
+                    {
+                        exceeded = true;
+                        break;
+                    }
+                    if overhead {
+                        overhead_calls += 1;
+                    } else {
+                        calls += 1;
+                    }
+                    admitted.push(call);
+                }
+                if admitted.is_empty() {
+                    update(app, id, |row| {
+                        finish(
+                            row,
+                            Status::BudgetExhausted,
+                            "The session reached its tool call limit.",
+                        );
+                    })?;
+                    return Ok(());
+                }
+                if !update(app, id, |row| {
+                    if row.info.status != Status::Running {
+                        return false;
+                    }
+                    if Instant::now() >= deadline {
+                        finish(row, Status::BudgetExhausted, TIME_LIMIT);
+                        return false;
+                    }
+                    for call in &admitted {
+                        row.entries.push(Entry::ToolCall {
+                            name: call.name.clone(),
+                            arguments: call.arguments.clone(),
+                            changes_state: Some(false),
+                        });
+                    }
+                    true
+                })? {
+                    return Ok(());
+                }
+                let futures = admitted.iter().map(|call| {
+                    let input = json!({"name": call.name, "arguments": call.arguments});
+                    let caller = crate::findings::Caller::Builtin(id.to_owned());
+                    async move { mcp.call_as(&input, caller).await }
+                });
+                // Read-only calls abort immediately on cancel or deadline without
+                // holding the active session slot open.
+                let replies = tokio::select! {
+                    biased;
+                    _ = cancel.changed() => return Ok(()),
+                    _ = sleep_until(deadline) => {
+                        update(app, id, |row| finish(row, Status::BudgetExhausted, TIME_LIMIT))?;
+                        return Ok(());
+                    }
+                    replies = futures_util::future::join_all(futures) => replies,
+                };
+                let mut batch_entries = Vec::with_capacity(admitted.len());
+                for (call, reply) in admitted.into_iter().zip(replies) {
+                    let (raw, err) = match reply {
+                        Ok(mut value) => {
+                            (value["structuredContent"].take(), value["isError"] == true)
+                        }
+                        Err(message) => (json!({"error": message}), true),
+                    };
+                    let (value, error) = sanitize_tool_output(&hosted, raw, err);
+                    let text = value.to_string();
+                    batch_entries.push((call.name, value, error));
+                    results.push((call.id, text, error));
+                }
+                let running = update(app, id, |row| {
+                    for (name, value, error) in batch_entries {
+                        row.entries.push(Entry::ToolResult {
+                            name,
+                            result: value,
+                            failed: Some(error),
+                        });
+                    }
+                    if exceeded {
+                        finish(
+                            row,
+                            Status::BudgetExhausted,
+                            "The session reached its tool call limit.",
+                        );
+                        return false;
+                    }
+                    row.info.status == Status::Running
+                })?;
+                if !running {
+                    return Ok(());
+                }
+                continue;
+            }
+            let call = first;
+            let overhead = is_overhead_call(&call);
             if !update(app, id, |row| {
                 if row.info.status != Status::Running {
                     return false;
                 }
-                if Instant::now() >= deadline || calls >= hosted.provider.max_steps {
-                    let message = if calls >= hosted.provider.max_steps {
+                let call_limit = (!overhead && calls >= hosted.provider.max_steps)
+                    || (overhead && overhead_calls >= MAX_OVERHEAD_CALLS);
+                if Instant::now() >= deadline || call_limit {
+                    let message = if call_limit {
                         "The session reached its tool call limit."
                     } else {
                         TIME_LIMIT
@@ -735,8 +968,12 @@ async fn run(
             })? {
                 return Ok(());
             }
-            calls += 1;
-            let (mut value, mut error) = if call.name == hosted::LOAD_TOOLS {
+            if overhead {
+                overhead_calls += 1;
+            } else {
+                calls += 1;
+            }
+            let (raw, err) = if call.name == hosted::LOAD_TOOLS {
                 hosted.load(&call.arguments)
             } else {
                 let input = json!({"name":call.name,"arguments":call.arguments});
@@ -768,16 +1005,10 @@ async fn run(
                 }
             };
             // A later read of a revision or job is not this session's work.
-            let made = (!error && mcp.changes_state(&call.name))
-                .then(|| Made::by(&call.name, &call.arguments, &value))
+            let made = (!err && mcp.changes_state(&call.name))
+                .then(|| Made::by(&call.name, &call.arguments, &raw))
                 .flatten();
-            if hosted.contains_secret(&value) {
-                value = json!({"error":"The tool result contains private data. It was not sent to the provider."});
-                error = true;
-            } else if serde_json::to_vec(&value).map_or(true, |v| v.len() > MAX_TOOL_RESULT) {
-                value = json!({"error":"The result is too large for an agent turn. Request a smaller result."});
-                error = true;
-            }
+            let (value, error) = sanitize_tool_output(&hosted, raw, err);
             let text = value.to_string();
             let running = update(app, id, |row| {
                 if let Some(made) = made {
@@ -839,4 +1070,64 @@ async fn poll_once<F: Future>(mut future: std::pin::Pin<&mut F>) -> Option<F::Ou
         })
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_provider(kind: Kind, base_url: &str, model: &str) -> Provider {
+        Provider {
+            kind,
+            base_url: base_url.into(),
+            model: model.into(),
+            max_tokens: 1024,
+            max_steps: 12,
+            max_session_tokens: 20000,
+            timeout_seconds: 60,
+            request_timeout_seconds: 10,
+        }
+    }
+
+    #[test]
+    fn reasoning_model_detection_covers_openai_and_proxy_prefixes() {
+        for model in [
+            "o1",
+            "o1-mini",
+            "o1-preview",
+            "o3",
+            "o3-mini",
+            "o4-mini",
+            "gpt-5",
+            "gpt-5-mini",
+            "gpt-5.2",
+            "openai/o3-mini",
+            "azure/gpt-5-nano",
+            "OPENAI/O4-MINI",
+        ] {
+            let p = test_provider(Kind::Openai, "https://openrouter.example/api/v1", model);
+            assert!(
+                p.uses_max_completion_tokens(),
+                "expected reasoning model detection for {model}"
+            );
+        }
+        // Standard models on non-OpenAI hosts keep max_tokens.
+        for model in ["gpt-4o", "llama-3.3-70b", "qwen2.5-72b", "o10-custom"] {
+            let p = test_provider(Kind::Openai, "https://local.example/v1", model);
+            assert!(
+                !p.uses_max_completion_tokens(),
+                "did not expect max_completion_tokens for {model}"
+            );
+        }
+        // api.openai.com always uses max_completion_tokens for OpenAI kind.
+        assert!(
+            test_provider(Kind::Openai, "https://api.openai.com/v1", "gpt-4o")
+                .uses_max_completion_tokens()
+        );
+        // Anthropic always uses max_tokens.
+        assert!(
+            !test_provider(Kind::Anthropic, "https://api.anthropic.com/v1", "o3-mini")
+                .uses_max_completion_tokens()
+        );
+    }
 }

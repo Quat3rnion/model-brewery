@@ -88,14 +88,12 @@ async fn message(State(server): State<Arc<tools::Server>>, request: Request) -> 
             "use application/json for MCP",
         );
     }
-    if !accepts(request.headers(), "application/json")
-        || !accepts(request.headers(), "text/event-stream")
-    {
+    if !accepts(request.headers(), "application/json") {
         return error(
             StatusCode::NOT_ACCEPTABLE,
             Value::Null,
             -32600,
-            "accept application/json and text/event-stream",
+            "accept application/json",
         );
     }
     let Json(value) = match Json::<Value>::from_request(request, &()).await {
@@ -137,7 +135,9 @@ async fn message(State(server): State<Arc<tools::Server>>, request: Request) -> 
     if params.is_some_and(|value| !value.is_object()) {
         return error(StatusCode::OK, id, -32602, "params must be an object");
     }
-    let result = match method {
+    let owned_result;
+    let cached_list;
+    let result: &Value = match method {
         Some("initialize") => match params {
             Some(p)
                 if p["protocolVersion"].is_string()
@@ -145,12 +145,13 @@ async fn message(State(server): State<Arc<tools::Server>>, request: Request) -> 
                     && p["clientInfo"]["name"].is_string()
                     && p["clientInfo"]["version"].is_string() =>
             {
-                json!({
+                owned_result = json!({
                     "protocolVersion": VERSION,
                     "serverInfo": {"name":"model-brewery", "version":env!("CARGO_PKG_VERSION")},
                     "capabilities": {"tools":{}},
                     "instructions": "Use scratch for experiments. Results are not release-qualified. Request publish in MCP; the operator reviews it in the workbench."
-                })
+                });
+                &owned_result
             }
             _ => {
                 return error(
@@ -161,8 +162,14 @@ async fn message(State(server): State<Arc<tools::Server>>, request: Request) -> 
                 );
             }
         },
-        Some("ping") => json!({}),
-        Some("tools/list") if params.and_then(|p| p.get("cursor")).is_none() => server.list(),
+        Some("ping") => {
+            owned_result = json!({});
+            &owned_result
+        }
+        Some("tools/list") if params.and_then(|p| p.get("cursor")).is_none() => {
+            cached_list = server.list();
+            &cached_list
+        }
         Some("tools/list") => {
             return error(
                 StatusCode::OK,
@@ -172,13 +179,26 @@ async fn message(State(server): State<Arc<tools::Server>>, request: Request) -> 
             );
         }
         Some("tools/call") => match server.call(params.unwrap_or(&Value::Null)).await {
-            Ok(result) => result,
-            Err(message) => return error(StatusCode::OK, id, -32602, message),
+            Ok(result) => {
+                owned_result = result;
+                &owned_result
+            }
+            Err(message) => return error(StatusCode::OK, id, -32602, &message),
         },
         _ => return error(StatusCode::OK, id, -32601, "unknown method"),
     };
-    let bytes = serde_json::to_vec(&json!({"jsonrpc":"2.0","id":id,"result":result}))
-        .expect("serialize JSON-RPC response");
+    #[derive(serde::Serialize)]
+    struct RpcResult<'a> {
+        jsonrpc: &'static str,
+        id: &'a Value,
+        result: &'a Value,
+    }
+    let bytes = serde_json::to_vec(&RpcResult {
+        jsonrpc: "2.0",
+        id: &id,
+        result,
+    })
+    .expect("serialize JSON-RPC response");
     if bytes.len() > RESPONSE_MAX {
         return Json(json!({"jsonrpc":"2.0","id":id,"result":tools::too_large()})).into_response();
     }
@@ -186,6 +206,7 @@ async fn message(State(server): State<Arc<tools::Server>>, request: Request) -> 
 }
 
 fn accepts(headers: &HeaderMap, media: &str) -> bool {
+    let type_wildcard = media.split_once('/').map(|(ty, _)| format!("{ty}/*"));
     headers
         .get_all(header::ACCEPT)
         .iter()
@@ -193,18 +214,21 @@ fn accepts(headers: &HeaderMap, media: &str) -> bool {
         .flat_map(|header| header.split(','))
         .any(|range| {
             let mut parts = range.split(';').map(str::trim);
-            parts
-                .next()
-                .is_some_and(|value| value.eq_ignore_ascii_case(media) || value == "*/*")
-                && parts.all(|param| {
-                    param.split_once('=').is_none_or(|(key, value)| {
-                        !key.trim().eq_ignore_ascii_case("q")
-                            || value
-                                .trim()
-                                .parse::<f32>()
-                                .is_ok_and(|q| q > 0.0 && q <= 1.0)
-                    })
+            parts.next().is_some_and(|value| {
+                value.eq_ignore_ascii_case(media)
+                    || value == "*/*"
+                    || type_wildcard
+                        .as_deref()
+                        .is_some_and(|wild| value.eq_ignore_ascii_case(wild))
+            }) && parts.all(|param| {
+                param.split_once('=').is_none_or(|(key, value)| {
+                    !key.trim().eq_ignore_ascii_case("q")
+                        || value
+                            .trim()
+                            .parse::<f32>()
+                            .is_ok_and(|q| q > 0.0 && q <= 1.0)
                 })
+            })
         })
 }
 
