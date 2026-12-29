@@ -589,7 +589,9 @@ pub(crate) fn store_record(
             result,
             changed: false,
         },
-    )
+    )?;
+    admin.bump_epoch();
+    Ok(())
 }
 
 pub(crate) fn source_changed(
@@ -609,6 +611,7 @@ pub(crate) fn source_changed(
     {
         row.changed = true;
         save_record(&db, &target, &input.id, &row)?;
+        admin.bump_epoch();
     }
     Ok(())
 }
@@ -1026,6 +1029,7 @@ fn start_check(
                     }
                 }
                 save_evidence(&db, &target.host, target.lane, &evidence)?;
+                admin.bump_epoch();
                 admin
                     .lanes
                     .lock()
@@ -1103,6 +1107,7 @@ fn mark_stale(admin: &Admin, host: &str, lane: Lane, build: Option<&str>) -> boo
         // Refused settings stay away from jobs until the next check.
         evidence.failed = evidence.failed.filter(|failed| failed.invalid);
         save_evidence(&db, host, lane, &evidence)?;
+        admin.bump_epoch();
         Ok(true)
     })();
     marked.unwrap_or_else(|error| {
@@ -1148,7 +1153,7 @@ pub(super) async fn configure(
         .admin
         .as_ref()
         .ok_or_else(|| Fail::storage("no admin"))?;
-    let (target, revision, overrides, draft) = {
+    let (target, revision, overrides, draft) = crate::blocking(|| -> Result<_, Fail> {
         // Serialize against allocation, which snapshots the saved settings.
         let _store = app.store.lock().map_err(Fail::storage)?;
         let Selected { target, row } = select(&app, admin, worker, lane)?;
@@ -1182,18 +1187,19 @@ pub(super) async fn configure(
                 record_audit(&tx, &audit, "applied")
                     .map_err(|_| Fail::storage("audit unavailable"))?;
                 tx.commit().map_err(Fail::storage)?;
-                (target, next, overrides, false)
+                admin.bump_epoch();
+                Ok((target, next, overrides, false))
             }
-            Some(draft) => (target, revision, draft, true),
-            None => (
+            Some(draft) => Ok((target, revision, draft, true)),
+            None => Ok((
                 target,
                 revision,
                 row.parsed()
                     .map_err(|reason| Fail::setting("overrides", reason))?,
                 false,
-            ),
+            )),
         }
-    };
+    })?;
     if let Some(running) = start_check(app.clone(), target, revision, overrides, draft, false)? {
         let _ = tokio::time::timeout(WAIT, running).await;
     }
@@ -1214,7 +1220,7 @@ pub(super) async fn update(
         .as_ref()
         .ok_or_else(|| Fail::storage("no admin"))?;
     let key = (worker.to_owned(), lane_key(lane));
-    let target = {
+    let target = crate::blocking(|| {
         let store = app.store.lock().map_err(Fail::storage)?;
         let Selected { target, row } = select(&app, admin, worker, lane)?;
         check_revision(&row, revision)?;
@@ -1254,8 +1260,8 @@ pub(super) async fn update(
             .map_err(Fail::storage)?
             .update_errors
             .remove(&key);
-        target
-    };
+        Ok(target)
+    })?;
     let task = {
         let app = app.clone();
         tokio::spawn(async move {
@@ -1309,7 +1315,7 @@ pub(super) async fn update(
 }
 
 async fn update_editor(app: &App, host: &str, rollback: bool) -> Result<UpdateReport, ApiError> {
-    let receipt = {
+    let receipt = crate::blocking(|| {
         let admin = app
             .admin
             .as_ref()
@@ -1318,8 +1324,8 @@ async fn update_editor(app: &App, host: &str, rollback: bool) -> Result<UpdateRe
         Policy::load(&db, host)
             .map_err(ApiError::storage)?
             .remote_editor
-            .ok_or_else(|| ApiError(StatusCode::CONFLICT, "Set up the editor first".into()))?
-    };
+            .ok_or_else(|| ApiError(StatusCode::CONFLICT, "Set up the editor first".into()))
+    })?;
     let transport = app.ssh_hosts.editor_transport(host);
     let (store, dispatch) = (&app.store, &app.dispatcher.command);
     let editors = &app.remote_edit;
@@ -1393,7 +1399,7 @@ async fn prepare(
     if lane == Lane::Download {
         return Err(Fail::not_found("This lane does not read weights"));
     }
-    let Selected { target, .. } = select(&app, admin, &worker, lane)?;
+    let Selected { target, .. } = crate::blocking(|| select(&app, admin, &worker, lane))?;
     let probe = target.probe_job().map_err(Fail::storage)?;
     match tokio::time::timeout(PROTOCOL_WAIT, app.dispatcher.worker_protocol(&probe)).await {
         Ok(Some(protocol)) if protocol >= SETTINGS_PROTOCOL => {}
@@ -1411,56 +1417,58 @@ async fn prepare(
             ));
         }
     }
-    let store = app.store.lock().map_err(Fail::storage)?;
-    let model = store
-        .model(&model_id.to_string())
-        .map_err(Fail::storage)?
-        .filter(|model| model.host == worker)
-        .ok_or_else(|| Fail::not_found("Unknown model of this worker"))?;
-    if !crate::weights::is_safetensors(&model.kind) {
-        return Err(Fail::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "Only an hf or safetensors model can be prepared",
-        ));
-    }
-    let tx = store.submission_transaction().map_err(Fail::storage)?;
-    if let Some(job) = active(&store, &target, &model.id)? {
-        return Ok(job);
-    }
-    let mut job = target.probe_job().map_err(Fail::storage)?;
-    job.kind = PREPARE.into();
-    job.state = JobState::Queued;
-    job.progress = "Queued".into();
-    job.input_ids = vec![model.id.clone()];
-    job.created_at = now_ms();
-    job.updated_at = job.created_at;
-    let envelope: Envelope = serde_json::from_value(json!({
-        "kind":PREPARE, "inputs":[model], "options":{},
-    }))
-    .map_err(Fail::storage)?;
-    let hosts = app.effective_hosts().map_err(Fail::storage)?;
-    if crate::domain::candidates(&job, &envelope, &hosts).is_empty() {
-        return Err(Fail::conflict(
-            "conflict",
-            "This lane cannot read this model now. Check the weight editor and the worker.",
-        ));
-    }
-    if job.local_edit {
-        job.directory_revision = app
-            .editor_grants(&job, &envelope)
+    crate::blocking(|| {
+        let store = app.store.lock().map_err(Fail::storage)?;
+        let model = store
+            .model(&model_id.to_string())
             .map_err(Fail::storage)?
-            .ok_or_else(|| {
-                Fail::conflict(
-                    "conflict",
-                    "A model directory is not authorized for this editor",
-                )
-            })?
-            .revision;
-    }
-    Store::enqueue(&tx, &job, &envelope, None).map_err(Fail::storage)?;
-    tx.commit().map_err(Fail::storage)?;
-    Ok(job.id)
+            .filter(|model| model.host == worker)
+            .ok_or_else(|| Fail::not_found("Unknown model of this worker"))?;
+        if !crate::weights::is_safetensors(&model.kind) {
+            return Err(Fail::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Only an hf or safetensors model can be prepared",
+            ));
+        }
+        let tx = store.submission_transaction().map_err(Fail::storage)?;
+        if let Some(job) = active(&store, &target, &model.id)? {
+            return Ok(job);
+        }
+        let mut job = target.probe_job().map_err(Fail::storage)?;
+        job.kind = PREPARE.into();
+        job.state = JobState::Queued;
+        job.progress = "Queued".into();
+        job.input_ids = vec![model.id.clone()];
+        job.created_at = now_ms();
+        job.updated_at = job.created_at;
+        let envelope: Envelope = serde_json::from_value(json!({
+            "kind":PREPARE, "inputs":[model], "options":{},
+        }))
+        .map_err(Fail::storage)?;
+        let hosts = app.effective_hosts().map_err(Fail::storage)?;
+        if crate::domain::candidates(&job, &envelope, &hosts).is_empty() {
+            return Err(Fail::conflict(
+                "conflict",
+                "This lane cannot read this model now. Check the weight editor and the worker.",
+            ));
+        }
+        if job.local_edit {
+            job.directory_revision = app
+                .editor_grants(&job, &envelope)
+                .map_err(Fail::storage)?
+                .ok_or_else(|| {
+                    Fail::conflict(
+                        "conflict",
+                        "A model directory is not authorized for this editor",
+                    )
+                })?
+                .revision;
+        }
+        Store::enqueue(&tx, &job, &envelope, None).map_err(Fail::storage)?;
+        tx.commit().map_err(Fail::storage)?;
+        Ok(job.id)
+    })
 }
 
 /// An active preparation of the same source on the same lane.
@@ -1630,35 +1638,38 @@ fn fields(app: &App, target: &Target, effective: Option<&Value>) -> Vec<Value> {
 
 /// The registered models that a directory list of this lane leaves out.
 fn outside_models(
-    store: &Store,
+    models: &[Model],
     target: &Target,
     directories: Option<&[PathBuf]>,
-) -> Result<Vec<String>, Error> {
+) -> Vec<String> {
     let Some(directories) = directories.filter(|_| target.no_directories().is_none()) else {
-        return Ok(Vec::new());
+        return Vec::new();
     };
-    Ok(store
-        .models()?
-        .into_iter()
+    models
+        .iter()
         .filter(|model| {
             model.host == target.host
                 && needs_directory(model)
                 && !listed(directories, Path::new(&model.path))
         })
-        .map(|model| model.name)
-        .collect())
+        .map(|model| model.name.clone())
+        .collect()
 }
 
 /// The lanes of one host for the administration state. The caller holds the
-/// store lock and the admin database lock.
+/// read snapshot and the admin database lock, and loads `models` once.
 pub(super) fn view(
     app: &App,
     admin: &Admin,
     db: &Connection,
-    store: &Store,
+    models: &[Model],
     host: &Host,
     policy: &Policy,
 ) -> Result<Vec<Value>, Error> {
+    let models_by_id: std::collections::HashMap<&str, &Model> = models
+        .iter()
+        .map(|model| (model.id.as_str(), model))
+        .collect();
     let mut lanes = Vec::new();
     for target in targets(app, host, policy) {
         let key = (target.host.clone(), lane_key(target.lane));
@@ -1737,8 +1748,8 @@ pub(super) fn view(
                 continue;
             };
             if record.scope != target.scope
-                || !store
-                    .model(&model)?
+                || !models_by_id
+                    .get(model.as_str())
                     .is_some_and(|m| m.path == record.model_path)
             {
                 continue;
@@ -1751,13 +1762,13 @@ pub(super) fn view(
             );
         }
         let outside = outside_models(
-            store,
+            models,
             &target,
             requested
                 .as_ref()
                 .ok()
                 .and_then(|r| r.directories.as_deref()),
-        )?;
+        );
         let mut lane = json!({
             "id":lane_key(target.lane), "label":target.label(), "revision":row.revision,
             "status":status, "requested":requested.unwrap_or_default(),
@@ -1784,7 +1795,7 @@ pub(super) fn view(
         if let Some(mut draft) = draft {
             let directories: Option<Vec<PathBuf>> =
                 serde_json::from_value(draft["overrides"]["directories"].clone()).ok();
-            let outside = outside_models(store, &target, directories.as_deref())?;
+            let outside = outside_models(models, &target, directories.as_deref());
             if !outside.is_empty() {
                 draft["outside_models"] = json!(outside);
             }

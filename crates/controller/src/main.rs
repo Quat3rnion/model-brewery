@@ -121,9 +121,37 @@ impl App {
 
     /// Report a change of one worker, or of several (`*`), on the state feed.
     fn hosts_changed(&self, host: &str) {
+        self.invalidate_hosts_cache();
         if let Err(error) = self.with_store(|store| store.record_hosts_changed(host)) {
             eprintln!("Could not record a worker change: {error}");
         }
+    }
+
+    fn invalidate_hosts_cache(&self) {
+        self.store.bump_hosts_generation();
+        self.settings.invalidate();
+    }
+
+    fn hosts_cache_key(&self) -> settings::HostsCacheKey {
+        settings::HostsCacheKey {
+            hosts_generation: self.store.hosts_generation(),
+            hf_probes_version: self.dispatcher.hf_probes.version(),
+            settings_generation: self.settings.generation(),
+            settings_stamps: self.settings.disk_stamps(),
+            env_pinned: env::var_os("BREWERY_EXPECTED_SOURCE_SHA256").is_some(),
+            admin_key: self.admin.as_ref().map(|admin| admin.cache_key()),
+            ssh_registry_stamp: settings::FileStamp::of(
+                &self
+                    .store
+                    .scratch_root()
+                    .with_file_name("ssh-hosts")
+                    .join("registry.json"),
+            ),
+        }
+    }
+
+    fn eligibility_snapshot(&self, hosts: &[Host]) -> Arc<eligibility::Snapshot> {
+        self.settings.eligibility(hosts)
     }
 
     fn defined_hosts(&self) -> Result<Vec<Host>, Error> {
@@ -150,11 +178,18 @@ impl App {
     }
 
     fn effective_hosts(&self) -> Result<Vec<Host>, Error> {
-        let hosts = self.settings.effective(&self.defined_hosts()?);
-        match &self.admin {
-            Some(admin) => admin.effective_hosts(&hosts, self),
-            None => Ok(hosts),
+        let key = self.hosts_cache_key();
+        if let Some(cached) = self.settings.cached_hosts(&key) {
+            return Ok(cached);
         }
+        let hosts = self.settings.effective(&self.defined_hosts()?);
+        let effective = match &self.admin {
+            Some(admin) => admin.effective_hosts(&hosts, self)?,
+            None => hosts,
+        };
+        let key = self.hosts_cache_key();
+        self.settings.store_hosts(key, effective.clone());
+        Ok(effective)
     }
 }
 
@@ -221,8 +256,8 @@ async fn main() -> Result<(), Error> {
     let local_edit = Arc::new(
         local_edit::Lanes::prepare(&data, &dist, config_value.as_ref())
             .await
-            .unwrap_or_else(|_| {
-                eprintln!("Local CPU editor storage is unavailable");
+            .unwrap_or_else(|error| {
+                eprintln!("Local CPU editor storage is unavailable: {error}");
                 local_edit::Lanes::default()
             }),
     );
@@ -278,7 +313,7 @@ async fn main() -> Result<(), Error> {
             dispatcher.backend = Some(lane);
         }
         Ok(None) => {}
-        Err(_) => eprintln!("Backend download storage is unavailable"),
+        Err(error) => eprintln!("Backend download storage is unavailable: {error}"),
     }
     let dispatcher = Arc::new(dispatcher);
     let app = Arc::new(App {
@@ -388,6 +423,7 @@ async fn startup_probes(
             .probe_saved_offline_editors(dispatcher, &editor_hosts)
             .await?;
     }
+    app.invalidate_hosts_cache();
     // A client can hold a cursor from before a restart, or from a listener
     // that did not wait for slow probes.
     let followed = app.read_store(|store| store.feed_cursor())? > 0;
