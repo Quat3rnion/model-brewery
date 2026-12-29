@@ -19,7 +19,19 @@
     return layer && typeof layer.layer === 'number' && typeof layer.fisher === 'number'
       ? [[layer.layer, layer.fisher] as const] : [];
   })));
-  const peak = $derived(Math.max(0, ...tensors.map((t) => t.fisher)));
+  const byCell = $derived.by(() => {
+    const map = new Map<string, (typeof tensors)[number]>();
+    for (const t of tensors) {
+      const k = `${t.layer ?? ''}\0${t.column}`;
+      if (!map.has(k)) map.set(k, t);
+    }
+    return map;
+  });
+  const peak = $derived.by(() => {
+    let max = 0;
+    for (const t of tensors) if (t.fisher > max) max = t.fisher;
+    return max;
+  });
   const tint = (value: number) => peak > 0 ? `${Math.sqrt(value / peak) * 22}%` : '0%';
 </script>
 
@@ -56,7 +68,7 @@
           <tr>
             <th scope="row">{layer ?? 'No layer'}</th>
             {#each columns as column (column)}
-              {@const tensor = tensors.find((t) => t.layer === layer && t.column === column)}
+              {@const tensor = byCell.get(`${layer ?? ''}\0${column}`)}
               {#if tensor}
                 <td class="num heat" style:--heat={tint(tensor.fisher)}>{tensor.fisher}</td>
               {:else}

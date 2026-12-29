@@ -7,7 +7,6 @@
   import WeightFix from '../worker/WeightFix.svelte';
   import { untrack } from 'svelte';
   import { SvelteMap } from 'svelte/reactivity';
-  import { errorText } from '../../lib/api';
   import InventoryReadAll from '../InventoryReadAll.svelte';
   import TensorMap from './TensorMap.svelte';
   import HeatGrid from './HeatGrid.svelte';
@@ -15,7 +14,8 @@
   import SubmitStatus from '../SubmitStatus.svelte';
   import JobState from '../JobState.svelte';
   import { brewery } from '../../lib/store.svelte';
-  import { acceptedJobSummary, guardReadLink, jobRequestKey, ReadVisit, Submitter } from '../../lib/submit.svelte';
+  import { InventoryWalker } from '../../lib/inventory-walk.svelte';
+  import { acceptedJobSummary, guardReadLink, jobRequestKey, Submitter } from '../../lib/submit.svelte';
   import type { PlainAttempt } from '../../lib/submission-key';
   import { route } from '../../lib/route.svelte';
   import { theme } from '../../lib/theme.svelte';
@@ -32,19 +32,17 @@
     legend,
     niceRanges,
     plan as planOf,
-    walkInventory,
     readTile,
     roundTo,
     short,
     step,
-    supersededInventory,
     tileJob,
     tileRequest,
     type InventoryPage,
     type TensorInfo,
     type Tile,
   } from '../../lib/weightmap';
-  import type { JobSummary, Model } from '../../lib/types';
+  import type { JobDetail, JobSummary, Model } from '../../lib/types';
   import { focusAfterRemoval } from '../../lib/focus';
 
   let {
@@ -86,7 +84,7 @@
 
   const submitted = $derived([...acceptedReads.values()]
     .filter(job => job.host === source.host && job.input_ids[0] === source.id).reverse());
-  const readVisit = new ReadVisit();
+  const walker = new InventoryWalker();
   // Polls replace the job list. Keep the previous array while the reads of this
   // source are the same, so the inventory and tile overview are not built again.
   let lastJobs: JobSummary[] = [];
@@ -95,8 +93,11 @@
     if (next.length !== lastJobs.length || next.some((job, i) => job !== lastJobs[i])) lastJobs = next;
     return lastJobs;
   });
-  const sourceReads = (): JobSummary[] => [...stateJobs, ...submitted.filter(j => !stateJobs.some(row => row.id === j.id))
-    .map(job => brewery.details[job.id] ?? job)].filter(job => job.kind === 'weight_inspect' && job.input_ids[0] === source.id && readVisit.shows(job));
+  const sourceReads = (): JobSummary[] => walker.collectJobs(
+    stateJobs,
+    submitted.map(job => brewery.details[job.id] ?? job),
+    { filter: job => job.kind === 'weight_inspect' && job.input_ids[0] === source.id },
+  );
   const models = $derived(brewery.state?.models ?? []);
 
   // Ignore old reports only when the user asks the worker to read again.
@@ -114,17 +115,6 @@
   let tileLink: HTMLAnchorElement | undefined = $state();
   let receiptError = $state<string | null>(null);
 
-  const detailErrors = new SvelteMap<string, string>();
-  const attempted = new Map<string, Date | null>();
-  function want(snapshot: Date | null, job?: JobSummary | null): void {
-    readVisit.observe(job);
-    if (job?.state !== 'succeeded' || brewery.details[job.id] || attempted.get(job.id) === snapshot) return;
-    attempted.set(job.id, snapshot);
-    void brewery.loadJob(job.id).then(
-      () => detailErrors.delete(job.id),
-      error => detailErrors.set(job.id, errorText(error)),
-    );
-  }
   function read(job: ReturnType<typeof inventoryJob>, event: MouseEvent, replace?: (id: string) => void, restart = false) {
     const key = jobRequestKey(readLauncher(job), job);
     void reads.submit(job, event, false, () => {
@@ -140,7 +130,7 @@
       acceptedReadMode = job.options?.mode === 'tile' ? 'tile' : 'inventory';
       function record(summary: JobSummary) {
         if (summary.id !== id || !findRead([summary], job.input_ids[0], job.options!, job.host)) return;
-        readVisit.remember(id);
+        walker.visit.remember(id);
         acceptedReads.delete(key);
         acceptedReads.set(key, summary);
       }
@@ -160,24 +150,25 @@
   }
 
   // ---- Inventory, page by page. ----
-  const inv = $derived(walkInventory(source, usable, brewery.details, { packed: packedHost, format: isSafeSource(source.kind) ? source.kind : undefined }));
+  const inv = $derived(walker.walk(source, usable, { packed: packedHost, format: isSafeSource(source.kind) ? source.kind : undefined }));
   let previousPages = $state.raw<InventoryPage[]>([]);
   const shownPages = $derived(inv.pages.length ? inv.pages : previousPages);
   const sha = $derived(shownPages[0]?.source_sha256 ?? null);
   const total = $derived(shownPages[0]?.total ?? 0);
   const tensors = $derived(shownPages.flatMap((p) => p.tensors.map(t => isPacked(t.dtype) && (!packedHost || (source.kind === 'hgn') !== (t.dtype === 'Q8G64')) ? {...t, reason: t.reason ?? 'Packed editing is not enabled for this source and worker.'} : t)));
-  const inventoryRequest = $derived(inv.need ? inventoryJob(source.id, source.host, inv.need.offset, inv.need.sha, packedHost) : null);
-  const firstPage = $derived(inventoryJob(source.id, source.host, 0, undefined, packedHost));
+  const invRequests = $derived(walker.requests(source, inv, packedHost));
+  const inventoryRequest = $derived(invRequests.need);
+  const firstPage = $derived(invRequests.firstPage);
   const restartInventory = $derived(!inventoryRequest || (inv.need?.offset === 0 && shownPages.length > 0));
-  const canRestart = $derived(canVisual && inv.pages.length > 0 && (!!inv.need || !!inv.error));
+  const canRestart = $derived(walker.canRestart(inv, canVisual));
   const inventoryError = $derived(readKey === jobRequestKey(inventoryLauncher, inventoryRequest ?? firstPage) ||
     (canRestart && readKey === jobRequestKey(inventoryLauncher, firstPage))
     ? reads.error ?? receiptError ?? inv.error : inv.error);
   const lastInventoryRead = $derived(submitted.find(j => j.options?.mode === 'inventory' && usable.some(row => row.id === j.id)));
   const inventoryJobFound = $derived(inv.job ?? usable.find(j => j.id === lastInventoryRead?.id));
-  const inventoryDetailError = $derived(inv.job && detailErrors.get(inv.job.id));
+  const inventoryDetailError = $derived(walker.detailError(inv.job?.id));
   $effect(() => {
-    if (canVisual) want(brewery.lastUpdated, inv.job);
+    if (canVisual) walker.want(inv.job, brewery.dataVersion);
   });
   let readingAll = $state(false);
   function readInventoryPage(event: MouseEvent, restart = false) {
@@ -186,7 +177,7 @@
     const sourceId = request.input_ids[0];
     read(request, event, restart ? id => {
       previousPages = [];
-      restarts.set(sourceId, supersededInventory([...stateJobs, ...acceptedReads.values()], sourceId, id));
+      walker.markRestart(restarts, sourceId, [...stateJobs, ...acceptedReads.values()], sourceId, id);
     } : restartInventory ? id => {
       previousPages = shownPages;
       ignoreReads(id, j => j.options?.mode === 'inventory');
@@ -213,6 +204,8 @@
     lead = t.shape.length > 2 ? t.shape.slice(0, -2).map(() => 0) : [];
     tr = 0;
     tc = 0;
+    known.clear();
+    levels.clear();
     selected = new Set();
     focusKey = null;
     goText = '';
@@ -227,6 +220,8 @@
     if (sourceId === lastSource) return;
     lastSource = sourceId;
     tensorName = null;
+    known.clear();
+    levels.clear();
     selected = new Set();
     focusKey = null;
     removed = null;
@@ -248,7 +243,7 @@
     (typeof tile === 'string' ? tile : null));
   const otherTileActive = $derived(jobs.some((j) => j.kind === 'weight_inspect' && j.input_ids[0] === source.id && (j.options as Record<string, unknown> | undefined)?.mode === 'tile' && isActive(j.state)));
   $effect(() => {
-    if (canVisual) want(brewery.lastUpdated, tileJobFound);
+    if (canVisual) walker.want(tileJobFound, brewery.dataVersion);
   });
   function readCurrentTile(event: MouseEvent) {
     const request = tileRead;
@@ -271,22 +266,59 @@
       }
   });
 
-  // Tile status for the overview: only tiles that were really read carry a value.
-  const tiles = $derived.by(() => {
+  // Tile status for the overview: scope detail lookups to this slice's tile job IDs
+  // so unrelated job details arriving in brewery.details do not recompute the grid.
+  const tileSlots = $derived.by(() => {
     if (!p || !tensor || !sha || p.gridRows * p.gridCols > 1024) return null;
     const find = readIndex(usable, source.id);
-    const out: { tr: number; tc: number; state: 'none' | 'active' | 'read' | 'failed'; absMax: number | null }[] = [];
+    const out: { tr: number; tc: number; rq: { origin: number[]; shape: number[] }; jobId: string | null; state: 'none' | 'active' | 'read' | 'failed' }[] = [];
     for (let r = 0; r < p.gridRows; r++)
       for (let c = 0; c < p.gridCols; c++) {
         const rq = tileRequest(p, { lead, tr: r, tc: c });
         const j = find(tileJob(source.id, source.host, sha, tensor.name, rq, !float).options!);
-        const d = j?.state === 'succeeded' ? brewery.details[j.id] : undefined;
-        const t = d ? readTile(d.result, { tensor: tensor.name, origin: rq.origin, shape: rq.shape, sha, dtype: tensor.dtype, full: tensor.shape }) : null;
-        out.push({ tr: r, tc: c, state: !j ? 'none' : j.state === 'succeeded' ? 'read' : isActive(j.state) ? 'active' : 'failed', absMax: t && typeof t === 'object' ? t.absMax : null });
+        out.push({
+          tr: r,
+          tc: c,
+          rq,
+          jobId: j?.state === 'succeeded' ? j.id : null,
+          state: !j ? 'none' : j.state === 'succeeded' ? 'read' : isActive(j.state) ? 'active' : 'failed',
+        });
       }
     return out;
   });
-  const tilesMax = $derived(Math.max(0, ...(tiles ?? []).map((t) => t.absMax ?? 0)));
+  let lastTileDetails: Record<string, JobDetail | undefined> = {};
+  let lastTileDetailKeys: string[] = [];
+  const tileDetails = $derived.by(() => {
+    const all = brewery.details;
+    const ids = tileSlots ? tileSlots.filter((s) => s.jobId).map((s) => s.jobId!) : [];
+    let same = ids.length === lastTileDetailKeys.length;
+    if (same) {
+      for (let i = 0; i < ids.length; i++) {
+        const id = ids[i];
+        if (lastTileDetailKeys[i] !== id || lastTileDetails[id] !== all[id]) { same = false; break; }
+      }
+    }
+    if (!same) {
+      const next: Record<string, JobDetail | undefined> = {};
+      for (const id of ids) next[id] = all[id];
+      lastTileDetails = next;
+      lastTileDetailKeys = ids;
+    }
+    return lastTileDetails;
+  });
+  const tiles = $derived.by(() => {
+    if (!tileSlots || !tensor || !sha) return null;
+    return tileSlots.map((slot) => {
+      const d = slot.jobId ? tileDetails[slot.jobId] : undefined;
+      const t = d ? readTile(d.result, { tensor: tensor.name, origin: slot.rq.origin, shape: slot.rq.shape, sha, dtype: tensor.dtype, full: tensor.shape }) : null;
+      return { tr: slot.tr, tc: slot.tc, state: slot.state, absMax: t && typeof t === 'object' ? t.absMax : null };
+    });
+  });
+  const tilesMax = $derived.by(() => {
+    let max = 0;
+    for (const t of tiles ?? []) if ((t.absMax ?? 0) > max) max = t.absMax!;
+    return max;
+  });
   // ---- Move between tiles. ----
   /** A longer list of ranges is slow to open and to search. Use the coordinate field. */
   const MAX_RANGES = 256;

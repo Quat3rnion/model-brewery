@@ -96,13 +96,15 @@
   let normsBusy = $state(false);
   let normsError = $state<string | null>(null);
   let normCell = $state<{ r: number; c: number; row: number; col: number; value: number | null } | null>(null);
+  const MAX_NORM_CACHE = 16;
+  const normCache = new Map<string, Matrix>();
 
-  async function tensors(layers: number[], r: string, signal: AbortSignal): Promise<(TraceTensor & { layer: number })[]> {
+  async function tensors(id: string, promptIdx: number, layers: number[], r: string, signal: AbortSignal): Promise<(TraceTensor & { layer: number })[]> {
     const out: (TraceTensor & { layer: number })[] = [];
     // At most four requests at a time: each one reads files on the worker.
     for (let i = 0; i < layers.length; i += 4) {
       const part = await Promise.all(
-        layers.slice(i, i + 4).map(async (layer) => ({ ...parseTraceTensor(await api.trace(jobId, { prompt, layer, role: r }, 'tensor', signal)), layer })),
+        layers.slice(i, i + 4).map(async (layer) => ({ ...parseTraceTensor(await api.trace(id, { prompt: promptIdx, layer, role: r }, 'tensor', signal)), layer })),
       );
       out.push(...part);
     }
@@ -110,16 +112,35 @@
   }
 
   $effect(() => {
+    const id = jobId;
     const s = summary;
     const r = role;
     norms = null;
     normCell = null;
     normsError = null;
+    normsBusy = false;
     if (!s || !r || !s.spec.layers.length) return;
+    const cacheKey = `${id}\0${s.prompt}\0${r}`;
+    const cached = normCache.get(cacheKey);
+    if (cached) {
+      normCache.delete(cacheKey);
+      normCache.set(cacheKey, cached);
+      norms = cached;
+      return;
+    }
     const ac = new AbortController();
     normsBusy = true;
-    tensors(s.spec.layers, r, ac.signal)
-      .then((list) => (norms = normMatrix(list, s.spec.positions)))
+    tensors(id, s.prompt, s.spec.layers, r, ac.signal)
+      .then((list) => {
+        const m = normMatrix(list, s.spec.positions);
+        normCache.delete(cacheKey);
+        normCache.set(cacheKey, m);
+        if (normCache.size > MAX_NORM_CACHE) {
+          const oldest = normCache.keys().next().value;
+          if (oldest !== undefined) normCache.delete(oldest);
+        }
+        norms = m;
+      })
       .catch((e) => {
         if (!ac.signal.aborted) normsError = errorText(e);
       })
@@ -130,15 +151,22 @@
   });
 
   // ---- Logit lens and model logits ----
+  const LENS_CELL_LIMIT = 2048;
+  const LENS_ROW_PAGE = 32;
+  const LENS_COL_PAGE = 32;
   let lens = $state<ReturnType<typeof lensGrid> | null>(null);
   let logits = $state.raw<{ position: number; top: TopLogit[] }[] | null>(null);
   let logitError = $state<string | null>(null);
   let lensPick = $state<{ layer: number; position: number } | null>(null);
+  let lensRowPage = $state(0);
+  let lensColPage = $state(0);
   $effect(() => {
     const s = summary;
     lens = null;
     logits = null;
     lensPick = null;
+    lensRowPage = 0;
+    lensColPage = 0;
     logitError = null;
     if (!s || s.spec.top_k <= 0) return;
     const ac = new AbortController();
@@ -157,6 +185,15 @@
     return () => ac.abort();
   });
   const lensTop = $derived(lensPick && lens ? (lens.at(lensPick.layer, lensPick.position) ?? []) : []);
+  const lensLayerCount = $derived(lens?.layers.length ?? 0);
+  const lensPosCount = $derived(lens?.positions.length ?? 0);
+  const lensLarge = $derived(lensLayerCount * lensPosCount > LENS_CELL_LIMIT);
+  const lensRowPages = $derived(Math.max(1, Math.ceil(lensLayerCount / LENS_ROW_PAGE)));
+  const lensColPages = $derived(Math.max(1, Math.ceil(lensPosCount / LENS_COL_PAGE)));
+  const lensRowStart = $derived(lensLarge ? Math.min(lensRowPage, lensRowPages - 1) * LENS_ROW_PAGE : 0);
+  const lensColStart = $derived(lensLarge ? Math.min(lensColPage, lensColPages - 1) * LENS_COL_PAGE : 0);
+  const shownLensLayers = $derived(lens ? (lensLarge ? lens.layers.slice(lensRowStart, lensRowStart + LENS_ROW_PAGE) : lens.layers) : []);
+  const shownLensPositions = $derived(lens ? (lensLarge ? lens.positions.slice(lensColStart, lensColStart + LENS_COL_PAGE) : lens.positions) : []);
 
   // ---- Attention ----
   let attnLayer = $state<number | null>(null);
@@ -293,15 +330,33 @@
         {:else if !lens.layers.length}
           <p class="empty">No logit lens rows in this trace.</p>
         {:else}
+          {#if lensLarge}
+            <div class="row xs">
+              {#if lensRowPages > 1}
+                <div class="row">
+                  <button type="button" class="btn small" aria-disabled={lensRowStart === 0} aria-label="Previous logit lens layers" onclick={() => { if (lensRowStart > 0) lensRowPage = lensRowStart / LENS_ROW_PAGE - 1; }}>Previous</button>
+                  <span class="num muted">Layers {lensRowStart + 1}–{Math.min(lensLayerCount, lensRowStart + LENS_ROW_PAGE)} of {lensLayerCount}</span>
+                  <button type="button" class="btn small" aria-disabled={lensRowStart + LENS_ROW_PAGE >= lensLayerCount} aria-label="Next logit lens layers" onclick={() => { if (lensRowStart + LENS_ROW_PAGE < lensLayerCount) lensRowPage = lensRowStart / LENS_ROW_PAGE + 1; }}>Next</button>
+                </div>
+              {/if}
+              {#if lensColPages > 1}
+                <div class="row">
+                  <button type="button" class="btn small" aria-disabled={lensColStart === 0} aria-label="Previous logit lens positions" onclick={() => { if (lensColStart > 0) lensColPage = lensColStart / LENS_COL_PAGE - 1; }}>Previous</button>
+                  <span class="num muted">Positions {lensColStart + 1}–{Math.min(lensPosCount, lensColStart + LENS_COL_PAGE)} of {lensPosCount}</span>
+                  <button type="button" class="btn small" aria-disabled={lensColStart + LENS_COL_PAGE >= lensPosCount} aria-label="Next logit lens positions" onclick={() => { if (lensColStart + LENS_COL_PAGE < lensPosCount) lensColPage = lensColStart / LENS_COL_PAGE + 1; }}>Next</button>
+                </div>
+              {/if}
+            </div>
+          {/if}
           <div class="table-wrap lens">
             <table class="data num">
               <caption class="sr-only">Top-1 token ID per layer (rows) and position (columns). Select a cell to show the top {summary.spec.top_k}.</caption>
-              <thead><tr><th scope="col">Layer</th>{#each lens.positions as p (p)}<th scope="col">Pos {posLabel(p)}</th>{/each}</tr></thead>
+              <thead><tr><th scope="col">Layer</th>{#each shownLensPositions as p (p)}<th scope="col">Pos {posLabel(p)}</th>{/each}</tr></thead>
               <tbody>
-                {#each lens.layers as layer (layer)}
+                {#each shownLensLayers as layer (layer)}
                   <tr>
                     <th scope="row">{layer}</th>
-                    {#each lens.positions as p (p)}
+                    {#each shownLensPositions as p (p)}
                       {@const top = lens.at(layer, p)}
                       <td>
                         {#if top?.length}

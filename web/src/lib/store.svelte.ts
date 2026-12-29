@@ -14,6 +14,11 @@ const JOB_TIMEOUT_MS = 60_000;
 /** Limits of the detail cache. One large result is always kept. */
 const MAX_DETAILS = 500;
 const MAX_DETAIL_CHARS = 64 * 1024 * 1024;
+/** Bounds for long-lived history and eviction tracking in open tabs. */
+export const MAX_LEFT_JOBS = 500;
+export const MAX_OLDER_JOBS = 2000;
+export const MAX_EVICTED_IDS = 2000;
+const MAX_MISSING_IDS = 1000;
 const RETRY_MS = 1_500;
 const MAX_RETRY_MS = 60_000;
 
@@ -28,14 +33,17 @@ export class Brewery {
   state = $state.raw<BrewState | null>(null);
   connection = $state<Connection>('connecting');
   lastError = $state<string | null>(null);
-  /** Time of the last good poll. It changes on each poll, also when the state does not. */
+  /** Time of the last snapshot received from the controller (or recovery to live). */
   lastUpdated = $state.raw<Date | null>(null);
+  /** Increments only when a snapshot is received; idle SSE ticks do not bump it. */
+  dataVersion = $state(0);
   /** Full job records by ID, oldest first. Do not add rows here; use loadJob. */
   details = $state.raw<Record<string, JobDetail>>({});
 
   /** Ended jobs that left the snapshot while this page was open. */
   #left = $state.raw<JobSummary[]>([]);
-  /** Ended jobs that views read from the history. */
+  /** Ended jobs that views read from the history (LRU-bounded). */
+  #olderMap = new Map<string, JobSummary>();
   #older = $state.raw<JobSummary[]>([]);
   /** Jobs of the snapshot, and those that left it while the page was open, in submission order. */
   recent = $derived(mergeJobs(this.state?.jobs ?? [], this.#left));
@@ -59,6 +67,7 @@ export class Brewery {
     load: feed.follow(undefined, (signal) => api.state(signal)),
     every: () => FAST_MS,
     done: (next) => {
+      const recovered = this.connection !== 'live';
       if (next) {
         const before = this.state?.jobs ?? [];
         this.state = reuse(this.state, normalize(next));
@@ -66,8 +75,12 @@ export class Brewery {
       }
       this.connection = 'live';
       this.lastError = null;
+      if (!next) {
+        if (recovered || !this.lastUpdated) this.lastUpdated = new Date();
+        return;
+      }
       this.lastUpdated = new Date();
-      if (!next) return;
+      this.dataVersion += 1;
       this.#dropStaleDetails();
       if (this.#started) feed.open(next.event_cursor);
     },
@@ -127,12 +140,12 @@ export class Brewery {
 
   /**
    * For an effect that wants the record of a finished job in `details`. The
-   * effect runs again on each poll, but this sends a request only for a job
-   * that is not cached, not in flight and not waiting after a failure. It does
-   * not load a record again that the cache limit removed.
+   * effect runs again when a snapshot arrives, and sends a request only for a
+   * job that is not cached, not in flight and not waiting after a failure. It
+   * does not load a record again that the cache limit removed.
    */
   ensureJob(id: string) {
-    void this.lastUpdated;
+    void this.dataVersion;
     untrack(() => {
       if (!this.details[id] && !this.#evicted.has(id)) void this.loadJob(id).catch(() => {});
     });
@@ -149,7 +162,12 @@ export class Brewery {
       if (key === id) continue;
       chars -= bodyChars.get(next[key]) ?? 0;
       delete next[key];
+      this.#evicted.delete(key);
       this.#evicted.add(key);
+      if (this.#evicted.size > MAX_EVICTED_IDS) {
+        const oldest = this.#evicted.values().next().value;
+        if (oldest !== undefined) this.#evicted.delete(oldest);
+      }
       left -= 1;
     }
     this.#evicted.delete(id);
@@ -163,7 +181,10 @@ export class Brewery {
     const gone = before.filter((job) => !now.has(job.id));
     if (!gone.length) return;
     const ended = gone.filter((job) => !isActive(job.state));
-    if (ended.length) this.#left = mergeJobs(ended, this.#left);
+    if (ended.length) {
+      const merged = mergeJobs(ended, this.#left);
+      this.#left = merged.length > MAX_LEFT_JOBS ? merged.slice(-MAX_LEFT_JOBS) : merged;
+    }
     // These ended and left between two reads. Get their last state.
     this.want(gone.filter((job) => isActive(job.state)).map((job) => job.id));
   }
@@ -171,16 +192,26 @@ export class Brewery {
   /** Add ended jobs that a view read from the history. */
   remember(jobs: readonly JobSummary[]) {
     const ended = jobs.filter((job) => !isActive(job.state));
-    if (ended.length) this.#older = mergeJobs(ended, untrack(() => this.#older));
+    if (!ended.length) return;
+    for (const job of ended) {
+      this.#olderMap.delete(job.id);
+      this.#olderMap.set(job.id, job);
+    }
+    while (this.#olderMap.size > MAX_OLDER_JOBS) {
+      const oldest = this.#olderMap.keys().next().value;
+      if (oldest === undefined) break;
+      this.#olderMap.delete(oldest);
+    }
+    this.#older = mergeJobs([...this.#olderMap.values()], []);
   }
 
   /**
    * Get the summaries of jobs that are older than the snapshot. An effect can
-   * call it on each poll: it sends one request for each unknown ID, and tries
-   * again later after an error. Then `jobs`, `missing` or `lookupErrors` has the ID.
+   * call it on each snapshot update: it sends one request for each unknown ID,
+   * and tries again later after an error. Then `jobs`, `missing` or `lookupErrors` has the ID.
    */
   want(ids: Iterable<string | null | undefined>) {
-    void this.lastUpdated;
+    void this.dataVersion;
     if (!this.hasOlder) return;
     const known = new Set(this.jobs.map((job) => job.id));
     untrack(() => {
@@ -215,7 +246,19 @@ export class Brewery {
         }));
         for (const id of ids) this.#wanted.delete(id);
         this.remember(found);
-        if (missing.length) this.missing = new Set([...this.missing, ...missing]);
+        if (missing.length) {
+          const next = new Set(this.missing);
+          for (const id of missing) {
+            next.delete(id);
+            next.add(id);
+          }
+          while (next.size > MAX_MISSING_IDS) {
+            const oldest = next.values().next().value;
+            if (oldest === undefined) break;
+            next.delete(oldest);
+          }
+          this.missing = next;
+        }
         this.lookupErrors = errors;
       }
     } finally { this.#looking = false; }
