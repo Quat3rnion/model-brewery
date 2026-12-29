@@ -3,6 +3,7 @@ pub(crate) mod auth;
 
 use crate::{progress::Progress, supervise, Job};
 use anyhow::{ensure, Context, Result};
+use brewery_hash_pool::ProgressEvent;
 use brewery_worker::{
     absolute, available, decode_limited,
     hf_download::{is_commit, safe_tree_path, Config, FileIdentity, Spec, REGISTER},
@@ -28,6 +29,51 @@ const MAX_ENTRIES: usize = 4096;
 const METADATA_LIMIT: u64 = 4 * 1024 * 1024;
 const SIDECAR_FLOOR: u64 = 65536;
 const XET_SCRATCH_BYTES: u64 = 32 * 1024 * 1024;
+const TRANSFER_SCAN_INTERVAL: Duration = Duration::from_secs(1);
+const HFR_STDERR_TAIL: usize = 4096;
+
+/// Sanitize a bounded stderr tail from `hfr` before writing to the engine log.
+fn sanitize_hfr_stderr(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    text.lines()
+        .map(|line| {
+            let lower = line.to_ascii_lowercase();
+            if lower.contains("authorization:") || lower.contains("bearer ") || line.contains("hf_")
+            {
+                "[redacted credential line]"
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Drain `hfr` stderr into a bounded tail so it never blocks or hits `RLIMIT_FSIZE`.
+fn drain_hfr_stderr(
+    pipe: Option<std::process::ChildStderr>,
+) -> Option<thread::JoinHandle<Vec<u8>>> {
+    pipe.map(|mut pipe| {
+        thread::spawn(move || {
+            let mut tail = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => return tail,
+                    Ok(n) => {
+                        tail.extend_from_slice(&chunk[..n]);
+                        let excess = tail.len().saturating_sub(HFR_STDERR_TAIL);
+                        if excess > 0 {
+                            tail.drain(..excess);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => return tail,
+                }
+            }
+        })
+    })
+}
 const POLICY: TransferPolicy = TransferPolicy {
     range_chunk_mib: 32,
     xet_buffer_mib: 64,
@@ -633,7 +679,7 @@ fn transfer(
                     .args(batch)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null());
+                    .stderr(Stdio::piped());
                 unsafe {
                     command.pre_exec(move || {
                         let limit = libc::rlimit {
@@ -654,44 +700,65 @@ fn transfer(
                     });
                 }
                 let mut child = supervise::spawn(&mut command).context("cannot run pinned hfr")?;
+                let stderr_handle = drain_hfr_stderr(child.stderr.take());
                 // Bytes on disk and the CPU and I/O of the client both count.
                 let (mut last, mut moved) = (0, Instant::now());
+                let mut last_scan: Option<Instant> = None;
                 let result = loop {
                     let poll = (|| -> Result<Option<bool>> {
-                        if xet {
-                            check_xet_scratch(home)?;
+                        let exited = child.try_wait()?.map(|status| status.success());
+                        let due = exited.is_some()
+                            || last_scan.is_none_or(|at| at.elapsed() >= TRANSFER_SCAN_INTERVAL);
+                        if due {
+                            last_scan = Some(Instant::now());
+                            if xet {
+                                check_xet_scratch(home)?;
+                            }
+                            let (bytes, files) = scan(data, inv, true, false)?;
+                            phase.set_completed(bytes);
+                            for _ in files_done..files {
+                                phase.file_done();
+                            }
+                            files_done = files;
+                            if exited.is_none() {
+                                let now = bytes.wrapping_add(supervise::activity(child.id()));
+                                if now != last {
+                                    (last, moved) = (now, Instant::now());
+                                }
+                                ensure!(
+                                    moved.elapsed() < supervise::STALL,
+                                    "Hugging Face download stalled"
+                                );
+                            }
                         }
-                        let (bytes, files) = scan(data, inv, true, false)?;
-                        phase.set_completed(bytes);
-                        for _ in files_done..files {
-                            phase.file_done();
-                        }
-                        files_done = files;
-                        let now = bytes.wrapping_add(supervise::activity(child.id()));
-                        if now != last {
-                            (last, moved) = (now, Instant::now());
-                        }
-                        ensure!(
-                            moved.elapsed() < supervise::STALL,
-                            "Hugging Face download stalled"
-                        );
                         ensure!(
                             Instant::now() < deadline,
                             "Hugging Face download deadline exceeded"
                         );
-                        Ok(child.try_wait()?.map(|status| status.success()))
+                        Ok(exited)
                     })();
                     match poll {
                         Ok(Some(success)) => break Ok(success),
-                        Ok(None) => thread::sleep(Duration::from_millis(300)),
+                        Ok(None) => thread::sleep(Duration::from_millis(200)),
                         Err(error) => break Err(error),
                     }
                 };
                 if result.is_err() {
                     supervise::kill_group(&mut child);
                 }
-                if result? {
+                let stderr_tail = stderr_handle
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                let success = result?;
+                if success {
                     break;
+                }
+                if !stderr_tail.is_empty() {
+                    let sanitized = sanitize_hfr_stderr(&stderr_tail);
+                    let trimmed = sanitized.trim();
+                    if !trimmed.is_empty() {
+                        eprintln!("hfr stderr: {trimmed}");
+                    }
                 }
                 ensure!(
                     retries > 0,
@@ -781,79 +848,103 @@ fn verify(
         Some(inv.files.len() as u64),
         None,
     );
-    let mut files = Vec::new();
-    let mut buffer = vec![0u8; 1024 * 1024];
-    for (name, expected) in &inv.files {
-        let path = data.join(name);
-        phase.file(&path);
-        let mut f = brewery_worker::weight_source::open_regular_linked(&path)?;
-        let meta = f.metadata()?;
-        ensure!(
-            meta.is_file() && (existing || meta.nlink() == 1) && meta.len() == expected.bytes,
-            "unexpected download file metadata"
-        );
-        if let Some(expected) = &snapshot {
+    let entries: Vec<(&String, &Expected)> = inv.files.iter().collect();
+    let hashed = brewery_hash_pool::map_observed(
+        &entries,
+        |_, &(name, expected), advance| {
+            let path = data.join(name);
+            let mut f = brewery_worker::weight_source::open_regular_linked(&path)?;
+            let meta = f.metadata()?;
             ensure!(
-                expected.get(Path::new(name)) == Some(&Stamp::new(&meta)),
-                "snapshot file changed before hashing"
+                meta.is_file() && (existing || meta.nlink() == 1) && meta.len() == expected.bytes,
+                "unexpected download file metadata"
             );
-        }
-        let mut git = expected.lfs.is_none().then(|| {
-            let mut git = Sha1::new();
-            git.update(format!("blob {}\0", expected.bytes));
-            git
-        });
-        let mut sha = Sha256::new();
-        let mut read = 0u64;
-        loop {
-            let n = f.read(&mut buffer)?;
-            if n == 0 {
-                break;
+            if let Some(expected_stamps) = &snapshot {
+                ensure!(
+                    expected_stamps.get(Path::new(name)) == Some(&Stamp::new(&meta)),
+                    "snapshot file changed before hashing"
+                );
             }
-            read += n as u64;
-            ensure!(
-                read <= expected.bytes,
-                "download file grew during verification"
-            );
-            sha.update(&buffer[..n]);
-            if let Some(git) = &mut git {
-                git.update(&buffer[..n]);
+            let mut git = expected.lfs.is_none().then(|| {
+                let mut git = Sha1::new();
+                git.update(format!("blob {}\0", expected.bytes));
+                git
+            });
+            let mut sha = Sha256::new();
+            let mut buffer = vec![0u8; 1024 * 1024];
+            let mut read = 0u64;
+            loop {
+                let n = match f.read(&mut buffer) {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    result => result?,
+                };
+                if n == 0 {
+                    break;
+                }
+                read += n as u64;
+                ensure!(
+                    read <= expected.bytes,
+                    "download file grew during verification"
+                );
+                sha.update(&buffer[..n]);
+                if let Some(git) = &mut git {
+                    git.update(&buffer[..n]);
+                }
+                advance(n as u64)?;
             }
-            phase.advance(n as u64);
-        }
-        let sha256 = format!("{:x}", sha.finalize());
-        let valid = match (git, &expected.lfs) {
-            (Some(git), None) => format!("{:x}", git.finalize()) == expected.blob,
-            (None, Some(lfs)) => lfs == &sha256,
-            _ => false,
-        };
-        if !valid || read != expected.bytes {
-            // hfr skips an existing same-size file. Allow a clean retry of
-            // this item rather than retaining a permanently poisoned stage.
+            let sha256 = format!("{:x}", sha.finalize());
+            let valid = match (git, &expected.lfs) {
+                (Some(git), None) => format!("{:x}", git.finalize()) == expected.blob,
+                (None, Some(lfs)) => lfs == &sha256,
+                _ => false,
+            };
+            if !valid || read != expected.bytes {
+                // hfr skips an existing same-size file. Allow a clean retry of
+                // this item rather than retaining a permanently poisoned stage.
+                if !existing {
+                    let _ = fs::remove_file(&path);
+                }
+                anyhow::bail!("download checksum or size did not match the pinned Hub inventory");
+            }
             if !existing {
-                fs::remove_file(&path)?;
+                f.sync_all()?;
+            } else {
+                ensure!(
+                    Stamp::new(&meta) == Stamp::new(&f.metadata()?),
+                    "snapshot file changed during hashing"
+                );
             }
-            anyhow::bail!("download checksum or size did not match the pinned Hub inventory");
-        }
-        if !existing {
-            f.sync_all()?;
-        } else {
-            ensure!(
-                Stamp::new(&meta) == Stamp::new(&f.metadata()?),
-                "snapshot file changed during hashing"
-            );
-        }
-        files.push(FileIdentity::new(
-            Entry {
-                path: name.clone(),
-                sha256,
-                bytes: read,
-            },
-            expected.blob.clone(),
-            expected.lfs.clone(),
-        ));
-        phase.file_done();
-    }
+            Ok(FileIdentity::new(
+                Entry {
+                    path: name.clone(),
+                    sha256,
+                    bytes: read,
+                },
+                expected.blob.clone(),
+                expected.lfs.clone(),
+            ))
+        },
+        |slot, index, event| {
+            let path = data.join(entries[index].0);
+            match event {
+                ProgressEvent::Started => {
+                    phase.file(&path);
+                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                        phase.assign(slot, name);
+                    }
+                }
+                ProgressEvent::Advanced(bytes) => phase.advance(bytes),
+                ProgressEvent::Finished => {
+                    phase.unassign(slot);
+                    phase.file_done();
+                }
+                ProgressEvent::Stopped => phase.unassign(slot),
+            }
+            Ok(())
+        },
+    );
+    phase.finish();
+    let files = hashed?;
     if let Some(initial) = snapshot {
         ensure!(
             snapshot_identity(data, inv)? == initial,
@@ -865,7 +956,6 @@ fn verify(
         }
         File::open(data)?.sync_all()?;
     }
-    phase.finish();
     Ok(files)
 }
 
@@ -1045,5 +1135,75 @@ mod tests {
         }
         let codes = [302, 401, 404, 429, 503].map(hub_status);
         assert_eq!(BTreeSet::from(codes).len(), codes.len());
+    }
+
+    #[test]
+    fn parallel_verify_checks_git_and_lfs_files_and_cleans_corrupt_partials() {
+        let dir = tempfile::tempdir().unwrap();
+        let a_bytes = b"config payload";
+        let b_bytes = b"lfs weight shard payload";
+        fs::write(dir.path().join("config.json"), a_bytes).unwrap();
+        fs::write(dir.path().join("model.safetensors"), b_bytes).unwrap();
+
+        let mut git = Sha1::new();
+        git.update(format!("blob {}\0", a_bytes.len()));
+        git.update(a_bytes);
+        let a_blob = format!("{:x}", git.finalize());
+        let b_sha = format!("{:x}", Sha256::digest(b_bytes));
+
+        let inv = Inventory {
+            origin: String::new(),
+            repo: "owner/model".into(),
+            commit: "c".repeat(40),
+            files: BTreeMap::from([
+                (
+                    "config.json".into(),
+                    Expected {
+                        bytes: a_bytes.len() as u64,
+                        blob: a_blob,
+                        lfs: None,
+                        xet: None,
+                    },
+                ),
+                (
+                    "model.safetensors".into(),
+                    Expected {
+                        bytes: b_bytes.len() as u64,
+                        blob: "d".repeat(40),
+                        lfs: Some(b_sha.clone()),
+                        xet: None,
+                    },
+                ),
+            ]),
+            policy: POLICY,
+            fixture_xet_cas_port: None,
+        };
+        let pg = Progress::disabled();
+        let verified = verify(&inv, dir.path(), &pg, true).unwrap();
+        assert_eq!(verified.len(), 2);
+        assert_eq!(verified[0].path, "config.json");
+        assert_eq!(verified[1].path, "model.safetensors");
+        assert_eq!(verified[1].sha256, b_sha);
+
+        // Corrupt the LFS file with same length: verify (!existing) must fail and remove it.
+        fs::write(
+            dir.path().join("model.safetensors"),
+            vec![b'X'; b_bytes.len()],
+        )
+        .unwrap();
+        let err = verify(&inv, dir.path(), &pg, false).err().unwrap();
+        assert!(err.to_string().contains("checksum"), "{err}");
+        assert!(!dir.path().join("model.safetensors").exists());
+    }
+
+    #[test]
+    fn hfr_stderr_sanitizes_credentials_and_preserves_diagnostics() {
+        let raw =
+            b"connection reset by peer\nAuthorization: Bearer secret\nhf_secret123\nretry failed\n";
+        let sanitized = sanitize_hfr_stderr(raw);
+        assert!(sanitized.contains("connection reset by peer"));
+        assert!(sanitized.contains("retry failed"));
+        assert!(!sanitized.contains("secret"));
+        assert!(!sanitized.contains("hf_"));
     }
 }

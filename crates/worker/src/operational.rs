@@ -12,7 +12,7 @@ use std::{
 const SNAPSHOT: &str = "operational-settings.json";
 const LIMIT: u64 = 128 * 1024;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
     pub catalog: PathBuf,

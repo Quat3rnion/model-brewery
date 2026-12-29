@@ -424,7 +424,7 @@ fn execute(executable: &Path, dir: &Path, request: &Value, cpu_threads: &str) ->
     if let Err(error) = monitored {
         anyhow::bail!("{error}");
     }
-    ensure!(status.success(), "adapter exited unsuccessfully");
+    ensure!(status.success(), "adapter exited unsuccessfully ({status})");
     stdout.rewind().ok().context("cannot read adapter stdout")?;
     bounded(stdout, OUTPUT_LIMIT)
         .ok()

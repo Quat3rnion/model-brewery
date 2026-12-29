@@ -11,7 +11,7 @@ use std::{
 
 const MAX_RECEIPT_BYTES: u64 = 128 * 1024;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Pin {
     pub source: PathBuf,

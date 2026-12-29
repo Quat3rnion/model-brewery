@@ -137,7 +137,14 @@ impl Tool {
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
             "{sha} must be lowercase hexadecimal SHA-256"
         );
-        Self::pinned_digest(work, var, &expected, name, label)
+        Self::pinned_digest(work, var, &expected, name, label).map_err(|e| {
+            let text = e.to_string();
+            if text.contains("SHA-256 mismatch") && !text.contains(sha) {
+                anyhow::anyhow!("{text} ({sha})")
+            } else {
+                e
+            }
+        })
     }
 
     pub(crate) fn pinned_digest(

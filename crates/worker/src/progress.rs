@@ -90,6 +90,12 @@ pub fn engine(base: &Path, since: u64) -> Option<ProgressDetail> {
             | "hf_publish_upload"
             | "hf_publish_verify"
             | "qsa_training"
+            | "cpu_inference"
+            | "gpu_inference"
+            | "runtime_quality"
+            | "imatrix"
+            | "screen_hgn_marker"
+            | "verify_output"
     )
     .then_some(detail)
 }
@@ -225,6 +231,11 @@ pub fn apply(reply: &mut Reply, detail: ProgressDetail) {
         "answers_revision" => "Revision answers",
         "judge_answers" => "Judging",
         "judge_corrections" => "Judge corrections",
+        "cpu_inference" => "Running CPU inference",
+        "gpu_inference" => "Running GPU inference",
+        "runtime_quality" => "Measuring GGUF runtime quality",
+        "imatrix" => "Collecting importance matrix",
+        "screen_hgn_marker" => "Screening HGN marker",
         _ => {
             reply.progress_detail = Some(detail);
             return;
@@ -277,6 +288,42 @@ mod answer_tests {
             let mut reply = Reply::new("running", "");
             apply(&mut reply, engine(base.path(), 0).expect(phase));
             assert_eq!(reply.progress, format!("{label} 12 of 32"));
+        }
+    }
+
+    #[test]
+    fn engine_inference_quality_and_screen_phases_reach_the_job() {
+        let base = tempfile::tempdir().unwrap();
+        fs::create_dir(base.path().join("work")).unwrap();
+        for (phase, expected_prefix) in [
+            ("cpu_inference", "Running CPU inference"),
+            ("gpu_inference", "Running GPU inference"),
+            ("runtime_quality", "Measuring GGUF runtime quality"),
+            ("imatrix", "Collecting importance matrix"),
+            ("screen_hgn_marker", "Screening HGN marker"),
+            ("verify_output", "Verifying engine output"),
+        ] {
+            fs::write(
+                base.path().join("work/progress.json"),
+                serde_json::json!({
+                    "phase": phase,
+                    "unit": "items",
+                    "completed": 1,
+                    "total": 4,
+                    "updated_at_ms": now_ms(),
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let detail = engine(base.path(), 0).unwrap_or_else(|| panic!("missing phase {phase}"));
+            assert_eq!(detail.phase, phase);
+            let mut reply = Reply::new("running", "");
+            apply(&mut reply, detail);
+            assert_eq!(reply.progress, format!("{expected_prefix}: 1 / 4 items"));
+            assert_eq!(
+                reply.progress_detail.as_ref().map(|d| d.phase.as_str()),
+                Some(phase)
+            );
         }
     }
 }

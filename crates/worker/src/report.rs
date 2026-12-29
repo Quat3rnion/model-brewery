@@ -166,7 +166,8 @@ pub fn engine_exit(base: &Path, status: ExitStatus) -> String {
         "Native tool could not load a shared library; check worker runtime dependencies"
     } else if log
         .lines()
-        .any(|s| s == "brewery-engine: llama-server sha-256 mismatch")
+        .any(|s| s.starts_with("brewery-engine: llama-server sha-256 mismatch")
+            || s.starts_with("brewery-engine: staged llama-server sha-256 mismatch"))
     {
         "GGUF inference is unavailable: BREWERY_GGUF_LLAMA_SERVER_SHA256 does not match the configured executable"
     } else if log.lines().any(|s| {
@@ -176,6 +177,10 @@ pub fn engine_exit(base: &Path, status: ExitStatus) -> String {
                 && s.ends_with("): installed hf runtime record sha-256 mismatch"))
     }) {
         "HF inference is unavailable: the installed runtime does not match BREWERY_HF_RUNTIME_RECORDS_SHA256"
+    } else if let Some(pin_var) = hash_pin_mismatch_var(&text) {
+        return format!(
+            "Pinned tool or runtime SHA-256 mismatch: check {pin_var} in worker configuration ({status}; engine-stderr.log)"
+        );
     } else if log
         .lines()
         .any(|s| s.starts_with("brewery-engine: weight_source_changed:"))
@@ -193,6 +198,33 @@ pub fn engine_exit(base: &Path, status: ExitStatus) -> String {
         "Converter rejected model configuration; check the input model and converter support"
     } else {
         [
+        ("hub refused access; check the token and the repository access", "Hub refused access; check the token and the repository access"),
+        ("hub repository, revision or file was not found", "Hub repository, revision or file was not found"),
+        ("hub rate limit reached; retry later", "Hub rate limit reached; retry later"),
+        ("hub repository or file moved; use its current name", "Hub repository or file moved; use its current name"),
+        ("hub server error; retry later", "Hub server error; retry later"),
+        ("hub metadata request failed: cannot reach the hub", "Hub metadata request failed: cannot reach the Hub"),
+        ("hub did not identify an accessible immutable public model", "Hub did not identify an accessible immutable public model"),
+        ("requested model file or snapshot was not found", "Requested model file or snapshot was not found on the Hub"),
+        ("insufficient target disk for download", "Insufficient target disk space for Hugging Face download"),
+        ("model exceeds configured download size", "Model exceeds the configured Hugging Face download size limit"),
+        ("hugging face download stalled", "Hugging Face download stalled"),
+        ("hugging face download deadline exceeded", "Hugging Face download deadline exceeded"),
+        ("download checksum or size did not match the pinned hub inventory", "Download checksum or size did not match the pinned Hub inventory"),
+        ("hfr native xet transfer or verification failed", "Hugging Face Xet transfer or verification failed; inspect engine-stderr.log"),
+        ("hfr range transfer or verification failed", "Hugging Face range transfer or verification failed; inspect engine-stderr.log"),
+        ("gguf quantizer reported a fallback or missing importance matrix", "GGUF quantizer reported a fallback quantization or missing importance matrix; provide an imatrix or choose a supported quant type"),
+        ("rocmfpx quantizer sha-256 mismatch", "ROCmFPX quantizer SHA-256 mismatch: BREWERY_GGUF_ROCMFPX_SHA256 does not match the configured executable"),
+        ("staged rocmfpx quantizer sha-256 mismatch", "ROCmFPX quantizer SHA-256 mismatch: BREWERY_GGUF_ROCMFPX_SHA256 does not match the configured executable"),
+        ("llama-perplexity sha-256 mismatch", "GGUF quality tool SHA-256 mismatch: BREWERY_GGUF_PERPLEXITY_SHA256 does not match the configured executable"),
+        ("staged llama-perplexity sha-256 mismatch", "GGUF quality tool SHA-256 mismatch: BREWERY_GGUF_PERPLEXITY_SHA256 does not match the configured executable"),
+        ("llama-imatrix sha-256 mismatch", "imatrix tool SHA-256 mismatch: BREWERY_QWEN4_IMATRIX_SHA256 does not match the configured executable"),
+        ("staged llama-imatrix sha-256 mismatch", "imatrix tool SHA-256 mismatch: BREWERY_QWEN4_IMATRIX_SHA256 does not match the configured executable"),
+        ("qwen4 quantizer sha-256 mismatch", "Qwen4 quantizer SHA-256 mismatch: BREWERY_QWEN4_QUANTIZER_SHA256 does not match the configured executable"),
+        ("staged qwen4 quantizer sha-256 mismatch", "Qwen4 quantizer SHA-256 mismatch: BREWERY_QWEN4_QUANTIZER_SHA256 does not match the configured executable"),
+        ("scratch checks runner sha-256 mismatch", "Scratch checks runner SHA-256 mismatch: BREWERY_SCRATCH_CHECKS_RUNNER_SHA256 does not match the configured executable"),
+        ("hgn trace python sha-256 mismatch", "HGN trace Python SHA-256 mismatch: BREWERY_HGN_TRACE_PYTHON_SHA256 does not match the configured executable"),
+        ("sensitivity runtime manifest sha-256 mismatch", "Sensitivity runtime manifest SHA-256 mismatch: BREWERY_LANTERNFISH_SENSITIVITY_MANIFEST_SHA256 does not match the configured manifest"),
         ("neuron score: the device is gpu", "Neuron scores: the GPU cannot be used; check the Qwen4 ROCm runtime and the GPU, or set Device for model work to CPU"),
         ("neuron score: not enough gpu memory", "Neuron scores: not enough GPU memory; free memory or set Device for model work to CPU"),
         ("qwen4 rocm runtime is not configured", "Neuron scores on the GPU: set Qwen4 ROCm runtime for this worker"),
@@ -214,12 +246,39 @@ pub fn engine_exit(base: &Path, status: ExitStatus) -> String {
         ("strata source changed", "STRATA source changed"),
     ].into_iter().find_map(|(prefix, message)| {
         log.lines().any(|line| line.strip_prefix("brewery-engine: ").is_some_and(|detail| {
-            detail == prefix || (prefix.starts_with("neuron score:") && detail.starts_with(prefix)) || detail.strip_prefix(prefix).is_some_and(|rest| rest.starts_with(": "))
+            detail == prefix
+                || (prefix.starts_with("neuron score:") && detail.starts_with(prefix))
+                || detail.strip_prefix(prefix).is_some_and(|rest| rest.starts_with(": ") || rest.starts_with(" ("))
         })).then_some(message)
     })
         .unwrap_or("Native engine failed; inspect the private worker log")
     };
     format!("{action} ({status}; engine-stderr.log)")
+}
+
+/// Extract a validated `BREWERY_*_SHA256` environment variable name from an
+/// engine SHA-256 mismatch line without echoing any path or value.
+fn hash_pin_mismatch_var(text: &str) -> Option<&str> {
+    for line in text.lines().rev() {
+        let Some(detail) = line.strip_prefix("brewery-engine: ") else {
+            continue;
+        };
+        if !detail.to_ascii_lowercase().contains("sha-256 mismatch") {
+            continue;
+        }
+        for token in detail.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+            if token.starts_with("BREWERY_")
+                && token.ends_with("_SHA256")
+                && token.len() <= 64
+                && token
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            {
+                return Some(token);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -324,5 +383,45 @@ mod tests {
         let text = engine_exit(dir.path(), ExitStatus::from_raw(2 << 8));
         assert!(text.contains("Reload the page"), "{text}");
         assert!(!text.contains("inspect the private worker log"), "{text}");
+    }
+
+    #[test]
+    fn hub_gguf_fallback_and_pin_mismatch_errors_surface_actionably() {
+        let dir = tempfile::tempdir().unwrap();
+        let says = |line: &str| {
+            fs::write(dir.path().join("engine-stderr.log"), format!("{line}\n")).unwrap();
+            engine_exit(dir.path(), ExitStatus::from_raw(1 << 8))
+        };
+        for (line, expected) in [
+            (
+                "brewery-engine: Hub refused access; check the token and the repository access",
+                "Hub refused access",
+            ),
+            (
+                "brewery-engine: Hub repository, revision or file was not found",
+                "was not found",
+            ),
+            (
+                "brewery-engine: Hub rate limit reached; retry later",
+                "rate limit reached",
+            ),
+            (
+                "brewery-engine: GGUF quantizer reported a fallback or missing importance matrix: /private/tensor falling back to Q8_0",
+                "provide an imatrix",
+            ),
+            (
+                "brewery-engine: ROCmFPX quantizer SHA-256 mismatch",
+                "BREWERY_GGUF_ROCMFPX_SHA256",
+            ),
+            (
+                "brewery-engine: custom tool SHA-256 mismatch (BREWERY_TEST_TOOL_SHA256) at /private/bin",
+                "BREWERY_TEST_TOOL_SHA256",
+            ),
+        ] {
+            let msg = says(line);
+            assert!(msg.contains(expected), "{line} -> {msg}");
+            assert!(!msg.contains("/private"), "{line} -> {msg}");
+            assert!(!msg.contains("Native engine failed"), "{line} -> {msg}");
+        }
     }
 }
