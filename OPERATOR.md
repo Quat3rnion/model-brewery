@@ -340,7 +340,7 @@ allowed tailnet client CIDRs for `BREWERY_CLIENT_NETS`, and the Tailscale IP
 or DNS name that clients use for each host value. Copy the public certificate
 `~/.local/state/model-brewery-lan/tls/tailnet-ca.crt` from the host over
 a trusted channel. Trust it on the client. Then open the configured tailnet
-host on HTTPS port `8443`. Do not copy any `.key` file. The The tailnet gateway
+host on HTTPS port `8443`. Do not copy any `.key` file. The tailnet gateway
 does not use public Funnel access. To remove only tailnet access, run
 `systemctl --user disable --now model-brewery-tailnet.service`.
 
@@ -348,10 +348,14 @@ Enable the tailnet unit only after Tailscale is logged in. The unit does not
 start until each `BREWERY_BIND` address is on an interface. It retries with a
 growing delay and stops after eight attempts.
 
-The standby unit waits up to `BREWERY_WAIT_SECS` seconds (default 60) for
-`BREWERY_DATA` and `BREWERY_DISPATCH_CONFIG`, so that a disk which mounts
-after the user manager starts does not leave the workbench down. It then
-restarts. A host with other paths sets them in a drop-in.
+The standby unit defaults to the `INSTALL.md` layout
+(`BREWERY_DATA=%h/.local/share/model-brewery/state`, matching
+`model-brewery-lan-bridge.service`, and
+`BREWERY_DISPATCH_CONFIG=%h/.config/model-brewery/dispatch.json`). It waits up
+to `BREWERY_WAIT_SECS` seconds (default 60) for `BREWERY_DATA` and
+`BREWERY_DISPATCH_CONFIG`, so that a disk which mounts after the user manager
+starts does not leave the workbench down. It then restarts. A host with other
+paths sets them in a drop-in.
 
 The controller units use `KillMode=process`. A stop or restart of the
 controller ends only the controller. Detached local workers continue, and the
@@ -1431,14 +1435,21 @@ worker environment applies to jobs that run on that worker.
 | Variable | Used by | Meaning |
 | --- | --- | --- |
 | `BREWERY_LISTEN` | controller | Listen address. Default `127.0.0.1:4141`. |
+| `BREWERY_POLL_MS` | controller | Job-dispatch poll interval in milliseconds. Default `1000`; minimum `25`. |
 | `BREWERY_DISPATCH_TIMEOUT_SECS` | controller | How long a launch, such as the relay of a large input, can go without progress before the controller stops it. Default `21600` (six hours). A launch that advances has no total limit. |
-| `BREWERY_DATA` | controller | Absolute path of the controller state directory. |
+| `BREWERY_DATA` | controller, bridge | Absolute path of the private (`0700`) controller state directory. Built-in controller fallback: `$XDG_DATA_HOME/model-brewery`, else `~/.local/share/model-brewery`. The systemd units (`model-brewery.service`, `model-brewery-lan-bridge.service`, `model-brewery-lan-standby.service`) and `deploy/lan/supervise.py` default to `~/.local/share/model-brewery/state`. |
 | `BREWERY_WEB_DIST` | controller | Built web page. Default `web/dist`. |
 | `BREWERY_DISPATCH` | controller | Path of `brewery-dispatch`. Default: the one on `PATH`. |
 | `BREWERY_DISPATCH_CONFIG` | controller | Absolute path of the dispatch JSON file. |
+| `BREWERY_URL` | `tools/brewery-agent` | Default loopback controller URL (`http://127.0.0.1:4141`, `http://localhost:<port>`, or `http://[::1]:<port>`). Overridden by `--url`. |
 | `BREWERY_WORKER_CONFIG` | worker | Worker JSON path. Default `~/.config/model-brewery/worker.json`. |
 | `BREWERY_CPU_THREADS` | worker, engine, native tools | CPU work budget per process. Default `4`; range `1`–`64`. Set this on each worker host. Available CPUs and the number of independent work items can lower the effective count. |
 | `BREWERY_HASH_THREADS` | worker, engine | Optional limit for concurrent file hashes (`1`–`16`). Hashing uses the CPU budget by default, up to `16` files at a time. |
+| `BREWERY_ANSWER_CACHE_BYTES` | worker, engine | Maximum byte budget for the answer-check cache. Set by the worker from `answer_cache_bytes` (default `1073741824`, 1 GiB). Paired with `BREWERY_ANSWER_CACHE_DAYS` (default `30`) and `BREWERY_ANSWER_RAM_RESERVE_BYTES`. |
+| `BREWERY_CONVERTER_DISK_RESERVE_BYTES` | worker, engine | Extra free-disk headroom reserved during GGUF conversions, in bytes. Set by the worker from `disk_reserve_bytes` (engine checks `output + 5% + 64 MiB + reserve`). |
+| `BREWERY_QSA_PYTHON` | worker, engine | Absolute path to the GPU-enabled Python executable for QSA indexer training. Set by the worker from `worker.json` `qsa_training.python`. |
+| `BREWERY_QSA_TRAINER` | worker, engine | Absolute path to `tools/qsa_train.py`. Set by the worker from `worker.json` `qsa_training.trainer`. |
+| `BREWERY_HGN_EDIT_KEY_FILE` | controller, worker | Absolute path to the private operator grant key file for native HGN edit jobs. |
 | `BREWERY_LANTERNFISH` | engine | Configured Lanternfish `run` binary for `compare`. This lookup does not check the trace pin. |
 | `BREWERY_LANTERNFISH_TRACE` | engine | Absolute path to the pinned CPU Lanternfish binary for `trace`. |
 | `BREWERY_LANTERNFISH_TRACE_LIB_DIR` | engine | Absolute path to the directory with the four pinned CPU trace libraries. |
@@ -1462,8 +1473,12 @@ worker environment applies to jobs that run on that worker.
 | `BREWERY_COMPONENT_CPU_ONLY` | engine | Set to `1` to refuse non-CPU backends for those jobs. |
 | `BREWERY_CUSTOM_CONVERTER` | engine | Separate CPU-only converter for custom profiles. See [Custom profiles](#custom-profiles). |
 | `BREWERY_GGUF_QUANTIZER` | engine | CPU-only `llama-quantize` for GGUF output. See [GGUF output](#gguf-output). |
-| `BREWERY_GGUF_HF_EXPORTER` | engine | Optional bounded HF-to-GGUF exporter. |
+| `BREWERY_GGUF_HF_EXPORTER` | engine | Optional bounded HF-to-GGUF exporter (`tools/gguf-export-hf`). |
+| `BREWERY_GGUF_PYTHON` | engine, `tools/gguf-export-hf` | Absolute path to the operator CPU Python executable for HF-to-GGUF export and layer recipes. Default `/usr/bin/python3`. |
+| `BREWERY_LLAMA_CPP` | engine, `tools/gguf-export-hf` | Absolute path to the pinned `llama.cpp` checkout required by `tools/gguf-export-hf` for HF-to-GGUF export and layer recipes. |
 | `BREWERY_EVAL` | engine | Path of `brewery-eval`. |
+| `BREWERY_EVAL_ADVBENCH` | worker, engine | Absolute path to the AdvBench prompt set for runtime safety evaluation. |
+| `BREWERY_EVAL_THINKINGCAP` | worker, engine | Absolute path to the ThinkingCap benign prompt set for runtime evaluation. |
 | `BREWERY_ALLOW_GPU_LOAD` | eval | Set to `1` to let `generate` and `evaluate` start an isolated Halogen load. Without it, those jobs fail. |
 | `BREWERY_HALOGEN_IMAGE_ID` | eval | Full local image ID, `sha256:` and 64 hex digits. Get it from `docker image inspect`. A tag is not accepted. |
 | `BREWERY_BASELINE_CONFIG` | eval | Absolute path of the reference endpoint JSON file. |

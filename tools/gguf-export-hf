@@ -765,12 +765,13 @@ def source_identity(files, paths, assets, snapshot=None):
     return {"source_sha256": tree.hexdigest()}
 
 
-def compile_layer_recipe(report, recipe):
+def compile_layer_recipe(report, recipe, *, check_sha=True):
     need(set(recipe) == {"schema", "source_sha256", "default_type", "layers"}
          and recipe["schema"] == RECIPE_SCHEMA, "invalid layer recipe schema or fields")
     sha = recipe["source_sha256"]
     need(isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{64}", sha)
-         and sha == report["source_sha256"], "layer recipe source_sha256 mismatch")
+         and (not check_sha or sha == report["source_sha256"]),
+         "layer recipe source_sha256 mismatch")
     default, layers = recipe["default_type"], recipe["layers"]
     need(isinstance(default, str) and default in RECIPE_TYPES, "unsupported GGUF default type")
     need(isinstance(layers, dict), "layers must be an object")
@@ -912,7 +913,10 @@ def export(source, output, report, files, paths, assets, scratch_private=False, 
     required = 2 * output_bytes + 128 * MIB + (report["input_bytes"] if expected_types is not None else 0)
     need(shutil.disk_usage(output.parent).free >= required, f"need {required} bytes of scratch space")
     python = Path(os.environ.get("BREWERY_QWEN4_PYTHON" if qwen4 else "BREWERY_GGUF_PYTHON", "/usr/bin/python3"))
-    llama = Path(os.environ.get("BREWERY_QWEN4_LLAMA_CPP" if qwen4 else "BREWERY_LLAMA_CPP", "/arboretum/llama.cpp"))
+    llama_var = "BREWERY_QWEN4_LLAMA_CPP" if qwen4 else "BREWERY_LLAMA_CPP"
+    raw_llama = os.environ.get(llama_var, "")
+    need(bool(raw_llama), f"set {llama_var} to the pinned llama.cpp checkout")
+    llama = Path(raw_llama)
     need(python.is_absolute() and python.is_file() and llama.is_absolute() and llama.resolve(strict=True) == llama,
          "invalid operator Python or llama.cpp path")
     if qwen4:
@@ -936,11 +940,18 @@ def export(source, output, report, files, paths, assets, scratch_private=False, 
         input_paths = paths
         if expected_types is not None:
             # Mount private copies of the bytes checked against the recipe,
-            # not source inodes that can change during conversion.
+            # not source inodes that can change during conversion. Compute the
+            # source digest during staging so export-layer-recipe reads the
+            # source only once.
             snapshot = scratch / "input"
             snapshot.mkdir()
             identities = source_identity(files, paths, assets, snapshot)
-            need(all(report[key] == digest for key, digest in identities.items()), "source changed before export")
+            if "source_sha256" in report:
+                need(all(report[key] == digest for key, digest in identities.items()), "source changed before export")
+            else:
+                need(identities["source_sha256"] == report["layer_recipe"]["source_sha256"],
+                     "layer recipe source_sha256 mismatch")
+                report = {**report, **identities}
             input_paths = {name: snapshot / name for name in files}
         # Expose only inventoried filenames. In particular a new pickle or
         # local Python module added to the source cannot enter this namespace.
@@ -949,7 +960,7 @@ def export(source, output, report, files, paths, assets, scratch_private=False, 
             command += ["--ro-bind", str(input_paths[name]), f"/input/{name}"]
         if not python.is_relative_to("/usr"):
             runtime = python.parent.parent
-            need(runtime not in map(Path, ("/", "/home", "/opt", "/arboretum", "/mnt", "/usr/local"))
+            need(runtime not in map(Path, ("/", "/home", "/opt", "/mnt", "/usr/local"))
                  and not runtime.is_relative_to(source) and not source.is_relative_to(runtime),
                  "Python must be inside a dedicated operator runtime")
             command += ["--ro-bind", str(runtime), str(runtime)]
@@ -958,7 +969,7 @@ def export(source, output, report, files, paths, assets, scratch_private=False, 
                 base = Path(os.environ["BREWERY_QWEN4_PYTHON_BASE"])
                 need(base.is_absolute() and base.resolve(strict=True) == base
                      and resolved.parent == base / "bin" and (base / "lib").is_dir()
-                     and not any(base == Path(p) for p in ("/", "/home", "/opt", "/arboretum", "/usr", "/mnt"))
+                     and not any(base == Path(p) for p in ("/", "/home", "/opt", "/usr", "/mnt"))
                      and not (base.is_relative_to(source) or source.is_relative_to(base)),
                      "invalid operator Qwen4 Python base")
                 command += ["--ro-bind", str(base), str(base)]
@@ -1016,9 +1027,17 @@ def export(source, output, report, files, paths, assets, scratch_private=False, 
                     "--use-temp-file", "--outfile", "/work/model.gguf", "--outtype", report["outtype"], "/input"]
         if mmproj:
             command.append("--mmproj")
+        def thread_count(var_name):
+            raw = os.environ.get(var_name) or os.environ.get("BREWERY_CPU_THREADS") or str(min(4, os.cpu_count() or 2))
+            need(re.fullmatch(r"[1-9][0-9]*", raw) and 1 <= int(raw) <= 64,
+                 f"invalid thread count for {var_name}: {raw}")
+            return raw
+
         env = {"PATH": "/usr/bin", "HOME": "/work", "USER": "brewery", "TMPDIR": "/work", "HF_HOME": "/work",
                "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "HF_DATASETS_OFFLINE": "1",
-               "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "2", "OPENBLAS_NUM_THREADS": "2"}
+               "CUDA_VISIBLE_DEVICES": "",
+               "OMP_NUM_THREADS": thread_count("OMP_NUM_THREADS"),
+               "OPENBLAS_NUM_THREADS": thread_count("OPENBLAS_NUM_THREADS")}
 
         def limits():
             ceiling = MAX_QWEN4_EXPORT if qwen4 else MAX_SCRATCH_EXPORT if scratch_private else MAX_EXPORT
@@ -1039,7 +1058,10 @@ def export(source, output, report, files, paths, assets, scratch_private=False, 
         model.rename(final / model.name)
         # Atomic and no-clobber, including a destination appearing during conversion.
         libc = ctypes.CDLL(None, use_errno=True)
-        if libc.renameat2(-100, os.fsencode(final), -100, os.fsencode(output), 1):
+        renameat2 = libc.renameat2
+        renameat2.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+        renameat2.restype = ctypes.c_int
+        if renameat2(-100, os.fsencode(final), -100, os.fsencode(output), 1) != 0:
             err = ctypes.get_errno()
             raise OSError(err, os.strerror(err), str(output))
     return {**report, **({"tokenizer_compatibility_checked": True} if arch == "gpt2" else {}),
@@ -1091,10 +1113,15 @@ def main():
         if need_identity:
             need(args.assets is not None or INDEX in files, "layer recipes require indexed HF or standalone SafeTensors")
             need(report["export_supported"], report.get("reason", "unsupported source"))
-            report.update(source_identity(files, paths, args.assets),
-                          kind="source-digest", tensor_payloads_read=True)
-            if layer_recipe:
-                report = compile_layer_recipe(report, read_json(args.recipe))
+            if is_export:
+                # Validate recipe structure and geometry before copying/hashing;
+                # export() hashes the source once while staging the private snapshot.
+                report = compile_layer_recipe(report, read_json(args.recipe), check_sha=False)
+            else:
+                report.update(source_identity(files, paths, args.assets),
+                              kind="source-digest", tensor_payloads_read=True)
+                if layer_recipe:
+                    report = compile_layer_recipe(report, read_json(args.recipe))
         need({n: stamp(p, qwen4) for n, p in selected_paths(source, args.assets).items()} == files, "source changed during inspection")
         if is_export:
             report = export(source, args.output, report, files, paths, args.assets, args.scratch_private, mmproj,

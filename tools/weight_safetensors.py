@@ -404,13 +404,44 @@ class Files:
         return b"".join(pieces)
 
     def _write_member(self, name, dest, patches):
-        digest, changed = hashlib.sha256(), hashlib.sha256()
         size = self.stat[name].st_size
         pieces = sorted(patches.items())
-        previous = 0
+
         def create(path, flags):
             return os.open(path, flags | os.O_NOFOLLOW, 0o600)
 
+        if not pieces:
+            # Untouched member: prefer a CoW reflink (distinct inode) and verify
+            # once; otherwise stream-copy and hash once instead of hashing 3x.
+            with self.open_member(name) as fd, open(dest, "x+b", opener=create) as out:
+                cloned = False
+                try:
+                    # Linux FICLONE ioctl creates a distinct CoW inode.
+                    fcntl.ioctl(out.fileno(), 0x40049409, fd)
+                    cloned = True
+                except OSError:
+                    cloned = False
+                if cloned:
+                    out.flush()
+                    os.fsync(out.fileno())
+                    out_fd = out.fileno()
+                    need(os.fstat(out_fd).st_size == size and hash_fd(out_fd, size) == self.hashes[name],
+                         "source changed since verified manifest")
+                else:
+                    digest = hashlib.sha256()
+                    for offset in range(0, size, CHUNK):
+                        data = read_at(fd, offset, min(CHUNK, size - offset))
+                        digest.update(data)
+                        out.write(data)
+                    need(digest.hexdigest() == self.hashes[name], "source changed since verified manifest")
+                    out.flush()
+                    os.fsync(out.fileno())
+                    need(os.fstat(out.fileno()).st_size == size,
+                         "SafeTensors output differs from verified copy")
+            return self.hashes[name]
+
+        digest, changed = hashlib.sha256(), hashlib.sha256()
+        previous = 0
         with self.open_member(name) as fd, open(dest, "xb", opener=create) as out:
             for start, replacement in (*pieces, (size, b"")):
                 need(previous <= start and start + len(replacement) <= size, "invalid edit range")
@@ -471,6 +502,7 @@ def rename_noreplace(source, dest):
     # Do not fall back to os.rename (which can clobber an empty destination).
     call = ctypes.CDLL(None, use_errno=True).renameat2
     call.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    call.restype = ctypes.c_int
     with open_path(source.parent, OPEN_DIR) as sfd, open_path(dest.parent, OPEN_DIR) as dfd:
         if call(sfd, os.fsencode(source.name), dfd, os.fsencode(dest.name), 1) != 0:
             error = ctypes.get_errno()

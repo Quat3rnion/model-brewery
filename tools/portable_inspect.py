@@ -8,6 +8,11 @@ import stat
 import struct
 import sys
 
+try:
+    import numpy as np
+except ImportError:
+    np = None
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import weight_safetensors as safe
 from weight_safetensors import need
@@ -41,6 +46,8 @@ def safe_values(fd, item, start, count):
     width = safe.WIDTHS[item.dtype]
     raw = safe.read_at(fd, item.start + start * width, count * width)
     if item.dtype == "BF16":
+        if np is not None:
+            return (np.frombuffer(raw, dtype="<u2").astype("<u4") << 16).view("<f4").tolist()
         return [struct.unpack("<f", b"\0\0" + raw[i:i+2])[0] for i in range(0, len(raw), 2)]
     codes = {"BOOL": "?", "I8": "b", "U8": "B", "I16": "h", "U16": "H",
              "I32": "i", "U32": "I", "I64": "q", "U64": "Q",
@@ -49,9 +56,10 @@ def safe_values(fd, item, start, count):
     return list(struct.unpack(f"<{count}{codes[item.dtype]}", raw))
 
 
-def safetensors(path, *, members=None, tensor=None, start=0, count=0):
+def safetensors(path, *, members=None, tensor=None, start=0, count=0, return_total=False):
     budget = 64 << 20
     mapping = None
+    single_shard = False
     if path.name.endswith(".index.json"):
         with safe.open_path(path, safe.OPEN_FILE) as fd:
             size = os.fstat(fd).st_size
@@ -61,8 +69,15 @@ def safetensors(path, *, members=None, tensor=None, start=0, count=0):
              "invalid weight map")
         need(all(safe.pathsafe(name) and name.endswith(".safetensors")
                  for name in mapping.values()), "invalid shard name")
-        members = sorted(set(mapping.values()))
-        need(len(members) <= safe.MAX_MEMBERS, "too many shards")
+        all_members = sorted(set(mapping.values()))
+        need(len(all_members) <= safe.MAX_MEMBERS, "too many shards")
+        if tensor is not None:
+            target_member = mapping.get(tensor)
+            need(target_member is not None, "unknown tensor")
+            members = [target_member]
+            single_shard = True
+        else:
+            members = all_members
     elif members is None:
         members = [path.name]
     result = []
@@ -83,8 +98,12 @@ def safetensors(path, *, members=None, tensor=None, start=0, count=0):
                 result.append(row)
             need(len(result) <= safe.MAX_TENSORS, "too many tensors")
             need(safe.stamp(meta) == safe.stamp(os.fstat(fd)), "shard changed during inspection")
-    need(mapping is None or len(result) == len(mapping), "missing indexed tensor")
-    return result
+    if single_shard:
+        total = len(mapping)
+    else:
+        need(mapping is None or len(result) == len(mapping), "missing indexed tensor")
+        total = len(result)
+    return (result, total) if return_total else result
 
 
 def native_bundle(path, *, members, tensor=None, start=0, count=0):
@@ -161,9 +180,13 @@ def inspect(path, options):
         fmt = "keras" if ext == ".keras" else "hdf5"
     else:
         raise ValueError("unsupported weight container")
-    rows = reader(path, **args)
+    if reader is safetensors:
+        rows, total = safetensors(path, **args, return_total=True)
+    else:
+        rows = reader(path, **args)
+        total = len(rows)
     need(safe.stamp(meta) == safe.stamp(path.lstat()), "file changed during inspection")
-    need(0 < len(rows) <= 100000, "invalid tensor count")
+    need(0 < len(rows) <= 100000 and 0 < total <= 100000, "invalid tensor count")
     seen = set()
     for row in rows:
         need(valid_name(row["name"]) and row["name"] not in seen and valid_name(row["dtype"])
@@ -182,7 +205,7 @@ def inspect(path, options):
         page = rows[offset:offset + options["limit"]]
         end = offset + len(page)
         next_offset = end if end < len(rows) else None
-    return dict(format=fmt, total=len(rows), offset=offset, next_offset=next_offset, tensors=page)
+    return dict(format=fmt, total=total, offset=offset, next_offset=next_offset, tensors=page)
 
 
 if __name__ == "__main__":
