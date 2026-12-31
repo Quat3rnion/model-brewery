@@ -133,6 +133,7 @@ impl Progress {
         let mut step = Phase {
             root: self.root.as_deref(),
             last: Instant::now(),
+            last_emitted_completed: completed,
             reported_threads: false,
             snapshot: Snapshot {
                 phase,
@@ -156,6 +157,7 @@ impl Progress {
 pub(crate) struct Phase<'a> {
     root: Option<&'a Path>,
     last: Instant,
+    last_emitted_completed: u64,
     reported_threads: bool,
     snapshot: Snapshot,
 }
@@ -195,12 +197,55 @@ impl Phase<'_> {
 
     pub(crate) fn advance(&mut self, delta: u64) {
         self.snapshot.completed = self.snapshot.completed.saturating_add(delta);
+        if let Some(total) = self.snapshot.total {
+            self.snapshot.completed = self.snapshot.completed.min(total);
+        }
         self.tick();
     }
 
     pub(crate) fn set_completed(&mut self, completed: u64) {
-        self.snapshot.completed = completed;
+        self.snapshot.completed = match self.snapshot.total {
+            Some(total) => completed.min(total),
+            None => completed,
+        };
         self.tick();
+    }
+
+    pub(crate) fn update_progress(
+        &mut self,
+        completed: u64,
+        files_completed: Option<u64>,
+        current_file: Option<&Path>,
+    ) {
+        self.snapshot.completed = match self.snapshot.total {
+            Some(total) => completed.min(total),
+            None => completed,
+        };
+        if let Some(files_done) = files_completed {
+            self.snapshot.files_completed = Some(match self.snapshot.files_total {
+                Some(files_total) => files_done.min(files_total),
+                None => files_done,
+            });
+        }
+        if let Some(path) = current_file {
+            self.snapshot.current_file = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| safe_label(name, 255))
+                .map(str::to_owned);
+        }
+        let pct_delta = self.snapshot.total.is_some_and(|total| {
+            total > 0
+                && self
+                    .snapshot
+                    .completed
+                    .abs_diff(self.last_emitted_completed)
+                    .saturating_mul(100)
+                    >= total
+        });
+        if pct_delta || self.last.elapsed() >= INTERVAL {
+            self.emit();
+        }
     }
 
     pub(crate) fn checkpoint(&mut self) {
@@ -220,6 +265,7 @@ impl Phase<'_> {
 
     fn emit(&mut self) {
         self.last = Instant::now();
+        self.last_emitted_completed = self.snapshot.completed;
         if let Some(root) = self.root {
             self.snapshot.updated_at_ms = now_ms();
             if write_snapshot(root, &mut self.snapshot).is_err() {

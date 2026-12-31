@@ -181,6 +181,9 @@ const PHASES: Record<string, string> = {
   prepare_rotations_values: 'Preparing rotations',
   convert_passes_values: 'Converting passes',
   verify_payloads_values: 'Verifying payloads',
+  hf_publish_stage: 'Preparing and checking publication files',
+  hf_publish_upload: 'Sending files to Hugging Face',
+  hf_publish_verify: 'Checking published files at the pinned commit',
 };
 
 /** Readable phase name. Unknown phases keep their own words. */
@@ -208,6 +211,9 @@ function counted(n: number, plural: string): string {
 /** Verb for the current file. Parallel readers report one of the open files. */
 function fileVerb(phase: string): string {
   if (phase === 'copy_input') return 'Copying';
+  if (phase === 'hf_publish_stage') return 'Staging';
+  if (phase === 'hf_publish_upload') return 'Uploading';
+  if (phase === 'hf_publish_verify') return 'Checking';
   if (phase === 'pinned_manifest') return 'Checking name and size';
   if (phase.startsWith('inventory_')) return 'Last listed';
   if (phase.startsWith('hash_') || phase.startsWith('verify_')) return 'Reading';
@@ -236,6 +242,90 @@ export function detailLines(d: ProgressDetail, now: number): { main: string; ext
   if (d.current_file) extra.push(`${fileVerb(d.phase)}: ${d.current_file}`);
   return { main: `${phaseLabel(d.phase)}: ${amt}${pct}`, extra, age: d.updated_at_ms === null ? null
     : d.received_at_ms !== undefined ? `Measurement received ${ageText(now - d.received_at_ms)}` : `Updated ${ageText(now - d.updated_at_ms)}` };
+}
+
+export type UploadProgressSample = Pick<ProgressDetail, 'phase' | 'unit' | 'completed' | 'updated_at_ms'>;
+
+export interface UploadProgressView {
+  phase: string;
+  phaseLabel: string;
+  percent: number | null;
+  transferred: string;
+  files: string | null;
+  currentFile: string | null;
+  rateMbPerSec: number | null;
+  rateLabel: string | null;
+  summary: string;
+}
+
+export function isHfPublishPhase(phase: string): boolean {
+  return phase === 'hf_publish_stage' || phase === 'hf_publish_upload' || phase === 'hf_publish_verify';
+}
+
+function formatMbPerSec(mbPerSec: number): string {
+  const formatted = mbPerSec >= 100 ? Math.round(mbPerSec).toLocaleString('en-US') : mbPerSec >= 10 ? mbPerSec.toFixed(1) : mbPerSec.toFixed(2);
+  return `${formatted} MB/s`;
+}
+
+/**
+ * Format live upload progress (percentage, bytes transferred/total, file count,
+ * and UI-computed decimal MB/s from two consecutive samples). Omits the rate
+ * when `prevSample` is missing, from another phase/unit, has `dt <= 0`, or when
+ * the byte counter moved backwards.
+ */
+export function formatUploadProgress(detail: ProgressDetail, prevSample?: UploadProgressSample | null): UploadProgressView {
+  const frac = detailFraction(detail);
+  const percent = frac !== null ? Math.floor(frac * 100) : null;
+  const transferred =
+    detail.total !== null
+      ? `${amount(detail, detail.completed)} / ${amount(detail, detail.total)}`
+      : amount(detail, detail.completed);
+  const files =
+    detail.files_total !== null && detail.files_completed !== null
+      ? `file ${detail.files_completed.toLocaleString('en-US')}/${detail.files_total.toLocaleString('en-US')}`
+      : detail.files_total !== null
+        ? counted(detail.files_total, 'files')
+        : detail.files_completed !== null
+          ? counted(detail.files_completed, 'files')
+          : null;
+  let rateMbPerSec: number | null = null;
+  let rateLabel: string | null = null;
+  if (
+    detail.unit === 'bytes' &&
+    prevSample &&
+    prevSample.phase === detail.phase &&
+    prevSample.unit === 'bytes' &&
+    detail.updated_at_ms !== null &&
+    prevSample.updated_at_ms !== null
+  ) {
+    const dtMs = detail.updated_at_ms - prevSample.updated_at_ms;
+    const dBytes = detail.completed - prevSample.completed;
+    if (dtMs > 0 && dBytes >= 0) {
+      const bytesPerSec = (dBytes * 1000) / dtMs;
+      rateMbPerSec = bytesPerSec / 1_000_000;
+      rateLabel = formatMbPerSec(rateMbPerSec);
+    }
+  }
+  const summary = [
+    percent !== null ? `${percent}%` : null,
+    files,
+    transferred,
+    rateLabel,
+    detail.current_file,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  return {
+    phase: detail.phase,
+    phaseLabel: phaseLabel(detail.phase),
+    percent,
+    transferred,
+    files,
+    currentFile: detail.current_file,
+    rateMbPerSec,
+    rateLabel,
+    summary,
+  };
 }
 
 /**

@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use brewery_worker::{
-    available,
+    available, decode_limited,
     hf_download::{
         is_commit, safe_tree_path, split_gguf, FileIdentity, PublishConfig, PublishSpec,
         FILE_LIMIT, MAX_FILES, PUBLISH, SPLIT_THRESHOLD,
@@ -26,9 +26,46 @@ use std::{
     os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::Path,
     process::Command,
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::Duration,
 };
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClientUploadProgress {
+    bytes_uploaded: u64,
+    files_completed: u64,
+    current_file: Option<String>,
+}
+
+struct UploadSample {
+    bytes: u64,
+    files_completed: u64,
+    current_file: Option<String>,
+}
+
+fn read_upload_progress(
+    path: &Path,
+    total_bytes: u64,
+    total_files: u64,
+    known_files: &BTreeSet<&str>,
+) -> Option<UploadSample> {
+    let file = File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > 4096 {
+        return None;
+    }
+    let raw: ClientUploadProgress = decode_limited(file, 4096).ok()?;
+    let current_file = raw
+        .current_file
+        .filter(|name| known_files.contains(name.as_str()));
+    Some(UploadSample {
+        bytes: raw.bytes_uploaded.min(total_bytes),
+        files_completed: raw.files_completed.min(total_files),
+        current_file,
+    })
+}
 
 struct LocalFile {
     entry: Entry,
@@ -422,11 +459,25 @@ pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
             })),
         "no weight files to publish"
     );
-    let mut phase = pg.start("hf_publish_stage", "files", Some(names.len() as u64));
+    let stage_total = names
+        .iter()
+        .try_fold(0u64, |sum, name| {
+            let meta = fs::symlink_metadata(root.join(name)).ok()?;
+            meta.is_file().then(|| sum.checked_add(meta.len()))?
+        })
+        .filter(|&bytes| bytes > 0);
+    let mut phase = pg.start_for(
+        "hf_publish_stage",
+        "bytes",
+        stage_total,
+        Some(names.len() as u64),
+        None,
+    );
     let mut source = Vec::with_capacity(names.len());
     let mut expected = BTreeMap::new();
     let mut total = 0u64;
     for name in &names {
+        phase.file(Path::new(name));
         let input_file = open_regular_linked(&root.join(name))?;
         let size = input_file.metadata()?.len();
         total = total
@@ -442,7 +493,8 @@ pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
         let file = identity(&pinned, name)?;
         source.push(file.entry.clone());
         expected.insert(name.clone(), file);
-        phase.advance(1);
+        phase.advance(size);
+        phase.file_done();
     }
     let source_sha256 = if input.kind == "hf" || source.len() > 1 {
         tree_digest(&source)
@@ -512,9 +564,17 @@ pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
         );
     }
     phase.finish();
-    let upload = pg.start("hf_publish_upload", "items", None);
+    let total_files = expected.len() as u64;
+    let mut upload = pg.start_for(
+        "hf_publish_upload",
+        "bytes",
+        Some(published_bytes),
+        Some(total_files),
+        None,
+    );
     // Again after staging: the branch head is the parent of the commit.
     let info = destination(&client, &endpoint, &spec.repo_id, &token)?;
+    let progress_file = home.path().join("upload-progress.json");
     let mut command = Command::new(&cfg.python);
     command
         .env_clear()
@@ -523,7 +583,7 @@ pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
         .env("HF_XET_CACHE", home.path().join("xet"))
         .env("HF_XET_LOG_DEST", "")
         .env("HF_HUB_DISABLE_TELEMETRY", "1")
-        .env("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+        .env("HF_HUB_DISABLE_PROGRESS_BARS", "0")
         .env("HF_XET_CHUNK_CACHE_SIZE_BYTES", "0")
         .env("TMPDIR", home.path())
         .current_dir(&stage)
@@ -531,20 +591,63 @@ pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
     if cfg.fixture_port.is_some() {
         command.env("HF_HUB_DISABLE_XET", "1");
     }
-    let request = json!({"repo":spec.repo_id,"endpoint":endpoint,"parent":info.sha,
-        "token":token, "files":expected.keys().collect::<Vec<_>>()});
+    let file_sizes: BTreeMap<&str, u64> = expected
+        .iter()
+        .map(|(name, file)| (name.as_str(), file.entry.bytes))
+        .collect();
+    let request = json!({
+        "repo": spec.repo_id,
+        "endpoint": endpoint,
+        "parent": info.sha,
+        "token": token,
+        "files": expected.keys().collect::<Vec<_>>(),
+        "file_sizes": file_sizes,
+        "progress_file": progress_file,
+    });
     // A bounded fixed commit line is the only accepted client output. Its
     // messages can name the token, so they are discarded.
-    let done = supervise::capture(
-        &mut command,
-        Some(serde_json::to_vec(&request)?),
-        home.path(),
-        supervise::Limits {
-            log: 4096,
-            stderr: supervise::Stderr::Discard,
-            ..supervise::Limits::new(7 * 24 * supervise::HOUR)
-        },
-    );
+    let known_files: BTreeSet<&str> = expected.keys().map(String::as_str).collect();
+    let stop = AtomicBool::new(false);
+    let done = thread::scope(|scope| {
+        let poller = scope.spawn(|| {
+            let mut last_bytes = 0u64;
+            let mut last_files = 0u64;
+            let mut last_file: Option<String> = None;
+            while !stop.load(Ordering::Relaxed) {
+                if let Some(sample) =
+                    read_upload_progress(&progress_file, published_bytes, total_files, &known_files)
+                {
+                    if sample.bytes != last_bytes
+                        || sample.files_completed != last_files
+                        || sample.current_file != last_file
+                    {
+                        upload.update_progress(
+                            sample.bytes,
+                            Some(sample.files_completed),
+                            sample.current_file.as_deref().map(Path::new),
+                        );
+                        last_bytes = sample.bytes;
+                        last_files = sample.files_completed;
+                        last_file = sample.current_file;
+                    }
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
+        });
+        let result = supervise::capture(
+            &mut command,
+            Some(serde_json::to_vec(&request)?),
+            home.path(),
+            supervise::Limits {
+                log: 4096,
+                stderr: supervise::Stderr::Discard,
+                ..supervise::Limits::new(7 * 24 * supervise::HOUR)
+            },
+        );
+        stop.store(true, Ordering::Relaxed);
+        let _ = poller.join();
+        result
+    });
     let done = done
         .context("Hub upload did not confirm a commit; inspect the destination before retrying")?;
     ensure!(
@@ -560,8 +663,15 @@ pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
         is_commit(commit),
         "Hub upload client did not confirm an immutable commit"
     );
+    upload.update_progress(published_bytes, Some(total_files), None);
     upload.finish();
-    let mut verify = pg.start("hf_publish_verify", "files", Some(expected.len() as u64));
+    let mut verify = pg.start_for(
+        "hf_publish_verify",
+        "bytes",
+        Some(published_bytes),
+        Some(total_files),
+        None,
+    );
     let paths = expected.keys().map(String::as_str).collect::<Vec<_>>();
     // The commit exists. One failed read-only request must not report failure.
     let mut wait = Duration::from_secs(1);
@@ -575,6 +685,7 @@ pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
     };
     let mut files = Vec::with_capacity(expected.len());
     for (name, file) in expected {
+        verify.file(Path::new(&name));
         let remote = remote
             .get(&name)
             .context("published commit is missing a staged file")?;
@@ -587,12 +698,14 @@ pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
                 },
             "published commit does not match staged bytes or lacks a weight LFS SHA-256"
         );
+        let entry_bytes = file.entry.bytes;
         files.push(FileIdentity::new(
             file.entry,
             remote.blob.clone(),
             remote.lfs.clone(),
         ));
-        verify.advance(1);
+        verify.advance(entry_bytes);
+        verify.file_done();
     }
     verify.finish();
     Ok(
@@ -601,4 +714,46 @@ pub(crate) fn run(job: &Job, cwd: &Path, pg: &Progress) -> Result<Value> {
         "runtime_check":spec.runtime_check,"override_reason":spec.override_reason,
         "provenance":spec.provenance, "operator":spec.operator, "release_qualified":false}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_upload_progress_clamps_bounds_and_filters_unknown_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("upload-progress.json");
+        let known: BTreeSet<&str> = ["weights.gguf", "README.md"].into_iter().collect();
+
+        fs::write(
+            &path,
+            json!({
+                "bytes_uploaded": 9999,
+                "files_completed": 5,
+                "current_file": "weights.gguf"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let sample = read_upload_progress(&path, 2048, 2, &known).unwrap();
+        assert_eq!(sample.bytes, 2048);
+        assert_eq!(sample.files_completed, 2);
+        assert_eq!(sample.current_file.as_deref(), Some("weights.gguf"));
+
+        fs::write(
+            &path,
+            json!({
+                "bytes_uploaded": 512,
+                "files_completed": 1,
+                "current_file": "hf_secret_token_should_not_pass"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let sample = read_upload_progress(&path, 2048, 2, &known).unwrap();
+        assert_eq!(sample.bytes, 512);
+        assert_eq!(sample.files_completed, 1);
+        assert_eq!(sample.current_file, None);
+    }
 }

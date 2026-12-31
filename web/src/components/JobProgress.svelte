@@ -4,7 +4,7 @@
   // The rate comes from the shared tracker in lib/live.svelte.ts, so every
   // view of the same job shows the same measured value.
   import Progress from './Progress.svelte';
-  import { detailFraction, detailLines, isStale, legacyDetail, phaseEtaFor, shownDetail, threadsFor, unitLabel } from '../lib/progress';
+  import { detailFraction, detailLines, formatUploadProgress, isHfPublishPhase, isStale, legacyDetail, phaseEtaFor, shownDetail, threadsFor, unitLabel, type UploadProgressSample } from '../lib/progress';
   import { etaText, rateText } from '../lib/rate';
   import { describeStep } from '../lib/steps';
   import { live } from '../lib/live.svelte';
@@ -47,6 +47,44 @@
   });
   const rate = $derived(measured?.rate ?? null);
   const eta = $derived(measured?.eta ?? null);
+  let lastUploadKey = $state<string | null>(null);
+  let prevUploadSample = $state<UploadProgressSample | null>(null);
+  let currUploadSample = $state<UploadProgressSample | null>(null);
+  $effect(() => {
+    if (!detail || !isHfPublishPhase(detail.phase) || detail.unit !== 'bytes' || !measuring) {
+      lastUploadKey = null;
+      prevUploadSample = null;
+      currUploadSample = null;
+      return;
+    }
+    const key = `${job.id}\u0000${detail.phase}`;
+    const next: UploadProgressSample = {
+      phase: detail.phase,
+      unit: detail.unit,
+      completed: detail.completed,
+      updated_at_ms: detail.updated_at_ms,
+    };
+    if (lastUploadKey !== key) {
+      lastUploadKey = key;
+      prevUploadSample = null;
+      currUploadSample = next;
+      return;
+    }
+    if (
+      currUploadSample &&
+      detail.updated_at_ms !== null &&
+      currUploadSample.updated_at_ms !== null &&
+      detail.updated_at_ms > currUploadSample.updated_at_ms
+    ) {
+      prevUploadSample = currUploadSample;
+      currUploadSample = next;
+    }
+  });
+  const upload = $derived(
+    detail && isHfPublishPhase(detail.phase) && detail.unit === 'bytes'
+      ? formatUploadProgress(detail, prevUploadSample)
+      : null,
+  );
 </script>
 
 {#if detail && lines}
@@ -62,9 +100,10 @@
     {#if compact}
       <!-- One muted line: the banner shows the job kind and ID beside this. -->
       <p class="xs muted num break">
-        {#if step}<span class="role">{step.compactRole}</span>{' · '}{/if}{#if step?.compactTransition}<strong class="new">{step.compactTransition}</strong>{' · '}{/if}{[rate, eta, sample ? 'Observed from the running process' : '', lines.age].filter(Boolean).join(' · ')}
+        {#if step}<span class="role">{step.compactRole}</span>{' · '}{/if}{#if step?.compactTransition}<strong class="new">{step.compactTransition}</strong>{' · '}{/if}{[upload?.summary ?? '', rate, eta, sample ? 'Observed from the running process' : '', lines.age].filter(Boolean).join(' · ')}
       </p>
     {:else}
+      {#if upload}<p class="xs muted num break">{upload.summary}</p>{/if}
       {#if step}<p class="xs role break">{step.role}</p>{/if}
       {#if step?.purpose}<p class="xs muted break">{step.purpose}</p>{/if}
       {#if step?.transition}<p class="xs transition break">{step.transition}</p>{/if}
