@@ -673,3 +673,127 @@ fn flow_cancel_stops_active_children_and_skips_pending_steps() {
         "cancelled flow must never publish"
     );
 }
+
+#[test]
+fn publish_hf_config_override_reason_cannot_bypass_missing_runtime_check() {
+    let mut app = Fixture::new();
+    configure_hosts(&app);
+    app.launch();
+    app.touch("conversion-fixture");
+    app.json(
+        "PUT",
+        "/api/settings/hf-token",
+        Some(json!({"token": "hf_fixture_NoBypassFlowToken_03"})),
+        200,
+    );
+    let beta_src = app.register("beta", "gguf", "/models/beta-unchecked.gguf");
+
+    // Pre-authorized flow with config.override_reason on an unchecked artifact must refuse.
+    let preauth = raw_json(
+        &app,
+        "POST",
+        "/api/flows",
+        Some(json!({
+            "preauthorize_publish": true,
+            "steps": [
+                {
+                    "step_id": "conv",
+                    "kind": "convert",
+                    "config": {
+                        "source": { "model_id": beta_src },
+                        "format": "gguf",
+                        "options": { "preset": "Q8_0" }
+                    }
+                },
+                {
+                    "step_id": "pub",
+                    "kind": "publish_hf",
+                    "depends_on": ["conv"],
+                    "config": {
+                        "source": { "from_step": "conv", "output": "artifact_model_id" },
+                        "repo_id": "org/bypass-preauth",
+                        "override_reason": "config override must be ignored"
+                    }
+                }
+            ]
+        })),
+        "Idempotency-Key: bypass-preauth\r\n",
+        201,
+    );
+    let preauth_failed = await_flow(&app, preauth["id"].as_str().unwrap(), |f| {
+        matches!(f["status"].as_str(), Some("succeeded" | "failed"))
+    });
+    assert_eq!(preauth_failed["status"], "failed", "{preauth_failed}");
+    assert_eq!(flow_step(&preauth_failed, "pub")["status"], "failed");
+    assert!(
+        flow_step(&preauth_failed, "pub")["error"]
+            .as_str()
+            .unwrap()
+            .contains("override_reason"),
+        "{preauth_failed}"
+    );
+
+    // Non-preauthorized flow approved manually WITHOUT override_reason must also ignore config.override_reason.
+    let manual = raw_json(
+        &app,
+        "POST",
+        "/api/flows",
+        Some(json!({
+            "preauthorize_publish": false,
+            "steps": [
+                {
+                    "step_id": "conv",
+                    "kind": "convert",
+                    "config": {
+                        "source": { "model_id": beta_src },
+                        "format": "gguf",
+                        "options": { "preset": "Q8_0" }
+                    }
+                },
+                {
+                    "step_id": "gate",
+                    "kind": "approval_gate",
+                    "depends_on": ["conv"]
+                },
+                {
+                    "step_id": "pub",
+                    "kind": "publish_hf",
+                    "depends_on": ["gate"],
+                    "config": {
+                        "source": { "from_step": "conv", "output": "artifact_model_id" },
+                        "repo_id": "org/bypass-manual",
+                        "override_reason": "config override must be ignored"
+                    }
+                }
+            ]
+        })),
+        "Idempotency-Key: bypass-manual\r\n",
+        201,
+    );
+    let manual_id = manual["id"].as_str().unwrap();
+    await_flow(&app, manual_id, |f| f["status"] == "awaiting_approval");
+    raw_json(
+        &app,
+        "POST",
+        &format!("/api/flows/{manual_id}/steps/gate/approve"),
+        Some(json!({})),
+        "",
+        200,
+    );
+    let manual_failed = await_flow(&app, manual_id, |f| {
+        matches!(f["status"].as_str(), Some("succeeded" | "failed"))
+    });
+    assert_eq!(manual_failed["status"], "failed", "{manual_failed}");
+    assert_eq!(flow_step(&manual_failed, "pub")["status"], "failed");
+    assert!(
+        flow_step(&manual_failed, "pub")["error"]
+            .as_str()
+            .unwrap()
+            .contains("override reason"),
+        "{manual_failed}"
+    );
+    assert!(
+        !launched_kinds(&app).iter().any(|k| k == "publish_hf"),
+        "config.override_reason must never launch publish_hf"
+    );
+}

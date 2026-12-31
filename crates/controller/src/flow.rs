@@ -964,7 +964,21 @@ async fn cancel_child(app: &Arc<App>, child: &ChildRef) -> Result<(), ApiError> 
             .await
                 && error.0 != StatusCode::NOT_FOUND
             {
-                return Err(error);
+                let already_terminal = error.0 == StatusCode::CONFLICT
+                    && app
+                        .read_store(|store| store.rotation_search(rid))
+                        .map_err(ApiError::storage)?
+                        .is_none_or(|campaign| {
+                            matches!(
+                                campaign.status,
+                                scratch::rotation_search::Status::Finished
+                                    | scratch::rotation_search::Status::Failed
+                                    | scratch::rotation_search::Status::Cancelled
+                            )
+                        });
+                if !already_terminal {
+                    return Err(error);
+                }
             }
         }
         ChildRef::Scratch(_) => {}
@@ -1220,15 +1234,27 @@ async fn propagate_failures(
         for idx in 0..flow.steps.len() {
             match flow.steps[idx].status {
                 StepStatus::Running => {
-                    if let Some(child) = flow.steps[idx].child_ref.clone() {
-                        let _ = cancel_child(app, &child).await;
+                    let cancelled = match flow.steps[idx].child_ref.clone() {
+                        Some(child) => match cancel_child(app, &child).await {
+                            Ok(()) => true,
+                            Err(error) => {
+                                eprintln!(
+                                    "Flow {} failed to cancel sibling step '{}': {}",
+                                    flow.id, flow.steps[idx].step_id, error.1
+                                );
+                                false
+                            }
+                        },
+                        None => true,
+                    };
+                    if cancelled {
+                        let step = &mut flow.steps[idx];
+                        step.status = StepStatus::Cancelled;
+                        step.error
+                            .get_or_insert_with(|| "cancelled due to fail_fast".into());
+                        step.finished_at_ms = Some(timestamp);
+                        dirty_steps.push(idx);
                     }
-                    let step = &mut flow.steps[idx];
-                    step.status = StepStatus::Cancelled;
-                    step.error
-                        .get_or_insert_with(|| "cancelled due to fail_fast".into());
-                    step.finished_at_ms = Some(timestamp);
-                    dirty_steps.push(idx);
                 }
                 StepStatus::Pending | StepStatus::WaitingApproval => {
                     let step = &mut flow.steps[idx];
@@ -1630,29 +1656,58 @@ fn step_headers(flow_id: &str, step_id: &str) -> HeaderMap {
     headers
 }
 
-async fn read_json_response(reply: Result<Response, ApiError>) -> Result<Value, String> {
-    let reply = reply.map_err(|error| error.1)?;
+enum DispatchError {
+    Permanent(String),
+    Transient(Error),
+}
+
+impl DispatchError {
+    fn permanent(message: impl Into<String>) -> Self {
+        Self::Permanent(message.into())
+    }
+
+    fn transient(error: impl Into<Error>) -> Self {
+        Self::Transient(error.into())
+    }
+
+    fn from_api(error: ApiError) -> Self {
+        if error.0.is_server_error() {
+            Self::Transient(error.1.into())
+        } else {
+            Self::Permanent(error.1)
+        }
+    }
+}
+
+async fn read_json_response(reply: Result<Response, ApiError>) -> Result<Value, DispatchError> {
+    let reply = reply.map_err(DispatchError::from_api)?;
     let status = reply.status();
     let bytes = to_bytes(reply.into_body(), 4 << 20)
         .await
-        .map_err(|error| format!("failed reading internal response: {error}"))?;
-    let value: Value = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("invalid internal JSON response: {error}"))?;
+        .map_err(|error| {
+            DispatchError::transient(format!("failed reading internal response: {error}"))
+        })?;
+    let value: Value = serde_json::from_slice(&bytes).map_err(|error| {
+        DispatchError::permanent(format!("invalid internal JSON response: {error}"))
+    })?;
     if !status.is_success() {
         let message = value["error"]
             .as_str()
             .map(str::to_owned)
             .unwrap_or_else(|| value.to_string());
-        return Err(message);
+        if status.is_server_error() {
+            return Err(DispatchError::transient(message));
+        }
+        return Err(DispatchError::permanent(message));
     }
     Ok(value)
 }
 
-fn step_by_id<'a>(flow: &'a Flow, step_id: &str) -> Result<&'a FlowStep, String> {
+fn step_by_id<'a>(flow: &'a Flow, step_id: &str) -> Result<&'a FlowStep, DispatchError> {
     flow.steps
         .iter()
         .find(|step| step.step_id == step_id)
-        .ok_or_else(|| format!("upstream step '{step_id}' not found"))
+        .ok_or_else(|| DispatchError::permanent(format!("upstream step '{step_id}' not found")))
 }
 
 struct ResolvedPublishSource {
@@ -1666,8 +1721,8 @@ fn resolve_publish_source(
     store: &Store,
     flow: &Flow,
     step: &FlowStep,
-) -> Result<ResolvedPublishSource, String> {
-    let binding = source_binding(&step.step_id, &step.config)?;
+) -> Result<ResolvedPublishSource, DispatchError> {
+    let binding = source_binding(&step.step_id, &step.config).map_err(DispatchError::permanent)?;
     let explicit_sha = step
         .config
         .get("source_sha256")
@@ -1677,11 +1732,15 @@ fn resolve_publish_source(
         ArtifactBinding::Model { model_id } => {
             let model = store
                 .model(&model_id)
-                .map_err(|error| error.to_string())?
-                .ok_or_else(|| format!("Library model '{model_id}' not found"))?;
-            let sha256 = explicit_sha
-                .or(model.sha256)
-                .ok_or_else(|| format!("Library model '{model_id}' has no pinned SHA-256"))?;
+                .map_err(DispatchError::transient)?
+                .ok_or_else(|| {
+                    DispatchError::permanent(format!("Library model '{model_id}' not found"))
+                })?;
+            let sha256 = explicit_sha.or(model.sha256).ok_or_else(|| {
+                DispatchError::permanent(format!(
+                    "Library model '{model_id}' has no pinned SHA-256"
+                ))
+            })?;
             let quality_status = quality_status_key(model.quality_status).to_owned();
             Ok(ResolvedPublishSource {
                 model_id,
@@ -1693,7 +1752,9 @@ fn resolve_publish_source(
         ArtifactBinding::FromStep { from_step, output } => {
             let src = step_by_id(flow, &from_step)?;
             if src.status != StepStatus::Succeeded {
-                return Err(format!("upstream step '{from_step}' has not succeeded"));
+                return Err(DispatchError::permanent(format!(
+                    "upstream step '{from_step}' has not succeeded"
+                )));
             }
             let sha256 = explicit_sha
                 .or_else(|| {
@@ -1702,7 +1763,11 @@ fn resolve_publish_source(
                         .and_then(Value::as_str)
                         .map(str::to_owned)
                 })
-                .ok_or_else(|| format!("upstream step '{from_step}' has no pinned SHA-256"))?;
+                .ok_or_else(|| {
+                    DispatchError::permanent(format!(
+                        "upstream step '{from_step}' has no pinned SHA-256"
+                    ))
+                })?;
             let quality_status = src
                 .outputs
                 .get("quality_status")
@@ -1716,7 +1781,9 @@ fn resolve_publish_source(
                         .get("artifact_model_id")
                         .and_then(Value::as_str)
                         .ok_or_else(|| {
-                            format!("upstream step '{from_step}' has no artifact_model_id")
+                            DispatchError::permanent(format!(
+                                "upstream step '{from_step}' has no artifact_model_id"
+                            ))
                         })?
                         .to_owned();
                     Ok(ResolvedPublishSource {
@@ -1733,7 +1800,9 @@ fn resolve_publish_source(
                         .or_else(|| src.outputs.get("private_gguf"))
                         .and_then(Value::as_str)
                         .ok_or_else(|| {
-                            format!("upstream step '{from_step}' has no private_gguf scratch_id")
+                            DispatchError::permanent(format!(
+                                "upstream step '{from_step}' has no private_gguf scratch_id"
+                            ))
                         })?
                         .to_owned();
                     let producer_job_id = src
@@ -1748,9 +1817,9 @@ fn resolve_publish_source(
                         quality_status,
                     })
                 }
-                _ => Err(format!(
+                _ => Err(DispatchError::permanent(format!(
                     "incompatible output binding from step '{from_step}' for publish_hf"
-                )),
+                ))),
             }
         }
     }
@@ -1759,35 +1828,37 @@ fn resolve_publish_source(
 fn verify_runtime_check_exists(
     store: &Store,
     source: &ResolvedPublishSource,
-) -> Result<(), String> {
+) -> Result<(), DispatchError> {
     if !brewery_worker::is_digest(&source.sha256) {
-        return Err("source SHA-256 is not a valid lowercase digest".into());
+        return Err(DispatchError::permanent(
+            "source SHA-256 is not a valid lowercase digest",
+        ));
     }
     if let Some(model) = store
         .model(&source.model_id)
-        .map_err(|error| error.to_string())?
+        .map_err(DispatchError::transient)?
     {
         if model.kind != "gguf" {
-            return Err(format!(
+            return Err(DispatchError::permanent(format!(
                 "model '{}' kind '{}' has no passing GGUF runtime check",
                 model.id, model.kind
-            ));
+            )));
         }
         let Some(producer) = model.job_id.as_deref() else {
-            return Err(format!(
+            return Err(DispatchError::permanent(format!(
                 "model '{}' has no producer conversion runtime check",
                 model.id
-            ));
+            )));
         };
         if store
             .gguf_runtime_evidence(producer, &model.id, &source.sha256)
-            .map_err(|error| error.to_string())?
+            .map_err(DispatchError::transient)?
             .is_none()
         {
-            return Err(format!(
+            return Err(DispatchError::permanent(format!(
                 "model '{}' has no passing runtime check for SHA-256 {}",
                 model.id, source.sha256
-            ));
+            )));
         }
         return Ok(());
     }
@@ -1797,26 +1868,26 @@ fn verify_runtime_check_exists(
         &source.sha256,
         source.producer_job_id.as_deref(),
     )
-    .map_err(|error| error.1)?;
+    .map_err(DispatchError::from_api)?;
     if scratch_source.runtime_check.is_none() {
-        return Err(format!(
+        return Err(DispatchError::permanent(format!(
             "private GGUF '{}' has no passing runtime check",
             source.model_id
-        ));
+        )));
     }
     Ok(())
 }
 
-fn check_rotation_search_ancestors(flow: &Flow, mask: u16) -> Result<(), String> {
+fn check_rotation_search_ancestors(flow: &Flow, mask: u16) -> Result<(), DispatchError> {
     for (idx, step) in flow.steps.iter().enumerate() {
         if (mask & (1u16 << idx)) == 0 || step.kind != FlowStepKind::RotationSearch {
             continue;
         }
         if step.status != StepStatus::Succeeded {
-            return Err(format!(
+            return Err(DispatchError::permanent(format!(
                 "upstream rotation_search '{}' has not succeeded",
                 step.step_id
-            ));
+            )));
         }
         let accepted = step
             .outputs
@@ -1824,10 +1895,10 @@ fn check_rotation_search_ancestors(flow: &Flow, mask: u16) -> Result<(), String>
             .and_then(Value::as_u64)
             .unwrap_or(0);
         if accepted == 0 {
-            return Err(format!(
+            return Err(DispatchError::permanent(format!(
                 "upstream rotation_search '{}' accepted 0 rounds",
                 step.step_id
-            ));
+            )));
         }
     }
     Ok(())
@@ -1838,7 +1909,7 @@ fn preauth_gate_check(
     flow: &Flow,
     gate_idx: usize,
     ancestors: &[u16],
-) -> Result<(), String> {
+) -> Result<(), DispatchError> {
     let gate_mask = ancestors[gate_idx];
     check_rotation_search_ancestors(flow, gate_mask)?;
     // Every convert ancestor of the gate must have quality_status == "passed".
@@ -1847,10 +1918,10 @@ fn preauth_gate_check(
             continue;
         }
         if step.status != StepStatus::Succeeded {
-            return Err(format!(
+            return Err(DispatchError::permanent(format!(
                 "upstream convert '{}' has not succeeded",
                 step.step_id
-            ));
+            )));
         }
         let status = step
             .outputs
@@ -1858,10 +1929,10 @@ fn preauth_gate_check(
             .and_then(Value::as_str)
             .unwrap_or("not_checked");
         if status != "passed" {
-            return Err(format!(
+            return Err(DispatchError::permanent(format!(
                 "upstream convert '{}' quality_status is '{status}', not 'passed'",
                 step.step_id
-            ));
+            )));
         }
     }
     // Every downstream publish_hf step gated by this approval_gate must resolve
@@ -1875,10 +1946,10 @@ fn preauth_gate_check(
         check_rotation_search_ancestors(flow, ancestors[pub_idx])?;
         let source = resolve_publish_source(store, flow, pub_step)?;
         if source.quality_status != "passed" {
-            return Err(format!(
+            return Err(DispatchError::permanent(format!(
                 "downstream publish_hf '{}' source quality_status is '{}', not 'passed'",
                 pub_step.step_id, source.quality_status
-            ));
+            )));
         }
         verify_runtime_check_exists(store, &source)?;
     }
@@ -1899,20 +1970,25 @@ async fn dispatch_step(
         FlowStepKind::ApprovalGate => dispatch_approval_gate(app, flow, idx, ancestors),
         FlowStepKind::PublishHf => dispatch_publish_hf(app, flow, idx, ancestors).await,
     };
-    Ok(outcome.unwrap_or_else(DispatchOutcome::Failed))
+    match outcome {
+        Ok(outcome) => Ok(outcome),
+        Err(DispatchError::Permanent(reason)) => Ok(DispatchOutcome::Failed(reason)),
+        Err(DispatchError::Transient(error)) => Err(error),
+    }
 }
 
 async fn dispatch_convert(
     app: &Arc<App>,
     flow: &Flow,
     step: &FlowStep,
-) -> Result<DispatchOutcome, String> {
+) -> Result<DispatchOutcome, DispatchError> {
     let format: Format = match step.config.get("format") {
         None => Format::Hgn,
-        Some(value) => serde_json::from_value(value.clone())
-            .map_err(|_| format!("step '{}': invalid convert format", step.step_id))?,
+        Some(value) => serde_json::from_value(value.clone()).map_err(|_| {
+            DispatchError::permanent(format!("step '{}': invalid convert format", step.step_id))
+        })?,
     };
-    let binding = source_binding(&step.step_id, &step.config)?;
+    let binding = source_binding(&step.step_id, &step.config).map_err(DispatchError::permanent)?;
     let headers = step_headers(&flow.id, &step.step_id);
     match binding {
         ArtifactBinding::Model { model_id } => {
@@ -1927,7 +2003,9 @@ async fn dispatch_convert(
                         .get("artifact_model_id")
                         .and_then(Value::as_str)
                         .ok_or_else(|| {
-                            format!("upstream step '{from_step}' missing artifact_model_id")
+                            DispatchError::permanent(format!(
+                                "upstream step '{from_step}' missing artifact_model_id"
+                            ))
                         })?
                         .to_owned();
                     dispatch_library_conversion(app, step, format, model_id, headers).await
@@ -1942,20 +2020,26 @@ async fn dispatch_convert(
                         .outputs
                         .get(key)
                         .and_then(Value::as_str)
-                        .ok_or_else(|| format!("upstream step '{from_step}' missing {key}"))?
+                        .ok_or_else(|| {
+                            DispatchError::permanent(format!(
+                                "upstream step '{from_step}' missing {key}"
+                            ))
+                        })?
                         .to_owned();
                     let (is_indexed, sha256) =
-                        app.read_store(|store| -> Result<(bool, String), String> {
+                        app.read_store(|store| -> Result<(bool, String), DispatchError> {
                             let rev = store
                                 .scratch(&scratch_id)
-                                .map_err(|error| error.to_string())?
+                                .map_err(DispatchError::transient)?
                                 .ok_or_else(|| {
-                                    format!("scratch revision '{scratch_id}' not found")
+                                    DispatchError::permanent(format!(
+                                        "scratch revision '{scratch_id}' not found"
+                                    ))
                                 })?;
                             if rev.state != RevisionState::Scratch {
-                                return Err(format!(
+                                return Err(DispatchError::permanent(format!(
                                     "scratch revision '{scratch_id}' is not in scratch state"
-                                ));
+                                )));
                             }
                             Ok((rev.is_indexed_hf(), rev.sha256))
                         })?;
@@ -1985,7 +2069,7 @@ async fn dispatch_convert(
                         .await?;
                         let conv_id = reply["id"]
                             .as_str()
-                            .ok_or("conversion reply missing id")?
+                            .ok_or_else(|| DispatchError::permanent("conversion reply missing id"))?
                             .to_owned();
                         Ok(DispatchOutcome::Started(ChildRef::Conversion(conv_id)))
                     } else {
@@ -1995,10 +2079,10 @@ async fn dispatch_convert(
                             .or_else(|| step.config.get("options").and_then(|o| o.get("assets_id")))
                             .and_then(Value::as_str)
                             .ok_or_else(|| {
-                                format!(
+                                DispatchError::permanent(format!(
                                     "step '{}': standalone scratch GGUF convert requires assets_id",
                                     step.step_id
-                                )
+                                ))
                             })?
                             .to_owned();
                         let req = scratch::jobs::Convert { sha256, assets_id };
@@ -2014,15 +2098,17 @@ async fn dispatch_convert(
                         .await?;
                         let job_id = reply["id"]
                             .as_str()
-                            .ok_or("scratch convert reply missing id")?
+                            .ok_or_else(|| {
+                                DispatchError::permanent("scratch convert reply missing id")
+                            })?
                             .to_owned();
                         Ok(DispatchOutcome::Started(ChildRef::Job(job_id)))
                     }
                 }
-                StepOutputKind::PrivateGguf => Err(format!(
+                StepOutputKind::PrivateGguf => Err(DispatchError::permanent(format!(
                     "step '{}': private_gguf cannot be used as convert input",
                     step.step_id
-                )),
+                ))),
             }
         }
     }
@@ -2034,7 +2120,7 @@ async fn dispatch_library_conversion(
     format: Format,
     model_id: String,
     headers: HeaderMap,
-) -> Result<DispatchOutcome, String> {
+) -> Result<DispatchOutcome, DispatchError> {
     let options = step
         .config
         .get("options")
@@ -2066,7 +2152,7 @@ async fn dispatch_library_conversion(
             .await?;
     let conv_id = reply["id"]
         .as_str()
-        .ok_or("conversion reply missing id")?
+        .ok_or_else(|| DispatchError::permanent("conversion reply missing id"))?
         .to_owned();
     Ok(DispatchOutcome::Started(ChildRef::Conversion(conv_id)))
 }
@@ -2075,23 +2161,27 @@ async fn dispatch_create_scratch(
     app: &Arc<App>,
     flow: &Flow,
     step: &FlowStep,
-) -> Result<DispatchOutcome, String> {
-    let binding = source_binding(&step.step_id, &step.config)?;
+) -> Result<DispatchOutcome, DispatchError> {
+    let binding = source_binding(&step.step_id, &step.config).map_err(DispatchError::permanent)?;
     let (parent_id, upstream_sha) = match binding {
         ArtifactBinding::Model { model_id } => (model_id, None),
         ArtifactBinding::FromStep { from_step, output } => {
             if output != StepOutputKind::ArtifactModelId {
-                return Err(format!(
+                return Err(DispatchError::permanent(format!(
                     "step '{}': create_scratch expects artifact_model_id",
                     step.step_id
-                ));
+                )));
             }
             let src = step_by_id(flow, &from_step)?;
             let model_id = src
                 .outputs
                 .get("artifact_model_id")
                 .and_then(Value::as_str)
-                .ok_or_else(|| format!("upstream step '{from_step}' missing artifact_model_id"))?
+                .ok_or_else(|| {
+                    DispatchError::permanent(format!(
+                        "upstream step '{from_step}' missing artifact_model_id"
+                    ))
+                })?
                 .to_owned();
             let sha = src
                 .outputs
@@ -2101,22 +2191,23 @@ async fn dispatch_create_scratch(
             (model_id, sha)
         }
     };
-    let parent_sha256 = step
+    let parent_sha256 = match step
         .config
         .get("parent_sha256")
         .and_then(Value::as_str)
         .map(str::to_owned)
         .or(upstream_sha)
-        .or_else(|| {
-            app.read_store(|store| {
-                store
-                    .model(&parent_id)
-                    .ok()
-                    .flatten()
-                    .and_then(|m| m.sha256)
-            })
-        })
-        .ok_or_else(|| format!("source model '{parent_id}' has no pinned SHA-256"))?;
+    {
+        Some(sha) => sha,
+        None => app
+            .read_store(|store| store.model(&parent_id).map(|m| m.and_then(|m| m.sha256)))
+            .map_err(DispatchError::transient)?
+            .ok_or_else(|| {
+                DispatchError::permanent(format!(
+                    "source model '{parent_id}' has no pinned SHA-256"
+                ))
+            })?,
+    };
     let headers = step_headers(&flow.id, &step.step_id);
     let req = scratch::Create {
         parent_id,
@@ -2127,19 +2218,16 @@ async fn dispatch_create_scratch(
             .await?;
     let resource_id = reply["id"]
         .as_str()
-        .ok_or("create_scratch reply missing id")?
+        .ok_or_else(|| DispatchError::permanent("create_scratch reply missing id"))?
         .to_owned();
-    let is_scratch = app
-        .read_store(|store| store.scratch(&resource_id).ok().flatten())
-        .is_some();
-    if is_scratch {
+    let scratch_row = app
+        .read_store(|store| store.scratch(&resource_id))
+        .map_err(DispatchError::transient)?;
+    if let Some(rev) = scratch_row {
         let sha256 = reply["sha256"]
             .as_str()
             .map(str::to_owned)
-            .or_else(|| {
-                app.read_store(|store| store.scratch(&resource_id).ok().flatten().map(|r| r.sha256))
-            })
-            .ok_or("created scratch revision missing sha256")?;
+            .unwrap_or(rev.sha256);
         Ok(DispatchOutcome::Succeeded {
             child_ref: Some(ChildRef::Scratch(resource_id.clone())),
             outputs: BTreeMap::from([
@@ -2158,18 +2246,18 @@ async fn dispatch_rotation_search(
     app: &Arc<App>,
     flow: &Flow,
     step: &FlowStep,
-) -> Result<DispatchOutcome, String> {
-    let binding = source_binding(&step.step_id, &step.config)?;
+) -> Result<DispatchOutcome, DispatchError> {
+    let binding = source_binding(&step.step_id, &step.config).map_err(DispatchError::permanent)?;
     let (scratch_id, upstream_sha) = match binding {
         ArtifactBinding::FromStep { from_step, output } => {
             let key = match output {
                 StepOutputKind::ScratchId => "scratch_id",
                 StepOutputKind::FinalRevisionId => "final_revision_id",
                 _ => {
-                    return Err(format!(
+                    return Err(DispatchError::permanent(format!(
                         "step '{}': rotation_search expects scratch_id or final_revision_id",
                         step.step_id
-                    ));
+                    )));
                 }
             };
             let src = step_by_id(flow, &from_step)?;
@@ -2177,7 +2265,9 @@ async fn dispatch_rotation_search(
                 .outputs
                 .get(key)
                 .and_then(Value::as_str)
-                .ok_or_else(|| format!("upstream step '{from_step}' missing {key}"))?
+                .ok_or_else(|| {
+                    DispatchError::permanent(format!("upstream step '{from_step}' missing {key}"))
+                })?
                 .to_owned();
             let sha = src
                 .outputs
@@ -2187,33 +2277,37 @@ async fn dispatch_rotation_search(
             (sid, sha)
         }
         ArtifactBinding::Model { .. } => {
-            return Err(format!(
+            return Err(DispatchError::permanent(format!(
                 "step '{}': rotation_search requires an upstream scratch revision",
                 step.step_id
-            ));
+            )));
         }
     };
-    let mut obj = step
-        .config
-        .as_object()
-        .cloned()
-        .ok_or_else(|| format!("step '{}': config must be an object", step.step_id))?;
+    let mut obj = step.config.as_object().cloned().ok_or_else(|| {
+        DispatchError::permanent(format!("step '{}': config must be an object", step.step_id))
+    })?;
     obj.remove("source");
     obj.remove("auto_continue_round1");
     if !obj.contains_key("sha256") {
-        let sha = upstream_sha
-            .or_else(|| {
-                app.read_store(|store| store.scratch(&scratch_id).ok().flatten().map(|r| r.sha256))
-            })
-            .ok_or_else(|| format!("scratch revision '{scratch_id}' has no sha256"))?;
+        let sha = match upstream_sha {
+            Some(sha) => sha,
+            None => app
+                .read_store(|store| store.scratch(&scratch_id).map(|r| r.map(|r| r.sha256)))
+                .map_err(DispatchError::transient)?
+                .ok_or_else(|| {
+                    DispatchError::permanent(format!(
+                        "scratch revision '{scratch_id}' has no sha256"
+                    ))
+                })?,
+        };
         obj.insert("sha256".into(), Value::String(sha));
     }
     let start_req: scratch::rotation_search::Start = serde_json::from_value(Value::Object(obj))
         .map_err(|error| {
-            format!(
+            DispatchError::permanent(format!(
                 "step '{}': invalid rotation_search config: {error}",
                 step.step_id
-            )
+            ))
         })?;
     let headers = step_headers(&flow.id, &step.step_id);
     let reply = read_json_response(
@@ -2228,7 +2322,7 @@ async fn dispatch_rotation_search(
     .await?;
     let rid = reply["id"]
         .as_str()
-        .ok_or("rotation_search reply missing id")?
+        .ok_or_else(|| DispatchError::permanent("rotation_search reply missing id"))?
         .to_owned();
     Ok(DispatchOutcome::Started(ChildRef::RotationSearch(rid)))
 }
@@ -2238,7 +2332,7 @@ fn dispatch_approval_gate(
     flow: &Flow,
     idx: usize,
     ancestors: &[u16],
-) -> Result<DispatchOutcome, String> {
+) -> Result<DispatchOutcome, DispatchError> {
     let step = &flow.steps[idx];
     let skippable = step
         .config
@@ -2255,7 +2349,8 @@ fn dispatch_approval_gate(
             approved_by: flow.authorized_by.clone(),
             approved_at_ms: Some(now()),
         }),
-        Err(reason) => Ok(DispatchOutcome::WaitingApproval(Some(reason))),
+        Err(DispatchError::Permanent(reason)) => Ok(DispatchOutcome::WaitingApproval(Some(reason))),
+        Err(DispatchError::Transient(error)) => Err(DispatchError::Transient(error)),
     }
 }
 
@@ -2264,19 +2359,19 @@ async fn dispatch_publish_hf(
     flow: &Flow,
     idx: usize,
     ancestors: &[u16],
-) -> Result<DispatchOutcome, String> {
+) -> Result<DispatchOutcome, DispatchError> {
     let step = &flow.steps[idx];
     let repo_id = step
         .config
         .get("repo_id")
         .and_then(Value::as_str)
-        .ok_or_else(|| format!("step '{}': config.repo_id is required", step.step_id))?
+        .ok_or_else(|| {
+            DispatchError::permanent(format!(
+                "step '{}': config.repo_id is required",
+                step.step_id
+            ))
+        })?
         .to_owned();
-    let config_override = step
-        .config
-        .get("override_reason")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
     check_rotation_search_ancestors(flow, ancestors[idx])?;
 
     let manual_gates: Vec<&FlowStep> = flow
@@ -2301,39 +2396,37 @@ async fn dispatch_publish_hf(
         gate.approved_by
             .clone()
             .or_else(|| flow.authorized_by.clone())
-            .ok_or_else(|| "approval_gate did not record an operator".to_owned())?
+            .ok_or_else(|| DispatchError::permanent("approval_gate did not record an operator"))?
     } else if flow.preauthorize_publish {
-        flow.authorized_by
-            .clone()
-            .ok_or_else(|| "pre-authorized flow is missing authorized_by".to_owned())?
+        flow.authorized_by.clone().ok_or_else(|| {
+            DispatchError::permanent("pre-authorized flow is missing authorized_by")
+        })?
     } else {
-        return Err(
-            "publish_hf requires preauthorize_publish or a manually approved approval_gate".into(),
-        );
+        return Err(DispatchError::permanent(
+            "publish_hf requires preauthorize_publish or a manually approved approval_gate",
+        ));
     };
     if app.hf_operator.is_none() {
         // Re-verify the encrypted HF token vault is still present and decryptable.
-        hf_publish::authorize_operator_or_vault(app, &HeaderMap::new()).map_err(|e| e.1)?;
+        hf_publish::authorize_operator_or_vault(app, &HeaderMap::new())
+            .map_err(DispatchError::from_api)?;
     }
 
-    let response = crate::blocking(|| -> Result<Response, String> {
-        let store = app.store.lock().map_err(|_| "store lock".to_owned())?;
+    let response = crate::blocking(|| -> Result<Response, DispatchError> {
+        let store = app
+            .store
+            .lock()
+            .map_err(|_| DispatchError::transient("store lock"))?;
         let source = resolve_publish_source(&store, flow, step)?;
-        let effective_override = if source.quality_status != "passed" {
-            if flow.preauthorize_publish {
-                let Some(reason) = manual_override else {
-                    return Err(format!(
-                        "pre-authorized publish_hf refused: quality_status is '{}' (requires manual approval with override_reason)",
-                        source.quality_status
-                    ));
-                };
-                Some(reason)
-            } else {
-                manual_override.or(config_override)
+        if flow.preauthorize_publish && manual_override.is_none() {
+            if source.quality_status != "passed" {
+                return Err(DispatchError::permanent(format!(
+                    "pre-authorized publish_hf refused: quality_status is '{}' (requires manual approval with override_reason)",
+                    source.quality_status
+                )));
             }
-        } else {
-            manual_override.or(config_override)
-        };
+            verify_runtime_check_exists(&store, &source)?;
+        }
         let idem_key = step_idempotency_key(&flow.id, &step.step_id);
         let submission = Submission::new(
             PUBLISH,
@@ -2343,14 +2436,14 @@ async fn dispatch_publish_hf(
                 repo_id: &repo_id,
                 source_sha256: &source.sha256,
                 producer_job_id: source.producer_job_id.as_deref(),
-                override_reason: effective_override.as_deref(),
+                override_reason: manual_override.as_deref(),
             },
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| DispatchError::permanent(error.to_string()))?;
         let options = PublishRequest {
             repo_id,
             source_sha256: source.sha256,
-            override_reason: effective_override,
+            override_reason: manual_override,
         };
         hf_publish::enqueue_publish(
             app,
@@ -2361,12 +2454,12 @@ async fn dispatch_publish_hf(
             source.producer_job_id.as_deref(),
             Some(&submission),
         )
-        .map_err(|error| error.1)
+        .map_err(DispatchError::from_api)
     })?;
     let reply = read_json_response(Ok(response)).await?;
     let job_id = reply["id"]
         .as_str()
-        .ok_or("publish_hf enqueue reply missing id")?
+        .ok_or_else(|| DispatchError::permanent("publish_hf enqueue reply missing id"))?
         .to_owned();
     Ok(DispatchOutcome::Started(ChildRef::Job(job_id)))
 }
@@ -2995,7 +3088,11 @@ mod tests {
         flow.steps[0]
             .outputs
             .insert("quality_status".into(), json!("not_checked"));
-        let err = preauth_gate_check(&store, &flow, 1, &ancestors).unwrap_err();
+        let err = match preauth_gate_check(&store, &flow, 1, &ancestors) {
+            Err(DispatchError::Permanent(msg)) => msg,
+            Err(DispatchError::Transient(err)) => panic!("unexpected transient error: {err}"),
+            Ok(()) => panic!("expected preauth_gate_check to reject not_checked"),
+        };
         assert!(err.contains("not_checked"), "{err}");
 
         // Zero accepted rounds on an upstream rotation_search must also block pre-auth skip.
@@ -3039,7 +3136,30 @@ mod tests {
         rogue_flow.steps[2]
             .outputs
             .insert("quality_status".into(), json!("passed"));
-        let err = preauth_gate_check(&store, &rogue_flow, 3, &rogue_anc).unwrap_err();
+        let err = match preauth_gate_check(&store, &rogue_flow, 3, &rogue_anc) {
+            Err(DispatchError::Permanent(msg)) => msg,
+            Err(DispatchError::Transient(err)) => panic!("unexpected transient error: {err}"),
+            Ok(()) => panic!("expected preauth_gate_check to reject 0 accepted rounds"),
+        };
         assert!(err.contains("0 rounds"), "{err}");
+    }
+
+    #[test]
+    fn dispatch_error_classifies_5xx_as_transient_and_4xx_as_permanent() {
+        assert!(matches!(
+            DispatchError::from_api(ApiError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "vault unavailable".into()
+            )),
+            DispatchError::Transient(_)
+        ));
+        assert!(matches!(
+            DispatchError::from_api(ApiError(StatusCode::CONFLICT, "blocked".into())),
+            DispatchError::Permanent(_)
+        ));
+        assert!(matches!(
+            DispatchError::from_api(ApiError(StatusCode::FORBIDDEN, "denied".into())),
+            DispatchError::Permanent(_)
+        ));
     }
 }
