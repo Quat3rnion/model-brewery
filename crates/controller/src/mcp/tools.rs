@@ -227,6 +227,19 @@ const ROUTES: &[(&str, &str, &str)] = &[
         "post",
         "/api/scratch/{id}/publish-request",
     ),
+    ("live_status", "get", "/api/live/sessions/{id}"),
+    ("live_tensors", "get", "/api/live/sessions/{id}/tensors"),
+    ("live_read", "post", "/api/live/sessions/{id}/read"),
+    ("live_edit", "post", "/api/live/sessions/{id}/edit"),
+    ("live_undo", "post", "/api/live/sessions/{id}/undo"),
+    ("live_restore", "post", "/api/live/sessions/{id}/restore"),
+    (
+        "live_check_restore",
+        "post",
+        "/api/live/sessions/{id}/check-restore",
+    ),
+    ("live_ask", "post", "/api/live/sessions/{id}/ask"),
+    ("live_validate", "post", "/api/live/sessions/{id}/validate"),
 ];
 
 /// List tools and the key of their page.
@@ -1033,6 +1046,8 @@ impl Route {
                 "/api/suggestions/paths"
                     | "/api/conversions/eligibility"
                     | "/api/scratch/experts/{id}/plan"
+                    | "/api/live/sessions/{id}/read"
+                    | "/api/live/sessions/{id}/check-restore"
             );
         let body = resolve(contract, &operation["requestBody"]);
         let mut body_kind = BodyKind::None;
@@ -1213,8 +1228,15 @@ impl Route {
                         .filter(|s| {
                             !s.is_empty()
                                 && s.len() <= 128
-                                && s.bytes()
-                                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                                && !s.contains("..")
+                                && s.bytes().all(|b| {
+                                    b.is_ascii_alphanumeric()
+                                        || b == b'-'
+                                        || b == b'_'
+                                        || (self.path == "/live/sessions/{id}/tensors"
+                                            && name == "query"
+                                            && b == b'.')
+                                })
                         })
                         .map(str::to_owned),
                     _ => None,
@@ -1729,8 +1751,9 @@ mod catalog_tests {
         assert!(Arc::ptr_eq(&first, &second), "tools/list should cache Arc");
 
         let serialized = serde_json::to_vec(&*first).unwrap();
+        // Includes the 9 scoped live_* tools (~3.8 KiB).
         assert!(
-            serialized.len() < 165 * 1024,
+            serialized.len() < 170 * 1024,
             "tools/list catalog should be compact, got {} bytes",
             serialized.len()
         );

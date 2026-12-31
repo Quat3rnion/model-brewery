@@ -364,6 +364,7 @@ impl Default for ValidationConfig {
 }
 
 impl ValidationConfig {
+    #[cfg(test)]
     pub fn for_custom(seed: u64) -> Self {
         Self {
             require_mcnemar: false,
@@ -372,6 +373,7 @@ impl ValidationConfig {
         }
     }
 
+    #[cfg(test)]
     pub fn for_registered(seed: u64) -> Self {
         Self {
             require_mcnemar: true,

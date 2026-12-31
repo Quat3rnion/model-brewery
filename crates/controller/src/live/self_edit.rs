@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 pub const SELF_EDIT_SYSTEM_PROMPT: &str = include_str!("self_edit_prompt.md");
 
+#[cfg(test)]
 pub const SELF_EDIT_TOOL_NAMES: &[&str] = &[
     "live_status",
     "live_tensors",
@@ -626,7 +627,7 @@ fn check_http_ok(name: &str, payload: &Value) -> Result<()> {
     Ok(())
 }
 
-async fn preflight_check(
+pub(crate) async fn preflight_check(
     client: &DaemonClient,
     session: &LiveSessionRecord,
     daemon_sid: &str,
@@ -656,7 +657,7 @@ async fn preflight_check(
     Ok(extract_model_id(&models))
 }
 
-fn prompt_digest() -> String {
+pub(crate) fn prompt_digest() -> String {
     format!("{:x}", Sha256::digest(SELF_EDIT_SYSTEM_PROMPT.as_bytes()))
 }
 
@@ -927,7 +928,7 @@ fn validate_vector_shape(
     Ok(())
 }
 
-async fn resolve_edit_params(
+pub(crate) async fn resolve_edit_params(
     client: &DaemonClient,
     daemon_sid: &str,
     direction_resolver: &dyn DirectionResolver,
@@ -2284,6 +2285,7 @@ async fn run_loop(
     }
 }
 
+#[cfg(test)]
 pub async fn run_self_edit(
     client: &DaemonClient,
     store: &StoreLock,
@@ -2301,6 +2303,34 @@ pub async fn run_self_edit(
     let model_id = preflight_check(client, session, &daemon_sid).await?;
 
     let created_at_ms = now_ms();
+    let run = initial_run_record(&session.id, run_id, &req, created_at_ms);
+    {
+        let mut guard = store
+            .lock()
+            .map_err(|e| anyhow!("store lock failed: {e}"))?;
+        guard
+            .add_live_self_edit_run(&run)
+            .map_err(|e| anyhow!("persist initial self-edit run: {e}"))?;
+    }
+    run_self_edit_inner(
+        client,
+        store,
+        direction_resolver,
+        session,
+        run,
+        model_id,
+        req,
+        cancel_rx,
+    )
+    .await
+}
+
+pub(crate) fn initial_run_record(
+    session_id: &str,
+    run_id: String,
+    req: &SelfEditStartRequest,
+    created_at_ms: u64,
+) -> LiveSelfEditRunRecord {
     let config_json = json!({
         "goal": req.goal,
         "battery_kind": req.battery.kind_key(),
@@ -2312,9 +2342,9 @@ pub async fn run_self_edit(
         "timeout_seconds": req.timeout_seconds,
         "prompt_digest": prompt_digest(),
     });
-    let run = LiveSelfEditRunRecord {
+    LiveSelfEditRunRecord {
         id: run_id,
-        session_id: session.id.clone(),
+        session_id: session_id.to_owned(),
         status: LiveRunStatus::Running,
         config: config_json,
         summary: None,
@@ -2326,15 +2356,49 @@ pub async fn run_self_edit(
         finished_at_ms: None,
         release_qualified: false,
         qualification_notice: NOT_RELEASE_QUALIFIED.to_owned(),
-    };
-    {
-        let mut guard = store
-            .lock()
-            .map_err(|e| anyhow!("store lock failed: {e}"))?;
-        guard
-            .add_live_self_edit_run(&run)
-            .map_err(|e| anyhow!("persist initial self-edit run: {e}"))?;
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_self_edit_persisted(
+    client: &DaemonClient,
+    store: &StoreLock,
+    direction_resolver: &dyn DirectionResolver,
+    session: &LiveSessionRecord,
+    run: LiveSelfEditRunRecord,
+    model_id: Option<String>,
+    req: SelfEditStartRequest,
+    cancel_rx: watch::Receiver<bool>,
+) -> Result<SelfEditOutcome> {
+    req.validate()?;
+    run_self_edit_inner(
+        client,
+        store,
+        direction_resolver,
+        session,
+        run,
+        model_id,
+        req,
+        cancel_rx,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_self_edit_inner(
+    client: &DaemonClient,
+    store: &StoreLock,
+    direction_resolver: &dyn DirectionResolver,
+    session: &LiveSessionRecord,
+    run: LiveSelfEditRunRecord,
+    model_id: Option<String>,
+    req: SelfEditStartRequest,
+    cancel_rx: watch::Receiver<bool>,
+) -> Result<SelfEditOutcome> {
+    let daemon_sid = session
+        .daemon_session_id
+        .clone()
+        .unwrap_or_else(|| session.id.clone());
 
     let mut state = LoopState {
         run,

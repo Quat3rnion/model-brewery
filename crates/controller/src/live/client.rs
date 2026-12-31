@@ -1,9 +1,11 @@
+#[cfg(test)]
+use brewery_live_daemon::protocol::AttachRequest;
 use brewery_live_daemon::protocol::{
-    AskRequest, AskResponse, AttachRequest, CheckRestoreResponse, ContainerInfo,
-    CreateSessionRequest, EditRequest, EditResponse, ErrorBody, ExportRequest, ExportResponse,
-    HandshakeResponse, HeartbeatResponse, PROTOCOL_VERSION, ProxyChatRequest, ReadRequest,
-    RegisteredEvalRequest, RegisteredEvalSummary, RestoreRequest, RestoreResponse,
-    ScaledDeltaRequest, SessionStatus, SnapshotDeltaRequest, TensorQuery, UndoRequest,
+    AskRequest, AskResponse, CheckRestoreResponse, ContainerInfo, CreateSessionRequest,
+    EditRequest, EditResponse, ErrorBody, ExportRequest, ExportResponse, HandshakeResponse,
+    HeartbeatResponse, PROTOCOL_VERSION, ProxyChatRequest, ReadRequest, RegisteredEvalRequest,
+    RegisteredEvalSummary, RestoreRequest, RestoreResponse, ScaledDeltaRequest, SessionStatus,
+    SnapshotDeltaRequest, TensorQuery, UndoRequest,
 };
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -316,6 +318,7 @@ impl TunnelGuard {
         }
     }
 
+    #[allow(dead_code)]
     async fn close(&self) {
         let child = self.child.lock().unwrap().take();
         if let Some(mut child) = child {
@@ -415,6 +418,7 @@ struct ContainersEnvelope {
     containers: Vec<ContainerInfo>,
 }
 
+#[cfg(test)]
 #[derive(Deserialize)]
 struct SessionsEnvelope {
     sessions: Vec<SessionStatus>,
@@ -463,6 +467,7 @@ impl DaemonClient {
         Ok(client)
     }
 
+    #[allow(dead_code)]
     pub async fn close(&self) {
         if let Some(tunnel) = &self.inner.tunnel {
             tunnel.close().await;
@@ -491,11 +496,16 @@ impl DaemonClient {
         self.post_json("/v1/sessions", req, timeout).await
     }
 
-    pub async fn attach_session(&self, req: AttachRequest) -> Result<SessionStatus> {
+    #[cfg(test)]
+    pub async fn attach_session(
+        &self,
+        req: brewery_live_daemon::protocol::AttachRequest,
+    ) -> Result<SessionStatus> {
         self.create_session(&CreateSessionRequest::Attach(req))
             .await
     }
 
+    #[cfg(test)]
     pub async fn list_sessions(&self) -> Result<Vec<SessionStatus>> {
         let env: SessionsEnvelope = self
             .get_json("/v1/sessions", DEFAULT_REQUEST_TIMEOUT)
@@ -614,6 +624,7 @@ impl DaemonClient {
         self.get_json(&path, DEFAULT_REQUEST_TIMEOUT).await
     }
 
+    #[cfg(test)]
     pub async fn slots(&self, id: &str) -> Result<Value> {
         let path = format!("/v1/sessions/{}/slots", encode_segment(id));
         self.get_json(&path, DEFAULT_REQUEST_TIMEOUT).await

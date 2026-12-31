@@ -25,8 +25,6 @@ mod idempotency;
 mod infra_hosts;
 mod interventions;
 mod lineage;
-// Client and durable record types are wired into live session routes and runners next.
-#[allow(dead_code)]
 mod live;
 mod local_edit;
 mod mcp;
@@ -88,6 +86,8 @@ struct App {
     pub admin: Option<admin::Admin>,
     evaluation_operator: Option<registered_evaluation::Operator>,
     direction_operator: Option<registered_evaluation::Operator>,
+    live_export_operator: Option<registered_evaluation::Operator>,
+    live: Arc<live::Service>,
     direction_import_slot: tokio::sync::Semaphore,
     gguf_eligibility_slot: tokio::sync::Semaphore,
     local_edit: Arc<local_edit::Lanes>,
@@ -361,6 +361,10 @@ async fn main() -> Result<(), Error> {
         direction_operator: registered_evaluation::Operator::from_env(
             "BREWERY_DIRECTION_OPERATOR_FILE",
         )?,
+        live_export_operator: registered_evaluation::Operator::from_env(
+            "BREWERY_LIVE_EXPORT_OPERATOR_FILE",
+        )?,
+        live: Arc::new(live::Service::from_env(&data, config_value.as_ref())?),
         direction_import_slot: tokio::sync::Semaphore::new(1),
         gguf_eligibility_slot: tokio::sync::Semaphore::new(1),
         local_edit,

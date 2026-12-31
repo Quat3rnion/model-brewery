@@ -53,7 +53,6 @@ pub(super) fn install(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-#[allow(dead_code)]
 impl Store {
     pub fn add_live_session(&mut self, row: &LiveSessionRecord) -> Result<()> {
         self.conn.execute(

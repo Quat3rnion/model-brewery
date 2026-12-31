@@ -208,6 +208,10 @@ fn served_routes() -> BTreeSet<(String, String)> {
     );
     let mut routes = BTreeSet::new();
     for source in &files {
+        let source = source
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap_or(source);
         // Another way to add a route would escape this list.
         for other in [".route_service(", ".nest_service("] {
             assert!(!source.contains(other), "list the routes of {other}");

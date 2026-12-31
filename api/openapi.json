@@ -2756,13 +2756,314 @@
           "503": {"$ref": "#/components/responses/ReleaseDraining"}
         }
       }
+    },
+    "/api/live/containers": {
+      "get": {
+        "operationId": "listLiveContainers",
+        "summary": "List Halogen containers visible to a host live daemon",
+        "parameters": [{"name": "host", "in": "query", "schema": {"type": "string", "minLength": 1, "maxLength": 128}}],
+        "responses": {
+          "200": {"description": "Discovered containers.", "content": {"application/json": {"schema": {"type": "object", "required": ["host_id", "containers"], "properties": {"host_id": {"type": "string"}, "containers": {"type": "array", "items": {"type": "object"}}}}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "500": {"$ref": "#/components/responses/StorageError"},
+          "502": {"description": "Live daemon error.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/api/live/sessions": {
+      "get": {
+        "operationId": "listLiveSessions",
+        "summary": "List recorded live weight editing sessions",
+        "responses": {
+          "200": {"description": "Live sessions.", "content": {"application/json": {"schema": {"type": "object", "required": ["sessions"], "properties": {"sessions": {"type": "array", "items": {"$ref": "#/components/schemas/LiveSessionRecord"}}}}}}},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "500": {"$ref": "#/components/responses/StorageError"}
+        }
+      },
+      "post": {
+        "operationId": "createLiveSession",
+        "summary": "Attach to a running container or launch an isolated live session",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CreateLiveSessionRequest"}}}},
+        "responses": {
+          "201": {"description": "Created live session.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LiveSessionRecord"}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "409": {"$ref": "#/components/responses/ScratchConflict"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "422": {"$ref": "#/components/responses/InvalidJsonData"},
+          "500": {"$ref": "#/components/responses/StorageError"},
+          "502": {"description": "Live daemon error.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"}
+        }
+      }
+    },
+    "/api/live/sessions/{id}": {
+      "get": {
+        "operationId": "getLiveSession",
+        "summary": "Read live session status, ordered edits, and self-edit summaries",
+        "parameters": [{"$ref": "#/components/parameters/ResourceId"}],
+        "responses": {
+          "200": {"description": "Live session detail.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LiveSessionDetail"}}}},
+          "400": {"$ref": "#/components/responses/InvalidPath"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "500": {"$ref": "#/components/responses/StorageError"}
+        }
+      },
+      "delete": {
+        "operationId": "deleteLiveSession",
+        "summary": "Close a live session, stop heartbeats, and restore or remove the container",
+        "parameters": [{"$ref": "#/components/parameters/ResourceId"}],
+        "responses": {
+          "200": {"description": "Closed live session.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LiveSessionRecord"}}}},
+          "400": {"$ref": "#/components/responses/InvalidPath"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "409": {"$ref": "#/components/responses/ScratchConflict"},
+          "500": {"$ref": "#/components/responses/StorageError"},
+          "502": {"description": "Live daemon error.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"}
+        }
+      }
+    },
+    "/api/live/sessions/{id}/tensors": {
+      "get": {
+        "operationId": "listLiveTensors",
+        "summary": "List mapped tensors in a live session",
+        "parameters": [
+          {"$ref": "#/components/parameters/ResourceId"},
+          {"name": "offset", "in": "query", "schema": {"type": "integer", "minimum": 0}},
+          {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 512}},
+          {"name": "query", "in": "query", "schema": {"type": "string", "minLength": 1, "maxLength": 128}}
+        ],
+        "responses": {
+          "200": {"description": "Tensor page.", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "409": {"$ref": "#/components/responses/ScratchConflict"},
+          "500": {"$ref": "#/components/responses/StorageError"},
+          "502": {"description": "Live daemon error.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/api/live/sessions/{id}/read": {
+      "post": {
+        "operationId": "readLiveTensor",
+        "summary": "Read tensor metadata or slices from a live session",
+        "parameters": [{"$ref": "#/components/parameters/ResourceId"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "additionalProperties": false, "required": ["tensor"], "properties": {"tensor": {"type": "string", "minLength": 1}, "row": {"type": "integer", "minimum": 0}, "col": {"type": "integer", "minimum": 0}, "count": {"type": "integer", "minimum": 1}}}}}},
+        "responses": {
+          "200": {"description": "Tensor read reply.", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "409": {"$ref": "#/components/responses/ScratchConflict"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "422": {"$ref": "#/components/responses/InvalidJsonData"},
+          "500": {"$ref": "#/components/responses/StorageError"},
+          "502": {"description": "Live daemon error.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/api/live/sessions/{id}/edit": {
+      "post": {
+        "operationId": "editLiveTensor",
+        "summary": "Apply one reversible tensor edit to a live session",
+        "parameters": [{"$ref": "#/components/parameters/ResourceId"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "additionalProperties": false, "required": ["tensor", "op"], "properties": {"tensor": {"type": "string", "minLength": 1}, "op": {"type": "string", "minLength": 1}, "params": {"type": "object"}, "edit_id": {"type": "string"}, "direction_id": {"type": "string"}, "layer": {"type": "integer", "minimum": 0}, "hypothesis": {"type": "string"}, "forecast": {"type": "string"}, "max_edit_bytes": {"type": "integer", "minimum": 1}, "drain_timeout_secs": {"type": "integer", "minimum": 1}}}}}},
+        "responses": {
+          "200": {"description": "Applied edit summary.", "content": {"application/json": {"schema": {"type": "object", "required": ["edit_id", "tensor", "bytes_modified", "requested_norm", "stored_norm", "max_quant_error", "spill_check_ok", "patches", "release_qualified"], "properties": {"edit_id": {"type": "string"}, "tensor": {"type": "string"}, "bytes_modified": {"type": "integer"}, "requested_norm": {"type": "number"}, "stored_norm": {"type": "number"}, "max_quant_error": {"type": "number"}, "spill_check_ok": {"type": "boolean"}, "patches": {"type": "array", "items": {"type": "object"}}, "release_qualified": {"type": "boolean"}}}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "409": {"$ref": "#/components/responses/ScratchConflict"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "422": {"$ref": "#/components/responses/InvalidJsonData"},
+          "500": {"$ref": "#/components/responses/StorageError"},
+          "502": {"description": "Live daemon error.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"}
+        }
+      }
+    },
+    "/api/live/sessions/{id}/undo": {
+      "post": {
+        "operationId": "undoLiveEdit",
+        "summary": "Undo the most recent live tensor edit",
+        "parameters": [{"$ref": "#/components/parameters/ResourceId"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "additionalProperties": false, "properties": {"edit_id": {"type": "string"}}}}}},
+        "responses": {
+          "200": {"description": "Undo result.", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "409": {"$ref": "#/components/responses/ScratchConflict"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "422": {"$ref": "#/components/responses/InvalidJsonData"},
+          "500": {"$ref": "#/components/responses/StorageError"},
+          "502": {"description": "Live daemon error.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"}
+        }
+      }
+    },
+    "/api/live/sessions/{id}/restore": {
+      "post": {
+        "operationId": "restoreLiveWeights",
+        "summary": "Restore one tensor or all tensors in a live session to baseline",
+        "parameters": [{"$ref": "#/components/parameters/ResourceId"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "additionalProperties": false, "properties": {"tensor": {"type": "string"}}}}}},
+        "responses": {
+          "200": {"description": "Restore summary.", "content": {"application/json": {"schema": {"type": "object", "required": ["restored_tensors", "bytes_restored"], "properties": {"restored_tensors": {"type": "array", "items": {"type": "string"}}, "bytes_restored": {"type": "integer"}}}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "409": {"$ref": "#/components/responses/ScratchConflict"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "422": {"$ref": "#/components/responses/InvalidJsonData"},
+          "500": {"$ref": "#/components/responses/StorageError"},
+          "502": {"description": "Live daemon error.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"}
+        }
+      }
+    },
+    "/api/live/sessions/{id}/check-restore": {
+      "post": {
+        "operationId": "checkLiveRestore",
+        "summary": "Check whether live session weights match the clean baseline",
+        "parameters": [{"$ref": "#/components/parameters/ResourceId"}],
+        "requestBody": {"required": false, "content": {"application/json": {"schema": {"type": "object", "additionalProperties": false}}}},
+        "responses": {
+          "200": {"description": "Restore verification.", "content": {"application/json": {"schema": {"type": "object", "required": ["weights_clean", "modified_tensors", "unexpected_changes"], "properties": {"weights_clean": {"type": "boolean"}, "modified_tensors": {"type": "array", "items": {"type": "string"}}, "unexpected_changes": {"type": "array", "items": {"type": "string"}}}}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "409": {"$ref": "#/components/responses/ScratchConflict"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "500": {"$ref": "#/components/responses/StorageError"},
+          "502": {"description": "Live daemon error.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/api/live/sessions/{id}/ask": {
+      "post": {
+        "operationId": "askLiveModel",
+        "summary": "Run an uncached prompt against the current live weights",
+        "parameters": [{"$ref": "#/components/parameters/ResourceId"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "additionalProperties": false, "properties": {"prompt": {"type": "string"}, "messages": {"type": "array", "items": {"type": "object"}}, "max_tokens": {"type": "integer", "minimum": 1}, "temperature": {"type": "number", "minimum": 0, "maximum": 2}, "seed": {"type": "integer"}, "require_uncached": {"type": "boolean"}, "purpose": {"type": "string"}, "timeout_secs": {"type": "integer", "minimum": 1}}}}}},
+        "responses": {
+          "200": {"description": "Model response.", "content": {"application/json": {"schema": {"type": "object", "required": ["status", "content", "cache_n", "raw"], "properties": {"status": {"type": "integer"}, "content": {"type": "string"}, "reasoning_content": {"type": ["string", "null"]}, "cache_n": {"type": "integer"}, "finish_reason": {"type": ["string", "null"]}, "raw": {"type": "object"}}}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "409": {"$ref": "#/components/responses/ScratchConflict"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "422": {"$ref": "#/components/responses/InvalidJsonData"},
+          "500": {"$ref": "#/components/responses/StorageError"},
+          "502": {"description": "Live daemon error.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/api/live/sessions/{id}/validate": {
+      "post": {
+        "operationId": "validateLiveCandidate",
+        "summary": "Validate active edits with stability checks, random controls, and paired tests",
+        "parameters": [{"$ref": "#/components/parameters/ResourceId"}],
+        "requestBody": {"required": true, "x-brewery-max-body-bytes": 524288, "content": {"application/json": {"schema": {"type": "object", "additionalProperties": false, "required": ["battery"], "properties": {"battery": {"type": "object"}, "validation": {"type": "object"}, "candidate_targets": {"type": "array", "items": {"type": "object"}}, "prior_mcnemar_p_values": {"type": "array", "items": {"type": "number"}}}}}}},
+        "responses": {
+          "200": {"description": "Validation scorecard (not release-qualified).", "content": {"application/json": {"schema": {"type": "object", "required": ["verdict", "reasons", "release_qualified", "qualification_notice", "restored_clean"], "properties": {"verdict": {"type": "string"}, "reasons": {"type": "array", "items": {"type": "string"}}, "restored_clean": {"type": "boolean"}, "release_qualified": {"type": "boolean"}, "qualification_notice": {"type": "string"}}}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "409": {"$ref": "#/components/responses/ScratchConflict"},
+          "413": {"$ref": "#/components/responses/PayloadTooLarge"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "422": {"$ref": "#/components/responses/InvalidJsonData"},
+          "500": {"$ref": "#/components/responses/StorageError"},
+          "502": {"description": "Live daemon error.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"}
+        }
+      }
+    },
+    "/api/live/sessions/{id}/export": {
+      "post": {
+        "operationId": "exportLiveCheckpoint",
+        "summary": "Export active live edits or a saved self-edit diff to a new path",
+        "parameters": [{"$ref": "#/components/parameters/ResourceId"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LiveExportRequest"}}}},
+        "responses": {
+          "200": {"description": "Export receipt (not release-qualified).", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LiveExportResponse"}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"description": "Missing or malformed operator bearer token when export auth is enabled.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "409": {"$ref": "#/components/responses/ScratchConflict"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "422": {"$ref": "#/components/responses/InvalidJsonData"},
+          "500": {"$ref": "#/components/responses/StorageError"},
+          "502": {"description": "Live daemon error.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"}
+        }
+      }
+    },
+    "/api/live/sessions/{id}/self-edit": {
+      "post": {
+        "operationId": "startLiveSelfEdit",
+        "summary": "Preflight and start a bounded self-editing run on a live session",
+        "parameters": [{"$ref": "#/components/parameters/ResourceId"}],
+        "requestBody": {"required": true, "x-brewery-max-body-bytes": 524288, "content": {"application/json": {"schema": {"type": "object"}}}},
+        "responses": {
+          "202": {"description": "Started self-edit run.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LiveSelfEditRunRecord"}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "409": {"$ref": "#/components/responses/ScratchConflict"},
+          "413": {"$ref": "#/components/responses/PayloadTooLarge"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "422": {"$ref": "#/components/responses/InvalidJsonData"},
+          "500": {"$ref": "#/components/responses/StorageError"},
+          "502": {"description": "Live daemon error.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"}
+        }
+      }
+    },
+    "/api/live/self-edit/{run_id}": {
+      "get": {
+        "operationId": "getLiveSelfEditRun",
+        "summary": "Read self-edit run status, transcript, scorecard, and winning diff metadata",
+        "parameters": [{"name": "run_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}],
+        "responses": {
+          "200": {"description": "Self-edit run record without sealed held-out prompts.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LiveSelfEditRunRecord"}}}},
+          "400": {"$ref": "#/components/responses/InvalidPath"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "500": {"$ref": "#/components/responses/StorageError"}
+        }
+      }
+    },
+    "/api/live/self-edit/{run_id}/cancel": {
+      "post": {
+        "operationId": "cancelLiveSelfEditRun",
+        "summary": "Request cancellation of an active self-edit run",
+        "parameters": [{"name": "run_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}],
+        "requestBody": {"required": false, "content": {"application/json": {"schema": {"type": "object", "additionalProperties": false}}}},
+        "responses": {
+          "200": {"description": "Self-edit run record.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LiveSelfEditRunRecord"}}}},
+          "400": {"$ref": "#/components/responses/InvalidPath"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "500": {"$ref": "#/components/responses/StorageError"}
+        }
+      }
     }
   },
   "components": {
     "securitySchemes": {
       "EvaluationOperatorBearer": {"type":"http","scheme":"bearer","description":"Operator-only token from the private evaluation operator credential file."},
       "HfOperatorBearer": {"type":"http","scheme":"bearer","description":"Operator-only bearer from BREWERY_HF_OPERATOR_FILE, not the Hugging Face token."},
-      "DirectionOperatorBearer": {"type":"http","scheme":"bearer","description":"Operator-only token from BREWERY_DIRECTION_OPERATOR_FILE."}
+      "DirectionOperatorBearer": {"type":"http","scheme":"bearer","description":"Operator-only token from BREWERY_DIRECTION_OPERATOR_FILE."},
+      "LiveExportOperatorBearer": {"type":"http","scheme":"bearer","description":"Operator-only token from BREWERY_LIVE_EXPORT_OPERATOR_FILE."}
     },
     "requestBodies": {
       "SaeUpload": {
@@ -6466,7 +6767,7 @@
           "swept": {"type": "array", "uniqueItems": true, "description": "Failed or cancelled jobs whose work directory was removed.", "items": {"$ref": "#/components/schemas/Id"}}
         }
       },
-      "ErrorCode": {"type": "string", "description": "Stable machine code. release_draining and calibration_registered name one cause; the others follow the status.", "enum": ["invalid_request", "forbidden", "not_found", "method_not_allowed", "not_acceptable", "conflict", "payload_too_large", "unsupported_media_type", "invalid_data", "busy", "internal_error", "bad_gateway", "unavailable", "timeout", "release_draining", "calibration_registered", "gone", "invalid_setting", "revision_conflict", "worker_busy", "worker_update_required", "worker_unavailable"]},
+      "ErrorCode": {"type": "string", "description": "Stable machine code. release_draining and calibration_registered name one cause; the others follow the status.", "enum": ["invalid_request", "unauthorized", "forbidden", "not_found", "method_not_allowed", "not_acceptable", "conflict", "payload_too_large", "unsupported_media_type", "invalid_data", "busy", "internal_error", "bad_gateway", "unavailable", "timeout", "release_draining", "calibration_registered", "gone", "invalid_setting", "revision_conflict", "worker_busy", "worker_update_required", "worker_unavailable"]},
       "WorkerLaneId": {"type": "string", "enum": ["editor", "worker", "download"], "description": "editor is the weight editor of a worker, worker is its main worker entry, download is the backend downloader."},
       "WorkerFormats": {"type": "object", "additionalProperties": false, "required": [], "properties": {"visual": {"type": "boolean"}, "packed": {"type": "boolean"}, "hgn": {"type": "boolean"}, "safetensors": {"type": "boolean"}}},
       "WorkerToolId": {"type": "string", "enum": ["weight_edit", "weight_tune", "exl3_checkpoint", "compiled_program_python", "compiled_program_script", "converter", "component_converter", "custom_converter", "converter_admission", "eval", "eval_advbench", "eval_thinkingcap", "gguf_hf_exporter", "gguf_python", "gguf_quantizer", "gguf_rocmfpx_quantizer", "gguf_safetensors", "gguf_llama_server", "gguf_perplexity", "gguf_quality_corpus", "judge_gguf", "llama_cpp", "heretic_runtime", "hgn_trace_python", "hgn_trace_assets", "inspect_python", "inspect_tool", "lanternfish", "lanternfish_ablation", "lanternfish_edit", "lanternfish_edit_lib_dir", "lanternfish_edit_cuda", "lanternfish_edit_cuda_lib_dir", "lanternfish_edit_rocm", "lanternfish_edit_rocm_lib_dir", "lanternfish_projection", "lanternfish_projection_lib_dir", "lanternfish_routing", "lanternfish_routing_lib_dir", "lanternfish_trace", "lanternfish_trace_lib_dir", "layer_hgn_helper", "offline_python_stdlib", "cupti_collector", "qwen4_python", "qwen4_python_base", "qwen4_llama_cpp", "qwen4_quantizer", "qwen4_imatrix", "qwen4_reviewed_tokenizer", "qwen4_direction_runtime", "qwen4_rocm_runtime", "runtime_eval", "runtime_eval_python", "scratch_checks_runner", "scratch_checks_runner_lib_dir", "scratch_checks_script", "strata_python", "strata_writer", "strata_layout", "strata_ple", "strata_ple_donor", "admission", "hf_gguf_build_queue", "exl3_gpu_queue", "qsa_python", "qsa_trainer", "qsa_gpu_queue", "hgn_build_admission", "hfr", "publish_python", "gguf_split"]},
@@ -6679,6 +6980,157 @@
             "maxLength": 512,
             "description": "Optional operator justification for manually approving a downstream publish_hf step when quality_status is not passed."
           }
+        }
+      },
+      "CreateLiveSessionRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["mode"],
+        "properties": {
+          "host_id": {"type": "string"},
+          "mode": {"type": "string", "enum": ["attach", "isolated"]},
+          "container_id": {"type": "string"},
+          "checkpoint_path": {"type": "string"},
+          "checkpoint_format": {"type": "string", "enum": ["hgn", "loom"]},
+          "lease_ttl_secs": {"type": "integer", "minimum": 1},
+          "drain_timeout_secs": {"type": "integer", "minimum": 1},
+          "probe_image_id": {"type": "string"},
+          "checkpoint_override": {"type": "string"},
+          "api_port_override": {"type": "integer", "minimum": 1, "maximum": 65535},
+          "image_id": {"type": "string"},
+          "preset": {"type": "string"},
+          "lookup_path": {"type": "string"},
+          "vision_path": {"type": "string"},
+          "tokenizer_dir": {"type": "string"},
+          "ctx_size": {"type": "integer", "minimum": 1},
+          "max_tokens": {"type": "integer", "minimum": 1},
+          "startup_timeout_secs": {"type": "integer", "minimum": 1}
+        }
+      },
+      "LiveSessionRecord": {
+        "type": "object",
+        "required": ["id", "host_id", "mode", "status", "container_id", "container_name", "checkpoint_path", "checkpoint_format", "api_port", "self_edit_allowed", "prompt_cache_mode", "cache_dir_set", "total_tensors", "mapped_tensors", "editable_tensors", "readonly_tensors", "modified_tensors", "lease_ttl_secs", "lease_expires_at_ms", "created_at_ms", "updated_at_ms", "release_qualified", "qualification_notice"],
+        "properties": {
+          "id": {"type": "string"},
+          "daemon_session_id": {"type": "string"},
+          "host_id": {"type": "string"},
+          "mode": {"type": "string", "enum": ["attach", "isolated"]},
+          "status": {"type": "string", "enum": ["attaching", "ready", "editing", "restoring", "closed", "expired", "failed"]},
+          "container_id": {"type": "string"},
+          "container_name": {"type": "string"},
+          "checkpoint_path": {"type": "string"},
+          "checkpoint_format": {"type": "string", "enum": ["hgn", "loom"]},
+          "api_port": {"type": "integer"},
+          "self_edit_allowed": {"type": "boolean"},
+          "cache_blocking_reason": {"type": "string"},
+          "prompt_cache_mode": {"type": "string"},
+          "cache_dir_set": {"type": "boolean"},
+          "total_tensors": {"type": "integer"},
+          "mapped_tensors": {"type": "integer"},
+          "editable_tensors": {"type": "integer"},
+          "readonly_tensors": {"type": "integer"},
+          "modified_tensors": {"type": "array", "items": {"type": "string"}},
+          "lease_ttl_secs": {"type": "integer"},
+          "lease_expires_at_ms": {"type": "integer"},
+          "created_at_ms": {"type": "integer"},
+          "updated_at_ms": {"type": "integer"},
+          "message": {"type": "string"},
+          "last_error": {"type": "string"},
+          "release_qualified": {"type": "boolean"},
+          "qualification_notice": {"type": "string"}
+        }
+      },
+      "LiveEditRecord": {
+        "type": "object",
+        "required": ["session_id", "edit_id", "tensor", "op", "params", "bytes_modified", "requested_norm", "stored_norm", "max_quant_error", "spill_check_ok", "patches", "undone", "created_at_ms"],
+        "properties": {
+          "seq": {"type": "integer"},
+          "session_id": {"type": "string"},
+          "edit_id": {"type": "string"},
+          "tensor": {"type": "string"},
+          "op": {"type": "string"},
+          "params": {"type": "object"},
+          "bytes_modified": {"type": "integer"},
+          "requested_norm": {"type": "number"},
+          "stored_norm": {"type": "number"},
+          "max_quant_error": {"type": "number"},
+          "spill_check_ok": {"type": "boolean"},
+          "patches": {"type": "array", "items": {"type": "object"}},
+          "undone": {"type": "boolean"},
+          "created_at_ms": {"type": "integer"}
+        }
+      },
+      "LiveSelfEditSummary": {
+        "type": "object",
+        "required": ["id", "session_id", "status", "prompt_digest", "edits_attempted", "edits_accepted", "created_at_ms", "updated_at_ms", "release_qualified", "qualification_notice"],
+        "properties": {
+          "id": {"type": "string"},
+          "session_id": {"type": "string"},
+          "status": {"type": "string", "enum": ["running", "succeeded", "failed", "cancelled"]},
+          "prompt_digest": {"type": "string"},
+          "edits_attempted": {"type": "integer"},
+          "edits_accepted": {"type": "integer"},
+          "best_scale": {"type": "number"},
+          "registered_eval": {"type": "object"},
+          "message": {"type": "string"},
+          "created_at_ms": {"type": "integer"},
+          "updated_at_ms": {"type": "integer"},
+          "finished_at_ms": {"type": "integer"},
+          "release_qualified": {"type": "boolean"},
+          "qualification_notice": {"type": "string"}
+        }
+      },
+      "LiveSelfEditRunRecord": {
+        "type": "object",
+        "required": ["id", "session_id", "status", "config", "steps", "random_controls", "created_at_ms", "updated_at_ms", "release_qualified", "qualification_notice"],
+        "properties": {
+          "id": {"type": "string"},
+          "session_id": {"type": "string"},
+          "status": {"type": "string", "enum": ["running", "succeeded", "failed", "cancelled"]},
+          "config": {"type": "object"},
+          "summary": {"$ref": "#/components/schemas/LiveSelfEditSummary"},
+          "steps": {"type": "array", "items": {"type": "object"}},
+          "random_controls": {"type": "array", "items": {"type": "object"}},
+          "message": {"type": "string"},
+          "created_at_ms": {"type": "integer"},
+          "updated_at_ms": {"type": "integer"},
+          "finished_at_ms": {"type": "integer"},
+          "release_qualified": {"type": "boolean"},
+          "qualification_notice": {"type": "string"}
+        }
+      },
+      "LiveSessionDetail": {
+        "type": "object",
+        "required": ["session", "edits", "runs"],
+        "properties": {
+          "session": {"$ref": "#/components/schemas/LiveSessionRecord"},
+          "edits": {"type": "array", "items": {"$ref": "#/components/schemas/LiveEditRecord"}},
+          "runs": {"type": "array", "items": {"$ref": "#/components/schemas/LiveSelfEditSummary"}}
+        }
+      },
+      "LiveExportRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["output_path"],
+        "properties": {
+          "output_path": {"type": "string", "minLength": 1},
+          "run_id": {"type": "string"},
+          "patches": {"type": "array", "items": {"type": "object"}},
+          "label": {"type": "string"}
+        }
+      },
+      "LiveExportResponse": {
+        "type": "object",
+        "required": ["output_path", "checkpoint_format", "files_written", "files_linked", "patches_applied", "provenance_path", "release_qualified", "qualification_notice"],
+        "properties": {
+          "output_path": {"type": "string"},
+          "checkpoint_format": {"type": "string", "enum": ["hgn", "loom"]},
+          "files_written": {"type": "array", "items": {"type": "string"}},
+          "files_linked": {"type": "array", "items": {"type": "string"}},
+          "patches_applied": {"type": "integer"},
+          "provenance_path": {"type": ["string", "null"]},
+          "release_qualified": {"type": "boolean"},
+          "qualification_notice": {"type": "string"}
         }
       }
     }
