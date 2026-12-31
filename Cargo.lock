@@ -267,6 +267,7 @@ dependencies = [
  "libc",
  "mime_guess",
  "percent-encoding",
+ "regex",
  "reqwest",
  "ring",
  "rusqlite",

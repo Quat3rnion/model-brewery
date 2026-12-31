@@ -1,4 +1,5 @@
 pub mod client;
+pub(crate) mod grader;
 
 use brewery_live_daemon::protocol::{CheckpointFormat, PatchRecord, SessionMode};
 use serde::{Deserialize, Serialize};
