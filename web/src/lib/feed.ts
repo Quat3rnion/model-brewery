@@ -50,17 +50,18 @@ export class Feed {
 
   /**
    * Wrap the load function of a poller. The result is null when the feed shows
-   * no change. After each change it reads twice: the second read gets what the
-   * controller finds in the background, such as a file check.
+   * no change, until UNCOVERED_MS elapses for fields outside the cursor (such
+   * as background file checks). An SSE change triggers one fetch; an explicit
+   * `asked` refresh (such as right after a POST) allows one follow-up fetch on
+   * the next period to pick up asynchronous controller work.
    */
   follow<T>(subject: string | undefined, load: (signal: AbortSignal) => Promise<T>) {
-    let read: { mark: string | null; at: number; again: boolean } | null = null;
+    let read: { mark: string | null; at: number; settled: boolean } | null = null;
     return async (signal: AbortSignal, asked: boolean): Promise<T | null> => {
       const mark = this.mark(subject);
-      if (!asked && mark !== null && read?.mark === mark && read.again && Date.now() - read.at < UNCOVERED_MS) return null;
-      const again = mark !== null && read?.mark === mark;
+      if (!asked && mark !== null && read?.mark === mark && read.settled && Date.now() - read.at < UNCOVERED_MS) return null;
       const value = await load(signal);
-      if (!signal.aborted) read = { mark, at: Date.now(), again };
+      if (!signal.aborted) read = { mark, at: Date.now(), settled: !asked };
       return value;
     };
   }

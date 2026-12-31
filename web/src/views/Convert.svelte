@@ -20,6 +20,7 @@
   import GgufConvert from '../components/GgufConvert.svelte';
   import LayerRecipe from '../components/LayerRecipe.svelte';
   import { convertDraft, emptyForm, emptyRecipe } from '../lib/convert-draft.svelte';
+  import { jobPrefill } from '../lib/job-prefill.svelte';
   import { keyed } from '../lib/keyed.svelte';
   import { focusWhenRemoved } from '../lib/focus';
   import LoadError from '../components/LoadError.svelte';
@@ -126,6 +127,42 @@
       });
     }
   });
+  $effect(() => {
+    if (jobPrefill.pending?.target !== 'convert') return;
+    const p = untrack(() => jobPrefill.take('convert'));
+    if (!p) return;
+    untrack(() => {
+      if (p.step) {
+        step = p.step;
+        diagnosticsOpen = true;
+        diagnostic = {
+          ...emptyForm(),
+          source: p.source ?? '',
+          bundle: p.bundle ?? '',
+          host: p.host ?? '',
+          anyHost: p.anyHost ?? false,
+          profile: p.profile ?? '',
+          extras: { assets: p.extras?.assets ?? '', ngram: p.extras?.ngram ?? '', vision: p.extras?.vision ?? '', mtp: p.extras?.mtp ?? '' },
+          ht_backend: p.ht_backend ?? '',
+          i4r_backend: p.i4r_backend ?? '',
+          q4cp_backend: p.q4cp_backend ?? '',
+          decode_backend: p.decode_backend ?? '',
+          seed: p.seed ?? null,
+          threads: p.threads ?? null,
+          ht_beam: p.ht_beam ?? null,
+        };
+      } else if (p.source) {
+        if (p.mode === 'gguf') {
+          draft.link(p.source, true);
+          draft.ggufSource = p.source;
+        } else {
+          draft.link(p.source, false);
+          draft.form.source = p.source;
+        }
+      }
+    });
+  });
+
   const recipeStarter = new ConversionStarter('convert.recipe');
   const recipeReadAttempts = new PlainAttempt();
   const recipeReads = new SvelteMap<string, JobSummary>();
@@ -215,14 +252,30 @@
   } : null);
   const candidate = $derived(mode === 'strata' ? strataBody : mode === 'hgn' && !localBlockers.length ? wfBuilt.body : null);
   const checkBody = $derived(conversions.status !== 'unavailable' && candidate ? JSON.stringify(candidate) : null);
-  // Compare by value: polling an unchanged snapshot must not repeat the check.
-  const checkState = $derived(checkBody ? JSON.stringify([hosts, snapshot,
-    models.filter((model) => candidate?.input_ids.includes(model.id))]) : '');
+  // Lightweight structural change key using object identity (store.reuse keeps
+  // references stable for unchanged hosts, eligibility, and models across polls).
+  const refIds = new WeakMap<object, number>();
+  let nextRefId = 1;
+  const refId = (value: object | undefined): number => {
+    if (!value) return 0;
+    let id = refIds.get(value);
+    if (!id) {
+      id = nextRefId++;
+      refIds.set(value, id);
+    }
+    return id;
+  };
+  const modelById = $derived(new Map(models.map((m) => [m.id, m])));
+  const checkState = $derived.by(() => {
+    if (!checkBody || !candidate) return '';
+    const inputIds = candidate.input_ids.map((id) => refId(modelById.get(id))).join(',');
+    return `${refId(hosts)}:${refId(snapshot)}:${inputIds}`;
+  });
   // The last answer for this request stays in use while the page checks it
   // again, so a refresh of the host or model snapshot does not turn off Start.
   // The controller checks each conversion again when it receives it.
   let checked = $state.raw<{ body: string; decision?: EligibilityEntry; error?: string }>();
-  const checkKey = $derived(checkBody && JSON.stringify([checkBody, checkState]));
+  const checkKey = $derived(checkBody ? `${checkBody}\u0000${checkState}` : null);
   let retryCheck = $state(0);
   keyed(() => `${retryCheck}\u0000${checkKey ?? ''}`, () => {
     const body = checkBody;
@@ -325,6 +378,50 @@
 {#snippet problem()}
   {#if linkProblem?.retry}<div class="more"><LoadError text={linkProblem.text} retry={() => { linkAttempt += 1; }} /></div>
   {:else if linkProblem}<p class="note warn small break" role="status" style="margin:12px 16px">{linkProblem.text}</p>{/if}
+{/snippet}
+
+{#snippet advancedEncoderFields(target: ConvertForm, idPrefix: string, showBackends: boolean, showPlanOpts: boolean, showDecode: boolean, decodeLabel: string)}
+  <div class="grid-3">
+    {#if showBackends}
+      {#each ['ht_backend', 'i4r_backend', 'q4cp_backend'] as const as key (key)}
+        <div class="field">
+          <label for="{idPrefix}-{key}">{key.replace('_backend', '').toUpperCase()} encoder backend</label>
+          <select id="{idPrefix}-{key}" class="input" bind:value={target[key]} aria-describedby="{idPrefix}-{key}-hint">
+            <option value="">Converter default</option>
+            {#each CONVERT_ENUMS.backend as b (b)}<option value={b}>{b}</option>{/each}
+          </select>
+          <span class="hint" id="{idPrefix}-{key}-hint">{encoders[key]}</span>
+        </div>
+      {/each}
+    {/if}
+    {#if showPlanOpts}
+      <div class="field">
+        <label for="{idPrefix}-seed">Seed <span class="muted">(optional)</span></label>
+        <input id="{idPrefix}-seed" class="input num" type="number" min="0" max={Number.MAX_SAFE_INTEGER} step="1" bind:value={target.seed} inputmode="numeric" aria-describedby="{idPrefix}-seed-hint" />
+        <span class="hint" id="{idPrefix}-seed-hint">{seedHint}</span>
+      </div>
+      <div class="field">
+        <label for="{idPrefix}-threads">Threads <span class="muted">(optional)</span></label>
+        <input id="{idPrefix}-threads" class="input num" type="number" min="1" max="64" step="1" bind:value={target.threads} inputmode="numeric" />
+        <span class="hint">1 to 64.</span>
+      </div>
+      <div class="field">
+        <label for="{idPrefix}-beam">HT beam <span class="muted">(optional)</span></label>
+        <input id="{idPrefix}-beam" class="input num" type="number" min="1" max="256" step="1" bind:value={target.ht_beam} inputmode="numeric" />
+        <span class="hint">1 to 256.</span>
+      </div>
+    {/if}
+    {#if showDecode}
+      <div class="field">
+        <label for="{idPrefix}-dec">{decodeLabel}</label>
+        <select id="{idPrefix}-dec" class="input" bind:value={target.decode_backend}>
+          <option value="">Converter default</option>
+          {#each CONVERT_ENUMS.backend as b (b)}<option value={b}>{b}</option>{/each}
+        </select>
+      </div>
+    {/if}
+  </div>
+  <p class="xs muted">The receipt records the backends that actually ran. A requested backend is not evidence of GPU use.</p>
 {/snippet}
 
 <div class="stack">
@@ -446,41 +543,7 @@
       {#if profileStore.status === 'error'}<LoadError text="Saved custom profiles could not be loaded: {profileStore.error}" retry={() => profileStore.load(true)} />{/if}
       {#if wfSource}<ComponentPicker bind:value={draft.form.extras} source={wfSource} idPrefix="wf-comp" linkedIndexer={hashParam(route.hash, 'indexer')} />{/if}
       <Advanced changed={optsChangedWf}>
-        <div class="grid-3">
-          {#each ['ht_backend', 'i4r_backend', 'q4cp_backend'] as const as key (key)}
-            <div class="field">
-              <label for="wf-{key}">{key.replace('_backend', '').toUpperCase()} encoder backend</label>
-              <select id="wf-{key}" class="input" bind:value={draft.form[key]} aria-describedby="wf-{key}-hint">
-                <option value="">Converter default</option>
-                {#each CONVERT_ENUMS.backend as b (b)}<option value={b}>{b}</option>{/each}
-              </select>
-              <span class="hint" id="wf-{key}-hint">{encoders[key]}</span>
-            </div>
-          {/each}
-          <div class="field">
-            <label for="wf-seed">Seed <span class="muted">(optional)</span></label>
-            <input id="wf-seed" class="input num" type="number" min="0" max={Number.MAX_SAFE_INTEGER} step="1" bind:value={draft.form.seed} inputmode="numeric" aria-describedby="wf-seed-hint" />
-            <span class="hint" id="wf-seed-hint">{seedHint}</span>
-          </div>
-          <div class="field">
-            <label for="wf-threads">Threads <span class="muted">(optional)</span></label>
-            <input id="wf-threads" class="input num" type="number" min="1" max="64" step="1" bind:value={draft.form.threads} inputmode="numeric" />
-            <span class="hint">1 to 64.</span>
-          </div>
-          <div class="field">
-            <label for="wf-beam">HT beam <span class="muted">(optional)</span></label>
-            <input id="wf-beam" class="input num" type="number" min="1" max="256" step="1" bind:value={draft.form.ht_beam} inputmode="numeric" />
-            <span class="hint">1 to 256.</span>
-          </div>
-          <div class="field">
-            <label for="wf-dec">Verify decode backend</label>
-            <select id="wf-dec" class="input" bind:value={draft.form.decode_backend}>
-              <option value="">Converter default</option>
-              {#each CONVERT_ENUMS.backend as b (b)}<option value={b}>{b}</option>{/each}
-            </select>
-          </div>
-        </div>
-        <p class="xs muted">The receipt records the backends that actually ran. A requested backend is not evidence of GPU use.</p>
+        {@render advancedEncoderFields(draft.form, 'wf', true, true, true, 'Verify decode backend')}
       </Advanced>
 
       <Blockers blockers={visible} />
@@ -610,47 +673,7 @@
 
       {#if usesBackends || usesPlanOpts || step === 'verify'}
         <Advanced changed={optsChanged}>
-          <div class="grid-3">
-            {#if usesBackends}
-              {#each ['ht_backend', 'i4r_backend', 'q4cp_backend'] as const as key (key)}
-                <div class="field">
-                  <label for="cv-{key}">{key.replace('_backend', '').toUpperCase()} encoder backend</label>
-                  <select id="cv-{key}" class="input" bind:value={diagnostic[key]} aria-describedby="cv-{key}-hint">
-                    <option value="">Converter default</option>
-                    {#each CONVERT_ENUMS.backend as b (b)}<option value={b}>{b}</option>{/each}
-                  </select>
-                  <span class="hint" id="cv-{key}-hint">{encoders[key]}</span>
-                </div>
-              {/each}
-            {/if}
-            {#if usesPlanOpts}
-              <div class="field">
-                <label for="cv-seed">Seed <span class="muted">(optional)</span></label>
-                <input id="cv-seed" class="input num" type="number" min="0" max={Number.MAX_SAFE_INTEGER} step="1" bind:value={diagnostic.seed} inputmode="numeric" aria-describedby="cv-seed-hint" />
-                <span class="hint" id="cv-seed-hint">{seedHint}</span>
-              </div>
-              <div class="field">
-                <label for="cv-threads">Threads <span class="muted">(optional)</span></label>
-                <input id="cv-threads" class="input num" type="number" min="1" max="64" step="1" bind:value={diagnostic.threads} inputmode="numeric" />
-                <span class="hint">1 to 64.</span>
-              </div>
-              <div class="field">
-                <label for="cv-beam">HT beam <span class="muted">(optional)</span></label>
-                <input id="cv-beam" class="input num" type="number" min="1" max="256" step="1" bind:value={diagnostic.ht_beam} inputmode="numeric" />
-                <span class="hint">1 to 256.</span>
-              </div>
-            {/if}
-            {#if step === 'verify'}
-              <div class="field">
-                <label for="cv-dec">Decode backend</label>
-                <select id="cv-dec" class="input" bind:value={diagnostic.decode_backend}>
-                  <option value="">Converter default</option>
-                  {#each CONVERT_ENUMS.backend as b (b)}<option value={b}>{b}</option>{/each}
-                </select>
-              </div>
-            {/if}
-          </div>
-          <p class="xs muted">The receipt records the backends that actually ran. A requested backend is not evidence of GPU use.</p>
+          {@render advancedEncoderFields(diagnostic, 'cv', usesBackends, usesPlanOpts, step === 'verify', 'Decode backend')}
         </Advanced>
       {/if}
 

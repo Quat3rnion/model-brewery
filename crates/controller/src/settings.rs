@@ -4,7 +4,15 @@ use brewery_worker::operational::{self, Catalog, Policy, Settings};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    os::unix::fs::MetadataExt as _,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 pub const KINDS: &[&str] = &["benchmark", "baseline", "evaluate", "generate"];
 
@@ -22,10 +30,104 @@ pub(crate) fn trace_policy(
     Ok(policy)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    present: bool,
+    dev: u64,
+    ino: u64,
+    mode: u32,
+    uid: u32,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+impl FileStamp {
+    pub(crate) fn of(path: &Path) -> Self {
+        match std::fs::metadata(path) {
+            Ok(meta) => Self {
+                present: true,
+                dev: meta.dev(),
+                ino: meta.ino(),
+                mode: meta.mode(),
+                uid: meta.uid(),
+                len: meta.len(),
+                mtime: meta.mtime(),
+                mtime_nsec: meta.mtime_nsec(),
+                ctime: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+            },
+            Err(_) => Self {
+                present: false,
+                dev: 0,
+                ino: 0,
+                mode: 0,
+                uid: 0,
+                len: 0,
+                mtime: 0,
+                mtime_nsec: 0,
+                ctime: 0,
+                ctime_nsec: 0,
+            },
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct HostsCacheKey {
+    pub hosts_generation: u64,
+    pub hf_probes_version: u64,
+    pub settings_generation: u64,
+    pub settings_stamps: Vec<FileStamp>,
+    pub env_pinned: bool,
+    pub admin_key: Option<(u64, FileStamp, FileStamp)>,
+    pub ssh_registry_stamp: FileStamp,
+}
+
+struct HostsCache {
+    key: HostsCacheKey,
+    hosts: Vec<Host>,
+}
+
+struct CachedNative {
+    native: Native,
+    extra_paths: Vec<(PathBuf, FileStamp)>,
+}
+
+struct NativeCache {
+    generation: u64,
+    env_pinned: bool,
+    config_stamps: Vec<(PathBuf, FileStamp)>,
+    entries: BTreeMap<String, CachedNative>,
+}
+
+impl NativeCache {
+    fn valid(&self, generation: u64, env_pinned: bool) -> bool {
+        self.generation == generation
+            && self.env_pinned == env_pinned
+            && self
+                .config_stamps
+                .iter()
+                .all(|(path, stamp)| FileStamp::of(path) == *stamp)
+            && self.entries.values().all(|entry| {
+                entry
+                    .extra_paths
+                    .iter()
+                    .all(|(path, stamp)| FileStamp::of(path) == *stamp)
+            })
+    }
+}
+
 #[derive(Default)]
 pub struct Managed {
     entries: BTreeMap<String, Value>,
     local_configs: BTreeMap<String, PathBuf>,
+    generation: AtomicU64,
+    native_cache: RwLock<Option<NativeCache>>,
+    hosts_cache: RwLock<Option<HostsCache>>,
+    eligibility_cache: crate::eligibility::Cache,
 }
 
 #[derive(Deserialize)]
@@ -45,8 +147,9 @@ pub(crate) struct Profile {
     settings: Settings,
 }
 
+#[derive(Clone)]
 pub(crate) enum Native {
-    Managed(Profile),
+    Managed(Arc<Profile>),
     ProfileOnly {
         reason: &'static str,
         block_jobs: bool,
@@ -162,7 +265,58 @@ impl Managed {
         Self {
             entries,
             local_configs,
+            ..Self::default()
         }
+    }
+
+    pub(crate) fn invalidate(&self) {
+        self.generation.fetch_add(1, Ordering::Release);
+        *self.native_cache.write().expect("native cache lock") = None;
+        *self.hosts_cache.write().expect("hosts cache lock") = None;
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn disk_stamps(&self) -> Vec<FileStamp> {
+        if self.local_configs.is_empty() {
+            return Vec::new();
+        }
+        let mut stamps: Vec<FileStamp> = self
+            .local_configs
+            .values()
+            .map(|path| FileStamp::of(path))
+            .collect();
+        if let Some(cache) = self
+            .native_cache
+            .read()
+            .expect("native cache lock")
+            .as_ref()
+        {
+            for entry in cache.entries.values() {
+                for (path, _) in &entry.extra_paths {
+                    stamps.push(FileStamp::of(path));
+                }
+            }
+        }
+        stamps
+    }
+
+    pub(crate) fn cached_hosts(&self, key: &HostsCacheKey) -> Option<Vec<Host>> {
+        let guard = self.hosts_cache.read().expect("hosts cache lock");
+        guard
+            .as_ref()
+            .filter(|entry| entry.key == *key)
+            .map(|entry| entry.hosts.clone())
+    }
+
+    pub(crate) fn store_hosts(&self, key: HostsCacheKey, hosts: Vec<Host>) {
+        *self.hosts_cache.write().expect("hosts cache lock") = Some(HostsCache { key, hosts });
+    }
+
+    pub(crate) fn eligibility(&self, hosts: &[Host]) -> Arc<crate::eligibility::Snapshot> {
+        self.eligibility_cache.get(hosts)
     }
 
     /// The dispatch route of a configured host. Null for other hosts.
@@ -191,90 +345,211 @@ impl Managed {
         serde_json::from_value(self.entries.get(id)?.get("resource_bounds")?.clone()).ok()
     }
 
-    pub fn native(&self, id: &str) -> Native {
+    fn compute_native_cache(&self, generation: u64, env_pinned: bool) -> NativeCache {
+        let config_stamps: Vec<_> = self
+            .local_configs
+            .values()
+            .map(|path| (path.clone(), FileStamp::of(path)))
+            .collect();
+        // Parse each local worker config once (O(N) disk reads, not O(N^2)).
+        let parsed: BTreeMap<&str, Option<WorkerConfig>> = self
+            .local_configs
+            .iter()
+            .map(|(id, path)| (id.as_str(), operational::read::<WorkerConfig>(path).ok()))
+            .collect();
+        let roots: Vec<(&str, PathBuf)> = parsed
+            .iter()
+            .filter_map(|(id, cfg)| cfg.as_ref()?.root.as_ref().map(|root| (*id, root.clone())))
+            .collect();
+
+        let mut entries = BTreeMap::new();
+        for (id, config) in parsed {
+            let explicit = self
+                .entries
+                .get(id)
+                .is_some_and(|entry| entry["managed_settings"] == true);
+            let profile_only = |reason, block_jobs, extra_paths| CachedNative {
+                native: Native::ProfileOnly { reason, block_jobs },
+                extra_paths,
+            };
+            let Some(config) = config else {
+                entries.insert(
+                    id.to_owned(),
+                    profile_only(
+                        "Saved on the controller only; check that the local worker config is readable and valid",
+                        true,
+                        Vec::new(),
+                    ),
+                );
+                continue;
+            };
+            let configured = config.managed_settings.is_some();
+            if config.pinned_publication.is_some()
+                || config
+                    .engine_env
+                    .contains_key("BREWERY_EXPECTED_SOURCE_SHA256")
+                || env_pinned
+            {
+                entries.insert(
+                    id.to_owned(),
+                    profile_only(
+                        "Saved on the controller only; source-pinned workers cannot apply managed settings",
+                        explicit || configured,
+                        Vec::new(),
+                    ),
+                );
+                continue;
+            }
+            let Some(raw_policy) = config.managed_settings else {
+                entries.insert(
+                    id.to_owned(),
+                    profile_only(
+                        "Saved on the controller only; no managed evaluation policy is configured",
+                        explicit,
+                        Vec::new(),
+                    ),
+                );
+                continue;
+            };
+            let Ok(policy) = serde_json::from_value::<Policy>(raw_policy) else {
+                entries.insert(
+                    id.to_owned(),
+                    profile_only(
+                        "Saved on the controller only; check the format of the worker's managed policy",
+                        true,
+                        Vec::new(),
+                    ),
+                );
+                continue;
+            };
+            let Some(root) = config.root else {
+                entries.insert(
+                    id.to_owned(),
+                    profile_only(
+                        "Saved on the controller only; managed evaluation requires a private worker state root",
+                        true,
+                        Vec::new(),
+                    ),
+                );
+                continue;
+            };
+            // One managed alias per private config root; aliases would evade busy
+            // checking. Separate workers must have disjoint state roots.
+            let overlapping = roots.iter().any(|(other, other_root)| {
+                *other != id && (other_root.starts_with(&root) || root.starts_with(other_root))
+            });
+            if overlapping {
+                entries.insert(
+                    id.to_owned(),
+                    profile_only(
+                        "Saved on the controller only; managed evaluation requires a separate private state root for each worker",
+                        true,
+                        Vec::new(),
+                    ),
+                );
+                continue;
+            }
+            let mut extra_paths = vec![
+                (policy.catalog.clone(), FileStamp::of(&policy.catalog)),
+                (root.clone(), FileStamp::of(&root)),
+                (
+                    root.join("operational-settings.json"),
+                    FileStamp::of(&root.join("operational-settings.json")),
+                ),
+            ];
+            let Ok(catalog) = policy.load_catalog() else {
+                entries.insert(
+                    id.to_owned(),
+                    profile_only(
+                        "Saved on the controller only; check the worker policy's approved ports and suite catalog",
+                        true,
+                        extra_paths,
+                    ),
+                );
+                continue;
+            };
+            let eval_ready = operational::eval_ready(&policy, &config.engine_env);
+            let Ok(settings) = Settings::load(&root) else {
+                entries.insert(
+                    id.to_owned(),
+                    profile_only(
+                        "Saved on the controller only; check the worker's private state root and saved evaluation settings",
+                        true,
+                        extra_paths,
+                    ),
+                );
+                continue;
+            };
+            // Refresh stamps after reading so the cached snapshot matches disk.
+            for (path, stamp) in &mut extra_paths {
+                *stamp = FileStamp::of(path);
+            }
+            entries.insert(
+                id.to_owned(),
+                CachedNative {
+                    native: Native::Managed(Arc::new(Profile {
+                        root,
+                        policy,
+                        catalog,
+                        eval_ready,
+                        settings,
+                    })),
+                    extra_paths,
+                },
+            );
+        }
+        NativeCache {
+            generation,
+            env_pinned,
+            config_stamps,
+            entries,
+        }
+    }
+
+    fn native_for(&self, id: &str, cache: Option<&NativeCache>) -> Native {
+        if let Some(entry) = cache.and_then(|cache| cache.entries.get(id)) {
+            return entry.native.clone();
+        }
         let explicit = self
             .entries
             .get(id)
             .is_some_and(|entry| entry["managed_settings"] == true);
-        let profile_only = |reason, block_jobs| Native::ProfileOnly { reason, block_jobs };
-        let Some(path) = self.local_configs.get(id) else {
-            let reason = if id == crate::backend_hf::ID {
-                "Saved on the controller only; the backend worker does not run evaluation"
-            } else {
-                "Saved on the controller only; this worker does not apply managed evaluation settings"
-            };
-            return profile_only(reason, explicit);
+        let reason = if id == crate::backend_hf::ID {
+            "Saved on the controller only; the backend worker does not run evaluation"
+        } else {
+            "Saved on the controller only; this worker does not apply managed evaluation settings"
         };
-        let Ok(config) = operational::read::<WorkerConfig>(path) else {
-            return profile_only(
-                "Saved on the controller only; check that the local worker config is readable and valid",
-                true,
-            );
-        };
-        let configured = config.managed_settings.is_some();
-        if config.pinned_publication.is_some()
-            || config
-                .engine_env
-                .contains_key("BREWERY_EXPECTED_SOURCE_SHA256")
-            || std::env::var_os("BREWERY_EXPECTED_SOURCE_SHA256").is_some()
-        {
-            return profile_only(
-                "Saved on the controller only; source-pinned workers cannot apply managed settings",
-                explicit || configured,
-            );
+        Native::ProfileOnly {
+            reason,
+            block_jobs: explicit,
         }
-        let Some(raw_policy) = config.managed_settings else {
-            return profile_only(
-                "Saved on the controller only; no managed evaluation policy is configured",
-                explicit,
-            );
-        };
-        let Ok(policy) = serde_json::from_value::<Policy>(raw_policy) else {
-            return profile_only(
-                "Saved on the controller only; check the format of the worker's managed policy",
-                true,
-            );
-        };
-        let Some(root) = config.root else {
-            return profile_only(
-                "Saved on the controller only; managed evaluation requires a private worker state root",
-                true,
-            );
-        };
-        // One managed alias per private config root; aliases would evade busy
-        // checking. Separate workers must have disjoint state roots.
-        for (other, path) in &self.local_configs {
-            if other != id
-                && let Ok(other) = operational::read::<WorkerConfig>(path)
-                && let Some(other_root) = other.root
-                && (other_root.starts_with(&root) || root.starts_with(&other_root))
+    }
+
+    fn with_native_cache<R>(&self, f: impl FnOnce(Option<&NativeCache>) -> R) -> R {
+        if self.local_configs.is_empty() {
+            return f(None);
+        }
+        let generation = self.generation();
+        let env_pinned = std::env::var_os("BREWERY_EXPECTED_SOURCE_SHA256").is_some();
+        {
+            let guard = self.native_cache.read().expect("native cache lock");
+            if let Some(cache) = guard.as_ref()
+                && cache.valid(generation, env_pinned)
             {
-                return profile_only(
-                    "Saved on the controller only; managed evaluation requires a separate private state root for each worker",
-                    true,
-                );
+                return f(Some(cache));
             }
         }
-        let Ok(catalog) = policy.load_catalog() else {
-            return profile_only(
-                "Saved on the controller only; check the worker policy's approved ports and suite catalog",
-                true,
-            );
-        };
-        let eval_ready = operational::eval_ready(&policy, &config.engine_env);
-        let Ok(settings) = Settings::load(&root) else {
-            return profile_only(
-                "Saved on the controller only; check the worker's private state root and saved evaluation settings",
-                true,
-            );
-        };
-        Native::Managed(Profile {
-            root,
-            policy,
-            catalog,
-            eval_ready,
-            settings,
-        })
+        let computed = self.compute_native_cache(generation, env_pinned);
+        let mut guard = self.native_cache.write().expect("native cache lock");
+        *guard = Some(computed);
+        f(guard.as_ref())
+    }
+
+    pub fn native(&self, id: &str) -> Native {
+        if !self.local_configs.contains_key(id) {
+            return self.native_for(id, None);
+        }
+        self.with_native_cache(|cache| self.native_for(id, cache))
     }
 
     fn profile_binding(&self, host: &Host) -> String {
@@ -381,7 +656,7 @@ impl Managed {
                 ready,
                 readiness,
                 reason: None,
-                approved_ports: profile.policy.allowed_ports,
+                approved_ports: profile.policy.allowed_ports.clone(),
                 evaluation_allowed: profile.eval_ready,
                 baseline_allowed: profile.policy.baseline_allowed,
                 approved_suites: profile
@@ -392,7 +667,7 @@ impl Managed {
                     .collect(),
                 profile_binding: None,
                 saved_profile: draft,
-                settings: profile.settings,
+                settings: profile.settings.clone(),
             },
             Native::ProfileOnly { reason, .. } => View {
                 id: &host.id,
@@ -444,6 +719,7 @@ impl Managed {
                         "Could not save evaluation settings; check the worker's private state root",
                     )
                 })?;
+                self.invalidate();
             }
             Native::ProfileOnly { .. } => {
                 if request_binding != Some(binding.as_str()) {
@@ -456,59 +732,60 @@ impl Managed {
                 store
                     .save_evaluation_profile(&binding, &replacement)
                     .map_err(PutError::Storage)?;
+                self.invalidate();
             }
         }
         Ok(())
     }
 
     pub fn effective(&self, hosts: &[Host]) -> Vec<Host> {
-        hosts
-            .iter()
-            .cloned()
-            .map(|mut host| {
-                let native = self.native(&host.id);
-                if let Native::ProfileOnly {
-                    block_jobs: false, ..
-                } = native
-                {
-                    return host;
-                };
-                host.benchmark_targets.clear();
-                host.benchmarks.clear();
-                host.baseline_sources.clear();
-                let validation = match &native {
-                    Native::Managed(profile) => profile
-                        .settings
-                        .validate(&profile.policy, &profile.catalog, profile.eval_ready)
-                        .map_err(|error| error.to_string()),
-                    Native::ProfileOnly { reason, .. } => Err((*reason).into()),
-                };
-                if let Native::Managed(profile) = &native
-                    && validation.is_ok()
-                {
-                    let settings = &profile.settings;
-                    host.benchmark_targets = settings
-                        .benchmark_targets
-                        .iter()
-                        .map(|t| choice(&t.id, t.label.clone()))
-                        .collect();
-                    host.benchmarks = settings
-                        .enabled_suites
-                        .iter()
-                        .map(|id| choice(id, None))
-                        .collect();
-                    host.baseline_sources = settings
-                        .baseline_endpoints
-                        .iter()
-                        .map(|b| BaselineSource {
-                            id: b.id.clone(),
-                            label: b.label.clone(),
-                        })
-                        .collect();
-                }
-                for &kind in KINDS {
-                    let reason =
-                        if self.entries.get(&host.id).is_some_and(|entry| {
+        self.with_native_cache(|cache| {
+            hosts
+                .iter()
+                .cloned()
+                .map(|mut host| {
+                    let native = self.native_for(&host.id, cache);
+                    if let Native::ProfileOnly {
+                        block_jobs: false, ..
+                    } = native
+                    {
+                        return host;
+                    };
+                    host.benchmark_targets.clear();
+                    host.benchmarks.clear();
+                    host.baseline_sources.clear();
+                    let validation = match &native {
+                        Native::Managed(profile) => profile
+                            .settings
+                            .validate(&profile.policy, &profile.catalog, profile.eval_ready)
+                            .map_err(|error| error.to_string()),
+                        Native::ProfileOnly { reason, .. } => Err((*reason).into()),
+                    };
+                    if let Native::Managed(profile) = &native
+                        && validation.is_ok()
+                    {
+                        let settings = &profile.settings;
+                        host.benchmark_targets = settings
+                            .benchmark_targets
+                            .iter()
+                            .map(|t| choice(&t.id, t.label.clone()))
+                            .collect();
+                        host.benchmarks = settings
+                            .enabled_suites
+                            .iter()
+                            .map(|id| choice(id, None))
+                            .collect();
+                        host.baseline_sources = settings
+                            .baseline_endpoints
+                            .iter()
+                            .map(|b| BaselineSource {
+                                id: b.id.clone(),
+                                label: b.label.clone(),
+                            })
+                            .collect();
+                    }
+                    for &kind in KINDS {
+                        let reason = if self.entries.get(&host.id).is_some_and(|entry| {
                             entry["capabilities"][kind].as_bool() == Some(false)
                         }) {
                             Some(Reason::host_link(
@@ -526,17 +803,18 @@ impl Managed {
                                 .err()
                                 .map(|error| invalid_settings(&host, error))
                         };
-                    host.capabilities.insert(kind.into(), reason.is_none());
-                    if let Some(reason) = reason {
-                        host.reasons.insert(kind.into(), reason.text.clone());
-                        host.capability_reasons.insert(kind.into(), reason);
-                    } else {
-                        host.reasons.remove(kind);
+                        host.capabilities.insert(kind.into(), reason.is_none());
+                        if let Some(reason) = reason {
+                            host.reasons.insert(kind.into(), reason.text.clone());
+                            host.capability_reasons.insert(kind.into(), reason);
+                        } else {
+                            host.reasons.remove(kind);
+                        }
                     }
-                }
-                host
-            })
-            .collect()
+                    host
+                })
+                .collect()
+        })
     }
 }
 
@@ -615,5 +893,53 @@ fn choice(id: &str, label: Option<String>) -> BenchmarkChoice {
     BenchmarkChoice {
         id: id.into(),
         label,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn native_cache_reuses_profile_and_invalidates_on_disk_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("worker");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let catalog = dir.path().join("catalog.json");
+        std::fs::write(&catalog, r#"{"adapters":{}}"#).unwrap();
+        let config = dir.path().join("worker.json");
+        std::fs::write(
+            &config,
+            json!({
+                "root": root,
+                "managed_settings": {
+                    "catalog": catalog,
+                    "allowed_ports": [9101],
+                    "evaluation_allowed": false
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let managed = Managed::from_config(Some(&json!({
+            "hosts": {
+                "alpha": {
+                    "local": true,
+                    "config": config,
+                    "managed_settings": true
+                }
+            }
+        })));
+        let first = managed.native("alpha");
+        let second = managed.native("alpha");
+        match (&first, &second) {
+            (Native::Managed(a), Native::Managed(b)) => assert!(Arc::ptr_eq(a, b)),
+            _ => panic!("expected cached managed profile"),
+        }
+        // Removing the catalog on disk immediately invalidates the cache.
+        std::fs::remove_file(&catalog).unwrap();
+        assert!(!managed.native("alpha").managed());
     }
 }

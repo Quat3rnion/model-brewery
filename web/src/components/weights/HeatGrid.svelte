@@ -5,6 +5,7 @@
   // extend, Ctrl+arrows move only, Space toggles, Ctrl/Cmd+A selects the tile,
   // Escape clears; + and - nudge by one stored step (PageUp/PageDown by ten),
   // Delete resets the selected cells; Ctrl/Cmd+Z undoes the last change.
+  import { onDestroy } from 'svelte';
   import { theme } from '../../lib/theme.svelte';
   import { cellIndex, divergent, keyOf, short, type Tile } from '../../lib/weightmap';
 
@@ -63,7 +64,14 @@
   });
   const cells = $derived(grid.flat().filter((x): x is C => x !== null));
   const byKey = $derived(new Map(cells.map((x) => [x.key, x])));
-  const scale = $derived(Math.max(tile.absMax, ...cells.map((x) => Math.abs(pending.get(x.key) ?? 0))));
+  const scale = $derived.by(() => {
+    let max = tile.absMax;
+    for (const x of cells) {
+      const v = Math.abs(pending.get(x.key) ?? 0);
+      if (v > max) max = v;
+    }
+    return max;
+  });
   const rowLabel = (r: number) => (oneD ? tile.origin[0] + r * WRAP : tile.origin[tile.origin.length - 2] + r);
   const colLabel = (c: number) => (oneD ? c : tile.origin[tile.origin.length - 1] + c);
   const scheme = $derived(theme.resolved === 'light' ? 'light' : 'dark');
@@ -71,6 +79,8 @@
   const focused = $derived(byKey.get(focusKey ?? '') ?? null);
   let anchor = $state<C | null>(null);
   let dragging = false;
+  let dragFrame = 0;
+  let dragPoint: { x: number; y: number } | null = null;
   let gridEl: HTMLDivElement | undefined = $state();
 
   const cellId = (x: C) => `${uid}-${x.r}-${x.c}`;
@@ -127,15 +137,32 @@
       dragging = true;
     }
   }
-  function moveDrag(e: PointerEvent) {
-    if (!dragging) return;
-    const el = (document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null)?.closest<HTMLElement>('[data-k]');
+  function stopDrag() {
+    dragging = false;
+    dragPoint = null;
+    if (dragFrame) {
+      cancelAnimationFrame(dragFrame);
+      dragFrame = 0;
+    }
+  }
+  function flushDrag() {
+    dragFrame = 0;
+    if (!dragging || !dragPoint) return;
+    const { x: clientX, y: clientY } = dragPoint;
+    dragPoint = null;
+    const el = (document.elementFromPoint(clientX, clientY) as HTMLElement | null)?.closest<HTMLElement>('[data-k]');
     const x = el ? byKey.get(el.dataset.k!) : undefined;
     if (x && x.key !== focusKey) {
       focusKey = x.key;
       extend(x, false);
     }
   }
+  function moveDrag(e: PointerEvent) {
+    if (!dragging) return;
+    dragPoint = { x: e.clientX, y: e.clientY };
+    if (!dragFrame) dragFrame = requestAnimationFrame(flushDrag);
+  }
+  onDestroy(stopDrag);
 
   function key(e: KeyboardEvent) {
     const cur = focused ?? cells[0];
@@ -184,7 +211,7 @@
   }
 </script>
 
-<svelte:window onpointerup={() => (dragging = false)} />
+<svelte:window onpointerup={stopDrag} onpointercancel={stopDrag} />
 
 <div class="wrap">
   <div

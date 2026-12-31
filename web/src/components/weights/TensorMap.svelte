@@ -12,15 +12,62 @@
 
   const uid = $props.id();
   let query = $state('');
+  let debouncedQuery = $state('');
   let roles = $state<Set<Role>>(new Set());
   let active = $state<string | null>(null);
   let list: HTMLDivElement | undefined = $state();
 
-  const shown = $derived(tensors.filter((t) => matches(t, query, roles)));
+  $effect(() => {
+    const next = query;
+    if (!next) {
+      debouncedQuery = '';
+      return;
+    }
+    const timer = setTimeout(() => { debouncedQuery = next; }, 120);
+    return () => clearTimeout(timer);
+  });
+
+  const ROLE_LABEL = new Map(ROLES.map((r) => [r.id, r.label]));
+  const blockedMap = $derived(new Map(tensors.map((t) => [t.name, blockedReason(t)])));
+  const blockedOf = (t: TensorInfo) => blockedMap.get(t.name) ?? null;
+
+  const shown = $derived(tensors.filter((t) => matches(t, debouncedQuery, roles)));
   const groups = $derived(clusters(shown));
   const flat = $derived(groups.flatMap((g) => g.members));
+  const blockedList = $derived(flat.filter((t) => !!blockedOf(t)));
   const present = $derived(new Set(tensors.map((t) => t.role)));
-  const maxLog = $derived(Math.max(1, ...tensors.map((t) => Math.log2(t.elements + 1))));
+  const maxLog = $derived.by(() => {
+    let max = 1;
+    for (const t of tensors) {
+      const v = Math.log2(t.elements + 1);
+      if (v > max) max = v;
+    }
+    return max;
+  });
+
+  // Paginate the dot cloud for large models so thousands of DOM nodes are not mounted at once.
+  const DOT_PAGE_LIMIT = 512;
+  let mapPage = $state(0);
+  const groupPages = $derived.by(() => {
+    if (flat.length <= DOT_PAGE_LIMIT) return [groups];
+    const out: typeof groups[] = [];
+    let current: typeof groups = [];
+    let count = 0;
+    for (const g of groups) {
+      if (current.length && count + g.members.length > DOT_PAGE_LIMIT) {
+        out.push(current);
+        current = [];
+        count = 0;
+      }
+      current.push(g);
+      count += g.members.length;
+    }
+    if (current.length) out.push(current);
+    return out.length ? out : [[]];
+  });
+  const mapAt = $derived(Math.min(mapPage, groupPages.length - 1));
+  const visibleGroups = $derived(groupPages[mapAt] ?? []);
+  const visibleFlat = $derived(visibleGroups.flatMap((g) => g.members));
 
   // Lanternfish role colours; light theme uses darker tones for 3:1 on white.
   const COLORS: Record<'dark' | 'light', Record<Role, string>> = {
@@ -38,9 +85,14 @@
   function layout(members: TensorInfo[]) {
     const pts = members.map((t, i) => {
       const r = SPACING * Math.sqrt(i + 0.5);
-      return { t, x: r * Math.cos(i * GOLDEN), y: r * Math.sin(i * GOLDEN), r: radius(t) };
+      return { t, x: r * Math.cos(i * GOLDEN), y: r * Math.sin(i * GOLDEN), r: radius(t), blocked: blockedOf(t) };
     });
-    const ext = Math.max(18, ...pts.map((p) => Math.hypot(p.x, p.y) + p.r)) + 3;
+    let maxExt = 18;
+    for (const p of pts) {
+      const e = Math.hypot(p.x, p.y) + p.r;
+      if (e > maxExt) maxExt = e;
+    }
+    const ext = maxExt + 3;
     return { pts, size: ext * 2, ext };
   }
 
@@ -48,18 +100,17 @@
   let page = $state(0);
   const pages = $derived(Math.max(1, Math.ceil(flat.length / PAGE)));
   const at = $derived(Math.min(page, pages - 1));
-  $effect(() => { void [query, roles]; page = 0; });
+  $effect(() => { void [debouncedQuery, roles]; page = 0; mapPage = 0; });
 
   const optId = (t: TensorInfo) => `${uid}-t${t.order}`;
-  const activeT = $derived(flat.find((t) => t.name === active) ?? null);
+  const activeT = $derived(visibleFlat.find((t) => t.name === active) ?? null);
 
-  function label(t: TensorInfo) {
-    const why = blockedReason(t);
-    return `${t.name}, ${t.shape.join(' × ')}, ${t.dtype}, ${ROLES.find((r) => r.id === t.role)?.label}${why ? `. ${why}` : ''}`;
+  function label(t: TensorInfo, why = blockedOf(t)) {
+    return `${t.name}, ${t.shape.join(' × ')}, ${t.dtype}, ${ROLE_LABEL.get(t.role) ?? t.role}${why ? `. ${why}` : ''}`;
   }
   function open(t: TensorInfo) {
     active = t.name;
-    if (blockedReason(t)) return;
+    if (blockedOf(t)) return;
     selected = t.name;
     onopen?.(t);
   }
@@ -69,22 +120,22 @@
     document.getElementById(optId(to))?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
   function key(e: KeyboardEvent) {
-    if (!flat.length) return;
-    const i = Math.max(0, flat.findIndex((t) => t.name === (active ?? selected)));
-    const cur = flat[i];
-    const gi = groups.findIndex((g) => g.members.includes(cur));
-    const within = groups[gi]?.members.indexOf(cur) ?? 0;
+    if (!visibleFlat.length) return;
+    const i = Math.max(0, visibleFlat.findIndex((t) => t.name === (active ?? selected)));
+    const cur = visibleFlat[i];
+    const gi = visibleGroups.findIndex((g) => g.members.includes(cur));
+    const within = visibleGroups[gi]?.members.indexOf(cur) ?? 0;
     const jump = (d: number) => {
-      const g = groups[gi + d];
+      const g = visibleGroups[gi + d];
       return g ? g.members[Math.min(within, g.members.length - 1)] : undefined;
     };
     const moves: Record<string, () => TensorInfo | undefined> = {
-      ArrowRight: () => flat[i + 1],
-      ArrowLeft: () => flat[i - 1],
+      ArrowRight: () => visibleFlat[i + 1],
+      ArrowLeft: () => visibleFlat[i - 1],
       ArrowDown: () => jump(1),
       ArrowUp: () => jump(-1),
-      Home: () => flat[0],
-      End: () => flat.at(-1),
+      Home: () => visibleFlat[0],
+      End: () => visibleFlat.at(-1),
     };
     if (e.key in moves) {
       e.preventDefault();
@@ -132,16 +183,17 @@
       onkeydown={key}
       onmousedown={(e) => e.preventDefault()}
       onfocus={() => {
-        if (!active) active = selected ?? flat[0]?.name ?? null;
+        if (!active || !visibleFlat.some((t) => t.name === active)) active = visibleFlat.find((t) => t.name === selected)?.name ?? visibleFlat[0]?.name ?? null;
       }}
     >
-      {#each groups as g (g.layer ?? 'global')}
+      {#each visibleGroups as g (g.layer ?? 'global')}
         {@const l = layout(g.members)}
         <div class="cluster" role="group" aria-label={g.layer === null ? 'Global tensors' : `Layer ${g.layer}`}>
           <span class="cl xs muted" aria-hidden="true">{g.layer === null ? 'Global' : `L${g.layer}`}</span>
           <div class="plot" style:width="{l.size}px" style:height="{l.size}px">
             {#each l.pts as p (p.t.name)}
-              {@const blocked = !!blockedReason(p.t)}
+              {@const blocked = !!p.blocked}
+              {@const dotLabel = label(p.t, p.blocked)}
               <div
                 id={optId(p.t)}
                 role="option"
@@ -152,8 +204,8 @@
                 class:blocked
                 aria-selected={selected === p.t.name}
                 aria-disabled={blocked || undefined}
-                aria-label={label(p.t)}
-                title={label(p.t)}
+                aria-label={dotLabel}
+                title={dotLabel}
                 style:left="{l.ext + p.x - p.r}px"
                 style:top="{l.ext + p.y - p.r}px"
                 style:width="{p.r * 2}px"
@@ -170,15 +222,23 @@
         </div>
       {/each}
     </div>
-    {#if flat.some((t) => blockedReason(t))}
-      <details class="disclosure"><summary>Read-only tensors ({flat.filter((t) => blockedReason(t)).length})</summary>
-        <ul>{#each flat.filter((t) => blockedReason(t)) as t (t.name)}<li class="small break"><span class="mono">{t.name}</span> ({t.dtype}): {blockedReason(t)}</li>{/each}</ul>
+    {#if groupPages.length > 1}
+      <nav class="row" aria-label="Tensor map pages">
+        <button type="button" class="btn small" aria-disabled={mapAt === 0} onclick={() => { if (mapAt > 0) mapPage = mapAt - 1; }}>Previous map page</button>
+        <span class="xs muted num">Map page {mapAt + 1} of {groupPages.length} ({visibleFlat.length.toLocaleString()} of {flat.length.toLocaleString()} tensors shown)</span>
+        <button type="button" class="btn small" aria-disabled={mapAt === groupPages.length - 1} onclick={() => { if (mapAt < groupPages.length - 1) mapPage = mapAt + 1; }}>Next map page</button>
+      </nav>
+    {/if}
+    {#if blockedList.length}
+      <details class="disclosure"><summary>Read-only tensors ({blockedList.length})</summary>
+        <ul>{#each blockedList as t (t.name)}<li class="small break"><span class="mono">{t.name}</span> ({t.dtype}): {blockedOf(t)}</li>{/each}</ul>
       </details>
     {/if}
     <p class="now xs" aria-live="polite">
       {#if activeT}
+        {@const activeWhy = blockedOf(activeT)}
         <span class="mono break">{activeT.name}</span>
-        <span class="muted">· {activeT.shape.join(' × ')} · {activeT.dtype} · {activeT.elements.toLocaleString()} values{#if blockedReason(activeT)} · {blockedReason(activeT)}{/if}</span>
+        <span class="muted">· {activeT.shape.join(' × ')} · {activeT.dtype} · {activeT.elements.toLocaleString()} values{#if activeWhy} · {activeWhy}{/if}</span>
       {:else}
         <span class="muted">Click a dot, or focus the map and use the arrow keys. Enter opens the tensor. The table has the same tensors by name.</span>
       {/if}
@@ -190,13 +250,13 @@
         <thead><tr><th scope="col">Tensor</th><th scope="col">Role</th><th scope="col">Shape</th><th scope="col">Type</th></tr></thead>
         <tbody>
           {#each flat.slice(at * PAGE, (at + 1) * PAGE) as t (t.name)}
-            {@const why = blockedReason(t)}
+            {@const why = blockedOf(t)}
             <tr class:cur={selected === t.name}>
               <td class="name">
                 {#if why}<span class="mono xs break">{t.name}</span><span class="xs muted">{why}</span>
                 {:else}<button type="button" class="open mono xs" aria-current={selected === t.name ? 'true' : undefined} onclick={() => open(t)}>{t.name}</button>{/if}
               </td>
-              <td class="xs" data-label="Role">{t.layer === null ? '' : `L${t.layer} · `}{ROLES.find((r) => r.id === t.role)?.label}</td>
+              <td class="xs" data-label="Role">{t.layer === null ? '' : `L${t.layer} · `}{ROLE_LABEL.get(t.role) ?? t.role}</td>
               <td class="mono xs num" data-label="Shape">{t.shape.join(' × ')}</td>
               <td class="mono xs" data-label="Type">{t.dtype}</td>
             </tr>

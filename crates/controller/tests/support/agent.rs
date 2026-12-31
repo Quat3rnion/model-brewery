@@ -1024,3 +1024,292 @@ fn loop_start(t: &Test, model: &Value, key: &str) -> (u16, Value) {
         sleep(Duration::from_millis(20));
     }
 }
+
+#[test]
+fn hosted_agent_handles_thinking_openai_compat_reasoning_and_transient_retries() {
+    let mut t = Test::new();
+    let source = fixture(&t, &[1., 2., 3., 4., 5., 6.]);
+    t.launch();
+    let parent = model(&t, &source);
+    let (base, rx) = mock();
+
+    // 1. Anthropic extended thinking + redacted_thinking + transient 429/503 retries + cache_control.
+    assert_eq!(put(&t, SETTINGS, provider("anthropic", &base)).0, 200);
+    assert_eq!(put(&t, KEY, json!({"key":TOKEN})).0, 200);
+    let (status, session) = start(&t, &parent, "anthropic-thinking", "Inspect with thinking.");
+    assert_eq!(status, 201, "{session}");
+    let path = format!("{SESSIONS}/{}", session["id"].as_str().unwrap());
+
+    // First attempt -> 429 with Retry-After: 0, second -> 503, third -> 200 with thinking blocks.
+    next(&rx).reply(
+        "429 Too Many Requests",
+        "Retry-After: 0\r\n",
+        json!({"error":{"message":"rate limited"}}),
+    );
+    next(&rx).reply(
+        "503 Service Unavailable",
+        "",
+        json!({"error":{"message":"overloaded"}}),
+    );
+    let req = next(&rx);
+    assert_eq!(
+        req.body["tools"].as_array().unwrap().last().unwrap()["cache_control"],
+        json!({"type": "ephemeral"})
+    );
+    req.reply(
+        "200 OK",
+        "",
+        json!({
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 100, "output_tokens": 20},
+            "content": [
+                {"type": "thinking", "thinking": "Inspect state first.", "signature": "sig_123"},
+                {"type": "redacted_thinking", "data": "opaque_redacted"},
+                {"type": "unknown_meta", "x": 1},
+                {"type": "tool_use", "id": "toolu_0", "name": "list_models", "input": {}}
+            ]
+        }),
+    );
+    let followup = next(&rx);
+    let assistant_blocks = followup.body["messages"][1]["content"].as_array().unwrap();
+    assert_eq!(assistant_blocks[0]["type"], "thinking");
+    assert_eq!(assistant_blocks[0]["signature"], "sig_123");
+    assert_eq!(assistant_blocks[1]["type"], "redacted_thinking");
+    assert_eq!(assistant_blocks[1]["data"], "opaque_redacted");
+    assert_eq!(
+        followup.body["messages"][2]["content"][0]["cache_control"],
+        json!({"type": "ephemeral"})
+    );
+    followup.reply("200 OK", "", finish("anthropic", "Thought and finished."));
+    let done = terminal(&t, &path);
+    assert_eq!(done["status"], "completed", "{done}");
+
+    // 2. OpenAI-compatible proxy with reasoning model prefix (`openai/o3-mini`), missing usage,
+    //    and `finish_reason: "stop"` alongside `tool_calls`.
+    let mut reasoning = provider("openai", &base);
+    reasoning["model"] = json!("openai/o3-mini");
+    assert_eq!(put(&t, SETTINGS, reasoning).0, 200);
+    let proj_key = ["sk-proj-", "fixture-body-do-not-copy"].concat();
+    assert_eq!(put(&t, KEY, json!({"key": proj_key})).0, 200);
+    let (status, session) = loop_start(&t, &parent, "openai-compat");
+    assert_eq!(status, 201, "{session}");
+    let path = format!("{SESSIONS}/{}", session["id"].as_str().unwrap());
+    let req = next(&rx);
+    assert_eq!(req.body["max_completion_tokens"], 1024);
+    assert!(req.body.get("max_tokens").is_none());
+    req.reply(
+        "200 OK",
+        "",
+        json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "type": "function",
+                        "id": "call_0",
+                        "function": {"name": "list_models", "arguments": "{}"}
+                    }]
+                }
+            }]
+        }),
+    );
+    let followup = next(&rx);
+    let res = last_result("openai", &followup.body, 0);
+    assert!(res["models"].is_array(), "{res}");
+    followup.reply(
+        "200 OK",
+        "",
+        json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "Done without usage.", "tool_calls": []}
+            }]
+        }),
+    );
+    let done = terminal(&t, &path);
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(done["tokens"], 0);
+
+    // 3. Error text filter allows generic `sk-proj-` prefix while suppressing secret body.
+    let (status, session) = loop_start(&t, &parent, "prefix-error");
+    assert_eq!(status, 201, "{session}");
+    let path = format!("{SESSIONS}/{}", session["id"].as_str().unwrap());
+    next(&rx).reply(
+        "400 Bad Request",
+        "",
+        json!({"error":{"message":"Project keys must start with sk-proj- prefix"}}),
+    );
+    let failed = terminal(&t, &path);
+    assert_eq!(failed["status"], "failed", "{failed}");
+    assert!(
+        failed["message"]
+            .as_str()
+            .unwrap()
+            .contains("start with sk-proj-"),
+        "{failed}"
+    );
+
+    let (status, session) = loop_start(&t, &parent, "body-leak-error");
+    assert_eq!(status, 201, "{session}");
+    let path = format!("{SESSIONS}/{}", session["id"].as_str().unwrap());
+    next(&rx).reply(
+        "400 Bad Request",
+        "",
+        json!({"error":{"message":"Bad key fixture-body-do-not-copy"}}),
+    );
+    let failed = terminal(&t, &path);
+    assert_eq!(failed["status"], "failed", "{failed}");
+    assert!(
+        !failed["message"].as_str().unwrap().contains("fixture-body"),
+        "{failed}"
+    );
+}
+
+#[test]
+fn hosted_agent_exempts_overhead_runs_reads_concurrently_and_cancels_wait_cleanly() {
+    let mut t = Test::new();
+    let source = fixture(&t, &[1., 2., 3., 4., 5., 6.]);
+    let hash = sha(&fs::read(&source).unwrap());
+    t.launch();
+    let parent = model(&t, &source);
+    assert_eq!(
+        t.admin(Some(
+            json!({"action":"set_weight_editor","worker":"existing","revision":0,"enabled":true})
+        ))
+        .0,
+        200
+    );
+    let (base, rx) = mock();
+    let mut config = provider("openai", &base);
+    config["max_steps"] = json!(3);
+    assert_eq!(put(&t, SETTINGS, config).0, 200);
+    assert_eq!(put(&t, KEY, json!({"key":TOKEN})).0, 200);
+
+    // 1. Two `load_tools` turns do not burn the 3-step budget; two read-only
+    //    calls in one turn execute concurrently with deterministic ordering.
+    let (status, session) = start(&t, &parent, "overhead-and-concurrent", "Load and inspect.");
+    assert_eq!(status, 201, "{session}");
+    let path = format!("{SESSIONS}/{}", session["id"].as_str().unwrap());
+
+    next(&rx).reply(
+        "200 OK",
+        "",
+        use_tool(
+            "openai",
+            0,
+            "load_tools",
+            json!({"names":["create_scratch"]}),
+        ),
+    );
+    next(&rx).reply(
+        "200 OK",
+        "",
+        use_tool("openai", 1, "load_tools", json!({"names":["list_scratch"]})),
+    );
+    next(&rx).reply(
+        "200 OK",
+        "",
+        use_tool(
+            "openai",
+            2,
+            "create_scratch",
+            json!({"parent_id":parent["id"],"parent_sha256":hash,"idempotency_key":"conc-scratch"}),
+        ),
+    );
+    // Two concurrent read-only calls emitted in one turn.
+    next(&rx).reply(
+        "200 OK",
+        "",
+        json!({
+            "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120},
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {"type": "function", "id": "call_r1", "function": {"name": "list_models", "arguments": "{}"}},
+                        {"type": "function", "id": "call_r2", "function": {"name": "get_state", "arguments": "{\"capabilities_only\":true}"}}
+                    ]
+                }
+            }]
+        }),
+    );
+    let followup = next(&rx);
+    let messages = followup.body["messages"].as_array().unwrap();
+    let len = messages.len();
+    assert_eq!(messages[len - 2]["tool_call_id"], "call_r1");
+    assert_eq!(messages[len - 1]["tool_call_id"], "call_r2");
+    let r1: Value = serde_json::from_str(messages[len - 2]["content"].as_str().unwrap()).unwrap();
+    let r2: Value = serde_json::from_str(messages[len - 1]["content"].as_str().unwrap()).unwrap();
+    assert!(r1["models"].is_array(), "{r1}");
+    assert!(r2["capabilities"].is_object(), "{r2}");
+    followup.reply("200 OK", "", finish("openai", "Completed within budget."));
+
+    let done = terminal(&t, &path);
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(done["steps"], 5);
+    assert_eq!(done["scratch_ids"].as_array().unwrap().len(), 1);
+
+    // 2. Cancelling while `get_job(wait_ms: 15000)` is waiting aborts the
+    //    read-only wait and releases the active session slot promptly.
+    let (status, gguf) = t.request(
+        "/api/models",
+        "",
+        Some(json!({"host":"existing","kind":"gguf","path":"/models/slow.gguf"})),
+    );
+    assert_eq!(status, 201, "{gguf}");
+    let (status, queued_job) = t.request(
+        "/api/jobs",
+        "Idempotency-Key: slow-wait-job\r\n",
+        Some(json!({"kind":"inspect","input_ids":[gguf["id"]]})),
+    );
+    assert_eq!(status, 201, "{queued_job}");
+    let (status, session) = loop_start(&t, &parent, "cancel-wait");
+    assert_eq!(status, 201, "{session}");
+    let path = format!("{SESSIONS}/{}", session["id"].as_str().unwrap());
+    next(&rx).reply(
+        "200 OK",
+        "",
+        use_tool(
+            "openai",
+            0,
+            "get_job",
+            json!({"id": queued_job["id"], "wait_ms": 15000}),
+        ),
+    );
+    // Wait until the `get_job` tool call is recorded and in flight.
+    let until = Instant::now() + Duration::from_secs(4);
+    loop {
+        let (_, row) = t.request(&path, "", None);
+        if row["entries"]
+            .as_array()
+            .is_some_and(|entries| !entries.is_empty())
+        {
+            break;
+        }
+        assert!(Instant::now() < until, "{row}");
+        sleep(Duration::from_millis(10));
+    }
+    let cancel_started = Instant::now();
+    let (status, cancelled) = t.request(&format!("{path}/cancel"), "", Some(json!({})));
+    assert_eq!(status, 200, "{cancelled}");
+    assert_eq!(cancelled["status"], "cancelled");
+    // A new session must be admitted well before the 15s wait_ms would elapse.
+    let (status, next_session) = loop_start(&t, &parent, "after-cancel-wait");
+    assert_eq!(status, 201, "{next_session}");
+    assert!(
+        cancel_started.elapsed() < Duration::from_secs(3),
+        "active slot took too long to release: {:?}",
+        cancel_started.elapsed()
+    );
+    let held = next(&rx);
+    let _ = t.request(
+        &format!("{SESSIONS}/{}/cancel", next_session["id"].as_str().unwrap()),
+        "",
+        Some(json!({})),
+    );
+    drop(held);
+}

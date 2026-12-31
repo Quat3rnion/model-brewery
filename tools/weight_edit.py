@@ -9,6 +9,7 @@ Apply consumes an explicit proposal and publishes a new file or directory
 without clobber.
 """
 import argparse
+from contextlib import contextmanager
 import hashlib
 from itertools import islice
 import json
@@ -103,14 +104,44 @@ class Source:
         self.source_sha256 = source_sha256
         self.packed_enabled = os.environ.get("BREWERY_WEIGHT_PACKED", "1") == "1"
         self.tensors = MappingProxyType({t.name: t for t in tensors})
-        for tensor in tensors if validate_values else ():
-            if tensor.ggml_type not in DTYPES and self.dtype(tensor.name) not in PACKED:
-                continue
-            if self.dtype(tensor.name) in PACKED and not self.packed_enabled:
-                continue
-            # Bound temporary arrays by validating a tensor at a time.
+        self._validate_values = validate_values
+        self._validated = set()
+
+    def _validate_tensor(self, tensor):
+        if not self._validate_values or tensor.name in self._validated:
+            return
+        dtype = self.dtype(tensor.name)
+        if tensor.ggml_type not in DTYPES and dtype not in PACKED:
+            return
+        if dtype in PACKED and not self.packed_enabled:
+            return
+        buf = self._data[tensor.offset:tensor.offset + tensor.size]
+        if dtype == "Q8G64":
+            cols = tensor.shape[-1]
+            stride = cols + cols // 16
+            raw = np.frombuffer(buf, dtype=np.uint8).reshape(-1, stride)
+            meta = raw[:, cols:].copy().view("<f2").reshape(-1, cols // 64, 2)
+            require(bool(np.isfinite(meta).all() and (meta[:, :, 0] >= 0).all()),
+                    "Q8G64 needs finite nonnegative scales and finite bias")
+        elif dtype in PACKED:
+            width = weight_ggml_codes.block_size(dtype)
+            scales = np.frombuffer(buf, dtype=np.uint8).reshape(-1, width)[:, :2].copy().view("<f2")
+            require(bool(np.isfinite(scales).all()),
+                    f"source contains non-finite values in {tensor.name}")
+        elif dtype == "F32":
+            require(bool(np.isfinite(np.frombuffer(buf, dtype="<f4")).all()),
+                    f"source contains non-finite values in {tensor.name}")
+        elif dtype == "F16":
+            require(bool(np.isfinite(np.frombuffer(buf, dtype="<f2")).all()),
+                    f"source contains non-finite values in {tensor.name}")
+        elif dtype == "BF16":
+            words = np.frombuffer(buf, dtype="<u2")
+            require(bool(((words & 0x7F80) != 0x7F80).all()),
+                    f"source contains non-finite values in {tensor.name}")
+        else:
             require(bool(np.isfinite(self._values(tensor)).all()),
                     f"source contains non-finite values in {tensor.name}")
+        self._validated.add(tensor.name)
 
     def tensor(self, name):
         require(isinstance(name, str) and name in self.tensors, "unknown tensor")
@@ -188,6 +219,7 @@ class Source:
         """Return a read-only F32 matrix for the offline proposal generator."""
         tensor = self.tensor(name)
         self._check_editable(tensor)
+        self._validate_tensor(tensor)
         require(len(tensor.shape) == 2, "expected rank-2 tensor")
         matrix = self._values(tensor)
         matrix.setflags(write=False)
@@ -196,6 +228,7 @@ class Source:
     def _position(self, name, index):
         tensor = self.tensor(name)
         self._check_editable(tensor)
+        self._validate_tensor(tensor)
         require(type(index) is list and len(index) == len(tensor.shape),
                 "index rank does not match tensor shape")
         flat = 0
@@ -210,14 +243,19 @@ class Source:
         dtype = self.dtype(name)
         if dtype == "Q8G64":
             state = weight_q8g64.read_cell(*self._packed_cell(tensor, flat))
+            require(math.isfinite(state.value), f"source contains non-finite values in {name}")
             return dtype, tensor.offset + state.offset, state.value
         if dtype in PACKED:
             offset, *args = self._packed_cell(tensor, flat)
-            return dtype, offset, weight_ggml_codes.read_cell(*args).value
+            value = weight_ggml_codes.read_cell(*args).value
+            require(math.isfinite(value), f"source contains non-finite values in {name}")
+            return dtype, offset, value
         kind, width = DTYPES[tensor.ggml_type]
         offset = tensor.offset + flat * width
         old = self._data[offset:offset + width]
-        return kind.name, offset, decode_value(kind.name, old)
+        value = decode_value(kind.name, old)
+        require(math.isfinite(value), f"source contains non-finite values in {name}")
+        return kind.name, offset, value
 
     def edit(self, name, index, op, value, patches):
         dtype, offset, before = self.scalar(name, index)
@@ -254,8 +292,30 @@ class Source:
                 "total": len(self.tensors), "next_offset": end if end < len(self.tensors) else None,
                 "tensors": tensors, **self.format_fields()}
 
+    @contextmanager
+    def _tile_reader(self, tensor):
+        yield None
+
+    def _tile_row(self, tensor, reader, origin, row_offset, cols, packed):
+        rank = len(tensor.shape)
+        row, step_row = [], []
+        for c in range(cols):
+            index = origin.copy()
+            index[-1] += c
+            if rank > 1:
+                index[-2] += row_offset
+            value = self.scalar(tensor.name, index)[2]
+            require(math.isfinite(value), "tile contains non-finite stored values")
+            row.append(value)
+            if packed:
+                levels = self.candidates(tensor.name, index)
+                step_row.append({"lower": max((v for v in levels if v < value), default=None),
+                                 "upper": min((v for v in levels if v > value), default=None)})
+        return row, step_row
+
     def tile(self, name, origin, shape):
         tensor = self.tensor(name)
+        self._check_editable(tensor)
         rank = len(tensor.shape)
         require(isinstance(origin, list) and isinstance(shape, list)
                 and len(origin) == len(shape) == rank
@@ -266,22 +326,11 @@ class Source:
         rows, cols = (1, shape[0]) if rank == 1 else shape[-2:]
         values, steps = [], []
         packed = self.dtype(name) in PACKED
-        for r in range(rows):
-            row, step_row = [], []
-            for c in range(cols):
-                index = origin.copy()
-                index[-1] += c
-                if rank > 1:
-                    index[-2] += r
-                value = self.scalar(name, index)[2]
-                require(math.isfinite(value), "tile contains non-finite stored values")
-                row.append(value)
-                if packed:
-                    levels = self.candidates(name, index)
-                    step_row.append({"lower": max((v for v in levels if v < value), default=None),
-                                     "upper": min((v for v in levels if v > value), default=None)})
-            values.append(row)
-            steps.append(step_row)
+        with self._tile_reader(tensor) as reader:
+            for r in range(rows):
+                row, step_row = self._tile_row(tensor, reader, origin, r, cols, packed)
+                values.append(row)
+                steps.append(step_row)
         return {"mode": "tile", "source_sha256": self.source_sha256, "tensor": name,
                 "dtype": self.dtype(name), "shape": tensor.shape, "origin": origin,
                 "tile_shape": shape, "values": values,
@@ -318,6 +367,29 @@ class SafeTensors(Source):
         self.source_sha256 = source_sha256
         self.source_format = "hf" if self.files.directory else "safetensors"
         self.tensors = MappingProxyType(self.files.tensors)
+        self._validate_values = False
+        self._validated = set()
+
+    @contextmanager
+    def _tile_reader(self, tensor):
+        # Keep one O_NOFOLLOW-verified file descriptor open for the entire tile.
+        with self.files.open_member(tensor.member) as fd:
+            yield fd
+
+    def _tile_row(self, tensor, reader, origin, row_offset, cols, packed):
+        index = origin.copy()
+        if len(tensor.shape) > 1:
+            index[-2] += row_offset
+        _, flat_start = self._position(tensor.name, index)
+        width = weight_safetensors.WIDTHS[tensor.dtype]
+        raw = self.files._read_member(reader, tensor.member,
+                                      tensor.start + flat_start * width, cols * width)
+        row = []
+        for i in range(0, len(raw), width):
+            value = decode_value(tensor.dtype, raw[i:i + width])
+            require(math.isfinite(value), "tile contains non-finite stored values")
+            row.append(value)
+        return row, []
 
     def dtype(self, name):
         return self.tensor(name).dtype

@@ -21,14 +21,21 @@ pub fn valid_key(key: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
+pub(crate) const RETAIN: i64 = 10_000;
+
 pub fn install(conn: &Connection) -> rusqlite::Result<()> {
     // No foreign key to resources: deletion must not release a committed key.
-    conn.execute_batch(
+    // Bound growth to the most recent `RETAIN` entries via implicit rowid.
+    conn.execute_batch(&format!(
         "CREATE TABLE IF NOT EXISTS idempotent_submissions(
            scope TEXT NOT NULL, key TEXT NOT NULL, fingerprint BLOB NOT NULL,
            resource_id TEXT NOT NULL, PRIMARY KEY(scope, key)
-         );",
-    )
+         );
+         CREATE TRIGGER IF NOT EXISTS idempotent_submissions_retain
+         AFTER INSERT ON idempotent_submissions BEGIN
+             DELETE FROM idempotent_submissions WHERE rowid <= NEW.rowid - {RETAIN};
+         END;"
+    ))
 }
 
 impl<'a> Submission<'a> {
@@ -79,4 +86,39 @@ pub fn record(
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retention_bounds_idempotent_submissions_to_latest_entries() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        let extra = 5_i64;
+        let total = RETAIN + extra;
+        let tx = conn.transaction().unwrap();
+        for index in 0..total {
+            let key = format!("key-{index}");
+            let submission = Submission::new("jobs", &key, &index).unwrap();
+            record(&tx, Some(&submission), &format!("res-{index}")).unwrap();
+        }
+        tx.commit().unwrap();
+        let count: i64 = conn
+            .query_row("SELECT count(*) FROM idempotent_submissions", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, RETAIN);
+        let evicted = Submission::new("jobs", "key-0", &0_i64).unwrap();
+        assert!(matches!(evicted.lookup(&conn).unwrap(), Replay::New));
+        let newest_index = total - 1;
+        let newest_key = format!("key-{newest_index}");
+        let kept = Submission::new("jobs", &newest_key, &newest_index).unwrap();
+        assert!(matches!(
+            kept.lookup(&conn).unwrap(),
+            Replay::Matched(id) if id == format!("res-{newest_index}")
+        ));
+    }
 }

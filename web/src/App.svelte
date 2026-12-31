@@ -1,33 +1,68 @@
 <script lang="ts">
   import { release } from './lib/release.svelte';
   import { live } from './lib/live.svelte';
-  import { onMount } from 'svelte';
+  import { onMount, tick, type Component } from 'svelte';
+  import { errorText } from './lib/api';
   import { brewery } from './lib/store.svelte';
-  import { hashParam, route, VIEWS } from './lib/route.svelte';
+  import { hashParam, route, VIEWS, type View } from './lib/route.svelte';
   import { isActive, kindTitle, shortHash } from './lib/format';
   import { Outcomes, outcomeText } from './lib/outcomes';
   import { theme, type ThemePref } from './lib/theme.svelte';
   import ActiveJob from './components/ActiveJob.svelte';
-  import Library from './views/Library.svelte';
-  import Queue from './views/Queue.svelte';
-  import JobView from './views/JobView.svelte';
-  import Transfers from './views/Transfers.svelte';
-  import Compare from './views/Compare.svelte';
-  import Convert from './views/Convert.svelte';
-  import Flows from './views/Flows.svelte';
-  import Evaluate from './views/Evaluate.svelte';
-  import Benchmarks from './views/Benchmarks.svelte';
-  import Calibration from './views/Calibration.svelte';
-  import Labels from './views/Labels.svelte';
-  import Settings from './views/Settings.svelte';
-  import Profiles from './views/Profiles.svelte';
-  import Weights from './views/Weights.svelte';
-  import Trace from './views/Trace.svelte';
-  import Edits from './views/Edits.svelte';
-  import Crosscoder from './views/Crosscoder.svelte';
-  import Abliteration from './views/Abliteration.svelte';
-  import Agent from './views/Agent.svelte';
-  import Findings from './views/Findings.svelte';
+  type LoadableView = Exclude<View, 'not-found'>;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  type ViewComponent = Component<any>;
+  const VIEW_LOADERS: Record<LoadableView, () => Promise<{ default: ViewComponent }>> = {
+    library: () => import('./views/Library.svelte'),
+    queue: () => import('./views/Queue.svelte'),
+    job: () => import('./views/JobView.svelte'),
+    transfers: () => import('./views/Transfers.svelte'),
+    compare: () => import('./views/Compare.svelte'),
+    convert: () => import('./views/Convert.svelte'),
+    flows: () => import('./views/Flows.svelte'),
+    evaluate: () => import('./views/Evaluate.svelte'),
+    benchmarks: () => import('./views/Benchmarks.svelte'),
+    calibration: () => import('./views/Calibration.svelte'),
+    labels: () => import('./views/Labels.svelte'),
+    settings: () => import('./views/Settings.svelte'),
+    profiles: () => import('./views/Profiles.svelte'),
+    weights: () => import('./views/Weights.svelte'),
+    trace: () => import('./views/Trace.svelte'),
+    edits: () => import('./views/Edits.svelte'),
+    crosscoder: () => import('./views/Crosscoder.svelte'),
+    abliteration: () => import('./views/Abliteration.svelte'),
+    agent: () => import('./views/Agent.svelte'),
+    findings: () => import('./views/Findings.svelte'),
+  };
+
+  let loadedViews = $state.raw<Partial<Record<LoadableView, ViewComponent>>>({});
+  let viewError = $state<{ view: LoadableView; message: string } | null>(null);
+  const loadingViews = new Map<LoadableView, Promise<void>>();
+
+  function loadView(view: LoadableView) {
+    if (loadedViews[view] || loadingViews.has(view)) return;
+    if (viewError?.view === view) viewError = null;
+    const pending = VIEW_LOADERS[view]().then(
+      (mod) => {
+        loadedViews = { ...loadedViews, [view]: mod.default };
+        if (viewError?.view === view) viewError = null;
+      },
+      (err) => {
+        viewError = { view, message: errorText(err) };
+      },
+    ).finally(() => {
+      loadingViews.delete(view);
+    });
+    loadingViews.set(view, pending);
+  }
+
+  $effect(() => {
+    if (route.view !== 'not-found') loadView(route.view);
+  });
+
+  const activeView = $derived(route.view !== 'not-found' ? loadedViews[route.view] ?? null : null);
+  const activeViewError = $derived(route.view !== 'not-found' && viewError?.view === route.view ? viewError.message : null);
+  const viewReady = $derived(!!brewery.state && (route.view === 'not-found' || !!activeView || !!activeViewError));
 
   onMount(() => {
     brewery.start();
@@ -54,23 +89,31 @@
   const ownsFocus = () => (route.view === 'library' && !!hashParam(route.hash, 'entry'))
     || (route.view === 'settings' && ['#/settings/infrastructure', '#/settings/evaluation'].includes(route.hash.split('?')[0]));
   let seen = { entry: route.entry, place: `${route.view} ${route.jobId}` };
+  let pendingFocus: { entry: string; moved: boolean; left: ReturnType<typeof route.left> } | null = null;
   $effect(() => {
     // Move focus to the new view for keyboard and screen reader users. Back
     // and Forward return to the scroll position and the link that was followed.
     const next = { entry: route.entry, place: `${route.view} ${route.jobId}` };
-    if (next.entry === seen.entry) return;
-    const moved = next.place !== seen.place;
-    seen = next;
-    const left = route.left(next.entry);
-    if (moved && ownsFocus()) return;
-    queueMicrotask(() => {
+    if (next.entry !== seen.entry) {
+      const moved = next.place !== seen.place;
+      seen = next;
+      pendingFocus = moved && ownsFocus()
+        ? null
+        : { entry: next.entry, moved, left: route.left(next.entry) };
+    }
+    if (!pendingFocus || !viewReady) return;
+    const target = pendingFocus;
+    pendingFocus = null;
+    const visit = route.capture();
+    void tick().then(() => {
+      if (!visit.current()) return;
       const heading = main?.querySelector<HTMLElement>('h1');
-      const link = moved && left?.link
-        ? main?.querySelector<HTMLElement>(`a[href="${CSS.escape(left.link)}"]`) : null;
-      if (moved) (link || heading)?.focus({ preventScroll: true });
-      if (moved || left) window.scrollTo(0, left?.y ?? 0);
+      const link = target.moved && target.left?.link
+        ? main?.querySelector<HTMLElement>(`a[href="${CSS.escape(target.left.link)}"]`) : null;
+      if (target.moved) (link || heading)?.focus({ preventScroll: true });
+      if (target.moved || target.left) window.scrollTo(0, target.left?.y ?? 0);
       // The rows above can have changed. Keep the followed link in its place.
-      if (link && left) window.scrollBy(0, link.getBoundingClientRect().top - left.top);
+      if (link && target.left) window.scrollBy(0, link.getBoundingClientRect().top - target.left.top);
     });
   });
 
@@ -182,33 +225,37 @@
         <h1 tabindex="-1">Loading workbench…</h1>
       {/if}
     </div>
+  {:else if route.view === 'not-found' || (route.view === 'job' && !route.jobId)}
+    <div class="stack">
+      <h1 tabindex="-1">Not found</h1>
+      <p>This page does not exist. <a href="#/library">Open Library</a>.</p>
+    </div>
+  {:else if activeViewError}
+    <div class="stack">
+      <h1 tabindex="-1">Could not load view</h1>
+      <p class="note bad" role="alert">{activeViewError}</p>
+      <div><button type="button" class="btn small" onclick={() => { if (route.view !== 'not-found') loadView(route.view); }}>Retry</button></div>
+    </div>
+  {:else if activeView}
+    {@const ActiveView = activeView}
+    <svelte:boundary>
+      {#if route.view === 'job' && route.jobId}
+        <ActiveView id={route.jobId} />
+      {:else}
+        <ActiveView />
+      {/if}
+      {#snippet failed(err, reset)}
+        <div class="stack">
+          <h1 tabindex="-1">View error</h1>
+          <p class="note bad" role="alert">{errorText(err)}</p>
+          <div><button type="button" class="btn small" onclick={reset}>Retry</button></div>
+        </div>
+      {/snippet}
+    </svelte:boundary>
   {:else}
-    {#if route.view === 'library'}<Library />
-    {:else if route.view === 'queue'}<Queue />
-    {:else if route.view === 'job' && route.jobId}<JobView id={route.jobId} />
-    {:else if route.view === 'transfers'}<Transfers />
-    {:else if route.view === 'compare'}<Compare />
-    {:else if route.view === 'convert'}<Convert />
-    {:else if route.view === 'flows'}<Flows />
-    {:else if route.view === 'evaluate'}<Evaluate />
-    {:else if route.view === 'benchmarks'}<Benchmarks />
-    {:else if route.view === 'calibration'}<Calibration />
-    {:else if route.view === 'labels'}<Labels />
-    {:else if route.view === 'settings'}<Settings />
-    {:else if route.view === 'profiles'}<Profiles />
-    {:else if route.view === 'weights'}<Weights />
-    {:else if route.view === 'trace'}<Trace />
-    {:else if route.view === 'edits'}<Edits />
-    {:else if route.view === 'crosscoder'}<Crosscoder />
-    {:else if route.view === 'abliteration'}<Abliteration />
-    {:else if route.view === 'agent'}<Agent />
-    {:else if route.view === 'findings'}<Findings />
-    {:else}
-      <div class="stack">
-        <h1 tabindex="-1">Not found</h1>
-        <p>This page does not exist. <a href="#/library">Open Library</a>.</p>
-      </div>
-    {/if}
+    <div class="boot">
+      <p class="muted small" role="status">Loading view…</p>
+    </div>
   {/if}
 </main>
 

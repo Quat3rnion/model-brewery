@@ -20,7 +20,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
     root: PathBuf,
@@ -65,7 +65,7 @@ struct Config {
     engine_log_cap_bytes: u64,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GpuAdmission {
     /// As `exl3_gpu_queue`.
@@ -76,7 +76,7 @@ struct GpuAdmission {
     wrapper: Option<PathBuf>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct QsaTraining {
     python: PathBuf,
@@ -110,7 +110,7 @@ impl QsaTraining {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ScratchAccess {
     job_id: String,
@@ -211,7 +211,7 @@ impl ScratchAccess {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Hy4Plan {
     host: String,
@@ -220,7 +220,7 @@ struct Hy4Plan {
     encode: Option<Hy4Encode>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Hy4Encode {
     control: PathBuf,
@@ -758,7 +758,14 @@ fn gguf_eligibility(job: Job) -> Result<Value> {
             stdout: 2048,
         },
     )?;
-    ensure!(output.status.success(), "GGUF eligibility check failed");
+    if !output.status.success() {
+        let tail = String::from_utf8_lossy(&output.stderr);
+        let tail = tail.trim();
+        if !tail.is_empty() {
+            eprintln!("GGUF eligibility check failed ({}): {tail}", output.status);
+        }
+        bail!("GGUF eligibility check failed");
+    }
     decode_limited(output.stdout.as_slice(), 2048)
 }
 
@@ -811,17 +818,41 @@ impl Record {
 }
 
 const SUPERVISOR_LOCK: &str = "supervisor.lock";
+const TERMINAL_MARKER: &str = ".terminal";
 const DIGEST_LOCKS: &str = "digest-locks";
 const WAITING_FOR_SLOT: &str = "waiting for a conversion slot";
 
+/// Lightweight header for scanning `jobs/` without allocating `Job`, `Input`
+/// lists, or `Value` results for finished historical records.
+#[derive(Deserialize)]
+struct RecordHead {
+    reply: ReplyHead,
+}
+
+#[derive(Deserialize)]
+struct ReplyHead {
+    state: String,
+}
+
+impl RecordHead {
+    fn live(&self) -> bool {
+        matches!(self.reply.state.as_str(), "queued" | "running")
+    }
+}
+
+fn looks_like_filesystem_path(word: &str) -> bool {
+    let trimmed = word.trim_start_matches(['(', '"', '\'', '`', '[']);
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return false;
+    }
+    trimmed.starts_with('/') && !trimmed.starts_with("//")
+}
+
 // Only static messages may enter the externally visible error of a job. An
-// error whose text names a path gets a general message.
+// error whose text names a filesystem path gets a general message.
 fn public_error(error: &anyhow::Error) -> String {
     let text = error.to_string();
-    if text.split_whitespace().any(|word| {
-        word.trim_start_matches(['(', '"', '\'', '`'])
-            .starts_with('/')
-    }) {
+    if text.split_whitespace().any(looks_like_filesystem_path) {
         "Worker could not admit this job; check source access and worker configuration".into()
     } else {
         text
@@ -854,10 +885,19 @@ impl Worker {
 
     /// The same worker with the settings of one job.
     fn configured(&self, settings: &worker_settings::Settings, job: Option<&Job>) -> Result<Self> {
+        self.configured_with(settings, configure::BuildMode::Job, job)
+    }
+
+    fn configured_with(
+        &self,
+        settings: &worker_settings::Settings,
+        mode: configure::BuildMode,
+        job: Option<&Job>,
+    ) -> Result<Self> {
         let source = job
             .and_then(|job| job.inputs.first())
             .map(|input| input.path.as_path());
-        let (cfg, cfg_path, applied) = configure::build(settings, false, source)?;
+        let (cfg, cfg_path, applied) = configure::build(settings, mode, source)?;
         Ok(Self {
             cache: Cache {
                 complete: self.cache.complete.clone(),
@@ -933,6 +973,23 @@ impl Worker {
         Ok((active.iter().filter(|r| r.reply.state == "running").count() as u64) < cap)
     }
 
+    /// True when `dir/.terminal` proves `state.json` was written in a terminal
+    /// state by `Worker::put()` and has not changed since.
+    fn is_terminal_cached(&self, dir: &Path) -> bool {
+        let Ok(marker) = fs::read_to_string(dir.join(TERMINAL_MARKER)) else {
+            return false;
+        };
+        let mut parts = marker.split_ascii_whitespace();
+        let (Some(ino), Some(len), None) = (parts.next(), parts.next(), parts.next()) else {
+            return false;
+        };
+        let (Ok(ino), Ok(len)) = (ino.parse::<u64>(), len.parse::<u64>()) else {
+            return false;
+        };
+        fs::metadata(dir.join("state.json"))
+            .is_ok_and(|meta| meta.ino() == ino && meta.len() == len)
+    }
+
     /// Queued and running jobs. A record that cannot be read counts only while
     /// its supervisor lives, so that one bad file does not stop all other jobs.
     fn active_records(&self) -> Result<Vec<Record>> {
@@ -943,6 +1000,26 @@ impl Worker {
             let Some(id) = name.to_str().filter(|id| token(id).is_ok()) else {
                 continue;
             };
+            let dir = entry.path();
+            if self.is_terminal_cached(&dir) {
+                continue;
+            }
+            let state_path = dir.join("state.json");
+            if !state_path.exists() {
+                continue;
+            }
+            match load::<RecordHead>(&state_path) {
+                Ok(head) if !head.live() => continue,
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!("Unreadable worker job record {id}: {error:#}");
+                    ensure!(
+                        !self.supervisor_alive(id)?,
+                        "cannot read the record of a supervised job"
+                    );
+                    continue;
+                }
+            }
             match self.get(id) {
                 Ok(Some(r)) if r.live() => active.push(r),
                 Ok(_) => {}
@@ -1124,9 +1201,21 @@ impl Worker {
                     snapshot: r.snapshot.clone(),
                 },
             )?;
+            self.sync_terminal_marker(&p, false);
             bail!("{message}");
         }
-        atomic(&p.join("state.json"), r)
+        atomic(&p.join("state.json"), r)?;
+        self.sync_terminal_marker(&p, r.live());
+        Ok(())
+    }
+
+    fn sync_terminal_marker(&self, dir: &Path, live: bool) {
+        let marker = dir.join(TERMINAL_MARKER);
+        if live {
+            let _ = fs::remove_file(marker);
+        } else if let Ok(meta) = fs::metadata(dir.join("state.json")) {
+            let _ = fs::write(marker, format!("{} {}\n", meta.ino(), meta.len()));
+        }
     }
 
     fn source(&self, p: &Path) -> Result<(PathBuf, PathBuf)> {
@@ -3777,6 +3866,20 @@ impl Worker {
         Ok((all, lock(&locks.join(digest))?))
     }
 
+    /// Shared digest lock for chunk writes so sibling files in the same bundle
+    /// write in parallel while still serializing against `Plan`, `Seal`, and
+    /// `Cleanup`. Per-file exclusion happens inside `Cache::write`.
+    fn cache_write_lock(&self, digest: &str) -> Result<(File, File)> {
+        ensure!(is_digest(digest), "invalid cache digest");
+        let all = supervised::lock_file(&self.cfg.root.join("cache.lock"))?;
+        fs2::FileExt::lock_shared(&all)?;
+        let locks = self.cfg.root.join(DIGEST_LOCKS);
+        fs::create_dir_all(&locks)?;
+        let entry = supervised::lock_file(&locks.join(digest))?;
+        fs2::FileExt::lock_shared(&entry)?;
+        Ok((all, entry))
+    }
+
     fn prepare_configured(
         &self,
         id: &str,
@@ -3812,7 +3915,8 @@ impl Worker {
 
     fn handle(&self, request: Rpc) -> Result<Value> {
         // The later steps of a configured job use its recorded settings. A
-        // failure report needs none, so that a job can always end.
+        // failure report needs none, so that a job can always end. Pure staging
+        // and launch RPCs skip redundant tool and executable hashing.
         if self.applied.is_none()
             && let Rpc::Resolve { id, .. }
             | Rpc::Start { id }
@@ -3822,8 +3926,12 @@ impl Worker {
             && let Some(record) = self.record(id)?
             && let Some(snapshot) = record.snapshot
         {
+            let mode = match &request {
+                Rpc::Resolve { .. } => configure::BuildMode::Job,
+                _ => configure::BuildMode::Staging,
+            };
             return self
-                .configured(&snapshot.settings, record.job.as_ref())?
+                .configured_with(&snapshot.settings, mode, record.job.as_ref())?
                 .handle(request);
         }
         ensure!(
@@ -4085,7 +4193,8 @@ impl Worker {
         }
         let _digest = match &request {
             Rpc::Plan { bundle, .. } => Some(self.cache_lock(&bundle.digest)?),
-            Rpc::Write { digest, .. } | Rpc::Seal { digest, .. } => Some(self.cache_lock(digest)?),
+            Rpc::Write { digest, .. } => Some(self.cache_write_lock(digest)?),
+            Rpc::Seal { digest, .. } => Some(self.cache_lock(digest)?),
             _ => None,
         };
         let _cleanup = if matches!(&request, Rpc::Cleanup { .. }) {
@@ -4313,6 +4422,8 @@ fn offline_inference_probe(kind: &str, timeout_secs: Option<u64>) -> Result<Valu
         .prefix(".offline-probe-")
         .tempdir_in(&cfg.root)?;
     let mut command = Command::new(&cfg.engine);
+    let mut out = tempfile::tempfile_in(work.path())?;
+    let mut err = tempfile::tempfile_in(work.path())?;
     command
         .current_dir(work.path())
         .env_clear()
@@ -4323,7 +4434,7 @@ fn offline_inference_probe(kind: &str, timeout_secs: Option<u64>) -> Result<Valu
         )
         .args(["--offline-inference-probe", kind])
         .stdin(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(err.try_clone()?);
     // The transport can time out before the worker's engine responds.
     // Do not leave the engine running if this RPC is killed.
     supervised::isolate(&mut command);
@@ -4332,12 +4443,25 @@ fn offline_inference_probe(kind: &str, timeout_secs: Option<u64>) -> Result<Valu
         (1..=if kind == "hf" { 600 } else { 30 }).contains(&timeout),
         "invalid offline runtime probe timeout"
     );
-    let mut out = tempfile::tempfile_in(work.path())?;
     let mut child = command.stdout(out.try_clone()?).spawn()?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
     loop {
         if let Some(status) = child.try_wait()? {
-            ensure!(status.success(), "offline runtime probe failed");
+            if !status.success() {
+                use std::io::{Seek, SeekFrom};
+                let len = err.metadata().map_or(0, |m| m.len());
+                let start = len.saturating_sub(4096);
+                let mut tail = Vec::new();
+                if err.seek(SeekFrom::Start(start)).is_ok() {
+                    let _ = (&err).take(4096).read_to_end(&mut tail);
+                }
+                let text = String::from_utf8_lossy(&tail);
+                let text = text.trim();
+                if !text.is_empty() {
+                    eprintln!("offline runtime probe ({kind}) failed ({status}): {text}");
+                }
+                bail!("offline runtime probe failed");
+            }
             use std::io::Seek;
             out.rewind()?;
             let mut reply: Value = decode_limited(out, 4096)?;
@@ -4407,7 +4531,8 @@ fn main() {
                     Rpc::Protocol => json!({"protocol": PROTOCOL}),
                     // Read-only: it creates no state and starts no job.
                     Rpc::SettingsProbe { settings } => {
-                        let (cfg, _, mut applied) = configure::build(&settings, true, None)?;
+                        let (cfg, _, mut applied) =
+                            configure::build(&settings, configure::BuildMode::Probe, None)?;
                         process::resolve_device(&cfg, &mut applied.snapshot.effective);
                         to_value(worker_settings::ProbeReply {
                             digest: settings.digest.clone(),
@@ -4588,4 +4713,33 @@ fn judge_configured(job: &Job, env: &BTreeMap<String, String>) -> Result<()> {
         judge::JUDGE_PIN
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::*;
+
+    #[test]
+    fn public_error_redacts_filesystem_paths_but_preserves_urls_and_labels() {
+        let generic =
+            "Worker could not admit this job; check source access and worker configuration";
+        assert_eq!(
+            public_error(&anyhow::anyhow!("open /private/model.gguf failed")),
+            generic
+        );
+        assert_eq!(
+            public_error(&anyhow::anyhow!("bad path (/etc/shadow)")),
+            generic
+        );
+        assert_eq!(
+            public_error(&anyhow::anyhow!("cannot read \"/var/lib/secret\"")),
+            generic
+        );
+        let url_msg = "Hub request to https://huggingface.co/owner/model failed with 404";
+        assert_eq!(public_error(&anyhow::anyhow!("{url_msg}")), url_msg);
+        let local_url = "Endpoint http://127.0.0.1:8080/v1/completions returned 503";
+        assert_eq!(public_error(&anyhow::anyhow!("{local_url}")), local_url);
+        let label = "Native HT3/HT4 layer recipes require direct local inputs";
+        assert_eq!(public_error(&anyhow::anyhow!("{label}")), label);
+    }
 }

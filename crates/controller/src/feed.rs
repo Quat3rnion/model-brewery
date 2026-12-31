@@ -8,7 +8,7 @@ use tokio::{sync::OwnedSemaphorePermit, time::sleep};
 
 pub const SUBSCRIBERS: usize = 16;
 pub const HEARTBEAT: Duration = Duration::from_secs(15);
-const POLL: Duration = Duration::from_millis(250);
+const FALLBACK_POLL: Duration = Duration::from_secs(2);
 const RETAIN: i64 = 1024;
 const BATCH: i64 = 128;
 
@@ -116,19 +116,20 @@ pub enum Batch {
 pub fn batch(conn: &Connection, after: i64) -> rusqlite::Result<Batch> {
     // One SQLite read snapshot for the retention boundary and corresponding rows.
     let tx = conn.unchecked_transaction()?;
-    let (oldest, tip): (i64, i64) = tx.query_row(
-        "SELECT COALESCE((SELECT MIN(id) FROM state_feed), 1),
-                COALESCE((SELECT MAX(id) FROM state_feed), 0)",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
+    let tip: i64 = tx.query_row("SELECT COALESCE(MAX(id), 0) FROM state_feed", [], |row| {
+        row.get(0)
+    })?;
     if after > tip {
         return Ok(Batch::Resync {
             reason: "ahead",
             event_cursor: tip,
         });
     }
-    if after < oldest - 1 {
+    // `state_feed_retain` deletes `id <= NEW.id - RETAIN`. Any gap above that
+    // boundary comes from a rolled-back SQLite transaction consuming an
+    // AUTOINCREMENT ID, not from evicted history.
+    let pruned_through = tip.saturating_sub(RETAIN);
+    if after < pruned_through {
         return Ok(Batch::Resync {
             reason: "stale",
             event_cursor: tip,
@@ -137,20 +138,11 @@ pub fn batch(conn: &Connection, after: i64) -> rusqlite::Result<Batch> {
     let mut stmt = tx.prepare(
         "SELECT id, kind, entity_id, state FROM state_feed WHERE id > ? ORDER BY id LIMIT ?",
     )?;
-    let mut previous = after;
     let mut changes = Vec::new();
     let mut rows = stmt.query(params![after, BATCH])?;
     while let Some(row) = rows.next()? {
-        let id: i64 = row.get(0)?;
-        if Some(id) != previous.checked_add(1) {
-            return Ok(Batch::Resync {
-                reason: "stale",
-                event_cursor: tip,
-            });
-        }
-        previous = id;
         changes.push(Change {
-            id,
+            id: row.get(0)?,
             kind: row.get(1)?,
             entity_id: row.get(2)?,
             state: row.get(3)?,
@@ -191,12 +183,20 @@ pub fn subscribe(
                     change,
                 );
             }
+            let notified = state.app.store.feed_notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let batch = state
                 .app
                 .read_store(|store| store.feed_batch(state.after))
                 .map_err(io::Error::other);
             match batch {
-                Ok(Batch::Changes(changes)) if changes.is_empty() => sleep(POLL).await,
+                Ok(Batch::Changes(changes)) if changes.is_empty() => {
+                    tokio::select! {
+                        () = notified => {}
+                        () = sleep(FALLBACK_POLL) => {}
+                    }
+                }
                 Ok(Batch::Changes(changes)) => state.pending = changes.into_iter(),
                 Ok(Batch::Resync {
                     reason,
@@ -268,5 +268,109 @@ mod tests {
         assert_eq!(client.next().await, Some(1));
         sleep(Duration::from_millis(300)).await;
         assert!(released.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    fn feed_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE models(id TEXT PRIMARY KEY, body TEXT NOT NULL);
+             CREATE TABLE prompts(id TEXT PRIMARY KEY, body TEXT NOT NULL);
+             CREATE TABLE jobs(seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, state TEXT NOT NULL, body TEXT NOT NULL, envelope TEXT NOT NULL, result TEXT);
+             CREATE TABLE conversions(id TEXT PRIMARY KEY, state TEXT NOT NULL, current_job TEXT NOT NULL, body TEXT NOT NULL);
+             CREATE TABLE scratch_revisions(id TEXT PRIMARY KEY, parent_id TEXT NOT NULL, state TEXT NOT NULL, body TEXT NOT NULL);
+             CREATE TABLE findings(id TEXT PRIMARY KEY, body TEXT NOT NULL);
+             CREATE TABLE flows(id TEXT PRIMARY KEY, status TEXT NOT NULL, body TEXT NOT NULL);",
+        )
+        .unwrap();
+        install(&conn).unwrap();
+        conn
+    }
+
+    #[test]
+    fn autoincrement_gaps_do_not_trigger_stale_resync() {
+        let mut conn = feed_db();
+        // Simulate an AUTOINCREMENT gap at id = 1 before the first committed row (id = 2).
+        conn.execute(
+            "INSERT INTO sqlite_sequence(name, seq) VALUES ('state_feed', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO prompts(id, body) VALUES ('p1', '{}')", [])
+            .unwrap();
+        match batch(&conn, 0).unwrap() {
+            Batch::Changes(changes) => {
+                assert_eq!(changes.len(), 1);
+                assert_eq!(changes[0].id, 2);
+                assert_eq!(changes[0].entity_id, "p1");
+            }
+            Batch::Resync { reason, .. } => panic!("unexpected resync: {reason}"),
+        }
+
+        // Simulate a gap in the middle (skipping id = 3), then commit id = 4.
+        conn.execute(
+            "UPDATE sqlite_sequence SET seq = seq + 1 WHERE name = 'state_feed'",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO prompts(id, body) VALUES ('p2', '{}')", [])
+            .unwrap();
+        match batch(&conn, 2).unwrap() {
+            Batch::Changes(changes) => {
+                assert_eq!(changes.len(), 1);
+                assert_eq!(changes[0].id, 4);
+                assert_eq!(changes[0].entity_id, "p2");
+            }
+            Batch::Resync { reason, .. } => panic!("unexpected resync: {reason}"),
+        }
+
+        // Also verify a rolled-back transaction followed by a committed row stays clean.
+        {
+            let tx = conn.transaction().unwrap();
+            tx.execute("INSERT INTO prompts(id, body) VALUES ('aborted', '{}')", [])
+                .unwrap();
+            tx.rollback().unwrap();
+        }
+        conn.execute("INSERT INTO prompts(id, body) VALUES ('p3', '{}')", [])
+            .unwrap();
+        match batch(&conn, 4).unwrap() {
+            Batch::Changes(changes) => {
+                assert_eq!(changes.len(), 1);
+                assert_eq!(changes[0].entity_id, "p3");
+            }
+            Batch::Resync { reason, .. } => panic!("unexpected resync: {reason}"),
+        }
+
+        let tip_now = cursor(&conn).unwrap();
+        // Ahead cursor still triggers resync.
+        assert!(matches!(
+            batch(&conn, tip_now + 1).unwrap(),
+            Batch::Resync {
+                reason: "ahead",
+                event_cursor
+            } if event_cursor == tip_now
+        ));
+
+        // Exceeding RETAIN still triggers stale resync for cursors behind retained history.
+        let tx = conn.transaction().unwrap();
+        for index in 0..RETAIN + 5 {
+            tx.execute(
+                "INSERT INTO prompts(id, body) VALUES (?, '{}')",
+                [format!("bulk-{index}")],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        let tip = cursor(&conn).unwrap();
+        assert!(matches!(
+            batch(&conn, tip - RETAIN - 1).unwrap(),
+            Batch::Resync {
+                reason: "stale",
+                event_cursor
+            } if event_cursor == tip
+        ));
+        assert!(matches!(
+            batch(&conn, tip - RETAIN).unwrap(),
+            Batch::Changes(changes) if !changes.is_empty()
+        ));
     }
 }

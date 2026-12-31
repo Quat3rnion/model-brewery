@@ -85,15 +85,15 @@ impl JudgeProvider {
         let stop = |text: &str| CallError::Stop(text.into());
         let (system, chat) = messages.split_first().ok_or_else(|| stop("empty chat"))?;
         let provider = &self.provider;
-        let openai_host = provider.base_url.starts_with("https://api.openai.com/");
+        let max_completion_tokens = provider.uses_max_completion_tokens();
         let mut body = json!({"model":provider.model});
-        // api.openai.com reasoning models reject these two names.
-        body[if openai_host {
+        // OpenAI reasoning models and api.openai.com reject these two names.
+        body[if max_completion_tokens {
             "max_completion_tokens"
         } else {
             "max_tokens"
         }] = json!(provider.max_tokens);
-        if !openai_host {
+        if !max_completion_tokens {
             body["temperature"] = json!(0);
         }
         let (suffix, auth, header) = match provider.kind {

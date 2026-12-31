@@ -16,16 +16,19 @@
   import { visibleBlockers, type Blocker } from '../lib/blockers';
   import {
     PROVIDER_KINDS, SESSION_STATUS, entryText, goalProblem, parseProviderSettings, parseSession, parseSessions,
-    type ProviderSettings, type SessionDetail, type SessionSummary,
+    type ProviderSettings, type SessionDetail, type SessionEntry, type SessionSummary,
   } from '../lib/agent';
+  import { agentDraft } from '../lib/form-drafts.svelte';
   import Badge from '../components/Badge.svelte';
   import Blockers from '../components/Blockers.svelte';
   import Confirm from '../components/Confirm.svelte';
+  import FieldError from '../components/FieldError.svelte';
   import JobLink from '../components/JobLink.svelte';
   import JobState from '../components/JobState.svelte';
   import ModelSelect from '../components/ModelSelect.svelte';
 
-  const LIST_MS = 3000;
+  const LIST_ACTIVE_MS = 3000;
+  const LIST_IDLE_MS = 6000;
   const DETAIL_MS = 1000;
   // Any Library model is a valid target. GGUF models support traces only.
   const TARGET_KINDS = ['hf', 'safetensors', 'gguf'];
@@ -57,7 +60,7 @@
       listError = null;
     },
     failed: (e) => { listError = errorText(e); },
-    every: () => LIST_MS,
+    every: () => sessions?.some((s) => s.status === 'running') ? LIST_ACTIVE_MS : LIST_IDLE_MS,
   });
   $effect(() => {
     listPoll.start();
@@ -108,16 +111,14 @@
   });
 
   // ---- Start ----
-  let goal = $state('');
-  let modelId = $state('');
   let touched = $state<Record<string, boolean>>({});
   let attempted = $state(false);
   const start = new Submission();
   const problems = $derived.by(() => {
     const out: Blocker[] = [];
-    const g = goalProblem(goal);
+    const g = goalProblem(agentDraft.goal);
     if (g) out.push({ field: 'goal', text: g });
-    if (!modelId) out.push({ field: 'model', text: 'Select a target model' });
+    if (!agentDraft.modelId) out.push({ field: 'model', text: 'Select a target model' });
     return out;
   });
   const shown = $derived(visibleBlockers(problems, touched, attempted));
@@ -129,13 +130,13 @@
     attempted = true;
     if (problems.length) return;
     const focus = captureResultFocus(event);
-    const created = await start.send('agent-session', { goal, model_id: modelId }, async (body, key) => {
+    const created = await start.send('agent-session', { goal: agentDraft.goal, model_id: agentDraft.modelId }, async (body, key) => {
       const row = parseSession(await api.startAgentSession(body, key));
       if (!row) throw new Error('The controller did not return a session.');
       return row;
     }, event);
     if (created) {
-      goal = '';
+      agentDraft.goal = '';
       touched = {};
       attempted = false;
       void listPoll.refresh();
@@ -173,10 +174,22 @@
   const kindLabel = (k: string) => PROVIDER_KINDS.find((p) => p.id === k)?.label ?? k;
   const short = (id: string) => id.slice(0, 8);
   const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+  // Memoize formatted tool arguments/results by SessionEntry object reference
+  // so polls that keep unchanged entries via reuse() avoid re-running JSON.stringify.
+  const entryCache = new WeakMap<SessionEntry, { text: string; total: number | null }>();
+  function formattedEntry(e: SessionEntry): { text: string; total: number | null } {
+    let cached = entryCache.get(e);
+    if (!cached) {
+      cached = entryText(e.kind === 'tool_call' ? e.arguments : e.kind === 'tool_result' ? e.result : e.text);
+      entryCache.set(e, cached);
+    }
+    return cached;
+  }
 </script>
 
-{#snippet value(raw: unknown)}
-  {@const shown = entryText(raw)}
+{#snippet value(entry: SessionEntry)}
+  {@const shown = formattedEntry(entry)}
   <!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard users must be able to scroll a long value.) -->
   <pre class="mono xs" tabindex={shown.text.length > 400 ? 0 : undefined}>{shown.text}</pre>
   {#if shown.total}<p class="xs muted">The first {shown.text.length.toLocaleString('en')} of {shown.total.toLocaleString('en')} characters. <a href="/api/agent/sessions/{encodeURIComponent(selectedId ?? '')}">Open the full session (JSON)</a></p>{/if}
@@ -208,12 +221,13 @@
             {/if}
             <div class="field">
               <label for="ag-goal">Goal</label>
-              <textarea id="ag-goal" class="input" rows="4" bind:value={goal}
-                aria-invalid={goalError ? 'true' : undefined} aria-describedby="ag-goal-hint"
+              <textarea id="ag-goal" class="input" rows="4" bind:value={agentDraft.goal}
+                aria-invalid={goalError ? 'true' : undefined} aria-describedby={goalError ? 'ag-goal-error ag-goal-hint' : 'ag-goal-hint'}
                 onblur={() => (touched.goal = true)}></textarea>
+              <FieldError id="ag-goal-error" error={goalError} />
               <span class="hint" id="ag-goal-hint">Tell the agent what to find or change. Up to 4096 bytes. The controller sends the goal and tool results to the hosted provider. Do not include secrets.</span>
             </div>
-            <ModelSelect bind:value={modelId} kinds={TARGET_KINDS} label="Target model" id="ag-model"
+            <ModelSelect bind:value={agentDraft.modelId} kinds={TARGET_KINDS} label="Target model" id="ag-model"
               hint="The agent gets this model as context. Scratch revisions need a SafeTensors model. A GGUF model supports traces." error={modelError} onblur={() => (touched.model = true)} />
             {#if attempted}<Blockers blockers={problems} />{/if}
             <div class="row">
@@ -335,10 +349,10 @@
                         <p class="text">{e.text}</p>
                       {:else if e.kind === 'tool_call'}
                         <p class="label xs"><span>Tool call: <span class="mono">{e.name}</span></span>{#if e.changesState}<Badge tone="warn" label="Changes state" />{/if}</p>
-                        {@render value(e.arguments)}
+                        {@render value(e)}
                       {:else}
                         <p class="label xs"><span>Tool result: <span class="mono">{e.name}</span></span>{#if e.failed}<Badge tone="bad" label="Failed" />{/if}</p>
-                        {@render value(e.result)}
+                        {@render value(e)}
                       {/if}
                     </li>
                   {/each}

@@ -11,6 +11,9 @@ pub fn install(conn: &Connection) -> Result<()> {
             id TEXT PRIMARY KEY NOT NULL,
             body TEXT NOT NULL
          );
+         CREATE INDEX IF NOT EXISTS findings_running
+             ON findings(id)
+             WHERE iif(json_valid(body), json_extract(body, '$.state'), NULL) = 'running';
          UPDATE findings SET body=json_set(body, '$.state', 'failed',
              '$.error', 'The controller stopped before the replay completed.')
          WHERE json_extract(body, '$.state')='running';",
@@ -68,14 +71,18 @@ impl Store {
         )?;
         idempotency::record(&tx, Some(submission), &row.summary.id)?;
         tx.commit()?;
+        self.notify_feed();
         Ok(())
     }
 
     pub fn finish_finding(&self, row: &Finding) -> Result<()> {
-        self.conn.execute(
+        let updated = self.conn.execute(
             "UPDATE findings SET body=?2 WHERE id=?1 AND json_extract(body, '$.state')='running'",
             params![row.summary.id, serde_json::to_string(row)?],
         )?;
+        if updated > 0 {
+            self.notify_feed();
+        }
         Ok(())
     }
 }

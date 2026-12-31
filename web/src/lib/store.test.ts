@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { api, ApiError, bodyChars } from './api';
-import { Brewery } from './store.svelte';
+import { feed } from './feed';
+import { Brewery, MAX_LEFT_JOBS, MAX_OLDER_JOBS } from './store.svelte';
 import type { BrewState, JobDetail, JobSummary } from './types';
 
 const job = (id: string, state: string, extra = {}): JobSummary => ({ id, kind: 'inspect', state, input_ids: [], ...extra });
@@ -151,5 +152,55 @@ describe('loadJob', () => {
     expect(read).toHaveBeenCalledTimes(2);
     await store.loadJob('a');
     expect(Object.keys(store.details)).toEqual(['a']);
+  });
+});
+
+describe('idle ticks and bounded caches', () => {
+  it('does not bump lastUpdated or dataVersion on idle feed ticks', async () => {
+    const mark = vi.spyOn(feed, 'mark').mockReturnValue('1:');
+    const open = vi.spyOn(feed, 'open').mockImplementation(() => {});
+    try {
+      const store = new Brewery();
+      state.mockResolvedValue(snapshot([job('a', 'succeeded')]));
+      store.start();
+      await vi.advanceTimersByTimeAsync(1_600);
+      const updated = store.lastUpdated;
+      const version = store.dataVersion;
+      const calls = state.mock.calls.length;
+      expect(updated).not.toBeNull();
+      expect(version).toBeGreaterThan(0);
+      // Idle 1.5 s ticks return null from feed.follow; neither timestamp nor dataVersion should change.
+      await vi.advanceTimersByTimeAsync(4_500);
+      expect(store.lastUpdated).toBe(updated);
+      expect(store.dataVersion).toBe(version);
+      expect(state).toHaveBeenCalledTimes(calls);
+    } finally {
+      mark.mockRestore();
+      open.mockRestore();
+    }
+  });
+
+  it('caps remembered older jobs and left-snapshot jobs', async () => {
+    const store = await loaded([job('keep', 'succeeded', { created_at: 999_999 })]);
+    const older = Array.from({ length: MAX_OLDER_JOBS + 50 }, (_, i) =>
+      job(`old-${i}`, 'succeeded', { created_at: i + 1 }),
+    );
+    store.remember(older);
+    // Snapshot job + at most MAX_OLDER_JOBS older jobs.
+    expect(store.jobs.length).toBe(MAX_OLDER_JOBS + 1);
+    expect(store.jobs.some((j) => j.id === 'old-0')).toBe(false);
+    expect(store.jobs.some((j) => j.id === `old-${MAX_OLDER_JOBS + 49}`)).toBe(true);
+
+    // Jobs leaving the snapshot are capped to MAX_LEFT_JOBS newest entries.
+    const batch = Array.from({ length: MAX_LEFT_JOBS + 20 }, (_, i) =>
+      job(`left-${i}`, 'succeeded', { created_at: i + 1 }),
+    );
+    state.mockResolvedValue(snapshot(batch, { ended_jobs_total: MAX_LEFT_JOBS + 100 }));
+    await store.refresh();
+    state.mockResolvedValue(snapshot([job('now', 'succeeded', { created_at: MAX_LEFT_JOBS + 100 })], { ended_jobs_total: MAX_LEFT_JOBS + 100 }));
+    await store.refresh();
+    expect(store.recent.length).toBe(MAX_LEFT_JOBS + 1);
+    expect(store.recent.some((j) => j.id === 'left-0')).toBe(false);
+    expect(store.recent.some((j) => j.id === `left-${MAX_LEFT_JOBS + 19}`)).toBe(true);
   });
 });

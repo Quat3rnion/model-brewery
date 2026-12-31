@@ -546,7 +546,7 @@ def activate(args, data, source, receipt):
     require(phase in ("idle", "succeeded", "rolled_back", "aborted", "ready", "draining"),
             f"Cannot register an activation in state {phase}.")
     require(binary != previous, "This release is already active.")
-    release_plan.install(source, plan.release, plan.checks)
+    release_plan.install(source, plan.release, plan.checks, verified_source=True)
     directory.mkdir(mode=0o700, parents=True)
     for path, config in plan.files.items():
         save(Path(path), config)

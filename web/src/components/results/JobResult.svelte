@@ -27,6 +27,8 @@
   const benchShown = ['kind', 'schema', 'target', 'model', 'status', 'runs', 'release_qualified'];
   const conversionShown = ['runtime_ready', 'payload_verified', 'file_bytes', 'base_file_bytes', 'resident_bytes', 'base_resident_bytes', 'resident_delta_bytes', 'source_metadata_read_bytes', 'reflink_bytes', 'engram', 'release_qualified'];
   const shown = $derived([...(bench ? benchShown : []), ...(conversion ? conversionShown : []), 'artifact', 'traces', 'alignment', 'report', 'text', 'score', 'comparison', 'disk_preflight', 'file_verification', 'hardware_proof', 'load_proof', 'identity', 'kind', ...(result?.score ? ['baseline_score','baseline_identity','reference_scope'] : []), 'dataset', 'protocol_id', 'inputs', 'bytes', 'missing_bytes', 'available_bytes', 'removed', 'skipped', 'components', ...(kind.startsWith('weight_') ? ['proposal'] : [])]);
+  let removedOpen = $state(false);
+  let skippedOpen = $state(false);
 </script>
 
 {#if !result}
@@ -121,8 +123,8 @@
       {@const skipped = Array.isArray(result.skipped) ? (result.skipped as unknown[]) : []}
       <section class="stack">
         <p class="small num">Removed {removed.length} cached bundle{removed.length === 1 ? '' : 's'}; skipped {skipped.length}. Originals are never removed by cleanup.</p>
-        {#if removed.length}<details><summary class="xs">Removed digests</summary><pre class="block">{removed.join('\n')}</pre></details>{/if}
-        {#if skipped.length}<details><summary class="xs">Skipped digests</summary><pre class="block">{skipped.map((x) => (typeof x === 'string' ? x : JSON.stringify(x))).join('\n')}</pre></details>{/if}
+        {#if removed.length}<details bind:open={removedOpen}><summary class="xs">Removed digests</summary>{#if removedOpen}<pre class="block">{removed.join('\n')}</pre>{/if}</details>{/if}
+        {#if skipped.length}<details bind:open={skippedOpen}><summary class="xs">Skipped digests</summary>{#if skippedOpen}<pre class="block">{skipped.map((x) => (typeof x === 'string' ? x : JSON.stringify(x))).join('\n')}</pre>{/if}</details>{/if}
       </section>
     {/if}
 
@@ -165,7 +167,7 @@
     {/if}
 
     {#if result.report !== undefined && kind.startsWith('weight_')}
-      <details class="disclosure"><summary class="xs">Raw report</summary><pre class="block">{JSON.stringify(result.report, null, 2)}</pre></details>
+      <RawJson data={result.report} label="Raw report" />
     {:else if result.report !== undefined && kind !== 'compare'}
       <section>
         <h3 class="h">{kind === 'inspect' ? 'Inspection report' : kind === 'plan' ? 'Plan report' : kind === 'verify' ? 'Verify report' : 'Report'}</h3>
@@ -220,10 +222,7 @@
         {#if cmp}
           <KeyValues data={cmp} skip={['changed_answers', 'within_two_percentage_points']} />
           {#if Array.isArray(cmp.changed_answers)}
-            <details>
-              <summary class="small">{cmp.changed_answers.length} changed answers</summary>
-              <pre class="block">{JSON.stringify(cmp.changed_answers, null, 2)}</pre>
-            </details>
+            <RawJson data={cmp.changed_answers} label="{cmp.changed_answers.length} changed answers" />
           {/if}
         {/if}
       </section>

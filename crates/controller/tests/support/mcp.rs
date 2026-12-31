@@ -1186,3 +1186,94 @@ fn mcp_flow_tools_enforce_publish_safety_and_exclude_approve_and_hf_token() {
     let cancelled = ok("cancel_flow", json!({"id": flow_id}));
     assert_eq!(cancelled["status"], "cancelled");
 }
+
+#[test]
+fn mcp_accepts_json_only_supports_compact_opt_in_long_wait_and_names_bad_args() {
+    let mut t = Fixture::new();
+    t.touch("hold");
+    t.launch();
+
+    // 1. Accept: application/json without text/event-stream succeeds on stateless POST /mcp.
+    let ping = json!({"jsonrpc":"2.0","method":"ping","id":"json-only"});
+    let (status, body) = t.request(
+        "POST",
+        "/mcp",
+        Some(ping),
+        &format!("Accept: application/json\r\n{VERSION}"),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["result"],
+        json!({})
+    );
+
+    // 2. Argument validation errors name the offending field.
+    let unknown = call(&t, "get_state", json!({"unexpected_flag": true}));
+    assert_eq!(unknown["error"]["code"], -32602);
+    assert!(
+        unknown["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unexpected_flag"),
+        "{unknown}"
+    );
+    let missing = call(&t, "get_job", json!({}));
+    assert_eq!(missing["error"]["code"], -32602);
+    assert!(
+        missing["error"]["message"].as_str().unwrap().contains("id"),
+        "{missing}"
+    );
+    let bad_query = call(&t, "list_jobs", json!({"limit": "bad"}));
+    assert_eq!(bad_query["error"]["code"], -32602);
+    assert!(
+        bad_query["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("limit"),
+        "{bad_query}"
+    );
+    let bad_wait = call(
+        &t,
+        "get_job",
+        json!({"id":"00000000-0000-4000-8000-000000000001","wait_ms":30001}),
+    );
+    assert_eq!(bad_wait["error"]["code"], -32602);
+
+    // 3. External compact opt-in outlines large responses with JSON Pointers.
+    let folder = "m".repeat(120);
+    for n in 0..350 {
+        t.register(
+            "alpha",
+            "gguf",
+            &format!("/models/{folder}/compact-{n:03}.gguf"),
+        );
+    }
+    let full = call(&t, "get_state", json!({}))["result"]["structuredContent"].clone();
+    assert!(full["models"].is_array(), "{full}");
+    let compact =
+        call(&t, "get_state", json!({"compact": true}))["result"]["structuredContent"].clone();
+    assert_eq!(compact["models"]["pointer"], "/models", "{compact}");
+    assert!(compact["models"]["omitted_bytes"].is_number(), "{compact}");
+
+    // 4. get_job wait_ms > 5000 (up to 30000) wakes on SSE state change.
+    let source = t.register("alpha", "gguf", "/models/sse-wait.gguf");
+    let job = call(
+        &t,
+        "create_job",
+        json!({"kind":"inspect","input_ids":[source],"idempotency_key":"sse-wait-test"}),
+    )["result"]["structuredContent"]
+        .clone();
+    let job_id = job["id"].as_str().unwrap().to_owned();
+    let hold_path = t.path("hold");
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = fs::remove_file(hold_path);
+    });
+    let waited = call(&t, "get_job", json!({"id": job_id, "wait_ms": 15000}));
+    releaser.join().unwrap();
+    assert_eq!(waited["result"]["isError"], false, "{waited}");
+    assert_eq!(
+        waited["result"]["structuredContent"]["state"], "succeeded",
+        "{waited}"
+    );
+}

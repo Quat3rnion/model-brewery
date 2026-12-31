@@ -411,21 +411,21 @@ pub fn router() -> Router<Arc<App>> {
 }
 
 async fn list(State(app): State<Arc<App>>) -> Result<Json<Vec<Revision>>> {
-    let store = app.store.lock().map_err(ApiError::storage)?;
-    Ok(Json(store.scratches().map_err(ApiError::storage)?))
+    app.read_store(|store| store.scratches())
+        .map(Json)
+        .map_err(ApiError::storage)
 }
 
 async fn get_revision(
     State(app): State<Arc<App>>,
     Path(id): Path<String>,
 ) -> Result<Json<Revision>> {
-    let store = app.store.lock().map_err(ApiError::storage)?;
-    Ok(Json(record(&store, &id)?))
+    app.read_store(|store| record(store, &id)).map(Json)
 }
 
 async fn delta(State(app): State<Arc<App>>, Path(id): Path<String>) -> Result<Json<Summary>> {
-    let store = app.store.lock().map_err(ApiError::storage)?;
-    Ok(Json(record(&store, &id)?.delta))
+    app.read_store(|store| Ok(record(store, &id)?.delta))
+        .map(Json)
 }
 
 pub(crate) async fn create(
@@ -435,8 +435,8 @@ pub(crate) async fn create(
 ) -> Result<axum::response::Response> {
     use axum::response::IntoResponse;
     let request = read(payload)?;
-    if indexed::is_parent(&app, &request.parent_id)? {
-        return indexed::copy(&app, request, &headers);
+    if crate::blocking(|| indexed::is_parent(&app, &request.parent_id))? {
+        return crate::blocking(|| indexed::copy(&app, request, &headers));
     }
     Ok(mutate(
         app,
@@ -494,7 +494,7 @@ async fn discard(
     headers: HeaderMap,
     payload: Payload<Discard>,
 ) -> Mutation {
-    mutate(
+    mutate_metadata(
         app,
         headers,
         "scratch-discard",
@@ -511,7 +511,7 @@ async fn request_publish(
     headers: HeaderMap,
     payload: Payload<PublishRequest>,
 ) -> Mutation {
-    mutate(
+    mutate_metadata(
         app,
         headers,
         "scratch-request",
@@ -539,7 +539,7 @@ async fn approve(
     headers: HeaderMap,
     payload: Payload<Approve>,
 ) -> Mutation {
-    mutate(
+    mutate_metadata(
         app,
         headers,
         "scratch-approve",
@@ -624,17 +624,48 @@ async fn mutate<T: Serialize + Send + 'static>(
     request: T,
     action: impl FnOnce(&App, Option<String>, T, Option<&Submission<'_>>) -> Mutation + Send + 'static,
 ) -> Mutation {
+    mutate_inner(app, headers, scope, target, request, true, action).await
+}
+
+/// Lightweight scratch metadata transitions (`discard`, `approve`,
+/// `request_publish`) do not block behind heavy file-copy operations holding
+/// `scratch_slots`; commit-time state and idempotency checks serialize under
+/// the store lock.
+async fn mutate_metadata<T: Serialize + Send + 'static>(
+    app: Arc<App>,
+    headers: HeaderMap,
+    scope: &'static str,
+    target: Option<String>,
+    request: T,
+    action: impl FnOnce(&App, Option<String>, T, Option<&Submission<'_>>) -> Mutation + Send + 'static,
+) -> Mutation {
+    mutate_inner(app, headers, scope, target, request, false, action).await
+}
+
+async fn mutate_inner<T: Serialize + Send + 'static>(
+    app: Arc<App>,
+    headers: HeaderMap,
+    scope: &'static str,
+    target: Option<String>,
+    request: T,
+    require_slot: bool,
+    action: impl FnOnce(&App, Option<String>, T, Option<&Submission<'_>>) -> Mutation + Send + 'static,
+) -> Mutation {
     let invalid = || ApiError::bad("invalid Idempotency-Key");
     let key = single(&headers, "idempotency-key").map_err(|_| invalid())?;
     if key.is_some_and(|key| !idempotency::valid_key(key)) {
         return Err(invalid());
     }
-    let slot = app.scratch_slots.clone().try_acquire_owned().map_err(|_| {
-        ApiError(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "scratch editor is busy".into(),
-        )
-    })?;
+    let slot = if require_slot {
+        Some(app.scratch_slots.clone().try_acquire_owned().map_err(|_| {
+            ApiError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "scratch editor is busy".into(),
+            )
+        })?)
+    } else {
+        None
+    };
     let key = key.map(str::to_owned);
     tokio::task::spawn_blocking(move || {
         let _slot = slot;
@@ -646,31 +677,37 @@ async fn mutate<T: Serialize + Send + 'static>(
             .map_err(ApiError::storage)?;
         if let Some(key) = &key {
             let store = app.store.lock().map_err(ApiError::storage)?;
-            match store.replay(key).map_err(ApiError::storage)? {
-                Replay::New => {}
-                Replay::Conflict => {
-                    return Err(conflict(
-                        "Idempotency-Key already used for a different request",
-                    ));
-                }
-                Replay::Matched(id) => {
-                    let row = store
-                        .scratch(&id)
-                        .map_err(ApiError::storage)?
-                        .ok_or_else(|| {
-                            ApiError::storage("idempotent scratch revision is missing")
-                        })?;
-                    if scope == "scratch-discard" || scope == "scratch-discard-files" {
-                        remove(store.scratch_root(), &id)?;
-                    }
-                    return Ok((StatusCode::OK, Json(row)));
-                }
+            if let Some(replayed) = replay_scratch(&store, scope, key)? {
+                return Ok(replayed);
             }
         }
         action(&app, target, request, key.as_ref())
     })
     .await
     .map_err(ApiError::storage)?
+}
+
+fn replay_scratch(
+    store: &Store,
+    scope: &str,
+    key: &Submission<'_>,
+) -> Result<Option<(StatusCode, Json<Revision>)>> {
+    match store.replay(key).map_err(ApiError::storage)? {
+        Replay::New => Ok(None),
+        Replay::Conflict => Err(conflict(
+            "Idempotency-Key already used for a different request",
+        )),
+        Replay::Matched(id) => {
+            let row = store
+                .scratch(&id)
+                .map_err(ApiError::storage)?
+                .ok_or_else(|| ApiError::storage("idempotent scratch revision is missing"))?;
+            if scope == "scratch-discard" || scope == "scratch-discard-files" {
+                remove(store.scratch_root(), &id)?;
+            }
+            Ok(Some((StatusCode::OK, Json(row))))
+        }
+    }
 }
 
 fn request_id(target: Option<String>) -> Result<String> {
@@ -1051,6 +1088,17 @@ fn change(
         }
     }
     let mut store = app.store.lock().map_err(ApiError::storage)?;
+    if let Some(key) = key {
+        let scope = match new {
+            Discarded => "scratch-discard",
+            PublishRequested => "scratch-request",
+            Approved => "scratch-approve",
+            Scratch => "",
+        };
+        if let Some(replayed) = replay_scratch(&store, scope, key)? {
+            return Ok(replayed);
+        }
+    }
     let mut row = visible(&store, &id)?;
     if row.state != old {
         return Err(conflict("scratch state changed before commit"));
@@ -1137,6 +1185,13 @@ pub(crate) enum Work {
 
 pub(crate) type Prepared = std::result::Result<Work, crate::Error>;
 
+pub(crate) fn needs_prepare(job: &crate::domain::Job) -> bool {
+    job.scratch_job
+        && (job.kind == brewery_worker::locate_edit::JOB
+            || brewery_worker::heretic::job(&job.kind)
+            || job.kind == jobs::CONVERT)
+}
+
 /// Hash and copy large files on the blocking pool without the store lock.
 /// The commit checks every row again. A dropped result removes its files.
 pub(crate) async fn prepare(
@@ -1144,11 +1199,10 @@ pub(crate) async fn prepare(
     job: &crate::domain::Job,
     result: Value,
 ) -> Option<Prepared> {
-    let locate = job.kind == brewery_worker::locate_edit::JOB;
-    let heretic = brewery_worker::heretic::job(&job.kind);
-    if !job.scratch_job || !(locate || heretic || job.kind == jobs::CONVERT) {
+    if !needs_prepare(job) {
         return None;
     }
+    let locate = job.kind == brewery_worker::locate_edit::JOB;
     let (app, id) = (app.clone(), job.id.clone());
     let work = tokio::task::spawn_blocking(move || -> std::result::Result<_, crate::Error> {
         let lock = || app.store.lock().map_err(|_| "store lock");
@@ -1282,5 +1336,24 @@ mod tests {
             .unwrap();
         let error = parent_still_usable(&store, "parent").unwrap_err();
         assert!(error.1.contains("files removed by campaign"), "{}", error.1);
+    }
+
+    #[test]
+    fn needs_prepare_only_matches_file_copy_scratch_jobs() {
+        let mut job: crate::domain::Job = serde_json::from_value(serde_json::json!({
+            "id":"j", "kind":"inspect", "host":"a", "state":"running", "progress":"",
+            "input_ids":[], "options":{}, "cancel_requested":false, "has_result":false,
+            "created_at":0, "updated_at":0,
+        }))
+        .unwrap();
+        assert!(!needs_prepare(&job));
+        job.kind = brewery_worker::locate_edit::JOB.into();
+        assert!(!needs_prepare(&job));
+        job.scratch_job = true;
+        assert!(needs_prepare(&job));
+        job.kind = jobs::CONVERT.into();
+        assert!(needs_prepare(&job));
+        job.kind = "inspect".into();
+        assert!(!needs_prepare(&job));
     }
 }

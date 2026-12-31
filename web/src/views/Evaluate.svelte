@@ -1,11 +1,15 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
+  import { api } from '../lib/api';
   import { brewery } from '../lib/store.svelte';
   import { Submitter } from '../lib/submit.svelte';
   import { BUNDLE_KINDS, capability, hostName, kindLabel, modelLabel } from '../lib/format';
+  import { mergeJobs } from '../lib/history';
   import { benchmarkLine, bundleLine, generationLine, latestVerdictJob, lineTone, verificationLine, type ReportLine } from '../lib/reports';
   import { blockerText, fieldError, visibleBlockers, type Blocker } from '../lib/blockers';
   import { hostWorkflowEligibility } from '../lib/eligibility';
-  import { unsavedChanges } from '../lib/unsaved-changes.svelte';
+  import { evaluateDraft } from '../lib/form-drafts.svelte';
+  import { jobPrefill } from '../lib/job-prefill.svelte';
   import HostSelect from '../components/HostSelect.svelte';
   import Combobox from '../components/Combobox.svelte';
   import { idOptions, promptOptions } from '../lib/pickers';
@@ -19,7 +23,7 @@
   import OlderJobs from '../components/OlderJobs.svelte';
   import RecentJobs from '../components/RecentJobs.svelte';
   import Badge from '../components/Badge.svelte';
-  import type { Host, NewJob, Workflow } from '../lib/types';
+  import type { Host, JobSummary, NewJob, Workflow } from '../lib/types';
 
   const hosts = $derived(brewery.state?.hosts ?? []);
   const models = $derived(brewery.state?.models ?? []);
@@ -50,12 +54,52 @@
   const refResults = ['gsm8k-predictions', 'gsm8k-baseline', 'gsm8k-evaluation'];
 
   // ---- Report status per bundle (three separate lines) ----
-  const REPORT_KINDS = ['verify', 'generate', 'evaluate'];
-  // The last report of a bundle can be older than the snapshot. Without it, "Not run" would be wrong.
-  const history = new JobHistory(() => bundles.flatMap((b) => REPORT_KINDS.map((kind) => ({ kind, input_id: b.id }))), {
-    limit: 20, skip: ({ kind, input_id }, known) => !!latestVerdictJob(known, kind!, input_id!),
+  const REPORT_KINDS = ['verify', 'generate', 'evaluate'] as const;
+  const hasBundles = $derived(bundles.length > 0);
+  // Query by kind once (3 requests max instead of 3 × bundles.length) so adding
+  // or removing a bundle never aborts or wipes already-loaded bundle reports.
+  const history = new JobHistory(() => hasBundles ? REPORT_KINDS.map((kind) => ({ kind })) : [], {
+    limit: 50,
+    skip: ({ kind }, known) => untrack(() => bundles.every((b) => !!latestVerdictJob(known, kind!, b.id))),
   });
-  const jobs = $derived(history.jobs);
+  let fallbackRows = $state.raw<JobSummary[]>([]);
+  const fetchedPairs = new Set<string>();
+  $effect(() => {
+    if (!brewery.hasOlder || history.busy || !history.hasMore) return;
+    const known = history.jobs;
+    const missing: { kind: string; input_id: string; key: string }[] = [];
+    for (const b of bundles) {
+      for (const kind of REPORT_KINDS) {
+        const key = `${kind}\u0000${b.id}`;
+        if (!fetchedPairs.has(key) && !latestVerdictJob(known, kind, b.id)) {
+          missing.push({ kind, input_id: b.id, key });
+        }
+      }
+    }
+    if (!missing.length) return;
+    for (const m of missing) fetchedPairs.add(m.key);
+    const abort = new AbortController();
+    void (async () => {
+      for (let i = 0; i < missing.length && !abort.signal.aborted; i += 4) {
+        const batch = await Promise.all(missing.slice(i, i + 4).map(async ({ kind, input_id }) => {
+          try {
+            const reply = await api.jobs({ kind, input_id, limit: 10 }, AbortSignal.any([abort.signal, AbortSignal.timeout(30_000)]));
+            return Array.isArray(reply.jobs) ? reply.jobs as JobSummary[] : [];
+          } catch {
+            return [];
+          }
+        }));
+        if (abort.signal.aborted) return;
+        const rows = batch.flat();
+        if (rows.length) {
+          brewery.remember(rows);
+          fallbackRows = mergeJobs(fallbackRows, rows);
+        }
+      }
+    })();
+    return () => abort.abort();
+  });
+  const jobs = $derived(fallbackRows.length ? mergeJobs(history.jobs, fallbackRows) : history.jobs);
   // Load terminal detail records for the latest verify/generate/evaluate job of each bundle.
   $effect(() => {
     for (const b of bundles) for (const kind of REPORT_KINDS) {
@@ -71,73 +115,97 @@
     ];
   }
 
+  // ---- Drafts & one-shot prefill ----
+  const draft = evaluateDraft;
+  $effect(() => () => draft.flushSubmitted());
+  $effect(() => {
+    if (jobPrefill.pending?.target !== 'evaluate') return;
+    const p = untrack(() => jobPrefill.take('evaluate'));
+    if (!p) return;
+    untrack(() => {
+      if (p.section === 'evaluate') {
+        draft.resetEvaluate();
+        if (p.bundle !== undefined) draft.eBundle = p.bundle;
+        if (p.host !== undefined) draft.eHost = p.host;
+        if (p.baseMode !== undefined) draft.eBaseMode = p.baseMode;
+        if (p.baseFile !== undefined) draft.eBaseFile = p.baseFile;
+        if (p.source !== undefined) draft.eSource = p.source;
+      } else if (p.section === 'baseline') {
+        draft.resetBaseline();
+        if (p.host !== undefined) draft.bHost = p.host;
+        if (p.baseMode === 'file' || p.baseMode === 'source') draft.bMode = p.baseMode;
+        if (p.baseFile !== undefined) draft.bFile = p.baseFile;
+        if (p.source !== undefined) draft.bSource = p.source;
+      } else if (p.section === 'generate') {
+        draft.resetGenerate();
+        if (p.bundle !== undefined) draft.gBundle = p.bundle;
+        if (p.host !== undefined) draft.gHost = p.host;
+        if (p.promptMode !== undefined) draft.gMode = p.promptMode;
+        if (p.promptId !== undefined) draft.gPromptId = p.promptId;
+        if (p.promptText !== undefined) draft.gText = p.promptText;
+        if (p.maxTokens !== undefined) draft.gMaxTokens = p.maxTokens;
+      }
+    });
+  });
+
   // ---- Generate ----
-  let gBundle = $state('');
-  let gHost = $state('');
-  let gMode = $state<'saved' | 'text'>('saved');
-  let gPromptId = $state('');
-  let gText = $state('');
-  let submittedText = $state('');
-  let gMaxTokens = $state<number>();
-  const invalidMax = $derived(gMaxTokens !== undefined && (!Number.isInteger(gMaxTokens) || gMaxTokens < 1 || gMaxTokens > 512));
-  unsavedChanges(() => gText !== '' && gText !== submittedText);
+  const invalidMax = $derived(draft.gMaxTokens !== undefined && (!Number.isInteger(draft.gMaxTokens) || draft.gMaxTokens < 1 || draft.gMaxTokens > 512));
   const gen = new Submitter('evaluate.generate');
-  const gHostBlockers = $derived(hostBlockers('generate', hostOf(gBundle, gHost)));
+  const gHostBlockers = $derived(hostBlockers('generate', hostOf(draft.gBundle, draft.gHost)));
   const gFields = $derived<Blocker[]>([
-    ...(!bundles.some((b) => b.id === gBundle && b.available !== false) ? [{ field: 'g-bundle', text: 'Select an available bundle.' }] : []),
-    ...(gMode === 'saved' && !prompts.some((p) => p.id === gPromptId) ? [{ field: 'g-prompt', text: 'Select a saved prompt.' }] : []),
-    ...(gMode === 'text' && !gText.trim() ? [{ field: 'g-text', text: 'Enter a prompt.' }] : []),
+    ...(!bundles.some((b) => b.id === draft.gBundle && b.available !== false) ? [{ field: 'g-bundle', text: 'Select an available bundle.' }] : []),
+    ...(draft.gMode === 'saved' && !prompts.some((p) => p.id === draft.gPromptId) ? [{ field: 'g-prompt', text: 'Select a saved prompt.' }] : []),
+    ...(draft.gMode === 'text' && !draft.gText.trim() ? [{ field: 'g-text', text: 'Enter a prompt.' }] : []),
     ...(invalidMax ? [{ field: 'g-max-tokens', text: 'Enter a whole number from 1 to 512.' }] : []),
   ]);
-  const generationJob = $derived<NewJob>({ kind: 'generate', host: gHost || undefined, input_ids: [gBundle],
-    prompt_id: gMode === 'saved' ? gPromptId : undefined, prompt: gMode === 'text' ? gText : undefined,
-    options: gMaxTokens === undefined ? undefined : { max_tokens: gMaxTokens } });
+  const generationJob = $derived<NewJob>({ kind: 'generate', host: draft.gHost || undefined, input_ids: [draft.gBundle],
+    prompt_id: draft.gMode === 'saved' ? draft.gPromptId : undefined, prompt: draft.gMode === 'text' ? draft.gText : undefined,
+    options: draft.gMaxTokens === undefined ? undefined : { max_tokens: draft.gMaxTokens } });
   async function generate(event: MouseEvent) {
     const request = generationJob;
     const job = await gen.submit(request, event);
-    if (job && request.prompt !== undefined) submittedText = request.prompt;
+    if (job) draft.gSubmitted = true;
   }
 
   // ---- Evaluate ----
-  let eBundle = $state('');
-  let eHost = $state('');
-  let eBaseMode = $state<'none' | 'file' | 'source'>('none');
-  let eBaseFile = $state('');
-  let eSource = $state('');
-  const eWorker = $derived(hostOf(eBundle, eHost));
+  const eWorker = $derived(hostOf(draft.eBundle, draft.eHost));
   const eSources = $derived(sources(eWorker));
   const ev = new Submitter('evaluate.gsm8k');
   const eHostBlockers = $derived(hostBlockers('evaluate', eWorker));
-  const usableBundle = $derived(bundles.some((b) => b.id === eBundle && b.available !== false));
+  const usableBundle = $derived(bundles.some((b) => b.id === draft.eBundle && b.available !== false));
   const eFields = $derived<Blocker[]>([
     ...(!usableBundle ? [{ field: 'e-bundle', text: 'Select an available bundle.' }] : []),
-    ...(eBaseMode === 'file' && !models.some((m) => m.id === eBaseFile && refResults.includes(m.kind) && m.available !== false) ?
-      [{ field: 'e-file', text: eBaseFile ? `Reference file ${eBaseFile} is not available. Select another file.` : 'Select reference results.' }] : []),
-    ...(eBaseMode === 'source' && !eSources.some((s) => s.id === eSource) ? [{ field: 'e-src', text: 'Select a reference endpoint.' }] : []),
+    ...(draft.eBaseMode === 'file' && !models.some((m) => m.id === draft.eBaseFile && refResults.includes(m.kind) && m.available !== false) ?
+      [{ field: 'e-file', text: draft.eBaseFile ? `Reference file ${draft.eBaseFile} is not available. Select another file.` : 'Select reference results.' }] : []),
+    ...(draft.eBaseMode === 'source' && !eSources.some((s) => s.id === draft.eSource) ? [{ field: 'e-src', text: 'Select a reference endpoint.' }] : []),
   ]);
   const evaluationJob = $derived<NewJob>({
-    kind: 'evaluate', host: eHost || undefined, input_ids: eBaseMode === 'file' ? [eBundle, eBaseFile] : [eBundle],
-    options: eBaseMode === 'source' ? { baseline_source: eSource } : undefined,
+    kind: 'evaluate', host: draft.eHost || undefined, input_ids: draft.eBaseMode === 'file' ? [draft.eBundle, draft.eBaseFile] : [draft.eBundle],
+    options: draft.eBaseMode === 'source' ? { baseline_source: draft.eSource } : undefined,
   });
+  async function submitEvaluation(event: MouseEvent) {
+    const job = await ev.submit(evaluationJob, event);
+    if (job) draft.eSubmitted = true;
+  }
 
   // ---- Reference ----
-  let bMode = $state<'file' | 'source'>('file');
-  let bFile = $state('');
-  let bHost = $state('');
-  let bSource = $state('');
-  const bWorker = $derived(hostOf(bMode === 'file' ? bFile : '', bHost));
+  const bWorker = $derived(hostOf(draft.bMode === 'file' ? draft.bFile : '', draft.bHost));
   const bSources = $derived(sources(bWorker));
   const base = new Submitter('evaluate.baseline');
   const bHostBlockers = $derived(hostBlockers('baseline', bWorker));
   const bFields = $derived<Blocker[]>([
-    ...(bMode === 'file' && !models.some(m => m.id === bFile && refResults.includes(m.kind) && m.available !== false) ?
+    ...(draft.bMode === 'file' && !models.some(m => m.id === draft.bFile && refResults.includes(m.kind) && m.available !== false) ?
       [{ field: 'b-file', text: 'Select available reference results or predictions.' }] : []),
-    ...(bMode === 'source' && !bHost ? [{ field: 'b-host', text: 'Select a host.' }] : []),
-    ...(bMode === 'source' && !bSources.some((s) => s.id === bSource) ? [{ field: 'b-src', text: 'Select a reference endpoint.' }] : []),
+    ...(draft.bMode === 'source' && !draft.bHost ? [{ field: 'b-host', text: 'Select a host.' }] : []),
+    ...(draft.bMode === 'source' && !bSources.some((s) => s.id === draft.bSource) ? [{ field: 'b-src', text: 'Select a reference endpoint.' }] : []),
   ]);
-  const baselineJob = $derived<NewJob>(bMode === 'file'
-    ? { kind: 'baseline', host: bHost || undefined, input_ids: [bFile] }
-    : { kind: 'baseline', host: bHost, input_ids: [], options: { baseline_source: bSource } });
+  const baselineJob = $derived<NewJob>(draft.bMode === 'file'
+    ? { kind: 'baseline', host: draft.bHost || undefined, input_ids: [draft.bFile] }
+    : { kind: 'baseline', host: draft.bHost, input_ids: [], options: { baseline_source: draft.bSource } });
+  async function submitBaseline(event: MouseEvent) {
+    const job = await base.submit(baselineJob, event);
+    if (job) draft.bSubmitted = true;
+  }
   const visible = $derived(visibleBlockers([...gFields, ...eFields, ...bFields], touched));
   const error = (field: string) => fieldError(visible, field);
 </script>
@@ -201,29 +269,29 @@
   <section class="panel" aria-labelledby="ev-h">
     <header><h3 id="ev-h" class="ph">GSM8K evaluation</h3></header>
     <WorkflowGate workflow="evaluate">
-      <div class="body stack">
+      <div class="body stack" oninput={() => { draft.eSubmitted = false; }} onchange={() => { draft.eSubmitted = false; }}>
         <Blockers blockers={eHostBlockers} />
-        <ModelSelect id="e-bundle" bind:value={() => usableBundle ? eBundle : '', (value) => { eBundle = value; }} kinds={BUNDLE_KINDS} label="Bundle" error={error('e-bundle')} onblur={touch('e-bundle')} />
-        <HostSelect bind:value={eHost} workflow="evaluate" kind="evaluate" label="Run on" optional optionalLabel="Host of the bundle" />
+        <ModelSelect id="e-bundle" bind:value={() => usableBundle ? draft.eBundle : '', (value) => { draft.eSubmitted = false; draft.eBundle = value; }} kinds={BUNDLE_KINDS} label="Bundle" error={error('e-bundle')} onblur={touch('e-bundle')} />
+        <HostSelect bind:value={draft.eHost} workflow="evaluate" kind="evaluate" label="Run on" optional optionalLabel="Host of the bundle" />
         <fieldset class="plain">
           <legend class="small muted">Scoring mode</legend>
           <div class="seg">
-            <label><input type="radio" name="evaluation-mode" bind:group={eBaseMode} value="none" /> Standalone score</label>
-            <label><input type="radio" name="evaluation-mode" bind:group={eBaseMode} value="file" /> Use a reference file</label>
-            <label><input type="radio" name="evaluation-mode" bind:group={eBaseMode} value="source" /> Use a reference endpoint</label>
+            <label><input type="radio" name="evaluation-mode" bind:group={draft.eBaseMode} value="none" /> Standalone score</label>
+            <label><input type="radio" name="evaluation-mode" bind:group={draft.eBaseMode} value="file" /> Use a reference file</label>
+            <label><input type="radio" name="evaluation-mode" bind:group={draft.eBaseMode} value="source" /> Use a reference endpoint</label>
           </div>
-          {#if eBaseMode === 'file'}
-            <ModelSelect bind:value={eBaseFile} kinds={refResults} label="Reference results" hint="Select results or predictions for the same GSM8K protocol. The reference can use a different model or precision." error={error('e-file')} onblur={touch('e-file')} />
-            {#if eBaseFile && eFields.some((item) => item.field === 'e-file')}
+          {#if draft.eBaseMode === 'file'}
+            <ModelSelect bind:value={draft.eBaseFile} kinds={refResults} label="Reference results" hint="Select results or predictions for the same GSM8K protocol. The reference can use a different model or precision." error={error('e-file')} onblur={touch('e-file')} />
+            {#if draft.eBaseFile && eFields.some((item) => item.field === 'e-file')}
               <p class="note warn break" role="status">{fieldError(eFields, 'e-file')}</p>
             {/if}
             {#if !models.some((model) => refResults.includes(model.kind))}
               <p class="hint">Register a reference file in <a href="#/library">Library</a>, or prepare reference results below.</p>
             {/if}
-          {:else if eBaseMode === 'source'}
+          {:else if draft.eBaseMode === 'source'}
             <div class="field">
               {#if eSources.length}
-                <Combobox bind:value={eSource} id="e-src" label="Reference endpoint" options={idOptions(eSources)} placeholder="Select an endpoint" emptyText="No endpoint matches." invalid={!!error('e-src')} describedby={error('e-src') ? 'e-src-error' : undefined} onblur={touch('e-src')} />
+                <Combobox bind:value={draft.eSource} id="e-src" label="Reference endpoint" options={idOptions(eSources)} placeholder="Select an endpoint" emptyText="No endpoint matches." invalid={!!error('e-src')} describedby={error('e-src') ? 'e-src-error' : undefined} onblur={touch('e-src')} />
                 <FieldError id="e-src-error" error={error('e-src')} />
               {:else if eWorker}
                 <p class="small muted">No reference endpoint on this host. <a href={evaluationSettings(eWorker)}>Set up an endpoint for {eWorker.name}</a>, or use a reference file.</p>
@@ -233,8 +301,7 @@
             </div>
           {/if}
         </fieldset>
-        {@render queue('Queue full GSM8K evaluation', eFields, eHostBlockers, ev, (e) =>
-          ev.submit(evaluationJob, e))}
+        {@render queue('Queue full GSM8K evaluation', eFields, eHostBlockers, ev, submitEvaluation)}
       </div>
     </WorkflowGate>
   </section>
@@ -242,36 +309,35 @@
   <section class="panel" aria-labelledby="ref-h">
     <header><h3 id="ref-h" class="ph">Prepare reference results</h3></header>
     <WorkflowGate workflow="baseline">
-      <div class="body stack">
+      <div class="body stack" oninput={() => { draft.bSubmitted = false; }} onchange={() => { draft.bSubmitted = false; }}>
         <Blockers blockers={bHostBlockers} />
         <p class="small muted">Import predictions from a reference model, or score a configured endpoint on the same questions.</p>
         <fieldset class="plain">
           <legend class="small muted">Reference input</legend>
           <div class="seg">
-            <label><input type="radio" name="reference-input" bind:group={bMode} value="file" /> Import a file</label>
-            <label><input type="radio" name="reference-input" bind:group={bMode} value="source" /> Use a reference endpoint</label>
+            <label><input type="radio" name="reference-input" bind:group={draft.bMode} value="file" /> Import a file</label>
+            <label><input type="radio" name="reference-input" bind:group={draft.bMode} value="source" /> Use a reference endpoint</label>
           </div>
         </fieldset>
         <div class="grid-2">
-          {#if bMode === 'file'}
+          {#if draft.bMode === 'file'}
             <div class="stack">
-              <ModelSelect id="b-file" bind:value={bFile} kinds={refResults} label="Reference results or predictions" error={error('b-file')} onblur={touch('b-file')} />
+              <ModelSelect id="b-file" bind:value={draft.bFile} kinds={refResults} label="Reference results or predictions" error={error('b-file')} onblur={touch('b-file')} />
               {#if !models.some((model) => refResults.includes(model.kind))}
                 <p class="hint">Register a reference file in <a href="#/library">Library</a>.</p>
               {/if}
             </div>
-            <HostSelect bind:value={bHost} workflow="baseline" kind="baseline" label="Run on" optional optionalLabel="Host of the file" />
+            <HostSelect bind:value={draft.bHost} workflow="baseline" kind="baseline" label="Run on" optional optionalLabel="Host of the file" />
           {:else}
-            <HostSelect id="b-host" bind:value={bHost} workflow="baseline" kind="baseline" label="Host" error={error('b-host')} onblur={touch('b-host')} />
+            <HostSelect id="b-host" bind:value={draft.bHost} workflow="baseline" kind="baseline" label="Host" error={error('b-host')} onblur={touch('b-host')} />
             <div class="field">
-              <Combobox bind:value={bSource} id="b-src" label="Reference endpoint" options={idOptions(bSources)} disabled={!bSources.length} placeholder={!bWorker ? 'Select a host first' : bSources.length ? 'Select an endpoint' : 'No endpoint on this host'} emptyText="No endpoint matches." invalid={!!error('b-src')} describedby={error('b-src') ? 'b-src-error' : undefined} onblur={touch('b-src')} />
+              <Combobox bind:value={draft.bSource} id="b-src" label="Reference endpoint" options={idOptions(bSources)} disabled={!bSources.length} placeholder={!bWorker ? 'Select a host first' : bSources.length ? 'Select an endpoint' : 'No endpoint on this host'} emptyText="No endpoint matches." invalid={!!error('b-src')} describedby={error('b-src') ? 'b-src-error' : undefined} onblur={touch('b-src')} />
               <FieldError id="b-src-error" error={error('b-src')} />
               {#if bWorker && !bSources.length}<span class="hint"><a href={evaluationSettings(bWorker)}>Set up a reference endpoint for {bWorker.name}</a>.</span>{/if}
             </div>
           {/if}
         </div>
-        {@render queue('Queue reference results', bFields, bHostBlockers, base, (e) =>
-          base.submit(baselineJob, e))}
+        {@render queue('Queue reference results', bFields, bHostBlockers, base, submitBaseline)}
       </div>
     </WorkflowGate>
   </section>
@@ -280,33 +346,33 @@
   <section class="panel" aria-labelledby="gen-h">
     <header><h3 id="gen-h" class="ph">Generate</h3></header>
     <WorkflowGate workflow="generate">
-      <div class="body stack">
+      <div class="body stack" oninput={() => { draft.gSubmitted = false; }} onchange={() => { draft.gSubmitted = false; }}>
         <Blockers blockers={gHostBlockers} />
-        <ModelSelect id="g-bundle" bind:value={gBundle} kinds={BUNDLE_KINDS} label="Bundle" error={error('g-bundle')} onblur={touch('g-bundle')} />
-        <HostSelect bind:value={gHost} workflow="generate" kind="generate" label="Run on" optional optionalLabel="Host of the bundle" hint="Needs a worker with an approved Halogen runtime. The run records which files it opens." />
+        <ModelSelect id="g-bundle" bind:value={draft.gBundle} kinds={BUNDLE_KINDS} label="Bundle" error={error('g-bundle')} onblur={touch('g-bundle')} />
+        <HostSelect bind:value={draft.gHost} workflow="generate" kind="generate" label="Run on" optional optionalLabel="Host of the bundle" hint="Needs a worker with an approved Halogen runtime. The run records which files it opens." />
         <fieldset class="plain">
           <legend class="small muted">Prompt source</legend>
           <div class="seg">
-            <label><input type="radio" name="generation-prompt" bind:group={gMode} value="saved" /> Saved prompt</label>
-            <label><input type="radio" name="generation-prompt" bind:group={gMode} value="text" /> Type a prompt</label>
+            <label><input type="radio" name="generation-prompt" bind:group={draft.gMode} value="saved" /> Saved prompt</label>
+            <label><input type="radio" name="generation-prompt" bind:group={draft.gMode} value="text" /> Type a prompt</label>
           </div>
-          {#if gMode === 'saved'}
+          {#if draft.gMode === 'saved'}
             <div class="field">
-              <Combobox bind:value={gPromptId} id="g-prompt" label="Saved prompt" labelHidden options={promptOptions(prompts)} disabled={!prompts.length} placeholder={prompts.length ? 'Select or type a prompt name' : 'No saved prompts'} emptyText="No saved prompt matches." invalid={!!error('g-prompt')} describedby={error('g-prompt') ? 'g-prompt-error' : undefined} onblur={touch('g-prompt')} />
+              <Combobox bind:value={draft.gPromptId} id="g-prompt" label="Saved prompt" labelHidden options={promptOptions(prompts)} disabled={!prompts.length} placeholder={prompts.length ? 'Select or type a prompt name' : 'No saved prompts'} emptyText="No saved prompt matches." invalid={!!error('g-prompt')} describedby={error('g-prompt') ? 'g-prompt-error' : undefined} onblur={touch('g-prompt')} />
               <FieldError id="g-prompt-error" error={error('g-prompt')} />
               {#if !prompts.length}<span class="hint">Save a prompt in <a href="#/library">Library</a>, or type a prompt for this run.</span>{/if}
             </div>
           {:else}
             <div class="field">
               <label for="g-text">Prompt text</label>
-              <textarea id="g-text" class="input" rows="3" bind:value={gText} aria-invalid={!!error('g-text')} aria-describedby={error('g-text') ? 'g-text-error' : undefined} onblur={touch('g-text')}></textarea>
+              <textarea id="g-text" class="input" rows="3" bind:value={draft.gText} aria-invalid={!!error('g-text')} aria-describedby={error('g-text') ? 'g-text-error' : undefined} onblur={touch('g-text')}></textarea>
               <FieldError id="g-text-error" error={error('g-text')} />
             </div>
           {/if}
         </fieldset>
         <div class="field">
           <label for="g-max-tokens">Maximum output tokens</label>
-          <input id="g-max-tokens" class="input num" type="number" min="1" max="512" step="1" bind:value={gMaxTokens}
+          <input id="g-max-tokens" class="input num" type="number" min="1" max="512" step="1" bind:value={draft.gMaxTokens}
             aria-invalid={invalidMax || undefined} aria-describedby="g-max-tokens-hint" />
           <span id="g-max-tokens-hint" class="hint">{invalidMax ? 'Enter a whole number from 1 to 512.' : 'Leave blank to use the default.'}</span>
         </div>

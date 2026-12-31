@@ -20,7 +20,7 @@ const JOB_ENDED_AT: &str = "iif(json_valid(body), coalesce(json_extract(body,'$.
      json_extract(body,'$.updated_at'), 0), 0)";
 const CONVERSION_ENDED_AT: &str =
     "iif(json_valid(body), coalesce(json_extract(body,'$.updated_at'), 0), 0)";
-const JOB_KIND: &str = "iif(json_valid(body), json_extract(body,'$.kind'), NULL)";
+pub(super) const JOB_KIND: &str = "iif(json_valid(body), json_extract(body,'$.kind'), NULL)";
 const HOST: &str = "iif(json_valid(body), json_extract(body,'$.host'), NULL)";
 const CONVERSION_FORMAT: &str =
     "iif(json_valid(body), coalesce(json_extract(body,'$.format'), 'hgn'), NULL)";
@@ -323,5 +323,55 @@ mod tests {
             let found = plan(&store.conn, &sql, args);
             assert!(found.contains(index), "{sql}: {found}");
         }
+        let dir_plan = plan(
+            &store.conn,
+            &format!(
+                "SELECT id FROM jobs WHERE +state='succeeded' AND result IS NOT NULL AND {JOB_KIND} IN (?1, ?2) ORDER BY seq DESC LIMIT 200"
+            ),
+            vec![
+                Sql::Text(brewery_worker::behavior_direction::JOB.into()),
+                Sql::Text(crate::directions::import::JOB.into()),
+            ],
+        );
+        assert!(dir_plan.contains("jobs_kind"), "{dir_plan}");
+        assert!(!dir_plan.contains("SCAN jobs"), "{dir_plan}");
+        let host_plan = plan(
+            &store.conn,
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE state IN ('queued','running') AND (json_extract(body,'$.host') = ? OR json_extract(body,'$.host') = 'auto'))",
+            vec![Sql::Text("a".into())],
+        );
+        assert!(host_plan.contains("jobs_queue"), "{host_plan}");
+        assert!(!host_plan.contains("SCAN jobs"), "{host_plan}");
+        let busy_plan = plan(
+            &store.conn,
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE state IN ('queued','running'))
+                 OR EXISTS(SELECT 1 FROM conversions WHERE state IN ('queued','running'))
+                 OR EXISTS(SELECT 1 FROM agent_sessions WHERE iif(json_valid(body), json_extract(body,'$.status'), NULL)='running')
+                 OR EXISTS(SELECT 1 FROM findings WHERE iif(json_valid(body), json_extract(body,'$.state'), NULL)='running')",
+            vec![],
+        );
+        for index in [
+            "jobs_queue",
+            "conversions_active",
+            "agent_sessions_running",
+            "findings_running",
+        ] {
+            assert!(busy_plan.contains(index), "missing {index}: {busy_plan}");
+        }
+        for table in ["jobs", "conversions", "agent_sessions", "findings"] {
+            assert!(
+                !format!("{busy_plan};").contains(&format!("SCAN {table};")),
+                "unexpected full table scan on {table}: {busy_plan}"
+            );
+        }
+        let pub_plan = plan(
+            &store.conn,
+            "SELECT EXISTS(SELECT 1 FROM jobs
+             WHERE state='succeeded' AND result IS NOT NULL
+               AND iif(json_valid(result), json_extract(result,'$.library_model_id'), NULL)=?1)",
+            vec![Sql::Text("m".into())],
+        );
+        assert!(pub_plan.contains("jobs_library_model"), "{pub_plan}");
+        assert!(!pub_plan.contains("SCAN jobs"), "{pub_plan}");
     }
 }

@@ -353,6 +353,14 @@ impl Cache {
             if !cached {
                 fs::create_dir_all(&staged)?;
                 atomic(&staged.join("manifest.json"), b)?;
+                let staged_bytes = offsets.iter().sum::<u64>();
+                let files_completed = b
+                    .files
+                    .iter()
+                    .zip(&offsets)
+                    .filter(|(entry, offset)| **offset == entry.bytes)
+                    .count() as u64;
+                write_staged_progress(&staged, staged_bytes, files_completed)?;
             }
         }
         Ok(Plan {
@@ -404,6 +412,9 @@ impl Cache {
             .truncate(false)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&p)?;
+        // Serialize concurrent writes to the same file only; sibling files in
+        // the same bundle transfer in parallel under the shared digest lock.
+        fs2::FileExt::lock_exclusive(&f)?;
         let current = f.metadata()?.len();
         ensure!(current <= entry.bytes && current >= offset, "offset gap");
         let (next, added) = if current > offset {
@@ -417,23 +428,16 @@ impl Cache {
             );
             f.seek(SeekFrom::Start(offset))?;
             f.write_all(&bytes)?;
-            f.sync_data()?;
             (offset + bytes.len() as u64, bytes.len() as u64)
         };
-        if let Some(progress) = progress {
-            let mut staged_bytes = 0;
-            let mut files_completed = 0;
-            for (i, e) in b.files.iter().enumerate() {
-                let path = staged.join(i.to_string());
-                let size = if path.exists() {
-                    regular(&path)?.metadata()?.len()
-                } else {
-                    0
-                };
-                ensure!(size <= e.bytes, "partial size exceeds expected length");
-                staged_bytes += size;
-                files_completed += u64::from(size == e.bytes);
-            }
+        drop(f);
+        let file_finished = u64::from(added > 0 && next == entry.bytes);
+        let totals = if added > 0 || progress.is_some() {
+            Some(update_staged_progress(&staged, &b, added, file_finished)?)
+        } else {
+            None
+        };
+        if let (Some(progress), Some((staged_bytes, files_completed))) = (progress, totals) {
             progress.reset("copy_input", ProgressUnit::Bytes, Some(b.bytes()?));
             progress.detail.completed = staged_bytes;
             progress.detail.files_completed = Some(files_completed);
@@ -514,9 +518,14 @@ impl Cache {
         }
         fs::create_dir_all(publish.join("data"))?;
         for (i, f) in b.files.iter().enumerate() {
+            let src = staged.join(i.to_string());
+            // Flush staged payload data once at seal time instead of per chunk.
+            if f.bytes > 0 {
+                regular(&src)?.sync_data()?;
+            }
             let p = publish.join("data").join(&f.path);
             fs::create_dir_all(p.parent().unwrap())?;
-            fs::hard_link(staged.join(i.to_string()), p)?;
+            fs::hard_link(src, p)?;
             progress.tick(false)?;
         }
         atomic(&publish.join("manifest.json"), &b)?;
@@ -660,6 +669,80 @@ fn regular_hash(
     Ok((bytes, format!("{:x}", hash.finalize())))
 }
 
+const STAGED_PROGRESS: &str = ".staged-progress";
+
+fn write_staged_progress(staged: &Path, bytes: u64, files_completed: u64) -> Result<()> {
+    let mut f = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(staged.join(STAGED_PROGRESS))?;
+    fs2::FileExt::lock_exclusive(&f)?;
+    let mut buf = [0u8; 16];
+    buf[..8].copy_from_slice(&bytes.to_le_bytes());
+    buf[8..].copy_from_slice(&files_completed.to_le_bytes());
+    f.seek(SeekFrom::Start(0))?;
+    f.write_all(&buf)?;
+    Ok(())
+}
+
+fn scan_staged_progress(staged: &Path, bundle: &Bundle) -> Result<(u64, u64)> {
+    let mut staged_bytes = 0u64;
+    let mut files_completed = 0u64;
+    for (i, e) in bundle.files.iter().enumerate() {
+        let path = staged.join(i.to_string());
+        let size = if path.exists() {
+            regular(&path)?.metadata()?.len()
+        } else {
+            0
+        };
+        ensure!(size <= e.bytes, "partial size exceeds expected length");
+        staged_bytes += size;
+        files_completed += u64::from(size == e.bytes);
+    }
+    Ok((staged_bytes, files_completed))
+}
+
+fn update_staged_progress(
+    staged: &Path,
+    bundle: &Bundle,
+    added_bytes: u64,
+    added_files: u64,
+) -> Result<(u64, u64)> {
+    let mut f = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(staged.join(STAGED_PROGRESS))?;
+    fs2::FileExt::lock_exclusive(&f)?;
+    let mut buf = [0u8; 16];
+    let (staged_bytes, files_completed) = if f.metadata()?.len() == 16 {
+        f.seek(SeekFrom::Start(0))?;
+        f.read_exact(&mut buf)?;
+        let bytes = u64::from_le_bytes(buf[..8].try_into().unwrap());
+        let files = u64::from_le_bytes(buf[8..].try_into().unwrap());
+        let total = bundle.bytes()?;
+        let next_bytes = bytes.saturating_add(added_bytes).min(total);
+        let next_files = files
+            .saturating_add(added_files)
+            .min(bundle.files.len() as u64);
+        (next_bytes, next_files)
+    } else {
+        scan_staged_progress(staged, bundle)?
+    };
+    if added_bytes > 0 || added_files > 0 || f.metadata()?.len() != 16 {
+        buf[..8].copy_from_slice(&staged_bytes.to_le_bytes());
+        buf[8..].copy_from_slice(&files_completed.to_le_bytes());
+        f.seek(SeekFrom::Start(0))?;
+        f.write_all(&buf)?;
+    }
+    Ok((staged_bytes, files_completed))
+}
+
 pub(crate) fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     (
         a.dev(),
@@ -678,4 +761,98 @@ pub(crate) fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
         b.ctime(),
         b.ctime_nsec(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incremental_staged_progress_tracks_parallel_writes_and_seals() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache {
+            complete: dir.path().join("complete"),
+            partial: dir.path().join("partial"),
+            reserve: 0,
+        };
+        fs::create_dir_all(&cache.complete).unwrap();
+        fs::create_dir_all(&cache.partial).unwrap();
+        let files_data = [
+            ("a.bin", b"alpha-content".as_slice()),
+            ("b.bin", b"bravo-payload-123".as_slice()),
+        ];
+        let entries: Vec<Entry> = files_data
+            .iter()
+            .map(|(name, data)| Entry {
+                path: (*name).into(),
+                bytes: data.len() as u64,
+                sha256: format!("{:x}", Sha256::digest(data)),
+            })
+            .collect();
+        let bundle = Bundle {
+            entry: ".".into(),
+            digest: tree_digest(&entries),
+            files: entries.clone(),
+        };
+        let mut noop = |_: &ProgressDetail| Ok(());
+        let plan = cache
+            .plan(
+                &bundle,
+                false,
+                &mut crate::progress::Reporter::new(&mut noop, None),
+            )
+            .unwrap();
+        assert!(!plan.cached);
+        assert_eq!(plan.offsets, vec![0, 0]);
+
+        let mut seen = Vec::new();
+        {
+            let mut capture = |d: &ProgressDetail| {
+                seen.push((d.completed, d.files_completed));
+                Ok(())
+            };
+            let mut reporter = crate::progress::Reporter::new(
+                &mut capture as &mut dyn FnMut(&ProgressDetail) -> Result<()>,
+                None,
+            );
+            let (next_a, added_a) = cache
+                .write(
+                    &bundle.digest,
+                    &entries[0],
+                    0,
+                    STANDARD.encode(files_data[0].1),
+                    Some(&mut reporter),
+                )
+                .unwrap();
+            assert_eq!((next_a, added_a), (entries[0].bytes, entries[0].bytes));
+
+            let (next_b, added_b) = cache
+                .write(
+                    &bundle.digest,
+                    &entries[1],
+                    0,
+                    STANDARD.encode(files_data[1].1),
+                    Some(&mut reporter),
+                )
+                .unwrap();
+            assert_eq!((next_b, added_b), (entries[1].bytes, entries[1].bytes));
+        }
+        assert_eq!(
+            seen,
+            vec![
+                (entries[0].bytes, Some(1)),
+                (entries[0].bytes + entries[1].bytes, Some(2)),
+            ]
+        );
+
+        let mut noop2 = |_: &ProgressDetail| Ok(());
+        cache
+            .seal(
+                &bundle.digest,
+                &mut crate::progress::Reporter::new(&mut noop2, None),
+            )
+            .unwrap();
+        assert!(cache.ready(&bundle.digest).is_dir());
+        assert!(!cache.staged(&bundle.digest).exists());
+    }
 }

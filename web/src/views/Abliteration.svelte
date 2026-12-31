@@ -2,6 +2,7 @@
   import { onMount, untrack } from 'svelte';
   import Badge from '../components/Badge.svelte';
   import JobLink from '../components/JobLink.svelte';
+  import LoadError from '../components/LoadError.svelte';
   import BiprojectedLaunch from '../components/abliteration/BiprojectedLaunch.svelte';
   import ContrastiveLoraLaunch from '../components/abliteration/ContrastiveLoraLaunch.svelte';
   import DirectionResult from '../components/abliteration/DirectionResult.svelte';
@@ -11,6 +12,7 @@
   import RotationSearch from '../components/trace/RotationSearch.svelte';
   import { abliterationKinds as kinds, behaviorNames, parseDirection, parseSearch, type DirectionArtifact } from '../lib/abliteration';
   import { JobHistory } from '../lib/job-history.svelte';
+  import { JobReader } from '../lib/job-reader.svelte';
   import OlderJobs from '../components/OlderJobs.svelte';
   import { api, ApiError, errorText, type DirectionSummary } from '../lib/api';
   import type { EvaluationSetSummary } from '../lib/contract.gen';
@@ -95,77 +97,82 @@
 
   // An ended job in the older pages does not change, so its arrival is not a reason to read again.
   const selectedState = $derived(brewery.state?.jobs.find(j => j.id === selected)?.state);
-  const isDirection = (job: JobSummary | undefined) =>
+  const isDirection = (job: JobSummary | undefined | null) =>
     job?.state === 'succeeded' && (job.kind === 'behavior_direction' || job.kind === 'imported_direction');
   const label = (job: JobSummary) => {
     const behavior = job.options?.behavior;
     return kinds[job.kind] + (typeof behavior === 'string' ? `: ${behaviorNames[behavior] ?? behavior}` : '');
   };
-  let detail = $state<JobDetail | null>(null);
+  const knownSelected = $derived(selected ? jobs.find((j) => j.id === selected) : undefined);
+  const knownDirection = $derived(isDirection(knownSelected));
+  // JobReader manages fetching, caching, state changes, and retry for non-direction jobs.
+  const reader = new JobReader(() => selected && !knownDirection ? { id: selected, state: selectedState } : null, { follow: 3000 });
+  const detail = $derived<JobDetail | null>(knownDirection ? (knownSelected as JobDetail) : reader.detail);
+
   let direction = $state<DirectionArtifact | null>(null);
+  let directionError = $state<string | null>(null);
+  let directionLoading = $state(false);
   let child = $state<ScratchRevision | null>(null);
   let childError = $state<string | null>(null);
-  let error = $state<string | null>(null);
-  let loading = $state(false);
   const search = $derived(detail && ['search_ablation', 'screen_hgn_ablation'].includes(detail.kind) ? parseSearch(detail.kind, detail.result) : null);
   const loraResult = $derived(detail && detail.kind === 'contrastive_lora' ? obj(detail.result) : null);
 
+  // Load direction artifact (v2 with v1 fallback) when the selected job is a succeeded direction.
+  const directionId = $derived(selected && detail && isDirection(detail) ? detail.id : null);
   $effect(() => {
-    const id = selected;
-    // Subscribe to state changes, not unrelated changes to the jobs list.
-    void selectedState;
-    const known = untrack(() => jobs.find(j => j.id === id));
+    const id = directionId;
+    direction = null;
+    directionError = null;
+    directionLoading = !!id;
+    if (!id) return;
     const abort = new AbortController();
     const signal = abort.signal;
-    detail = null;
-    direction = null;
-    child = null;
-    childError = null;
-    error = null;
-    loading = !!id;
-    async function load(id: string) {
-      // Current direction jobs write immutable version 2. Old jobs keep v1.
-      async function loadDirection() {
+    void (async () => {
+      try {
+        let raw: unknown;
         try {
-          return parseDirection(await api.direction(id, 2, signal));
+          raw = await api.direction(id, 2, signal);
         } catch (e) {
           if (!(e instanceof ApiError) || e.status !== 404) throw e;
-          return parseDirection(await api.direction(id, 1, signal));
+          raw = await api.direction(id, 1, signal);
         }
-      }
-      try {
-        if (known && isDirection(known)) {
-          const result = await loadDirection();
-          if (!signal.aborted) { direction = result; detail = known; }
-          return;
-        }
-        const row = await api.job(id, signal);
-        if (signal.aborted) return;
-        detail = row;
-        if (isDirection(row)) {
-          const result = await loadDirection();
-          if (!signal.aborted) direction = result;
-        } else if (row.kind === 'heretic' || row.kind === 'heretic_reproduce') {
-          const childId = obj(row.result)?.scratch_id;
-          if (typeof childId === 'string') {
-            try {
-              const rev = parseScratchRevision(await api.scratchRevision(childId, signal));
-              if (!rev) throw new Error('The controller sent a scratch revision in an unknown format.');
-              if (!signal.aborted) child = rev;
-            } catch (e) {
-              if (!signal.aborted) childError = errorText(e);
-            }
-          }
-        }
+        const parsed = parseDirection(raw);
+        if (!signal.aborted) direction = parsed;
       } catch (e) {
-        if (!signal.aborted) error = errorText(e);
+        if (!signal.aborted) directionError = errorText(e);
       } finally {
-        if (!signal.aborted) loading = false;
+        if (!signal.aborted) directionLoading = false;
       }
-    }
-    if (id) void load(id);
+    })();
     return () => abort.abort();
   });
+
+  // Load Heretic imported child scratch revision when present.
+  const hereticChildId = $derived.by(() => {
+    if (!detail || (detail.kind !== 'heretic' && detail.kind !== 'heretic_reproduce')) return null;
+    const id = obj(detail.result)?.scratch_id;
+    return typeof id === 'string' ? id : null;
+  });
+  $effect(() => {
+    const childId = hereticChildId;
+    child = null;
+    childError = null;
+    if (!childId) return;
+    const abort = new AbortController();
+    void (async () => {
+      try {
+        const rev = parseScratchRevision(await api.scratchRevision(childId, abort.signal));
+        if (!rev) throw new Error('The controller sent a scratch revision in an unknown format.');
+        if (!abort.signal.aborted) child = rev;
+      } catch (e) {
+        if (!abort.signal.aborted) childError = errorText(e);
+      }
+    })();
+    return () => abort.abort();
+  });
+
+  const error = $derived(directionError ?? (!knownDirection ? reader.error : null));
+  const loading = $derived(!!selected && (directionLoading || (!detail && !error)));
 </script>
 
 <div class="stack">
@@ -306,7 +313,11 @@
       {#if !selected}
         <p class="note">Select a run to read its results.</p>
       {:else if error}
-        <p class="note err" role="alert">Could not read the run: {error}</p>
+        {#if !knownDirection && !directionError}
+          <LoadError text="Could not read the run: {error}" retry={reader.retry} />
+        {:else}
+          <p class="note err" role="alert">Could not read the run: {error}</p>
+        {/if}
       {:else if loading}
         <p class="note" role="status">Reading run…</p>
       {:else if detail && Object.hasOwn(kinds, detail.kind)}

@@ -103,7 +103,21 @@ pub(crate) struct HfProbes(
     Mutex<BTreeMap<(String, Option<uuid::Uuid>), ProbeResult>>,
     // Completed probes, so that the dispatcher loop can report them.
     Arc<std::sync::atomic::AtomicU64>,
+    // Version bumped on start and completion to invalidate cached host views.
+    Arc<std::sync::atomic::AtomicU64>,
+    // Wakes the dispatcher loop when a probe finishes.
+    Arc<tokio::sync::Notify>,
 );
+
+impl HfProbes {
+    pub(crate) fn version(&self) -> u64 {
+        self.2.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.3.notified()
+    }
+}
 
 fn describe_readiness(host: &mut Host, capability: &str, result: &Readiness) {
     host.capabilities.insert(capability.into(), result.is_ok());
@@ -450,9 +464,12 @@ impl Dispatcher {
             probes.retain(|(id, route), _| id != &host || route.is_some() != editor.is_some());
             probes.insert((host.clone(), editor), result.clone());
         }
+        self.hf_probes.2.fetch_add(1, Ordering::Release);
         let dispatch = self.command.clone();
         let deadline = self.hf_probe_timeout;
         let completed = self.hf_probes.1.clone();
+        let version = self.hf_probes.2.clone();
+        let notify = self.hf_probes.3.clone();
         tokio::spawn(async move {
             let ready = match config {
                 Ok(config) => {
@@ -464,6 +481,8 @@ impl Dispatcher {
             };
             *result.lock().expect("HF probe result lock") = ProbeState::Complete(ready);
             completed.fetch_add(1, Ordering::Release);
+            version.fetch_add(1, Ordering::Release);
+            notify.notify_waiters();
         });
     }
 
@@ -585,10 +604,17 @@ impl Dispatcher {
                 {
                     let mut wire = serde_json::to_value(envelope)?;
                     wire.as_object_mut().unwrap().remove("scratch_pins");
-                    let source = &envelope.inputs[0];
+                    let source = envelope
+                        .inputs
+                        .first()
+                        .ok_or("indexed scratch job is missing its source input")?;
+                    let pin = envelope
+                        .scratch_pins
+                        .get(&source.path)
+                        .ok_or("indexed scratch job is missing its source pin")?;
                     wire["inputs"][0]
                         [brewery_worker::weight_source::scratch::indexed::GGUF_SOURCE] =
-                        serde_json::json!(envelope.scratch_pins[&source.path]);
+                        serde_json::json!(pin);
                     if !job.dispatch_resources.is_empty()
                         && (job.kind == brewery_worker::gguf_quality::STAGE || offline)
                     {
@@ -873,9 +899,13 @@ impl Dispatcher {
                 }
             };
             if (backend.is_some() || local.is_some()) && action != "settings-probe" {
-                return Err(fail(format!(
-                    "Independent executor {action} failed ({status})"
-                )));
+                let message = match sanitized_executor_error(&stdout) {
+                    Some(detail) => {
+                        format!("Independent executor {action} failed ({status}): {detail}")
+                    }
+                    None => format!("Independent executor {action} failed ({status})"),
+                };
+                return Err(fail(message));
             }
             let text = serde_json::from_slice::<Value>(&stdout)
                 .ok()
@@ -1098,7 +1128,15 @@ pub async fn run(app: Arc<App>, dispatch: Arc<Dispatcher>) -> Result<(), Error> 
         jobs.spawn(async move { run_job(&app, &dispatch, job, true).await });
     }
     let mut probed = 0;
+    let fallback = dispatch.poll.saturating_mul(5);
     loop {
+        let store_notified = app.store.dispatch_notified();
+        tokio::pin!(store_notified);
+        store_notified.as_mut().enable();
+        let probes_notified = dispatch.hf_probes.notified();
+        tokio::pin!(probes_notified);
+        probes_notified.as_mut().enable();
+
         let completed = dispatch.hf_probes.1.load(Ordering::Acquire);
         if completed != probed {
             probed = completed;
@@ -1118,7 +1156,9 @@ pub async fn run(app: Arc<App>, dispatch: Arc<Dispatcher>) -> Result<(), Error> 
         tokio::select! {
             Some(completed) = jobs.join_next() => completed??,
             Some(completed) = searches.join_next() => completed??,
-            () = sleep(dispatch.poll) => {},
+            () = store_notified => {},
+            () = probes_notified => {},
+            () = sleep(fallback) => {},
         }
     }
 }
@@ -1433,7 +1473,7 @@ async fn drive(
     job: &Job,
     recovered: bool,
 ) -> Result<(), Error> {
-    let envelope = app.with_store(|store| store.envelope(&job.id))?;
+    let envelope = app.read_store(|store| store.envelope(&job.id))?;
     if job.kind == brewery_worker::weight_spectra::JOB {
         let result = if recovered {
             Err("Controller interrupted the spectral job; submit a new job".into())
@@ -1471,7 +1511,7 @@ async fn drive(
         "cache_cleanup" => "cleanup",
         _ => "start",
     };
-    let settings = app.with_store(|store| store.job_settings(&job.id))?;
+    let settings = app.read_store(|store| store.job_settings(&job.id))?;
     let mut launch = !recovered;
     let mut established = false;
     let mut interrupt = false;
@@ -1489,7 +1529,7 @@ async fn drive(
     let mut interval = dispatch.poll;
     loop {
         let current = app
-            .with_store(|store| store.job(&job.id))?
+            .read_store(|store| store.job(&job.id))?
             .ok_or("active job disappeared")?;
         if launch && !current.cancel_requested && !interrupt {
             let mut hosts = app.effective_hosts_for_allocated()?;
@@ -1516,7 +1556,7 @@ async fn drive(
             {
                 worker_lanes::switch_formats(host, &settings.overrides);
             }
-            if app.with_store(|store| store.is_conversion_stage(&job.id))? {
+            if app.read_store(|store| store.is_conversion_stage(&job.id))? {
                 hosts = resumed(&hosts);
             }
             let allowed = candidates(job, &envelope, &hosts)
@@ -1789,7 +1829,10 @@ async fn drive(
                         let result = reply.result.map(Value::Object);
                         // Large file work must not run under the store lock.
                         let prepared = match &result {
-                            Some(result) if !current.cancel_requested => {
+                            Some(result)
+                                if !current.cancel_requested
+                                    && crate::scratch::needs_prepare(job) =>
+                            {
                                 crate::scratch::prepare(app, job, result.clone()).await
                             }
                             _ => None,
@@ -2040,6 +2083,8 @@ fn record_sample(app: &App, job: &Job, progress: Option<&str>, raw: Option<Box<R
     // A sample without text only replaces the detail.
     pending.0 = progress.or(pending.0.take());
     pending.1 = detail;
+    drop(samples);
+    app.store.notify_dispatch();
 }
 
 fn flush_samples(app: &App) -> Result<(), Error> {
@@ -2056,13 +2101,19 @@ fn flush_samples(app: &App) -> Result<(), Error> {
 
 async fn wait_for_cancel(app: &App, id: &str, poll: Duration) -> Result<(), Error> {
     loop {
+        let notified = app.store.dispatch_notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if app
             .read_store(|store| store.job(id))?
             .is_some_and(|job| job.cancel_requested)
         {
             return Ok(());
         }
-        sleep(poll).await;
+        tokio::select! {
+            () = notified => {},
+            () = sleep(poll) => {},
+        }
     }
 }
 
@@ -2127,6 +2178,30 @@ fn update_prepared(
 
 fn bounded(s: &str, max: usize) -> String {
     s[..s.floor_char_boundary(max)].to_owned()
+}
+
+/// Preserve structured JSON `{"error": "..."}` text from an independent local
+/// or backend executor only when it cannot leak host paths, tokens, or control
+/// characters. Raw stderr is never surfaced.
+fn sanitized_executor_error(stdout: &[u8]) -> Option<String> {
+    let text = serde_json::from_slice::<Value>(stdout)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })?;
+    let text = text.trim();
+    if text.is_empty()
+        || text.chars().any(char::is_control)
+        || text.contains('/')
+        || text.contains('\\')
+        || text.contains("hf_")
+    {
+        return None;
+    }
+    Some(bounded(text, 512))
 }
 
 #[cfg(test)]
@@ -2210,5 +2285,48 @@ mod child_tests {
     async fn stderr_keeps_its_last_bytes() {
         let tail = read_tail(&b"0123456789"[..], 4).await.unwrap();
         assert_eq!(tail, b"6789");
+    }
+
+    #[tokio::test]
+    async fn missing_indexed_scratch_pin_returns_error_instead_of_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let (dispatch, mut job) = dispatcher(dir.path(), "exit 1");
+        job.remote_editor = Some(uuid::Uuid::nil());
+        job.format = crate::gguf::Format::Gguf;
+        job.kind = "inspect".into();
+        let mut envelope: Envelope = serde_json::from_value(serde_json::json!({
+            "kind": "inspect",
+            "inputs": [{
+                "id": "m1", "name": "m1", "host": "a", "path": "/models/source", "kind": "hf"
+            }],
+            "options": {}
+        }))
+        .unwrap();
+        envelope
+            .scratch_pins
+            .insert("/models/other".into(), "a".repeat(64));
+        let err = dispatch
+            .call("start", &job, Some(&envelope), None)
+            .await
+            .err()
+            .expect("missing pin should fail cleanly");
+        assert!(err.to_string().contains("missing its source pin"), "{err}");
+    }
+
+    #[test]
+    fn sanitized_executor_error_filters_paths_tokens_and_controls() {
+        assert_eq!(
+            sanitized_executor_error(br#"{"error":"setting_unavailable: unsupported"}"#).as_deref(),
+            Some("setting_unavailable: unsupported")
+        );
+        for unsafe_payload in [
+            &b"raw stderr line"[..],
+            br#"{"error":""}"#,
+            br#"{"error":"cannot open /var/lib/private/token"}"#,
+            br#"{"error":"bad token hf_secretvalue123"}"#,
+            br#"{"error":"line1\nline2"}"#,
+        ] {
+            assert_eq!(sanitized_executor_error(unsafe_payload), None);
+        }
     }
 }

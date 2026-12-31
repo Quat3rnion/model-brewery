@@ -3,6 +3,7 @@
 import argparse
 import ipaddress
 import json
+import os
 import re
 import sys
 import time
@@ -22,13 +23,15 @@ class NoRedirect(HTTPRedirectHandler):
 def loopback(value):
     try:
         u = urlsplit(value)
+        host = u.hostname
         if (u.scheme == "http" and u.port and u.path in ("", "/") and not u.query and not u.fragment
                 and u.username is None and u.password is None and "%" not in u.netloc
-                and ipaddress.ip_address(u.hostname).is_loopback):
+                and host is not None
+                and (host == "localhost" or ipaddress.ip_address(host).is_loopback)):
             return f"http://{u.netloc}"
     except (ValueError, TypeError):
         pass
-    raise argparse.ArgumentTypeError("expected a numeric loopback HTTP URL with an explicit port")
+    raise argparse.ArgumentTypeError("expected a loopback HTTP URL with an explicit port")
 
 
 def uuid(value):
@@ -93,7 +96,8 @@ def sse(response, cursor, limit):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--url", type=loopback, default="http://127.0.0.1:4141")
+    p.add_argument("--url", type=loopback,
+                   default=os.environ.get("BREWERY_URL") or "http://127.0.0.1:4141")
     verbs = p.add_subparsers(dest="cmd", required=True)
     for cmd in ["describe", "state", "job", "progress", "cancel", "forget-model",
                 "conversion", "cancel-conversion"]:
@@ -196,7 +200,8 @@ def main():
                 delay = min(5, delay * 2)
             print(json.dumps({"id": a.id, "error": "wait timed out; no cancellation requested"}), file=sys.stderr)
             return 5
-        with opener.open(req, timeout=35) as response:
+        open_timeout = None if cmd == "events" else 35
+        with opener.open(req, timeout=open_timeout) as response:
             if cmd == "events":
                 if response.headers.get_content_type() != "text/event-stream":
                     raise ValueError("expected a controller event stream")

@@ -30,29 +30,56 @@ use brewery_worker::{
 };
 use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest as _, Sha256};
-use std::{collections::BTreeMap, net::SocketAddr, os::fd::AsRawFd, path::PathBuf, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    net::SocketAddr,
+    os::fd::AsRawFd,
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+};
 use tower::ServiceExt;
 use tower_http::{CompressionLevel, compression::CompressionLayer, services::ServeFile};
 
 type Shared = Arc<App>;
 type Result<T> = std::result::Result<T, ApiError>;
 
+struct FixedJson {
+    body: &'static str,
+    etag: OnceLock<String>,
+}
+
+impl FixedJson {
+    const fn new(body: &'static str) -> Self {
+        Self {
+            body,
+            etag: OnceLock::new(),
+        }
+    }
+
+    fn etag(&self) -> &str {
+        self.etag.get_or_init(|| {
+            let digest = format!("{:x}", Sha256::digest(self.body));
+            format!("W/\"{}\"", &digest[..32])
+        })
+    }
+}
+
+static OPENAPI_JSON: FixedJson = FixedJson::new(include_str!("../../../api/openapi.json"));
+static INTERP_BENCHMARK_JSON: FixedJson = FixedJson::new(include_str!(
+    "../../../qualification/interp_benchmark.v1.json"
+));
+static PROFILE_CATALOG_JSON: FixedJson = FixedJson::new(crate::profiles::CATALOG_JSON);
+static GGUF_CATALOG_JSON: FixedJson = FixedJson::new(crate::gguf::CATALOG_JSON);
+
 pub fn router(app: Shared, listen: SocketAddr, dist: PathBuf) -> Router {
     let api = Router::new()
         .route(
             "/openapi.json",
-            get(|headers: HeaderMap| async move {
-                fixed_json(&headers, include_str!("../../../api/openapi.json"))
-            }),
+            get(|headers: HeaderMap| async move { fixed_json(&headers, &OPENAPI_JSON) }),
         )
         .route(
             "/interp/benchmark",
-            get(|headers: HeaderMap| async move {
-                fixed_json(
-                    &headers,
-                    include_str!("../../../qualification/interp_benchmark.v1.json"),
-                )
-            }),
+            get(|headers: HeaderMap| async move { fixed_json(&headers, &INTERP_BENCHMARK_JSON) }),
         )
         .route("/state", get(state))
         .route(
@@ -123,15 +150,11 @@ pub fn router(app: Shared, listen: SocketAddr, dist: PathBuf) -> Router {
         )
         .route(
             "/profiles/catalog",
-            get(|headers: HeaderMap| async move {
-                fixed_json(&headers, crate::profiles::CATALOG_JSON)
-            }),
+            get(|headers: HeaderMap| async move { fixed_json(&headers, &PROFILE_CATALOG_JSON) }),
         )
         .route(
             "/profiles/gguf-catalog",
-            get(|headers: HeaderMap| async move {
-                fixed_json(&headers, crate::gguf::CATALOG_JSON)
-            }),
+            get(|headers: HeaderMap| async move { fixed_json(&headers, &GGUF_CATALOG_JSON) }),
         )
         .merge(crate::admin::router())
         .merge(crate::registered_evaluation::router())
@@ -183,9 +206,8 @@ pub fn router(app: Shared, listen: SocketAddr, dist: PathBuf) -> Router {
 
 /// A document that is built into the controller. A client that has it asks with
 /// its ETag and gets no body. The tag is weak: compression changes the bytes.
-fn fixed_json(headers: &HeaderMap, body: &'static str) -> Response {
-    let digest = format!("{:x}", Sha256::digest(body));
-    let tag = format!("W/\"{}\"", &digest[..32]);
+fn fixed_json(headers: &HeaderMap, doc: &'static FixedJson) -> Response {
+    let tag = doc.etag();
     let known = headers
         .get_all(header::IF_NONE_MATCH)
         .iter()
@@ -193,7 +215,7 @@ fn fixed_json(headers: &HeaderMap, body: &'static str) -> Response {
         .any(|value| value.split(',').any(|item| item.trim() == tag));
     let validators = [
         (header::CACHE_CONTROL, "no-cache".to_owned()),
-        (header::ETAG, tag),
+        (header::ETAG, tag.to_owned()),
     ];
     if known {
         return (StatusCode::NOT_MODIFIED, validators).into_response();
@@ -201,7 +223,7 @@ fn fixed_json(headers: &HeaderMap, body: &'static str) -> Response {
     (
         validators,
         [(header::CONTENT_TYPE, "application/json")],
-        body,
+        doc.body,
     )
         .into_response()
 }
@@ -225,7 +247,8 @@ async fn static_asset(dist: PathBuf, req: Request) -> Response {
     if relative.is_empty() || relative.ends_with('/') {
         path.push("index.html");
     }
-    let Ok(file) = brewery_worker::weight_source::open_regular_linked(&path) else {
+    let Ok(file) = crate::blocking(|| brewery_worker::weight_source::open_regular_linked(&path))
+    else {
         return StatusCode::NOT_FOUND.into_response();
     };
     // ServeFile reopens this pinned inode, not the request path. This keeps
@@ -351,19 +374,20 @@ async fn suggest_paths(
     payload: std::result::Result<Json<suggestions::Query>, JsonRejection>,
 ) -> Result<Json<Suggestions>> {
     let query = read(payload)?;
-    let hosts = app.effective_hosts().map_err(ApiError::storage)?;
-    if query.host == "auto" || !hosts.iter().any(|host| host.id == query.host) {
-        return Err(ApiError::bad("unknown worker host"));
-    }
-    if !query.valid_prefix() {
-        return Err(ApiError::bad(
-            "prefix must be empty or a normalized absolute path of at most 4096 bytes",
-        ));
-    }
-    let dispatch_config = app
-        .ssh_hosts
-        .config_for(&[&query.host])
-        .map_err(|message| ApiError(StatusCode::CONFLICT, message.into()))?;
+    let dispatch_config = crate::blocking(|| -> Result<_> {
+        let hosts = app.effective_hosts().map_err(ApiError::storage)?;
+        if query.host == "auto" || !hosts.iter().any(|host| host.id == query.host) {
+            return Err(ApiError::bad("unknown worker host"));
+        }
+        if !query.valid_prefix() {
+            return Err(ApiError::bad(
+                "prefix must be empty or a normalized absolute path of at most 4096 bytes",
+            ));
+        }
+        app.ssh_hosts
+            .config_for(&[&query.host])
+            .map_err(|message| ApiError(StatusCode::CONFLICT, message.into()))
+    })?;
     app.suggestions
         .get(query, dispatch_config)
         .await
@@ -384,11 +408,31 @@ async fn suggest_paths(
         })
 }
 
-async fn state(State(app): State<Shared>) -> Result<Json<Value>> {
+fn serialize_arc<T: serde::Serialize, S: serde::Serializer>(
+    value: &Arc<T>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    value.as_ref().serialize(serializer)
+}
+
+#[derive(serde::Serialize)]
+struct StateSnapshot {
+    hosts: Vec<crate::domain::Host>,
+    models: Vec<crate::domain::Model>,
+    prompts: Vec<crate::domain::Prompt>,
+    jobs: Vec<Job>,
+    ended_jobs_total: u64,
+    capabilities: BTreeMap<&'static str, bool>,
+    #[serde(serialize_with = "serialize_arc")]
+    eligibility: Arc<eligibility::Snapshot>,
+    event_cursor: i64,
+}
+
+async fn state(State(app): State<Shared>) -> Result<Json<StateSnapshot>> {
     crate::blocking(|| state_snapshot(&app)).map(Json)
 }
 
-fn state_snapshot(app: &App) -> Result<Value> {
+fn state_snapshot(app: &App) -> Result<StateSnapshot> {
     // Read the cursor before the data. Each change is then in the data or has
     // an ID after the cursor, so a client can only learn of it twice.
     let event_cursor = app
@@ -420,35 +464,37 @@ fn state_snapshot(app: &App) -> Result<Value> {
         .iter()
         .map(|&kind| (kind, hosts.iter().any(|host| host.capabilities[kind])))
         .collect();
-    Ok(json!({
-        "hosts": hosts,
-        "models": models,
-        "prompts": prompts,
-        "jobs": jobs,
-        "ended_jobs_total": ended_jobs,
-        "capabilities": capabilities,
-        "eligibility": eligibility::snapshot(&hosts),
-        "event_cursor": event_cursor,
-    }))
+    let eligibility = app.eligibility_snapshot(&hosts);
+    Ok(StateSnapshot {
+        hosts,
+        models,
+        prompts,
+        jobs,
+        ended_jobs_total: ended_jobs,
+        capabilities,
+        eligibility,
+        event_cursor,
+    })
 }
 
 async fn get_settings(State(app): State<Shared>) -> Result<Json<Value>> {
-    let store = app.store.lock().map_err(ApiError::storage)?;
-    let hosts = app.defined_hosts().map_err(ApiError::storage)?;
-    let effective = app.effective_hosts().map_err(ApiError::storage)?;
-    let views: Vec<_> = hosts
-        .iter()
-        .map(|host| {
-            app.settings.view(
-                &store,
-                host,
-                effective.iter().find(|entry| entry.id == host.id),
-                app.admin.is_some(),
-            )
-        })
-        .collect::<std::result::Result<_, _>>()
-        .map_err(ApiError::storage)?;
-    Ok(Json(json!({"hosts": views, "trace":app.trace_policy})))
+    app.read_store(|store| {
+        let hosts = app.defined_hosts().map_err(ApiError::storage)?;
+        let effective = app.effective_hosts().map_err(ApiError::storage)?;
+        let views: Vec<_> = hosts
+            .iter()
+            .map(|host| {
+                app.settings.view(
+                    store,
+                    host,
+                    effective.iter().find(|entry| entry.id == host.id),
+                    app.admin.is_some(),
+                )
+            })
+            .collect::<std::result::Result<_, _>>()
+            .map_err(ApiError::storage)?;
+        Ok(Json(json!({"hosts": views, "trace":app.trace_policy})))
+    })
 }
 
 async fn put_settings(
@@ -477,60 +523,64 @@ async fn put_settings(
                 "invalid settings request".into(),
             )
         })?;
-    let store = app.store.lock().map_err(ApiError::storage)?;
-    let hosts = app.defined_hosts().map_err(ApiError::storage)?;
-    let host = hosts
-        .iter()
-        .find(|host| host.id == id)
-        .ok_or_else(|| ApiError::not_found("host"))?;
-    let native = app.settings.native(&id);
-    if native.managed()
-        && let Some(admin) = &app.admin
-        && !admin
-            .effective_hosts(std::slice::from_ref(host), &app)
-            .map_err(ApiError::storage)?
+    crate::blocking(|| {
+        let store = app.store.lock().map_err(ApiError::storage)?;
+        let hosts = app.defined_hosts().map_err(ApiError::storage)?;
+        let host = hosts
             .iter()
-            .any(|active| active.id == id)
-    {
-        return Err(ApiError(
-            StatusCode::CONFLICT,
-            "worker disabled by infrastructure administration".into(),
-        ));
-    }
-    if native.managed() && store.host_has_jobs(&id).map_err(ApiError::storage)? {
-        return Err(ApiError(
-            StatusCode::CONFLICT,
-            "worker has queued or running jobs".into(),
-        ));
-    }
-    app.settings
-        .put(&store, host, native, settings, binding)
-        .map_err(|err| match err {
-            PutError::NotReady(reason) => ApiError(StatusCode::SERVICE_UNAVAILABLE, reason.into()),
-            PutError::Storage(error) => ApiError::storage(error),
-            PutError::Conflict => {
-                ApiError(StatusCode::CONFLICT, "settings revision conflict".into())
-            }
-            PutError::Invalid(error) => ApiError::bad(error),
-        })?;
-    store.record_hosts_changed(&id).map_err(ApiError::storage)?;
-    let effective = app.effective_hosts().map_err(ApiError::storage)?;
-    let view = app
-        .settings
-        .view(
-            &store,
-            host,
-            effective.iter().find(|entry| entry.id == id),
-            app.admin.is_some(),
-        )
-        .map_err(ApiError::storage)?;
-    Ok(Json(json!(view)))
+            .find(|host| host.id == id)
+            .ok_or_else(|| ApiError::not_found("host"))?;
+        let native = app.settings.native(&id);
+        if native.managed()
+            && let Some(admin) = &app.admin
+            && !admin
+                .effective_hosts(std::slice::from_ref(host), &app)
+                .map_err(ApiError::storage)?
+                .iter()
+                .any(|active| active.id == id)
+        {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "worker disabled by infrastructure administration".into(),
+            ));
+        }
+        if native.managed() && store.host_has_jobs(&id).map_err(ApiError::storage)? {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "worker has queued or running jobs".into(),
+            ));
+        }
+        app.settings
+            .put(&store, host, native, settings, binding)
+            .map_err(|err| match err {
+                PutError::NotReady(reason) => {
+                    ApiError(StatusCode::SERVICE_UNAVAILABLE, reason.into())
+                }
+                PutError::Storage(error) => ApiError::storage(error),
+                PutError::Conflict => {
+                    ApiError(StatusCode::CONFLICT, "settings revision conflict".into())
+                }
+                PutError::Invalid(error) => ApiError::bad(error),
+            })?;
+        store.record_hosts_changed(&id).map_err(ApiError::storage)?;
+        let effective = app.effective_hosts().map_err(ApiError::storage)?;
+        let view = app
+            .settings
+            .view(
+                &store,
+                host,
+                effective.iter().find(|entry| entry.id == id),
+                app.admin.is_some(),
+            )
+            .map_err(ApiError::storage)?;
+        Ok(Json(json!(view)))
+    })
 }
 
 const HF_STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 async fn get_hf_tokens(State(app): State<Shared>, headers: HeaderMap) -> Result<Json<Value>> {
-    let hosts = app.effective_hosts().map_err(ApiError::storage)?;
+    let hosts = crate::blocking(|| app.effective_hosts()).map_err(ApiError::storage)?;
     let operator = crate::hf_publish::authenticate(&app, &headers).is_ok();
     let app = &app;
     // Ask all workers at once: one slow SSH worker must not delay the others.
@@ -538,7 +588,7 @@ async fn get_hf_tokens(State(app): State<Shared>, headers: HeaderMap) -> Result<
         let configured = if app.hf_tokens.uses_worker_settings(&host.id) {
             if !(operator
                 && hf_token_enabled(host)
-                && app.hf_tokens.worker_slot_allowed(&host.id, false))
+                && crate::blocking(|| app.hf_tokens.worker_slot_allowed(&host.id, false)))
             {
                 return None;
             }
@@ -552,9 +602,11 @@ async fn get_hf_tokens(State(app): State<Shared>, headers: HeaderMap) -> Result<
             .await
             .ok()??
         } else if host.capabilities["hf_download"] {
-            hf_tokens::PrivateFile::open(app.hf_tokens.file(&host.id, false)?)
-                .and_then(|file| file.configured())
-                .ok()?
+            crate::blocking(|| {
+                hf_tokens::PrivateFile::open(app.hf_tokens.file(&host.id, false)?)
+                    .and_then(|file| file.configured())
+                    .ok()
+            })?
         } else {
             return None;
         };
@@ -642,7 +694,7 @@ async fn set_hf_token(
     if app.hf_tokens.uses_worker_settings(&id) {
         return worker_hf_token(app, &id, &headers, Some(set.token), lease).await;
     }
-    change_hf_token(&app, &id, Some(&set.token))
+    crate::blocking(|| change_hf_token(&app, &id, Some(&set.token)))
 }
 
 async fn remove_hf_token(
@@ -656,7 +708,7 @@ async fn remove_hf_token(
     if app.hf_tokens.uses_worker_settings(&id) {
         return worker_hf_token(app, &id, &headers, None, lease).await;
     }
-    change_hf_token(&app, &id, None)
+    crate::blocking(|| change_hf_token(&app, &id, None))
 }
 
 fn hf_token_enabled(host: &crate::domain::Host) -> bool {
@@ -697,23 +749,27 @@ async fn worker_hf_token(
     lease: Option<axum::Extension<MutationLease>>,
 ) -> Result<Json<Value>> {
     crate::hf_publish::authenticate(&app, headers)?;
-    let host = app
-        .effective_hosts()
-        .map_err(ApiError::storage)?
-        .into_iter()
-        .find(|host| host.id == id && hf_token_enabled(host));
-    let Some(host) = host.filter(|_| app.hf_tokens.worker_slot_allowed(id, token.is_none())) else {
-        return Err(ApiError(
+    let removing = token.is_none();
+    let host = crate::blocking(|| -> Result<_> {
+        let host = app
+            .effective_hosts()
+            .map_err(ApiError::storage)?
+            .into_iter()
+            .find(|host| host.id == id && hf_token_enabled(host));
+        Ok(host.filter(|_| app.hf_tokens.worker_slot_allowed(id, removing)))
+    })?
+    .ok_or_else(|| {
+        ApiError(
             StatusCode::CONFLICT,
             "worker is not enabled for Hugging Face token settings".into(),
-        ));
-    };
+        )
+    })?;
     let worker = id.to_owned();
     // A disconnected HTTP client must not release the reservation while the
     // dispatcher is still performing the token change.
     let configured = tokio::spawn(async move {
         let _lease = lease;
-        let _reservation = {
+        let _reservation = crate::blocking(|| {
             let store = app.store.lock().map_err(ApiError::storage)?;
             if store.host_has_jobs(&worker).map_err(ApiError::storage)? {
                 return Err(ApiError(
@@ -726,8 +782,8 @@ async fn worker_hf_token(
                     StatusCode::CONFLICT,
                     "worker token mutation in progress".into(),
                 )
-            })?
-        };
+            })
+        })?;
         hf_shared_slot(&app, &host).await?;
         let result = if let Some(token) = token {
             app.dispatcher
@@ -912,10 +968,7 @@ async fn add_model(
 
 async fn delete_model(State(app): State<Shared>, Path(id): Path<String>) -> Result<StatusCode> {
     if !app
-        .store
-        .lock()
-        .map_err(ApiError::storage)?
-        .delete_model(&id)
+        .with_store(|store| store.delete_model(&id))
         .map_err(ApiError::storage)?
     {
         return Err(ApiError::not_found("model"));
@@ -949,10 +1002,7 @@ async fn update_prompt(
 ) -> Result<Json<crate::domain::Prompt>> {
     let prompt = read(payload)?.validate_with_id(id).map_err(ApiError::bad)?;
     if !app
-        .store
-        .lock()
-        .map_err(ApiError::storage)?
-        .update_prompt(&prompt)
+        .with_store(|store| store.update_prompt(&prompt))
         .map_err(ApiError::storage)?
     {
         return Err(ApiError::not_found("prompt"));
@@ -963,10 +1013,7 @@ async fn update_prompt(
 async fn delete_prompt(State(app): State<Shared>, Path(id): Path<String>) -> Result<StatusCode> {
     use crate::store::PromptDeletion;
     match app
-        .store
-        .lock()
-        .map_err(ApiError::storage)?
-        .delete_prompt(&id)
+        .with_store(|store| store.delete_prompt(&id))
         .map_err(ApiError::storage)?
     {
         PromptDeletion::Deleted => Ok(StatusCode::NO_CONTENT),
@@ -1341,7 +1388,7 @@ fn enqueue_job(
     app: &App,
     store: &Store,
     hosts: &[crate::domain::Host],
-    tx: rusqlite::Transaction<'_>,
+    tx: crate::store::SubmissionTx<'_>,
     fingerprint: &dedupe::Request,
     job: Job,
     mut envelope: Envelope,
@@ -1591,10 +1638,7 @@ async fn trace_slice(
     };
     slice.check().map_err(|e| ApiError::bad(e.to_string()))?;
     let job = app
-        .store
-        .lock()
-        .map_err(ApiError::storage)?
-        .job(&id)
+        .read_store(|store| store.job(&id))
         .map_err(ApiError::storage)?
         .filter(|j| j.kind == trace::JOB && j.state == JobState::Succeeded)
         .ok_or_else(|| ApiError::not_found("trace result"))?;
@@ -1615,8 +1659,9 @@ async fn trace_slice(
 }
 
 async fn list_profiles(State(app): State<Shared>) -> Result<Json<Vec<crate::profiles::Profile>>> {
-    let store = app.store.lock().map_err(ApiError::storage)?;
-    Ok(Json(store.profiles().map_err(ApiError::storage)?))
+    app.read_store(|store| store.profiles())
+        .map(Json)
+        .map_err(ApiError::storage)
 }
 
 async fn profile_export_options(
@@ -1629,10 +1674,7 @@ async fn profile_export_options(
         return Err(ApiError::bad("invalid profile revision"));
     }
     let encoder = app
-        .store
-        .lock()
-        .map_err(ApiError::storage)?
-        .profile(&revision)
+        .read_store(|store| store.profile(&revision))
         .map_err(ApiError::storage)?
         .ok_or_else(|| ApiError::not_found("profile revision"))?
         .format();
@@ -1668,15 +1710,16 @@ async fn save_profile(
     payload: std::result::Result<Json<crate::profiles::NewProfile>, JsonRejection>,
 ) -> Result<(StatusCode, Json<crate::profiles::Profile>)> {
     let profile = read(payload)?.save().map_err(ApiError::bad)?;
-    let store = app.store.lock().map_err(ApiError::storage)?;
-    if store.save_profile(&profile).map_err(ApiError::storage)? {
-        return Ok((StatusCode::CREATED, Json(profile)));
-    }
-    let existing = store
-        .profile(profile.revision())
-        .map_err(ApiError::storage)?
-        .ok_or_else(|| ApiError::storage("profile revision missing after save"))?;
-    Ok((StatusCode::OK, Json(existing)))
+    app.with_store(|store| {
+        if store.save_profile(&profile).map_err(ApiError::storage)? {
+            return Ok((StatusCode::CREATED, Json(profile)));
+        }
+        let existing = store
+            .profile(profile.revision())
+            .map_err(ApiError::storage)?
+            .ok_or_else(|| ApiError::storage("profile revision missing after save"))?;
+        Ok((StatusCode::OK, Json(existing)))
+    })
 }
 
 pub(crate) async fn add_conversion(
@@ -1739,10 +1782,10 @@ async fn conversion_eligibility(
     payload: std::result::Result<Json<NewConversion>, JsonRejection>,
 ) -> Result<Json<Value>> {
     let request = read(payload)?;
-    let admitted = {
-        let store = app.store.lock().map_err(ApiError::storage)?;
-        admit_conversion(&app, &store, request, &[])
-    };
+    let admitted = app.read_store(|store| {
+        let _snapshot = store.snapshot().map_err(ApiError::storage)?;
+        admit_conversion(&app, store, request, &[])
+    });
     let decision = match admitted {
         Ok(Ok((row, job, envelope))) => {
             let reason = if crate::gguf::needs_eligibility_probe(&row, &envelope) {
@@ -1947,6 +1990,7 @@ async fn list_jobs(
     filter.host = query.host.as_deref();
     filter.input_id = query.input_id.as_deref();
     app.read_store(|store| {
+        let _snapshot = store.snapshot().map_err(ApiError::storage)?;
         let page = store.job_page(&filter).map_err(ApiError::storage)?;
         Ok(Json(json!({
             "jobs": page.rows,
@@ -1970,6 +2014,7 @@ async fn conversion_history(
     filter.kind = query.format.as_deref();
     filter.host = query.host.as_deref();
     app.read_store(|store| {
+        let _snapshot = store.snapshot().map_err(ApiError::storage)?;
         let page = store.conversion_page(&filter).map_err(ApiError::storage)?;
         Ok(Json(json!({
             "conversions": page.rows,
@@ -2105,5 +2150,31 @@ pub(crate) async fn json_errors(request: Request, next: Next) -> Response {
     match axum::body::to_bytes(response.into_body(), 4096).await {
         Ok(text) => envelope(status, error_code(status), &String::from_utf8_lossy(&text)),
         Err(_) => envelope(status, error_code(status), "request rejected"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_json_caches_etag_and_answers_not_modified() {
+        static DOC: FixedJson = FixedJson::new(r#"{"ok":true}"#);
+        let first_tag = DOC.etag();
+        let second_tag = DOC.etag();
+        assert!(std::ptr::eq(first_tag, second_tag));
+        assert!(first_tag.starts_with("W/\""));
+
+        let response = fixed_json(&HeaderMap::new(), &DOC);
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::ETAG], first_tag);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_str(first_tag).unwrap(),
+        );
+        let cached = fixed_json(&headers, &DOC);
+        assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
     }
 }

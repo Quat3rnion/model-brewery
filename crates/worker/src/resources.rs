@@ -148,7 +148,12 @@ pub fn engine_job(kind: &str) -> bool {
             | crate::damage::JOB
             | crate::behavior_direction::JOB
             | crate::qwen4_direction::SCREEN
+            | crate::ablation_search::SCREEN
             | crate::ablation_search::hgn::JOB
+            | crate::heretic::RUN
+            | crate::heretic::REPRODUCE
+            | crate::hgn_edit::JOB
+            | crate::hgn_checks::JOB
             | crate::scratch_eval::GGUF
             | crate::scratch_eval::CHECKS
             | crate::judge::JOB
@@ -197,6 +202,33 @@ mod tests {
             disk_reserve_bytes: Some(8192),
         };
         for kind in [STAGE, JOB, crate::portable_inspect::JOB] {
+            assert_eq!(
+                managed.for_job(kind),
+                Limits {
+                    concurrency: None,
+                    ..managed
+                },
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn screen_heretic_and_hgn_jobs_are_engine_jobs_with_launch_limits() {
+        let managed = Limits {
+            concurrency: Some(2),
+            cpu_threads: Some(4),
+            min_free_ram_bytes: Some(8192),
+            disk_reserve_bytes: Some(16384),
+        };
+        for kind in [
+            crate::ablation_search::SCREEN,
+            crate::heretic::RUN,
+            crate::heretic::REPRODUCE,
+            crate::hgn_edit::JOB,
+            crate::hgn_checks::JOB,
+        ] {
+            assert!(engine_job(kind), "{kind} must be an engine job");
             assert_eq!(
                 managed.for_job(kind),
                 Limits {

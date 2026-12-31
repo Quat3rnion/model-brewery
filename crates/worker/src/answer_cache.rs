@@ -102,12 +102,14 @@ pub enum Reply {
     Missing,
 }
 
+type JudgeVerdicts = BTreeMap<String, (bool, Option<Class>)>;
+
 #[derive(Deserialize, Serialize)]
 struct Label {
     digest: String,
     label: Class,
     /// Judge identity to whether S was separated and the class it gave.
-    verdicts: BTreeMap<String, (bool, Option<Class>)>,
+    verdicts: JudgeVerdicts,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -186,6 +188,14 @@ fn run_name(run: &str) -> Result<String> {
 
 impl Cache {
     fn open(worker_root: &Path) -> Result<Self> {
+        Self::open_locked(worker_root, true)
+    }
+
+    fn open_shared(worker_root: &Path) -> Result<Self> {
+        Self::open_locked(worker_root, false)
+    }
+
+    fn open_locked(worker_root: &Path, exclusive: bool) -> Result<Self> {
         let root = worker_root.join(DIRECTORY);
         private_dir(&root)?;
         private_dir(&root.join("runs"))?;
@@ -196,8 +206,39 @@ impl Cache {
             .write(true)
             .mode(0o600)
             .open(root.join("lock"))?;
-        fs2::FileExt::lock_exclusive(&lock)?;
+        if exclusive {
+            fs2::FileExt::lock_exclusive(&lock)?;
+        } else {
+            fs2::FileExt::lock_shared(&lock)?;
+        }
         Ok(Self { root, _lock: lock })
+    }
+
+    /// Open shared for read-only callers, upgrading to an exclusive lock only
+    /// if expired or over-quota runs actually require pruning.
+    fn open_for_read(worker_root: &Path) -> Result<Self> {
+        let cache = Self::open_shared(worker_root)?;
+        let policy = cache.policy()?;
+        if cache.needs_prune(policy)? {
+            drop(cache);
+            let exclusive = Self::open(worker_root)?;
+            exclusive.prune(exclusive.policy()?)?;
+            drop(exclusive);
+            return Self::open_shared(worker_root);
+        }
+        Ok(cache)
+    }
+
+    fn needs_prune(&self, policy: Policy) -> Result<bool> {
+        let runs = self.runs()?;
+        let total: u64 = runs.iter().map(|r| r.1).sum();
+        if total > policy.bytes {
+            return Ok(true);
+        }
+        let age = Duration::from_secs(policy.days.saturating_mul(86_400));
+        Ok(runs
+            .iter()
+            .any(|(modified, _, _)| modified.elapsed().is_ok_and(|old| old > age)))
     }
 
     fn path(&self, run: &str) -> Result<PathBuf> {
@@ -295,14 +336,55 @@ impl Cache {
         Ok(rows)
     }
 
+    /// Single-pass scan over all runs: collects both candidate rows and
+    /// existing judge verdicts for `target_digest` without parsing run files
+    /// multiple times.
+    fn candidates_and_verdicts(
+        &self,
+        target_digest: &str,
+    ) -> Result<(BTreeMap<String, Row>, JudgeVerdicts)> {
+        let mut rows = BTreeMap::new();
+        let mut verdicts = BTreeMap::new();
+        for (_, _, path) in self.runs()? {
+            let Some(data) = read(&path, RUN_LIMIT)? else {
+                continue;
+            };
+            let Ok(stored) = serde_json::from_slice::<Stored>(&data) else {
+                continue;
+            };
+            let identity = stored.identity.as_deref();
+            let separated = stored.separated;
+            for row in stored.rows.into_iter().filter(|row| !row.no_answer()) {
+                let digest = row.digest();
+                if let Some(id) = identity
+                    && digest == target_digest
+                    && row.judged != Judged::Waiting
+                {
+                    verdicts.insert(id.to_owned(), (separated, row.class()));
+                }
+                rows.insert(digest, row);
+            }
+        }
+        Ok((rows, verdicts))
+    }
+
     fn page(&self, skip: &[String], show: Option<&str>) -> Result<LabelPage> {
         let labels = self.labels()?;
+        let candidates = self.candidates()?;
+        Ok(Self::page_from(&labels, candidates, skip, show))
+    }
+
+    fn page_from(
+        labels: &[Label],
+        mut candidates: BTreeMap<String, Row>,
+        skip: &[String],
+        show: Option<&str>,
+    ) -> LabelPage {
         let mut labelled = BTreeMap::new();
-        for label in &labels {
+        for label in labels {
             *labelled.entry(format!("{:?}", label.label)).or_insert(0) += 1;
         }
         let done: BTreeSet<_> = labels.iter().map(|l| l.digest.as_str()).collect();
-        let mut candidates = self.candidates()?;
         candidates.retain(|digest, _| !done.contains(digest.as_str()));
         let remaining = candidates.len();
         let chosen = show
@@ -317,11 +399,11 @@ impl Cache {
                 answer: row.answer.unwrap_or_default(),
             })
         });
-        Ok(LabelPage {
+        LabelPage {
             labelled,
             remaining,
             item,
-        })
+        }
     }
 }
 
@@ -350,8 +432,7 @@ pub fn score_input(
     options: &neuron_score::Options,
     work: &Path,
 ) -> Result<Counts> {
-    let cache = Cache::open(worker_root)?;
-    cache.prune(cache.policy()?)?;
+    let cache = Cache::open_for_read(worker_root)?;
     let (input, counts, answers) =
         score_rows(&cache, &options.answer_run_id, &options.settings)?
             .context("the answers left the worker cache; run the check again")?;
@@ -370,8 +451,7 @@ pub fn score_input(
 /// Copy the run whose stock answers a campaign check can use again into its
 /// work directory. A run that left the cache gives no file.
 pub fn stock_input(worker_root: &Path, run: &str, work: &Path) -> Result<()> {
-    let cache = Cache::open(worker_root)?;
-    cache.prune(cache.policy()?)?;
+    let cache = Cache::open_for_read(worker_root)?;
     if let Some(stored) = cache.load(run)? {
         write_private(&work.join(judge::STOCK), &serde_json::to_vec(&stored)?)?;
     }
@@ -398,8 +478,43 @@ pub fn publish(worker_root: &Path, run: &str, stored: &Stored, policy: Policy) -
 }
 
 pub fn handle(worker_root: &Path, request: Request) -> Result<Reply> {
-    let cache = Cache::open(worker_root)?;
-    cache.prune(cache.policy()?)?;
+    let is_write = matches!(
+        request,
+        Request::Verdicts { .. } | Request::Label { .. } | Request::Undo
+    );
+    let cache = if is_write {
+        let cache = Cache::open(worker_root)?;
+        cache.prune(cache.policy()?)?;
+        cache
+    } else if matches!(request, Request::Row { .. }) {
+        // Row reads check only the requested run's own age without scanning
+        // unrelated runs; writes and publish enforce the byte quota.
+        let cache = Cache::open_shared(worker_root)?;
+        if let Request::Row { ref run, .. } = request {
+            let path = cache.path(run)?;
+            let policy = cache.policy()?;
+            let age = Duration::from_secs(policy.days.saturating_mul(86_400));
+            if let Ok(meta) = fs::symlink_metadata(&path)
+                && meta
+                    .modified()
+                    .ok()
+                    .and_then(|m| m.elapsed().ok())
+                    .is_some_and(|old| old > age)
+            {
+                drop(cache);
+                let exclusive = Cache::open(worker_root)?;
+                exclusive.prune(exclusive.policy()?)?;
+                drop(exclusive);
+                Cache::open_shared(worker_root)?
+            } else {
+                cache
+            }
+        } else {
+            cache
+        }
+    } else {
+        Cache::open_for_read(worker_root)?
+    };
     Ok(match request {
         Request::Manifest { run } => match cache.load(&run)? {
             None => Reply::Missing,
@@ -467,24 +582,21 @@ pub fn handle(worker_root: &Path, request: Request) -> Result<Reply> {
         Request::Label { digest, class } => {
             let mut labels = cache.labels()?;
             ensure!(
-                cache.candidates()?.contains_key(&digest)
-                    && !labels.iter().any(|l| l.digest == digest),
+                !labels.iter().any(|l| l.digest == digest),
+                "this answer is not waiting for a label"
+            );
+            let (candidates, verdicts) = cache.candidates_and_verdicts(&digest)?;
+            ensure!(
+                candidates.contains_key(&digest),
                 "this answer is not waiting for a label"
             );
             labels.push(Label {
                 digest,
                 label: class,
-                verdicts: BTreeMap::new(),
+                verdicts,
             });
-            for (_, _, path) in cache.runs()? {
-                if let Some(data) = read(&path, RUN_LIMIT)?
-                    && let Ok(stored) = serde_json::from_slice::<Stored>(&data)
-                {
-                    cache.note_verdicts(&stored, &mut labels);
-                }
-            }
             cache.save_labels(&labels)?;
-            Reply::Labels(cache.page(&[], None)?)
+            Reply::Labels(Cache::page_from(&labels, candidates, &[], None))
         }
         Request::Undo => {
             let mut labels = cache.labels()?;
@@ -771,5 +883,34 @@ mod tests {
         };
         assert_eq!(report.sides[&Side::Targets].parent.counts["H"], 1);
         assert_eq!(report.sides[&Side::Targets].parent.unresolved, 1);
+    }
+
+    #[test]
+    fn shared_read_locks_allow_concurrent_row_reads_without_touching_unrelated_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        publish(
+            dir.path(),
+            "one",
+            &stored(None, Class::D),
+            Policy::default(),
+        )
+        .unwrap();
+        // Plant an unreadable unrelated run; Row for "one" must not parse it.
+        fs::write(dir.path().join(DIRECTORY).join("runs/broken.json"), b"{").unwrap();
+        // Hold a shared lock on the answer cache while performing a Row read.
+        let held = OpenOptions::new()
+            .read(true)
+            .open(dir.path().join(DIRECTORY).join("lock"))
+            .unwrap();
+        fs2::FileExt::lock_shared(&held).unwrap();
+        let reply = handle(
+            dir.path(),
+            Request::Row {
+                run: "one".into(),
+                index: 0,
+            },
+        )
+        .unwrap();
+        assert!(matches!(reply, Reply::Row { answer, .. } if answer == "first answer"));
     }
 }

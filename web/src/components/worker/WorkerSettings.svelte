@@ -1,6 +1,6 @@
 <script lang="ts">
   // All settings of one worker, in one order: status, weights, folders, resources, limits, tools, admission.
-  import { tick, untrack, type Snippet } from 'svelte';
+  import { onDestroy, tick, untrack, type Snippet } from 'svelte';
   import { ApiError, errorText } from '../../lib/api';
   import type { AdminAction, WorkerDirectoryState, WorkerDraftCheck, WorkerLane, WorkerOverrides, WorkerToolChoice, WorkerToolState } from '../../lib/contract.gen';
   import { focusAfterRemoval, keepFocus } from '../../lib/focus';
@@ -19,10 +19,12 @@
   import ToolField from './ToolField.svelte';
   import WeightPreparation from './WeightPreparation.svelte';
 
-  let { host, active, busy, send, reload, editor, directories, policy }: {
+  let { host, active, busy, pollError = null, send, reload, editor, directories, policy }: {
     host: HostPolicy; active: boolean;
     /** Another change on this page is in progress. */
     busy: boolean;
+    /** Last error while polling admin state for a pending check. */
+    pollError?: string | null;
     send: (action: AdminAction) => Promise<unknown>;
     reload: () => Promise<unknown>;
     editor: Snippet; directories: Snippet; policy: Snippet;
@@ -103,16 +105,38 @@
   let root = $state<HTMLElement>();
 
   // A check can end after its reply. Then the answer comes with a later read of the state.
-  let waiting: { lane: string; overrides: WorkerOverrides; done: (check: WorkerDraftCheck | undefined) => void } | null = null;
+  const PROBE_TIMEOUT_MS = 60_000;
+  let waiting: {
+    lane: string;
+    overrides: WorkerOverrides;
+    timer: ReturnType<typeof setTimeout>;
+    resolve: (check: WorkerDraftCheck | undefined) => void;
+    reject: (error: Error) => void;
+  } | null = null;
+  let waitingCheck = $state(false);
+  function clearWaiting() {
+    if (!waiting) return null;
+    const current = waiting;
+    waiting = null;
+    waitingCheck = false;
+    clearTimeout(current.timer);
+    return current;
+  }
+  function cancelWaiting(reason = 'Check cancelled.') {
+    clearWaiting()?.reject(new Error(reason));
+  }
   function follow() {
     if (!waiting) return;
     const check = lanes.find((l) => l.id === waiting!.lane)?.draft;
     const mine = isCheckOf(check, waiting.overrides);
     if (mine && check!.status === 'checking') return;
-    waiting.done(mine ? check : undefined);
-    waiting = null;
+    clearWaiting()?.resolve(mine ? check : undefined);
   }
   $effect(() => { void lanes; follow(); });
+  $effect(() => {
+    if (pollError && waiting) cancelWaiting(`Could not check worker status: ${pollError}`);
+  });
+  onDestroy(() => cancelWaiting('Settings view closed before the check finished.'));
   function refuse(name: string, text: string) { refusals[name] = { text, about: about(name) }; }
   /** Ask the worker about the draft of these fields. False when it refuses one of them. */
   async function ask(names: string[]): Promise<boolean> {
@@ -120,7 +144,12 @@
     const { overrides } = compose(lane, subject);
     await send({ action: 'probe_worker_settings', worker: host.id, lane: lane.id, revision: lane.revision, overrides });
     await tick();
-    const answer = await new Promise<WorkerDraftCheck | undefined>((done) => { waiting = { lane: lane.id, overrides, done }; follow(); });
+    const answer = await new Promise<WorkerDraftCheck | undefined>((resolve, reject) => {
+      const timer = setTimeout(() => cancelWaiting('The worker check timed out. Try again.'), PROBE_TIMEOUT_MS);
+      waiting = { lane: lane.id, overrides, timer, resolve, reject };
+      waitingCheck = true;
+      follow();
+    });
     // Without an answer about the paths, a save could store a path that does not work.
     if (!answer?.effective) throw new Error(answer?.reason ?? 'The controller did not keep the answer of the worker. Try again.');
     let ok = true;
@@ -420,15 +449,22 @@
     </div>
   {/if}
 
-  {#if lane && (changed.length || outcome)}
+  {#if lane && (changed.length || outcome || waitingCheck)}
     <div class="save-bar" role="region" aria-label="Unsaved worker settings">
       {#if outcome}<p class="small break" class:bad={outcome.error} role={outcome.error ? 'alert' : 'status'} tabindex="-1" bind:this={bar}>{outcome.text}</p>{/if}
       {#if changed.length}
         <p class="small"><strong class="num">{changed.length} unsaved {changed.length === 1 ? 'change' : 'changes'}</strong> <span class="muted break">on {host.name}{lanes.length > 1 ? `, ${lane.label}` : ''}</span></p>
         <div class="row">
           <button type="button" class="btn primary" disabled={blocked && working !== 'save'} aria-busy={working === 'save'} onclick={() => keepFocus(save, () => bar)}>{working === 'save' ? 'Saving…' : 'Save and check'}</button>
-          <button type="button" class="btn ghost" disabled={blocked} aria-label="Discard changes to this worker" onclick={discard}>Discard</button>
+          {#if waitingCheck}
+            <button type="button" class="btn ghost" onclick={() => cancelWaiting()}>Cancel</button>
+          {:else}
+            <button type="button" class="btn ghost" disabled={blocked} aria-label="Discard changes to this worker" onclick={discard}>Discard</button>
+          {/if}
         </div>
+      {:else if waitingCheck}
+        <p class="small" role="status">Waiting for the worker check…</p>
+        <button type="button" class="btn small ghost" onclick={() => cancelWaiting()}>Cancel</button>
       {:else}<button type="button" class="btn small ghost" onclick={() => focusAfterRemoval(() => outcome = null, () => el('resources-h'))}>Close</button>{/if}
     </div>
   {/if}

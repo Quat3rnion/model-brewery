@@ -39,6 +39,22 @@ class Checkpoint:
         self.path = path
         self.version, self.ident, self.data_offset, entries = H.read(path)
         self.entries = {e.name: e for e in entries}
+        self._file_mmap: np.memmap | None = None
+        self._sides: dict[str, np.ndarray] = {}
+
+    def _mmap(self) -> np.memmap:
+        if self._file_mmap is None:
+            self._file_mmap = np.memmap(self.path, dtype=np.uint8, mode="r")
+        return self._file_mmap
+
+    def close(self) -> None:
+        if self._file_mmap is not None:
+            self._file_mmap._mmap.close()
+            self._file_mmap = None
+
+    def payload(self, name: str) -> np.ndarray:
+        e = self.entries[name]
+        return self._mmap()[e.offset : e.offset + e.size]
 
     # ------------------------------------------------------------ metadata
     def names(self, prefix: str = ""):
@@ -50,11 +66,16 @@ class Checkpoint:
                 "shape": list(e.shape), "bytes": e.size, "offset": e.offset}
 
     def raw(self, name: str) -> bytes:
-        return bytes(H.payload(self.path, self.entries[name]))
+        return bytes(self.payload(name))
 
     # ------------------------------------------------------------ decoding
     def _side(self, root: str, suffix: str):
-        return np.frombuffer(self.raw(root + suffix), "<f2").astype(np.float32)
+        key = root + suffix
+        cached = self._sides.get(key)
+        if cached is None:
+            cached = np.frombuffer(self.payload(key), "<f2").astype(np.float32)
+            self._sides[key] = cached
+        return cached
 
     def get(self, name: str, lo: int | None = None, hi: int | None = None) -> np.ndarray:
         """Decode a tensor (or first-axis slice [lo:hi]) to float32."""
@@ -64,16 +85,16 @@ class Checkpoint:
             lo, hi = 0, shape[0] if shape else 1
         if e.store == 0:
             k = int(np.prod(shape[1:])) if len(shape) > 1 else 1
-            p = H.payload(self.path, e)
-            a = np.frombuffer(bytes(p[lo * k * 2: hi * k * 2]), "<u2").astype(np.uint32)
+            p = self.payload(name)
+            a = np.frombuffer(p[lo * k * 2: hi * k * 2], "<u2").astype(np.uint32)
             return (a << 16).view(np.float32).reshape((hi - lo,) + tuple(shape[1:]))
         if e.store == 23:
             E, O, K = shape
             cpe, spe = O * K // 2, O * (K // 128) * 2
-            p = H.payload(self.path, e)
-            codes = np.frombuffer(bytes(p[lo * cpe: hi * cpe]), np.uint8).reshape(hi - lo, O, K // 2)
+            p = self.payload(name)
+            codes = np.frombuffer(p[lo * cpe: hi * cpe], np.uint8).reshape(hi - lo, O, K // 2)
             sb = E * cpe
-            scales = np.frombuffer(bytes(p[sb + lo * spe: sb + hi * spe]), "<f2").reshape(hi - lo, O, K // 128)
+            scales = np.frombuffer(p[sb + lo * spe: sb + hi * spe], "<f2").reshape(hi - lo, O, K // 128)
             su, sv = self.i4r_planes(name)
             return C.i4r_unrotate(C.i4r_decode_rot(codes, scales), su, sv)
         if e.store == 16:
@@ -82,8 +103,8 @@ class Checkpoint:
             root = name[: -len(".weight")]
             su = self._side(root, ".suh")
             sv = self._side(root, ".svh")[first:last]
-            p = H.payload(self.path, e)
-            dec = T.decode(bytes(p[first * k // 2: last * k // 2]), (last - first, k), su, sv)
+            p = self.payload(name)
+            dec = T.decode(p[first * k // 2: last * k // 2], (last - first, k), su, sv)
             return dec[lo - first: hi - first]
         if e.store == 5:
             return C.q4c_decode(self.raw(name), shape)[lo:hi]

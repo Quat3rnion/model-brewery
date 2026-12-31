@@ -9,7 +9,12 @@ use crate::{
 };
 use serde::Serialize;
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use sha2::{Digest as _, Sha256};
+use std::{
+    collections::BTreeMap,
+    io,
+    sync::{Arc, RwLock},
+};
 
 #[derive(Serialize)]
 pub struct Entry {
@@ -48,9 +53,46 @@ impl Entry {
 }
 
 #[derive(Serialize)]
-pub struct Snapshot<'a> {
+pub struct Snapshot {
     global: BTreeMap<&'static str, Entry>,
-    hosts: BTreeMap<&'a str, HostWorkflows>,
+    hosts: BTreeMap<String, HostWorkflows>,
+}
+
+#[derive(Default)]
+pub struct Cache(RwLock<Option<([u8; 32], Arc<Snapshot>)>>);
+
+impl Cache {
+    pub fn get(&self, hosts: &[Host]) -> Arc<Snapshot> {
+        let fingerprint = hosts_fingerprint(hosts);
+        if let Some((cached, snapshot)) = self.0.read().expect("eligibility cache lock").as_ref()
+            && *cached == fingerprint
+        {
+            return Arc::clone(snapshot);
+        }
+        let computed = Arc::new(snapshot(hosts));
+        *self.0.write().expect("eligibility cache lock") =
+            Some((fingerprint, Arc::clone(&computed)));
+        computed
+    }
+}
+
+struct Sha256Writer(Sha256);
+
+impl io::Write for Sha256Writer {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn hosts_fingerprint(hosts: &[Host]) -> [u8; 32] {
+    let mut writer = Sha256Writer(Sha256::new());
+    serde_json::to_writer(&mut writer, hosts).expect("Host serialization is infallible");
+    writer.0.finalize().into()
 }
 
 #[derive(Serialize)]
@@ -72,7 +114,7 @@ const CONVERSION_WORKFLOWS: &[&str] = &[
     "register_manual",
 ];
 
-pub fn snapshot(hosts: &[Host]) -> Snapshot<'_> {
+pub fn snapshot(hosts: &[Host]) -> Snapshot {
     let by_host: BTreeMap<_, _> = hosts
         .iter()
         .map(|host| {
@@ -154,7 +196,7 @@ pub fn snapshot(hosts: &[Host]) -> Snapshot<'_> {
             let gguf_rocmfpx_by_kind = gguf(Some("Q8_0_ROCMFPX"));
             entries.insert("gguf_output", Entry::any(gguf_output_by_kind.values()));
             (
-                host.id.as_str(),
+                host.id.clone(),
                 HostWorkflows {
                     entries,
                     gguf_output_by_kind,
@@ -231,5 +273,26 @@ fn conversion(
             host, &job, &envelope, None, hosts,
         )),
         Err(message) => Entry::new(vec![Reason::link(&message, "#/convert")]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn cache_reuses_snapshot_for_same_hosts_and_refreshes_on_change() {
+        let cache = Cache::default();
+        let mut hosts = vec![Host::from_config("alpha", &json!({"local": true})).unwrap()];
+        let first = cache.get(&hosts);
+        let second = cache.get(&hosts);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(first.hosts["alpha"].entries["transfer"].eligible);
+
+        hosts[0].scheduling_paused = true;
+        let third = cache.get(&hosts);
+        assert!(!Arc::ptr_eq(&first, &third));
+        assert!(!third.hosts["alpha"].entries["transfer"].eligible);
     }
 }

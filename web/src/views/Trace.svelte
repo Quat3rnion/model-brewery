@@ -1,10 +1,14 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { api } from '../lib/api';
   import { brewery } from '../lib/store.svelte';
   import { hashParam, route } from '../lib/route.svelte';
   import { Submitter } from '../lib/submit.svelte';
   import { capability, formatBytes, formatTime, modelLabel, newestFirst } from '../lib/format';
   import { obj } from '../lib/reports';
+  import { traceDraft } from '../lib/form-drafts.svelte';
+  import { jobPrefill } from '../lib/job-prefill.svelte';
+  import type { EligibilityEntry } from '../lib/types';
   import {
     MAX_PATCHES,
     MAX_PROMPTS,
@@ -20,6 +24,7 @@
   } from '../lib/weightspace';
   import ModelSelect from '../components/ModelSelect.svelte';
   import HostSelect from '../components/HostSelect.svelte';
+  import WorkflowGate from '../components/WorkflowGate.svelte';
   import Submit from '../components/Submit.svelte';
   import SubmitStatus from '../components/SubmitStatus.svelte';
   import Advanced from '../components/Advanced.svelte';
@@ -81,58 +86,79 @@
     return () => ac.abort();
   });
 
-  // ---- Form ----
-  let model = $state('');
-  const hgn = $derived(HGN_KINDS.includes(models.find((m) => m.id === model)?.kind ?? ''));
-  let host = $state('');
-  let prompts = $state<string[]>(['']);
-  let layers = $state('0-3');
-  let roles = $state<TraceRole[]>(['l_out']);
-  const captureRoles = $derived(hgn ? roles.filter((r) => HGN_ROLES.includes(r)) : roles.filter((r) => r !== 'final_norm'));
-  let positions = $state('0-7');
-  let topK = $state(5);
-  let capMiB = $state<number | null>(null);
-  let fullDump = $state(false);
-  let hidden = $state<number | null>(null);
-  let heads = $state<number | null>(null);
-  let artifactId = $state('');
-  let artifactVersion = $state(1);
-  let patches = $state<PatchForm[]>([]);
-  let ablate = $state(false);
-  let ablationLayer = $state<number | undefined>(0);
-  let ablationExpert = $state<number | undefined>(undefined);
-  let ablationPositions = $state('0');
-
-  const modelArtifacts = $derived(artifacts.filter((a) => a.model_id === model));
-  const artifact = $derived(modelArtifacts.find((a) => a.id === artifactId) ?? null);
+  // ---- Form (persisted in traceDraft across route switches) ----
+  const draft = traceDraft;
+  $effect(() => () => draft.flushSubmitted());
   $effect(() => {
-    if (artifactId && !artifact) artifactId = '';
+    if (jobPrefill.pending?.target !== 'trace') return;
+    const p = untrack(() => jobPrefill.take('trace'));
+    if (!p) return;
+    untrack(() => {
+      draft.reset();
+      if (p.model !== undefined) draft.model = p.model;
+      if (p.host !== undefined) draft.host = p.host;
+      if (p.prompts && p.prompts.length) draft.prompts = [...p.prompts];
+      if (p.layers !== undefined) draft.layers = p.layers;
+      if (p.roles && p.roles.length) draft.roles = [...p.roles];
+      if (p.positions !== undefined) draft.positions = p.positions;
+      if (p.topK !== undefined) draft.topK = p.topK;
+      if (p.capMiB !== undefined) draft.capMiB = p.capMiB;
+      if (p.fullDump !== undefined) draft.fullDump = p.fullDump;
+      if (p.artifactId !== undefined) draft.artifactId = p.artifactId;
+      if (p.artifactVersion !== undefined) draft.artifactVersion = p.artifactVersion;
+      if (p.patches !== undefined) draft.patches = p.patches.map((x) => ({ ...x }));
+      if (p.ablate !== undefined) draft.ablate = p.ablate;
+      if (p.ablationLayer !== undefined) draft.ablationLayer = p.ablationLayer;
+      if (p.ablationExpert !== undefined) draft.ablationExpert = p.ablationExpert;
+      if (p.ablationPositions !== undefined) draft.ablationPositions = p.ablationPositions;
+    });
+  });
+
+  const traceDecision = $derived.by((): EligibilityEntry | undefined => {
+    if (!brewery.state || !hosts.length) return undefined;
+    if (hosts.some((h) => h.capabilities?.trace !== false)) return { eligible: true, reasons: [] };
+    return {
+      eligible: false,
+      reasons: hosts.map((h) => h.capability_reasons?.trace ?? {
+        text: `${h.name ?? h.id}: ${h.reasons?.trace ?? 'Trace is not configured on this worker.'}`,
+        fix_anchor: `#/settings/infrastructure?host=${encodeURIComponent(h.id)}&section=policy`,
+      }),
+    };
+  });
+
+  const hgn = $derived(HGN_KINDS.includes(models.find((m) => m.id === draft.model)?.kind ?? ''));
+  const captureRoles = $derived(hgn ? draft.roles.filter((r) => HGN_ROLES.includes(r)) : draft.roles.filter((r) => r !== 'final_norm'));
+
+  const modelArtifacts = $derived(artifacts.filter((a) => a.model_id === draft.model));
+  const artifact = $derived(modelArtifacts.find((a) => a.id === draft.artifactId) ?? null);
+  $effect(() => {
+    if (draft.artifactId && !artifact) draft.artifactId = '';
   });
   $effect(() => {
-    if (artifact && (artifactVersion < 1 || artifactVersion > artifact.latest_version)) artifactVersion = artifact.latest_version;
+    if (artifact && (draft.artifactVersion < 1 || draft.artifactVersion > artifact.latest_version)) draft.artifactVersion = artifact.latest_version;
   });
-  const patchHistory = new JobHistory(() => model ? [{ kind: 'trace', input_id: model, state: 'succeeded' }] : []);
-  const patchSources = $derived(newestFirst(patchHistory.jobs.filter((j) => j.kind === 'trace' && j.state === 'succeeded' && j.input_ids[0] === model)));
+  const patchHistory = new JobHistory(() => draft.model ? [{ kind: 'trace', input_id: draft.model, state: 'succeeded' }] : []);
+  const patchSources = $derived(newestFirst(patchHistory.jobs.filter((j) => j.kind === 'trace' && j.state === 'succeeded' && j.input_ids[0] === draft.model)));
 
-  const parsedLayers = $derived(parseIndexList(layers, 4096, true));
-  const parsedPositions = $derived(parseIndexList(positions, 4096));
-  const effectiveHost = $derived(host || models.find((m) => m.id === model)?.host || '');
+  const parsedLayers = $derived(parseIndexList(draft.layers, 4096, true));
+  const parsedPositions = $derived(parseIndexList(draft.positions, 4096));
+  const effectiveHost = $derived(draft.host || models.find((m) => m.id === draft.model)?.host || '');
 
   const built = $derived(
     buildTraceJob({
-      model,
-      host,
-      prompts,
-      layers,
+      model: draft.model,
+      host: draft.host,
+      prompts: draft.prompts,
+      layers: draft.layers,
       roles: captureRoles,
-      positions,
-      topK,
-      byteCapMiB: capMiB,
+      positions: draft.positions,
+      topK: draft.topK,
+      byteCapMiB: draft.capMiB,
       maxByteCap: caps.max_byte_cap,
-      fullDump,
-      artifact: !hgn && artifact ? { id: artifact.id, version: artifactVersion } : null,
-      patches: hgn ? [] : patches,
-      ablation: !hgn && ablate ? { layer: ablationLayer, expert: ablationExpert, positions: ablationPositions } : undefined,
+      fullDump: draft.fullDump,
+      artifact: !hgn && artifact ? { id: artifact.id, version: draft.artifactVersion } : null,
+      patches: hgn ? [] : draft.patches,
+      ablation: !hgn && draft.ablate ? { layer: draft.ablationLayer, expert: draft.ablationExpert, positions: draft.ablationPositions } : undefined,
     }),
   );
   const blockers = $derived.by(() => {
@@ -146,16 +172,16 @@
 
   const nl = $derived(parsedLayers.ok ? parsedLayers.value.length : 0);
   const np = $derived(parsedPositions.ok ? parsedPositions.value.length : 0);
-  const cap = $derived(capMiB !== null && Number.isFinite(capMiB) ? Math.round(capMiB * MIB) : caps.default_byte_cap);
+  const cap = $derived(draft.capMiB !== null && Number.isFinite(draft.capMiB) ? Math.round(draft.capMiB * MIB) : caps.default_byte_cap);
   const estimate = $derived(
     estimateTraceBytes({
-      prompts: prompts.length,
+      prompts: draft.prompts.length,
       layers: nl,
       positions: np,
       roles: captureRoles,
-      topK: Number.isInteger(topK) ? topK : 0,
-      hidden: hgn ? 4 * 2560 : hidden,
-      heads,
+      topK: Number.isInteger(draft.topK) ? draft.topK : 0,
+      hidden: hgn ? 4 * 2560 : draft.hidden,
+      heads: draft.heads,
       keys: parsedPositions.ok && np ? parsedPositions.value[np - 1] + 1 : 1,
     }),
   );
@@ -163,18 +189,20 @@
   const large = $derived(needsFullDump(nl, np, captureRoles.length));
 
   function toggleRole(r: TraceRole, on: boolean) {
-    roles = on ? [...roles, r] : roles.filter((x) => x !== r);
+    draft.submitted = false;
+    draft.roles = on ? [...draft.roles, r] : draft.roles.filter((x) => x !== r);
   }
   function addPatch() {
-    patches = [...patches, { source: patchSources[0]?.id ?? '', prompt: 1, layer: parsedLayers.ok && parsedLayers.value.length ? String(parsedLayers.value[0]) : '0', role: 'l_out', positions: '0' }];
+    draft.submitted = false;
+    draft.patches = [...draft.patches, { source: patchSources[0]?.id ?? '', prompt: 1, layer: parsedLayers.ok && parsedLayers.value.length ? String(parsedLayers.value[0]) : '0', role: 'l_out', positions: '0' }];
   }
 
   const advChanged = $derived(
     [
-      capMiB !== null ? `cap ${capMiB} MiB` : '',
-      fullDump ? 'full dump' : '',
-      artifact ? `intervention ${artifact.name} v${artifactVersion}` : '',
-      patches.length ? `${patches.length} ${patches.length === 1 ? 'patch' : 'patches'}` : '',
+      draft.capMiB !== null ? `cap ${draft.capMiB} MiB` : '',
+      draft.fullDump ? 'full dump' : '',
+      artifact ? `intervention ${artifact.name} v${draft.artifactVersion}` : '',
+      draft.patches.length ? `${draft.patches.length} ${draft.patches.length === 1 ? 'patch' : 'patches'}` : '',
     ].filter(Boolean),
   );
 
@@ -183,6 +211,7 @@
     if (!built.job || blockers.length) return;
     const { canPresent } = route.capture();
     void s.submit(built.job, event, false, undefined, (job) => {
+      draft.markSubmitted();
       if (canPresent()) location.hash = `#/trace?job=${encodeURIComponent(job.id)}`;
     });
   }
@@ -220,27 +249,28 @@
 
   <section class="panel" aria-labelledby="tr-new-h">
     <header><h2 id="tr-new-h">New trace</h2></header>
-    <div class="body stack">
+    <WorkflowGate workflow="compare" decision={traceDecision}>
+    <div class="body stack" oninput={() => { draft.submitted = false; }} onchange={() => { draft.submitted = false; }}>
       <div class="grid-2">
-        <ModelSelect bind:value={model} kinds={TRACE_KINDS} label="Model" hint="A single-file GGUF or Qwen3.8 Flash Next v2 HGN in the Library." />
-        <HostSelect bind:value={host} kind="trace" label="Run on" optional optionalLabel="Host of the model" />
+        <ModelSelect bind:value={draft.model} kinds={TRACE_KINDS} label="Model" hint="A single-file GGUF or Qwen3.8 Flash Next v2 HGN in the Library." />
+        <HostSelect bind:value={draft.host} kind="trace" label="Run on" optional optionalLabel="Host of the model" />
       </div>
 
       <fieldset class="group">
         <legend class="small">Prompts</legend>
-        {#each prompts as _, i (i)}
+        {#each draft.prompts as _, i (i)}
           <div class="field">
             <div class="prompt-head">
               <label for="{uid}-p{i}">Prompt {i + 1}</label>
-              {#if prompts.length > 1}
-                <button type="button" class="btn ghost small" aria-label="Remove prompt {i + 1}" onclick={() => (prompts = prompts.filter((__, k) => k !== i))}>Remove</button>
+              {#if draft.prompts.length > 1}
+                <button type="button" class="btn ghost small" aria-label="Remove prompt {i + 1}" onclick={() => { draft.submitted = false; draft.prompts = draft.prompts.filter((__, k) => k !== i); }}>Remove</button>
               {/if}
             </div>
-            <textarea id="{uid}-p{i}" class="input" rows="2" bind:value={prompts[i]}></textarea>
+            <textarea id="{uid}-p{i}" class="input" rows="2" bind:value={draft.prompts[i]}></textarea>
           </div>
         {/each}
         <div class="row">
-          <button type="button" class="btn small" disabled={prompts.length >= MAX_PROMPTS} onclick={() => (prompts = [...prompts, ''])}>Add prompt</button>
+          <button type="button" class="btn small" disabled={draft.prompts.length >= MAX_PROMPTS} onclick={() => { draft.submitted = false; draft.prompts = [...draft.prompts, '']; }}>Add prompt</button>
           <span class="xs muted">1 to {MAX_PROMPTS} raw prompts with no chat template. {hgn ? 'Use at most 2048 tokens per prompt. HGN adds no special tokens.' : 'Positions include special tokens such as BOS.'}</span>
         </div>
       </fieldset>
@@ -250,34 +280,34 @@
         <div class="grid-3">
           <div class="field">
             <label for="{uid}-layers">Layers</label>
-            <input id="{uid}-layers" class="input mono" bind:value={layers} autocomplete="off" spellcheck="false" aria-invalid={!parsedLayers.ok || undefined} aria-describedby="{uid}-layers-h" />
+            <input id="{uid}-layers" class="input mono" bind:value={draft.layers} autocomplete="off" spellcheck="false" aria-invalid={!parsedLayers.ok || undefined} aria-describedby="{uid}-layers-h" />
             <span class="hint" id="{uid}-layers-h">{parsedLayers.ok ? `${nl} layers. Example: 0-3, 8.` : parsedLayers.error}</span>
           </div>
           <div class="field">
             <label for="{uid}-pos">Token positions</label>
-            <input id="{uid}-pos" class="input mono" bind:value={positions} autocomplete="off" spellcheck="false" aria-invalid={!parsedPositions.ok || undefined} aria-describedby="{uid}-pos-h" />
+            <input id="{uid}-pos" class="input mono" bind:value={draft.positions} autocomplete="off" spellcheck="false" aria-invalid={!parsedPositions.ok || undefined} aria-describedby="{uid}-pos-h" />
             <span class="hint" id="{uid}-pos-h">{parsedPositions.ok ? `${np} positions, zero-based.` : parsedPositions.error}</span>
           </div>
           <div class="field">
             <label for="{uid}-topk">Top-k logits</label>
-            <input id="{uid}-topk" class="input num" type="number" min="0" max="100" step="1" bind:value={topK} inputmode="numeric" aria-describedby="{uid}-topk-h" />
+            <input id="{uid}-topk" class="input num" type="number" min="0" max="100" step="1" bind:value={draft.topK} inputmode="numeric" aria-describedby="{uid}-topk-h" />
             <span class="hint" id="{uid}-topk-h">0 to 100. Above 0 adds model logits and a logit lens for dense Llama and Qwen2.</span>
           </div>
         </div>
         {#if !hgn}
-        <label><input type="checkbox" bind:checked={ablate} /> Zero one MoE expert</label>
+        <label><input type="checkbox" bind:checked={draft.ablate} /> Zero one MoE expert</label>
         {/if}
-        {#if !hgn && ablate}
+        {#if !hgn && draft.ablate}
           <div class="grid-3">
-            <label class="field">Ablation layer<input class="input" type="number" min="0" max="4095" bind:value={ablationLayer} /></label>
-            <label class="field">Expert ID<input class="input" type="number" min="0" max="4095" bind:value={ablationExpert} /></label>
-            <label class="field">Ablation positions<input class="input" bind:value={ablationPositions} /></label>
+            <label class="field">Ablation layer<input class="input" type="number" min="0" max="4095" bind:value={draft.ablationLayer} /></label>
+            <label class="field">Expert ID<input class="input" type="number" min="0" max="4095" bind:value={draft.ablationExpert} /></label>
+            <label class="field">Ablation positions<input class="input" bind:value={draft.ablationPositions} /></label>
           </div>
           <p class="hint">Use the same model and prompt as the baseline. A position that does not select this expert does not change.</p>
         {/if}
         <div class="checks" role="group" aria-label="Roles">
           {#each (hgn ? HGN_ROLES : TRACE_ROLES) as r (r)}
-            <label><input type="checkbox" checked={roles.includes(r)} onchange={(e) => toggleRole(r, e.currentTarget.checked)} /> {ROLE_LABELS[r]}</label>
+            <label><input type="checkbox" checked={draft.roles.includes(r)} onchange={(e) => toggleRole(r, e.currentTarget.checked)} /> {ROLE_LABELS[r]}</label>
           {/each}
         </div>
 
@@ -286,11 +316,11 @@
             {#if !hgn}
               <div class="field">
                 <label for="{uid}-hidden">Hidden size <span class="muted">(estimate only)</span></label>
-                <input id="{uid}-hidden" class="input num" type="number" min="1" step="1" bind:value={hidden} inputmode="numeric" placeholder="896…" />
+                <input id="{uid}-hidden" class="input num" type="number" min="1" step="1" bind:value={draft.hidden} inputmode="numeric" placeholder="896…" />
               </div>
               <div class="field">
                 <label for="{uid}-heads">Attention heads <span class="muted">(estimate only)</span></label>
-                <input id="{uid}-heads" class="input num" type="number" min="1" step="1" bind:value={heads} inputmode="numeric" placeholder="14…" />
+                <input id="{uid}-heads" class="input num" type="number" min="1" step="1" bind:value={draft.heads} inputmode="numeric" placeholder="14…" />
               </div>
             {/if}
             <div class="field">
@@ -299,14 +329,20 @@
                 <div class="fill" class:over={ratio > 1} style:width="{Math.min(100, ratio * 100)}%"></div>
               </div>
               <span class="hint num">
-                {estimate.complete ? '' : 'At least '}{formatBytes(estimate.bytes)} of {formatBytes(cap)} cap{capMiB === null ? ' (Settings default)' : ''}.
+                {estimate.complete ? '' : 'At least '}{formatBytes(estimate.bytes)} of {formatBytes(cap)} cap{draft.capMiB === null ? ' (Settings default)' : ''}.
               </span>
             </div>
           </div>
           {#if ratio > 1}
             <p class="note warn small">The estimate is above the byte cap. The worker stops the trace if the export does not fit. Select fewer layers, positions or roles, or increase the cap.</p>
           {:else if !estimate.complete}
-            <p class="xs muted">Enter the hidden size{roles.includes('kq_soft_max') ? ' and the head count' : ''} for a full estimate. The worker checks the real size against the cap.</p>
+            <p class="xs muted">Enter the hidden size{draft.roles.includes('kq_soft_max') ? ' and the head count' : ''} for a full estimate. The worker checks the real size against the cap.</p>
+          {/if}
+          {#if large}
+            <div class="note warn small stack">
+              <p>This selection is large (above 64 layers, 128 positions, or 2048 selections). Confirm full dump to send it. It does not increase the byte cap.</p>
+              <div class="checks"><label><input type="checkbox" bind:checked={draft.fullDump} /> Full dump</label></div>
+            </div>
           {/if}
         </div>
       </fieldset>
@@ -316,18 +352,20 @@
           <div class="grid-2">
             <div class="field">
               <label for="{uid}-cap">Byte cap in MiB <span class="muted">(optional)</span></label>
-              <input id="{uid}-cap" class="input num" type="number" min="0.001" max={caps.max_byte_cap / MIB} step="any" bind:value={capMiB} inputmode="decimal" aria-describedby="{uid}-cap-h" />
+              <input id="{uid}-cap" class="input num" type="number" min="0.001" max={caps.max_byte_cap / MIB} step="any" bind:value={draft.capMiB} inputmode="decimal" aria-describedby="{uid}-cap-h" />
               <span class="hint" id="{uid}-cap-h">Total for all prompts. Default {formatBytes(caps.default_byte_cap)}, at most {formatBytes(caps.max_byte_cap)} (Settings).</span>
             </div>
-            <div class="checks">
-              <label><input type="checkbox" bind:checked={fullDump} /> Full dump</label>
-              <span class="xs muted">{large ? 'Required for this selection.' : 'Needed above 64 layers, 128 positions or 2048 selections. It does not increase the cap.'}</span>
-            </div>
+            {#if !large}
+              <div class="checks">
+                <label><input type="checkbox" bind:checked={draft.fullDump} /> Full dump</label>
+                <span class="xs muted">Needed above 64 layers, 128 positions or 2048 selections. It does not increase the cap.</span>
+              </div>
+            {/if}
           </div>
 
           <fieldset class="group">
             <legend class="small">Interventions</legend>
-            {#if !model}
+            {#if !draft.model}
               <p class="xs muted">Select a model to see its saved interventions and source traces.</p>
             {:else if hgn}
               <p class="xs muted">To project a fitted HGN direction, use <code>start_trace</code> with <code>options.hgn_projection</code> in MCP or REST.</p>
@@ -335,7 +373,7 @@
               <div class="grid-2">
                 <div class="field">
                   <label for="{uid}-art">Saved intervention</label>
-                  <select id="{uid}-art" class="input" bind:value={artifactId} disabled={!modelArtifacts.length}>
+                  <select id="{uid}-art" class="input" bind:value={draft.artifactId} disabled={!modelArtifacts.length}>
                     <option value="">{modelArtifacts.length ? 'None' : 'None for this model'}</option>
                     {#each modelArtifacts as a (a.id)}<option value={a.id}>{a.name}</option>{/each}
                   </select>
@@ -343,14 +381,14 @@
                 {#if artifact}
                   <div class="field">
                     <label for="{uid}-artv">Version</label>
-                    <select id="{uid}-artv" class="input" bind:value={artifactVersion}>
+                    <select id="{uid}-artv" class="input" bind:value={draft.artifactVersion}>
                       {#each Array.from({ length: artifact.latest_version }, (_, i) => artifact.latest_version - i) as v (v)}<option value={v}>{v}{v === artifact.latest_version ? ' (latest)' : ''}</option>{/each}
                     </select>
                   </div>
                 {/if}
               </div>
 
-              {#each patches as p, i (i)}
+              {#each draft.patches as p, i (i)}
                 <div class="patch" role="group" aria-label="Activation patch {i + 1}">
                   <div class="field">
                     <label for="{uid}-ps{i}">Source trace</label>
@@ -377,11 +415,11 @@
                     <label for="{uid}-pq{i}">Positions</label>
                     <input id="{uid}-pq{i}" class="input mono" bind:value={p.positions} autocomplete="off" />
                   </div>
-                  <button type="button" class="btn ghost small" aria-label="Remove patch {i + 1}" onclick={() => (patches = patches.filter((__, k) => k !== i))}>Remove</button>
+                  <button type="button" class="btn ghost small" aria-label="Remove patch {i + 1}" onclick={() => { draft.submitted = false; draft.patches = draft.patches.filter((__, k) => k !== i); }}>Remove</button>
                 </div>
               {/each}
               <div class="row">
-                <button type="button" class="btn small" disabled={patches.length >= MAX_PATCHES || !patchSources.length} onclick={addPatch}>Add activation patch</button>
+                <button type="button" class="btn small" disabled={draft.patches.length >= MAX_PATCHES || !patchSources.length} onclick={addPatch}>Add activation patch</button>
                 <span class="xs muted">{patchSources.length ? 'A patch replaces rows with the rows of a finished trace of the same model.' : 'Patches need a finished trace of this model.'}</span>
               </div>
               <OlderJobs history={patchHistory} what="traces of this model" />
@@ -393,6 +431,7 @@
       <Submit {blockers} busy={s.busy} onclick={submit}>Queue trace</Submit>
       <SubmitStatus {s} />
     </div>
+    </WorkflowGate>
   </section>
 
   <section class="panel" aria-labelledby="tr-runs-h">

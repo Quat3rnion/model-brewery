@@ -30,54 +30,75 @@
   let error = $state<string | null>(null);
   let working = $state(false);
   let heading: HTMLElement | undefined = $state();
+  let reqToken = 0;
+  let activeAbort: AbortController | null = null;
 
-  async function act(read: () => Promise<AnswerLabelPage>) {
+  async function act(read: (signal: AbortSignal) => Promise<AnswerLabelPage>) {
     if (working) return;
+    activeAbort?.abort();
+    const ac = activeAbort = new AbortController();
+    const token = ++reqToken;
     working = true;
     error = null;
     try {
-      page = await read();
+      const next = await read(ac.signal);
+      if (ac.signal.aborted || token !== reqToken) return;
+      page = next;
       heading?.focus();
     } catch (e) {
-      error = errorText(e);
+      if (!ac.signal.aborted && token === reqToken) error = errorText(e);
     } finally {
-      working = false;
+      if (token === reqToken) {
+        working = false;
+        if (activeAbort === ac) activeAbort = null;
+      }
     }
   }
-  const load = () => act(() => api.nextAnswerLabel(host, skipped));
+  const load = () => act((signal) => api.nextAnswerLabel(host, skipped, signal));
   // Without a named worker, ask them in order for the first with an answer.
   $effect(() => {
     const names = linked ? [linked] : order ? order.split('\n') : [];
-    let stale = false;
+    activeAbort?.abort();
+    const ac = activeAbort = new AbortController();
+    const token = ++reqToken;
     host = '';
     page = null;
     error = null;
+    working = false;
     skipped = [];
     void (async () => {
       let empty: { name: string; value: AnswerLabelPage } | undefined;
       let failed: string | null = null;
       for (const name of names) {
         try {
-          const value = await api.nextAnswerLabel(name, []);
-          if (stale) return;
+          const value = await api.nextAnswerLabel(name, [], ac.signal);
+          if (ac.signal.aborted || token !== reqToken) return;
           if (value.item) {
             host = name;
             page = value;
+            error = null;
             return;
           }
           empty ??= { name, value };
         } catch (e) {
-          if (stale) return;
+          if (ac.signal.aborted || token !== reqToken) return;
           failed = errorText(e);
         }
       }
+      if (ac.signal.aborted || token !== reqToken) return;
       host = empty?.name ?? names[0] ?? '';
       page = empty?.value ?? null;
       error = failed;
     })();
-    return () => { stale = true; };
+    return () => {
+      ac.abort();
+      if (activeAbort === ac) activeAbort = null;
+    };
   });
-  const pick = (name: string) => route.replaceQuery(`#/calibration/labels?host=${encodeURIComponent(name)}`);
+  const pick = (name: string) => {
+    error = null;
+    route.replaceQuery(`#/calibration/labels?host=${encodeURIComponent(name)}`);
+  };
   function choose(cls: AnswerClass) {
     const item = page?.item;
     if (item) void act(() => api.labelAnswer({ host, digest: item.digest, class: cls }));
@@ -86,6 +107,11 @@
     if (!page?.item || working) return;
     // The route takes at most 100 passed answers.
     skipped = [...skipped, page.item.digest].slice(-100);
+    void load();
+  }
+  function resetSkipped() {
+    if (working) return;
+    skipped = [];
     void load();
   }
   const undo = () => void act(() => api.undoAnswerLabel(host));
@@ -154,7 +180,14 @@
           <h3>Response</h3>
           <p class="text">{item.answer}</p>
         {:else if page}
-          <p class="empty">{page.remaining ? 'You passed over all other answers. Reload the page to see them again.' : 'No answers to label on this worker. Run a judged answer check in Edits.'}</p>
+          {#if page.remaining}
+            <div class="empty stack">
+              <p>You passed over all other answers.</p>
+              <div><button type="button" class="btn small" aria-disabled={working} onclick={resetSkipped}>Show skipped answers again</button></div>
+            </div>
+          {:else}
+            <p class="empty">No answers to label on this worker. Run a judged answer check in Edits.</p>
+          {/if}
         {/if}
       </div>
     </section>
