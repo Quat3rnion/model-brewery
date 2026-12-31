@@ -31,6 +31,13 @@ describe('start form', () => {
     [{ free: '-1' }, 'The free disk is a whole number of GB.'],
     [{ drift: '101' }, 'The drift limit is above 0, at most 100.'],
     [{ judgeSlots: '9' }, 'Judge slots are 1 to 8.'],
+    [{ kFrac: '0' }, 'Step fraction is above 0, at most 1.'],
+    [{ kFrac: '1.5' }, 'Step fraction is above 0, at most 1.'],
+    [{ guardRatio: '-0.1' }, 'Guard ratio is 0 to 100.'],
+    [{ guardRatio: '101' }, 'Guard ratio is 0 to 100.'],
+    [{ bandLow: '0.2' }, 'Enter both band start and band end (0 to 1, start below end).'],
+    [{ bandLow: '0.8', bandHigh: '0.5' }, 'Enter both band start and band end (0 to 1, start below end).'],
+    [{ bandLow: '-0.1', bandHigh: '0.9' }, 'Enter both band start and band end (0 to 1, start below end).'],
   ])('blocks %o', (over, text) => {
     expect(startBlockers(form(over), split)).toEqual([text]);
   });
@@ -60,6 +67,11 @@ describe('start form', () => {
     expect(startBody(full, sha, false)).not.toHaveProperty('gguf_preset');
     expect(startBody(full, sha, true)).toMatchObject({ gguf_preset: 'Q4_K_M' });
     expect(startBody(full, sha, true)).not.toHaveProperty('assets_id');
+    const tuned = form({ kFrac: '0.00045', guardRatio: '1.5', window: 'dual', bandLow: '0.25', bandHigh: '0.85', densePath: false, dodges: true });
+    expect(startBlockers(tuned, split)).toEqual([]);
+    expect(startBody(tuned, sha, true)).toMatchObject({
+      k_frac: 0.00045, guard_ratio: 1.5, window: 'dual', band: [0.25, 0.85], dense_path: false, dodges: true,
+    });
   });
 
   it('takes the rows of a GPU from the device that the worker reports', () => {

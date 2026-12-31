@@ -5,13 +5,16 @@
   import DirectionResult from '../components/abliteration/DirectionResult.svelte';
   import HereticResult from '../components/abliteration/HereticResult.svelte';
   import SearchResult from '../components/abliteration/SearchResult.svelte';
+  import RotationSearch from '../components/trace/RotationSearch.svelte';
   import { abliterationKinds as kinds, behaviorNames, parseDirection, parseSearch, type DirectionArtifact } from '../lib/abliteration';
   import { JobHistory } from '../lib/job-history.svelte';
   import OlderJobs from '../components/OlderJobs.svelte';
   import { api, ApiError, errorText } from '../lib/api';
+  import { feed } from '../lib/feed';
   import { isActive, newestFirst, stateLabel, stateTone } from '../lib/format';
+  import { Poller } from '../lib/poller';
   import { obj } from '../lib/reports';
-  import { parseScratchRevision } from '../lib/scratch';
+  import { parseScratchList, parseScratchRevision } from '../lib/scratch';
   import { hashParam, route } from '../lib/route.svelte';
   import { brewery } from '../lib/store.svelte';
   import type { JobDetail, JobSummary } from '../lib/types';
@@ -20,6 +23,28 @@
   const history = new JobHistory(() => Object.keys(kinds).map(kind => ({ kind })), { limit: 20 });
   const jobs = $derived(newestFirst(history.jobs.filter(j => Object.hasOwn(kinds, j.kind))));
   const selected = $derived(hashParam(route.hash, 'job'));
+  let scratchRows = $state.raw<ScratchRevision[]>([]);
+  let chosenRevId = $state('');
+  const eligibleRevs = $derived(scratchRows.filter(
+    r => r.state === 'scratch' && (r.kind === 'scratch' || r.kind === 'scratch_indexed_hf'),
+  ));
+  const chosenRev = $derived(eligibleRevs.find(r => r.id === chosenRevId) ?? eligibleRevs[0] ?? null);
+  const scratchPoll = new Poller<unknown>({
+    load: feed.follow('scratch', (signal) => api.scratch(signal)),
+    done: (raw) => {
+      if (raw === null) return;
+      scratchRows = parseScratchList(raw).rows;
+    },
+    failed: () => {},
+    every: () => null,
+  });
+  $effect(() => {
+    void scratchPoll.refresh();
+    return () => scratchPoll.stop();
+  });
+  $effect(() => {
+    if (!chosenRevId && eligibleRevs[0]) chosenRevId = eligibleRevs[0].id;
+  });
   // An ended job in the older pages does not change, so its arrival is not a reason to read again.
   const selectedState = $derived(brewery.state?.jobs.find(j => j.id === selected)?.state);
   const isDirection = (job: JobSummary | undefined) =>
@@ -97,8 +122,39 @@
 <div class="stack">
   <div>
     <h1 tabindex="-1">Abliteration</h1>
-    <p class="muted">Inspect fitted and imported directions, native searches, and Heretic imports. These results are not release-qualified.</p>
+    <p class="muted">Run Rogue neuron-rotation searches and inspect fitted or imported directions, native searches, and Heretic imports. These results are not release-qualified.</p>
   </div>
+
+  <section class="panel" aria-labelledby="rogue-rotation-heading">
+    <header>
+      <h2 id="rogue-rotation-heading">Rogue neuron rotation</h2>
+      <a class="small" href={chosenRev ? `#/edits?rev=${encodeURIComponent(chosenRev.id)}` : '#/edits'}>
+        {chosenRev ? 'Open revision in Edits' : 'Manage revisions in Edits'}
+      </a>
+    </header>
+    <div class="body stack">
+      {#if eligibleRevs.length}
+        <div class="field">
+          <label for="rogue-rev-select">Start revision</label>
+          <select id="rogue-rev-select" class="input" bind:value={chosenRevId}>
+            {#each eligibleRevs as r (r.id)}
+              <option value={r.id}>
+                {r.id.slice(0, 8)} · {r.provenance.method} · {r.provenance.worker} ({r.kind === 'scratch_indexed_hf' ? 'indexed HF' : 'SafeTensors'})
+              </option>
+            {/each}
+          </select>
+        </div>
+        {#if chosenRev}
+          {#key chosenRev.id}
+            <RotationSearch rev={chosenRev} showAll={true} onchanged={() => void scratchPoll.refresh()} />
+          {/key}
+        {/if}
+      {:else}
+        <p class="note small">No eligible scratch revision is available yet. Create a scratch copy of a SafeTensors or indexed Hugging Face model in <a href="#/edits">Edits</a> to start a Rogue neuron-rotation search.</p>
+      {/if}
+    </div>
+  </section>
+
   <div class="workbench">
     <section class="panel" aria-labelledby="abliteration-runs">
       <header><h2 id="abliteration-runs">Runs</h2><span class="small muted">{jobs.length}{history.hasMore ? ' newest' : ''}</span></header>

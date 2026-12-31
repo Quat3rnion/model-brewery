@@ -80,8 +80,7 @@ the experiment timeline, artifact links, verdict, and provenance for that
 version. Show the original and replay numbers side by side. Label differences
 in text; a difference does not determine the verdict.
 
-**Abliteration** is a read-only view of direction, native search and Heretic
-jobs. Select a run with `#/abliteration?job=<id>`. A direction plot marks the
+**Abliteration** provides the Rogue neuron-rotation search workflow (selecting a start revision, configuring optional scoring parameters in Details, starting, reviewing, and cancelling campaigns) alongside a read-only view of direction, native search and Heretic jobs. Select a run with `#/abliteration?job=<id>`. A direction plot marks the
 selected layer. The screen plot uses circles for fitted trials and squares for
 matched random controls. Tables give the numeric plot values and paired child
 results. Keep Heretic optimization scores separate from the held-out scores
