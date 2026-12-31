@@ -192,6 +192,10 @@ Read the new version and compare the same paths. Do not treat a replay or
 a change in runtime pins as proof of the original verdict.
 
 Use `request_publish` only if the user asks and after reviewing the checks.
+Use `create_flow` for a multi-step automation pipeline, `list_flows` and
+`get_flow` to monitor progress, and `cancel_flow` only when requested or when
+your submission was incorrect; any publication step stays paused for operator
+review.
 Report any integrity or program correctness failure as a blocker. Say
 "not release-qualified" when reporting experiment results.
 
