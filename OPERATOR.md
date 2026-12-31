@@ -6788,8 +6788,9 @@ and the 9 session-scoped live MCP tools.
 ### Install `brewery-live-daemon`
 
 Release packages include `bin/brewery-live-daemon`,
-`deploy/live-daemon/model-brewery-live-daemon.service`,
-`deploy/live-daemon/install.py`, and `tools/live_probe.py`.
+`deploy/live-daemon/model-brewery-live-daemon.service`, and
+`deploy/live-daemon/install.py`. The `tools/live_probe.py` payload is embedded
+directly in `brewery-live-daemon`.
 
 1. Install the binary at `~/.local/bin/brewery-live-daemon` with mode `0755`.
 2. Copy the user unit file:
@@ -6903,7 +6904,8 @@ units in the web app):
 | `live_drain_timeout_secs` | `BREWERY_LIVE_DRAIN_TIMEOUT_SECS` | `15` s | 1 s to 2 min |
 | `live_isolated_enabled` | `BREWERY_LIVE_ISOLATED_ENABLED` | `false` | boolean |
 
-Four installation-owned keys are listed as read-only in worker settings:
+Five installation-owned keys are listed as read-only in worker settings:
+`BREWERY_HALOGEN_IMAGE_ID` (mandated runtime pin),
 `BREWERY_LIVE_DAEMON_SOCKET` (host-provisioned transport),
 `BREWERY_LIVE_DAEMON_TOKEN_PATH` (credential path),
 `BREWERY_LIVE_PROBE_IMAGE_ID` (mandated runtime pin), and

@@ -941,6 +941,44 @@ async fn ask_model(
     }
 }
 
+fn validate_error_status(err: &anyhow::Error) -> StatusCode {
+    let msg = err.to_string();
+    if msg.starts_with("invalid_candidate:") {
+        return StatusCode::BAD_REQUEST;
+    }
+    if msg.starts_with("tensor_not_found:") {
+        return StatusCode::NOT_FOUND;
+    }
+    if let Some(DaemonError::Api { status, code, .. }) = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<DaemonError>())
+    {
+        if *status == 409
+            || matches!(
+                code.as_str(),
+                "prefix_cache_enabled" | "stale_kv_cache" | "slots_busy" | "cache_hit_detected"
+            )
+        {
+            return StatusCode::CONFLICT;
+        }
+        if *status == 404 {
+            return StatusCode::NOT_FOUND;
+        }
+        if *status == 400 {
+            return StatusCode::BAD_REQUEST;
+        }
+    }
+    if msg.contains("prefix_cache_enabled")
+        || msg.contains("stale_kv_cache")
+        || msg.contains("slots_busy")
+        || msg.contains("cache_hit_detected")
+        || msg.contains("(HTTP 409)")
+    {
+        return StatusCode::CONFLICT;
+    }
+    StatusCode::BAD_GATEWAY
+}
+
 async fn validate_candidate(
     State(app): State<Arc<App>>,
     Path(id): Path<String>,
@@ -998,13 +1036,7 @@ async fn validate_candidate(
         Err(err) => {
             let msg = err.to_string();
             app.live.evict_if_error_message(&host_id, &msg).await;
-            if msg.starts_with("invalid_candidate:") {
-                ApiError::bad(msg).into_response()
-            } else if msg.starts_with("tensor_not_found:") {
-                ApiError(StatusCode::NOT_FOUND, msg).into_response()
-            } else {
-                ApiError(StatusCode::BAD_GATEWAY, msg).into_response()
-            }
+            ApiError(validate_error_status(&err), msg).into_response()
         }
     }
 }
@@ -1304,5 +1336,42 @@ mod tests {
         let targets = derive_candidate_targets(&one_left);
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].tensor, "t1");
+    }
+
+    #[test]
+    fn validate_error_status_maps_conflicts_to_409() {
+        for msg in [
+            "prefix_cache_enabled: caching active",
+            "stale_kv_cache: cache_n=4",
+            "slots_busy: serving another request",
+            "cache_hit_detected: unexpected hit",
+            "restore failed: session_inactive: closing (HTTP 409)",
+        ] {
+            let err = anyhow::anyhow!("{msg}");
+            assert_eq!(
+                validate_error_status(&err),
+                StatusCode::CONFLICT,
+                "expected 409 for {msg}"
+            );
+        }
+        let wrapped = anyhow::Error::new(DaemonError::Api {
+            status: 409,
+            code: "slots_busy".into(),
+            message: "busy".into(),
+        })
+        .context("apply scaled delta");
+        assert_eq!(validate_error_status(&wrapped), StatusCode::CONFLICT);
+        assert_eq!(
+            validate_error_status(&anyhow::anyhow!("invalid_candidate: bad norm")),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            validate_error_status(&anyhow::anyhow!("tensor_not_found: missing")),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            validate_error_status(&anyhow::anyhow!("transport dropped")),
+            StatusCode::BAD_GATEWAY
+        );
     }
 }

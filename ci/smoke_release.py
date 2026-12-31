@@ -115,7 +115,7 @@ def smoke(args, dist, tarball, home, env):
     version = (release / "VERSION").read_text().strip()
     revision = (release / "REVISION").read_text().strip()
     require(release.name == revision, "the release directory is not named after its revision.")
-    for name in ("brewery", "brewery-dispatch", "brewery-worker", "brewery-engine"):
+    for name in ("brewery", "brewery-dispatch", "brewery-worker", "brewery-engine", "brewery-live-daemon"):
         line = subprocess.check_output([release / "bin" / name, "--version"], env=env, text=True)
         require(line.strip() == f"{name} {version} ({revision})", f"{name}: {line.strip()}")
     print(f"installed {version} ({revision})")

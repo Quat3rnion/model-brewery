@@ -9,6 +9,7 @@ import {
   formatQuantError,
   formatRollbackBadge,
   formatStabilityScale,
+  randomControlsError,
   validateCustomBattery,
   validateRegisteredBattery,
 } from './live-weights';
@@ -166,6 +167,22 @@ describe('validateRegisteredBattery', () => {
   });
 });
 
+describe('randomControlsError', () => {
+  it('enforces backend 3..=20 integer bounds', () => {
+    expect(randomControlsError(2)).toBeTruthy();
+    expect(randomControlsError('2')).toBeTruthy();
+    expect(randomControlsError(21)).toBeTruthy();
+    expect(randomControlsError('21')).toBeTruthy();
+    expect(randomControlsError('3.5')).toBeTruthy();
+    expect(randomControlsError('')).toBeTruthy();
+    expect(randomControlsError(3)).toBeNull();
+    expect(randomControlsError('3')).toBeNull();
+    expect(randomControlsError(10)).toBeNull();
+    expect(randomControlsError(20)).toBeNull();
+    expect(randomControlsError('20')).toBeNull();
+  });
+});
+
 describe('exportPathProblem', () => {
   it('blocks empty paths and overwriting the active checkpoint path', () => {
     expect(exportPathProblem('', '/models/base.loom')).toBeTruthy();
@@ -319,13 +336,22 @@ describe('timeline and scorecard extraction', () => {
           held_out: { total: 2, baseline_passed: 0, candidate_passed: 2, improved: 2, regressed: 0, gain: 2 },
           stability_0_9x: { scale: 0.9, target: { total: 4, baseline_passed: 1, candidate_passed: 4, improved: 3, regressed: 0, gain: 3 }, neighbor_regressions: 0, min_required_gain: 1, passed: true },
           stability_1_1x: { scale: 1.1, target: { total: 4, baseline_passed: 1, candidate_passed: 3, improved: 2, regressed: 0, gain: 2 }, neighbor_regressions: 0, min_required_gain: 1, passed: true },
+          reasons: ['all gates passed'],
+          negative_rate_delta: -0.02,
+          held_out_negative_rate_delta: 0.01,
           permutation_p_value: 0.02,
+          mcnemar_b: 1,
+          mcnemar_c: 4,
           mcnemar_p_value: 0.03,
           holm_adjusted_p_value: 0.06,
         },
       },
       steps: [],
-      random_controls: [{ index: 0, target: { gain: 0 } }],
+      random_controls: [
+        { snapshot_id: 'snap-old', control: { index: 0, target: { gain: 99 } } },
+        { snapshot_id: 'snap-1', control: { index: 0, target: { gain: 0 } } },
+        { snapshot_id: 'snap-1', control: { index: 1, target: { gain: -1 } } },
+      ],
       created_at_ms: 10,
       updated_at_ms: 20,
       release_qualified: false,
@@ -335,7 +361,15 @@ describe('timeline and scorecard extraction', () => {
     expect(card?.verdict).toBe('passed');
     expect(card?.target.gain).toBe(3);
     expect(card?.held_out?.gain).toBe(2);
-    expect(card?.control_runs).toHaveLength(1);
+    expect(card?.reasons).toEqual(['all gates passed']);
+    expect(card?.negative_rate_delta).toBe(-0.02);
+    expect(card?.held_out_negative_rate_delta).toBe(0.01);
+    expect(card?.mcnemar_b).toBe(1);
+    expect(card?.mcnemar_c).toBe(4);
+    expect(card?.control_runs).toEqual([
+      { index: 0, target: { gain: 0 } },
+      { index: 1, target: { gain: -1 } },
+    ]);
     expect(card?.permutation_p_value).toBe(0.02);
   });
 });

@@ -65,6 +65,8 @@ test('Launch isolated Loom session, run self-edit, view rollback and scorecard, 
   await expect(main.getByText('Passed', { exact: true }).first()).toBeVisible();
   await expect(main.getByText('0.9x: +2 gain (pass)')).toBeVisible();
   await expect(main.getByText('1.1x: +2 gain (pass)')).toBeVisible();
+  await expect(main.getByText('3 control(s) — gains: 0, -1, 0')).toBeVisible();
+  await expect(main.getByText('(b=0, c=2)')).toBeVisible();
   await expect(main.getByText('0.0156')).toBeVisible();
 
   // Check Quick Tensor Read & Ask disclosure.

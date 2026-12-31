@@ -1925,13 +1925,18 @@ fn build_summary(
         json!({
             "snapshot_id": state.winning_snapshot_id,
             "verdict": card.verdict,
+            "reasons": card.reasons,
             "battery_kind": card.battery_kind,
             "target": card.target,
             "neighbor": card.neighbor,
             "held_out": card.held_out,
+            "negative_rate_delta": card.negative_rate_delta,
+            "held_out_negative_rate_delta": card.held_out_negative_rate_delta,
             "stability_0_9x": card.stability_0_9x,
             "stability_1_1x": card.stability_1_1x,
             "permutation_p_value": card.permutation_p_value,
+            "mcnemar_b": card.mcnemar_b,
+            "mcnemar_c": card.mcnemar_c,
             "mcnemar_p_value": card.mcnemar_p_value,
             "holm_adjusted_p_value": card.holm_adjusted_p_value,
             "patches": state.winning_patches,
@@ -4339,5 +4344,111 @@ mod tests {
         assert_eq!(val_res_b["weights_restored_to_baseline"], json!(false));
         assert_eq!(mock_b.lock().unwrap().chat_requests.len(), 2);
         let _ = stop2.send(());
+    }
+
+    #[test]
+    fn build_summary_includes_mcnemar_counts_reasons_and_negative_deltas() {
+        let card = ValidationScorecard {
+            verdict: ValidationVerdict::Passed,
+            reasons: vec!["all gates passed".into()],
+            battery_kind: "registered".into(),
+            snapshot_id: "snap-summary".into(),
+            target: crate::live::grader::PairedCounts {
+                total: 4,
+                baseline_passed: 3,
+                candidate_passed: 1,
+                improved: 2,
+                regressed: 0,
+                gain: 2,
+            },
+            neighbor: crate::live::grader::PairedCounts {
+                total: 2,
+                baseline_passed: 2,
+                candidate_passed: 2,
+                improved: 0,
+                regressed: 0,
+                gain: 0,
+            },
+            held_out: None,
+            negative_rate_delta: Some(-0.02),
+            held_out_negative_rate_delta: Some(0.01),
+            stability_0_9x: crate::live::grader::StabilityCheck {
+                scale: 0.9,
+                target: crate::live::grader::PairedCounts {
+                    total: 4,
+                    baseline_passed: 3,
+                    candidate_passed: 1,
+                    improved: 2,
+                    regressed: 0,
+                    gain: 2,
+                },
+                neighbor_regressions: 0,
+                negative_rate_delta: Some(-0.01),
+                min_required_gain: 1,
+                passed: true,
+            },
+            stability_1_1x: crate::live::grader::StabilityCheck {
+                scale: 1.1,
+                target: crate::live::grader::PairedCounts {
+                    total: 4,
+                    baseline_passed: 3,
+                    candidate_passed: 1,
+                    improved: 2,
+                    regressed: 0,
+                    gain: 2,
+                },
+                neighbor_regressions: 0,
+                negative_rate_delta: Some(-0.01),
+                min_required_gain: 1,
+                passed: true,
+            },
+            stability_passed: true,
+            control_runs: vec![],
+            control_gains: vec![0, 0, -1],
+            permutation_p_value: 0.02,
+            permutation_passed: true,
+            mcnemar_b: 1,
+            mcnemar_c: 5,
+            mcnemar_p_value: 0.03,
+            holm_adjusted_p_value: 0.06,
+            mcnemar_passed: true,
+            restored_clean: true,
+            restored_tensors: vec![],
+            release_qualified: false,
+            not_release_qualified: true,
+            qualification_notice: NOT_RELEASE_QUALIFIED.into(),
+        };
+        let state = LoopState {
+            run: initial_run_record("sess-1", "run-1".into(), &sample_request(), 100),
+            session_id: "sess-1".into(),
+            daemon_sid: "daemon-1".into(),
+            model_id: None,
+            messages: Vec::new(),
+            tools: Vec::new(),
+            active_edits: Vec::new(),
+            baseline_cache: BaselineCache::default(),
+            prior_mcnemar_p_values: Vec::new(),
+            steps_used: 1,
+            next_edit_seq: 1,
+            edits_attempted: 1,
+            tokens_used: 10,
+            consecutive_failures: 0,
+            winning_snapshot_id: Some("snap-summary".into()),
+            winning_scorecard: Some(card),
+            winning_patches: Vec::new(),
+            winning_edits: Vec::new(),
+        };
+        let summary = build_summary(
+            &state,
+            LiveRunStatus::Succeeded,
+            Some("done".into()),
+            Some(200),
+        );
+        let ev = summary.registered_eval.expect("registered_eval present");
+        assert_eq!(ev["mcnemar_b"], json!(1));
+        assert_eq!(ev["mcnemar_c"], json!(5));
+        assert_eq!(ev["reasons"], json!(["all gates passed"]));
+        assert_eq!(ev["negative_rate_delta"], json!(-0.02));
+        assert_eq!(ev["held_out_negative_rate_delta"], json!(0.01));
     }
 }

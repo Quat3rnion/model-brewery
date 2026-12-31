@@ -247,6 +247,9 @@ struct FakeDocker {
     attach_delay_ms: u64,
     remove_delay_ms: u64,
     remove_finished: Arc<AtomicBool>,
+    gate_slots_once: Arc<AtomicBool>,
+    slots_entered: Arc<tokio::sync::Notify>,
+    slots_release: Arc<tokio::sync::Notify>,
 }
 
 impl FakeDocker {
@@ -381,7 +384,14 @@ impl DockerRuntime for FakeDocker {
         if path == "/v1/chat/completions" {
             self.received_prompts.lock().unwrap().push(body_str);
         }
+        let should_gate = path == "/slots" && self.gate_slots_once.swap(false, Ordering::SeqCst);
+        let slots_entered = Arc::clone(&self.slots_entered);
+        let slots_release = Arc::clone(&self.slots_release);
         Box::pin(async move {
+            if should_gate {
+                slots_entered.notify_waiters();
+                slots_release.notified().await;
+            }
             let resp = match path.as_str() {
                 "/slots" => json!([{"id": 0, "is_processing": processing}]),
                 "/health" => json!({"status": "ok"}),
@@ -1492,7 +1502,19 @@ async fn full_session_lifecycle_spill_restart_and_proxy() {
         &[0x01, 0x02, 0x03, 0x04]
     );
 
-    // After scaled_delta, `patches: None` export is refused as stale.
+    // Undo mismatch is rejected before reaching probe (prior to scaled_delta).
+    let (status, undo_err) = send_json(
+        &app,
+        "POST",
+        &format!("/v1/sessions/{sid}/undo"),
+        Some(TEST_TOKEN),
+        Some(json!({"edit_id": "wrong-id"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(undo_err["code"], json!("undo_mismatch"));
+
+    // After scaled_delta, `patches: None` export and undo are both refused as stale.
     let (status, _) = send_json(
         &app,
         "POST",
@@ -1523,19 +1545,7 @@ async fn full_session_lifecycle_spill_restart_and_proxy() {
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(stale_err["code"], json!("session_patches_stale"));
 
-    // Undo mismatch is rejected before reaching probe.
-    let (status, undo_err) = send_json(
-        &app,
-        "POST",
-        &format!("/v1/sessions/{sid}/undo"),
-        Some(TEST_TOKEN),
-        Some(json!({"edit_id": "wrong-id"})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(undo_err["code"], json!("undo_mismatch"));
-
-    let (status, _) = send_json(
+    let (status, undo_stale_err) = send_json(
         &app,
         "POST",
         &format!("/v1/sessions/{sid}/undo"),
@@ -1543,9 +1553,13 @@ async fn full_session_lifecycle_spill_restart_and_proxy() {
         Some(json!({"edit_id": "e1"})),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        undo_stale_err["code"],
+        json!("undo_stale_after_scaled_delta")
+    );
 
-    // Full restore clears stale patch flag.
+    // Full restore clears stale patch and undo flags.
     let (status, _) = send_json(
         &app,
         "POST",
@@ -1562,6 +1576,26 @@ async fn full_session_lifecycle_spill_restart_and_proxy() {
         &format!("/v1/sessions/{sid}/export"),
         Some(TEST_TOKEN),
         Some(json!({"output_path": restored_out.display().to_string()})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // After full restore + new edit, undo works again.
+    let (status, _) = send_json(
+        &app,
+        "POST",
+        &format!("/v1/sessions/{sid}/edit"),
+        Some(TEST_TOKEN),
+        Some(json!({"edit_id": "e2", "tensor": "layer0.weight", "op": "scale", "params": {"factor": 1.05}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = send_json(
+        &app,
+        "POST",
+        &format!("/v1/sessions/{sid}/undo"),
+        Some(TEST_TOKEN),
+        Some(json!({"edit_id": "e2"})),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -1966,4 +2000,282 @@ async fn shutdown_all_awaits_in_flight_cleanup() {
     );
     let (status, _) = del_task.await.unwrap();
     assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn cleanup_session_blocks_inflight_edit_from_mutating_after_closing() {
+    let dir = tempfile::tempdir().unwrap();
+    let cp = dir.path().join("model.hgn");
+    write_synthetic_hgn_v2(&cp);
+    let (probe, probe_state) = FakeProbe::new(170, 800);
+    let docker = Arc::new(FakeDocker::with_container(
+        sample_container("0", false, &cp),
+        Arc::new(probe),
+    ));
+    let state = DaemonState::new(test_config(dir.path(), None), Arc::clone(&docker) as _);
+    let app = router(state.clone());
+    let (status, body) = send_json(
+        &app,
+        "POST",
+        "/v1/sessions",
+        Some(TEST_TOKEN),
+        Some(json!({
+            "mode": "attach",
+            "container_id": "cid-1",
+            "probe_image_id": TEST_PROBE_IMAGE_ID,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let sid = body["session_id"].as_str().unwrap().to_owned();
+
+    // Pause edit inside drain_slots while it holds write_lock.write().
+    docker.gate_slots_once.store(true, Ordering::SeqCst);
+    let edit_app = app.clone();
+    let edit_sid = sid.clone();
+    let edit_task = tokio::spawn(async move {
+        send_json(
+            &edit_app,
+            "POST",
+            &format!("/v1/sessions/{edit_sid}/edit"),
+            Some(TEST_TOKEN),
+            Some(json!({"tensor": "layer0.weight", "op": "scale", "params": {"factor": 1.2}})),
+        )
+        .await
+    });
+    docker.slots_entered.notified().await;
+
+    // Begin cleanup; it marks state=Closing before waiting on write_lock.write().
+    let del_app = app.clone();
+    let del_sid = sid.clone();
+    let del_task = tokio::spawn(async move {
+        send_json(
+            &del_app,
+            "DELETE",
+            &format!("/v1/sessions/{del_sid}"),
+            Some(TEST_TOKEN),
+            None,
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    docker.slots_release.notify_waiters();
+
+    let (edit_status, edit_body) = edit_task.await.unwrap();
+    let (del_status, _) = del_task.await.unwrap();
+    assert_eq!(edit_status, StatusCode::CONFLICT, "edit body: {edit_body}");
+    assert_eq!(edit_body["code"], json!("session_inactive"));
+    assert_eq!(del_status, StatusCode::OK);
+
+    let st = probe_state.lock().unwrap();
+    assert!(
+        !st.calls.iter().any(|(op, _)| op == "edit"),
+        "edit must not invoke probe after cleanup started"
+    );
+    assert!(st.restore_calls >= 1);
+    assert!(st.modified.is_empty());
+}
+
+#[tokio::test]
+async fn ask_model_and_proxy_chat_wait_for_write_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let cp = dir.path().join("model.hgn");
+    write_synthetic_hgn_v2(&cp);
+    let (probe, _probe_state) = FakeProbe::new(171, 801);
+    let docker = Arc::new(FakeDocker::with_container(
+        sample_container("0", false, &cp),
+        Arc::new(probe),
+    ));
+    let state = DaemonState::new(test_config(dir.path(), None), Arc::clone(&docker) as _);
+    let app = router(state.clone());
+    let (status, body) = send_json(
+        &app,
+        "POST",
+        "/v1/sessions",
+        Some(TEST_TOKEN),
+        Some(json!({
+            "mode": "attach",
+            "container_id": "cid-1",
+            "probe_image_id": TEST_PROBE_IMAGE_ID,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let sid = body["session_id"].as_str().unwrap().to_owned();
+
+    docker.gate_slots_once.store(true, Ordering::SeqCst);
+    let edit_app = app.clone();
+    let edit_sid = sid.clone();
+    let edit_task = tokio::spawn(async move {
+        send_json(
+            &edit_app,
+            "POST",
+            &format!("/v1/sessions/{edit_sid}/edit"),
+            Some(TEST_TOKEN),
+            Some(json!({"tensor": "layer0.weight", "op": "scale", "params": {"factor": 1.1}})),
+        )
+        .await
+    });
+    docker.slots_entered.notified().await;
+
+    let ask_app = app.clone();
+    let ask_sid = sid.clone();
+    let ask_task = tokio::spawn(async move {
+        send_json(
+            &ask_app,
+            "POST",
+            &format!("/v1/sessions/{ask_sid}/ask"),
+            Some(TEST_TOKEN),
+            Some(json!({"messages": [{"role": "user", "content": "hi"}]})),
+        )
+        .await
+    });
+    let proxy_app = app.clone();
+    let proxy_sid = sid.clone();
+    let proxy_task = tokio::spawn(async move {
+        send_json(
+            &proxy_app,
+            "POST",
+            &format!("/v1/sessions/{proxy_sid}/proxy-chat"),
+            Some(TEST_TOKEN),
+            Some(json!({"payload": {"messages": [{"role": "user", "content": "yo"}]}})),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        docker.received_prompts.lock().unwrap().is_empty(),
+        "ask/proxy-chat bypassed write_lock during active edit"
+    );
+
+    docker.slots_release.notify_waiters();
+    assert_eq!(edit_task.await.unwrap().0, StatusCode::OK);
+    assert_eq!(ask_task.await.unwrap().0, StatusCode::OK);
+    assert_eq!(proxy_task.await.unwrap().0, StatusCode::OK);
+    assert_eq!(docker.received_prompts.lock().unwrap().len(), 2);
+    state.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn image_pins_reject_mismatched_caller_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    let cp = dir.path().join("model.hgn");
+    write_synthetic_hgn_v2(&cp);
+    let other_image = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+    // Pinned daemon config rejects mismatched probe_image_id and image_id.
+    let (probe, _) = FakeProbe::new(180, 900);
+    let docker = Arc::new(FakeDocker::with_container(
+        sample_container("0", false, &cp),
+        Arc::new(probe),
+    ));
+    let state = DaemonState::new(test_config(dir.path(), None), Arc::clone(&docker) as _);
+    let app = router(state.clone());
+
+    let (status, err) = send_json(
+        &app,
+        "POST",
+        "/v1/sessions",
+        Some(TEST_TOKEN),
+        Some(json!({
+            "mode": "attach",
+            "container_id": "cid-1",
+            "probe_image_id": other_image,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(err["code"], json!("image_pin_mismatch"));
+
+    let (status, err) = send_json(
+        &app,
+        "POST",
+        "/v1/sessions",
+        Some(TEST_TOKEN),
+        Some(json!({
+            "mode": "isolated",
+            "checkpoint_path": cp.display().to_string(),
+            "checkpoint_format": "hgn",
+            "image_id": other_image,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(err["code"], json!("image_pin_mismatch"));
+
+    // Matching pins are accepted.
+    let (status, _) = send_json(
+        &app,
+        "POST",
+        "/v1/sessions",
+        Some(TEST_TOKEN),
+        Some(json!({
+            "mode": "attach",
+            "container_id": "cid-1",
+            "probe_image_id": TEST_PROBE_IMAGE_ID,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    state.shutdown_all().await;
+
+    let (probe2, _) = FakeProbe::new(181, 901);
+    *docker.probe.lock().unwrap() = Some(Arc::new(probe2));
+    let (status, _) = send_json(
+        &app,
+        "POST",
+        "/v1/sessions",
+        Some(TEST_TOKEN),
+        Some(json!({
+            "mode": "isolated",
+            "checkpoint_path": cp.display().to_string(),
+            "checkpoint_format": "hgn",
+            "image_id": TEST_IMAGE_ID,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    state.shutdown_all().await;
+
+    // Unset pins allow caller selection.
+    let (probe3, _) = FakeProbe::new(182, 902);
+    *docker.probe.lock().unwrap() = Some(Arc::new(probe3));
+    let mut unpinned_cfg = test_config(dir.path(), None);
+    unpinned_cfg.probe_image_id = None;
+    unpinned_cfg.halogen_image_id = None;
+    let unpinned_state = DaemonState::new(unpinned_cfg, Arc::clone(&docker) as _);
+    let unpinned_app = router(unpinned_state.clone());
+
+    let (status, _) = send_json(
+        &unpinned_app,
+        "POST",
+        "/v1/sessions",
+        Some(TEST_TOKEN),
+        Some(json!({
+            "mode": "attach",
+            "container_id": "cid-1",
+            "probe_image_id": other_image,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    unpinned_state.shutdown_all().await;
+
+    let (probe4, _) = FakeProbe::new(183, 903);
+    *docker.probe.lock().unwrap() = Some(Arc::new(probe4));
+    let (status, _) = send_json(
+        &unpinned_app,
+        "POST",
+        "/v1/sessions",
+        Some(TEST_TOKEN),
+        Some(json!({
+            "mode": "isolated",
+            "checkpoint_path": cp.display().to_string(),
+            "checkpoint_format": "hgn",
+            "image_id": other_image,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    unpinned_state.shutdown_all().await;
 }

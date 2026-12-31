@@ -36,7 +36,7 @@ const REVISION: &str = match option_env!("BREWERY_BUILD_REVISION") {
     None => "unknown",
 };
 
-/// The line that `--version` prints for one of the four release binaries.
+/// The line that `--version` prints for one of the five release binaries.
 pub fn version_line(program: &str) -> String {
     format!("{program} {} ({REVISION})", env!("CARGO_PKG_VERSION"))
 }

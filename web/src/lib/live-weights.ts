@@ -2,6 +2,8 @@ import type * as wire from './contract.gen';
 import type { Tone } from './format';
 
 export const NOT_RELEASE_QUALIFIED = 'not release-qualified';
+export const MIN_RANDOM_CONTROLS = 3;
+export const MAX_RANDOM_CONTROLS = 20;
 
 export const SESSION_STATUS: Record<
   wire.LiveSessionRecord['status'],
@@ -451,6 +453,15 @@ export function validateRegisteredBattery(input: {
   };
 }
 
+export function randomControlsError(raw: string | number): string | null {
+  const trimmed = String(raw).trim();
+  const n = typeof raw === 'number' ? raw : Number(trimmed);
+  if (!trimmed || !Number.isInteger(n) || n < MIN_RANDOM_CONTROLS || n > MAX_RANDOM_CONTROLS) {
+    return `random_controls must be an integer between ${MIN_RANDOM_CONTROLS} and ${MAX_RANDOM_CONTROLS}.`;
+  }
+  return null;
+}
+
 export function exportPathProblem(outputPath: string, sourceCheckpointPath?: string): string | null {
   const clean = outputPath.trim();
   if (!clean) return 'Enter a new output path for the exported checkpoint.';
@@ -652,13 +663,21 @@ export function extractScorecard(
   const reasons = Array.isArray(raw.reasons)
     ? raw.reasons.filter((r): r is string => typeof r === 'string')
     : [];
-  const controlRuns = Array.isArray(run?.random_controls) && run.random_controls.length
+  const snapshotId = typeof raw.snapshot_id === 'string' ? raw.snapshot_id : null;
+  const rawControls = Array.isArray(run?.random_controls) && run.random_controls.length
     ? run.random_controls
     : Array.isArray(raw.control_runs)
-      ? raw.control_runs.filter(isRecord)
+      ? raw.control_runs
       : [];
+  const controlRuns = rawControls
+    .filter(isRecord)
+    .filter((entry) => {
+      if (!snapshotId || typeof entry.snapshot_id !== 'string') return true;
+      return entry.snapshot_id === snapshotId;
+    })
+    .map((entry) => (isRecord(entry.control) ? entry.control : entry));
   return {
-    snapshot_id: typeof raw.snapshot_id === 'string' ? raw.snapshot_id : null,
+    snapshot_id: snapshotId,
     verdict,
     reasons,
     battery_kind: typeof raw.battery_kind === 'string' ? raw.battery_kind : 'custom',

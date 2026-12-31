@@ -36,6 +36,7 @@
     formatQuantError,
     formatSigned,
     formatStabilityScale,
+    randomControlsError,
     validateCustomBattery,
     validateRegisteredBattery,
     type LiveAskReply,
@@ -87,6 +88,7 @@
   function resetSessionState() {
     sessionError = null;
     runError = null;
+    startError = null;
     restoreCheck = null;
     restoreCheckError = null;
     restoreResult = null;
@@ -217,15 +219,19 @@
       if (runDetail?.id !== runId) runDetail = null;
       runError = null;
       if (!runId) return;
+      let mismatched = false;
       const poller = new Poller<LiveSelfEditRunRecord | null>({
         load: feed.follow('live', (signal) => api.liveSelfEditRun(runId, signal)),
         done: (next) => {
           if (!next || selectedRunId !== runId) return;
           if (selectedId && next.session_id !== selectedId) {
+            mismatched = true;
             runDetail = null;
             runError = 'The selected run belongs to a different live session.';
+            poller.stop();
             return;
           }
+          mismatched = false;
           if (runDetail?.status === 'running' && next.status !== 'running') {
             announcement = `Self-edit run ended: ${RUN_STATUS[next.status].label}.`;
           }
@@ -235,7 +241,7 @@
         failed: (err) => {
           if (selectedRunId === runId) runError = errorText(err);
         },
-        every: () => (runActive || !runDetail ? RUN_POLL_MS : null),
+        every: () => (!mismatched && (runActive || !runDetail) ? RUN_POLL_MS : null),
       });
       runPoller = poller;
       poller.start();
@@ -438,10 +444,10 @@
     out.push(...batteryCheck.errors);
     const steps = Number(maxSteps);
     const edits = Number(maxEdits);
-    const controls = Number(randomControls);
     if (!Number.isInteger(steps) || steps < 1) out.push('max_steps must be a positive integer.');
     if (!Number.isInteger(edits) || edits < 1) out.push('max_edits must be a positive integer.');
-    if (!Number.isInteger(controls) || controls < 1) out.push('random_controls must be a positive integer.');
+    const ctrlErr = randomControlsError(randomControls);
+    if (ctrlErr) out.push(ctrlErr);
     return out;
   });
 
@@ -613,7 +619,8 @@
   }
 
   function controlGain(ctrl: Record<string, unknown>): number | null {
-    const target = ctrl.target;
+    const inner = ctrl.control && typeof ctrl.control === 'object' ? (ctrl.control as Record<string, unknown>) : ctrl;
+    const target = inner.target && typeof inner.target === 'object' ? inner.target : ctrl.target;
     if (target && typeof target === 'object') {
       const gain = (target as Record<string, unknown>).gain;
       if (typeof gain === 'number' && Number.isFinite(gain)) return gain;
@@ -1011,7 +1018,7 @@
         </div>
         <div class="field">
           <label for="lv-rand-controls">Random controls (K)</label>
-          <input id="lv-rand-controls" class="input num" type="number" min="1" bind:value={randomControls} />
+          <input id="lv-rand-controls" class="input num" type="number" min="3" max="20" bind:value={randomControls} />
         </div>
       </div>
 
@@ -1215,17 +1222,13 @@
             <dd class="num">{formatStabilityScale(1.1, scorecard.stability_1_1x)}</dd>
             <dt>Random controls</dt>
             <dd class="num">
-              {scorecard.control_runs.length} control(s){#if scorecard.control_runs.length}
-                — gains: {scorecard.control_runs.map((c) => formatSigned(controlGain(c))).join(', ')}
-              {/if}
+              {scorecard.control_runs.length} control(s){#if scorecard.control_runs.length}{' '}— gains: {scorecard.control_runs.map((c) => formatSigned(controlGain(c))).join(', ')}{/if}
             </dd>
             <dt>Permutation p</dt>
             <dd class="num">{formatPValue(scorecard.permutation_p_value)}</dd>
             <dt>McNemar p</dt>
             <dd class="num">
-              {formatPValue(scorecard.mcnemar_p_value)}{#if scorecard.mcnemar_b !== null && scorecard.mcnemar_c !== null}
-                (b={scorecard.mcnemar_b}, c={scorecard.mcnemar_c})
-              {/if}
+              {formatPValue(scorecard.mcnemar_p_value)}{#if scorecard.mcnemar_b !== null && scorecard.mcnemar_c !== null}{' '}(b={scorecard.mcnemar_b}, c={scorecard.mcnemar_c}){/if}
             </dd>
             <dt>Holm-adjusted p</dt>
             <dd class="num">{formatPValue(scorecard.holm_adjusted_p_value)}</dd>

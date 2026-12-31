@@ -140,6 +140,7 @@ struct SessionMeta {
     status: SessionStatus,
     undo_log: Vec<UndoLogEntry>,
     patches_stale: bool,
+    undo_stale: bool,
 }
 
 impl ActiveSession {
@@ -161,7 +162,20 @@ impl ActiveSession {
 
     fn require_active(&self) -> Result<(), AppError> {
         let st = self.meta.lock().unwrap().status.state;
-        if st != SessionState::Active {
+        if st != SessionState::Active || self.cleaned.load(Ordering::SeqCst) {
+            return Err(AppError::conflict(
+                "session_inactive",
+                format!("session is no longer active (state={st:?})"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn require_restorable(&self) -> Result<(), AppError> {
+        let st = self.meta.lock().unwrap().status.state;
+        if self.cleaned.load(Ordering::SeqCst)
+            || !matches!(st, SessionState::Active | SessionState::Failed)
+        {
             return Err(AppError::conflict(
                 "session_inactive",
                 format!("session is no longer active (state={st:?})"),
@@ -359,6 +373,9 @@ impl DaemonState {
                 meta.status.state = SessionState::Closing;
             }
         }
+        // Serialize cleanup with in-flight reads/writes after flipping state to Closing so no
+        // queued write can run after restore or probe teardown.
+        let _write_guard = sess.write_lock.write().await;
         let mut cleanup_err: Option<String> = None;
         match sess.mode {
             SessionMode::Attach => {
@@ -474,6 +491,7 @@ impl DaemonState {
     async fn drain_slots(&self, sess: &ActiveSession, timeout: Duration) -> Result<(), AppError> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
+            sess.require_active()?;
             let resp = self
                 .proxy_http(sess, "GET", "/slots", &[], &[], Duration::from_secs(5))
                 .await?;
@@ -795,17 +813,43 @@ async fn create_attach_session(
     req: AttachRequest,
     slot_guard: SessionSlotGuard,
 ) -> Result<Json<SessionStatus>, AppError> {
-    let probe_image = req
+    let daemon_probe_pin = state
+        .inner
+        .config
         .probe_image_id
-        .clone()
-        .or_else(|| state.inner.config.probe_image_id.clone())
-        .or_else(|| state.inner.config.halogen_image_id.clone())
-        .ok_or_else(|| {
-            AppError::bad_request(
-                "missing_probe_image",
-                "configure BREWERY_LIVE_PROBE_IMAGE_ID or pass probe_image_id",
-            )
-        })?;
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let req_probe = req
+        .probe_image_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let probe_image = match (daemon_probe_pin, req_probe) {
+        (Some(pinned), Some(chosen)) if chosen != pinned => {
+            return Err(AppError::new(
+                StatusCode::FORBIDDEN,
+                "image_pin_mismatch",
+                "probe_image_id does not match daemon-pinned BREWERY_LIVE_PROBE_IMAGE_ID",
+            ));
+        }
+        (Some(pinned), _) => pinned.to_owned(),
+        (None, Some(chosen)) => chosen.to_owned(),
+        (None, None) => state
+            .inner
+            .config
+            .halogen_image_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                AppError::bad_request(
+                    "missing_probe_image",
+                    "configure BREWERY_LIVE_PROBE_IMAGE_ID or pass probe_image_id",
+                )
+            })?,
+    };
     let mut info = state
         .inner
         .runtime
@@ -896,6 +940,7 @@ async fn create_attach_session(
             status,
             undo_log: Vec::new(),
             patches_stale: false,
+            undo_stale: false,
         }),
         gpu_lock: Mutex::new(None),
         cleaned: AtomicBool::new(false),
@@ -914,16 +959,35 @@ async fn create_isolated_session(
             "isolated Halogen container launch is disabled on this daemon",
         ));
     }
-    let image_id = req
+    let daemon_iso_pin = state
+        .inner
+        .config
+        .halogen_image_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let req_iso = req
         .image_id
-        .clone()
-        .or_else(|| state.inner.config.halogen_image_id.clone())
-        .ok_or_else(|| {
-            AppError::bad_request(
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let image_id = match (daemon_iso_pin, req_iso) {
+        (Some(pinned), Some(chosen)) if chosen != pinned => {
+            return Err(AppError::new(
+                StatusCode::FORBIDDEN,
+                "image_pin_mismatch",
+                "image_id does not match daemon-pinned BREWERY_HALOGEN_IMAGE_ID",
+            ));
+        }
+        (Some(pinned), _) => pinned.to_owned(),
+        (None, Some(chosen)) => chosen.to_owned(),
+        (None, None) => {
+            return Err(AppError::bad_request(
                 "missing_image_id",
                 "configure BREWERY_HALOGEN_IMAGE_ID or pass pinned image_id",
-            )
-        })?;
+            ));
+        }
+    };
     // Validate and canonicalize every host path mount against approved_checkpoint_roots.
     let cp_path = state.validate_checkpoint_path(&req.checkpoint_path)?;
     req.checkpoint_path = cp_path.display().to_string();
@@ -1052,6 +1116,7 @@ async fn create_isolated_session(
             status,
             undo_log: Vec::new(),
             patches_stale: false,
+            undo_stale: false,
         }),
         gpu_lock: Mutex::new(Some(gpu_lock)),
         cleaned: AtomicBool::new(false),
@@ -1198,6 +1263,7 @@ async fn edit_tensor(
         .map(Duration::from_secs)
         .unwrap_or(state.inner.config.default_drain_timeout);
     state.drain_slots(&sess, drain_timeout).await?;
+    sess.require_active()?;
 
     let edit_id = req
         .edit_id
@@ -1319,6 +1385,7 @@ async fn scaled_delta(
         .map(Duration::from_secs)
         .unwrap_or(state.inner.config.default_drain_timeout);
     state.drain_slots(&sess, drain_timeout).await?;
+    sess.require_active()?;
     let res = match sess
         .probe
         .call(
@@ -1342,9 +1409,12 @@ async fn scaled_delta(
     };
     {
         let mut meta = sess.meta.lock().unwrap();
-        // `apply_scaled_net_delta` does not return byte patches, so mark history stale
-        // until a full restore or explicit patches are provided at export time.
+        // `apply_scaled_net_delta` does not return byte patches and pushes per-tensor
+        // entries onto the probe undo stack, so mark both patch and undo state stale
+        // until a full restore.
         meta.patches_stale = true;
+        meta.undo_log.clear();
+        meta.undo_stale = true;
         if let Some(tensors) = res.get("tensors").and_then(Value::as_array) {
             for t in tensors {
                 if let Some(name) = t.get("tensor").and_then(Value::as_str)
@@ -1367,21 +1437,30 @@ async fn undo_edit(
     sess.require_active()?;
     let _write_guard = sess.write_lock.write().await;
     sess.require_active()?;
-    if let Some(ref requested) = req.edit_id {
+    {
         let meta = sess.meta.lock().unwrap();
-        match meta.undo_log.last() {
-            Some(top) if &top.edit_id == requested => {}
-            Some(top) => {
-                return Err(AppError::conflict(
-                    "undo_mismatch",
-                    format!("top edit is {}, requested {requested}", top.edit_id),
-                ));
-            }
-            None => {
-                return Err(AppError::conflict("nothing_to_undo", "undo log is empty"));
+        if meta.undo_stale {
+            return Err(AppError::conflict(
+                "undo_stale_after_scaled_delta",
+                "undo log is stale after scaled-delta; run a full restore before undoing further edits",
+            ));
+        }
+        if let Some(ref requested) = req.edit_id {
+            match meta.undo_log.last() {
+                Some(top) if &top.edit_id == requested => {}
+                Some(top) => {
+                    return Err(AppError::conflict(
+                        "undo_mismatch",
+                        format!("top edit is {}, requested {requested}", top.edit_id),
+                    ));
+                }
+                None => {
+                    return Err(AppError::conflict("nothing_to_undo", "undo log is empty"));
+                }
             }
         }
     }
+    sess.require_active()?;
     let res = sess
         .probe
         .call("undo", json!({ "edit_id": req.edit_id }))
@@ -1405,6 +1484,7 @@ async fn restore_tensors(
 ) -> Result<Json<RestoreResponse>, AppError> {
     let sess = state.get_active(&id)?;
     let _write_guard = sess.write_lock.write().await;
+    sess.require_restorable()?;
     let raw = sess
         .probe
         .call("restore", json!({ "tensor": req.tensor }))
@@ -1421,6 +1501,7 @@ async fn restore_tensors(
             meta.undo_log.clear();
             meta.status.modified_tensors.clear();
             meta.patches_stale = false;
+            meta.undo_stale = false;
         }
     }
     Ok(Json(resp))
@@ -1501,6 +1582,8 @@ async fn ask_model(
         payload["seed"] = json!(seed);
     }
     let body = serde_json::to_vec(&payload).map_err(|e| AppError::internal(e.to_string()))?;
+    let _read_guard = sess.write_lock.read().await;
+    sess.require_active()?;
     let resp = state
         .proxy_http(
             &sess,
@@ -1511,6 +1594,7 @@ async fn ask_model(
             Duration::from_secs(req.timeout_secs.unwrap_or(120)),
         )
         .await?;
+    drop(_read_guard);
     let raw: Value = serde_json::from_slice(&resp.body)
         .map_err(|e| AppError::bad_gateway("invalid_chat_reply", e.to_string()))?;
     let cache_n = check_cache_metrics(&raw, req.require_uncached.unwrap_or(true))?;
@@ -1551,6 +1635,8 @@ async fn proxy_chat(
     sess.require_active()?;
     check_purpose_allowed(&sess, req.purpose.as_deref())?;
     let body = serde_json::to_vec(&req.payload).map_err(|e| AppError::internal(e.to_string()))?;
+    let _read_guard = sess.write_lock.read().await;
+    sess.require_active()?;
     let resp = state
         .proxy_http(
             &sess,
@@ -1561,6 +1647,7 @@ async fn proxy_chat(
             Duration::from_secs(req.timeout_secs.unwrap_or(180)),
         )
         .await?;
+    drop(_read_guard);
     let raw: Value = serde_json::from_slice(&resp.body)
         .map_err(|e| AppError::bad_gateway("invalid_chat_reply", e.to_string()))?;
     let default_uncached = matches!(req.purpose.as_deref(), Some("self_edit" | "validate"));
