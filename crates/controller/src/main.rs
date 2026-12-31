@@ -25,6 +25,9 @@ mod idempotency;
 mod infra_hosts;
 mod interventions;
 mod lineage;
+// Client and durable record types are wired into live session routes and runners next.
+#[allow(dead_code)]
+mod live;
 mod local_edit;
 mod mcp;
 mod model_availability;

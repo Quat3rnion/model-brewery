@@ -28,6 +28,7 @@ mod findings;
 mod flow;
 pub(crate) mod history;
 mod interventions;
+pub(crate) mod live;
 mod registered_evaluation;
 mod rotation;
 mod rotation_search;
@@ -372,6 +373,7 @@ impl Store {
         rotation_search::install(&conn)?;
         history::install(&conn)?;
         flow::install(&conn)?;
+        live::install(&conn)?;
         crate::feed::install(&conn)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS hf_token_vault(

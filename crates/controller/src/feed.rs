@@ -85,6 +85,24 @@ pub fn install(conn: &Connection) -> rusqlite::Result<()> {
         CREATE TRIGGER IF NOT EXISTS state_feed_flow_update AFTER UPDATE ON flows BEGIN
             INSERT INTO state_feed(kind, entity_id, state)
                 VALUES ('flow.updated', NEW.id, NEW.status);
+        END;
+        CREATE TRIGGER IF NOT EXISTS state_feed_live_session_insert AFTER INSERT ON live_sessions BEGIN
+            INSERT INTO state_feed(kind, entity_id, state)
+                VALUES ('live.session.created', NEW.id, NEW.state);
+        END;
+        CREATE TRIGGER IF NOT EXISTS state_feed_live_session_update AFTER UPDATE ON live_sessions
+        WHEN OLD.state IS NOT NEW.state OR OLD.body IS NOT NEW.body BEGIN
+            INSERT INTO state_feed(kind, entity_id, state)
+                VALUES ('live.session.updated', NEW.id, NEW.state);
+        END;
+        CREATE TRIGGER IF NOT EXISTS state_feed_live_run_insert AFTER INSERT ON live_self_edit_runs BEGIN
+            INSERT INTO state_feed(kind, entity_id, state)
+                VALUES ('live.run.created', NEW.id, NEW.status);
+        END;
+        CREATE TRIGGER IF NOT EXISTS state_feed_live_run_update AFTER UPDATE ON live_self_edit_runs
+        WHEN OLD.status IS NOT NEW.status OR OLD.body IS NOT NEW.body BEGIN
+            INSERT INTO state_feed(kind, entity_id, state)
+                VALUES ('live.run.updated', NEW.id, NEW.status);
         END;"
     ))?;
     tx.commit()
@@ -279,7 +297,9 @@ mod tests {
              CREATE TABLE conversions(id TEXT PRIMARY KEY, state TEXT NOT NULL, current_job TEXT NOT NULL, body TEXT NOT NULL);
              CREATE TABLE scratch_revisions(id TEXT PRIMARY KEY, parent_id TEXT NOT NULL, state TEXT NOT NULL, body TEXT NOT NULL);
              CREATE TABLE findings(id TEXT PRIMARY KEY, body TEXT NOT NULL);
-             CREATE TABLE flows(id TEXT PRIMARY KEY, status TEXT NOT NULL, body TEXT NOT NULL);",
+             CREATE TABLE flows(id TEXT PRIMARY KEY, status TEXT NOT NULL, body TEXT NOT NULL);
+             CREATE TABLE live_sessions(id TEXT PRIMARY KEY NOT NULL, state TEXT NOT NULL, body TEXT NOT NULL);
+             CREATE TABLE live_self_edit_runs(id TEXT PRIMARY KEY NOT NULL, session_id TEXT NOT NULL, status TEXT NOT NULL, body TEXT NOT NULL);",
         )
         .unwrap();
         install(&conn).unwrap();

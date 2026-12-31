@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+brewery-live-daemon = { path = "../live-daemon" }
 brewery-worker = { path = "../worker" }
 axum = { version = "0.8", features = ["multipart"] }
 base64 = "0.22"
