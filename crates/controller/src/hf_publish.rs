@@ -50,81 +50,96 @@ pub(crate) fn authenticate<'a>(app: &'a App, headers: &HeaderMap) -> Result<&'a 
         })
 }
 
+pub(crate) fn authorize_operator_or_vault(app: &App, headers: &HeaderMap) -> Result<String> {
+    if app.hf_operator.is_some() {
+        return authenticate(app, headers).map(str::to_owned);
+    }
+    let record = app
+        .read_store(|store| store.hf_token_vault_record())
+        .map_err(ApiError::storage)?;
+    let Some(record) = record else {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "Hugging Face operator credentials required".into(),
+        ));
+    };
+    let vault = crate::hf_token_vault::HfTokenVault::open(&app.data_dir).map_err(|_| {
+        ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Hugging Face token vault unavailable".into(),
+        )
+    })?;
+    let _token = vault.decrypt(&record).map_err(|_| {
+        ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Hugging Face token vault unavailable".into(),
+        )
+    })?;
+    Ok("vault-operator".to_owned())
+}
+
 fn blocked(message: &str) -> ApiError {
     ApiError(StatusCode::CONFLICT, message.into())
 }
 
-async fn submit(
-    AxumState(app): AxumState<Arc<App>>,
-    headers: HeaderMap,
-    payload: std::result::Result<Json<Request>, JsonRejection>,
+pub(crate) fn enqueue_publish(
+    app: &App,
+    store: &Store,
+    operator: &str,
+    model_id: &str,
+    options: PublishRequest,
+    producer_job_id: Option<&str>,
+    submission: Option<&crate::idempotency::Submission<'_>>,
 ) -> Result<Response> {
-    let operator = authenticate(&app, &headers)?;
-    let (request, submission) = read_submission(&headers, PUBLISH, payload)?;
-    if submission.is_none() {
-        return Err(ApiError::bad(
-            "Hugging Face publication requires an Idempotency-Key",
-        ));
-    }
-    let options = PublishRequest {
-        repo_id: request.repo_id,
-        source_sha256: request.source_sha256,
-        override_reason: request.override_reason,
-    };
     options
         .validate()
         .map_err(|e| ApiError::bad(e.to_string()))?;
-    brewery_worker::token(&request.model_id)
-        .map_err(|_| ApiError::bad("invalid Library or scratch ID"))?;
-    if let Some(id) = &request.producer_job_id {
+    brewery_worker::token(model_id).map_err(|_| ApiError::bad("invalid Library or scratch ID"))?;
+    if let Some(id) = producer_job_id {
         brewery_worker::token(id).map_err(|_| ApiError::bad("invalid producer_job_id"))?;
     }
-    let store = app.store.lock().map_err(ApiError::storage)?;
-    if let Some(response) = replay(&store, submission.as_ref())? {
+    if let Some(response) = replay(store, submission)? {
         return Ok(response);
     }
-    let (input, producer, editor, provenance, runtime_check) =
-        if let Some(model) = store.model(&request.model_id).map_err(ApiError::storage)? {
-            if request.producer_job_id.is_some() {
-                return Err(ApiError::bad(
-                    "producer_job_id selects a private indexed GGUF export only",
-                ));
-            }
-            if !matches!(model.kind.as_str(), "hf" | "safetensors" | "gguf") {
-                return Err(ApiError::bad(
-                    "publish requires a SafeTensors or GGUF artifact",
-                ));
-            }
-            if model
-                .sha256
-                .as_deref()
-                .is_some_and(|pin| pin != options.source_sha256)
-            {
-                return Err(blocked("publish requires the current Library SHA-256"));
-            }
-            let provenance = library_origin(&store, &model)?;
-            let check = match (&model.job_id, model.kind.as_str()) {
-                (Some(producer), "gguf") => store
-                    .gguf_runtime_evidence(producer, &model.id, &options.source_sha256)
-                    .map_err(ApiError::storage)?,
-                _ => None,
-            };
-            (model, None, None, provenance, check)
-        } else {
-            let source = scratch::hf_publish_source(
-                &store,
-                &request.model_id,
-                &options.source_sha256,
-                request.producer_job_id.as_deref(),
-            )?;
-            (
-                source.model,
-                source.producer,
-                source.editor,
-                source.provenance,
-                source.runtime_check,
-            )
+    let (input, producer, editor, provenance, runtime_check) = if let Some(model) =
+        store.model(model_id).map_err(ApiError::storage)?
+    {
+        if producer_job_id.is_some() {
+            return Err(ApiError::bad(
+                "producer_job_id selects a private indexed GGUF export only",
+            ));
+        }
+        if !matches!(model.kind.as_str(), "hf" | "safetensors" | "gguf") {
+            return Err(ApiError::bad(
+                "publish requires a SafeTensors or GGUF artifact",
+            ));
+        }
+        if model
+            .sha256
+            .as_deref()
+            .is_some_and(|pin| pin != options.source_sha256)
+        {
+            return Err(blocked("publish requires the current Library SHA-256"));
+        }
+        let provenance = library_origin(store, &model)?;
+        let check = match (&model.job_id, model.kind.as_str()) {
+            (Some(producer), "gguf") => store
+                .gguf_runtime_evidence(producer, &model.id, &options.source_sha256)
+                .map_err(ApiError::storage)?,
+            _ => None,
         };
+        (model, None, None, provenance, check)
+    } else {
+        let source =
+            scratch::hf_publish_source(store, model_id, &options.source_sha256, producer_job_id)?;
+        (
+            source.model,
+            source.producer,
+            source.editor,
+            source.provenance,
+            source.runtime_check,
+        )
+    };
     if runtime_check.is_none() && options.override_reason.is_none() {
         return Err(blocked(
             "no passing runtime check for this exact artifact; provide an operator override reason to publish anyway",
@@ -170,9 +185,38 @@ async fn submit(
         ));
     }
     let tx = store.submission_transaction().map_err(ApiError::storage)?;
-    Store::enqueue(&tx, &job, &envelope, submission.as_ref()).map_err(ApiError::storage)?;
+    Store::enqueue(&tx, &job, &envelope, submission).map_err(ApiError::storage)?;
     tx.commit().map_err(ApiError::storage)?;
     Ok((StatusCode::CREATED, Json(job)).into_response())
+}
+
+async fn submit(
+    AxumState(app): AxumState<Arc<App>>,
+    headers: HeaderMap,
+    payload: std::result::Result<Json<Request>, JsonRejection>,
+) -> Result<Response> {
+    let operator = authorize_operator_or_vault(&app, &headers)?;
+    let (request, submission) = read_submission(&headers, PUBLISH, payload)?;
+    if submission.is_none() {
+        return Err(ApiError::bad(
+            "Hugging Face publication requires an Idempotency-Key",
+        ));
+    }
+    let options = PublishRequest {
+        repo_id: request.repo_id,
+        source_sha256: request.source_sha256,
+        override_reason: request.override_reason,
+    };
+    let store = app.store.lock().map_err(ApiError::storage)?;
+    enqueue_publish(
+        &app,
+        &store,
+        &operator,
+        &request.model_id,
+        options,
+        request.producer_job_id.as_deref(),
+        submission.as_ref(),
+    )
 }
 
 pub(crate) fn library_origin(store: &Store, model: &Model) -> Result<Option<Value>> {

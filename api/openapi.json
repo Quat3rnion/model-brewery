@@ -2138,6 +2138,47 @@
         }
       }
     },
+    "/api/settings/hf-token": {
+      "get": {
+        "operationId": "getHfTokenVaultStatus",
+        "summary": "Read status of the encrypted Hugging Face token vault",
+        "description": "Returns whether a token is stored, its last update time in milliseconds, and a masked prefix/suffix hint. Never returns plaintext, ciphertext, or key material.",
+        "responses": {
+          "200": {"description": "Vault status only.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/HfTokenVaultStatus"}}}},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "500": {"$ref": "#/components/responses/StorageError"}
+        }
+      },
+      "put": {
+        "operationId": "setHfTokenVault",
+        "summary": "Store or rotate the encrypted Hugging Face token",
+        "description": "Validates the token format, encrypts it with AES-256-GCM using the mode-0600 controller key file, and persists only ciphertext and a masked hint. Never returns plaintext.",
+        "requestBody": {
+          "required": true, "x-brewery-max-body-bytes": 2048,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SetHfToken"}}}
+        },
+        "responses": {
+          "200": {"description": "Vault token stored.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/HfTokenVaultStatus"}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "413": {"$ref": "#/components/responses/PayloadTooLarge"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "422": {"$ref": "#/components/responses/InvalidJsonData"},
+          "500": {"$ref": "#/components/responses/StorageError"},
+          "503": {"$ref": "#/components/responses/HfTokenStorageUnavailable"}
+        }
+      },
+      "delete": {
+        "operationId": "deleteHfTokenVault",
+        "summary": "Delete the stored encrypted Hugging Face token",
+        "description": "Removes the stored encrypted token from SQLite. Safe to repeat.",
+        "responses": {
+          "200": {"description": "Vault token not configured.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/HfTokenVaultStatus"}}}},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "500": {"$ref": "#/components/responses/StorageError"}
+        }
+      }
+    },
     "/api/settings/{host}/hf-token": {
       "put": {
         "operationId": "setHfToken",
@@ -4756,6 +4797,14 @@
       "HfTokenStatus": {
         "type": "object", "required": ["id", "configured"], "additionalProperties": false,
         "properties": {"id": {"$ref": "#/components/schemas/HostId"}, "configured": {"type": "boolean"}}
+      },
+      "HfTokenVaultStatus": {
+        "type": "object", "required": ["configured", "updated_at_ms", "hint"], "additionalProperties": false,
+        "properties": {
+          "configured": {"type": "boolean"},
+          "updated_at_ms": {"type": ["integer", "null"], "minimum": 0},
+          "hint": {"type": ["string", "null"]}
+        }
       },
       "HfTokenStatusList": {
         "type": "object", "required": ["hosts"], "additionalProperties": false,

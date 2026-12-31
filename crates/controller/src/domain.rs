@@ -523,7 +523,7 @@ impl Host {
 /// Static routes under `/api/settings/` take these names. A host with one of
 /// them could never save its settings.
 pub(crate) fn reserved_host_id(id: &str) -> bool {
-    matches!(id, "hf-tokens" | "agent-provider")
+    matches!(id, "hf-tokens" | "hf-token" | "agent-provider")
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]

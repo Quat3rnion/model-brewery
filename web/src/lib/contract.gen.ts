@@ -234,6 +234,7 @@ export type AgentProviderStatus = { provider: AgentProvider | null; key_configur
 export type AgentSessionSummary = { id: Id; goal: string; model_id: Id; status: "running" | "completed" | "cancelled" | "failed" | "budget_exhausted"; steps: number; tokens: number; scratch_ids: Id[]; job_ids?: Id[]; conversion_ids?: Id[]; provider?: AgentProvider; message: string | null };
 export type AgentSession = AgentSessionSummary & ({ entries: ({ kind: "assistant"; text: string } | { kind: "tool_call"; name: string; arguments: Record<string, unknown>; changes_state?: boolean } | { kind: "tool_result"; name: string; result: unknown; failed?: boolean })[] });
 export type HfTokenStatus = { id: HostId; configured: boolean };
+export type HfTokenVaultStatus = { configured: boolean; updated_at_ms: number | null; hint: string | null };
 export type HfTokenStatusList = { hosts: HfTokenStatus[] };
 export type SetHfToken = { token: string };
 export type SshHostId = string;

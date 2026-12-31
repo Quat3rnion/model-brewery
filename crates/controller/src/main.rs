@@ -18,6 +18,7 @@ mod findings;
 mod gguf;
 mod hf_download;
 mod hf_publish;
+mod hf_token_vault;
 mod hf_tokens;
 mod idempotency;
 mod infra_hosts;
@@ -62,6 +63,7 @@ use tokio::net::TcpListener;
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
 struct App {
+    data_dir: PathBuf,
     store: store::StoreLock,
     // Startup probes replace these after the listener is up.
     hosts: RwLock<Vec<Host>>,
@@ -213,6 +215,9 @@ async fn main() -> Result<(), Error> {
     let dist = std::path::absolute(env_path("BREWERY_WEB_DIST", "web/dist"))?;
     let dist = dist.canonicalize().unwrap_or(dist);
     let store = Store::open(&data)?;
+    if let Err(error) = hf_token_vault::HfTokenVault::open(&data) {
+        eprintln!("HF token vault unavailable: {error}");
+    }
     // Cleanup only. A row that does not decode must not stop the controller.
     if let Err(error) = scratch::reconcile(&store) {
         eprintln!("Scratch cleanup stopped: {error}");
@@ -282,6 +287,7 @@ async fn main() -> Result<(), Error> {
     }
     let dispatcher = Arc::new(dispatcher);
     let app = Arc::new(App {
+        data_dir: data.clone(),
         store: store::StoreLock::new(store)?,
         hosts: RwLock::new(hosts),
         configured_offline_hosts,
