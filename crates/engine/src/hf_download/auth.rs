@@ -139,7 +139,7 @@ impl Broker {
                     .iter()
                     .find(|(_, size)| **size != 0)
                     .context("empty download")?;
-                relay.range(path, size, "bytes=0-0")?;
+                let _ = relay.range(path, size, "bytes=0-0")?;
             }
         }
         let stop = Arc::new(AtomicBool::new(false));
