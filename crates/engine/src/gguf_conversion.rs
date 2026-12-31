@@ -462,8 +462,11 @@ fn run_inner(job: &Job, cwd: &Path, progress: &Progress, probe: bool) -> Result<
         hf = inspect;
         qwen4 = hf["architecture"] == QWEN4 && supported;
         ensure!(
-            !mmproj || qwen4,
-            "mmproj requires an indexed Qwen4 MoE source"
+            !mmproj
+                || hf
+                    .get("expected_mmproj_tensors")
+                    .is_some_and(Value::is_object),
+            "mmproj requires a multimodal source with vision projector tensors"
         );
         if qwen4 {
             ensure!(

@@ -414,9 +414,11 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     let (reference, quantized) = (Model::open(&a.path, STOCK)?, Model::open(&b.path, STOCK)?);
     ensure!(
         reference.architecture == quantized.architecture
-            && matches!(reference.architecture.as_str(), "llama" | "qwen2")
-            && reference.tensors.values().all(|t| matches!(t.ty, 0 | 30)),
-        "damage map requires same-architecture dense BF16/F32 reference"
+            && reference
+                .tensors
+                .values()
+                .all(|t| matches!(t.ty, 0 | 1 | 24..=27 | 30)),
+        "damage map requires same-architecture floating-point (F32/F16/BF16) reference"
     );
     let untie = !reference.tensors.contains_key(HEAD) && quantized.tensors.contains_key(HEAD);
     let reference_tensor = |n: &str| {

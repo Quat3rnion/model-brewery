@@ -166,13 +166,6 @@ impl Conversion {
             || request.profile_revision.is_some()
             || request.input_ids.len() != 1
             || request.host.as_ref().is_some_and(|h| h != &source.host)
-            || request.options.contains_key("layer_recipe")
-            || request.options.get("preset").is_some_and(|preset| {
-                !matches!(
-                    preset.as_str(),
-                    Some("BF16" | "Q8_0" | "Q6_K" | "Q5_K_M" | "Q4_K_M")
-                )
-            })
         {
             return Err(StartError::Invalid(
                 "indexed scratch GGUF needs one pinned scratch source and its own worker without a saved profile".into(),
