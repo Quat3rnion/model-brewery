@@ -1558,6 +1558,7 @@ fn mcp_scratch_workflow_stops_at_publish_request() {
     for name in [
         "ablate_direction",
         "apply_edit",
+        "contrastive_lora",
         "create_scratch",
         "convert_scratch_gguf",
         "get_checks",
@@ -1627,6 +1628,20 @@ fn mcp_scratch_workflow_stops_at_publish_request() {
                 schema["properties"]["variant"]["enum"],
                 json!(["plain", "projected", "norm_preserving"])
             );
+        }
+        if tool["name"] == "contrastive_lora" {
+            assert_eq!(tool["annotations"]["readOnlyHint"], false);
+            let description = tool["description"].as_str().unwrap();
+            assert!(
+                description.contains("tune/fit") && description.contains("not release-qualified"),
+                "unexpected contrastive_lora description: {description}"
+            );
+            assert_eq!(schema["properties"]["rank"]["minimum"], 4);
+            assert_eq!(schema["properties"]["rank"]["maximum"], 64);
+            assert_eq!(schema["properties"]["kl_beta"]["minimum"], 0.01);
+            assert_eq!(schema["properties"]["kl_beta"]["maximum"], 10);
+            assert_eq!(schema["properties"]["steps"]["minimum"], 10);
+            assert_eq!(schema["properties"]["steps"]["maximum"], 500);
         }
         if tool["name"] == "compute_direction" {
             let options = &schema["properties"]["options"]["properties"];

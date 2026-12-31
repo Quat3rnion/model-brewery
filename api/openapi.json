@@ -3317,6 +3317,7 @@
           "method": {"enum": ["copy", "direct", "compile_program", "linear", "task_arithmetic", "ties", "dare_linear", "dare_ties", "rome", "memit", "alphaedit", "prune", "ablate_direction", "rotate_neurons", "heretic", "heretic_reproduce", "contrastive_lora", "revert"]},
           "indexed_hf": {"type": "object", "description": "The pinned Library root, editor generation, and sorted parent and child file manifests."},
           "locate_edit": {"type": "object", "description": "Edit request, covariance digest, runtime library digests and optimization losses. CUDA receipts include backend and device in the nested provenance object."},
+          "contrastive_lora": {"type": "object", "description": "Bounded KL-anchored Contrastive LoRA / DPO run metadata (tune/fit split only, hyperparameters, final_loss, mean_kl, steps_completed, tensors_merged)."},
           "heretic": {"type": "object", "description": "Brewery Heretic journal: base and export digests, input and effective config, seed, selected trial index, optional scalar trial scores, offline prompt and asset digests, and runtime and lock digests.",
             "properties": {
               "trials": {"type": "array", "maxItems": 64, "description": "Completed Heretic study trials on its optimization data, not Brewery held-out checks.",

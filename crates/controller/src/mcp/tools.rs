@@ -135,6 +135,11 @@ const ROUTES: &[(&str, &str, &str)] = &[
         "post",
         "/api/scratch/{id}/ablate_direction",
     ),
+    (
+        "contrastive_lora",
+        "post",
+        "/api/scratch/{id}/contrastive-lora",
+    ),
     ("rotate_neurons", "post", "/api/scratch/{id}/rotate_neurons"),
     ("list_rotation_lists", "get", "/api/rotation-lists"),
     ("get_rotation_list", "get", "/api/rotation-lists/{id}"),
@@ -526,6 +531,9 @@ impl Server {
                 }
                 "reproduce_heretic" => {
                     "Import a verified community Heretic v4 manifest using a matching pinned Library SafeTensors download. A Brewery journal is not a v4 manifest. Read get_job for the scratch child and use run_checks after conversion."
+                }
+                "contrastive_lora" => {
+                    "Queue a bounded KL-anchored Contrastive LoRA / DPO scratch edit on a SafeTensors or indexed HF scratch parent. Uses only the tune/fit split of an operator-registered evaluation set; never reads screen or final_gate. Merges LoRA deltas into a private BF16 SafeTensors scratch child. Poll get_job for scratch_id, final_loss, and mean_kl. Results are not release-qualified."
                 }
                 "run_checks" => {
                     "Check the exact scratch child. For native HGN, pass id and sha256 without behavior_direction or registered_marker. The source worker audits the stored writers and compares CPU forward scores with the immediate parent. For SafeTensors, convert both revisions with identical GGUF assets. Use behavior_direction.prompt_sets for held-out behavior scores or registered_marker to score one evaluation partition listed by list_evaluation_sets. Reserve final_gate for final evaluation. thresholds sets operator limits on measured metrics: smoke and behavior pass or fail against them and report measured without them. Poll get_job if queued and read get_checks."
