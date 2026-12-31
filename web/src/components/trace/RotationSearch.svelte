@@ -15,7 +15,7 @@
   import Confirm from '../Confirm.svelte';
   import Submit from '../Submit.svelte';
 
-  let { rev, onchanged }: { rev: ScratchRevision; onchanged: () => void } = $props();
+  let { rev, onchanged, showAll = false }: { rev: ScratchRevision; onchanged: () => void; showAll?: boolean } = $props();
   const uid = $props.id();
   let heading: HTMLElement | undefined = $state();
   const panel = new RotationPanel(() => onchanged());
@@ -26,7 +26,7 @@
 
   const indexed = $derived(rev.kind === 'scratch_indexed_hf');
   const assetModels = $derived((brewery.state?.models ?? []).filter((m) => m.kind === 'assets' && m.host === rev.provenance.worker));
-  const mine = $derived(searchesOf(panel.searches, rev.id));
+  const mine = $derived(showAll ? panel.searches : searchesOf(panel.searches, rev.id));
 
   $effect(() => {
     void poll.refresh();
@@ -137,6 +137,41 @@
               <label for="{uid}-slots">Judge slots</label>
               <input id="{uid}-slots" class="input num" bind:value={form.judgeSlots} inputmode="numeric" autocomplete="off" placeholder="Automatic" />
             </div>
+            <div class="field">
+              <label for="{uid}-kfrac">Step fraction (k_frac)</label>
+              <input id="{uid}-kfrac" class="input num" bind:value={form.kFrac} inputmode="decimal" autocomplete="off" placeholder="0.0009 (auto)" />
+            </div>
+            <div class="field">
+              <label for="{uid}-guard">Guard ratio</label>
+              <input id="{uid}-guard" class="input num" bind:value={form.guardRatio} inputmode="decimal" autocomplete="off" placeholder="1" />
+            </div>
+            <div class="field">
+              <label for="{uid}-window">Scoring window</label>
+              <select id="{uid}-window" class="input" bind:value={form.window}>
+                <option value="">Default (first)</option>
+                <option value="first">First response tokens</option>
+                <option value="anchor">Anchor</option>
+                <option value="matched">Matched</option>
+                <option value="reasoning">Reasoning</option>
+                <option value="dual">Dual (reasoning + response)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="{uid}-band-low">Band start</label>
+              <input id="{uid}-band-low" class="input num" bind:value={form.bandLow} inputmode="decimal" autocomplete="off" placeholder="0.2" />
+            </div>
+            <div class="field">
+              <label for="{uid}-band-high">Band end</label>
+              <input id="{uid}-band-high" class="input num" bind:value={form.bandHigh} inputmode="decimal" autocomplete="off" placeholder="0.9" />
+            </div>
+            <label class="row small">
+              <input type="checkbox" bind:checked={form.densePath} />
+              <span>Include shared dense expert (MoE)</span>
+            </label>
+            <label class="row small">
+              <input type="checkbox" bind:checked={form.dodges} />
+              <span>Learn from off-target answers (M) as refusals</span>
+            </label>
           </div>
         </details>
         <div class="small">

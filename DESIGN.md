@@ -84,8 +84,7 @@ in text; a difference does not determine the verdict.
 
 **Settings** keeps the per-worker token settings (`HfTokenSettings.svelte`, `/api/settings/hf-tokens`) separate from the encrypted controller publishing token vault (`HfTokenVaultSettings.svelte`, `/api/settings/hf-token`). The encrypted controller vault token is synced on demand to eligible publishing workers when a worker token is not already configured. The vault panel shows only `Configured` / `Not configured`, the masked hint, and the update time; it never renders or stores the plaintext token in reactive state.
 
-**Abliteration** is a read-only view of direction, native search and Heretic
-jobs. Select a run with `#/abliteration?job=<id>`. A direction plot marks the
+**Abliteration** provides the Rogue neuron-rotation search workflow (selecting a start revision, configuring optional scoring parameters in Details, starting, reviewing, and cancelling campaigns) alongside a read-only view of direction, native search and Heretic jobs. Select a run with `#/abliteration?job=<id>`. A direction plot marks the
 selected layer. The screen plot uses circles for fitted trials and squares for
 matched random controls. Tables give the numeric plot values and paired child
 results. Keep Heretic optimization scores separate from the held-out scores

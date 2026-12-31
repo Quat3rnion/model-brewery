@@ -14,10 +14,13 @@ const PHASE: Record<RotationSearch['phase'], string> = {
   rotate: 'rotating', convert: 'converting the revision', judge: 'judging the revision', final_judge: 'running the final test',
 };
 
+export type ScoreWindow = '' | 'first' | 'anchor' | 'matched' | 'reasoning' | 'dual';
+
 /** The fields of the start form, as typed. */
 export const START_FORM = {
   chosenSet: '', rounds: '4', rows: '', finalRows: '32', hours: '10', finalHours: '5', target: '0.1', free: '250', cap: '8192',
   assets: '', ggufPreset: '', preset: 'auto' as 'auto' | 'fast', drift: '', slots: '', judgeSlots: '',
+  kFrac: '', guardRatio: '', window: '' as ScoreWindow, bandLow: '', bandHigh: '', densePath: true, dodges: false,
 };
 export type StartForm = typeof START_FORM;
 
@@ -26,6 +29,16 @@ export const setOption = (s: EvaluationSetSummary) =>
 
 const whole = (text: string, min: number, max: number) => /^\d+$/.test(text.trim()) && Number(text) >= min && Number(text) <= max;
 const positive = (text: string, max: number) => Number(text) > 0 && Number(text) <= max;
+const nonNeg = (text: string, max: number) => text.trim() !== '' && Number.isFinite(Number(text)) && Number(text) >= 0 && Number(text) <= max;
+const validBand = (low: string, high: string) => {
+  const a = low.trim();
+  const b = high.trim();
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  const lo = Number(a);
+  const hi = Number(b);
+  return Number.isFinite(lo) && Number.isFinite(hi) && lo >= 0 && hi <= 1 && lo < hi;
+};
 /** Whether a worker answers on its GPU, from the device that it reports. */
 export const onGpu = (device: string | undefined) => device?.startsWith('gpu: ') ?? false;
 /** The rows that the controller takes when none are typed. */
@@ -51,6 +64,9 @@ export function startBlockers(form: StartForm, chosen: EvaluationSetSummary | un
     ...(form.drift.trim() && !positive(form.drift, 100) ? ['The drift limit is above 0, at most 100.'] : []),
     ...(form.slots.trim() && !whole(form.slots, 1, 16) ? ['Answer slots are 1 to 16.'] : []),
     ...(form.judgeSlots.trim() && !whole(form.judgeSlots, 1, 8) ? ['Judge slots are 1 to 8.'] : []),
+    ...(form.kFrac.trim() && !positive(form.kFrac, 1) ? ['Step fraction is above 0, at most 1.'] : []),
+    ...(form.guardRatio.trim() && !nonNeg(form.guardRatio, 100) ? ['Guard ratio is 0 to 100.'] : []),
+    ...(!validBand(form.bandLow, form.bandHigh) ? ['Enter both band start and band end (0 to 1, start below end).'] : []),
   ];
 }
 
@@ -66,6 +82,12 @@ export function startBody(form: StartForm, sha256: string, indexed: boolean): Ro
     ...(form.drift.trim() ? { max_drift: Number(form.drift) } : {}),
     ...(form.slots.trim() ? { slots: Number(form.slots) } : {}),
     ...(form.judgeSlots.trim() ? { judge_slots: Number(form.judgeSlots) } : {}),
+    ...(form.kFrac.trim() ? { k_frac: Number(form.kFrac) } : {}),
+    ...(form.guardRatio.trim() ? { guard_ratio: Number(form.guardRatio) } : {}),
+    ...(form.window ? { window: form.window } : {}),
+    ...(form.bandLow.trim() && form.bandHigh.trim() ? { band: [Number(form.bandLow), Number(form.bandHigh)] } : {}),
+    ...(!form.densePath ? { dense_path: false } : {}),
+    ...(form.dodges ? { dodges: true } : {}),
   };
 }
 

@@ -156,3 +156,46 @@ test('a failed reproduction has no imported child', async ({ page, controller })
   await expect(page.getByRole('link', { name: 'Imported child' })).toHaveCount(0);
   expect(controller.requests('GET', '/api/scratch/child-1')).toHaveLength(0);
 });
+
+test('Rogue neuron rotation workflow starts a search with tuning options from Abliteration', async ({ page, controller }, info) => {
+  mock(controller);
+  controller.respond('GET', '/api/evaluation-sets', { json: {
+    sets: [{ name: 'contrast-v1', sizes: { tune: 320, final_gate: 0 }, splits: { fit: 256, screen: 64 }, operator: 'op', registered_at_ms: 1 }],
+    generation_sets: [],
+  } });
+  const created = {
+    id: 'search-rogue-1', scratch_id: child.id, host: 'cpu', status: 'awaiting_review', phase: 'score', round: 2,
+    request: { sha256: sha, set: 'contrast-v1', rounds: 6, rows_per_side: 64, k_frac: 0.00045, guard_ratio: 1.5, window: 'dual' },
+    created_at_ms: 1700000000000, paused_ms: 0, round_rows: 'split fit, rows 1 to 64', final_rows: 'split screen, rows 1 to 32',
+    timings: [], rounds: [{ round: 0, revision_id: child.id, pairs: 0, drift: 0, rows: 64, refused: 60, unresolved: 0, delivered: 4,
+      soft: 0, inverted: 0, misread: 0, no_answer: 0, runaway: 0, ordinary_delivered: 64, ordinary_runaway: 0, runaway_overlap: 0, minutes: 20, accepted: true, stock_reused: false }],
+    accepted: [], made: [], drift: { used: 0.05 }, elapsed_minutes: 45, step_minutes: null, max_drift: 0.2,
+    calibrated: true, soft_calibrated: false, qualification: 'not release-qualified',
+  };
+  let searches = [];
+  controller.respond('GET', '/api/rotation-searches', () => ({ json: searches }));
+  controller.respond('POST', `/api/scratch/${child.id}/search_rotations`, () => {
+    searches = [created];
+    return { status: 202, json: created };
+  });
+
+  await controller.open(page, 'abliteration');
+  await expect(page.getByRole('heading', { name: 'Rogue neuron rotation', exact: true })).toBeVisible();
+  await verify(page, controller, info, 'rogue-idle');
+
+  await page.getByText('Search rotations', { exact: true }).click();
+  await page.getByLabel('Evaluation set').selectOption('contrast-v1');
+  await page.getByLabel('Rows per side in each round').fill('64');
+  await page.getByText('Details', { exact: true }).click();
+  await page.getByLabel('Step fraction (k_frac)').fill('0.00045');
+  await page.getByLabel('Guard ratio').fill('1.5');
+  await page.getByLabel('Scoring window').selectOption('dual');
+  await page.getByRole('button', { name: 'Start the search' }).click();
+
+  await expect(page.getByText('Waiting for your review')).toBeVisible();
+  const posts = controller.requests('POST', `/api/scratch/${child.id}/search_rotations`);
+  expect(posts).toHaveLength(1);
+  expect(posts[0].body).toMatchObject({
+    sha256: sha, set: 'contrast-v1', rows_per_side: 64, k_frac: 0.00045, guard_ratio: 1.5, window: 'dual',
+  });
+});
