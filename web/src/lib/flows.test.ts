@@ -92,7 +92,7 @@ describe('flow templates and validation', () => {
         kFrac: '0.02',
         guardRatio: '0.5',
         window: 'reasoning',
-        band: '12, 18, 24',
+        band: '0.2, 0.9',
         densePath: true,
         dodges: true,
         maxDrift: '0.15',
@@ -110,7 +110,7 @@ describe('flow templates and validation', () => {
       k_frac: 0.02,
       guard_ratio: 0.5,
       window: 'reasoning',
-      band: [12, 18, 24],
+      band: [0.2, 0.9],
       dense_path: true,
       dodges: true,
       max_drift: 0.15,
@@ -140,6 +140,23 @@ describe('flow templates and validation', () => {
 
     const unknownToken = flowBlockers(baseInput(), null);
     expect(unknownToken.some((b) => b.fixAnchor === '#/settings')).toBe(true);
+
+    // Worker HF token on the target host unblocks launching even when controller vault is empty.
+    expect(flowBlockers(baseInput(), false, [{ id: 'worker-a', configured: true }], ['worker-a'])).toEqual([]);
+    expect(flowBlockers(baseInput(), false, [{ id: 'worker-b', configured: true }], ['worker-a']).some((b) => b.fixAnchor === '#/settings')).toBe(true);
+  });
+
+  it('validates rotation_search bounds and fractional band depths', () => {
+    expect(flowBlockers(baseInput({ band: '0.2, 0.9', rounds: '16', rowsPerSide: '0', kFrac: '0.5', guardRatio: '100', maxDrift: '100' }), true)).toEqual([]);
+    expect(flowBlockers(baseInput({ band: '12, 18, 24' }), true).some((b) => b.field === 'band')).toBe(true);
+    expect(flowBlockers(baseInput({ band: '0.9, 0.2' }), true).some((b) => b.field === 'band')).toBe(true);
+    expect(flowBlockers(baseInput({ band: '0.2, 1.2' }), true).some((b) => b.field === 'band')).toBe(true);
+    expect(flowBlockers(baseInput({ rounds: '17' }), true).some((b) => b.field === 'rounds')).toBe(true);
+    expect(flowBlockers(baseInput({ rowsPerSide: '3' }), true).some((b) => b.field === 'rowsPerSide')).toBe(true);
+    expect(flowBlockers(baseInput({ kFrac: '0.6' }), true).some((b) => b.field === 'kFrac')).toBe(true);
+    expect(flowBlockers(baseInput({ guardRatio: '101' }), true).some((b) => b.field === 'guardRatio')).toBe(true);
+    expect(flowBlockers(baseInput({ maxDrift: '0' }), true).some((b) => b.field === 'maxDrift')).toBe(true);
+    expect(flowBlockers(baseInput({ maxDrift: '101' }), true).some((b) => b.field === 'maxDrift')).toBe(true);
   });
 
   it('allows custom DAGs without publish_hf even when no HF token is configured', () => {
@@ -260,5 +277,96 @@ describe('flow templates and validation', () => {
     expect(evidence).toHaveLength(2);
     expect(evidence[0]).toMatchObject({ stepId: 'stock_convert', qualityStatus: 'passed', needsOverride: false, repoIds: ['org/model-q8'] });
     expect(evidence[1]).toMatchObject({ stepId: 'ablit_convert', qualityStatus: 'not_checked', needsOverride: true });
+  });
+
+  it('walks transitive ancestors and direct Library model_id publish_hf sources in approvalEvidence', () => {
+    const sha = 'c'.repeat(64);
+    const transitiveSteps: FlowStep[] = [
+      {
+        step_id: 'conv',
+        kind: 'convert',
+        depends_on: [],
+        config: { source: { model_id: 'lib-src' }, format: 'gguf', options: { preset: 'Q8_0' } },
+        status: 'succeeded',
+        outputs: { artifact_model_id: 'model-gguf-1', format: 'gguf', quality_status: 'not_checked', sha256: sha },
+      },
+      {
+        step_id: 'scratch',
+        kind: 'create_scratch',
+        depends_on: ['conv'],
+        config: { source: { from_step: 'conv', output: 'artifact_model_id' } },
+        status: 'succeeded',
+        outputs: { scratch_id: 'scr-1', sha256: sha },
+      },
+      {
+        step_id: 'gate',
+        kind: 'approval_gate',
+        depends_on: ['scratch'],
+        config: {},
+        status: 'waiting_approval',
+      },
+      {
+        step_id: 'pub',
+        kind: 'publish_hf',
+        depends_on: ['gate'],
+        config: { source: { from_step: 'conv', output: 'artifact_model_id' }, repo_id: 'org/transitive-q8' },
+        status: 'pending',
+      },
+    ];
+    const transitiveFlow: FlowDetail = {
+      id: 'flow-transitive',
+      status: 'awaiting_approval',
+      preauthorize_publish: false,
+      fail_fast: true,
+      qualification: 'not release-qualified',
+      created_at_ms: 1,
+      updated_at_ms: 2,
+      steps: transitiveSteps,
+    };
+    const transitiveEvidence = approvalEvidence(transitiveFlow, transitiveSteps[2]);
+    expect(transitiveEvidence).toHaveLength(1);
+    expect(transitiveEvidence[0]).toMatchObject({
+      stepId: 'conv',
+      qualityStatus: 'not_checked',
+      sha256: sha,
+      repoIds: ['org/transitive-q8'],
+      needsOverride: true,
+    });
+
+    const directSteps: FlowStep[] = [
+      {
+        step_id: 'gate',
+        kind: 'approval_gate',
+        depends_on: [],
+        config: {},
+        status: 'waiting_approval',
+      },
+      {
+        step_id: 'pub_direct',
+        kind: 'publish_hf',
+        depends_on: ['gate'],
+        config: { source: { model_id: 'lib-gguf-9' }, source_sha256: sha, repo_id: 'org/direct-gguf' },
+        status: 'pending',
+      },
+    ];
+    const directFlow: FlowDetail = {
+      id: 'flow-direct',
+      status: 'awaiting_approval',
+      preauthorize_publish: false,
+      fail_fast: true,
+      qualification: 'not release-qualified',
+      created_at_ms: 1,
+      updated_at_ms: 2,
+      steps: directSteps,
+    };
+    const directEvidence = approvalEvidence(directFlow, directSteps[0]);
+    expect(directEvidence).toHaveLength(1);
+    expect(directEvidence[0]).toMatchObject({
+      stepId: 'pub_direct',
+      artifactId: 'lib-gguf-9',
+      sha256: sha,
+      repoIds: ['org/direct-gguf'],
+      needsOverride: false,
+    });
   });
 });

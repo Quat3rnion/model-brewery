@@ -235,6 +235,8 @@ export const api = {
   cancelFlow: (id: string) =>
     request<wire.Flow>('POST', `/api/flows/${encodeURIComponent(id)}/cancel`, {}),
   // Encrypted Hugging Face publishing token vault (status only on GET; plaintext is never returned).
+  hfTokens: (signal?: AbortSignal) =>
+    request<wire.HfTokenStatusList>('GET', '/api/settings/hf-tokens', undefined, signal),
   hfTokenStatus: (signal?: AbortSignal) =>
     request<wire.HfTokenVaultStatus>('GET', '/api/settings/hf-token', undefined, signal),
   setHfToken: (token: string) =>

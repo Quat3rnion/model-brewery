@@ -157,13 +157,17 @@ function parseOptionalNumber(raw: string): number | null {
   return Number.isFinite(value) ? value : Number.NaN;
 }
 
-function parseBand(raw: string): number[] | null {
+function parseBand(raw: string): [number, number] | 'invalid' | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
-  const parts = trimmed.split(',').map((part) => part.trim()).filter(Boolean);
-  if (!parts.length) return [];
-  const nums = parts.map((part) => (/^\d+$/.test(part) ? Number(part) : Number.NaN));
-  return nums;
+  const parts = trimmed.split(',').map((part) => part.trim());
+  if (parts.length !== 2 || parts.some((part) => !part)) return 'invalid';
+  const low = Number(parts[0]);
+  const high = Number(parts[1]);
+  if (!Number.isFinite(low) || !Number.isFinite(high) || low < 0 || low >= high || high > 1) {
+    return 'invalid';
+  }
+  return [low, high];
 }
 
 function convertConfig(
@@ -188,20 +192,20 @@ function rotationConfig(input: FlowTemplateInput): Record<string, unknown> {
     set: input.evaluationSet.trim(),
   };
   const rounds = parseOptionalNumber(input.rounds);
-  if (rounds !== null && Number.isInteger(rounds) && rounds > 0) config.rounds = rounds;
+  if (rounds !== null && Number.isInteger(rounds) && rounds >= 1 && rounds <= 16) config.rounds = rounds;
   const rows = parseOptionalNumber(input.rowsPerSide);
-  if (rows !== null && Number.isInteger(rows) && rows > 0) config.rows_per_side = rows;
+  if (rows !== null && Number.isInteger(rows) && rows >= 4) config.rows_per_side = rows;
   const kFrac = parseOptionalNumber(input.kFrac);
-  if (kFrac !== null && Number.isFinite(kFrac) && kFrac > 0) config.k_frac = kFrac;
+  if (kFrac !== null && Number.isFinite(kFrac) && kFrac > 0 && kFrac <= 0.5) config.k_frac = kFrac;
   const guardRatio = parseOptionalNumber(input.guardRatio);
-  if (guardRatio !== null && Number.isFinite(guardRatio) && guardRatio >= 0) config.guard_ratio = guardRatio;
+  if (guardRatio !== null && Number.isFinite(guardRatio) && guardRatio >= 0 && guardRatio <= 100) config.guard_ratio = guardRatio;
   if (input.window) config.window = input.window;
   const band = parseBand(input.band);
-  if (band && band.length > 0 && band.every((n) => Number.isInteger(n) && n >= 0)) config.band = band;
+  if (Array.isArray(band)) config.band = band;
   if (input.densePath) config.dense_path = true;
   if (input.dodges) config.dodges = true;
   const maxDrift = parseOptionalNumber(input.maxDrift);
-  if (maxDrift !== null && Number.isFinite(maxDrift) && maxDrift >= 0) config.max_drift = maxDrift;
+  if (maxDrift !== null && Number.isFinite(maxDrift) && maxDrift > 0 && maxDrift <= 100) config.max_drift = maxDrift;
   if (input.autoContinueRound1) config.auto_continue_round1 = true;
   return config;
 }
@@ -388,7 +392,12 @@ export function buildTemplateFlow(input: FlowTemplateInput): NewFlow {
   };
 }
 
-export function flowBlockers(input: FlowTemplateInput, hfTokenConfigured: boolean | null): Blocker[] {
+export function flowBlockers(
+  input: FlowTemplateInput,
+  hfTokenConfigured: boolean | null,
+  workerTokens?: ReadonlyArray<{ id: string; configured: boolean }> | null,
+  targetHosts?: ReadonlyArray<string>,
+): Blocker[] {
   const blockers: Blocker[] = [];
   let publishesToHf = false;
 
@@ -428,43 +437,51 @@ export function flowBlockers(input: FlowTemplateInput, hfTokenConfigured: boolea
         blockers.push({ text: 'Enter an abliterated Hugging Face repo ID as owner/repo.', field: 'ablitRepoId' });
       }
       const rounds = parseOptionalNumber(input.rounds);
-      if (rounds !== null && (!Number.isInteger(rounds) || rounds < 1)) {
-        blockers.push({ text: 'Rounds must be a positive whole number.', field: 'rounds' });
+      if (rounds !== null && (!Number.isInteger(rounds) || rounds < 1 || rounds > 16)) {
+        blockers.push({ text: 'Rounds must be a whole number from 1 to 16.', field: 'rounds' });
       }
       const rows = parseOptionalNumber(input.rowsPerSide);
-      if (rows !== null && (!Number.isInteger(rows) || rows < 1)) {
-        blockers.push({ text: 'Rows per side must be a positive whole number.', field: 'rowsPerSide' });
+      if (rows !== null && (!Number.isInteger(rows) || (rows !== 0 && rows < 4))) {
+        blockers.push({ text: 'Rows per side must be 0 (default) or a whole number at least 4.', field: 'rowsPerSide' });
       }
       const kFrac = parseOptionalNumber(input.kFrac);
-      if (kFrac !== null && (!Number.isFinite(kFrac) || kFrac <= 0 || kFrac > 1)) {
-        blockers.push({ text: 'k_frac must be greater than 0 and at most 1.', field: 'kFrac' });
+      if (kFrac !== null && (!Number.isFinite(kFrac) || kFrac <= 0 || kFrac > 0.5)) {
+        blockers.push({ text: 'k_frac must be greater than 0 and at most 0.5.', field: 'kFrac' });
       }
       const guardRatio = parseOptionalNumber(input.guardRatio);
-      if (guardRatio !== null && (!Number.isFinite(guardRatio) || guardRatio < 0)) {
-        blockers.push({ text: 'guard_ratio must be 0 or greater.', field: 'guardRatio' });
+      if (guardRatio !== null && (!Number.isFinite(guardRatio) || guardRatio < 0 || guardRatio > 100)) {
+        blockers.push({ text: 'guard_ratio must be between 0 and 100.', field: 'guardRatio' });
       }
       const maxDrift = parseOptionalNumber(input.maxDrift);
-      if (maxDrift !== null && (!Number.isFinite(maxDrift) || maxDrift < 0)) {
-        blockers.push({ text: 'max_drift must be 0 or greater.', field: 'maxDrift' });
+      if (maxDrift !== null && (!Number.isFinite(maxDrift) || maxDrift <= 0 || maxDrift > 100)) {
+        blockers.push({ text: 'max_drift must be greater than 0 and at most 100.', field: 'maxDrift' });
       }
       const band = parseBand(input.band);
-      if (band !== null && (band.length === 0 || band.some((n) => !Number.isInteger(n) || n < 0))) {
-        blockers.push({ text: 'Band must be comma-separated non-negative layer numbers.', field: 'band' });
+      if (band === 'invalid') {
+        blockers.push({ text: 'Band must be two fractional depths (low, high) with 0 <= low < high <= 1.', field: 'band' });
       }
     }
   }
 
-  if (publishesToHf) {
-    if (hfTokenConfigured === false) {
-      blockers.push({
-        text: 'Configure an encrypted Hugging Face publishing token in Settings before launching a flow with publish_hf.',
-        fixAnchor: '#/settings',
-      });
-    } else if (hfTokenConfigured === null) {
-      blockers.push({
-        text: 'Hugging Face publishing token status is unavailable. Check the publishing token in Settings.',
-        fixAnchor: '#/settings',
-      });
+  if (publishesToHf && hfTokenConfigured !== true) {
+    const targets = [...new Set((targetHosts ?? []).map((h) => h.trim()).filter(Boolean))];
+    const workerMap = new Map((workerTokens ?? []).map((w) => [w.id, w.configured]));
+    const workerReady = targets.length > 0
+      ? targets.every((host) => workerMap.get(host) === true)
+      : (workerTokens ?? []).some((w) => w.configured);
+
+    if (!workerReady) {
+      if (hfTokenConfigured === false) {
+        blockers.push({
+          text: 'Configure an encrypted Hugging Face publishing token in Settings (or configure a worker HF token on the target host) before launching a flow with publish_hf.',
+          fixAnchor: '#/settings',
+        });
+      } else if (hfTokenConfigured === null) {
+        blockers.push({
+          text: 'Hugging Face publishing token status is unavailable. Check the publishing token in Settings.',
+          fixAnchor: '#/settings',
+        });
+      }
     }
   }
 
@@ -672,19 +689,52 @@ export function stepGatesPublish(flow: Pick<FlowDetail, 'steps'>, gateStepId: st
 
 export function approvalEvidence(flow: FlowDetail, gateStep: FlowStep): ApprovalEvidenceRow[] {
   const byId = new Map(flow.steps.map((s) => [s.step_id, s]));
+  const gateAncestors = ancestorSet(flow.steps, gateStep.step_id);
+  const gatedPublishes = flow.steps.filter(
+    (step) => step.kind === 'publish_hf' && ancestorSet(flow.steps, step.step_id).has(gateStep.step_id),
+  );
+
   const downstreamRepos = new Map<string, string[]>();
-  for (const step of flow.steps) {
-    if (step.kind !== 'publish_hf') continue;
-    const repo = typeof step.config?.repo_id === 'string' ? step.config.repo_id : null;
-    const src = step.config?.source as { from_step?: unknown } | undefined;
-    if (repo && src && typeof src.from_step === 'string') {
-      const list = downstreamRepos.get(src.from_step) ?? [];
-      list.push(repo);
-      downstreamRepos.set(src.from_step, list);
+  const publishSourceStepIds = new Set<string>();
+  const directModelPublishes: FlowStep[] = [];
+  for (const step of gatedPublishes) {
+    const repo = typeof step.config?.repo_id === 'string' && step.config.repo_id.trim()
+      ? step.config.repo_id.trim()
+      : null;
+    const src = step.config?.source as { from_step?: unknown; model_id?: unknown } | undefined;
+    if (src && typeof src.from_step === 'string' && byId.has(src.from_step)) {
+      publishSourceStepIds.add(src.from_step);
+      if (repo) {
+        const list = downstreamRepos.get(src.from_step) ?? [];
+        list.push(repo);
+        downstreamRepos.set(src.from_step, list);
+      }
+    } else if (src && typeof src.model_id === 'string' && src.model_id.trim()) {
+      directModelPublishes.push(step);
     }
   }
+
+  const candidateIds: string[] = [];
+  const seen = new Set<string>();
+  const addCandidate = (id: string) => {
+    if (!seen.has(id) && byId.has(id)) {
+      seen.add(id);
+      candidateIds.push(id);
+    }
+  };
+
+  for (const step of flow.steps) {
+    if (publishSourceStepIds.has(step.step_id) || (gateAncestors.has(step.step_id) && step.kind === 'convert')) {
+      addCandidate(step.step_id);
+    }
+  }
+
+  if (candidateIds.length === 0 && directModelPublishes.length === 0) {
+    for (const depId of gateStep.depends_on) addCandidate(depId);
+  }
+
   const rows: ApprovalEvidenceRow[] = [];
-  for (const depId of gateStep.depends_on) {
+  for (const depId of candidateIds) {
     const dep = byId.get(depId);
     if (!dep) continue;
     const outputs = dep.outputs ?? {};
@@ -733,5 +783,30 @@ export function approvalEvidence(flow: FlowDetail, gateStep: FlowStep): Approval
       needsOverride: dep.kind === 'convert' && qualityStatus !== 'passed',
     });
   }
+
+  for (const pub of directModelPublishes) {
+    const src = pub.config?.source as { model_id?: unknown } | undefined;
+    const modelId = typeof src?.model_id === 'string' ? src.model_id.trim() : undefined;
+    const repo = typeof pub.config?.repo_id === 'string' && pub.config.repo_id.trim()
+      ? pub.config.repo_id.trim()
+      : null;
+    const outputs = pub.outputs ?? {};
+    const qualityStatus = typeof outputs.quality_status === 'string' ? outputs.quality_status : undefined;
+    const sha256 = typeof pub.config?.source_sha256 === 'string'
+      ? pub.config.source_sha256
+      : typeof outputs.source_sha256 === 'string'
+        ? outputs.source_sha256
+        : undefined;
+    rows.push({
+      stepId: pub.step_id,
+      title: stepTitle(pub),
+      qualityStatus,
+      sha256,
+      artifactId: modelId,
+      repoIds: repo ? [repo] : [],
+      needsOverride: Boolean(qualityStatus && qualityStatus !== 'passed'),
+    });
+  }
+
   return rows;
 }

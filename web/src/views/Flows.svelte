@@ -5,7 +5,7 @@
   import FlowRun from '../components/flows/FlowRun.svelte';
   import LoadError from '../components/LoadError.svelte';
   import { api, errorText } from '../lib/api';
-  import type { Flow, FlowDetail, FlowListResponse, HfTokenVaultStatus } from '../lib/contract.gen';
+  import type { Flow, FlowDetail, FlowListResponse, HfTokenStatus, HfTokenVaultStatus } from '../lib/contract.gen';
   import { feed } from '../lib/feed';
   import { FLOW_QUALIFICATION, flowStatusLabel, flowStatusTone } from '../lib/flows';
   import { formatTime, shortHash } from '../lib/format';
@@ -24,17 +24,21 @@
   let showBuilder = $state(true);
   let builderToggled = $state(false);
   let hfTokenStatus = $state<HfTokenVaultStatus | null>(null);
+  let workerHfTokens = $state<HfTokenStatus[] | null>(null);
 
   const activeFlow = $derived(flows.find((f) => f.id === selectedId) ?? (detail?.id === selectedId ? detail : null));
   const detailActive = $derived(activeFlow?.status === 'running' || activeFlow?.status === 'awaiting_approval');
   let detailPoller: Poller<FlowDetail | null> | null = null;
 
   async function refreshToken() {
-    try {
-      hfTokenStatus = await api.hfTokenStatus();
-    } catch {
-      hfTokenStatus = null;
-    }
+    const [vaultRes, workerRes] = await Promise.allSettled([
+      api.hfTokenStatus(),
+      api.hfTokens(),
+    ]);
+    hfTokenStatus = vaultRes.status === 'fulfilled' ? vaultRes.value : null;
+    workerHfTokens = workerRes.status === 'fulfilled' && Array.isArray(workerRes.value?.hosts)
+      ? workerRes.value.hosts
+      : null;
   }
 
   const listPoller = new Poller<FlowListResponse | null>({
@@ -150,7 +154,7 @@
   </div>
 
   {#if showBuilder}
-    <FlowBuilder {hfTokenStatus} onCreated={handleCreated} onRefreshToken={() => void refreshToken()} />
+    <FlowBuilder {hfTokenStatus} {workerHfTokens} onCreated={handleCreated} onRefreshToken={() => void refreshToken()} />
   {/if}
 
   {#if listError}

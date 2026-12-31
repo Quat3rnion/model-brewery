@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import { api, errorText } from '../../lib/api';
   import { fieldError, visibleBlockers } from '../../lib/blockers';
-  import type { EvaluationSetSummary, Flow, HfTokenVaultStatus } from '../../lib/contract.gen';
+  import type { EvaluationSetSummary, Flow, HfTokenStatus, HfTokenVaultStatus } from '../../lib/contract.gen';
   import { entryLabel } from '../../lib/format';
   import {
     DEFAULT_FLOW_INPUT,
@@ -21,10 +21,12 @@
 
   let {
     hfTokenStatus,
+    workerHfTokens = null,
     onCreated,
     onRefreshToken,
   }: {
     hfTokenStatus: HfTokenVaultStatus | null;
+    workerHfTokens?: HfTokenStatus[] | null;
     onCreated: (flow: Flow) => void;
     onRefreshToken: () => void;
   } = $props();
@@ -40,8 +42,21 @@
   const models = $derived(brewery.state?.models ?? []);
   const hosts = $derived(brewery.state?.hosts ?? []);
   const hfTokenConfigured = $derived(hfTokenStatus ? hfTokenStatus.configured : null);
+  const sourceModelHost = $derived(models.find((m) => m.id === input.sourceModelId)?.host ?? '');
+  const targetHosts = $derived.by(() => {
+    if (input.template === 'quantize_publish') {
+      return [input.stockHost.trim() || sourceModelHost].filter(Boolean);
+    }
+    if (input.template === 'stock_ablit_publish') {
+      return [
+        input.stockHost.trim() || sourceModelHost,
+        input.ablitHost.trim() || sourceModelHost,
+      ].filter(Boolean);
+    }
+    return [];
+  });
   const activeTemplate = $derived(FLOW_TEMPLATES.find((t) => t.id === input.template) ?? FLOW_TEMPLATES[0]);
-  const allBlockers = $derived(flowBlockers(input, hfTokenConfigured));
+  const allBlockers = $derived(flowBlockers(input, hfTokenConfigured, workerHfTokens, targetHosts));
   const shownBlockers = $derived(visibleBlockers(allBlockers, touched, attempted));
   const err = (field: string) => fieldError(shownBlockers, field);
   const touch = (field: string) => { touched[field] = true; };
@@ -91,6 +106,8 @@
         <span class="xs muted">
           Publishing vault ready{#if hfTokenStatus.hint}{' '}<code>{hfTokenStatus.hint}</code>{/if}
         </span>
+      {:else if workerHfTokens?.some((w) => w.configured)}
+        <span class="xs muted">Worker HF token ready</span>
       {:else}
         <a class="xs" href="#/settings">Open Settings</a>
       {/if}
@@ -325,18 +342,18 @@
                 <FieldError id="{uid}-drift-err" error={err('maxDrift')} />
               </div>
               <div class="field">
-                <label for="{uid}-band">Band layers <span class="muted">(optional)</span></label>
+                <label for="{uid}-band">Band depths <span class="muted">(optional)</span></label>
                 <input
                   id="{uid}-band"
                   class="input mono"
                   bind:value={input.band}
-                  placeholder="e.g. 12, 18, 24"
+                  placeholder="e.g. 0.2, 0.9"
                   onblur={() => touch('band')}
                   aria-invalid={err('band') ? 'true' : undefined}
                   aria-describedby={err('band') ? `${uid}-band-err` : `${uid}-band-hint`}
                 />
                 <FieldError id="{uid}-band-err" error={err('band')} />
-                {#if !err('band')}<span class="hint" id="{uid}-band-hint">Comma-separated layer numbers.</span>{/if}
+                {#if !err('band')}<span class="hint" id="{uid}-band-hint">Two fractional depths (low, high) with 0 &lt;= low &lt; high &lt;= 1.</span>{/if}
               </div>
               <div class="field">
                 <label for="{uid}-ablit-host">Abliterated worker <span class="muted">(optional)</span></label>

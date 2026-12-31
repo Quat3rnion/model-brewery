@@ -103,7 +103,7 @@
   <header><h2 id="{uid}-heading" tabindex="-1">Encrypted Hugging Face publishing token</h2></header>
   <div class="body stack">
     <p class="small muted">
-      Stored encrypted at rest (AES-256-GCM) on the controller for Automation Flows and Hugging Face uploads.
+      Stored encrypted at rest (AES-256-GCM) on the controller and synced on demand to eligible publishing workers when a worker token is not already configured.
       The plaintext token is never shown after saving and is not exposed to MCP tools.
     </p>
     {#if loading}
