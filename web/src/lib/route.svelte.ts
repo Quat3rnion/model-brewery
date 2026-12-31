@@ -1,4 +1,4 @@
-export type View = 'library' | 'queue' | 'transfers' | 'compare' | 'convert' | 'evaluate' | 'benchmarks' | 'calibration' | 'labels' | 'settings' | 'profiles' | 'weights' | 'trace' | 'edits' | 'crosscoder' | 'abliteration' | 'agent' | 'findings' | 'job' | 'not-found';
+export type View = 'library' | 'queue' | 'transfers' | 'compare' | 'convert' | 'flows' | 'evaluate' | 'benchmarks' | 'calibration' | 'labels' | 'settings' | 'profiles' | 'weights' | 'trace' | 'edits' | 'crosscoder' | 'abliteration' | 'agent' | 'findings' | 'job' | 'not-found';
 
 export const VIEWS: { id: Exclude<View, 'job' | 'not-found'>; label: string }[] = [
   { id: 'library', label: 'Library' },
@@ -11,6 +11,7 @@ export const VIEWS: { id: Exclude<View, 'job' | 'not-found'>; label: string }[] 
   { id: 'agent', label: 'Agent' },
   { id: 'findings', label: 'Findings' },
   { id: 'convert', label: 'Convert' },
+  { id: 'flows', label: 'Flows' },
   { id: 'evaluate', label: 'Evaluate' },
   { id: 'benchmarks', label: 'Benchmarks' },
   { id: 'calibration', label: 'Calibration' },
@@ -60,6 +61,36 @@ export class RouteActivity {
   }
 }
 
+export const MAX_LEFT_ENTRIES = 100;
+
+/** Bounded LRU store for scroll position and followed link per history entry. */
+export class LeftHistory {
+  #entries = new Map<string, { y: number; link: string | null; top: number }>();
+  #limit: number;
+
+  constructor(limit = MAX_LEFT_ENTRIES) { this.#limit = limit; }
+
+  get size(): number { return this.#entries.size; }
+
+  get(entry: string) {
+    const value = this.#entries.get(entry);
+    if (!value) return null;
+    this.#entries.delete(entry);
+    this.#entries.set(entry, value);
+    return value;
+  }
+
+  set(entry: string, value: { y: number; link: string | null; top: number }) {
+    this.#entries.delete(entry);
+    this.#entries.set(entry, value);
+    while (this.#entries.size > this.#limit) {
+      const oldest = this.#entries.keys().next().value;
+      if (oldest === undefined) break;
+      this.#entries.delete(oldest);
+    }
+  }
+}
+
 class Route {
   hash = $state('');
   entry = $state('');
@@ -67,10 +98,10 @@ class Route {
   jobId = $state<string | null>(null);
   #guards = new Set<() => boolean>();
   #activity = new RouteActivity();
-  #left = new Map<string, { y: number; link: string | null; top: number }>();
+  #left = new LeftHistory();
 
   /** Scroll position and followed link of a history entry when the operator left it. Null on a first visit. */
-  left(entry: string) { return this.#left.get(entry) ?? null; }
+  left(entry: string) { return this.#left.get(entry); }
 
   capture() {
     const { entry } = this;

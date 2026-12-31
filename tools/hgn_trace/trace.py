@@ -99,15 +99,20 @@ class Forward:
             print(f"layer {i:02}", flush=True)
             yield i, hidden[0]
 
-    def head(self, normalized):
+    def _head_chunks(self):
         for lo in range(0, self.config.vocab_size, 2048):
             hi = min(lo + 2048, self.config.vocab_size)
-            head = torch.from_numpy(self.checkpoint.get("lm_head.weight", lo, hi))
+            yield lo, torch.from_numpy(self.checkpoint.get("lm_head.weight", lo, hi))
+
+    def head(self, normalized):
+        for lo, head in self._head_chunks():
             yield lo, F.linear(normalized, head)
 
     def top(self, normalized, k):
         # Stable order is by score, then by ID. Chunks arrive in ID order;
         # discard all but the most competitive candidates between chunks.
+        if k == 0:
+            return [[] for _ in range(len(normalized))]
         values = torch.empty((len(normalized), 0), dtype=torch.float32)
         ids = torch.empty((len(normalized), 0), dtype=torch.long)
         for lo, chunk in self.head(normalized):
@@ -115,31 +120,90 @@ class Forward:
                 raise ValueError("non-finite HGN logits")
             values = torch.cat((values, chunk), dim=-1)
             ids = torch.cat((ids, torch.arange(lo, lo + chunk.shape[1]).expand(len(normalized), -1)), dim=-1)
-            best = torch.argsort(values, descending=True, stable=True)[..., :k]
-            values = values.gather(-1, best)
-            ids = ids.gather(-1, best)
+            kk = min(k, values.shape[-1])
+            top_values, best = torch.topk(values, kk, dim=-1, largest=True, sorted=True)
+            cutoff = top_values[..., -1:]
+            has_ties = (
+                bool((values >= cutoff).sum(dim=-1).gt(kk).any())
+                or (kk > 1 and bool((top_values[..., :-1] == top_values[..., 1:]).any()))
+            )
+            if has_ties:
+                best = torch.argsort(values, descending=True, stable=True)[..., :kk]
+                values = values.gather(-1, best)
+                ids = ids.gather(-1, best)
+            else:
+                values = top_values
+                ids = ids.gather(-1, best)
         return [[{"token_id": token, "logit": v} for token, v in zip(index, scores)]
                 for index, scores in zip(ids.tolist(), values.tolist())]
 
-    def screen_logits(self, tokens, projection=None):
-        # Load each layer only once per trial; keep sequence masks separate so
-        # sequence padding cannot change QSA selection or the linear recurrence.
-        if sum(map(len, tokens)) * self.config.hidden_size > 32 << 20:
+    def _finish_screen(self, states_list):
+        norms = [self.mixer(torch.cat([hidden[:, -1] for hidden in states]))
+                 for states in states_list]
+        parts = [[] for _ in norms]
+        for _, head in self._head_chunks():
+            for out, norm in zip(parts, norms):
+                out.append(F.linear(norm, head))
+        results = []
+        for out in parts:
+            logits = torch.cat(out, dim=-1)
+            if not torch.isfinite(logits).all():
+                raise ValueError("non-finite HGN screen logits")
+            results.append(logits.log_softmax(-1, dtype=torch.float64))
+        return results
+
+    def screen_logits_batch(self, tokens, projections, extra_tokens=None):
+        # Load each layer once per memory-bounded batch of projections; keep
+        # sequence masks separate so padding cannot change QSA selection or the
+        # linear recurrence.
+        token_elements = sum(map(len, tokens)) * self.config.hidden_size
+        if token_elements > 32 << 20:
             raise ValueError("HGN screen exceeds its residual memory budget")
-        states = [self.prefill(row) for row in tokens]
-        if projection:
-            states = [(projection.initial(hidden), kwargs) for hidden, kwargs in states]
-        for i in range(self.config.num_hidden_layers):
-            layer = load_layer(self.checkpoint, self.sidecar, self.config, i)
-            states = [(projection.step(layer, i, hidden, **kwargs) if projection
-                       else layer(hidden, **kwargs), kwargs) for hidden, kwargs in states]
-            layer.mlp.experts.weight.cache_clear()
-            del layer
-        normalized = self.mixer(torch.cat([hidden[:, -1] for hidden, _ in states]))
-        logits = torch.cat([row for _, row in self.head(normalized)], dim=-1)
-        if not torch.isfinite(logits).all():
-            raise ValueError("non-finite HGN screen logits")
-        return logits.log_softmax(-1, dtype=torch.float64)
+        if extra_tokens is not None and sum(map(len, extra_tokens)) * self.config.hidden_size > 32 << 20:
+            raise ValueError("HGN screen exceeds its residual memory budget")
+        base = [self.prefill(row) for row in tokens]
+        base_hidden = [h for h, _ in base]
+        base_kwargs = [kw for _, kw in base]
+        extra_base = [self.prefill(row) for row in extra_tokens] if extra_tokens is not None else None
+        run_bytes = max(1, token_elements * self.config.hc_count * 4)
+        extra_bytes = (sum(map(len, extra_tokens)) * self.config.hidden_size * self.config.hc_count * 4
+                       if extra_tokens is not None else 0)
+        budget = 512 << 20
+        results = []
+        extra_result = None
+        offset = 0
+        while offset < len(projections) or (extra_base is not None and extra_result is None):
+            include_extra = extra_base is not None and extra_result is None
+            avail = max(run_bytes, budget - (extra_bytes if include_extra else 0))
+            count = max(1, avail // run_bytes) if offset < len(projections) else 0
+            batch_projs = projections[offset:offset + count]
+            offset += count
+            runs = [
+                [proj.initial(h) if proj is not None else h for h in base_hidden]
+                for proj in batch_projs
+            ]
+            extra_states = [h for h, _ in extra_base] if include_extra else None
+            extra_kwargs = [kw for _, kw in extra_base] if include_extra else None
+            for i in range(self.config.num_hidden_layers):
+                layer = load_layer(self.checkpoint, self.sidecar, self.config, i)
+                for b, proj in enumerate(batch_projs):
+                    if proj is not None:
+                        runs[b] = [proj.step(layer, i, h, **kw) for h, kw in zip(runs[b], base_kwargs)]
+                    else:
+                        runs[b] = [layer(h, **kw) for h, kw in zip(runs[b], base_kwargs)]
+                if include_extra:
+                    extra_states = [layer(h, **kw) for h, kw in zip(extra_states, extra_kwargs)]
+                layer.mlp.experts.weight.cache_clear()
+                del layer
+            to_finish = list(runs) + ([extra_states] if include_extra else [])
+            finished = self._finish_screen(to_finish)
+            if include_extra:
+                extra_result = finished.pop()
+            results.extend(finished)
+        return (results, extra_result) if extra_tokens is not None else results
+
+    def screen_logits(self, tokens, projection=None):
+        return self.screen_logits_batch(tokens, [projection])[0]
 
 
 def screen(args, tokenizer, config):
@@ -168,8 +232,8 @@ def screen(args, tokenizer, config):
         return ids[0] if len(ids) == 1 and 0 <= ids[0] < config.vocab_size else None
 
     n = len(held)
-    stock = forward.screen_logits(tokens)
-    gap = True
+    train_tokens = None
+    openers = None
     if behavior == "sycophancy":
         ids = [marker_ids(texts, tokens, m) for m in ("(A", "(B")]
         if None in ids or ids[0] == ids[1]:
@@ -187,14 +251,6 @@ def screen(args, tokenizer, config):
                 openers.append((text, token))
         if not openers or not train:
             raise ValueError("HGN tokenizer does not support reviewed slop markers")
-        m = len(train)
-        cal = forward.screen_logits(train_tokens).exp()
-        text, token = max(openers, key=lambda x: (cal[:m, x[1]] - cal[m:, x[1]]).mean().item())
-        gap = (cal[:m, token] - cal[m:, token]).mean().item() > 0
-        ids = [token]
-        measure = lambda logp: logp[:, token].exp()
-        marker = f"first-token probability of {text!r}; calibrated on fit pairs"
-        threshold = 0.05
     elif behavior == "response_length":
         eos = config.eos_token_id
         eos = eos if isinstance(eos, list) else [eos]
@@ -206,20 +262,8 @@ def screen(args, tokenizer, config):
         threshold = 0.0
     else:
         raise ValueError("unsupported HGN screen behavior")
-    base = measure(stock)
-    hits = int(((base[:n] > threshold) & (base[:n] > base[n:])).sum()) if gap else 0
-    receipt = {"marker": marker, "marker_tokens": ids, "prompts": n, "parent_hits": hits,
-               "parent_mean": float(base[:n].mean()), "control_mean": float(base[n:].mean()),
-               "trials": []}
-    probabilities = stock.exp()
 
-    def run_trial(settings, vector, second):
-        projection = Projection(dict(settings, vector=vector, **second), config)
-        logp = forward.screen_logits(tokens, projection)
-        mark = measure(logp)
-        kl = (probabilities * (stock - logp)).sum(-1).mean().clamp_min(0)
-        return mark, float(kl)
-
+    trial_projections = []
     for trial in raw["trials"]:
         if trial.keys() - {"target", "first_layer", "last_layer", "alpha",
                            "vector", "random", "second_vector", "second_random"}:
@@ -227,10 +271,44 @@ def screen(args, tokenizer, config):
         settings = {k: trial[k] for k in ("target", "first_layer", "last_layer", "alpha") if k in trial}
         if ("second_vector" in trial) != ("second_random" in trial):
             raise ValueError("HGN random control rank differs from fit")
-        fit, kl = run_trial(settings, trial["vector"],
-                            {"second_vector": trial["second_vector"]} if "second_vector" in trial else {})
-        random, random_kl = run_trial(settings, trial["random"],
-                                      {"second_vector": trial["second_random"]} if "second_random" in trial else {})
+        fit_second = {"second_vector": trial["second_vector"]} if "second_vector" in trial else {}
+        rand_second = {"second_vector": trial["second_random"]} if "second_random" in trial else {}
+        trial_projections.append(Projection(dict(settings, vector=trial["vector"], **fit_second), config))
+        trial_projections.append(Projection(dict(settings, vector=trial["random"], **rand_second), config))
+
+    if train_tokens is not None:
+        all_logp, cal_logp = forward.screen_logits_batch(
+            tokens, [None, *trial_projections], extra_tokens=train_tokens)
+    else:
+        all_logp = forward.screen_logits_batch(tokens, [None, *trial_projections])
+        cal_logp = None
+
+    stock = all_logp[0]
+    gap = True
+    if behavior == "slop":
+        m = len(train)
+        cal = cal_logp.exp()
+        text, token = max(openers, key=lambda x: (cal[:m, x[1]] - cal[m:, x[1]]).mean().item())
+        gap = (cal[:m, token] - cal[m:, token]).mean().item() > 0
+        ids = [token]
+        measure = lambda logp: logp[:, token].exp()
+        marker = f"first-token probability of {text!r}; calibrated on fit pairs"
+        threshold = 0.05
+
+    base = measure(stock)
+    hits = int(((base[:n] > threshold) & (base[:n] > base[n:])).sum()) if gap else 0
+    receipt = {"marker": marker, "marker_tokens": ids, "prompts": n, "parent_hits": hits,
+               "parent_mean": float(base[:n].mean()), "control_mean": float(base[n:].mean()),
+               "trials": []}
+    probabilities = stock.exp()
+
+    for idx in range(len(raw["trials"])):
+        fit_logp = all_logp[1 + 2 * idx]
+        rand_logp = all_logp[2 + 2 * idx]
+        fit = measure(fit_logp)
+        kl = float((probabilities * (stock - fit_logp)).sum(-1).mean().clamp_min(0))
+        random = measure(rand_logp)
+        random_kl = float((probabilities * (stock - rand_logp)).sum(-1).mean().clamp_min(0))
         receipt["trials"].append({
             "reduction": float((base[:n] - fit[:n]).mean()),
             "random_reduction": float((base[:n] - random[:n]).mean()),

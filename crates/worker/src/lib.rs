@@ -3,6 +3,7 @@ pub mod answer_cache;
 pub mod behavior_direction;
 pub mod circuit;
 pub mod compiled_program;
+pub mod contrastive_lora;
 pub mod damage;
 pub mod device;
 pub mod direction_model;
@@ -611,7 +612,17 @@ pub fn staging_error(detail: &str) -> &'static str {
 pub fn hash(file: &Path) -> Result<String> {
     let mut file = File::open(file).with_context(|| format!("open {}", file.display()))?;
     let mut sha = Sha256::new();
-    std::io::copy(&mut file, &mut sha)?;
+    let mut buffer = vec![0u8; 1024 * 1024];
+    loop {
+        let n = match file.read(&mut buffer) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if n == 0 {
+            break;
+        }
+        sha.update(&buffer[..n]);
+    }
     Ok(format!("{:x}", sha.finalize()))
 }
 

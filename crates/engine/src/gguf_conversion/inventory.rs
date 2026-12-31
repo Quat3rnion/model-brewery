@@ -80,6 +80,14 @@ impl Namespace {
             .map(|entry| entry.0)
     }
 
+    pub(super) fn recipe_dtype(self, name: &str) -> Option<u64> {
+        if name == "F32" {
+            Some(0)
+        } else {
+            self.exact_dtype(name)
+        }
+    }
+
     fn dtype(self, name: &str) -> Option<u64> {
         self.types()
             .find(|(_, n, _, _)| n.eq_ignore_ascii_case(name))

@@ -573,3 +573,35 @@ fn subscriptions_are_bounded_and_idle_clients_do_not_block_writes() {
         thread::sleep(Duration::from_millis(20));
     }
 }
+
+#[test]
+fn autoincrement_gap_delivers_live_changes_without_resync_and_wakes_promptly() {
+    let app = Rig::new();
+    let first = app.prompt();
+    let cursor = app.json("GET", "/api/state", None, 200)["event_cursor"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(cursor, 1);
+    // Simulate a rolled-back transaction that left a gap in state_feed IDs.
+    let db = rusqlite::Connection::open(app.root.path().join("state/controller.db")).unwrap();
+    db.execute(
+        "UPDATE sqlite_sequence SET seq = seq + 1 WHERE name = 'state_feed'",
+        [],
+    )
+    .unwrap();
+    drop(db);
+
+    let mut stream = app.request("GET", &format!("/api/events?after={cursor}"), "", None);
+    let started = Instant::now();
+    let second = app.prompt();
+    let frame = stream.event("change");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "event-driven feed wakeup took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(frame.id, Some(cursor + 2));
+    assert_eq!(frame.data["kind"], "prompt.created");
+    assert_eq!(frame.data["entity_id"], second["id"]);
+    assert_ne!(first["id"], second["id"]);
+}

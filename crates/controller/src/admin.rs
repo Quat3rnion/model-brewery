@@ -27,7 +27,10 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{io::AsyncWriteExt, process::Command, sync::Semaphore, time::timeout};
@@ -45,9 +48,14 @@ const POLICY_UNAVAILABLE: &str = "Only the controller's existing quantization po
 const PROVISION_UNAVAILABLE: &str =
     "SSH aliases, pinned host keys, worker provisioning, and admission remain operator-managed";
 
+const ADMIN_AUDIT_RETAIN: i64 = 10_000;
+
 pub struct Admin {
     catalog: Catalog,
     db: Mutex<Connection>,
+    db_path: PathBuf,
+    wal_path: PathBuf,
+    epoch: AtomicU64,
     offline_editors: Mutex<BTreeMap<String, (uuid::Uuid, crate::dispatch::EditorReadiness)>>,
     changes: Semaphore,
     lanes: Mutex<worker_lanes::Memory>,
@@ -199,7 +207,7 @@ impl Action {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct ApiError(StatusCode, &'static str);
 impl ApiError {
     fn storage(_: impl std::fmt::Display) -> Self {
@@ -383,6 +391,7 @@ impl Admin {
             }
         }
         let path = data.join("admin.db");
+        let wal_path = data.join("admin.db-wal");
         OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -390,21 +399,46 @@ impl Admin {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&path)?;
-        let db = Connection::open(path)?;
-        db.execute_batch("CREATE TABLE IF NOT EXISTS admin_policy(worker TEXT PRIMARY KEY, alias TEXT NOT NULL, body TEXT NOT NULL);
+        let db = Connection::open(&path)?;
+        db.execute_batch(&format!(
+            "PRAGMA busy_timeout=5000;
+            PRAGMA journal_mode=WAL;
+            PRAGMA synchronous=NORMAL;
+            CREATE TABLE IF NOT EXISTS admin_policy(worker TEXT PRIMARY KEY, alias TEXT NOT NULL, body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS admin_audit(id INTEGER PRIMARY KEY AUTOINCREMENT, at_ms INTEGER NOT NULL, body TEXT NOT NULL, outcome TEXT NOT NULL);
+            CREATE TRIGGER IF NOT EXISTS admin_audit_retain AFTER INSERT ON admin_audit BEGIN
+                DELETE FROM admin_audit WHERE id <= NEW.id - {ADMIN_AUDIT_RETAIN};
+            END;
             CREATE TABLE IF NOT EXISTS infra_host_policy(worker TEXT PRIMARY KEY, body TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS infra_directory_plan(worker TEXT PRIMARY KEY, body TEXT NOT NULL);")?;
+            CREATE TABLE IF NOT EXISTS infra_directory_plan(worker TEXT PRIMARY KEY, body TEXT NOT NULL);"
+        ))?;
         db.execute_batch(worker_lanes::SCHEMA)?;
         Ok(Some(Self {
             catalog,
             db: Mutex::new(db),
+            db_path: path,
+            wal_path,
+            epoch: AtomicU64::new(0),
             offline_editors: Mutex::default(),
             changes: Semaphore::new(1),
             lanes: Mutex::default(),
             command: command.to_owned(),
             runtime_helper,
         }))
+    }
+
+    pub(crate) fn bump_epoch(&self) {
+        self.epoch.fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn cache_key(
+        &self,
+    ) -> (u64, crate::settings::FileStamp, crate::settings::FileStamp) {
+        (
+            self.epoch.load(Ordering::Acquire),
+            crate::settings::FileStamp::of(&self.db_path),
+            crate::settings::FileStamp::of(&self.wal_path),
+        )
     }
 
     pub(crate) async fn probe_saved_offline_editors(
@@ -450,6 +484,7 @@ impl Admin {
             .lock()
             .expect("editor readiness lock")
             .insert(host.into(), (generation, readiness));
+        self.bump_epoch();
     }
 
     pub(crate) fn describe_offline_editor(&self, host: &mut Host, generation: uuid::Uuid) {
@@ -533,185 +568,189 @@ impl Admin {
     }
 
     async fn view(&self, app: &App) -> Result<Value, Error> {
-        let aliases = app
-            .defined_hosts()?
-            .into_iter()
-            .filter_map(|host| {
-                let transport = app.ssh_hosts.editor_transport(&host.id)?;
-                transport.get("alias")?;
-                Some((host.id, transport))
-            })
-            .take(64)
-            .collect();
+        let aliases = crate::blocking(|| -> Result<BTreeMap<String, Value>, Error> {
+            Ok(app
+                .defined_hosts()?
+                .into_iter()
+                .filter_map(|host| {
+                    let transport = app.ssh_hosts.editor_transport(&host.id)?;
+                    transport.get("alias")?;
+                    Some((host.id, transport))
+                })
+                .take(64)
+                .collect())
+        })?;
         let resolved = app.remote_edit.inspect_aliases(aliases).await;
-        let runtime_blocker = app.remote_edit.setup_blocker();
-        let store = app
-            .store
-            .lock()
-            .map_err(|_| "controller storage unavailable")?;
-        let hosts = app.defined_hosts()?;
-        let mut busy = BTreeSet::new();
-        for job in store.by_state(JobState::Running)? {
-            busy.insert(job.host);
-            busy.extend(
-                store
-                    .envelope(&job.id)?
-                    .inputs
-                    .into_iter()
-                    .map(|input| input.host),
-            );
-        }
-        let operational: BTreeMap<_, _> = app
-            .settings
-            .effective(&hosts)
-            .into_iter()
-            .map(|host| (host.id.clone(), host))
-            .collect();
-        let db = self.db.lock().map_err(|_| "admin storage unavailable")?;
-        let mut host_rows = Vec::new();
-        let mut workers = Vec::new();
-        for host in &hosts {
-            let mut excluded = None;
-            let host_policy = infra_policy::Policy::load(&db, &host.id).or_else(|error| {
-                if crate::store::store_fatal(&*error) {
-                    return Err(error);
-                }
-                excluded = Some(error.to_string());
-                Ok(Default::default())
-            })?;
-            let mut installed = host.clone();
-            if let Some(lane) = app.local_edit.get(&host.id) {
-                lane.advertise(&mut installed);
+        crate::blocking(|| -> Result<Value, Error> {
+            let runtime_blocker = app.remote_edit.setup_blocker();
+            let store = app.store.read();
+            let _snapshot = store.snapshot()?;
+            let hosts = app.defined_hosts()?;
+            let models = store.models()?;
+            let mut busy = BTreeSet::new();
+            for job in store.by_state(JobState::Running)? {
+                busy.insert(job.host);
+                busy.extend(
+                    store
+                        .envelope(&job.id)?
+                        .inputs
+                        .into_iter()
+                        .map(|input| input.host),
+                );
             }
-            let remote_available = advertise_remote(app, &mut installed, &host_policy);
-            let mut configured = operational[&host.id].clone();
-            apply_editor(&mut configured, &host_policy, &app.local_edit);
-            if host_policy.weight_editor == Some(true) && remote_available {
-                advertise_remote(app, &mut configured, &host_policy);
-            }
-            worker_lanes::apply_formats(&db, &mut configured, &host_policy.lanes);
-            let mut effective = match self.admit(&db, configured.clone(), None) {
-                Ok(effective) => effective,
-                Err(error) if crate::store::store_fatal(&*error) => return Err(error),
-                Err(error) => {
+            let operational: BTreeMap<_, _> = app
+                .settings
+                .effective(&hosts)
+                .into_iter()
+                .map(|host| (host.id.clone(), host))
+                .collect();
+            let db = self.db.lock().map_err(|_| "admin storage unavailable")?;
+            let mut host_rows = Vec::new();
+            let mut workers = Vec::new();
+            for host in &hosts {
+                let mut excluded = None;
+                let host_policy = infra_policy::Policy::load(&db, &host.id).or_else(|error| {
+                    if crate::store::store_fatal(&*error) {
+                        return Err(error);
+                    }
                     excluded = Some(error.to_string());
-                    Some(configured.clone())
+                    Ok(Default::default())
+                })?;
+                let mut installed = host.clone();
+                if let Some(lane) = app.local_edit.get(&host.id) {
+                    lane.advertise(&mut installed);
                 }
-            };
-            if let Some(effective) = &mut effective {
-                if let Err(error) = host_policy.restrict(effective) {
-                    excluded = Some(error.to_string());
+                let remote_available = advertise_remote(app, &mut installed, &host_policy);
+                let mut configured = operational[&host.id].clone();
+                apply_editor(&mut configured, &host_policy, &app.local_edit);
+                if host_policy.weight_editor == Some(true) && remote_available {
+                    advertise_remote(app, &mut configured, &host_policy);
                 }
-                if let Some(reason) = &excluded {
-                    effective.exclude(reason.clone());
-                }
-            }
-            let mut editor = editor_view(
-                host,
-                &configured,
-                effective.as_ref(),
-                &app.local_edit,
-                &host_policy,
-            );
-            if let Some(transport) = app.ssh_hosts.editor_transport(&host.id) {
-                editor["available"] = json!(remote_available);
-                if remote_available {
-                    editor
-                        .as_object_mut()
-                        .expect("editor object")
-                        .remove("reason");
-                } else {
-                    editor["reason"] =
-                        json!("Set up and verify a remote editor on this SSH worker.");
-                }
-                let mut credentials = app.remote_edit.choices(&host.id);
-                let managed = crate::remote_edit::Resolved::from_managed(&transport);
-                let endpoint = managed.as_ref().or_else(|| resolved.get(&host.id));
-                if let Some(endpoint) = endpoint {
-                    credentials.extend(app.ssh_hosts.editor_login_choices(
-                        &endpoint.host,
-                        endpoint.port,
-                        &endpoint.keys,
-                    ));
-                }
-                let (blocker, reason) = if let Some(reason) = runtime_blocker {
-                    (Some("runtime"), Some(reason.to_owned()))
-                } else if credentials.is_empty() {
-                    let reason = endpoint.map_or_else(
-                        || crate::remote_edit::NO_LOGIN.to_owned(),
-                        |e| {
-                            let host = if e.host.contains(':') { format!("[{}]", e.host) } else { e.host.clone() };
-                            format!("Verify a saved SSH login for {host}:{} with the worker's pinned host key, or configure a provision credential.", e.port)
-                        },
-                    );
-                    (Some("credential"), Some(reason))
-                } else {
-                    (None, None)
+                worker_lanes::apply_formats(&db, &mut configured, &host_policy.lanes);
+                let mut effective = match self.admit(&db, configured.clone(), None) {
+                    Ok(effective) => effective,
+                    Err(error) if crate::store::store_fatal(&*error) => return Err(error),
+                    Err(error) => {
+                        excluded = Some(error.to_string());
+                        Some(configured.clone())
+                    }
                 };
-                editor["setup"] = json!({
-                    "status": if remote_available { "verified" } else { "needs_setup" },
-                    "model_directory": host_policy.remote_editor.as_ref().map(|r| &r.directory),
-                    "credentials": credentials,
-                    "blocker": blocker,
-                    "reason": reason
-                });
-            }
-            host_rows.push(json!({"id":host.id,"name":host.name,"revision":host_policy.revision,
-                "paused":host_policy.paused,"draining":host_policy.paused && busy.contains(&host.id),
-                "disabled_jobs":host_policy.disabled_jobs,
-                "installed_jobs":infra_policy::installed_jobs(&installed, app.configured_offline_hosts.contains(&host.id)),
-                "weight_editor":editor,
-                "model_directories":model_directories::view(&app.local_edit, &host.id, &host_policy),
-                "lanes":worker_lanes::view(app, self, &db, &store, host, &host_policy)?,
-                "resources":host_policy.resources,"resource_bounds":host.resource_bounds,
-                "effective_resources":effective.as_ref().unwrap_or(host).effective_resources(),
-                "allowed_jobs":effective.as_ref().map_or_else(Vec::new, infra_policy::job_kinds)}));
-            if let Some(reason) = &excluded {
-                host_rows.last_mut().expect("host row")["excluded_reason"] = json!(reason);
-            }
-            let Some(entry) = self.catalog.workers.get(&host.id) else {
-                continue;
-            };
-            let policy = match policy(&db, host, entry) {
-                Ok(policy) => policy,
-                Err(error) if crate::store::store_fatal(&*error) => return Err(error),
-                Err(_) => continue,
-            };
-            let mut runtimes = Vec::new();
-            for (id, runtime) in &entry.runtimes {
-                let available = self.runtime_helper.is_some() && runtime.sha256.is_some();
-                let mut row = json!({"id":id,"label":runtime.label,"enabled":enabled(&policy,id,runtime),"available":available,
-                    "installed":runtime.sha256.as_ref().is_some_and(|sha| policy.installed.get(id)==Some(sha)),
-                    "can_install":available && matches!(policy.status,Lifecycle::Inactive|Lifecycle::Pending)});
-                if !available {
-                    row["reason"] = json!(INSTALL_UNAVAILABLE);
+                if let Some(effective) = &mut effective {
+                    if let Err(error) = host_policy.restrict(effective) {
+                        excluded = Some(error.to_string());
+                    }
+                    if let Some(reason) = &excluded {
+                        effective.exclude(reason.clone());
+                    }
                 }
-                runtimes.push(row);
+                let mut editor = editor_view(
+                    host,
+                    &configured,
+                    effective.as_ref(),
+                    &app.local_edit,
+                    &host_policy,
+                );
+                if let Some(transport) = app.ssh_hosts.editor_transport(&host.id) {
+                    editor["available"] = json!(remote_available);
+                    if remote_available {
+                        editor
+                            .as_object_mut()
+                            .expect("editor object")
+                            .remove("reason");
+                    } else {
+                        editor["reason"] =
+                            json!("Set up and verify a remote editor on this SSH worker.");
+                    }
+                    let mut credentials = app.remote_edit.choices(&host.id);
+                    let managed = crate::remote_edit::Resolved::from_managed(&transport);
+                    let endpoint = managed.as_ref().or_else(|| resolved.get(&host.id));
+                    if let Some(endpoint) = endpoint {
+                        credentials.extend(app.ssh_hosts.editor_login_choices(
+                            &endpoint.host,
+                            endpoint.port,
+                            &endpoint.keys,
+                        ));
+                    }
+                    let (blocker, reason) = if let Some(reason) = runtime_blocker {
+                        (Some("runtime"), Some(reason.to_owned()))
+                    } else if credentials.is_empty() {
+                        let reason = endpoint.map_or_else(
+                            || crate::remote_edit::NO_LOGIN.to_owned(),
+                            |e| {
+                                let host = if e.host.contains(':') { format!("[{}]", e.host) } else { e.host.clone() };
+                                format!("Verify a saved SSH login for {host}:{} with the worker's pinned host key, or configure a provision credential.", e.port)
+                            },
+                        );
+                        (Some("credential"), Some(reason))
+                    } else {
+                        (None, None)
+                    };
+                    editor["setup"] = json!({
+                        "status": if remote_available { "verified" } else { "needs_setup" },
+                        "model_directory": host_policy.remote_editor.as_ref().map(|r| &r.directory),
+                        "credentials": credentials,
+                        "blocker": blocker,
+                        "reason": reason
+                    });
+                }
+                host_rows.push(json!({"id":host.id,"name":host.name,"revision":host_policy.revision,
+                    "paused":host_policy.paused,"draining":host_policy.paused && busy.contains(&host.id),
+                    "disabled_jobs":host_policy.disabled_jobs,
+                    "installed_jobs":infra_policy::installed_jobs(&installed, app.configured_offline_hosts.contains(&host.id)),
+                    "weight_editor":editor,
+                    "model_directories":model_directories::view(&app.local_edit, &host.id, &host_policy),
+                    "lanes":worker_lanes::view(app, self, &db, &models, host, &host_policy)?,
+                    "resources":host_policy.resources,"resource_bounds":host.resource_bounds,
+                    "effective_resources":effective.as_ref().unwrap_or(host).effective_resources(),
+                    "allowed_jobs":effective.as_ref().map_or_else(Vec::new, infra_policy::job_kinds)}));
+                if let Some(reason) = &excluded {
+                    host_rows.last_mut().expect("host row")["excluded_reason"] = json!(reason);
+                }
+                let Some(entry) = self.catalog.workers.get(&host.id) else {
+                    continue;
+                };
+                let policy = match policy(&db, host, entry) {
+                    Ok(policy) => policy,
+                    Err(error) if crate::store::store_fatal(&*error) => return Err(error),
+                    Err(_) => continue,
+                };
+                let mut runtimes = Vec::new();
+                for (id, runtime) in &entry.runtimes {
+                    let available = self.runtime_helper.is_some() && runtime.sha256.is_some();
+                    let mut row = json!({"id":id,"label":runtime.label,"enabled":enabled(&policy,id,runtime),"available":available,
+                        "installed":runtime.sha256.as_ref().is_some_and(|sha| policy.installed.get(id)==Some(sha)),
+                        "can_install":available && matches!(policy.status,Lifecycle::Inactive|Lifecycle::Pending)});
+                    if !available {
+                        row["reason"] = json!(INSTALL_UNAVAILABLE);
+                    }
+                    runtimes.push(row);
+                }
+                workers.push(json!({"id":host.id,"name":host.name,"status":policy.status,
+                    "can_enroll":policy.status==Lifecycle::Unregistered,
+                    "can_approve":matches!(policy.status,Lifecycle::Pending|Lifecycle::Inactive),
+                    "can_deactivate":policy.status==Lifecycle::Active,
+                    "allow_pool":policy.allow_pool && host.quantization_pool,"pool_ceiling":host.quantization_pool,
+                    "runtimes":runtimes}));
             }
-            workers.push(json!({"id":host.id,"name":host.name,"status":policy.status,
-                "can_enroll":policy.status==Lifecycle::Unregistered,
-                "can_approve":matches!(policy.status,Lifecycle::Pending|Lifecycle::Inactive),
-                "can_deactivate":policy.status==Lifecycle::Active,
-                "allow_pool":policy.allow_pool && host.quantization_pool,"pool_ceiling":host.quantization_pool,
-                "runtimes":runtimes}));
-        }
-        let mut query =
-            db.prepare("SELECT id,at_ms,body,outcome FROM admin_audit ORDER BY id DESC LIMIT 50")?;
-        let mut cursor = query.query([])?;
-        let mut audit = Vec::new();
-        while let Some(row) = cursor.next()? {
-            let mut v: Value = serde_json::from_str(&row.get::<_, String>(2)?)?;
-            v["id"] = json!(row.get::<_, i64>(0)?);
-            v["at_ms"] = json!(row.get::<_, i64>(1)?);
-            v["outcome"] = json!(row.get::<_, String>(3)?);
-            audit.push(v);
-        }
-        Ok(
-            json!({"hosts":host_rows,"workers":workers,"audit":audit,"unavailable":{
-                "install_runtime": self.runtime_helper.is_none().then_some(INSTALL_UNAVAILABLE),
-                "host_provisioning":PROVISION_UNAVAILABLE,"resource_controls":POLICY_UNAVAILABLE
-            }}),
-        )
+            let mut query = db.prepare(
+                "SELECT id,at_ms,body,outcome FROM admin_audit ORDER BY id DESC LIMIT 50",
+            )?;
+            let mut cursor = query.query([])?;
+            let mut audit = Vec::new();
+            while let Some(row) = cursor.next()? {
+                let mut v: Value = serde_json::from_str(&row.get::<_, String>(2)?)?;
+                v["id"] = json!(row.get::<_, i64>(0)?);
+                v["at_ms"] = json!(row.get::<_, i64>(1)?);
+                v["outcome"] = json!(row.get::<_, String>(3)?);
+                audit.push(v);
+            }
+            Ok(
+                json!({"hosts":host_rows,"workers":workers,"audit":audit,"unavailable":{
+                    "install_runtime": self.runtime_helper.is_none().then_some(INSTALL_UNAVAILABLE),
+                    "host_provisioning":PROVISION_UNAVAILABLE,"resource_controls":POLICY_UNAVAILABLE
+                }}),
+            )
+        })
     }
 }
 
@@ -905,7 +944,7 @@ fn configured(app: &App) -> ApiResult<&Admin> {
 
 async fn state(State(app): State<Arc<App>>) -> ApiResult<Json<Value>> {
     configured(&app)?;
-    worker_lanes::refresh(&app);
+    crate::blocking(|| worker_lanes::refresh(&app));
     configured(&app)?
         .view(&app)
         .await
@@ -1031,7 +1070,7 @@ async fn apply(app: Arc<App>, action: Action) -> ApiResult<Json<Value>> {
         } else {
             None
         };
-        let (transport, saved, hf_generate_enabled) = {
+        let (transport, saved, hf_generate_enabled) = crate::blocking(|| {
             let _store = app.store.lock().map_err(ApiError::storage)?;
             let hosts = app.defined_hosts().map_err(ApiError::storage)?;
             let host = hosts
@@ -1074,8 +1113,8 @@ async fn apply(app: Arc<App>, action: Action) -> ApiResult<Json<Value>> {
                 return Err(ApiError::conflict(crate::remote_edit::NO_LOGIN));
             };
             record_audit(&db, &action, "started")?;
-            (transport, saved, host.hf_generate_enabled)
-        };
+            Ok((transport, saved, host.hf_generate_enabled))
+        })?;
         let receipt = app
             .remote_edit
             .setup(
@@ -1095,7 +1134,7 @@ async fn apply(app: Arc<App>, action: Action) -> ApiResult<Json<Value>> {
             ),
             Err(_) => None,
         };
-        {
+        crate::blocking(|| -> ApiResult<()> {
             let _store = app.store.lock().map_err(ApiError::storage)?;
             let mut db = admin.db.lock().map_err(ApiError::storage)?;
             let tx = db.transaction().map_err(ApiError::storage)?;
@@ -1127,8 +1166,10 @@ async fn apply(app: Arc<App>, action: Action) -> ApiResult<Json<Value>> {
             current.save(&tx, id).map_err(ApiError::storage)?;
             record_audit(&tx, &action, "applied")?;
             tx.commit().map_err(ApiError::storage)?;
+            admin.bump_epoch();
             admin.record_offline_editor(id, generation, readiness.expect("probed editor receipt"));
-        }
+            Ok(())
+        })?;
         return admin.view(&app).await.map(Json).map_err(ApiError::storage);
     }
     if let Action::SetHostPolicy { revision, .. }
@@ -1156,7 +1197,7 @@ async fn apply(app: Arc<App>, action: Action) -> ApiResult<Json<Value>> {
                 admin.record_offline_editor(id, generation, readiness);
             }
         }
-        {
+        crate::blocking(|| -> ApiResult<()> {
             // Serialize against queue allocation and admission.
             let _store = app.store.lock().map_err(ApiError::storage)?;
             let hosts = app.defined_hosts().map_err(ApiError::storage)?;
@@ -1218,7 +1259,9 @@ async fn apply(app: Arc<App>, action: Action) -> ApiResult<Json<Value>> {
             current.save(&tx, id).map_err(ApiError::storage)?;
             record_audit(&tx, &action, "applied")?;
             tx.commit().map_err(ApiError::storage)?;
-        }
+            admin.bump_epoch();
+            Ok(())
+        })?;
         return admin.view(&app).await.map(Json).map_err(ApiError::storage);
     }
     let entry = admin
@@ -1326,10 +1369,10 @@ async fn apply(app: Arc<App>, action: Action) -> ApiResult<Json<Value>> {
     }
     // The queue takes this lock before evaluating effective policy; already
     // allocated work remains tracked for draining.
-    {
+    crate::blocking(|| -> ApiResult<()> {
         let _store = app.store.lock().map_err(ApiError::storage)?;
-        admin.record(&action, Some((&entry.binding, &p)), "applied")?;
-    }
+        admin.record(&action, Some((&entry.binding, &p)), "applied")
+    })?;
     admin.view(&app).await.map(Json).map_err(ApiError::storage)
 }
 
@@ -1347,7 +1390,9 @@ impl Admin {
                 params![action.worker(),alias,serde_json::to_string(p).map_err(ApiError::storage)?]).map_err(ApiError::storage)?;
         }
         record_audit(&tx, action, outcome)?;
-        tx.commit().map_err(ApiError::storage)
+        tx.commit().map_err(ApiError::storage)?;
+        self.bump_epoch();
+        Ok(())
     }
 }
 
@@ -1369,23 +1414,25 @@ fn record_audit(tx: &Connection, action: &impl Serialize, outcome: &str) -> ApiR
 }
 
 fn worker_busy(app: &App, id: &str) -> ApiResult<bool> {
-    let store = app.store.lock().map_err(ApiError::storage)?;
-    for job in store
-        .by_state(JobState::Running)
-        .map_err(ApiError::storage)?
-    {
-        if job.host == id
-            || store
-                .envelope(&job.id)
-                .map_err(ApiError::storage)?
-                .inputs
-                .iter()
-                .any(|i| i.host == id)
+    app.read_store(|store| {
+        let _snapshot = store.snapshot().map_err(ApiError::storage)?;
+        for job in store
+            .by_state(JobState::Running)
+            .map_err(ApiError::storage)?
         {
-            return Ok(true);
+            if job.host == id
+                || store
+                    .envelope(&job.id)
+                    .map_err(ApiError::storage)?
+                    .inputs
+                    .iter()
+                    .any(|i| i.host == id)
+            {
+                return Ok(true);
+            }
         }
-    }
-    Ok(false)
+        Ok(false)
+    })
 }
 
 async fn helper_digest(helper: &Path, verb: &str, worker: &str, runtime: &str, sha: &str) -> bool {
@@ -1438,4 +1485,40 @@ async fn external(
         return None;
     }
     serde_json::from_slice(&bytes).ok()
+}
+
+#[cfg(test)]
+mod db_tests {
+    use super::*;
+
+    #[test]
+    fn admin_db_sets_wal_pragmas_and_bounds_audit_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let admin = Admin::from_env(dir.path(), &[], None, Path::new("/usr/bin/false"))
+            .unwrap()
+            .unwrap();
+        let mut db = admin.db.lock().unwrap();
+        let journal: String = db
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        let sync: i64 = db
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap();
+        let timeout: i64 = db
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(journal.to_ascii_lowercase(), "wal");
+        assert_eq!(sync, 1);
+        assert_eq!(timeout, 5000);
+
+        let tx = db.transaction().unwrap();
+        for index in 0..(ADMIN_AUDIT_RETAIN + 5) {
+            record_audit(&tx, &json!({"index": index}), "applied").unwrap();
+        }
+        tx.commit().unwrap();
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM admin_audit", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, ADMIN_AUDIT_RETAIN);
+    }
 }

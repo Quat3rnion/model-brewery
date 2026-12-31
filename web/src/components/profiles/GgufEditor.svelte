@@ -5,15 +5,15 @@
   import { openAt } from '../../lib/focus';
   import { SvelteMap } from 'svelte/reactivity';
   import { api, errorText } from '../../lib/api';
-  import { acceptedJobSummary, guardReadLink, jobRequestKey, ReadVisit, Submitter } from '../../lib/submit.svelte';
+  import { expectedSourceSha, InventoryWalker } from '../../lib/inventory-walk.svelte';
+  import { acceptedJobSummary, guardReadLink, jobRequestKey, Submitter } from '../../lib/submit.svelte';
   import { PlainAttempt } from '../../lib/submission-key';
   import { brewery } from '../../lib/store.svelte';
   import { profileStore } from '../../lib/profiles.svelte';
   import { WEIGHT_SOURCES, hostName, isSafeSource, formatBytes, formatTime } from '../../lib/format';
   import { parseGgufProfiles, shortRev, type SavedGgufProfile } from '../../lib/profiles';
   import { buildGgufProfileBody, imatrixRequired, layerOf, rangeOverrides, tensorBytes, forkSelected, profileMatches, FORK_NOTICE, type GgufCatalog } from '../../lib/gguf';
-  import { ggufEvidenceIds, inventoryBlocker, resolveGgufSource, validSha, type ExactInventory } from '../../lib/ggufSource';
-  import { inventoryJob, supersededInventory, walkInventory } from '../../lib/weightmap';
+  import { ggufEvidenceIds, inventoryBlocker, resolveGgufSource, type ExactInventory } from '../../lib/ggufSource';
   import type { JobDetail, JobSummary } from '../../lib/types';
   import { mergeJobs } from '../../lib/history';
   import { JobHistory } from '../../lib/job-history.svelte';
@@ -75,30 +75,30 @@
   const readAttempts = new PlainAttempt();
   const reads = new SvelteMap<string, Submitter>();
   const readVisit = $derived(sourceKey ? {
-    jobs: new ReadVisit(),
+    walker: new InventoryWalker({ loadDetail }),
     attempts: new SvelteMap<string, true>(),
-    detailErrors: new SvelteMap<string, string>(),
   } : null);
-  const attempted = new Map<string, Date | null>();
-  const inventoryJobs = $derived([...jobs, ...[...submitted.values()].filter(j => !jobs.some(row => row.id === j.id))]
-    .filter(job => readVisit?.jobs.shows(job) && !restarts.get(sourceKey)?.has(job.id)));
-  const inv = $derived(source && lookup && !lookup.exact ? walkInventory(source, inventoryJobs, brewery.details, {
+  const inventoryJobs = $derived(readVisit
+    ? readVisit.walker.collectJobs(jobs, [...submitted.values()], { restarted: restarts.get(sourceKey) })
+    : []);
+  const inv = $derived(source && readVisit && lookup && !lookup.exact ? readVisit.walker.walk(source, inventoryJobs, {
     format: source.kind, packed, matchHost: true,
-    sha: source.kind === 'hf' ? validSha(source.bundle_sha256) ?? validSha(source.sha256) : validSha(source.sha256),
+    sha: expectedSourceSha(source),
   }) : null);
-  const need = $derived(source && inv?.need ? inventoryJob(source.id, source.host, inv.need.offset, inv.need.sha, packed) : null);
-  const firstPage = $derived(source ? inventoryJob(source.id, source.host, 0, undefined, packed) : null);
+  const invRequests = $derived(source && readVisit ? readVisit.walker.requests(source, inv, packed) : null);
+  const need = $derived(invRequests?.need ?? null);
+  const firstPage = $derived(invRequests?.firstPage ?? null);
   const firstPageKey = $derived(firstPage ? jobRequestKey(launcher, firstPage) : '');
   const needKey = $derived(need ? jobRequestKey(launcher, need) : '');
   const readPending = $derived(reads.get(needKey)?.busy ?? false);
   const restartPending = $derived(reads.get(firstPageKey)?.busy ?? false);
   let readingAll = $state(false);
-  const canRestart = $derived(!blocked && !!firstPage && !!inv?.pages.length && (!!need || !!inv.error));
+  const canRestart = $derived(!!readVisit && !!firstPage && readVisit.walker.canRestart(inv, !blocked));
   const lastReads = new SvelteMap<string, { job: JobSummary; read: Submitter }>();
   const lastRead = $derived(lastReads.get(sourceKey));
   let readLink: HTMLAnchorElement | undefined = $state();
   const lastJob = $derived(jobs.find(j => j.id === lastRead?.job.id) ?? lastRead?.job ?? null);
-  const readJob = $derived(inv?.job ?? (lastJob && readVisit?.jobs.shows(lastJob) && !restarts.get(sourceKey)?.has(lastJob.id) ? lastJob : null));
+  const readJob = $derived(inv?.job ?? (lastJob && readVisit?.walker.visit.shows(lastJob) && !restarts.get(sourceKey)?.has(lastJob.id) ? lastJob : null));
   const invError = $derived.by(() => {
     const read = reads.get(needKey);
     // Keep instructions for resolving an ambiguous POST with its original key.
@@ -106,18 +106,9 @@
     return ((restart?.ambiguous || readVisit?.attempts.has(firstPageKey)) && restart?.error) ||
       ((read?.ambiguous || readVisit?.attempts.has(needKey)) && read?.error) || inv?.error;
   });
-  const detailError = $derived(inv?.job && readVisit?.detailErrors.get(inv.job.id));
+  const detailError = $derived(readVisit?.walker.detailError(inv?.job?.id));
   $effect(() => {
-    const visit = readVisit;
-    const snapshot = brewery.lastUpdated;
-    const job = inv?.job;
-    visit?.jobs.observe(job);
-    if (job?.state !== 'succeeded' || brewery.details[job.id] || attempted.get(job.id) === snapshot) return;
-    attempted.set(job.id, snapshot);
-    void loadDetail(job.id).then(
-      () => visit?.detailErrors.delete(job.id),
-      error => visit?.detailErrors.set(job.id, errorText(error)),
-    );
+    readVisit?.walker.want(inv?.job, brewery.dataVersion);
   });
   function readTensors(event: MouseEvent, restart = false) {
     const key = restart ? firstPageKey : needKey;
@@ -133,8 +124,8 @@
     const submitter = read;
     void read.submit(request, event, false, () => visit?.attempts.set(key, true), (accepted, focus) => {
       const job = acceptedJobSummary(accepted, request);
-      if (restart) restarts.set(modelKey, supersededInventory([...jobs, ...submitted.values()], request.input_ids[0], job.id));
-      (modelKey === sourceKey ? readVisit : visit)?.jobs.remember(job.id);
+      if (restart) visit?.walker.markRestart(restarts, modelKey, [...jobs, ...submitted.values()], request.input_ids[0], job.id);
+      (modelKey === sourceKey ? readVisit : visit)?.walker.visit.remember(job.id);
       submitted.set(key, job);
       // A slow reply from an earlier page must not replace a newer page's result.
       const previousOffset = lastReads.get(modelKey)?.job.options?.offset;

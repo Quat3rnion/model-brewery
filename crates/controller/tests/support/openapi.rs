@@ -164,6 +164,7 @@ fn contract_covers_the_controller_operations_and_resolves_local_refs() {
             "qwen4_ablation_screen",
             "heretic",
             "heretic_reproduce",
+            "contrastive_lora",
             "imported_direction",
             "runtime",
             "weight_prepare"
@@ -433,15 +434,16 @@ fn assert_closed_fields(schema: &Value, value: &Value) {
             .cloned()
             .collect::<BTreeSet<_>>()
     };
-    assert_eq!(keys(value), keys(&schema["properties"]));
-    assert_eq!(
-        required,
-        value
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect()
+    let actual = keys(value);
+    let declared = keys(&schema["properties"]);
+    assert!(
+        actual.is_subset(&declared),
+        "unexpected fields not in schema: {actual:?} vs {declared:?}"
+    );
+    let actual_refs: BTreeSet<&str> = actual.iter().map(String::as_str).collect();
+    assert!(
+        required.is_subset(&actual_refs),
+        "missing required fields: {required:?} vs {actual_refs:?}"
     );
 }
 

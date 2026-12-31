@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
+  import { SvelteMap } from 'svelte/reactivity';
   import { brewery } from '../lib/store.svelte';
   import { Submitter } from '../lib/submit.svelte';
   import { blockerText, fieldError, visibleBlockers } from '../lib/blockers';
@@ -22,10 +24,12 @@
     statusTone,
     MAX_SUITES,
   } from '../lib/benchmark';
+  import { benchmarksDraft } from '../lib/form-drafts.svelte';
+  import { jobPrefill } from '../lib/job-prefill.svelte';
+  import { JobReader } from '../lib/job-reader.svelte';
   import HostSelect from '../components/HostSelect.svelte';
   import Combobox from '../components/Combobox.svelte';
   import { idOptions, visibleChecklist } from '../lib/pickers';
-  import { Checklist } from '../lib/checklist';
   import SelectionReview from '../components/SelectionReview.svelte';
   import WorkflowGate from '../components/WorkflowGate.svelte';
   import Blockers from '../components/Blockers.svelte';
@@ -34,43 +38,60 @@
   import SubmitStatus from '../components/SubmitStatus.svelte';
   import { JobHistory } from '../lib/job-history.svelte';
   import OlderJobs from '../components/OlderJobs.svelte';
-  import RecentJobs from '../components/RecentJobs.svelte';
   import Badge from '../components/Badge.svelte';
   import JobState from '../components/JobState.svelte';
   import BenchmarkReport from '../components/results/BenchmarkReport.svelte';
   import Ids from '../components/calibration/Ids.svelte';
   import type { JobDetail, JobSummary } from '../lib/types';
-  import { errorText } from '../lib/api';
 
   const hosts = $derived(brewery.state?.hosts ?? []);
   const models = $derived(brewery.state?.models ?? []);
 
-  // ---- Launcher ----
-  let hostId = $state('');
-  let target = $state('');
-  const selection = new Checklist();
-  const host = $derived(hosts.find((h) => h.id === hostId));
+  // ---- Launcher (persisted in benchmarksDraft across route switches) ----
+  const draft = benchmarksDraft;
+  const selection = draft.selection;
+  $effect(() => () => draft.flushSubmitted());
+  $effect(() => {
+    if (jobPrefill.pending?.target !== 'benchmarks') return;
+    const p = untrack(() => jobPrefill.take('benchmarks'));
+    if (!p) return;
+    untrack(() => {
+      draft.reset();
+      if (p.hostId !== undefined) draft.hostId = p.hostId;
+      if (p.targetId !== undefined) draft.target = p.targetId;
+      if (p.suites?.length) {
+        const chosenHost = hosts.find((h) => h.id === draft.hostId);
+        const suitesOffer = benchmarkChoices(chosenHost).suites;
+        for (const id of p.suites.slice(0, MAX_SUITES)) {
+          const match = suitesOffer.find((s) => s.id === id);
+          selection.set(id, match?.label ?? id, true);
+        }
+      }
+    });
+  });
+
+  const host = $derived(hosts.find((h) => h.id === draft.hostId));
   const offer = $derived(benchmarkChoices(host));
   const selectionCount = $derived(selection.ids.length);
   const missing = $derived(selection.missing(offer.suites));
   const picked = $derived(selection.ids.filter(id => !missing.some(item => item.id === id)));
   let checklist: HTMLFieldSetElement | undefined = $state();
   $effect(() => {
-    if (target && !offer.targets.some((t) => t.id === target)) target = '';
+    if (draft.target && host && !offer.targets.some((t) => t.id === draft.target)) draft.target = '';
   });
-  let suiteFilter = $state('');
-  const suitesShown = $derived(visibleChecklist(offer.suites.map((x) => ({ ...x, text: `${x.label ?? ''} ${x.id}` })), suiteFilter, picked));
-  const hostDecision = $derived(hostWorkflowEligibility(brewery.state?.eligibility, hostId, 'benchmark'));
+  const suitesShown = $derived(visibleChecklist(offer.suites.map((x) => ({ ...x, text: `${x.label ?? ''} ${x.id}` })), draft.suiteFilter, picked));
+  const hostDecision = $derived(hostWorkflowEligibility(brewery.state?.eligibility, draft.hostId, 'benchmark'));
   const setupLink = $derived(host && `#/settings/evaluation?host=${encodeURIComponent(host.id)}`);
   const run = new Submitter('benchmarks.run');
   const ordered = $derived([...picked].sort());
-  const built = $derived(buildBenchmarkJob(host, target, ordered, hostDecision));
+  const built = $derived(buildBenchmarkJob(host, draft.target, ordered, hostDecision));
   const touched = $state({ host: false, target: false, suites: false });
   const visible = $derived(visibleBlockers(built.blockers, touched));
   const error = (field: string) => fieldError(visible, field);
-  function queueBenchmark(event: MouseEvent) {
+  async function queueBenchmark(event: MouseEvent) {
     if (!built.job || missing.length) return;
-    void run.submit(built.job, event);
+    const job = await run.submit(built.job, event);
+    if (job) draft.markSubmitted();
   }
 
   // ---- Scorecard selection ----
@@ -91,37 +112,44 @@
       selected = [first.id];
     }
   });
-  // Load the detail of each selected terminal job. A detail cached while the
-  // job ran is stale once its summary is terminal, so it is fetched again.
-  let loadErrors = $state<Record<string, string>>({});
-  const inflight = new Set<string>();
-  function load(id: string) {
-    if (inflight.has(id)) return;
-    inflight.add(id);
-    delete loadErrors[id];
-    brewery
-      .loadJob(id, true)
-      .catch((e) => (loadErrors[id] = errorText(e)))
-      .finally(() => inflight.delete(id));
-  }
-  // Auto-load once per job and state; Retry loads again on request.
-  const attempted = new Set<string>();
-  $effect(() => {
-    for (const id of [...selected, ...gsmSelected]) {
-      const j = benchJobs.find((x) => x.id === id) ?? gsmJobs.find((x) => x.id === id);
-      if (!j || !isTerminal(j.state) || loadErrors[id] || freshDetail(j, brewery.details[id])) continue;
-      const key = `${id}\u0000${j.state}`;
-      if (attempted.has(key)) {
-        if (!inflight.has(id)) loadErrors[id] = 'The loaded record does not match the current job state.';
-        continue;
-      }
-      attempted.add(key);
-      load(id);
-    }
-  });
-  const fresh = (j: JobSummary): JobDetail | undefined => freshDetail(j, brewery.details[j.id]);
   const chosen = $derived(benchJobs.filter((j) => selected.includes(j.id)));
   const chosenGsm = $derived(gsmJobs.filter((j) => gsmSelected.includes(j.id)));
+  const selectedById = $derived(new Map([...chosen, ...chosenGsm].map((j) => [j.id, j])));
+  // One JobReader per selected scorecard job: handles caching, state changes, and retry.
+  const readers = new SvelteMap<string, { reader: JobReader; dispose: () => void }>();
+  $effect(() => {
+    const wanted = new Set(selectedById.keys());
+    for (const [id, entry] of [...readers]) {
+      if (!wanted.has(id)) {
+        entry.dispose();
+        readers.delete(id);
+      }
+    }
+    for (const id of wanted) {
+      if (!readers.has(id)) {
+        let reader!: JobReader;
+        const dispose = $effect.root(() => {
+          reader = new JobReader(() => selectedById.get(id));
+        });
+        readers.set(id, { reader, dispose });
+      }
+    }
+  });
+  $effect(() => () => {
+    for (const entry of readers.values()) entry.dispose();
+    readers.clear();
+  });
+  const loadErrors = $derived.by(() => {
+    const out: Record<string, string> = {};
+    for (const [id, entry] of readers) {
+      if (entry.reader.error) out[id] = entry.reader.error;
+    }
+    return out;
+  });
+  function load(id: string) {
+    readers.get(id)?.reader.retry();
+  }
+  const fresh = (j: JobSummary): JobDetail | undefined => readers.get(j.id)?.reader.finished ?? freshDetail(j, brewery.details[j.id]);
   const columns = $derived(
     chosen.flatMap((j) => {
       const report = readBenchmarkReport(fresh(j)?.result);
@@ -169,15 +197,15 @@
   <section class="panel" aria-labelledby="bl-h">
     <header><h2 id="bl-h">Run benchmarks</h2></header>
     <WorkflowGate workflow="benchmark">
-    <div class="body stack">
+    <div class="body stack" oninput={() => { draft.submitted = false; }} onchange={() => { draft.submitted = false; }}>
       <Blockers blockers={built.blockers.filter((b) => !b.field)} />
       <div class="grid-2">
-        <HostSelect id="bm-host" bind:value={hostId} workflow="benchmark" kind="benchmark" label="Host" hint="The host runs the suites against the endpoint. No library input is used." error={error('host')} onblur={() => { touched.host = true; }} />
+        <HostSelect id="bm-host" bind:value={draft.hostId} workflow="benchmark" kind="benchmark" label="Host" hint="The host runs the suites against the endpoint. No library input is used." error={error('host')} onblur={() => { touched.host = true; }} />
         <div class="field">
-          <Combobox bind:value={target} id="bm-target" label="Endpoint target" options={idOptions(offer.targets)} disabled={!host || offer.targets.length === 0} invalid={!!error('target')} describedby="bm-target-hint{error('target') ? ' bm-target-error' : ''}" placeholder={!host ? 'Select a host first' : offer.targets.length ? 'Select or type a target' : 'None advertised'} emptyText="No target matches." onblur={() => { touched.target = true; }} />
+          <Combobox bind:value={draft.target} id="bm-target" label="Endpoint target" options={idOptions(offer.targets)} disabled={!host || offer.targets.length === 0} invalid={!!error('target')} describedby="bm-target-hint{error('target') ? ' bm-target-error' : ''}" placeholder={!host ? 'Select a host first' : offer.targets.length ? 'Select or type a target' : 'None advertised'} emptyText="No target matches." onblur={() => { touched.target = true; }} />
           <FieldError id="bm-target-error" error={error('target')} />
           <span class="hint" id="bm-target-hint">
-            {#if setupLink && !offer.targets.length}<a href={setupLink}>Set up a benchmark target for {host?.name ?? hostId}</a>.
+            {#if setupLink && !offer.targets.length}<a href={setupLink}>Set up a benchmark target for {host?.name ?? draft.hostId}</a>.
             {:else}The run sends only the target ID.{/if}
           </span>
         </div>
@@ -188,20 +216,20 @@
         {#if !host}
           <p class="xs muted">Select a host to see its suites.</p>
         {:else if offer.suites.length === 0}
-          <p class="xs muted">No suites are enabled on this host. <a href={setupLink}>Set up suites for {host.name ?? hostId}</a>.</p>
+          <p class="xs muted">No suites are enabled on this host. <a href={setupLink}>Set up suites for {host.name ?? draft.hostId}</a>.</p>
         {:else}
           {#if offer.suites.length > 6}
             <div class="sfilter">
               <label class="sr-only" for="bm-suite-filter">Filter suites</label>
-              <input id="bm-suite-filter" class="input" type="search" bind:value={suiteFilter} placeholder="Filter suites…" autocomplete="off" spellcheck="false" />
-              {#if suiteFilter.trim()}<span class="xs muted" aria-live="polite">{suitesShown.length} of {offer.suites.length} shown; selected suites stay listed</span>{/if}
+              <input id="bm-suite-filter" class="input" type="search" bind:value={draft.suiteFilter} placeholder="Filter suites…" autocomplete="off" spellcheck="false" />
+              {#if draft.suiteFilter.trim()}<span class="xs muted" aria-live="polite">{suitesShown.length} of {offer.suites.length} shown; selected suites stay listed</span>{/if}
             </div>
           {/if}
           <div class="checks">
             {#each suitesShown as s (s.id)}
               {@const on = picked.includes(s.id)}
               <label class="check" class:off={!on && selectionCount >= MAX_SUITES}>
-                <input type="checkbox" checked={on} disabled={!on && selectionCount >= MAX_SUITES} onblur={() => { touched.suites = true; }} onchange={(e) => selection.set(s.id, s.label ?? s.id, e.currentTarget.checked)} />
+                <input type="checkbox" checked={on} disabled={!on && selectionCount >= MAX_SUITES} onblur={() => { touched.suites = true; }} onchange={(e) => { draft.submitted = false; selection.set(s.id, s.label ?? s.id, e.currentTarget.checked); }} />
                 <span>{s.label ?? s.id}{#if s.label && s.label !== s.id}{' '}<span class="mono xs muted">{s.id}</span>{/if}</span>
               </label>
             {/each}
@@ -404,8 +432,6 @@
   {:else if chosen.length >= 2}
     <p class="xs muted">Side by side needs at least two selected jobs with a v1 report.</p>
   {/if}
-
-  <RecentJobs kinds={['benchmark']} title="Recent benchmark jobs" limit={6} />
 </div>
 
 <style>

@@ -382,6 +382,7 @@ pub(crate) fn finish(
             runtime_version: "native-cpu-v1".into(),
             locate_edit: None,
             heretic: None,
+            contrastive_lora: None,
             created_at_ms: now(),
             compiled_program: None,
             indexed_hf: Some(Evidence {

@@ -104,29 +104,45 @@ def check_editor_package(release, checks):
                     f"editor.tar holds other {name} than bin/{name}. Build the package again.")
 
 
-def install(source, destination, checks):
-    """Copy the listed files to a new release directory, then check the copy.
+def _copy_verified(source_path, target_path, expected_sha=None):
+    """Copy a release file while hashing it once, then fsync."""
+    digest = hashlib.sha256()
+    with open(source_path, "rb") as reader, open(target_path, "wb") as writer:
+        while chunk := reader.read(1 << 20):
+            digest.update(chunk)
+            writer.write(chunk)
+        writer.flush()
+        os.fsync(writer.fileno())
+    actual = digest.hexdigest()
+    if expected_sha is not None:
+        require(actual == expected_sha, f"The copy differs from the release: {target_path.name}")
+    return actual
+
+
+def install(source, destination, checks, *, verified_source=False):
+    """Copy the listed files to a new release directory, verifying each copy once.
 
     A release directory is written once. An existing one must hold the same files.
     """
-    if source != destination and not destination.exists():
+    if source == destination:
+        if not verified_source:
+            require(release_identity(destination)[1] == checks,
+                    f"{destination} holds other files. Do not change an installed release: "
+                    "build a new revision.")
+        return
+    if not destination.exists():
         destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         stage = Path(tempfile.mkdtemp(prefix=".install-", dir=destination.parent))
         try:
             for name in (*checks, "REVISION", "SHA256SUMS"):
                 target = stage / name
                 target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(source / name, target)
+                _copy_verified(source / name, target, checks.get(name))
                 target.chmod(0o500 if os.access(source / name, os.X_OK) else 0o400)
-                fd = os.open(target, os.O_RDONLY)
-                try:
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
-            require(release_identity(stage)[1] == checks, "The copy differs from the release.")
             stage.rename(destination)
         finally:
             shutil.rmtree(stage, ignore_errors=True)
+        return
     require(release_identity(destination)[1] == checks,
             f"{destination} holds other files. Do not change an installed release: "
             "build a new revision.")

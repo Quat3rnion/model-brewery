@@ -136,6 +136,106 @@ fn native_layer_recipe_queues_only_on_its_configured_local_worker() {
 }
 
 #[test]
+fn generalized_layer_recipes_accept_any_supported_quant_tensor_overrides_and_gguf_sources() {
+    let mut app = Fixture::new();
+    fs::write(
+        app.path("dispatch.json"),
+        json!({"hosts":{
+            "alpha":{"local":true,"capabilities":{
+                "gguf_output":true,"gguf_hf_output":true,"gguf_layer_recipe":true,
+                "gguf_rocmfpx_output":true,"hgn_layer_recipe":true
+            }}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    app.launch();
+    let gguf_src = app.register("alpha", "gguf", "/source/model.gguf");
+    let hf_src = app.register("alpha", "hf", "/source/hf-model");
+    let imatrix = app.register("alpha", "imatrix", "/source/imatrix.gguf");
+
+    // Direct GGUF source with mixed K-quant, MXFP4, and per-tensor override.
+    let mixed = json!({
+        "format": "gguf",
+        "input_ids": [gguf_src],
+        "options": {"layer_recipe": {
+            "schema": "brewery.layer-quant.v1",
+            "source_sha256": "1".repeat(64),
+            "default_type": "Q6_K",
+            "layers": {"0": "Q4_K", "1": "MXFP4"},
+            "tensors": {"blk.0.ffn_down.weight": "Q8_0"}
+        }}
+    });
+    let queued = app.json("POST", "/api/conversions", Some(mixed), 201);
+    assert_eq!(queued["stage"], "inspect");
+
+    // IQ2_XXS requires imatrix: rejected without it, accepted with it.
+    let iq_no_matrix = json!({
+        "format": "gguf",
+        "input_ids": [gguf_src],
+        "options": {"layer_recipe": {
+            "schema": "brewery.layer-quant.v1",
+            "source_sha256": "1".repeat(64),
+            "default_type": "Q4_K",
+            "layers": {"0": "IQ2_XXS"}
+        }}
+    });
+    app.json("POST", "/api/conversions", Some(iq_no_matrix), 400);
+    let iq_with_matrix = json!({
+        "format": "gguf",
+        "input_ids": [gguf_src, imatrix],
+        "options": {"layer_recipe": {
+            "schema": "brewery.layer-quant.v1",
+            "source_sha256": "1".repeat(64),
+            "default_type": "Q4_K",
+            "layers": {"0": "IQ2_XXS"}
+        }}
+    });
+    app.json("POST", "/api/conversions", Some(iq_with_matrix), 201);
+
+    // ROCmFPX layer recipe accepted on ROCmFPX-capable worker.
+    let rocm = json!({
+        "format": "gguf",
+        "input_ids": [hf_src],
+        "options": {"layer_recipe": {
+            "schema": "brewery.layer-quant.v1",
+            "source_sha256": "1".repeat(64),
+            "default_type": "Q4_0_ROCMFP4",
+            "layers": {"0": "Q6_0_ROCMFPX"}
+        }}
+    });
+    app.json("POST", "/api/conversions", Some(rocm), 201);
+
+    // Floating-point GGUF profile now accepts per-tensor overrides.
+    let fp_profile = app.json(
+        "POST",
+        "/api/profiles",
+        Some(json!({
+            "format": "gguf",
+            "name": "BF16 base with Q4_K layer 0",
+            "preset": "BF16",
+            "overrides": {"blk.0.attn_q.weight": "Q4_K"}
+        })),
+        201,
+    );
+    assert_eq!(fp_profile["preset"], "BF16");
+
+    // HGN layer recipe with Q8G64 and per-tensor overrides is accepted.
+    let hgn_q8 = json!({
+        "format": "hgn",
+        "input_ids": [hf_src],
+        "options": {"layer_recipe": {
+            "schema": "brewery.layer-quant.v1",
+            "source_sha256": "1".repeat(64),
+            "default_type": "BF16",
+            "layers": {"0": "Q8G64"},
+            "tensors": {"model.layers.0.mlp.down_proj.weight": "HT4"}
+        }}
+    });
+    app.json("POST", "/api/conversions", Some(hgn_q8), 201);
+}
+
+#[test]
 fn profile_export_options_are_preview_only_for_both_encoders() {
     let mut app = Fixture::new();
     app.launch();

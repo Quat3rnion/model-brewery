@@ -32,7 +32,7 @@ class StandaloneGguf(unittest.TestCase):
             (assets / "model.safetensors").rename(weights)
             argv = [str(CLI), "inspect", "--source", str(weights), "--assets", str(assets)]
             ordinary = subprocess.run(argv, capture_output=True, text=True, check=True)
-            self.assertFalse(json.loads(ordinary.stdout)["export_supported"])
+            self.assertTrue(json.loads(ordinary.stdout)["export_supported"])
             private = subprocess.run([*argv, "--scratch-private"], capture_output=True, text=True, check=True)
             report = json.loads(private.stdout)
             self.assertTrue(report["export_supported"])

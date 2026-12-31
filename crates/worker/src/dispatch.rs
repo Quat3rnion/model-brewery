@@ -12,6 +12,11 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     path::PathBuf,
     process::{Command, Stdio},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -350,6 +355,108 @@ impl Config {
     }
 }
 
+/// Work-stealing relay pool bounded to `limit` concurrent worker threads.
+/// Unlike fixed-size chunk barriers, fast relays immediately pull the next
+/// pending file even while another relay is transferring a large shard.
+fn run_relays<I: Sync>(
+    limit: usize,
+    items: &[I],
+    work: impl Fn(usize, &I, &dyn Fn(u64) -> Wire<()>) -> Wire<()> + Sync,
+    mut progress: impl FnMut(usize, usize, ProgressEvent) -> Wire<()>,
+) -> Wire<()> {
+    let threads = items.len().min(limit);
+    if threads == 0 {
+        return Ok(());
+    }
+    if threads == 1 {
+        for (i, item) in items.iter().enumerate() {
+            let result = (|| {
+                progress(1, i, ProgressEvent::Started)?;
+                let meter = std::cell::RefCell::new(&mut progress);
+                work(i, item, &|n| {
+                    (*meter.borrow_mut())(1, i, ProgressEvent::Advanced(n))
+                })?;
+                progress(1, i, ProgressEvent::Finished)
+            })();
+            if result.is_err() {
+                let _ = progress(1, i, ProgressEvent::Stopped);
+                return result;
+            }
+        }
+        return Ok(());
+    }
+    enum Event {
+        Progress(usize, usize, ProgressEvent),
+        Done(usize, usize, Wire<()>),
+    }
+    let next = AtomicUsize::new(0);
+    let mut active = vec![None; threads + 1];
+    let result: Wire<()> = thread::scope(|scope| {
+        let (send, recv) = mpsc::sync_channel(threads * 2);
+        for slot in 1..=threads {
+            let (send, next, work) = (send.clone(), &next, &work);
+            thread::Builder::new()
+                .name(format!("brewery-relay-{slot}"))
+                .spawn_scoped(scope, move || {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(i) else { break };
+                        if send
+                            .send(Event::Progress(slot, i, ProgressEvent::Started))
+                            .is_err()
+                        {
+                            break;
+                        }
+                        let outcome =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                work(i, item, &|n| {
+                                    send.send(Event::Progress(slot, i, ProgressEvent::Advanced(n)))
+                                        .map_err(|_| {
+                                            Error::Transport(anyhow::anyhow!("relay cancelled"))
+                                        })
+                                })
+                            }))
+                            .unwrap_or_else(|_| {
+                                Err(Error::Transport(anyhow::anyhow!("relay worker panicked")))
+                            });
+                        let failed = outcome.is_err();
+                        if send.send(Event::Done(slot, i, outcome)).is_err() || failed {
+                            break;
+                        }
+                    }
+                })
+                .map_err(|e| Error::Transport(e.into()))?;
+        }
+        drop(send);
+        let mut finished = 0usize;
+        for event in recv {
+            match event {
+                Event::Progress(slot, i, event) => {
+                    if event == ProgressEvent::Started {
+                        active[slot] = Some(i);
+                    }
+                    progress(slot, i, event)?;
+                }
+                Event::Done(slot, i, outcome) => {
+                    outcome?;
+                    progress(slot, i, ProgressEvent::Finished)?;
+                    active[slot] = None;
+                    finished += 1;
+                }
+            }
+        }
+        ensure_wire(finished == items.len(), "relay worker did not finish")
+    });
+    if result.is_err() {
+        for (slot, index) in active.into_iter().enumerate() {
+            if let Some(index) = index {
+                let _ = progress(slot, index, ProgressEvent::Stopped);
+            }
+        }
+    }
+    result
+}
+
 #[derive(Default)]
 struct InitialRelaySlots(BTreeSet<usize>);
 
@@ -549,69 +656,65 @@ fn stage(cfg: &Config, action: &str, dest: &str, id: &str, job: Job) -> Wire<Rep
                 )
                 .map(|_| ())
             };
-            let result = pending.chunks(RELAYS).try_for_each(|batch| -> Wire<()> {
-                brewery_hash_pool::map_cpu_observed(
-                    batch,
-                    |_, &(entry, start), checkpoint| {
-                        let mut offset = start;
-                        while offset < entry.bytes {
-                            checkpoint(0)?;
-                            let data: String = cfg.rpc(
-                                &src,
-                                Rpc::Read {
-                                    root: d.root.clone(),
-                                    entry: entry.clone(),
-                                    offset,
-                                    max: max_chunk,
-                                },
-                            )?;
-                            checkpoint(0)?;
-                            let next: u64 = cfg.rpc(
-                                dest,
-                                Rpc::Write {
-                                    id: id.into(),
-                                    digest: d.bundle.digest.clone(),
-                                    entry: entry.clone(),
-                                    offset,
-                                    data,
-                                },
-                            )?;
-                            if next <= offset || next > entry.bytes {
-                                return Err(Error::Transport(anyhow::anyhow!(
-                                    "target returned invalid resume offset"
-                                ))
-                                .into());
-                            }
-                            checkpoint(next - offset)?;
-                            offset = next;
+            let result = run_relays(
+                RELAYS,
+                &pending,
+                |_, &(entry, start), checkpoint| {
+                    let mut offset = start;
+                    while offset < entry.bytes {
+                        checkpoint(0)?;
+                        let data: String = cfg.rpc(
+                            &src,
+                            Rpc::Read {
+                                root: d.root.clone(),
+                                entry: entry.clone(),
+                                offset,
+                                max: max_chunk,
+                            },
+                        )?;
+                        checkpoint(0)?;
+                        let next: u64 = cfg.rpc(
+                            dest,
+                            Rpc::Write {
+                                id: id.into(),
+                                digest: d.bundle.digest.clone(),
+                                entry: entry.clone(),
+                                offset,
+                                data,
+                            },
+                        )?;
+                        if next <= offset || next > entry.bytes {
+                            return Err(Error::Transport(anyhow::anyhow!(
+                                "target returned invalid resume offset"
+                            )));
                         }
-                        Ok(())
-                    },
-                    |slot, file, event| {
-                        slots.update(
-                            slot,
-                            event,
-                            batch[file].0.path.rsplit('/').next().unwrap_or(""),
-                        );
-                        match event {
-                            ProgressEvent::Advanced(n) => copied += n,
-                            ProgressEvent::Finished => files_done += 1,
-                            _ => {}
-                        }
-                        let show_initial = initial_slots.should_publish(slot, event);
-                        if event != ProgressEvent::Stopped
-                            && (show_initial
-                                || last.is_none_or(|at| at.elapsed() >= Duration::from_millis(300)))
-                        {
-                            send(copied, files_done, &slots)?;
-                            last = Some(Instant::now());
-                        }
-                        Ok(())
-                    },
-                )
-                .map(|_| ())
-                .map_err(|e| e.downcast::<Error>().unwrap_or_else(Error::Remote))
-            });
+                        checkpoint(next - offset)?;
+                        offset = next;
+                    }
+                    Ok(())
+                },
+                |slot, file, event| {
+                    slots.update(
+                        slot,
+                        event,
+                        pending[file].0.path.rsplit('/').next().unwrap_or(""),
+                    );
+                    match event {
+                        ProgressEvent::Advanced(n) => copied += n,
+                        ProgressEvent::Finished => files_done += 1,
+                        _ => {}
+                    }
+                    let show_initial = initial_slots.should_publish(slot, event);
+                    if event != ProgressEvent::Stopped
+                        && (show_initial
+                            || last.is_none_or(|at| at.elapsed() >= Duration::from_millis(300)))
+                    {
+                        send(copied, files_done, &slots)?;
+                        last = Some(Instant::now());
+                    }
+                    Ok(())
+                },
+            );
             if !pending.is_empty() {
                 let cleared = send(copied, files_done, &PoolSlots::default());
                 result.and(cleared)?;
@@ -964,5 +1067,45 @@ mod tests {
         h.ssh = Some("workhorse".into());
         h.ssh_config = Some("relative".into());
         assert!(h.command().is_err());
+    }
+
+    #[test]
+    fn relay_pool_steals_work_past_a_slow_first_shard() {
+        use std::sync::{Arc, atomic::AtomicBool};
+        let release = Arc::new(AtomicBool::new(false));
+        let completed_others = Arc::new(AtomicUsize::new(0));
+        let items: Vec<usize> = (0..8).collect();
+        let mut finished = 0usize;
+        run_relays(
+            4,
+            &items,
+            |i, _, checkpoint| {
+                if i == 0 {
+                    // Block item 0 until all 7 remaining items finish on other relays.
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !release.load(Ordering::Acquire) {
+                        assert!(
+                            Instant::now() < deadline,
+                            "other relays stalled behind item 0"
+                        );
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                } else {
+                    checkpoint(1)?;
+                    if completed_others.fetch_add(1, Ordering::AcqRel) + 1 == 7 {
+                        release.store(true, Ordering::Release);
+                    }
+                }
+                Ok(())
+            },
+            |_, _, event| {
+                if event == ProgressEvent::Finished {
+                    finished += 1;
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(finished, 8);
     }
 }

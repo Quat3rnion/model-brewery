@@ -12,15 +12,20 @@ use serde_json::{Value, json};
 use std::{
     convert::Infallible,
     fs::{File, OpenOptions},
+    ops::{Deref, DerefMut},
     os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 pub(crate) mod agent;
 mod answers;
 mod crosscoder;
 mod findings;
+mod flow;
 pub(crate) mod history;
 mod interventions;
 mod registered_evaluation;
@@ -71,10 +76,20 @@ impl Drop for DataLock {
     }
 }
 
+const READ_POOL_SIZE: usize = 4;
+
+#[derive(Default)]
+struct StoreSignals {
+    feed: tokio::sync::Notify,
+    dispatch: tokio::sync::Notify,
+    hosts_generation: AtomicU64,
+}
+
 pub struct Store {
     conn: Connection,
     _lock: Arc<DataLock>,
     scratch: PathBuf,
+    signals: Arc<StoreSignals>,
 }
 
 /// The controller has three error classes. Store-fatal: the database or the
@@ -90,23 +105,124 @@ pub(crate) fn store_fatal(error: &(dyn std::error::Error + 'static)) -> bool {
         )
 }
 
+struct ReaderPool {
+    idle: Mutex<Vec<Store>>,
+    available: Condvar,
+}
+
+impl ReaderPool {
+    fn new(readers: Vec<Store>) -> Self {
+        Self {
+            idle: Mutex::new(readers),
+            available: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) -> ReadGuard<'_> {
+        let mut idle = self.idle.lock().unwrap_or_else(|poisoned| {
+            self.idle.clear_poison();
+            poisoned.into_inner()
+        });
+        loop {
+            if let Some(store) = idle.pop() {
+                return ReadGuard {
+                    pool: self,
+                    store: Some(store),
+                };
+            }
+            idle = self.available.wait(idle).unwrap_or_else(|poisoned| {
+                self.idle.clear_poison();
+                poisoned.into_inner()
+            });
+        }
+    }
+}
+
+pub struct ReadGuard<'a> {
+    pool: &'a ReaderPool,
+    store: Option<Store>,
+}
+
+impl Deref for ReadGuard<'_> {
+    type Target = Store;
+    fn deref(&self) -> &Self::Target {
+        self.store.as_ref().expect("reader returned to pool")
+    }
+}
+
+impl Drop for ReadGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(store) = self.store.take() {
+            let mut idle = self.pool.idle.lock().unwrap_or_else(|poisoned| {
+                self.pool.idle.clear_poison();
+                poisoned.into_inner()
+            });
+            idle.push(store);
+            self.pool.available.notify_one();
+        }
+    }
+}
+
+/// A submission transaction that wakes SSE subscribers and the dispatcher once
+/// committed. Dropping it without `commit()` rolls back and signals nothing.
+pub struct SubmissionTx<'a> {
+    tx: Transaction<'a>,
+    signals: &'a StoreSignals,
+}
+
+impl<'a> SubmissionTx<'a> {
+    pub fn commit(self) -> rusqlite::Result<()> {
+        self.tx.commit()?;
+        self.signals.feed.notify_waiters();
+        self.signals.dispatch.notify_waiters();
+        Ok(())
+    }
+}
+
+impl<'a> Deref for SubmissionTx<'a> {
+    type Target = Transaction<'a>;
+    fn deref(&self) -> &Self::Target {
+        &self.tx
+    }
+}
+
+impl DerefMut for SubmissionTx<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.tx
+    }
+}
+
 /// The controller's one store. A handler that panics while it holds the lock
 /// must not stop dispatch: SQLite rolls the open transaction back while the
 /// panic unwinds, so the next caller can use the connection.
 pub struct StoreLock {
     write: Mutex<Store>,
-    // A second, read-only connection. With WAL it reads while a write is in
-    // progress, so state and feed reads do not wait for the writer lock.
-    read: Mutex<Store>,
+    // A small pool of read-only connections. With WAL they read concurrently
+    // while writes are in progress, so state and feed reads do not wait for
+    // the writer lock or serialize behind a single reader mutex.
+    readers: ReaderPool,
+    signals: Arc<StoreSignals>,
+    scratch_root: PathBuf,
 }
 
 impl StoreLock {
     pub fn new(store: Store) -> Result<Self> {
-        let read = store.reader()?;
+        let mut readers = Vec::with_capacity(READ_POOL_SIZE);
+        for _ in 0..READ_POOL_SIZE {
+            readers.push(store.reader()?);
+        }
+        let signals = Arc::clone(&store.signals);
+        let scratch_root = store.scratch.clone();
         Ok(Self {
             write: Mutex::new(store),
-            read: Mutex::new(read),
+            readers: ReaderPool::new(readers),
+            signals,
+            scratch_root,
         })
+    }
+
+    pub(crate) fn scratch_root(&self) -> &Path {
+        &self.scratch_root
     }
 
     /// The one writer. A check and the write that depends on it must use one
@@ -116,8 +232,30 @@ impl StoreLock {
     }
 
     /// For reads that do not decide a write.
-    pub fn read(&self) -> MutexGuard<'_, Store> {
-        recover(&self.read)
+    pub fn read(&self) -> ReadGuard<'_> {
+        self.readers.acquire()
+    }
+
+    pub(crate) fn feed_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.signals.feed.notified()
+    }
+
+    pub(crate) fn dispatch_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.signals.dispatch.notified()
+    }
+
+    pub(crate) fn notify_dispatch(&self) {
+        self.signals.dispatch.notify_waiters();
+    }
+
+    pub(crate) fn hosts_generation(&self) -> u64 {
+        self.signals.hosts_generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn bump_hosts_generation(&self) {
+        self.signals
+            .hosts_generation
+            .fetch_add(1, Ordering::Release);
     }
 }
 
@@ -153,6 +291,7 @@ impl Store {
         fs2::FileExt::try_lock_exclusive(&lock)
             .map_err(|e| format!("cannot lock the controller data directory: {e}"))?;
         let mut conn = Connection::open(directory.join("controller.db"))?;
+        conn.execute_batch("PRAGMA busy_timeout=5000;")?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version > SCHEMA_VERSION {
             return Err(format!(
@@ -163,7 +302,7 @@ impl Store {
         }
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
-             PRAGMA synchronous=FULL;
+             PRAGMA synchronous=NORMAL;
              PRAGMA foreign_keys=ON;
              CREATE TABLE IF NOT EXISTS models(id TEXT PRIMARY KEY, body TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS prompts(id TEXT PRIMARY KEY, body TEXT NOT NULL);
@@ -172,6 +311,9 @@ impl Store {
                body TEXT NOT NULL, envelope TEXT NOT NULL, result TEXT
              );
              CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(state, seq);
+             CREATE INDEX IF NOT EXISTS jobs_library_model
+                ON jobs(iif(json_valid(result), json_extract(result, '$.library_model_id'), NULL))
+                WHERE state = 'succeeded' AND result IS NOT NULL;
              DROP INDEX IF EXISTS one_active_job;
              DROP INDEX IF EXISTS one_job_per_active_host;
              DROP INDEX IF EXISTS one_job_per_active_host_slot;
@@ -192,6 +334,11 @@ impl Store {
         crosscoder::install(&conn)?;
         crate::dedupe::install(&conn)?;
         agent::install(&conn)?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS agent_sessions_running
+                 ON agent_sessions(id)
+                 WHERE iif(json_valid(body), json_extract(body, '$.status'), NULL) = 'running';",
+        )?;
         findings::install(&conn)?;
         registered_evaluation::install(&conn)?;
         conn.execute_batch(
@@ -224,7 +371,17 @@ impl Store {
         answers::install(&conn)?;
         rotation_search::install(&conn)?;
         history::install(&conn)?;
+        flow::install(&conn)?;
         crate::feed::install(&conn)?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS hf_token_vault(
+                 id INTEGER PRIMARY KEY CHECK(id=1),
+                 nonce BLOB NOT NULL,
+                 ciphertext BLOB NOT NULL,
+                 hint TEXT NOT NULL,
+                 updated_at_ms INTEGER NOT NULL
+             );",
+        )?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         fail_unreadable_jobs(&conn)?;
         backfill_model_metadata(&mut conn)?;
@@ -232,18 +389,39 @@ impl Store {
             conn,
             _lock: Arc::new(DataLock(lock)),
             scratch: directory.canonicalize()?.join("scratch"),
+            signals: Arc::new(StoreSignals::default()),
         })
     }
 
     fn reader(&self) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            self.scratch.with_file_name("controller.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.execute_batch("PRAGMA busy_timeout=5000;")?;
         Ok(Self {
-            conn: Connection::open_with_flags(
-                self.scratch.with_file_name("controller.db"),
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )?,
+            conn,
             _lock: Arc::clone(&self._lock),
             scratch: self.scratch.clone(),
+            signals: Arc::clone(&self.signals),
         })
+    }
+
+    pub(crate) fn notify_feed(&self) {
+        self.signals.feed.notify_waiters();
+    }
+
+    pub(crate) fn notify_job_change(&self) {
+        self.signals.feed.notify_waiters();
+        self.signals.dispatch.notify_waiters();
+    }
+
+    pub(crate) fn notify_hosts_change(&self) {
+        self.signals
+            .hosts_generation
+            .fetch_add(1, Ordering::Release);
+        self.signals.feed.notify_waiters();
+        self.signals.dispatch.notify_waiters();
     }
 
     /// One view of the database for several reads, until the value is dropped.
@@ -253,6 +431,75 @@ impl Store {
 
     pub fn scratch_root(&self) -> &Path {
         &self.scratch
+    }
+
+    pub fn hf_token_vault_status(&self) -> Result<crate::hf_token_vault::HfTokenStatus> {
+        let row: Option<(String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT hint, updated_at_ms FROM hf_token_vault WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match row {
+            Some((hint, updated_at_ms)) => Ok(crate::hf_token_vault::HfTokenStatus {
+                configured: true,
+                updated_at_ms: Some(u64::try_from(updated_at_ms)?),
+                hint: Some(hint),
+            }),
+            None => Ok(crate::hf_token_vault::HfTokenStatus::unconfigured()),
+        }
+    }
+
+    pub fn hf_token_vault_record(&self) -> Result<Option<crate::hf_token_vault::EncryptedToken>> {
+        let row: Option<(Vec<u8>, Vec<u8>, String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT nonce, ciphertext, hint, updated_at_ms FROM hf_token_vault WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        match row {
+            Some((nonce_vec, ciphertext, hint, updated_at_ms)) => {
+                let nonce: [u8; crate::hf_token_vault::NONCE_LEN] = nonce_vec
+                    .try_into()
+                    .map_err(|_| "invalid HF token vault nonce length")?;
+                Ok(Some(crate::hf_token_vault::EncryptedToken {
+                    nonce,
+                    ciphertext,
+                    hint,
+                    updated_at_ms: u64::try_from(updated_at_ms)?,
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn put_hf_token_vault(&self, token: &crate::hf_token_vault::EncryptedToken) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO hf_token_vault(id, nonce, ciphertext, hint, updated_at_ms)
+             VALUES (1, ?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET
+               nonce = excluded.nonce,
+               ciphertext = excluded.ciphertext,
+               hint = excluded.hint,
+               updated_at_ms = excluded.updated_at_ms",
+            params![
+                token.nonce.as_slice(),
+                token.ciphertext.as_slice(),
+                token.hint,
+                i64::try_from(token.updated_at_ms)?,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_hf_token_vault(&self) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM hf_token_vault WHERE id = 1", [])?;
+        Ok(())
     }
 
     pub fn is_scratch_path(&self, path: &Path) -> bool {
@@ -352,6 +599,7 @@ impl Store {
         )?;
         idempotency::record(&tx, submission, &row.id)?;
         tx.commit()?;
+        self.notify_feed();
         Ok(())
     }
 
@@ -378,6 +626,7 @@ impl Store {
         }
         idempotency::record(&tx, submission, &row.id)?;
         tx.commit()?;
+        self.notify_feed();
         Ok(())
     }
 
@@ -388,6 +637,7 @@ impl Store {
             "INSERT INTO state_feed(kind, entity_id) VALUES ('hosts.changed', ?)",
             [host],
         )?;
+        self.notify_hosts_change();
         Ok(())
     }
 
@@ -431,6 +681,7 @@ impl Store {
         )?;
         idempotency::record(&tx, submission, &model.id)?;
         tx.commit()?;
+        self.notify_feed();
         Ok(())
     }
     pub fn model(&self, id: &str) -> Result<Option<Model>> {
@@ -440,11 +691,11 @@ impl Store {
         Ok(self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM jobs
              WHERE state='succeeded' AND result IS NOT NULL
+               AND iif(json_valid(result), json_extract(result,'$.library_model_id'), NULL)=?2
                AND json_extract(body,'$.host')=?1
                AND json_extract(body,'$.kind') IN ('hf_download','weight_apply')
                AND json_extract(body,'$.cancel_requested')=0
                AND json_extract(result,'$.verified')=1
-               AND json_extract(result,'$.library_model_id')=?2
                AND json_extract(result,'$.artifact.path')=?3
                AND json_extract(result,'$.artifact.kind')=?4)",
             params![crate::backend_hf::ID, model.id, model.path, model.kind],
@@ -496,7 +747,11 @@ impl Store {
         read_list(&self.conn, "SELECT body FROM models ORDER BY rowid", [])
     }
     pub fn delete_model(&self, id: &str) -> Result<bool> {
-        Ok(self.conn.execute("DELETE FROM models WHERE id = ?", [id])? == 1)
+        let deleted = self.conn.execute("DELETE FROM models WHERE id = ?", [id])? == 1;
+        if deleted {
+            self.notify_feed();
+        }
+        Ok(deleted)
     }
     pub fn add_prompt(
         &mut self,
@@ -510,6 +765,7 @@ impl Store {
         )?;
         idempotency::record(&tx, submission, &prompt.id)?;
         tx.commit()?;
+        self.notify_feed();
         Ok(())
     }
     pub fn prompt(&self, id: &str) -> Result<Option<Prompt>> {
@@ -519,10 +775,14 @@ impl Store {
         read_list(&self.conn, "SELECT body FROM prompts ORDER BY rowid", [])
     }
     pub fn update_prompt(&self, prompt: &Prompt) -> Result<bool> {
-        Ok(self.conn.execute(
+        let updated = self.conn.execute(
             "UPDATE prompts SET body=? WHERE id=?",
             params![encode(prompt)?, prompt.id],
-        )? == 1)
+        )? == 1;
+        if updated {
+            self.notify_feed();
+        }
+        Ok(updated)
     }
     pub fn delete_prompt(&mut self, id: &str) -> Result<PromptDeletion> {
         let tx = self.conn.transaction()?;
@@ -541,16 +801,20 @@ impl Store {
         }
         let deleted = tx.execute("DELETE FROM prompts WHERE id=?", [id])?;
         tx.commit()?;
-        Ok(if deleted == 1 {
-            PromptDeletion::Deleted
+        if deleted == 1 {
+            self.notify_feed();
+            Ok(PromptDeletion::Deleted)
         } else {
-            PromptDeletion::Missing
-        })
+            Ok(PromptDeletion::Missing)
+        }
     }
     // The web handler holds the Store lock and owns this transaction across
     // duplicate lookup, admission, and enqueue. Admission only reads the Store.
-    pub fn submission_transaction(&self) -> rusqlite::Result<Transaction<'_>> {
-        Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+    pub fn submission_transaction(&self) -> rusqlite::Result<SubmissionTx<'_>> {
+        Ok(SubmissionTx {
+            tx: Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?,
+            signals: &self.signals,
+        })
     }
 
     pub fn enqueue(
@@ -586,8 +850,9 @@ impl Store {
         self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM jobs WHERE state IN ('queued','running'))
                  OR EXISTS(SELECT 1 FROM conversions WHERE state IN ('queued','running'))
-                 OR EXISTS(SELECT 1 FROM agent_sessions WHERE json_extract(body,'$.status')='running')
-                 OR EXISTS(SELECT 1 FROM findings WHERE json_extract(body,'$.state')='running')",
+                 OR EXISTS(SELECT 1 FROM flows WHERE status = 'running')
+                 OR EXISTS(SELECT 1 FROM agent_sessions WHERE iif(json_valid(body), json_extract(body,'$.status'), NULL)='running')
+                 OR EXISTS(SELECT 1 FROM findings WHERE iif(json_valid(body), json_extract(body,'$.state'), NULL)='running')",
             [],
             |row| row.get(0),
         )
@@ -651,12 +916,14 @@ impl Store {
         }
         save_conversion(&tx, &row)?;
         tx.commit()?;
+        self.notify_job_change();
         Ok(Some(row))
     }
     pub fn advance_conversions(&mut self) -> Result<()> {
         let pending: Vec<Conversion> = read_list(&self.conn,
             "SELECT c.body FROM conversions c JOIN jobs j ON j.id=c.current_job
              WHERE c.state='running' AND j.state IN ('succeeded','failed','cancelled') ORDER BY c.rowid", [])?;
+        let advanced = !pending.is_empty();
         for row in pending {
             let id = row.id.clone();
             if let Err(error) = self.advance_conversion(row) {
@@ -671,6 +938,9 @@ impl Store {
                 save_conversion(&tx, &row)?;
                 tx.commit()?;
             }
+        }
+        if advanced {
+            self.notify_job_change();
         }
         Ok(())
     }
@@ -735,6 +1005,7 @@ impl Store {
         insert_job(&tx, &next, &envelope)?;
         save_conversion(&tx, &row)?;
         tx.commit()?;
+        self.notify_job_change();
         Ok(Ok(true))
     }
     fn advance_conversion(&mut self, mut row: Conversion) -> Result<()> {
@@ -1392,13 +1663,16 @@ impl Store {
     pub(crate) fn direction_summaries(&self) -> Result<Vec<Value>> {
         read_list(
             &self.conn,
-            "SELECT json_object('id', id, 'version', json_extract(result,'$.schema_version'),
-                 'origin', coalesce(json_extract(result,'$.origin'),'fitted'),
-                 'model_id', json_extract(result,'$.model_id'),
-                 'model_sha256', json_extract(result,'$.model_sha256'),
-                 'created_at_ms', json_extract(body,'$.created_at'))
-             FROM jobs WHERE state='succeeded' AND result IS NOT NULL AND
-                 json_extract(body,'$.kind') IN (?1, ?2) ORDER BY seq DESC LIMIT 200",
+            &format!(
+                "SELECT json_object('id', id, 'version', json_extract(result,'$.schema_version'),
+                     'origin', coalesce(json_extract(result,'$.origin'),'fitted'),
+                     'model_id', json_extract(result,'$.model_id'),
+                     'model_sha256', json_extract(result,'$.model_sha256'),
+                     'created_at_ms', json_extract(body,'$.created_at'))
+                 FROM jobs WHERE +state='succeeded' AND result IS NOT NULL AND
+                     {} IN (?1, ?2) ORDER BY seq DESC LIMIT 200",
+                history::JOB_KIND
+            ),
             params![
                 brewery_worker::behavior_direction::JOB,
                 crate::directions::import::JOB
@@ -1539,10 +1813,14 @@ impl Store {
     /// running jobs cost one fsync.
     pub fn sample_all(&self, samples: crate::dispatch::Batch) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
+        let mut changed = false;
         for (id, (progress, detail)) in samples {
-            self.sample_progress(&id, progress.as_deref(), detail)?;
+            changed |= self.sample_progress_inner(&id, progress.as_deref(), detail)?;
         }
         tx.commit()?;
+        if changed {
+            self.notify_feed();
+        }
         Ok(())
     }
 
@@ -1552,11 +1830,23 @@ impl Store {
         progress: Option<&str>,
         detail: Option<crate::domain::ProgressDetail>,
     ) -> Result<()> {
+        if self.sample_progress_inner(id, progress, detail)? {
+            self.notify_feed();
+        }
+        Ok(())
+    }
+
+    fn sample_progress_inner(
+        &self,
+        id: &str,
+        progress: Option<&str>,
+        detail: Option<crate::domain::ProgressDetail>,
+    ) -> Result<bool> {
         let Some(mut job) = self.job(id)? else {
-            return Ok(());
+            return Ok(false);
         };
         if job.state != State::Running || job.cancel_requested {
-            return Ok(());
+            return Ok(false);
         }
         let detail_changed = match (&job.progress_detail, &detail) {
             (Some(old), Some(new)) => !old.same_measurement(new),
@@ -1566,7 +1856,7 @@ impl Store {
         if !detail_changed
             && progress.is_none_or(|text| text == job.progress && job.error.is_none())
         {
-            return Ok(());
+            return Ok(false);
         }
         if let Some(text) = progress {
             job.progress = text.into();
@@ -1578,11 +1868,11 @@ impl Store {
         job.updated_at = now();
         // Keep only the latest sample; append-only history is for lifecycle
         // events, not every byte counter update during a long transfer.
-        self.conn.execute(
+        let updated = self.conn.execute(
             "UPDATE jobs SET body=? WHERE id=? AND state='running'",
             params![encode(&job)?, id],
         )?;
-        Ok(())
+        Ok(updated > 0)
     }
     pub fn update(&mut self, job: &mut Job, result: Option<Value>) -> Result<()> {
         self.update_prepared(job, result, None)
@@ -1676,6 +1966,13 @@ impl Store {
             } else if job.kind == brewery_worker::weight_source::scratch::indexed::JOB {
                 crate::scratch::indexed::finish(self, job, result.as_ref().unwrap_or(&Value::Null))
                     .map(Some)
+            } else if job.kind == brewery_worker::contrastive_lora::JOB {
+                crate::scratch::contrastive_lora::finish(
+                    self,
+                    job,
+                    result.as_ref().unwrap_or(&Value::Null),
+                )
+                .map(Some)
             } else if job.kind == brewery_worker::locate_edit::JOB {
                 crate::scratch::locate::finish(
                     self,
@@ -2036,6 +2333,7 @@ impl Store {
         }
         update_job(&tx, job, result)?;
         tx.commit()?;
+        self.notify_job_change();
         if let Some(guard) = scratch_guard {
             guard.keep();
         }
@@ -2247,6 +2545,99 @@ mod runtime_evidence_tests {
             evidence["reference_receipt"],
             json!({"status":"approved","sha256":sha256})
         );
+    }
+
+    #[test]
+    fn sqlite_pragmas_and_reader_pool_allow_concurrent_reads() {
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let store = StoreLock::new(Store::open(dir.path()).unwrap()).unwrap();
+        {
+            let writer = store.lock().unwrap();
+            let journal: String = writer
+                .conn
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+            let sync: i64 = writer
+                .conn
+                .query_row("PRAGMA synchronous", [], |r| r.get(0))
+                .unwrap();
+            let timeout: i64 = writer
+                .conn
+                .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(journal.to_ascii_lowercase(), "wal");
+            assert_eq!(sync, 1); // NORMAL
+            assert_eq!(timeout, 5000);
+        }
+        // Acquire all 4 reader connections concurrently.
+        let mut guards: Vec<_> = (0..READ_POOL_SIZE).map(|_| store.read()).collect();
+        for guard in &guards {
+            let timeout: i64 = guard
+                .conn
+                .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(timeout, 5000);
+            assert!(guard.models().unwrap().is_empty());
+        }
+        // A 5th reader blocks until one guard is released, then proceeds.
+        std::thread::scope(|scope| {
+            let fifth = scope.spawn(|| store.read().feed_cursor().unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert!(!fifth.is_finished());
+            guards.pop();
+            assert_eq!(fifth.join().unwrap(), 0);
+        });
+    }
+
+    #[tokio::test]
+    async fn submission_tx_notifies_on_commit_only() {
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let store = StoreLock::new(Store::open(dir.path()).unwrap()).unwrap();
+        // Dropped (rolled back) SubmissionTx does not wake listeners.
+        let feed_wait = store.feed_notified();
+        tokio::pin!(feed_wait);
+        feed_wait.as_mut().enable();
+        {
+            let guard = store.lock().unwrap();
+            let tx = guard.submission_transaction().unwrap();
+            tx.execute(
+                "INSERT INTO prompts(id, body) VALUES ('rolled-back', '{}')",
+                [],
+            )
+            .unwrap();
+            // drop without commit
+        }
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), &mut feed_wait)
+                .await
+                .is_err()
+        );
+        // Committed SubmissionTx wakes both feed and dispatch immediately.
+        let dispatch_wait = store.dispatch_notified();
+        tokio::pin!(dispatch_wait);
+        dispatch_wait.as_mut().enable();
+        {
+            let guard = store.lock().unwrap();
+            let tx = guard.submission_transaction().unwrap();
+            tx.execute(
+                "INSERT INTO prompts(id, body) VALUES ('committed', '{}')",
+                [],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        tokio::time::timeout(std::time::Duration::from_millis(100), feed_wait)
+            .await
+            .expect("feed notified");
+        tokio::time::timeout(std::time::Duration::from_millis(100), dispatch_wait)
+            .await
+            .expect("dispatch notified");
     }
 }
 

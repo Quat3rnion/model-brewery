@@ -27,33 +27,50 @@ LOOPBACK = "127.0.0.1"
 IDLE_SECONDS = 900  # Longer than the slowest silent admin request.
 
 
-def identify(proc, exes, data):
-    """Return the configured port (zero means ephemeral), or None."""
+def identify_with_reason(proc, exes, data):
+    """Return (configured_port, None) on match, or (None, reason) on rejection.
+
+    A process whose executable is not in `exes` returns (None, None) because
+    it is not a candidate controller.
+    """
     try:
         if proc.stat().st_uid != UID:
-            return None
+            return None, None
         link = proc / "exe"
         exe = Path(os.readlink(link))
-        if exe not in exes or exe.resolve(strict=True) != exe:
-            return None
+        if exe not in exes:
+            return None, None
+        if exe.resolve(strict=True) != exe:
+            return None, "exe_not_canonical"
         installed = exe.stat()
         if (installed.st_uid != UID or not stat.S_ISREG(installed.st_mode)
-                or installed.st_mode & 0o022 or not link.samefile(exe)
-                or not (proc / "ns/net").samefile(PROC / "self/ns/net")):
-            return None
+                or installed.st_mode & 0o022):
+            return None, "exe_permissions_invalid"
+        if not link.samefile(exe):
+            return None, "exe_inode_mismatch"
+        if not (proc / "ns/net").samefile(PROC / "self/ns/net"):
+            return None, "net_namespace_mismatch"
         fields = (proc / "environ").read_bytes().split(b"\0")
-        if [f for f in fields if f.startswith(b"BREWERY_DATA=")] != [
-            b"BREWERY_DATA=" + os.fsencode(data)
-        ]:
-            return None
+        data_fields = [f for f in fields if f.startswith(b"BREWERY_DATA=")]
+        if not data_fields:
+            return None, "brewery_data_missing"
+        if data_fields != [b"BREWERY_DATA=" + os.fsencode(data)]:
+            return None, "brewery_data_mismatch"
         listen = [f for f in fields if f.startswith(b"BREWERY_LISTEN=")]
+        if not listen:
+            return None, "brewery_listen_missing"
         if len(listen) == 1:
             match = re.fullmatch(rb"BREWERY_LISTEN=127\.0\.0\.1:([0-9]{1,5})", listen[0])
             if match and int(match[1]) <= 65535:
-                return int(match[1])
+                return int(match[1]), None
+        return None, "brewery_listen_invalid"
     except (OSError, RuntimeError):
-        pass
-    return None
+        return None, None
+
+
+def identify(proc, exes, data):
+    """Return the configured port (zero means ephemeral), or None."""
+    return identify_with_reason(proc, exes, data)[0]
 
 
 def socket_inodes(proc):
@@ -82,18 +99,35 @@ def proc_address(addr):
     return f"{int.from_bytes(socket.inet_aton(ip), sys.byteorder):08X}:{port:04X}"
 
 
-def discover(exes, data):
+def _log_candidate_rejected(pid, reason):
+    # Only bounded categories and numbers; never log environment values or paths.
+    print(json.dumps({"event": "brewery_candidate_rejected", "pid": pid, "reason": reason}),
+          file=sys.stderr, flush=True)
+
+
+def discover(exes, data, seen_rejected=None):
     targets = []
+    current_rejected = set()
     for proc in PROC.iterdir():
         if not proc.name.isdecimal():
             continue
-        configured = identify(proc, exes, data)
+        configured, reason = identify_with_reason(proc, exes, data)
         if configured is not None:
             try:
                 owned = set(socket_inodes(proc))
             except OSError:
                 continue
             targets.append((proc, configured, owned))
+        elif reason is not None:
+            current_rejected.add((int(proc.name), reason))
+    if seen_rejected is None:
+        for pid, reason in sorted(current_rejected):
+            _log_candidate_rejected(pid, reason)
+    else:
+        for pid, reason in sorted(current_rejected - seen_rejected):
+            _log_candidate_rejected(pid, reason)
+        seen_rejected.clear()
+        seen_rejected.update(current_rejected)
     if len(targets) != 1:
         return None
     proc, configured, owned = targets[0]
@@ -105,11 +139,8 @@ def discover(exes, data):
     return None
 
 
-def peer_check(sock, proc, exes, data):
+def _peer_check(local, remote, client_inode, proc, exes, data):
     """Check the accepted fd, not merely the process that owned the listener."""
-    local = proc_address(sock.getsockname())
-    remote = proc_address(sock.getpeername())
-    client_inode = str(os.fstat(sock.fileno()).st_ino)
     rows = {(src, dst, inode) for src, dst, state, inode in tcp4()
             if state == "01" and (src, dst) in ((local, remote), (remote, local))}
     if (local, remote, client_inode) not in rows:
@@ -122,12 +153,20 @@ def peer_check(sock, proc, exes, data):
     return "verified" if identify(proc, exes, data) is not None else "identity_changed"
 
 
+def peer_check(sock, proc, exes, data):
+    """Check the accepted fd, not merely the process that owned the listener."""
+    local = proc_address(sock.getsockname())
+    remote = proc_address(sock.getpeername())
+    client_inode = str(os.fstat(sock.fileno()).st_ino)
+    return _peer_check(local, remote, client_inode, proc, exes, data)
+
+
 async def dial(target, exes, data, trace):
     proc, port = target
     trace["phase"] = "pin_process"
     pinned = os.pidfd_open(int(proc.name))
     try:
-        configured = identify(proc, exes, data)
+        configured = await asyncio.to_thread(identify, proc, exes, data)
         if configured not in (0, port):
             raise ConnectionError("Brewery process changed")
         with socket.socket() as sock:
@@ -140,10 +179,14 @@ async def dial(target, exes, data, trace):
                 trace["connect_ms"] = round((time.monotonic() - dial_start) * 1000)
                 trace["phase"] = "verify_peer"
                 trace["peer_checks"] = 0
+                local = proc_address(sock.getsockname())
+                remote = proc_address(sock.getpeername())
+                client_inode = str(os.fstat(sock.fileno()).st_ino)
                 # Linux exposes the peer inode only after the server accepts.
                 while not select.select([pinned], [], [], 0)[0]:
                     trace["peer_checks"] += 1
-                    trace["peer_check"] = peer_check(sock, proc, exes, data)
+                    trace["peer_check"] = await asyncio.to_thread(
+                        _peer_check, local, remote, client_inode, proc, exes, data)
                     if trace["peer_check"] == "verified":
                         if not select.select([pinned], [], [], 0)[0]:
                             trace["phase"] = "open_stream"
@@ -240,11 +283,12 @@ async def serve(path, exes, data, idle=IDLE_SECONDS):
     try:
         async with await asyncio.start_unix_server(bridge, path, backlog=64):
             port = 0
+            seen_rejected = set()
             while not stopping.is_set():
-                target = discover(exes, data)
+                target = await asyncio.to_thread(discover, exes, data, seen_rejected)
                 current = target[1] if target else 0
                 if current != port:
-                    publish_port(port_file, current)
+                    await asyncio.to_thread(publish_port, port_file, current)
                     port = current
                 try:
                     await asyncio.wait_for(stopping.wait(), timeout=0.5)

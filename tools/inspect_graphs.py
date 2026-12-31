@@ -14,6 +14,19 @@ from pathlib import Path
 import stat
 import struct
 
+try:
+    import numpy as np
+except ImportError:
+    np = None
+
+try:
+    from google_crc32c import value as _native_crc32c
+except ImportError:
+    try:
+        from crc32c import crc32c as _native_crc32c
+    except ImportError:
+        _native_crc32c = None
+
 
 def need(condition, message):
     if not condition:
@@ -108,12 +121,10 @@ def decode_varint(data, pos=0):
     raise ValueError("varint overflow")
 
 
-_CRC_TABLE = []
-for _i in range(256):
-    _c = _i
-    for _ in range(8):
-        _c = (_c >> 1) ^ (0x82F63B78 if _c & 1 else 0)
-    _CRC_TABLE.append(_c)
+_CRC_TABLE = tuple(
+    (lambda c: [c := (c >> 1) ^ (0x82F63B78 if c & 1 else 0) for _ in range(8)][-1])(i)
+    for i in range(256)
+)
 
 
 def crc32c(data, crc=0xFFFFFFFF):
@@ -124,8 +135,11 @@ def crc32c(data, crc=0xFFFFFFFF):
     with 0xFFFFFFFF. Verified against tensorflow's own old_string_tensors
     fixture checksums.
     """
+    if _native_crc32c is not None:
+        return (~_native_crc32c(data, crc ^ 0xFFFFFFFF)) & 0xFFFFFFFF
+    table = _CRC_TABLE
     for byte in data:
-        crc = (crc >> 8) ^ _CRC_TABLE[(crc ^ byte) & 0xFF]
+        crc = (crc >> 8) ^ table[(crc ^ byte) & 0xFF]
     return crc
 
 
@@ -191,6 +205,8 @@ def element_bytes(name, count):
 def decode_fixed(name, raw, count):
     """Decode a flat little-endian slice; complex types become {re, im} dicts."""
     if name == "BFLOAT16":
+        if np is not None:
+            return (np.frombuffer(raw, dtype="<u2").astype("<u4") << 16).view("<f4").tolist()
         words = struct.unpack(f"<{count}H", raw)
         return [struct.unpack("<f", struct.pack("<I", word << 16))[0] for word in words]
     if name in ("COMPLEX64", "COMPLEX128"):
@@ -278,42 +294,110 @@ def decimal(text, what):
 
 def parse_onnx_tensor(view):
     """Return metadata for one TensorProto; data payloads stay unread."""
-    # Repeated scalars arrive packed (one range) or one field per element, so
-    # both forms are kept: ranges/loose for fixed width, repeated for varints.
+    # Repeated scalars arrive packed (one range) or one field per element.
+    # Skip non-packed payload bytes directly during inventory so large unpacked
+    # tensors never buffer megabytes of float/double/int data in RAM.
     info = {"dims": [], "dtype": None, "name": None, "ranges": {},
-            "external": None, "location": None, "repeated": {}, "loose": {},
-            "string_ranges": []}
-    for number, wire, payload in fields(view):
-        if number == 1 and wire == 0:
-            info["dims"].append(payload)
-        elif number == 1 and wire == 2:
-            info["dims"].extend(decode_varints(view.subview(*payload).read(payload[1])))
-            need(len(info["dims"]) <= 1024, "ONNX rank exceeds limit")
-        elif number == 2 and wire == 0:
-            info["dtype"] = payload
-        elif number == 8 and wire == 2:
-            info["name"] = view.subview(payload[0], payload[1]) \
-                .read(payload[1]).decode("utf-8", "replace")
-        elif number == 13 and wire == 2:
-            key, value = parse_external_entry(view.subview(payload[0], payload[1]))
-            need(info["external"] is None or key not in info["external"],
-                 "duplicate external data key")
-            info["external"] = info["external"] or {}
-            info["external"][key] = value
-        elif number == 14 and wire == 0:
-            info["location"] = payload
-        elif number in (4, 9, 10) and wire == 2:
-            # raw_data is singular; a split packed field is refused.
-            need(number == 9 or number not in info["ranges"], "repeated packed data field")
-            info["ranges"][number] = (view.base + payload[0], payload[1])
-        elif (number, wire) in ((4, 5), (10, 1)):
-            info["loose"].setdefault(number, bytearray()).extend(payload)
-        elif number == 6 and wire == 2:
-            info["string_ranges"].append((view.base + payload[0], payload[1]))
-        elif number in (5, 7, 11) and wire in (0, 2):
-            info["repeated"].setdefault(number, []).append(
-                payload if wire == 0 else (view.base + payload[0], payload[1]))
+            "external": None, "location": None, "repeated": {}, "loose_bytes": {},
+            "string_ranges": [], "proto_range": (view.base, view.length)}
+    while view.pos < view.length:
+        tag = view.varint()
+        number, wire = tag >> 3, tag & 7
+        need(number > 0 and wire in (0, 1, 2, 5), "bad protobuf tag")
+        if wire == 0:
+            payload = view.varint()
+            if number == 1:
+                info["dims"].append(payload)
+            elif number == 2:
+                info["dtype"] = payload
+            elif number == 14:
+                info["location"] = payload
+            elif number in (5, 7, 11):
+                info["repeated"][number] = True
+        elif wire == 2:
+            count = view.varint()
+            start = view.pos
+            view.skip(count)
+            if number == 1:
+                info["dims"].extend(decode_varints(view.subview(start, count).read(count)))
+                need(len(info["dims"]) <= 1024, "ONNX rank exceeds limit")
+            elif number == 8:
+                info["name"] = view.subview(start, count).read(count).decode("utf-8", "replace")
+            elif number == 13:
+                key, value = parse_external_entry(view.subview(start, count))
+                need(info["external"] is None or key not in info["external"],
+                     "duplicate external data key")
+                info["external"] = info["external"] or {}
+                info["external"][key] = value
+            elif number in (4, 9, 10):
+                # raw_data is singular; a split packed field is refused.
+                need(number == 9 or number not in info["ranges"], "repeated packed data field")
+                info["ranges"][number] = (view.base + start, count)
+            elif number == 6:
+                info["string_ranges"].append((view.base + start, count))
+            elif number in (5, 7, 11):
+                info["repeated"][number] = True
+        elif wire == 1:
+            view.skip(8)
+            if number == 10:
+                info["loose_bytes"][10] = info["loose_bytes"].get(10, 0) + 8
+        else:
+            view.skip(4)
+            if number == 4:
+                info["loose_bytes"][4] = info["loose_bytes"].get(4, 0) + 4
     return info
+
+
+def _onnx_loose_slice(fd, proto_range, target_number, target_wire, lo_byte, hi_byte):
+    """Read only [lo_byte, hi_byte) of a non-packed fixed-width ONNX field."""
+    item_size = 4 if target_wire == 5 else 8
+    view = View(fd, *proto_range)
+    buf = bytearray()
+    seen = 0
+    while view.pos < view.length and seen < hi_byte:
+        tag = view.varint()
+        number, wire = tag >> 3, tag & 7
+        need(number > 0 and wire in (0, 1, 2, 5), "bad protobuf tag")
+        if number == target_number and wire == target_wire:
+            if seen >= lo_byte:
+                buf.extend(view.read(item_size))
+            else:
+                view.skip(item_size)
+            seen += item_size
+        elif wire == 0:
+            view.varint()
+        elif wire == 2:
+            view.skip(view.varint())
+        elif wire == 1:
+            view.skip(8)
+        else:
+            view.skip(4)
+    return bytes(buf)
+
+
+def _onnx_repeated_varints(fd, proto_range, target_number):
+    """Decode all packed or unpacked varint elements for one ONNX field."""
+    view = View(fd, *proto_range)
+    values = []
+    while view.pos < view.length:
+        tag = view.varint()
+        number, wire = tag >> 3, tag & 7
+        need(number > 0 and wire in (0, 1, 2, 5), "bad protobuf tag")
+        if wire == 0:
+            payload = view.varint()
+            if number == target_number:
+                values.append(payload)
+        elif wire == 2:
+            count = view.varint()
+            start = view.pos
+            view.skip(count)
+            if number == target_number:
+                values.extend(decode_varints(view.subview(start, count).read(count)))
+        elif wire == 1:
+            view.skip(8)
+        else:
+            view.skip(4)
+    return values
 
 
 def onnx_strings(fd, info):
@@ -351,16 +435,18 @@ def onnx_values(fd, parent, info, dtype, numel, start, count, allow_external):
         need(payload[1] == numel * width, "raw_data length disagrees with shape")
         view = View(fd, payload[0] + start * width, count * width)
         return decode_fixed(dtype, view.read(count * width), count)
-    for number, kinds, field in ((4, ("FLOAT", "COMPLEX64"), "float_data"),
-                                 (10, ("DOUBLE", "COMPLEX128"), "double_data")):
-        packed, loose = info["ranges"].get(number), info["loose"].get(number)
-        if dtype not in kinds or (packed is None and loose is None):
+    for number, wire, kinds, field in ((4, 5, ("FLOAT", "COMPLEX64"), "float_data"),
+                                       (10, 1, ("DOUBLE", "COMPLEX128"), "double_data")):
+        packed, loose_size = info["ranges"].get(number), info["loose_bytes"].get(number)
+        if dtype not in kinds or (packed is None and loose_size is None):
             continue
-        need(packed is None or loose is None, f"mixed {field} encodings")
-        size = packed[1] if loose is None else len(loose)
+        need(packed is None or loose_size is None, f"mixed {field} encodings")
+        size = packed[1] if loose_size is None else loose_size
         need(size == numel * width, f"{field} length disagrees with shape")
-        if loose is not None:
-            return decode_fixed(dtype, bytes(loose[start * width:(start + count) * width]), count)
+        if loose_size is not None:
+            raw = _onnx_loose_slice(fd, info["proto_range"], number, wire,
+                                    start * width, (start + count) * width)
+            return decode_fixed(dtype, raw, count)
         view = View(fd, packed[0] + start * width, count * width)
         return decode_fixed(dtype, view.read(count * width), count)
     for number, kinds, field in (
@@ -368,16 +454,10 @@ def onnx_values(fd, parent, info, dtype, numel, start, count, allow_external):
                  "BFLOAT16"), "int32_data"),
             (7, ("INT64",), "int64_data"),
             (11, ("UINT32", "UINT64"), "uint64_data")):
-        items = info["repeated"].get(number)
-        if items is None:
+        if not info["repeated"].get(number):
             continue
         need(dtype in kinds, f"{field} cannot hold {dtype}")
-        values = []
-        for item in items:
-            if isinstance(item, int):
-                values.append(item)
-            else:
-                values.extend(decode_varints(View(fd, *item).read(item[1])))
+        values = _onnx_repeated_varints(fd, info["proto_range"], number)
         need(len(values) == numel, f"{field} length disagrees with shape")
         window = values[start:start + count]
         if dtype == "BOOL":
@@ -556,15 +636,15 @@ def tf_string_values(side_fd, info, numel, start, count):
     need(size >= 4 and numel <= size - 4,
          "string element count exceeds bundle entry size")
     end = offset + size
-    pos, crc, lengths = offset, 0xFFFFFFFF, []
+    pos, lengths, length_packed = offset, [], bytearray()
     while len(lengths) < numel:
         chunk = os.pread(side_fd, min(10, end - pos), pos)
         value, nxt = decode_varint(chunk)
         pos += nxt
         lengths.append(value)
         widths = "<I" if value <= 0xFFFFFFFF else "<Q"
-        for byte in struct.pack(widths, value):
-            crc = (crc >> 8) ^ _CRC_TABLE[(crc ^ byte) & 0xFF]
+        length_packed.extend(struct.pack(widths, value))
+    crc = crc32c(length_packed)
     length_bytes = pos - offset
     need(length_bytes <= size and size - length_bytes >= 4,
          "string lengths and checksum exceed bundle entry size")

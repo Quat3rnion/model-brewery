@@ -14,10 +14,10 @@ pub const MANIFEST_SHA: &str = "BREWERY_LANTERNFISH_SENSITIVITY_MANIFEST_SHA256"
 pub const CORPUS_SHA256: &str = "9678f9afdc31b2a9be7fec2045997e2360693ee72b893287c0d539983bff4923";
 pub const QUALIFICATION: &str = "not release-qualified";
 pub const REVISION_PIN: &str = "revision_sha256";
-pub const MAX_TENSORS: usize = 32;
-pub const MAX_CALLS: usize = 256;
-pub const MAX_GRADIENT_BYTES: u64 = 128 << 20;
-pub const MAX_TOTAL_BYTES: u64 = 2 << 30;
+pub const MAX_TENSORS: usize = 256;
+pub const MAX_CALLS: usize = 2048;
+pub const MAX_GRADIENT_BYTES: u64 = 1 << 30;
+pub const MAX_TOTAL_BYTES: u64 = 16 << 30;
 pub const MAX_OBSERVATIONS: usize = 64;
 pub const RUNTIME_RESERVE: u64 = 1 << 30;
 
@@ -68,13 +68,13 @@ impl Request {
                 && r.layers.is_empty() != r.tensors.is_empty()
                 && options.get("layers").is_some() == !r.layers.is_empty()
                 && options.get("tensors").is_some() == !r.tensors.is_empty()
-                && r.layers.len() <= 16
+                && r.layers.len() <= 128
                 && r.layers.iter().all(|&i| i < 4096)
                 && r.layers.iter().collect::<BTreeSet<_>>().len() == r.layers.len()
                 && r.tensors.len() <= MAX_TENSORS
                 && r.tensors.iter().all(|n| valid_tensor(n))
                 && r.tensors.iter().collect::<BTreeSet<_>>().len() == r.tensors.len(),
-            "select distinct layers (1 to 16) or exact weight names (1 to 32), with 1 to 64 observations"
+            "select distinct layers (1 to 128) or exact weight names (1 to 256), with 1 to 64 observations"
         );
         r.calls(r.tensors.len().max(r.layers.len()))?;
         Ok(r)
@@ -102,9 +102,9 @@ impl Request {
             .filter(|&n| n <= MAX_CALLS);
         ensure!(
             (1..=MAX_TENSORS).contains(&tensors),
-            "sensitivity needs 1 to 32 tensors"
+            "sensitivity needs 1 to 256 tensors"
         );
-        calls.context("sensitivity exceeds the 256 gradient call budget")
+        calls.context("sensitivity exceeds the 2048 gradient call budget")
     }
 
     pub fn check_model(&self, actual: &str) -> Result<()> {

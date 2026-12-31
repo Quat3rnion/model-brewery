@@ -3,7 +3,8 @@
   import { brewery } from '../lib/store.svelte';
   import { route } from '../lib/route.svelte';
   import { endedAt, entryLabel, hostName, isActive, isCancelling, kindTitle, formatTime, progressText, shortHash } from '../lib/format';
-  import { filterHash, inGroup, lastQueue, matchesFilter, placeText, queueOrder, queuePlaces, readFilter, type Group, type JobFilter } from '../lib/queue';
+  import { filterHash, hasFailed, inGroup, lastQueue, matchesFilter, placeText, queueOrder, queuePlaces, readFilter, type Group, type JobFilter } from '../lib/queue';
+  import { canCloneJob, openWithPrefill, prefillFromJob } from '../lib/job-prefill.svelte';
   import type { JobSummary } from '../lib/types';
   import { idPrefix, mergeJobs } from '../lib/history';
   import { JobHistory } from '../lib/job-history.svelte';
@@ -26,7 +27,18 @@
     : [{ state: filter.show === 'failed' ? 'failed' : 'ended', kind: filter.kind, host: filter.host }],
   { limit: 200, auto: () => !!(filter.kind || filter.host || filter.show === 'failed') });
   const prefix = $derived(idPrefix(filter.q));
-  const byId = new JobHistory(() => prefix ? [{ prefix }] : []);
+  let debouncedPrefix = $state(idPrefix(readFilter(new URLSearchParams(route.hash.split('?')[1])).q));
+  $effect(() => {
+    const next = prefix;
+    if (!next) {
+      debouncedPrefix = '';
+      return;
+    }
+    if (next === debouncedPrefix) return;
+    const timer = window.setTimeout(() => { debouncedPrefix = next; }, 200);
+    return () => window.clearTimeout(timer);
+  });
+  const byId = new JobHistory(() => debouncedPrefix ? [{ prefix: debouncedPrefix }] : []);
   const jobs = $derived(mergeJobs(history.jobs, byId.rows));
   const reading = $derived(history.busy || byId.busy);
 
@@ -39,14 +51,36 @@
   const matching = $derived(jobs.filter((job) => matchesFilter(job, filter, (j) => `${hostName(hosts, j.host)} ${inputs(j)}`)));
   const ordered = $derived(queueOrder(matching.filter((job) => inGroup(job, filter.show))));
   const places = $derived(queuePlaces(brewery.state?.jobs ?? []));
-  const total = $derived(jobs.filter((job) => isActive(job.state)).length + (brewery.state?.ended_jobs_total ?? 0));
+  const groupCounts = $derived.by(() => {
+    let active = 0;
+    let failed = 0;
+    let ended = 0;
+    for (const job of matching) {
+      if (isActive(job.state)) active += 1;
+      else {
+        ended += 1;
+        if (hasFailed(job)) failed += 1;
+      }
+    }
+    return { all: matching.length, active, failed, ended };
+  });
+  const activeTotal = $derived.by(() => {
+    let n = 0;
+    for (const job of jobs) if (isActive(job.state)) n += 1;
+    return n;
+  });
+  const total = $derived(activeTotal + (brewery.state?.ended_jobs_total ?? 0));
   /** Jobs of a group. `more` means that older jobs which are not on this page can match too. */
   function count(group: Group): { n: number; more: boolean } {
-    const n = matching.filter((job) => inGroup(job, group)).length;
+    const n = groupCounts[group];
     if (!brewery.hasOlder || group === 'active') return { n, more: false };
     if (group !== 'failed' && !filter.kind && !filter.host && !filter.q) return { n: group === 'all' ? total : brewery.state!.ended_jobs_total!, more: false };
     const read = !history.hasMore && !history.error && (filter.show === 'failed' ? group === 'failed' : filter.show !== 'active');
     return { n, more: !read };
+  }
+  function cloneJob(job: JobSummary) {
+    const prefill = prefillFromJob(brewery.details[job.id] ?? job);
+    if (prefill) openWithPrefill(prefill);
   }
   let shownOlder = $state(false);
   let shown = new Set<string>();
@@ -131,7 +165,11 @@
             {/if}
             {#if job.error}<p class="xs err break" id={problemId}>{job.error}</p>{/if}
           </div>
-          {#if isActive(job.state)}<div class="side"><CancelButton {job} next={jobLink(job.id)} /></div>{/if}
+          {#if isActive(job.state)}
+            <div class="side"><CancelButton {job} next={jobLink(job.id)} /></div>
+          {:else if canCloneJob(job.kind)}
+            <div class="side"><button type="button" class="btn ghost small" aria-label="Clone {kindTitle(job.kind)} {shortHash(job.id)}" onclick={() => cloneJob(job)}>Clone</button></div>
+          {/if}
         </li>
       {/each}
     </ol>

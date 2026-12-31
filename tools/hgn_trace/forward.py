@@ -190,7 +190,7 @@ class RoutedExperts(nn.Module):
             experts, outputs, inputs = entry.shape
             if (entry.store, entry.variant) != (23, 128):
                 raise ValueError(f"{name}: expected I4r variant 128")
-            p = H.payload(checkpoint.path, entry)
+            p = checkpoint.payload(name)
             codes, scales = C.i4r_split(p, experts, outputs, inputs)
             self.planes[key] = codes, scales
             su, sv = checkpoint.i4r_planes(name)

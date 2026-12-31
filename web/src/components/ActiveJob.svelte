@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import JobProgress from './JobProgress.svelte';
   import JobState from './JobState.svelte';
   import CancelButton from './CancelButton.svelte';
@@ -9,18 +10,30 @@
 
   let { jobs, queued }: { jobs: JobSummary[]; queued: number } = $props();
   const hosts = $derived(brewery.state?.hosts ?? []);
-  // On a phone, more than two jobs would push the page below the fold.
+  let narrow = $state(typeof window !== 'undefined' && window.matchMedia('(max-width: 760px)').matches);
+  onMount(() => {
+    const mq = window.matchMedia('(max-width: 760px)');
+    narrow = mq.matches;
+    const onChange = (e: MediaQueryListEvent) => { narrow = e.matches; };
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  });
+  // On a phone, more than two jobs start collapsed. On desktop, details start
+  // expanded and can be collapsed whenever multiple jobs are active.
   let choice = $state<boolean | null>(null);
-  const expanded = $derived(choice ?? jobs.length <= 2);
+  const showControls = $derived(narrow || jobs.length + queued > 1);
+  const expanded = $derived(choice ?? (!narrow || jobs.length <= 2));
   const detailsId = $props.id();
 </script>
 
 <section class="active" aria-label="Running jobs">
-  <div class="mobile-controls row">
-    <span class="num small">{jobs.length} running, {queued} queued</span>
-    <button type="button" class="btn small" aria-controls={detailsId} aria-expanded={expanded} onclick={() => { choice = !expanded; }}>Job details</button>
-  </div>
-  <div id={detailsId} class="job-lines" class:collapsed={!expanded}>
+  {#if showControls}
+    <div class="controls-bar row">
+      <span class="num small">{jobs.length} running, {queued} queued</span>
+      <button type="button" class="btn small" aria-controls={detailsId} aria-expanded={expanded} onclick={() => { choice = !expanded; }}>Job details</button>
+    </div>
+  {/if}
+  <div id={detailsId} class="job-lines" class:collapsed={showControls && !expanded}>
   {#each jobs as job (job.id)}
     <div class="line">
       <div class="what">
@@ -54,8 +67,11 @@
     flex-direction: column;
     gap: var(--s-2);
   }
-  .mobile-controls {
+  .job-lines.collapsed {
     display: none;
+  }
+  .controls-bar {
+    display: flex;
     justify-content: space-between;
   }
   /* Fixed columns so the progress of every running job starts at the same place. */
@@ -88,12 +104,6 @@
   @media (max-width: 760px) {
     .active {
       padding: var(--s-2) var(--s-3);
-    }
-    .mobile-controls {
-      display: flex;
-    }
-    .job-lines.collapsed {
-      display: none;
     }
     .line {
       grid-template-columns: minmax(0, 1fr) auto;

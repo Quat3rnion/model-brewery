@@ -113,11 +113,26 @@ export async function startController(assets) {
       case 'GET /api/profiles/gguf-catalog': return json(gguf);
       case 'GET /api/settings': return json({ hosts: data.settings, trace: { default_byte_cap: 2097152, max_byte_cap: 16777216, retain_jobs: 8 } });
       case 'GET /api/settings/hf-tokens': return json({ hosts: [] });
+      case 'GET /api/settings/hf-token': return json(data.hfTokenVault ?? { configured: false, updated_at_ms: null, hint: null });
+      case 'PUT /api/settings/hf-token': {
+        if (!body || typeof body.token !== 'string' || !/^hf_[A-Za-z0-9_-]+$/.test(body.token) || body.token.length < 4 || body.token.length > 256) {
+          return error(400, 'invalid Hugging Face token format');
+        }
+        const t = body.token;
+        const hint = t.length <= 8 ? `${t.slice(0, 3)}…` : `${t.slice(0, 4)}…${t.slice(-2)}`;
+        data.hfTokenVault = { configured: true, updated_at_ms: Date.now(), hint };
+        return json(data.hfTokenVault);
+      }
+      case 'DELETE /api/settings/hf-token':
+        data.hfTokenVault = { configured: false, updated_at_ms: null, hint: null };
+        return json(data.hfTokenVault);
+      case 'GET /api/flows': return json({ flows: data.flows ?? [], next_cursor: null });
       case 'GET /api/settings/agent-provider': return json({ provider: null, key_configured: false });
       case 'GET /api/agent/sessions': return json([]);
       case 'GET /api/interventions': return json([]);
       case 'GET /api/scratch': return json([]);
       case 'GET /api/rotation-lists': return json({ rotation_lists: [] });
+      case 'GET /api/directions': return json({ directions: [] });
       case 'GET /api/evaluation-sets': return json({ sets: [], generation_sets: [] });
       case 'GET /api/answer-labels': return json({ labelled: {}, remaining: 0 });
       case 'GET /api/admin/state': return json(admin());
@@ -237,7 +252,7 @@ export async function startController(assets) {
           const sent = answer.json === undefined ? undefined : JSON.parse(JSON.stringify(answer.json));
           violations.push(...check(method, path, answer.status ?? 200, sent));
         }
-        if (method !== 'GET' && !data.down) send(path.startsWith('/api/conversions') ? 'conversion.updated' : 'job.updated');
+        if (method !== 'GET' && !data.down) send(path.startsWith('/api/conversions') ? 'conversion.updated' : path.startsWith('/api/flows') ? 'flow.updated' : 'job.updated');
         if (answer.down) req.socket.destroy();
         else if (answer.status === 204) res.writeHead(204).end();
         else res.writeHead(answer.status ?? 200, {

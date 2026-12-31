@@ -26,7 +26,8 @@
   import { hostWorkflowEligibility } from '../lib/eligibility';
   import { focusAfterRemoval } from '../lib/focus';
   import { unsavedChanges } from '../lib/unsaved-changes.svelte';
-  import type { Model, Prompt } from '../lib/types';
+  import { jobPrefill, prefillHash, quickActionsForModel } from '../lib/job-prefill.svelte';
+  import type { JobSummary, Model, Prompt } from '../lib/types';
 
   const models = $derived(brewery.state?.models ?? []);
   const prompts = $derived(brewery.state?.prompts ?? []);
@@ -142,9 +143,28 @@
     ),
   );
 
+  // Pre-index host lookups, job lookups, and active job counts once instead of scanning per row.
+  const hostById = $derived(new Map(hosts.map((h) => [h.id, h])));
+  const jobById = $derived(new Map(jobs.map((j) => [j.id, j])));
+  const activeByModel = $derived.by(() => {
+    const map = new Map<string, JobSummary[]>();
+    for (const j of jobs) {
+      if (!isActive(j.state)) continue;
+      for (const id of j.input_ids) {
+        let list = map.get(id);
+        if (!list) {
+          list = [];
+          map.set(id, list);
+        }
+        list.push(j);
+      }
+    }
+    return map;
+  });
+
   // Removal
   function usedBy(m: Model) {
-    return jobs.filter((j) => isActive(j.state) && j.input_ids.includes(m.id));
+    return activeByModel.get(m.id) ?? [];
   }
   async function remove(m: Model) {
     if (usedBy(m).length) return false;
@@ -344,13 +364,24 @@
           <tbody>
             {#each shown as m (m.id)}
               {@const busyJobs = usedBy(m)}
-              {@const edit = WEIGHT_SOURCES.includes(m.kind) ? weightAccess(m, hosts.find((host) => host.id === m.host)) : null}
+              {@const hostObj = hostById.get(m.host)}
+              {@const edit = WEIGHT_SOURCES.includes(m.kind) ? weightAccess(m, hostObj) : null}
+              {@const sourceJob = m.job_id ? jobById.get(m.job_id) : undefined}
+              {@const quick = quickActionsForModel(m)}
               <tr>
                 <td>
                   <div class="name break">{entryLabel(m, jobs)}</div>
+                  {#if quick.length}
+                    <div class="quick-actions">
+                      {#each quick as action (action.label)}
+                        <a class="quick-link xs" href={prefillHash(action.prefill)} aria-label="{action.label} {modelLabel(m)}"
+                          onclick={() => { jobPrefill.stage(action.prefill); }}>{action.label}</a>
+                      {/each}
+                    </div>
+                  {/if}
                 </td>
                 <td class="nowrap" data-label="Kind">{kindLabel(m.kind)}</td>
-                <td class="break" data-label="Host">{hostName(hosts, m.host)}</td>
+                <td class="break" data-label="Host">{hostObj?.name ?? (m.host || 'no host')}</td>
                 <td class="mono xs break path" data-label="Path">{m.path}</td>
                 <td class="xs identity" data-label="Identity">
                   <Badge tone={m.available === true ? 'ok' : m.available === false ? 'warn' : 'muted'} label={m.available === true ? 'Available' : m.available === false ? 'Unavailable' : 'Unknown'} />
@@ -386,9 +417,9 @@
                         You cannot register it again by hand.
                         {#if m.kind === 'weight-calibration'}
                           Upload the calibration batch again in Weights.
-                        {:else if jobs.some((j) => j.id === m.job_id && j.kind === 'weight_apply')}
+                        {:else if sourceJob?.kind === 'weight_apply'}
                           You cannot restore this revision. A new Apply needs the input files and creates a new entry.
-                        {:else if m.job_id && brewery.hasOlder && !brewery.missing.has(m.job_id) && !jobs.some((j) => j.id === m.job_id)}
+                        {:else if m.job_id && brewery.hasOlder && !brewery.missing.has(m.job_id) && !sourceJob}
                           The page could not read the job that made this entry. Open that job first.
                         {:else}
                           Download the source again to add the entry.
@@ -501,6 +532,23 @@
   }
   .name {
     font-weight: 500;
+  }
+  .quick-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px 10px;
+    margin-top: 4px;
+  }
+  .quick-link {
+    display: inline-flex;
+    align-items: center;
+    min-height: 24px;
+    color: var(--text-2);
+    text-decoration: none;
+  }
+  .quick-link:hover {
+    color: var(--accent);
+    text-decoration: underline;
   }
   .path {
     max-width: 360px;

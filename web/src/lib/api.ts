@@ -33,6 +33,36 @@ const DRAINING = 'The controller is installing a release and accepts no new work
 
 export type JobReceipt = JobSummary | { id: string; duplicate_of?: true };
 
+export interface DirectionSummary {
+  id: string;
+  version: 1 | 2;
+  origin: 'fitted' | 'imported';
+  model_id: string;
+  model_sha256: string;
+  created_at_ms: number;
+}
+
+export interface RunHereticRequest {
+  parent_id: string;
+  base_sha256: string;
+  profile: string;
+  assets_id?: string;
+  trials: number;
+  trial_index: number;
+  seed: number;
+}
+
+export interface AblateDirectionRequest {
+  sha256: string;
+  direction: { id: string; version: 2; layer: number };
+  first_layer: number;
+  last_layer: number;
+  kernel: { shape: 'flat' | 'gaussian' | 'triangle'; peak: number; width: number; min_weight: number };
+  variant: 'plain' | 'projected' | 'norm_preserving';
+  alpha?: number;
+  include_embeddings?: boolean;
+}
+
 const submitHeaders = (key: string, allowDuplicate: boolean) => ({
   'Idempotency-Key': key,
   ...(allowDuplicate ? { 'Brewery-Allow-Duplicate': '1' } : {}),
@@ -151,6 +181,16 @@ export const api = {
     request<unknown>('GET', `/api/jobs/${encodeURIComponent(id)}/trace${view ? `/${view}` : ''}?${new URLSearchParams(Object.entries(query).map(([k, v]) => [k, String(v)]))}`, undefined, signal),
   interventions: (signal?: AbortSignal) => request<unknown>('GET', '/api/interventions', undefined, signal),
   scratch: (signal?: AbortSignal) => request<unknown>('GET', '/api/scratch', undefined, signal),
+  listScratch: (signal?: AbortSignal) => request<unknown>('GET', '/api/scratch', undefined, signal),
+  listDirections: (signal?: AbortSignal) => request<{ directions: DirectionSummary[] }>('GET', '/api/directions', undefined, signal),
+  runHeretic: (body: RunHereticRequest, key: string) =>
+    request<JobSummary>('POST', '/api/scratch/heretic', body, undefined, { 'Idempotency-Key': key }),
+  ablateDirection: (id: string, body: AblateDirectionRequest, key: string) =>
+    request<unknown>('POST', `/api/scratch/${encodeURIComponent(id)}/ablate_direction`, body, undefined, { 'Idempotency-Key': key }),
+  computeDirection: (body: Omit<wire.BehaviorDirectionJob, 'kind'>, key: string, allowDuplicate = false) =>
+    request<JobReceipt>('POST', '/api/jobs', { ...body, kind: 'behavior_direction' }, undefined, submitHeaders(key, allowDuplicate)),
+  runContrastiveLora: (id: string, body: wire.ContrastiveLoraRequest, key: string) =>
+    request<JobReceipt>('POST', `/api/scratch/${encodeURIComponent(id)}/contrastive-lora`, body, undefined, { 'Idempotency-Key': key }),
   rotationLists: (signal?: AbortSignal) => request<{ rotation_lists: import('./contract.gen').RotationList[] }>('GET', '/api/rotation-lists', undefined, signal),
   importRotationList: (file: File, name: string, source: string) =>
     request<import('./contract.gen').RotationList>('POST', `/api/rotation-lists?${new URLSearchParams({ name, ...(source ? { source } : {}) })}`,
@@ -218,6 +258,31 @@ export const api = {
   testRotationSearchResult: (id: string, final_max_hours: number) =>
     request<wire.RotationSearch>('POST', `/api/rotation-searches/${encodeURIComponent(id)}/final-test`, { final_max_hours }),
   cancelAnswerRun: (run: string) => request<wire.AnswerRun>('POST', `/api/answer-runs/${encodeURIComponent(run)}/cancel`, {}),
+  // Automation flows: durable branching DAG pipelines.
+  flows: (query: { cursor?: string | null; limit?: number } = {}, signal?: AbortSignal) => {
+    const params = new URLSearchParams();
+    if (query.cursor) params.set('cursor', query.cursor);
+    if (query.limit) params.set('limit', String(query.limit));
+    const qs = params.toString();
+    return request<wire.FlowListResponse>('GET', qs ? `/api/flows?${qs}` : '/api/flows', undefined, signal);
+  },
+  flow: (id: string, signal?: AbortSignal) =>
+    request<wire.FlowDetail>('GET', `/api/flows/${encodeURIComponent(id)}`, undefined, signal),
+  createFlow: (body: wire.NewFlow, key: string) =>
+    request<wire.Flow>('POST', '/api/flows', body, undefined, { 'Idempotency-Key': key }),
+  approveFlowStep: (flowId: string, stepId: string, body: wire.ApproveFlowStepRequest = {}) =>
+    request<wire.Flow>('POST', `/api/flows/${encodeURIComponent(flowId)}/steps/${encodeURIComponent(stepId)}/approve`, body),
+  cancelFlow: (id: string) =>
+    request<wire.Flow>('POST', `/api/flows/${encodeURIComponent(id)}/cancel`, {}),
+  // Encrypted Hugging Face publishing token vault (status only on GET; plaintext is never returned).
+  hfTokens: (signal?: AbortSignal) =>
+    request<wire.HfTokenStatusList>('GET', '/api/settings/hf-tokens', undefined, signal),
+  hfTokenStatus: (signal?: AbortSignal) =>
+    request<wire.HfTokenVaultStatus>('GET', '/api/settings/hf-token', undefined, signal),
+  setHfToken: (token: string) =>
+    request<wire.HfTokenVaultStatus>('PUT', '/api/settings/hf-token', { token }),
+  deleteHfToken: () =>
+    request<wire.HfTokenVaultStatus>('DELETE', '/api/settings/hf-token'),
   nextAnswerLabel: (host: string, skip: string[], signal?: AbortSignal) =>
     request<wire.AnswerLabelPage>('GET', `/api/answer-labels?${new URLSearchParams({ host, ...(skip.length ? { skip: skip.join(',') } : {}) })}`, undefined, signal),
   labelAnswer: (body: wire.AnswerLabel) => request<wire.AnswerLabelPage>('POST', '/api/answer-labels', body),

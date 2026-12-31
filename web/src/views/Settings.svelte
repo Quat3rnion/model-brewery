@@ -2,6 +2,7 @@
   import { SvelteMap } from 'svelte/reactivity';
   import Infrastructure from '../components/Infrastructure.svelte';
   import HfTokenSettings from '../components/HfTokenSettings.svelte';
+  import HfTokenVaultSettings from '../components/HfTokenVaultSettings.svelte';
   import AgentProviderSettings from '../components/AgentProviderSettings.svelte';
   import Blockers from '../components/Blockers.svelte';
   import FieldError from '../components/FieldError.svelte';
@@ -37,9 +38,13 @@
     else otherDrafts.delete(id);
   }
   const unsaved = $derived(Object.values(edits).some((edit) => hostDirty(edit.draft, edit.base)) || otherDrafts.size > 0);
+  const hostHasDraft = (id: string) => {
+    const e = edits[key(id)];
+    return (!!e && hostDirty(e.draft, e.base)) || [...otherDrafts.values()].includes(id);
+  };
   unsavedChanges(() => unsaved);
   function confirmRefresh(clearToken = false) {
-    const message = clearToken && otherDrafts.has('token')
+    const message = clearToken && (otherDrafts.has('token') || otherDrafts.has('hf-vault-token'))
       ? 'Refresh token status and discard the unsaved token?'
       : 'Refresh saved settings? Your unsaved edits stay in the form.';
     return !unsaved || window.confirm(message);
@@ -291,12 +296,14 @@
   {:else}
     <div class="layout">
       <nav class="hosts panel" aria-label="Workers">
+        <p class="xs muted hosts-note">Applies to evaluation and infrastructure below.</p>
         <ul>
           {#each saved as h (h.id)}
             <li>
               <button type="button" class="hb" disabled={saving} aria-current={h.id === selectedId ? 'true' : undefined} onclick={() => select(h.id)}>
                 <span class="hn">{h.name ?? h.id}</span>
                 {#if h.name && h.name !== h.id}<span class="xs muted">{h.id}</span>{/if}
+                {#if hostHasDraft(h.id)}<span class="xs draft-mark">Unsaved edits</span>{/if}
               </button>
             </li>
           {/each}
@@ -409,6 +416,7 @@
   <Infrastructure hostId={selectedId} selectHost={select} {confirmRefresh} {trackDraft} {focusRequest} settingsLoaded={loaded}
     clearFocus={() => focusRequest = ''} refreshReadiness={load} />
   <HfTokenSettings confirmRefresh={() => confirmRefresh(true)} onDirty={(dirty) => trackDraft('token', '', dirty)} />
+  <HfTokenVaultSettings confirmRefresh={() => confirmRefresh(true)} onDirty={(dirty) => trackDraft('hf-vault-token', '', dirty)} />
   <AgentProviderSettings confirmRefresh={() => confirmRefresh()} onDirty={(dirty) => trackDraft('agent-provider', '', dirty)} />
 </div>
 
@@ -441,6 +449,14 @@
     list-style: none;
     margin: 0;
     padding: 4px;
+  }
+  .hosts-note {
+    padding: 8px 10px 4px;
+    border-bottom: 1px solid var(--line-soft);
+  }
+  .draft-mark {
+    color: var(--accent);
+    font-weight: 500;
   }
   .hb {
     display: flex;

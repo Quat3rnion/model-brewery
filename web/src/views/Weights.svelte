@@ -29,7 +29,6 @@
     MAX_EDITS,
     PROPOSAL_KINDS,
     WEIGHT_KINDS,
-    appliesOf,
     applyJob,
     checkEdits,
     coord,
@@ -347,10 +346,33 @@
   const detail = $derived(reviewReader.finished);
   const proposal = $derived(detail ? readProposal(detail.result) : null);
   const tuneRegress = $derived(detail ? (readTuneReport(detail.result)?.held_out.regression ?? false) : false);
+  // Pre-index weight_apply jobs by proposal ID in O(J) instead of O(P × J) per render.
+  const appliesByProposal = $derived.by(() => {
+    const map = new Map<string, JobSummary[]>();
+    for (const j of jobs) {
+      if (j.kind !== 'weight_apply') continue;
+      const pid = j.options && typeof j.options === 'object' ? (j.options as Record<string, unknown>).proposal_job_id : undefined;
+      if (typeof pid !== 'string' || !pid) continue;
+      let list = map.get(pid);
+      if (!list) {
+        list = [];
+        map.set(pid, list);
+      }
+      list.push(j);
+    }
+    return map;
+  });
+  const appliedProposals = $derived.by(() => {
+    const set = new Set<string>();
+    for (const [pid, list] of appliesByProposal) {
+      if (list.some((a) => a.state === 'succeeded')) set.add(pid);
+    }
+    return set;
+  });
   const acceptedApplies = new SvelteMap<string, JobSummary>();
   const applies = $derived.by(() => {
     if (!reviewed) return [];
-    const observed = appliesOf(jobs, reviewed.id);
+    const observed = [...(appliesByProposal.get(reviewed.id) ?? [])];
     const pending = acceptedApplies.get(reviewed.id);
     if (pending && !observed.some(job => job.id === pending.id)) {
       const known = brewery.details[pending.id];
@@ -716,7 +738,7 @@
                 <span class="row"><JobState job={p} /><span class="pname">{p.kind === 'weight_tune' ? 'Automatic' : 'Manual'}</span></span>
                 <span class="xs muted mono truncate">{p.id}</span>
                 {#if p.created_at}<span class="xs muted">{formatTime(p.created_at)}</span>{/if}
-                {#if appliesOf(jobs, p.id).some((a) => a.state === 'succeeded')}<span class="xs ok">Applied</span>{/if}
+                {#if appliedProposals.has(p.id)}<span class="xs ok">Applied</span>{/if}
               </span>
             </label>
           {/each}

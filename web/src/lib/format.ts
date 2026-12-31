@@ -277,6 +277,7 @@ const KIND_TITLES = {
   qwen4_ablation_screen: 'Qwen4 ablation screen',
   heretic: 'Heretic run',
   heretic_reproduce: 'Heretic reproduction',
+  contrastive_lora: 'Contrastive LoRA / DPO',
   runtime: 'GGUF runtime stage',
   weight_prepare: 'Weight reading preparation',
 } satisfies Record<Job['kind'], string>;

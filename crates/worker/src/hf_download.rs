@@ -223,7 +223,7 @@ impl std::fmt::Debug for TokenRequest {
 
 use std::path::PathBuf;
 
-#[derive(serde::Serialize, Deserialize)]
+#[derive(Clone, serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub hfr: PathBuf,
@@ -268,7 +268,7 @@ pub const FILE_LIMIT: u64 = 50_000_000_000;
 pub const SPLIT_THRESHOLD: u64 = 48_000_000_000;
 pub const MAX_FILES: usize = 4096;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PublishConfig {
     pub python: PathBuf,

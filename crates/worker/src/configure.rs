@@ -6,7 +6,11 @@ use brewery_worker::worker_settings::{
     ToolState, ToolTarget,
 };
 use sha2::{Digest, Sha256};
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashMap,
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
 
 /// A refused override points here, so that the work that needs it fails and
 /// never falls back to the installed value.
@@ -287,18 +291,85 @@ fn is_program(id: ToolId) -> bool {
     )
 }
 
-fn file_sha256(path: &Path) -> Result<String> {
+/// How much validation and hashing `configure::build` performs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuildMode {
+    /// Full probe: check every tool, capture `--version`, hash `/proc/self/exe`.
+    Probe,
+    /// Job admission/launch: check overridden tools/directories, hash `/proc/self/exe`.
+    Job,
+    /// Pre-launch re-verification: re-hash overridden tools without using the in-process cache.
+    Recheck,
+    /// Pure staging/transfer RPCs (`Plan`, `Write`, `Seal`, `Start`): apply and
+    /// validate settings without re-hashing tool binaries or `/proc/self/exe`.
+    Staging,
+}
+
+type FileCacheKey = (PathBuf, u64, u64, u64, i64, i64, i64, i64);
+
+fn hash_cache() -> &'static Mutex<HashMap<FileCacheKey, String>> {
+    static CACHE: OnceLock<Mutex<HashMap<FileCacheKey, String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn file_sha256_uncached(path: &Path) -> Result<(String, FileCacheKey)> {
     let mut file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(path)?;
+    let meta = file.metadata()?;
     ensure!(
-        file.metadata()?.is_file() && file.metadata()?.len() <= TOOL_LIMIT,
+        meta.is_file() && meta.len() <= TOOL_LIMIT,
         "not a regular file of at most 4 GiB"
     );
     let mut sha = Sha256::new();
-    std::io::copy(&mut file, &mut sha)?;
-    Ok(format!("{:x}", sha.finalize()))
+    let mut buffer = vec![0u8; 1024 * 1024];
+    loop {
+        let n = match file.read(&mut buffer) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if n == 0 {
+            break;
+        }
+        sha.update(&buffer[..n]);
+    }
+    let key = (
+        path.to_path_buf(),
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+    );
+    Ok((format!("{:x}", sha.finalize()), key))
+}
+
+fn file_sha256(path: &Path, fresh: bool) -> Result<String> {
+    if !fresh
+        && let Ok(meta) = fs::metadata(path)
+        && meta.is_file()
+        && meta.len() <= TOOL_LIMIT
+    {
+        let key = (
+            path.to_path_buf(),
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+        );
+        if let Some(hit) = hash_cache().lock().unwrap().get(&key).cloned() {
+            return Ok(hit);
+        }
+    }
+    let (digest, key) = file_sha256_uncached(path)?;
+    hash_cache().lock().unwrap().insert(key, digest.clone());
+    Ok(digest)
 }
 
 /// Wrappers and queues run their arguments, so a probe never starts them.
@@ -360,7 +431,7 @@ fn version(path: &Path, deadline: Instant) -> Option<String> {
     (!line.is_empty()).then_some(line)
 }
 
-fn check_tool(id: ToolId, state: &mut ToolState, forbidden: &[PathBuf]) {
+fn check_tool(id: ToolId, state: &mut ToolState, forbidden: &[PathBuf], fresh: bool) {
     let result = (|| -> std::result::Result<(), &'static str> {
         let configured = state.resolved_path.clone().ok_or("no path is configured")?;
         let path = configured
@@ -393,7 +464,8 @@ fn check_tool(id: ToolId, state: &mut ToolState, forbidden: &[PathBuf]) {
         if is_program(id) && meta.mode() & 0o111 == 0 {
             return Err("the file is not executable");
         }
-        let sha = file_sha256(&path).map_err(|_| "the file cannot be read or is too large")?;
+        let sha =
+            file_sha256(&path, fresh).map_err(|_| "the file cannot be read or is too large")?;
         state.sha256 = Some(sha.clone());
         if state
             .required_sha256
@@ -477,15 +549,12 @@ fn role_uses(name: &str, lane: Lane, cfg: &Config) -> bool {
     }
 }
 
-/// Whether this installation role uses the field and accepts a change of it.
-fn supports(name: &str, lane: Lane) -> bool {
-    let Ok((mut cfg, path)) = Config::load() else {
-        return false;
-    };
-    if !role_uses(name, lane, &cfg) {
+/// Whether this installation role uses the field and accepts a change of it,
+/// using an already loaded baseline configuration without re-reading disk.
+fn supports_with(cfg: &Config, path: &Path, base: &Baseline, name: &str, lane: Lane) -> bool {
+    if !role_uses(name, lane, cfg) {
         return false;
     }
-    let base = baseline(&cfg, machine(&cfg));
     // A tool that is part of a role object is already what the role uses.
     if name
         .strip_prefix("tools.")
@@ -495,10 +564,11 @@ fn supports(name: &str, lane: Lane) -> bool {
         return true;
     }
     sample(name)
-        .and_then(|sample| worker_settings::apply(&base, &sample))
+        .and_then(|sample| worker_settings::apply(base, &sample))
         .and_then(|(out, _)| {
-            overlay(&mut cfg, &out);
-            cfg.validate(&path, name == "directories")
+            let mut trial = cfg.clone();
+            overlay(&mut trial, &out);
+            trial.validate(path, name == "directories")
         })
         .is_ok()
 }
@@ -512,19 +582,23 @@ fn virtual_environment(path: &Path) -> bool {
 }
 
 /// The configuration of one request. A probe checks all tools and reports
-/// their versions; a job checks only what the settings replace.
+/// their versions; a job checks only what the settings replace; staging skips
+/// tool and executable hashing.
 pub fn build(
     settings: &Settings,
-    probe: bool,
+    mode: BuildMode,
     source: Option<&Path>,
 ) -> Result<(Config, PathBuf, Applied)> {
+    let probe = mode == BuildMode::Probe;
+    let staging = mode == BuildMode::Staging;
+    let fresh = mode == BuildMode::Recheck;
     settings.verify()?;
     let (mut cfg, path) = Config::load()?;
     let limits = machine(&cfg);
     let base = baseline(&cfg, limits);
     let overrides = &settings.overrides;
     for name in requested(overrides)? {
-        if !supports(&name, settings.lane) {
+        if !supports_with(&cfg, &path, &base, &name, settings.lane) {
             return Err(Invalid {
                 field: name,
                 reason: "this worker role does not use this setting".into(),
@@ -541,6 +615,7 @@ pub fn build(
             out.engine_env.insert(key.into(), threads.clone());
         }
     }
+    let base_cfg = probe.then(|| cfg.clone());
     overlay(&mut cfg, &out);
     let mut private = private_state(&cfg);
     private.extend(out.source_roots.iter().cloned());
@@ -563,73 +638,82 @@ pub fn build(
     cfg.validate(&path, overrides.directories.is_some())
         .context("settings are not valid for this worker installation")?;
 
-    let requested_directories = overrides.directories.as_deref().unwrap_or_default();
-    let guarded = protected(&cfg, &path);
-    for state in &mut effective.directories {
-        let checked = check_directory(&state.path, &guarded);
-        state.ok = checked.is_ok();
-        state.reason = checked.err().map(str::to_owned);
-        if !state.ok && requested_directories.contains(&state.path) {
-            cfg.source_roots.retain(|root| *root != state.path);
+    if !staging {
+        let requested_directories = overrides.directories.as_deref().unwrap_or_default();
+        let guarded = protected(&cfg, &path);
+        for state in &mut effective.directories {
+            let checked = check_directory(&state.path, &guarded);
+            state.ok = checked.is_ok();
+            state.reason = checked.err().map(str::to_owned);
+            if !state.ok && requested_directories.contains(&state.path) {
+                cfg.source_roots.retain(|root| *root != state.path);
+            }
         }
-    }
 
-    let mut forbidden = private_state(&cfg);
-    forbidden.extend(out.source_roots.iter().cloned());
-    let deadline = Instant::now() + VERSION_BUDGET;
-    let choices = overrides.tools.clone().unwrap_or_default();
-    effective
-        .tools
-        .retain(|id, _| probe || choices.contains_key(id));
-    for (&id, state) in &mut effective.tools {
-        let choice = choices.get(&id);
-        let installed = match id.target() {
-            ToolTarget::Env { key, .. } => base.engine_env.get(key).map(PathBuf::from),
-            ToolTarget::Field(_) => base.fields.get(&id).cloned(),
-        };
-        // A probe measures the hash of a new tool; the caller saves both.
-        if probe
-            && choice.is_some_and(|c| c.sha256.is_none() && installed.as_deref() != Some(&c.path))
-        {
-            state.required_sha256 = None;
-        }
-        check_tool(id, state, if choice.is_some() { &forbidden } else { &[] });
-        // The configured path can be a link that selects the behaviour.
-        let started = choice.map(|c| c.path.as_path()).or(installed.as_deref());
-        if state.ok && probe && is_program(id) && !runs_arguments(id) {
-            state.version = started.and_then(|path| version(path, deadline));
-        }
-        // A chosen tool runs by the path that was checked.
-        let run = match (choice, &state.resolved_path) {
-            (Some(_), _) if !state.ok => Some(PathBuf::from(UNAVAILABLE)),
-            (Some(choice), Some(canonical)) if !virtual_environment(&choice.path) => {
-                Some(canonical.clone())
-            }
-            _ => None,
-        };
-        if let Some(path) = run {
-            match (id.target(), path.to_str()) {
-                (ToolTarget::Env { key, .. }, Some(path)) => {
-                    cfg.engine_env.insert(key.into(), path.into());
-                }
-                (ToolTarget::Env { key, .. }, None) => {
-                    cfg.engine_env.insert(key.into(), UNAVAILABLE.into());
-                }
-                (ToolTarget::Field(_), _) => set_field(&mut cfg, id, path),
-            }
-        }
-    }
-    if probe {
+        let mut forbidden = private_state(&cfg);
+        forbidden.extend(out.source_roots.iter().cloned());
+        let deadline = Instant::now() + VERSION_BUDGET;
+        let choices = overrides.tools.clone().unwrap_or_default();
         effective
-            .supported
-            .retain(|name| supports(name, settings.lane));
-        // A value that nothing reads is not reported as applied.
-        effective
-            .values
-            .retain(|name, _| effective.supported.contains(name));
+            .tools
+            .retain(|id, _| probe || choices.contains_key(id));
+        for (&id, state) in &mut effective.tools {
+            let choice = choices.get(&id);
+            let installed = match id.target() {
+                ToolTarget::Env { key, .. } => base.engine_env.get(key).map(PathBuf::from),
+                ToolTarget::Field(_) => base.fields.get(&id).cloned(),
+            };
+            // A probe measures the hash of a new tool; the caller saves both.
+            if probe
+                && choice
+                    .is_some_and(|c| c.sha256.is_none() && installed.as_deref() != Some(&c.path))
+            {
+                state.required_sha256 = None;
+            }
+            check_tool(
+                id,
+                state,
+                if choice.is_some() { &forbidden } else { &[] },
+                fresh,
+            );
+            // The configured path can be a link that selects the behaviour.
+            let started = choice.map(|c| c.path.as_path()).or(installed.as_deref());
+            if state.ok && probe && is_program(id) && !runs_arguments(id) {
+                state.version = started.and_then(|path| version(path, deadline));
+            }
+            // A chosen tool runs by the path that was checked.
+            let run = match (choice, &state.resolved_path) {
+                (Some(_), _) if !state.ok => Some(PathBuf::from(UNAVAILABLE)),
+                (Some(choice), Some(canonical)) if !virtual_environment(&choice.path) => {
+                    Some(canonical.clone())
+                }
+                _ => None,
+            };
+            if let Some(path) = run {
+                match (id.target(), path.to_str()) {
+                    (ToolTarget::Env { key, .. }, Some(path)) => {
+                        cfg.engine_env.insert(key.into(), path.into());
+                    }
+                    (ToolTarget::Env { key, .. }, None) => {
+                        cfg.engine_env.insert(key.into(), UNAVAILABLE.into());
+                    }
+                    (ToolTarget::Field(_), _) => set_field(&mut cfg, id, path),
+                }
+            }
+        }
+        if probe {
+            let base_cfg = base_cfg.as_ref().expect("probe keeps base config");
+            effective
+                .supported
+                .retain(|name| supports_with(base_cfg, &path, &base, name, settings.lane));
+            // A value that nothing reads is not reported as applied.
+            effective
+                .values
+                .retain(|name, _| effective.supported.contains(name));
+        }
+        debug_assert!(!choices.contains_key(&NOT_A_PATH));
+        effective.worker_build = file_sha256(Path::new("/proc/self/exe"), false)?;
     }
-    debug_assert!(!choices.contains_key(&NOT_A_PATH));
-    effective.worker_build = file_sha256(Path::new("/proc/self/exe"))?;
     if let (Some(proof), Some(source)) = (&settings.proof, source) {
         let index = weight_source::prepare::index_path(&cfg.root, proof, source);
         cfg.engine_env.insert(

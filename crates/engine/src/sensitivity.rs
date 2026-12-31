@@ -205,12 +205,11 @@ fn observations(
 fn selection(model: &Path, req: &Request) -> Result<Vec<Tensor>> {
     let model = Model::open(model, Namespace::Stock)?;
     ensure!(
-        matches!(model.architecture.as_str(), "qwen2" | "llama"),
-        "sensitivity requires a dense Qwen2 or Llama GGUF"
-    );
-    ensure!(
-        model.tensors.values().all(|t| matches!(t.ty, 0 | 30)),
-        "sensitivity requires F32 or BF16 GGUF weights"
+        model
+            .tensors
+            .values()
+            .all(|t| matches!(t.ty, 0 | 1 | 24..=27 | 30)),
+        "sensitivity requires F32, F16 or BF16 GGUF weights"
     );
     let named: BTreeSet<_> = req.tensors.iter().collect();
     let layers: BTreeSet<_> = req.layers.iter().copied().collect();

@@ -23,12 +23,12 @@ pub(crate) struct PrivateGguf {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Convert {
-    pub(super) sha256: String,
-    pub(super) assets_id: String,
+pub(crate) struct Convert {
+    pub(crate) sha256: String,
+    pub(crate) assets_id: String,
 }
 
-pub(super) async fn convert(
+pub(crate) async fn convert(
     axum::extract::State(app): axum::extract::State<Arc<App>>,
     Path(id): Path<String>,
     headers: HeaderMap,

@@ -84,4 +84,28 @@ impl Store {
         )?;
         Ok(())
     }
+
+    pub fn existing_scratch_ids(
+        &self,
+        ids: &[String],
+    ) -> Result<std::collections::BTreeSet<String>> {
+        let mut found = std::collections::BTreeSet::new();
+        if ids.is_empty() {
+            return Ok(found);
+        }
+        for chunk in ids.chunks(500) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!("SELECT id FROM scratch_revisions WHERE id IN ({placeholders})");
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                row.get::<_, String>(0)
+            })?;
+            for id in rows {
+                found.insert(id?);
+            }
+        }
+        Ok(found)
+    }
 }

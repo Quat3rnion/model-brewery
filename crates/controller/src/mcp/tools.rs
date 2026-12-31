@@ -1,4 +1,4 @@
-use super::page::{MAX_LIMIT, Select, fitting};
+use super::page::{MAX_LIMIT, Select, fitting, size as json_size};
 use crate::idempotency;
 use axum::{
     Router,
@@ -6,14 +6,21 @@ use axum::{
     http::{Method, Request, StatusCode, header},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use futures_util::StreamExt as _;
 use serde_json::{Map, Value, json};
-use std::{collections::BTreeMap, time::Duration};
-use tokio::time::{Instant, sleep_until};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::time::{Instant, sleep_until, timeout_at};
 use tower::ServiceExt;
 
 const API: &str = include_str!("../../../../api/openapi.json");
 const DATA_MAX: usize = 4 * 1024 * 1024;
-const WAIT_MS_MAX: u64 = 5000;
+const WAIT_MS_MAX: u64 = 30_000;
+const MIN_DEF_SAVINGS: usize = 80;
+const ROOT_COMBINATORS: &[&str] = &["oneOf", "anyOf", "allOf", "not"];
 
 // Never select a route from a client-supplied URL, method or operation ID.
 const ROUTES: &[(&str, &str, &str)] = &[
@@ -33,6 +40,10 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("update_prompt", "put", "/api/prompts/{id}"),
     ("delete_prompt", "delete", "/api/prompts/{id}"),
     ("list_conversions", "get", "/api/conversions/history"),
+    ("list_flows", "get", "/api/flows"),
+    ("get_flow", "get", "/api/flows/{id}"),
+    ("create_flow", "post", "/api/flows"),
+    ("cancel_flow", "post", "/api/flows/{id}/cancel"),
     ("list_jobs", "get", "/api/jobs"),
     ("get_conversion", "get", "/api/conversions/{id}"),
     ("create_conversion", "post", "/api/conversions"),
@@ -130,6 +141,11 @@ const ROUTES: &[(&str, &str, &str)] = &[
         "ablate_direction",
         "post",
         "/api/scratch/{id}/ablate_direction",
+    ),
+    (
+        "contrastive_lora",
+        "post",
+        "/api/scratch/{id}/contrastive-lora",
     ),
     ("rotate_neurons", "post", "/api/scratch/{id}/rotate_neurons"),
     ("list_rotation_lists", "get", "/api/rotation-lists"),
@@ -234,6 +250,7 @@ const PARTIAL: &[&str] = &[
     "get_checks",
     "get_conversion",
     "get_finding",
+    "get_flow",
     "get_gguf_catalog",
     "get_job",
     "get_profile_catalog",
@@ -253,7 +270,11 @@ const FINDINGS_PAGE: u64 = 20;
 
 /// History tools page with the cursor of the controller, and the key of their
 /// rows.
-const HISTORY: &[(&str, &str)] = &[("list_jobs", "jobs"), ("list_conversions", "conversions")];
+const HISTORY: &[(&str, &str)] = &[
+    ("list_jobs", "jobs"),
+    ("list_conversions", "conversions"),
+    ("list_flows", "flows"),
+];
 const HISTORY_PAGE: u64 = 20;
 
 /// The controller pages findings with a cursor. Keep what fits one turn and
@@ -364,7 +385,7 @@ pub(crate) struct Server {
     routes: BTreeMap<&'static str, Route>,
     trace_views: BTreeMap<&'static str, Route>,
     capabilities: Route,
-    catalog: Value,
+    catalog: Arc<Value>,
     job_kinds: BTreeMap<String, Value>,
 }
 
@@ -398,6 +419,12 @@ impl Server {
                         .remove("interventions");
                     route.schema.as_object_mut().unwrap().remove("anyOf");
                 }
+                if name == "create_flow" {
+                    route.schema["properties"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("preauthorize_publish");
+                }
                 (name, route)
             })
             .collect();
@@ -422,8 +449,17 @@ impl Server {
                 "get_conversion" => {
                     "Read state, stage, job_ids, stage_progress and GGUF quality_status. not_checked means structural-only. Use get_job for the runtime metrics or private export receipt. Running includes a queued child. Stop on failure. Success is not release qualification."
                 }
-                "cancel_conversion" | "cancel_job" => {
+                "cancel_conversion" | "cancel_job" | "cancel_flow" => {
                     "Request cancellation only if the user asks or your own submission was incorrect. Poll until terminal; a timeout does not prove cancellation."
+                }
+                "list_flows" => {
+                    "List automation flows, newest first, one page at a time using cursor pagination."
+                }
+                "get_flow" => {
+                    "Read one automation flow, its step statuses and outputs, and live child_state summaries for linked conversions, rotation searches, scratch revisions, and jobs. Results are not release-qualified."
+                }
+                "create_flow" => {
+                    "Create and start an automation flow DAG. MCP enforces preauthorize_publish false and requires an ancestor approval_gate before every publish_hf step; only the operator can approve gates in the workbench or REST API. Save the idempotency_key and retry only with the same key and arguments. Results are not release-qualified."
                 }
                 "get_gguf_catalog" => {
                     "Read the pinned GGUF presets and tensor types. Use only catalog entries and supply an imatrix when the entry requires it. A catalog entry does not prove worker or source support."
@@ -503,6 +539,9 @@ impl Server {
                 "reproduce_heretic" => {
                     "Import a verified community Heretic v4 manifest using a matching pinned Library SafeTensors download. A Brewery journal is not a v4 manifest. Read get_job for the scratch child and use run_checks after conversion."
                 }
+                "contrastive_lora" => {
+                    "Queue a bounded KL-anchored Contrastive LoRA / DPO scratch edit on a SafeTensors or indexed HF scratch parent. Uses only the tune/fit split of an operator-registered evaluation set; never reads screen or final_gate. Merges LoRA deltas into a private BF16 SafeTensors scratch child. Poll get_job for scratch_id, final_loss, and mean_kl. Results are not release-qualified."
+                }
                 "run_checks" => {
                     "Check the exact scratch child. For native HGN, pass id and sha256 without behavior_direction or registered_marker. The source worker audits the stored writers and compares CPU forward scores with the immediate parent. For SafeTensors, convert both revisions with identical GGUF assets. Use behavior_direction.prompt_sets for held-out behavior scores or registered_marker to score one evaluation partition listed by list_evaluation_sets. Reserve final_gate for final evaluation. thresholds sets operator limits on measured metrics: smoke and behavior pass or fail against them and report measured without them. Poll get_job if queued and read get_checks."
                 }
@@ -567,6 +606,10 @@ impl Server {
                     "limit",
                     json!({"type":"integer","minimum":1,"maximum":MAX_LIMIT}),
                 );
+                add(
+                    "compact",
+                    json!({"type":"boolean","default":false,"description":"Outline large results to fit one agent turn with JSON Pointers for omitted parts."}),
+                );
                 if !listed {
                     add(
                         "pointer",
@@ -574,54 +617,46 @@ impl Server {
                     );
                 }
             }
+            strip_root_combinators(&mut schema);
+            prune_unused_defs(&mut schema);
             tools.push(tool(name, description, schema, route.read_only));
         }
-        let variants: Vec<_> = trace_views
-            .iter()
-            .map(|(&view, route)| {
-                let mut schema = route.schema.clone();
-                schema["properties"]["view"] = json!({"const":view});
-                schema["required"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(json!("view"));
-                schema
-            })
-            .collect();
         let mut trace_props = Map::new();
-        for schema in &variants {
-            trace_props.extend(object(&schema["properties"]).clone());
+        for route in trace_views.values() {
+            trace_props.extend(object(&route.schema["properties"]).clone());
         }
-        trace_props.insert("view".into(), json!({"type":"string","enum":TRACE_VIEWS.iter().map(|(view, _)| view).collect::<Vec<_>>()}));
-        tools.push(tool("read_trace", "Read a trace manifest, tensor slice, logit lens or model logits. Limit large reads with the layer and token range filters.",
-            json!({"type":"object","properties":trace_props,"required":["id","view"],"oneOf":variants}), true));
-        let job_kinds = routes["create_job"].schema["oneOf"]
-            .as_array()
-            .expect("job variants")
-            .iter()
-            .flat_map(|variant| {
-                let mut rules = variant.clone();
-                // The fields of every kind are in the tool declaration already.
-                if let Some(parts) = rules["allOf"].as_array_mut() {
-                    parts.retain(|part| part["properties"]["kind"]["enum"].as_array().is_none());
-                }
-                kinds(variant)
-                    .into_iter()
-                    .map(move |kind| (kind, rules.clone()))
-            })
-            .collect();
+        trace_props.insert(
+            "view".into(),
+            json!({
+                "type": "string",
+                "enum": TRACE_VIEWS.iter().map(|(view, _)| view).collect::<Vec<_>>(),
+                "description": "Trace view to read: manifest, tensor, logit_lens, or model_logits."
+            }),
+        );
+        tools.push(tool(
+            "read_trace",
+            "Read a trace manifest, tensor slice, logit lens or model logits. Limit large reads with the layer and token range filters.",
+            json!({
+                "type": "object",
+                "properties": trace_props,
+                "required": ["id", "view"],
+                "additionalProperties": false
+            }),
+            true,
+        ));
+        let job_kinds = extract_job_kinds(&contract);
         Self {
             api,
             capabilities: Route::new(&contract, "get", CAPABILITIES, None),
             routes,
             trace_views,
-            catalog: json!({"tools":tools}),
+            catalog: Arc::new(json!({"tools":tools})),
             job_kinds,
         }
     }
 
-    pub(crate) fn list(&self) -> Value {
-        self.catalog.clone()
+    pub(crate) fn list(&self) -> Arc<Value> {
+        Arc::clone(&self.catalog)
     }
 
     /// Whether a call of this tool writes to the workbench.
@@ -634,7 +669,7 @@ impl Server {
         &self.job_kinds
     }
 
-    pub(crate) async fn call(&self, params: &Value) -> Result<Value, &'static str> {
+    pub(crate) async fn call(&self, params: &Value) -> Result<Value, String> {
         self.call_as(params, crate::findings::Caller::ExternalMcp)
             .await
     }
@@ -643,18 +678,21 @@ impl Server {
         &self,
         params: &Value,
         caller: crate::findings::Caller,
-    ) -> Result<Value, &'static str> {
-        let name = params["name"].as_str().ok_or("tool name is required")?;
+    ) -> Result<Value, String> {
+        let name = params["name"]
+            .as_str()
+            .ok_or_else(|| "tool name is required".to_owned())?;
         let mut args = match params.get("arguments") {
             Some(value) => value
                 .as_object()
-                .ok_or("arguments must be an object")?
+                .ok_or_else(|| "arguments must be an object".to_owned())?
                 .clone(),
             None => Map::new(),
         };
         let capabilities_only = if name == "get_state" {
             args.remove("capabilities_only").map_or(Ok(false), |flag| {
-                flag.as_bool().ok_or("capabilities_only must be a boolean")
+                flag.as_bool()
+                    .ok_or_else(|| "capabilities_only must be a boolean".to_owned())
             })?
         } else {
             false
@@ -664,15 +702,17 @@ impl Server {
         } else if name == "read_trace" {
             args.remove("view")
                 .and_then(|v| self.trace_views.get(v.as_str()?))
-                .ok_or("read_trace requires a supported view")?
+                .ok_or_else(|| "read_trace requires a supported view".to_owned())?
         } else {
-            self.routes.get(name).ok_or("unknown tool")?
+            self.routes
+                .get(name)
+                .ok_or_else(|| "unknown tool".to_owned())?
         };
         let wait_ms = if name == "get_job" {
             args.remove("wait_ms").map_or(Ok(0), |ms| {
                 ms.as_u64()
                     .filter(|ms| *ms <= WAIT_MS_MAX)
-                    .ok_or("wait_ms must be an integer from 0 to 5000")
+                    .ok_or_else(|| format!("wait_ms must be an integer from 0 to {WAIT_MS_MAX}"))
             })?
         } else {
             0
@@ -683,7 +723,7 @@ impl Server {
                 .and_then(|o| o.get("feature_steering"))
                 .is_some_and(Value::is_object)
         {
-            return Err("steer_feature requires options.feature_steering");
+            return Err("steer_feature requires options.feature_steering".into());
         }
         if name == "create_direction_intervention"
             && !args
@@ -691,7 +731,20 @@ impl Server {
                 .and_then(Value::as_array)
                 .is_some_and(|rules| !rules.is_empty())
         {
-            return Err("create_direction_intervention requires nonempty direction_rules");
+            return Err("create_direction_intervention requires nonempty direction_rules".into());
+        }
+        if name == "create_flow" {
+            if args.contains_key("preauthorize_publish") {
+                return Err(
+                    "preauthorize_publish is operator-only and cannot be set via MCP".into(),
+                );
+            }
+            if flow_has_ungated_publish(&args) {
+                return Err(
+                    "create_flow via MCP requires an ancestor approval_gate before every publish_hf step"
+                        .into(),
+                );
+            }
         }
         let list = LISTS.iter().find(|&&(list, _)| list == name);
         let select = if list.is_some() || PARTIAL.contains(&name) {
@@ -699,8 +752,8 @@ impl Server {
         } else {
             Select::default()
         };
-        // External clients have the larger MCP limit and get the whole part.
-        let fit = matches!(caller, crate::findings::Caller::Builtin(_));
+        // External clients get the whole part unless they opt into compact output.
+        let fit = matches!(caller, crate::findings::Caller::Builtin(_)) || select.compact();
         let findings_limit = (name == "list_findings").then(|| {
             args.entry("limit")
                 .or_insert(json!(FINDINGS_PAGE))
@@ -715,29 +768,30 @@ impl Server {
         // cursor only the controller can give.
         let mut again = history.map(|&(_, key)| (key, args.clone()));
         let (mut path, key, allow_duplicate, body) = route.request(args)?;
-        let deadline = Instant::now() + Duration::from_millis(wait_ms);
-        let result = loop {
-            let result = match self
+        let result = if wait_ms > 0 && name == "get_job" {
+            let deadline = Instant::now() + Duration::from_millis(wait_ms);
+            match self
+                .wait_for_job(route, &path, caller.clone(), deadline)
+                .await
+            {
+                Ok(result) => result,
+                Err(result) => return Ok(result),
+            }
+        } else {
+            match self
                 .send(
                     route,
                     &path,
                     key.as_deref(),
                     allow_duplicate,
-                    body.clone(),
+                    body,
                     caller.clone(),
                 )
                 .await
             {
                 Ok(result) => result,
                 Err(result) => return Ok(result),
-            };
-            if wait_ms == 0
-                || Instant::now() >= deadline
-                || !matches!(result["state"].as_str(), Some("queued" | "running"))
-            {
-                break result;
             }
-            sleep_until(deadline.min(Instant::now() + Duration::from_millis(250))).await;
         };
         let mut result = result;
         if fit && let Some((rows, mut args)) = again.take() {
@@ -770,6 +824,119 @@ impl Server {
             select.apply(data, fit)?
         };
         Ok(content(data, false))
+    }
+
+    /// Wait for a job to reach a terminal state using the controller's SSE
+    /// state feed, falling back to bounded adaptive polling if SSE is unavailable.
+    async fn wait_for_job(
+        &self,
+        route: &Route,
+        path: &str,
+        caller: crate::findings::Caller,
+        deadline: Instant,
+    ) -> Result<Value, Value> {
+        let initial = self
+            .send(route, path, None, false, Vec::new(), caller.clone())
+            .await?;
+        if Instant::now() >= deadline
+            || !matches!(initial["state"].as_str(), Some("queued" | "running"))
+        {
+            return Ok(initial);
+        }
+        let job_id = path
+            .strip_prefix("/jobs/")
+            .map(|rest| rest.split('?').next().unwrap_or(rest))
+            .unwrap_or_default();
+        let mut fallback_ms: u64 = 250;
+        loop {
+            if Instant::now() >= deadline {
+                return self
+                    .send(route, path, None, false, Vec::new(), caller.clone())
+                    .await;
+            }
+            let event_req = Request::builder()
+                .method(Method::GET)
+                .uri("/events")
+                .body(Body::empty())
+                .expect("static events request");
+            let response = self
+                .api
+                .clone()
+                .oneshot(event_req)
+                .await
+                .expect("Axum Router has an infallible service error type");
+            if response.status() == StatusCode::OK {
+                // Re-read once after subscribing so any transition right before
+                // the cursor snapshot is observed immediately.
+                let latest = self
+                    .send(route, path, None, false, Vec::new(), caller.clone())
+                    .await?;
+                if Instant::now() >= deadline
+                    || !matches!(latest["state"].as_str(), Some("queued" | "running"))
+                {
+                    return Ok(latest);
+                }
+                let mut stream = response.into_body().into_data_stream();
+                let mut buf = String::new();
+                let mut saw_resync = false;
+                let mut saw_terminal = false;
+                while Instant::now() < deadline {
+                    match timeout_at(deadline, stream.next()).await {
+                        Ok(Some(Ok(chunk))) => {
+                            if buf.len() + chunk.len() > 64 * 1024 {
+                                buf.clear();
+                                saw_resync = true;
+                                break;
+                            }
+                            buf.push_str(&String::from_utf8_lossy(&chunk));
+                            while let Some(pos) = buf.find('\n') {
+                                let line = buf[..pos].trim_end_matches('\r').to_owned();
+                                buf.drain(..=pos);
+                                if let Some(data) = line.strip_prefix("data:")
+                                    && let Ok(event) = serde_json::from_str::<Value>(data.trim())
+                                {
+                                    if event.get("reason").is_some() {
+                                        saw_resync = true;
+                                        break;
+                                    }
+                                    if event["kind"] == "job.updated"
+                                        && event["entity_id"] == job_id
+                                        && !matches!(
+                                            event["state"].as_str(),
+                                            Some("queued" | "running")
+                                        )
+                                    {
+                                        saw_terminal = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if saw_terminal || saw_resync {
+                                break;
+                            }
+                        }
+                        Ok(Some(Err(_))) | Ok(None) | Err(_) => break,
+                    }
+                }
+                drop(stream);
+                if saw_resync && Instant::now() < deadline {
+                    continue;
+                }
+                return self
+                    .send(route, path, None, false, Vec::new(), caller.clone())
+                    .await;
+            }
+            sleep_until(deadline.min(Instant::now() + Duration::from_millis(fallback_ms))).await;
+            fallback_ms = (fallback_ms * 2).min(1000);
+            let latest = self
+                .send(route, path, None, false, Vec::new(), caller.clone())
+                .await?;
+            if Instant::now() >= deadline
+                || !matches!(latest["state"].as_str(), Some("queued" | "running"))
+            {
+                return Ok(latest);
+            }
+        }
     }
 
     async fn send(
@@ -875,13 +1042,13 @@ impl Route {
         } else if let Some(schema) = body["content"]["application/json"].get("schema") {
             body_kind = BodyKind::Json;
             match path {
-                "/api/jobs" => job_schema(contract, schema),
+                "/api/jobs" => job_schema(contract),
                 "/api/profiles" => profile_schema(contract, schema),
-                _ => resolve(contract, schema),
+                _ => resolve_with_defs(contract, schema),
             }
         } else if let Some(schema) = body["content"]["multipart/form-data"].get("schema") {
             body_kind = BodyKind::Multipart;
-            let mut schema = resolve(contract, schema);
+            let mut schema = resolve_with_defs(contract, schema);
             schema["properties"]["weights"] = json!({
                 "type":"string", "contentEncoding":"base64",
                 "description":"Base64 SafeTensors bytes. The MCP request limit is 256 KiB including metadata; upload larger files with the workbench API."
@@ -968,37 +1135,42 @@ impl Route {
     fn request(
         &self,
         mut args: Map<String, Value>,
-    ) -> Result<(String, Option<String>, bool, Vec<u8>), &'static str> {
-        if !args
-            .keys()
-            .all(|key| object(&self.schema["properties"]).contains_key(key))
-        {
-            return Err("unknown tool argument");
+    ) -> Result<(String, Option<String>, bool, Vec<u8>), String> {
+        let props = object(&self.schema["properties"]);
+        if let Some(unknown) = args.keys().find(|key| !props.contains_key(*key)) {
+            return Err(format!(
+                "unknown tool argument: {}",
+                sanitize_arg_name(unknown)
+            ));
         }
-        if !self.schema["required"]
+        if let Some(missing) = self.schema["required"]
             .as_array()
             .unwrap()
             .iter()
-            .all(|key| args.contains_key(key.as_str().unwrap()))
+            .filter_map(Value::as_str)
+            .find(|key| !args.contains_key(*key))
         {
-            return Err("missing required tool argument");
+            return Err(format!("missing required tool argument: {missing}"));
         }
-        let key = if object(&self.schema["properties"]).contains_key("idempotency_key") {
+        let key = if props.contains_key("idempotency_key") {
             let key = args
                 .remove("idempotency_key")
                 .and_then(|v| v.as_str().map(str::to_owned))
                 .filter(|key| idempotency::valid_key(key))
-                .ok_or("invalid idempotency_key")?;
+                .ok_or_else(|| "invalid idempotency_key".to_owned())?;
             Some(key)
         } else {
             None
         };
         let allow_duplicate = args.remove("allow_duplicate").map_or(Ok(false), |flag| {
-            flag.as_bool().ok_or("allow_duplicate must be a boolean")
+            flag.as_bool()
+                .ok_or_else(|| "allow_duplicate must be a boolean".to_owned())
         })?;
         let mut path = self.path.to_owned();
         for name in &self.path_params {
-            let value = args.remove(name).ok_or("missing path argument")?;
+            let value = args
+                .remove(name)
+                .ok_or_else(|| format!("missing path argument: {name}"))?;
             let value = match name.as_str() {
                 "id" | "revision"
                     if name == "revision"
@@ -1007,23 +1179,25 @@ impl Route {
                     value
                         .as_str()
                         .filter(|id| brewery_worker::is_digest(id))
-                        .ok_or("argument must be a SHA-256 digest")?
+                        .ok_or_else(|| format!("{name} must be a SHA-256 digest"))?
                         .to_owned()
                 }
                 "id" => {
-                    let id = value.as_str().ok_or("id must be a controller UUID")?;
+                    let id = value
+                        .as_str()
+                        .ok_or_else(|| "id must be a controller UUID".to_owned())?;
                     uuid::Uuid::try_parse(id)
                         .ok()
                         .filter(|uuid| uuid.hyphenated().to_string() == id)
-                        .ok_or("id must be a controller UUID")?;
+                        .ok_or_else(|| "id must be a controller UUID".to_owned())?;
                     id.to_owned()
                 }
                 "version" => value
                     .as_u64()
                     .filter(|v| (1..=u32::MAX as u64).contains(v))
-                    .ok_or("version must be a positive 32-bit integer")?
+                    .ok_or_else(|| "version must be a positive 32-bit integer".to_owned())?
                     .to_string(),
-                _ => return Err("unsupported path argument"),
+                _ => return Err(format!("unsupported path argument: {name}")),
             };
             path = path.replace(&format!("{{{name}}}"), &value);
         }
@@ -1045,7 +1219,7 @@ impl Route {
                         .map(str::to_owned),
                     _ => None,
                 }
-                .ok_or("invalid query argument")?;
+                .ok_or_else(|| format!("invalid query argument: {name}"))?;
                 path.push(separator);
                 path.push_str(name);
                 path.push('=');
@@ -1062,6 +1236,71 @@ impl Route {
             Vec::new()
         };
         Ok((path, key, allow_duplicate, body))
+    }
+}
+
+fn flow_has_ungated_publish(args: &Map<String, Value>) -> bool {
+    let Some(steps) = args.get("steps").and_then(Value::as_array) else {
+        return false;
+    };
+    let mut kinds: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut deps: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for step in steps {
+        let Some(step_id) = step.get("step_id").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some(kind) = step.get("kind").and_then(Value::as_str) {
+            kinds.insert(step_id, kind);
+        }
+        let step_deps = step
+            .get("depends_on")
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        deps.insert(step_id, step_deps);
+    }
+    for step in steps {
+        if step.get("kind").and_then(Value::as_str) != Some("publish_hf") {
+            continue;
+        }
+        let Some(step_id) = step.get("step_id").and_then(Value::as_str) else {
+            return true;
+        };
+        let mut stack: Vec<&str> = deps.get(step_id).cloned().unwrap_or_default();
+        let mut visited: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        let mut has_gate = false;
+        while let Some(ancestor) = stack.pop() {
+            if !visited.insert(ancestor) {
+                continue;
+            }
+            if kinds.get(ancestor).copied() == Some("approval_gate") {
+                has_gate = true;
+                break;
+            }
+            if let Some(parent_deps) = deps.get(ancestor) {
+                stack.extend(parent_deps.iter().copied());
+            }
+        }
+        if !has_gate {
+            return true;
+        }
+    }
+    false
+}
+
+fn sanitize_arg_name(name: &str) -> String {
+    let mut clean: String = name
+        .chars()
+        .filter(|c| c.is_ascii_graphic() && !c.is_control())
+        .take(64)
+        .collect();
+    if name.len() > 64 {
+        clean.push_str("...");
+    }
+    if clean.is_empty() {
+        "<invalid>".to_owned()
+    } else {
+        clean
     }
 }
 
@@ -1094,21 +1333,40 @@ fn multipart(body: &[u8]) -> Result<(String, Vec<u8>), Value> {
     Ok((boundary, parts))
 }
 
-fn job_schema(contract: &Value, schema: &Value) -> Value {
-    let mut result = resolve(
+fn job_schema(contract: &Value) -> Value {
+    resolve_with_defs(
         contract,
         &contract["components"]["schemas"]["JobRequestFields"],
+    )
+}
+
+fn extract_job_kinds(contract: &Value) -> BTreeMap<String, Value> {
+    let body = resolve(
+        contract,
+        &contract["paths"]["/api/jobs"]["post"]["requestBody"],
     );
-    let mut variants = resolve(contract, &schema["oneOf"]);
+    let raw = &body["content"]["application/json"]["schema"]["oneOf"];
+    let mut variants = resolve(contract, raw);
     for variant in variants.as_array_mut().expect("job variants") {
-        // The outer schema closes the body and includes MCP header arguments.
-        // The repeated HTTP base in each branch must not reject those headers.
         for rules in variant["allOf"].as_array_mut().expect("job rules") {
             object_mut(rules).remove("additionalProperties");
         }
     }
-    result["oneOf"] = variants;
-    result
+    variants
+        .as_array()
+        .expect("job variants")
+        .iter()
+        .flat_map(|variant| {
+            let mut rules = variant.clone();
+            // The fields of every kind are in the tool declaration already.
+            if let Some(parts) = rules["allOf"].as_array_mut() {
+                parts.retain(|part| part["properties"]["kind"]["enum"].as_array().is_none());
+            }
+            kinds(variant)
+                .into_iter()
+                .map(move |kind| (kind, rules.clone()))
+        })
+        .collect()
 }
 
 /// The `kind` values that one job variant accepts.
@@ -1133,16 +1391,49 @@ fn kinds(variant: &Value) -> Vec<String> {
 }
 
 fn profile_schema(contract: &Value, schema: &Value) -> Value {
-    let mut result = resolve(contract, schema);
+    let resolved = resolve(contract, schema);
+    let variants = resolved["oneOf"].as_array().expect("profile variants");
     let mut props: Map<String, Value> = Map::new();
-    for variant in result["oneOf"].as_array().expect("profile variants") {
-        for key in object(&variant["properties"]).keys() {
-            // Validation and format-specific properties remain in oneOf.
-            props.insert(key.clone(), json!({}));
+    let mut common_required: Option<Vec<String>> = None;
+    for variant in variants {
+        for (key, prop) in object(&variant["properties"]) {
+            match props.get_mut(key) {
+                None => {
+                    props.insert(key.clone(), prop.clone());
+                }
+                Some(existing) if existing != prop => {
+                    let prev = existing.clone();
+                    if let Some(arr) = existing.get_mut("anyOf").and_then(Value::as_array_mut) {
+                        if !arr.contains(prop) {
+                            arr.push(prop.clone());
+                        }
+                    } else {
+                        *existing = json!({"anyOf": [prev, prop]});
+                    }
+                }
+                Some(_) => {}
+            }
         }
+        let req: Vec<String> = variant["required"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        common_required = Some(match common_required {
+            None => req,
+            Some(prev) => prev.into_iter().filter(|k| req.contains(k)).collect(),
+        });
     }
-    result["type"] = json!("object");
-    result["properties"] = json!(props);
+    let mut result = json!({
+        "type": "object",
+        "properties": props,
+        "required": common_required.unwrap_or_default(),
+    });
+    if let Some(description) = resolved.get("description") {
+        result["description"] = description.clone();
+    }
     result
 }
 
@@ -1159,9 +1450,6 @@ fn fixed_job_schema(contract: &Value, kind: &str) -> Value {
     let mut schema = base["JobRequestFields"].clone();
     schema["required"] = job["required"].clone();
     schema["description"] = job["description"].clone();
-    if let Some(variants) = job.get("oneOf") {
-        schema["oneOf"] = variants.clone();
-    }
     let props = schema["properties"].as_object_mut().unwrap();
     props.remove("kind");
     if kind != "trace" {
@@ -1184,19 +1472,209 @@ fn fixed_job_schema(contract: &Value, kind: &str) -> Value {
     }
     // Replace the generic options schema, not a composite $ref with siblings.
     props.insert("options".into(), job["properties"]["options"].clone());
-    resolve(contract, &schema)
+    resolve_with_defs(contract, &schema)
+}
+
+fn strip_root_combinators(schema: &mut Value) {
+    if let Some(root) = schema.as_object_mut() {
+        for key in ROOT_COMBINATORS {
+            root.remove(*key);
+        }
+        root.insert("type".into(), json!("object"));
+    }
+}
+
+fn schema_ref_name(reference: &str) -> Option<&str> {
+    reference.strip_prefix("#/components/schemas/")
+}
+
+fn ref_target<'a>(contract: &'a Value, reference: &str) -> &'a Value {
+    let path = reference
+        .strip_prefix("#/")
+        .expect("local OpenAPI reference");
+    contract
+        .pointer(&format!("/{path}"))
+        .expect("valid OpenAPI reference")
+}
+
+/// Resolve OpenAPI `$ref`s while hoisting repeated non-trivial component
+/// schemas into local `#/$defs/<Name>` entries.
+fn resolve_with_defs(contract: &Value, root: &Value) -> Value {
+    let mut size_cache: BTreeMap<String, usize> = BTreeMap::new();
+    let mut hoisted: BTreeSet<String> = BTreeSet::new();
+    // Converge hoisted set so refs used only inside a hoisted def aren't over-counted.
+    for _ in 0..4 {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut expanded_hoisted: BTreeSet<String> = BTreeSet::new();
+        count_refs(contract, root, &hoisted, &mut counts, &mut expanded_hoisted);
+        let mut next_hoisted = BTreeSet::new();
+        for (name, count) in counts {
+            if count < 2 {
+                continue;
+            }
+            let bytes = *size_cache.entry(name.clone()).or_insert_with(|| {
+                let target = &contract["components"]["schemas"][&name];
+                json_size(&resolve(contract, target))
+            });
+            let ref_overhead = count * (18 + name.len()) + name.len() + 4;
+            if (count - 1) * bytes >= ref_overhead + MIN_DEF_SAVINGS {
+                next_hoisted.insert(name);
+            }
+        }
+        if next_hoisted == hoisted {
+            break;
+        }
+        hoisted = next_hoisted;
+    }
+    let mut defs: Map<String, Value> = Map::new();
+    let mut resolved = resolve_using_defs(contract, root, &hoisted, &mut defs, false);
+    if !defs.is_empty()
+        && let Some(obj) = resolved.as_object_mut()
+    {
+        obj.insert("$defs".into(), Value::Object(defs));
+    }
+    resolved
+}
+
+fn count_refs(
+    contract: &Value,
+    value: &Value,
+    hoisted: &BTreeSet<String>,
+    counts: &mut BTreeMap<String, usize>,
+    expanded_hoisted: &mut BTreeSet<String>,
+) {
+    match value {
+        Value::Object(fields) => {
+            if let Some(reference) = fields.get("$ref").and_then(Value::as_str) {
+                let target = ref_target(contract, reference);
+                if let Some(name) = schema_ref_name(reference) {
+                    *counts.entry(name.to_owned()).or_insert(0) += 1;
+                    if hoisted.contains(name) {
+                        if expanded_hoisted.insert(name.to_owned()) {
+                            count_refs(contract, target, hoisted, counts, expanded_hoisted);
+                        }
+                        return;
+                    }
+                }
+                count_refs(contract, target, hoisted, counts, expanded_hoisted);
+                return;
+            }
+            for child in fields.values() {
+                count_refs(contract, child, hoisted, counts, expanded_hoisted);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                count_refs(contract, item, hoisted, counts, expanded_hoisted);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn resolve_using_defs(
+    contract: &Value,
+    value: &Value,
+    hoisted: &BTreeSet<String>,
+    defs: &mut Map<String, Value>,
+    allow_root_ref: bool,
+) -> Value {
+    match value {
+        Value::Object(fields) => {
+            if let Some(reference) = fields.get("$ref").and_then(Value::as_str) {
+                let target = ref_target(contract, reference);
+                if allow_root_ref
+                    && let Some(name) = schema_ref_name(reference)
+                    && hoisted.contains(name)
+                {
+                    if !defs.contains_key(name) {
+                        // Insert placeholder to guard against unexpected recursion.
+                        defs.insert(name.to_owned(), Value::Null);
+                        let body = resolve_using_defs(contract, target, hoisted, defs, false);
+                        defs.insert(name.to_owned(), body);
+                    }
+                    return json!({"$ref": format!("#/$defs/{name}")});
+                }
+                return resolve_using_defs(contract, target, hoisted, defs, false);
+            }
+            Value::Object(
+                fields
+                    .iter()
+                    .map(|(k, v)| {
+                        (
+                            k.clone(),
+                            resolve_using_defs(contract, v, hoisted, defs, true),
+                        )
+                    })
+                    .collect(),
+            )
+        }
+        Value::Array(values) => Value::Array(
+            values
+                .iter()
+                .map(|v| resolve_using_defs(contract, v, hoisted, defs, true))
+                .collect(),
+        ),
+        value => value.clone(),
+    }
+}
+
+fn prune_unused_defs(schema: &mut Value) {
+    let Some(obj) = schema.as_object_mut() else {
+        return;
+    };
+    let Some(Value::Object(mut defs)) = obj.remove("$defs") else {
+        return;
+    };
+    let mut used = BTreeSet::new();
+    collect_def_refs(&Value::Object(obj.clone()), &mut used);
+    // Transitively retain defs referenced from retained defs.
+    let mut frontier: Vec<String> = used.iter().cloned().collect();
+    while let Some(name) = frontier.pop() {
+        if let Some(def) = defs.get(&name) {
+            let mut nested = BTreeSet::new();
+            collect_def_refs(def, &mut nested);
+            for next in nested {
+                if used.insert(next.clone()) {
+                    frontier.push(next);
+                }
+            }
+        }
+    }
+    defs.retain(|k, _| used.contains(k));
+    if !defs.is_empty() {
+        obj.insert("$defs".into(), Value::Object(defs));
+    }
+}
+
+fn collect_def_refs(value: &Value, used: &mut BTreeSet<String>) {
+    match value {
+        Value::Object(fields) => {
+            if let Some(name) = fields
+                .get("$ref")
+                .and_then(Value::as_str)
+                .and_then(|r| r.strip_prefix("#/$defs/"))
+            {
+                used.insert(name.to_owned());
+            }
+            for child in fields.values() {
+                collect_def_refs(child, used);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_def_refs(item, used);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn resolve(contract: &Value, value: &Value) -> Value {
     match value {
         Value::Object(fields) => {
             if let Some(reference) = fields.get("$ref").and_then(Value::as_str) {
-                let path = reference
-                    .strip_prefix("#/")
-                    .expect("local OpenAPI reference");
-                let target = contract
-                    .pointer(&format!("/{path}"))
-                    .expect("valid OpenAPI reference");
+                let target = ref_target(contract, reference);
                 return resolve(contract, target);
             }
             Value::Object(
@@ -1237,4 +1715,98 @@ pub(super) fn too_large() -> Value {
         413,
         "MCP result is too large. Use a smaller trace slice or read the controller API directly.",
     )
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+
+    #[test]
+    fn catalog_is_cached_slim_has_valid_defs_and_no_root_combinators() {
+        let server = Server::new(Router::new());
+        let first = server.list();
+        let second = server.list();
+        assert!(Arc::ptr_eq(&first, &second), "tools/list should cache Arc");
+
+        let serialized = serde_json::to_vec(&*first).unwrap();
+        assert!(
+            serialized.len() < 165 * 1024,
+            "tools/list catalog should be compact, got {} bytes",
+            serialized.len()
+        );
+        let text = String::from_utf8(serialized).unwrap();
+        assert!(!text.contains("#/components/"));
+
+        let tools = first["tools"].as_array().unwrap();
+        let mut saw_defs = false;
+        for entry in tools {
+            let name = entry["name"].as_str().unwrap();
+            let schema = &entry["inputSchema"];
+            assert_eq!(schema["type"], "object", "{name}");
+            for bad in ROOT_COMBINATORS {
+                assert!(
+                    schema.get(*bad).is_none(),
+                    "{name} still has root combinator {bad}"
+                );
+            }
+            let mut refs = BTreeSet::new();
+            collect_def_refs(schema, &mut refs);
+            if !refs.is_empty() {
+                saw_defs = true;
+                let defs = schema["$defs"]
+                    .as_object()
+                    .unwrap_or_else(|| panic!("{name} missing $defs for {refs:?}"));
+                for r in &refs {
+                    assert!(defs.contains_key(r), "{name} missing $defs/{r}");
+                }
+                for key in defs.keys() {
+                    assert!(refs.contains(key), "{name} has unused $defs/{key}");
+                }
+            }
+        }
+        assert!(saw_defs, "expected at least one tool to deduplicate $defs");
+    }
+
+    #[test]
+    fn route_request_errors_name_offending_fields_safely() {
+        let server = Server::new(Router::new());
+        let route = &server.routes["get_job"];
+
+        let err = route
+            .request(
+                json!({"id": "00000000-0000-4000-8000-000000000001", "bogus_field": 1})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .unwrap_err();
+        assert!(err.contains("bogus_field"), "{err}");
+
+        let err = route.request(Map::new()).unwrap_err();
+        assert!(err.contains("id"), "{err}");
+
+        let long_key = format!("bad\nkey_{}", "a".repeat(80));
+        let mut args = Map::new();
+        args.insert(long_key, json!(1));
+        let err = route.request(args).unwrap_err();
+        assert!(!err.contains('\n'), "{err}");
+        assert!(err.ends_with("..."), "{err}");
+
+        let query_route = &server.routes["list_jobs"];
+        let err = query_route
+            .request(json!({"limit": "not-an-int"}).as_object().unwrap().clone())
+            .unwrap_err();
+        assert!(err.contains("limit"), "{err}");
+
+        let sha_route = &server.routes["get_profile_export_options"];
+        let err = sha_route
+            .request(
+                json!({"revision": "not-a-sha"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .unwrap_err();
+        assert!(err.contains("revision"), "{err}");
+    }
 }

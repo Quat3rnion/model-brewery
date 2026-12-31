@@ -477,6 +477,31 @@ impl Campaign {
         });
     }
 
+    pub(crate) fn accepted_rounds(&self) -> usize {
+        self.accepted.iter().filter(|a| a.round > 0).count()
+    }
+
+    pub(crate) fn best_revision(&self) -> Option<(&str, &str)> {
+        self.best()
+            .map(|a| (a.revision_id.as_str(), a.sha256.as_str()))
+    }
+
+    pub(crate) fn reason(&self) -> Option<&str> {
+        self.reason.as_deref()
+    }
+
+    pub(crate) fn phase_value(&self) -> Phase {
+        self.phase
+    }
+
+    pub(crate) fn round_number(&self) -> u32 {
+        self.round
+    }
+
+    pub(crate) fn rounds_summary(&self) -> Value {
+        serde_json::to_value(&self.rounds).unwrap_or(Value::Null)
+    }
+
     fn best(&self) -> Option<&Accepted> {
         self.accepted.last()
     }
@@ -713,7 +738,7 @@ fn weight_bytes(store: &Store, row: &Revision) -> Result<u64> {
     Ok(fs::metadata(path).map_err(ApiError::storage)?.len())
 }
 
-async fn start(
+pub(crate) async fn start(
     State(app): State<Arc<App>>,
     Path(id): Path<String>,
     headers: HeaderMap,
@@ -917,6 +942,36 @@ async fn start(
 }
 
 impl Start {
+    pub(crate) fn validate_params(&self) -> std::result::Result<(), String> {
+        if self.set.trim().is_empty() {
+            return Err("evaluation set must not be empty".into());
+        }
+        let hours = |h: f64| h.is_finite() && h > 0.0 && h <= 168.0;
+        if !(1..=16).contains(&self.rounds)
+            || (self.rows_per_side != 0 && self.rows_per_side < MIN_REFUSED as usize)
+            || self.final_rows_per_side == 0
+            || !hours(self.max_hours)
+            || !hours(self.final_max_hours)
+            || !(0.0..1.0).contains(&self.target_refusal_rate)
+            || !judge::CAP_RANGE.contains(&self.cap_tokens)
+            || self
+                .judge_slots
+                .is_some_and(|n| !(1..=judge::MAX_JUDGE_SLOTS).contains(&n))
+            || self
+                .slots
+                .is_some_and(|n| !(1..=judge::MAX_SLOTS).contains(&n))
+        {
+            return Err(
+                "rounds is 1 to 16, rows_per_side 0 or at least 4, hours above 0 and at most 168, \
+                 target_refusal_rate from 0 to below 1, cap_tokens 16 to 8192, slots 1 to 16 \
+                 and judge_slots 1 to 8"
+                    .into(),
+            );
+        }
+        score::Settings::resolve(self.preset, &self.overrides()).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     fn overrides(&self) -> score::Overrides {
         score::Overrides {
             band: self.band,
@@ -1007,13 +1062,13 @@ async fn get_all(State(app): State<Arc<App>>) -> Result<Json<Vec<Value>>> {
 struct Empty {}
 
 #[derive(Clone, Copy)]
-enum Action {
+pub(crate) enum Action {
     Continue,
     Stop,
     Cancel,
 }
 
-async fn act(app: Arc<App>, id: String, action: Action) -> Result<Json<Value>> {
+pub(crate) async fn act(app: Arc<App>, id: String, action: Action) -> Result<Json<Value>> {
     let _one = app.campaigns.lock().await;
     let mut campaign = load(&app, &id)?;
     match (action, campaign.status) {

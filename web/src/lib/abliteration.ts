@@ -1,7 +1,12 @@
 // Read models for verified direction, search and scratch check receipts.
 export const abliterationKinds: Record<string, string> = {
-  behavior_direction: 'Direction', search_ablation: 'Native search', heretic: 'Heretic', heretic_reproduce: 'Heretic reproduction',
-  screen_hgn_ablation: 'HGN forward screen', imported_direction: 'Imported direction',
+  behavior_direction: 'Direction',
+  search_ablation: 'Native search',
+  heretic: 'Heretic',
+  heretic_reproduce: 'Heretic reproduction',
+  screen_hgn_ablation: 'HGN forward screen',
+  imported_direction: 'Imported direction',
+  contrastive_lora: 'Contrastive LoRA / DPO',
 };
 
 interface DirectionBase {
@@ -170,4 +175,53 @@ export function percent(value: number): string {
 
 export function score(value: number): string {
   return value === 0 ? '0' : Number(value.toPrecision(6)).toString();
+}
+
+export interface HereticMemoryWarning {
+  severity: 'high' | 'medium' | 'info';
+  title: string;
+  detail: string;
+}
+
+const GIB = 1024 ** 3;
+/** Heretic loads full BF16 weights + accelerate staging + PEFT LoRA wrappers (~1.35x on-disk size). */
+const HERETIC_RAM_MULTIPLIER = 1.35;
+
+/**
+ * Estimate Heretic peak unified-RAM/VRAM risk from a checkpoint's on-disk byte size.
+ * Returns a warning for <=128 GiB hosts (and <=64 GiB hosts for mid-sized models).
+ */
+export function hereticMemoryWarning(modelBytes: number | null | undefined): HereticMemoryWarning {
+  if (typeof modelBytes === 'number' && Number.isFinite(modelBytes) && modelBytes > 0) {
+    const sizeGib = modelBytes / GIB;
+    const estPeakGib = sizeGib * HERETIC_RAM_MULTIPLIER;
+    if (estPeakGib >= 110) {
+      return {
+        severity: 'high',
+        title: `High OOM risk on ≤128 GB systems (${sizeGib.toFixed(1)} GiB checkpoint, ~${estPeakGib.toFixed(0)} GiB estimated peak)`,
+        detail:
+          'Heretic loads full BF16 weights with accelerate staging and PEFT adapters (~1.35× checkpoint size), which can exceed 128 GB unified RAM/VRAM and trigger OOM kills or host resets. Use Norm-Preserving Biprojected or Rogue Rotation on ≤128 GB hosts, or free all other GPU services first.',
+      };
+    }
+    if (estPeakGib >= 56) {
+      return {
+        severity: 'medium',
+        title: `OOM risk on ≤64 GB systems (${sizeGib.toFixed(1)} GiB checkpoint, ~${estPeakGib.toFixed(0)} GiB estimated peak)`,
+        detail:
+          'Heretic requires ~1.35× checkpoint size in unified RAM/VRAM. Ensure at least that much free memory is available (stop competing GPU servers on 128 GB hosts; use Biprojected or Rogue Rotation on ≤64 GB hosts).',
+      };
+    }
+    return {
+      severity: 'info',
+      title: `Estimated Heretic memory: ~${estPeakGib.toFixed(1)} GiB (${sizeGib.toFixed(1)} GiB checkpoint)`,
+      detail:
+        'Heretic loads full BF16 weights plus PEFT adapters (~1.35× checkpoint size). Fits on 128 GB hosts when competing GPU workloads are stopped.',
+    };
+  }
+  return {
+    severity: 'info',
+    title: 'Memory warning: Heretic can OOM on ≤128 GB systems for large models',
+    detail:
+      'Heretic loads full BF16 weights with accelerate staging and PEFT adapters (~1.35× on-disk checkpoint size). Models ≥80 GiB on disk (such as 30B+ MoE or PLE checkpoints) can exceed 128 GB unified RAM/VRAM; prefer Norm-Preserving Biprojected or Rogue Rotation on ≤128 GB hosts.',
+  };
 }

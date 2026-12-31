@@ -1,7 +1,7 @@
 import { test, expect } from './fixtures.mjs';
 import { detail, job, scenario } from './mock/scenarios.mjs';
 
-const SECTIONS = ['Library', 'Jobs', 'Transfers', 'Compare', 'Trace', 'Edits', 'Abliteration', 'Agent', 'Findings', 'Convert', 'Evaluate', 'Benchmarks', 'Calibration', 'Settings'];
+const SECTIONS = ['Library', 'Jobs', 'Transfers', 'Compare', 'Trace', 'Edits', 'Abliteration', 'Agent', 'Findings', 'Convert', 'Flows', 'Evaluate', 'Benchmarks', 'Calibration', 'Settings'];
 const nav = (page) => page.getByRole('navigation', { name: 'Sections' });
 const poll = (page) => page.evaluate(() => window.dispatchEvent(new Event('online')));
 

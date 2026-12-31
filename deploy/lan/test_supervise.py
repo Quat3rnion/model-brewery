@@ -130,8 +130,14 @@ class TestSupervise(unittest.TestCase):
 
     def test_status_uses_live_listener_for_the_exact_exe_and_data_directory(self):
         self.fixture(exe=sys.executable)
-        self.fixture(data=self.root / "other-data")
-        self.assertEqual(self.status().returncode, 1)
+        other_data = self.root / "other-data-secret-marker"
+        other_proc, _ = self.fixture(data=other_data)
+        mismatch = self.status()
+        self.assertEqual(mismatch.returncode, 1)
+        events = [json.loads(line) for line in mismatch.stderr.splitlines() if line.startswith("{")]
+        self.assertIn({"event": "brewery_candidate_rejected", "pid": other_proc.pid,
+                       "reason": "brewery_data_mismatch"}, events)
+        self.assertNotIn("other-data-secret-marker", mismatch.stderr)
 
         _, port = self.fixture()
         result = self.status()

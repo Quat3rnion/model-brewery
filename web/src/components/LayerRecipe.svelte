@@ -1,9 +1,17 @@
 <script module lang="ts">
   const common = ['BF16', 'F16', 'F32'] as const;
   export const trellis = ['HT3', 'HT4'] as const;
-  export type OutputType = typeof common[number] | 'Q8_0' | 'Q8G64' | typeof trellis[number];
-  export const recipeTypes = (format: 'gguf' | 'hgn'): readonly OutputType[] =>
-    [...common, format === 'gguf' ? 'Q8_0' : 'Q8G64'];
+  export const ggufFallbackTypes = [
+    'BF16', 'F16', 'F32', 'Q8_0', 'Q6_K', 'Q5_K', 'Q5_1', 'Q5_0',
+    'Q4_K', 'Q4_1', 'Q4_0', 'Q3_K', 'Q2_K', 'IQ4_NL', 'IQ4_XS',
+    'IQ3_S', 'IQ3_XXS', 'IQ2_S', 'IQ2_XS', 'IQ2_XXS', 'IQ1_M', 'IQ1_S',
+    'MXFP4', 'NVFP4', 'TQ2_0', 'TQ1_0', 'Q2_0', 'Q1_0',
+  ] as const;
+  export type OutputType = string;
+  export const recipeTypes = (format: 'gguf' | 'hgn', catalogTypes?: readonly string[]): readonly OutputType[] =>
+    format === 'gguf'
+      ? (catalogTypes && catalogTypes.length ? ['F32', ...catalogTypes.filter((t) => t !== 'F32')] : ggufFallbackTypes)
+      : [...common, 'Q8G64'];
   export interface RecipeDraft {
     defaultType: OutputType;
     overrides: Record<number, OutputType | ''>;
@@ -14,17 +22,17 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import { SvelteMap } from 'svelte/reactivity';
-  import { errorText } from '../lib/api';
   import { conversionRunHref, REQUIRED_STAGE_CAPABILITIES, type ConversionBody } from '../lib/conversion';
   import type { Blocker } from '../lib/blockers';
   import { conversions, type ConversionStarter } from '../lib/conversions.svelte';
   import { capability, hostName, modelLabel } from '../lib/format';
   import { roleLabel } from '../lib/components';
-  import { inventoryBlocker, validSha } from '../lib/ggufSource';
+  import { inventoryBlocker } from '../lib/ggufSource';
+  import { expectedSourceSha, InventoryWalker } from '../lib/inventory-walk.svelte';
   import { obj } from '../lib/reports';
   import { brewery } from '../lib/store.svelte';
-  import type { JobDetail, JobSummary, Model } from '../lib/types';
-  import { inventoryJob, readInventory, supersededInventory, walkInventory } from '../lib/weightmap';
+  import type { JobSummary, Model } from '../lib/types';
+  import { inventoryJob, readInventory } from '../lib/weightmap';
   import { JobHistory } from '../lib/job-history.svelte';
   import OlderJobs from './OlderJobs.svelte';
   import JobState from './JobState.svelte';
@@ -33,7 +41,7 @@
   import LayerRange from './LayerRange.svelte';
   import Submit from './Submit.svelte';
   import SubmitStatus from './SubmitStatus.svelte';
-  import { acceptedJobSummary, guardReadLink, jobRequestKey, ReadVisit, Submitter } from '../lib/submit.svelte';
+  import { acceptedJobSummary, guardReadLink, jobRequestKey, Submitter } from '../lib/submit.svelte';
   import { trellisProblem } from '../lib/trellis-layer';
   import { bodyKey, type PlainAttempt } from '../lib/submission-key';
 
@@ -43,36 +51,42 @@
   } = $props();
 
   const launcher = 'convert.recipe.inventory';
-  const loaded = new SvelteMap<string, JobDetail | null>();
-  const rejected = new SvelteMap<string, string>();
-  const detailErrors = new SvelteMap<string, string>();
-  const attempted = new Map<string, Date | null>();
   const reads = new Submitter(launcher, untrack(() => readAttempts));
-  const readVisit = new ReadVisit();
+  const walker = new InventoryWalker({
+    validate: (jobId, detail) => {
+      const { id, host, kind } = source;
+      const inputs = obj(detail.result)?.inputs;
+      const input = obj(Array.isArray(inputs) && inputs.length === 1 ? inputs[0] : undefined);
+      const page = readInventory(detail.result, kind);
+      if (detail.id !== jobId || detail.state !== 'succeeded' || input?.id !== id || input?.kind !== kind || input?.source_host !== host ||
+          !page || input.sha256 !== page.source_sha256 ||
+          (kind === 'hf' && input.bundle_sha256 !== page.source_sha256)) {
+        return 'The inventory report does not match the selected source or its digest.';
+      }
+      return null;
+    },
+  });
   let receiptError = $state('');
   const host = $derived(brewery.state?.hosts.find(h => h.id === source.host));
   const blocked = $derived(inventoryBlocker(source, host));
-  const expectedSha = $derived(source.kind === 'hf'
-    ? validSha(source.bundle_sha256) ?? validSha(source.sha256)
-    : validSha(source.sha256));
+  const expectedSha = $derived(expectedSourceSha(source));
   const ignored = $derived(restarts.get(source.id));
   // Saved pages of the tensor list can be older than the snapshot.
   const history = new JobHistory(() => [{ kind: 'weight_inspect', input_id: source.id, host: source.host, state: 'ended' }], { all: true });
   const currentJobs = $derived([...acceptedReads.values()]
     .filter(job => job.host === source.host && job.input_ids[0] === source.id)
     .map(job => history.jobs.find(j => j.id === job.id) ?? brewery.details[job.id] ?? job)
-    .filter(job => readVisit.shows(job)));
+    .filter(job => walker.visit.shows(job)));
   // Terminal inventory jobs may be reused only after their receipts have been
   // checked. The exporter verifies those bytes again before it writes.
-  const jobs = $derived([
-    ...currentJobs,
-    ...history.jobs.filter(job => job.kind === 'weight_inspect' &&
+  const jobs = $derived(walker.collectJobs(
+    currentJobs,
+    history.jobs.filter(job => job.kind === 'weight_inspect' &&
       job.host === source.host && job.input_ids[0] === source.id &&
-      (readVisit.shows(job) && (job.state !== 'succeeded' || job.has_result !== false)) &&
-      !currentJobs.some(current => current.id === job.id)),
-  ].filter(job => !rejected.has(job.id) && !ignored?.has(job.id)));
-  const details = $derived(Object.fromEntries([...loaded].filter(([, detail]) => detail)) as Record<string, JobDetail>);
-  const inventory = $derived(walkInventory(source, jobs, details, { format: source.kind, sha: expectedSha, matchHost: true }));
+      (job.state !== 'succeeded' || job.has_result !== false)),
+    { restarted: ignored },
+  ));
+  const inventory = $derived(walker.walk(source, jobs, { format: source.kind, sha: expectedSha, matchHost: true }));
   // Physical HF tree digest of the pinned release (qualification/release_matrix.md).
   const flashDigest = '0eb8fb9e3b0f2422297174c880aa2ad8304e77a34d37b15c592ded1c3f9b4cd1';
   const flash = $derived(source.kind === 'hf' &&
@@ -81,7 +95,7 @@
   const readPending = $derived(reads.busy);
   let readingAll = $state(false);
   const canRead = $derived(!flash && !blocked && !!inventory.need);
-  const canRestart = $derived(!flash && !blocked && inventory.pages.length > 0 && (!!inventory.need || !!inventory.error));
+  const canRestart = $derived(walker.canRestart(inventory, !flash && !blocked));
   const readJob = $derived(inventory.job ?? currentJobs.filter(job => !ignored?.has(job.id)).at(-1));
   let readLink: HTMLAnchorElement | undefined = $state();
 
@@ -98,11 +112,10 @@
           receiptError = 'The inventory job does not match the selected source.';
           return;
         }
-        readVisit.remember(id);
+        walker.visit.remember(id);
         acceptedReads.set(key, job);
       }
-      if (restart) restarts.set(request.input_ids[0], supersededInventory(
-        [...history.jobs, ...acceptedReads.values()], request.input_ids[0], id));
+      if (restart) walker.markRestart(restarts, request.input_ids[0], [...history.jobs, ...acceptedReads.values()], request.input_ids[0], id);
       record(acceptedJobSummary(accepted, request));
       void focus?.(() => readLink);
       // A match can return only the ID. A state poll can replace the placeholder.
@@ -113,39 +126,12 @@
   }
 
   $effect(() => {
-    // Try a transient detail error again after the next successful state poll.
-    const snapshot = brewery.lastUpdated;
-    const job = inventory.job;
-    readVisit.observe(job);
-    if (flash || job?.state !== 'succeeded') return;
-    const jobId = job.id;
-    function reject(reason: string) {
-      rejected.set(jobId, reason);
-    }
-    if (inventory.error) {
-      reject(inventory.error);
+    // Try a transient detail error again after the next state snapshot.
+    if (flash) {
+      walker.visit.observe(inventory.job);
       return;
     }
-    if (loaded.has(jobId) || attempted.get(jobId) === snapshot) return;
-    attempted.set(jobId, snapshot);
-    const { id, host, kind } = source;
-    loaded.set(jobId, null);
-    void brewery.loadJob(jobId).then(detail => {
-      const inputs = obj(detail.result)?.inputs;
-      const input = obj(Array.isArray(inputs) && inputs.length === 1 ? inputs[0] : undefined);
-      const page = readInventory(detail.result, kind);
-      if (detail.id !== jobId || detail.state !== 'succeeded' || input?.id !== id || input?.kind !== kind || input?.source_host !== host ||
-          !page || input.sha256 !== page.source_sha256 ||
-          (kind === 'hf' && input.bundle_sha256 !== page.source_sha256)) {
-        reject('The inventory report does not match the selected source or its digest.');
-        return;
-      }
-      loaded.set(jobId, detail);
-      detailErrors.delete(jobId);
-    }).catch(error => {
-      detailErrors.set(jobId, errorText(error));
-      loaded.delete(jobId);
-    });
+    walker.want(inventory.job, brewery.dataVersion, inventory.error);
   });
 
   const formatTypes = $derived(recipeTypes(format));
@@ -153,12 +139,12 @@
   const problem = $derived(flash ? 'The layer-recipe exporters do not support this Flash-Next checkpoint.'
     : source.available === false || (!complete && (!inventory.job || inventory.error)) ? blocked : null);
   const readError = $derived(receiptError || (inventory.job?.state === 'succeeded' ? null : inventory.error) ||
-    (readJob && rejected.get(readJob.id)));
-  const detailError = $derived(readJob && detailErrors.get(readJob.id));
+    walker.rejection(readJob?.id));
+  const detailError = $derived(walker.detailError(readJob?.id));
   const layers = $derived(complete ? [...new Set(inventory.pages.flatMap(({ tensors }) => tensors.flatMap(t => {
-    const match = /^(?:model\.layers|transformer\.h)\.(0|[1-9]\d*)\./.exec(t.name);
+    const match = /^(?:(?:language_model\.)?model\.layers|transformer\.h|gpt_neox\.layers|model\.decoder\.layers|blk)\.(0|[1-9]\d*)\./.exec(t.name);
     const layer = Number(match?.[1]);
-    return t.shape.length === 2 && Number.isSafeInteger(layer) ? [layer] : [];
+    return t.shape.length >= 2 && Number.isSafeInteger(layer) ? [layer] : [];
   })))].sort((a, b) => a - b) : []);
   const sourceSha = $derived(complete ? inventory.pages[0].source_sha256 : null);
   const trellisIssues = $derived.by(() => {
@@ -173,7 +159,7 @@
   ])]);
   const badGeometry = $derived(layers.some(n=>trellisIssues[n] && (draft.overrides[n]==='HT3' || draft.overrides[n]==='HT4')));
   const layerTypes = $derived(Object.fromEntries(layers.filter(layer => draft.overrides[layer]).map(layer => [layer, draft.overrides[layer]])));
-  const tooMany = $derived(Object.keys(layerTypes).length > 256);
+  const tooMany = $derived(Object.keys(layerTypes).length > 1024);
   const recipe = $derived(!problem && sourceSha && layers.length && !incompatible.length && !badGeometry && !tooMany ? {
     schema: 'brewery.layer-quant.v1',
     source_sha256: sourceSha,
@@ -233,10 +219,10 @@
     if (setup.length) out.push('Use a host that supports this recipe output.');
     if (conversions.status === 'unavailable') out.push('This controller has no managed conversion workflow.');
     if (!recipe && !problem) out.push(!complete ? 'Read the source layers first.' : !layers.length
-      ? 'Choose a source with recognized layer matrices.' : tooMany ? 'Use at most 256 layer overrides.' : 'Change the incompatible types.');
+      ? 'Choose a source with recognized layer matrices.' : tooMany ? 'Use at most 1024 layer overrides.' : 'Change the incompatible types.');
     if (problem) out.push('Resolve the source inventory problem above.');
-    if (format === 'hgn' && recipe && !Object.values(recipe.layers).some(type => type === 'HT3' || type === 'HT4')) {
-      out.push('Select HT3 or HT4 for at least one layer to run a managed HGN recipe.');
+    if (format === 'hgn' && recipe && !(recipe.default_type === 'Q8G64' || Object.values(recipe.layers).some(type => type === 'Q8G64' || type === 'HT3' || type === 'HT4'))) {
+      out.push('Select Q8G64, HT3 or HT4 for at least one layer or default to run a managed HGN recipe.');
     }
     if (standalone && !selectedAsset) out.push('Select matching config and tokenizer assets on the source host.');
     return out;
@@ -279,7 +265,7 @@
 {/snippet}
 
 <Blockers blockers={setup} />
-<p class="hint">Supported architectures: {format === 'gguf' ? 'GPT-2 and Qwen2' : 'dense Llama and Qwen2'}. The exporter checks the architecture and assets before it writes output.</p>
+<p class="hint">Supports any compatible transformer architecture. The exporter checks the architecture, geometry and assets before it writes output.</p>
 {#if readJob && !flash}
   <div class="row" role="status">
     <a bind:this={readLink} href="#/jobs/{encodeURIComponent(readJob.id)}" onclick={(event) => guardReadLink(event, launcher)}>Layer read job</a>
@@ -341,7 +327,7 @@
   {#if incompatible.length}
     <p id="recipe-codec-warning" class="note warn small" role="alert">{incompatible.join(', ')} cannot be used for {format.toUpperCase()}. Change the incompatible types or switch formats.</p>
   {/if}
-  {#if tooMany}<p class="note warn small" role="alert">Use at most 256 layer overrides.</p>{/if}
+  {#if tooMany}<p class="note warn small" role="alert">Use at most 1024 layer overrides.</p>{/if}
   <div><button type="button" class="btn" onclick={download} disabled={!recipe} aria-describedby={incompatible.length ? 'recipe-codec-warning' : undefined}>Download recipe</button></div>
   {#if format === 'gguf'}
     <p class="hint">Layer overrides apply to decoder layer matrices. The default also applies to other supported matrices.</p>

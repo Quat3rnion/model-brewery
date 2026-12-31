@@ -523,7 +523,7 @@ impl Host {
 /// Static routes under `/api/settings/` take these names. A host with one of
 /// them could never save its settings.
 pub(crate) fn reserved_host_id(id: &str) -> bool {
-    matches!(id, "hf-tokens" | "agent-provider")
+    matches!(id, "hf-tokens" | "hf-token" | "agent-provider")
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -980,6 +980,11 @@ impl Host {
                 .or_insert_with(|| {
                     "Hy4 metadata-only planning is not configured on this worker".into()
                 });
+        }
+        for capability in [brewery_worker::heretic::RUN, "exl3_gpu_queue"] {
+            if let Some(enabled) = options.remove(capability) {
+                capabilities.insert(capability.into(), enabled);
+            }
         }
         let name = config
             .get("name")

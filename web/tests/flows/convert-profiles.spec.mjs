@@ -113,7 +113,7 @@ test('layer recipes put host setup first and show one geometry warning after an 
   await controller.open(page, 'convert?format=recipe');
   await pick(page, '#recipe-source', /^Fixture checkpoint/);
   const hostReason = page.getByRole('link', { name: /Worker A:.*hgn_layer_recipe/i });
-  const supported = page.getByText(/^Supported architectures: dense Llama and Qwen2/);
+  const supported = page.getByText(/^Supports any compatible transformer architecture/);
   await expect(hostReason).toBeVisible();
   await expect(supported).toBeVisible();
   const first = await hostReason.elementHandle();
@@ -124,7 +124,7 @@ test('layer recipes put host setup first and show one geometry warning after an 
   await expect(page.getByLabel('Layer 0 type')).toHaveAttribute('aria-describedby', 'recipe-ht-help');
   await page.getByLabel('Recipe output').selectOption('gguf');
   await expect(page).toHaveURL(/convert\?format=recipe&output=gguf$/);
-  await expect(page.getByText(/^Supported architectures: GPT-2 and Qwen2/)).toBeVisible();
+  await expect(page.getByText(/^Layer overrides apply to decoder layer matrices/)).toBeVisible();
   expect(controller.requests('POST', '/api/jobs')).toHaveLength(1);
 });
 

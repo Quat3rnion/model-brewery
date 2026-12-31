@@ -6,10 +6,50 @@ use serde_json::Value;
 use std::{collections::BTreeSet, path::Path};
 
 pub const JOB: &str = "quantization_damage";
-pub const MAX_MODEL_BYTES: u64 = 2 << 30;
+pub const MAX_MODEL_BYTES: u64 = 256 << 30;
 pub const MAX_GRADIENT_BYTES: u64 = 768 << 20;
-pub const MAX_TENSORS: usize = 512;
+pub const MAX_TENSORS: usize = 4096;
 pub const CORPUS_LINES: usize = 16;
+
+const SUPPORTED_GGUF_PRESETS: &[&str] = &[
+    "Q1_0",
+    "Q2_0",
+    "Q2_K",
+    "Q2_K_S",
+    "Q3_K",
+    "Q3_K_S",
+    "Q3_K_M",
+    "Q3_K_L",
+    "Q4_0",
+    "Q4_1",
+    "Q4_K",
+    "Q4_K_S",
+    "Q4_K_M",
+    "Q5_0",
+    "Q5_1",
+    "Q5_K",
+    "Q5_K_S",
+    "Q5_K_M",
+    "Q6_K",
+    "Q8_0",
+    "IQ1_S",
+    "IQ1_M",
+    "IQ2_XXS",
+    "IQ2_XS",
+    "IQ2_S",
+    "IQ2_M",
+    "IQ3_XXS",
+    "IQ3_S",
+    "IQ3_M",
+    "IQ3_XS",
+    "IQ4_NL",
+    "IQ4_XS",
+    "TQ1_0",
+    "TQ2_0",
+    "MXFP4_MOE",
+    "F16",
+    "BF16",
+];
 
 fn one() -> usize {
     1
@@ -52,13 +92,13 @@ impl Request {
             is_digest(&r.reference_sha256)
                 && is_digest(&r.quantized_sha256)
                 && r.reference_sha256 != r.quantized_sha256
-                && matches!(r.gguf_type.as_str(), "Q4_K_M")
+                && SUPPORTED_GGUF_PRESETS.contains(&r.gguf_type.as_str())
                 && (1..=4).contains(&r.observations)
                 && (1..=5).contains(&r.swaps)
                 && r.tensors.len() <= MAX_TENSORS
                 && r.tensors.iter().all(|n| sensitivity::valid_tensor(n))
                 && r.tensors.iter().collect::<BTreeSet<_>>().len() == r.tensors.len(),
-            "select two distinct pinned GGUFs, a Q4_K_M base, 1 to 4 prompts and 1 to 5 swaps"
+            "select two distinct pinned GGUFs, a supported GGUF preset, 1 to 4 prompts and 1 to 5 swaps"
         );
         ensure!(
             r.objective != Objective::CorpusNll || value.get("observations").is_none(),
@@ -106,7 +146,7 @@ pub fn check_result(request: &Request, result: &Value, ids: [&str; 2]) -> Result
                     .is_some_and(|n| !n.is_empty() && n.len() <= 256)
                 && profile["preset"] == options["gguf_type"]
                 && profile["overrides"] == options["tensor_types"]
-                && types.len() <= 256
+                && types.len() <= MAX_TENSORS
                 && types.iter().all(|(n, t)| sensitivity::valid_tensor(n)
                     && matches!(
                         t.as_str(),

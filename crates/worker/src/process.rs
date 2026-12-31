@@ -14,6 +14,9 @@ use std::{
 const LOCK_FD: &str = "BREWERY_SUPERVISOR_LOCK_FD";
 /// A descendant can still be exiting when the engine has already ended.
 const EXIT_GRACE: Duration = Duration::from_secs(5);
+/// Maximum time to wait after SIGKILL for unkillable (e.g. D-state) processes
+/// before recording terminal state and releasing supervisor locks.
+const UNKILLABLE_GRACE: Duration = Duration::from_secs(30);
 /// Consecutive unreadable state polls (100 ms each) before the engine stops.
 const STATE_READ_FAILURES: u32 = 50;
 const DEVICE_PROBE_LIMIT: Duration = Duration::from_secs(60);
@@ -22,6 +25,38 @@ const GPU_QUEUE_WAIT: u64 = 7200;
 /// The worker's own end of that wait: the queue did not keep its limit.
 const ADMISSION_LIMIT: Duration = Duration::from_secs(GPU_QUEUE_WAIT + 300);
 const SCORE_LIMIT: Duration = Duration::from_secs(6 * 3600);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopAction {
+    Term,
+    Kill,
+    Abandon,
+}
+
+fn stop_action(elapsed: Duration, grace: Duration, unkillable_grace: Duration) -> StopAction {
+    if elapsed < grace {
+        StopAction::Term
+    } else if elapsed < grace.saturating_add(unkillable_grace) {
+        StopAction::Kill
+    } else {
+        StopAction::Abandon
+    }
+}
+
+type StateStamp = (u64, u64, u64, i64, i64, i64, i64);
+
+fn state_stamp(path: &Path) -> std::io::Result<StateStamp> {
+    let m = fs::metadata(path)?;
+    Ok((
+        m.dev(),
+        m.ino(),
+        m.len(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec(),
+    ))
+}
 
 /// Why a running job has to stop now. A job that still waits for admission has
 /// only the limit of that wait; the others start when it is admitted.
@@ -556,7 +591,11 @@ fn recheck(w: &Worker, record: Option<&Record>) -> Result<Option<Worker>> {
     let Some(tools) = &prepared.settings.overrides.tools else {
         return Ok(None);
     };
-    let fresh = w.configured(&prepared.settings, record.job.as_ref())?;
+    let fresh = w.configured_with(
+        &prepared.settings,
+        configure::BuildMode::Recheck,
+        record.job.as_ref(),
+    )?;
     let now = &fresh
         .applied
         .as_ref()
@@ -724,23 +763,70 @@ fn publish_scores(
             "invalid neuron score directory"
         ),
     }
-    let mut scores = weight_source::open_regular(&work.join(neuron_score::SCORES))?;
-    let bytes = scores.metadata()?.len();
+    let src_path = work.join(neuron_score::SCORES);
+    let mut scores = weight_source::open_regular(&src_path)?;
+    let meta = scores.metadata()?;
+    let bytes = meta.len();
     resources::disk_check(
         &w.cfg.root,
         w.disk_floor(disk_reserve)
             .saturating_add(bytes)
             .saturating_add(serde_json::to_vec(&outcome)?.len() as u64),
     )?;
-    let mut data = Vec::new();
-    scores.read_to_end(&mut data)?;
+    let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+    let mut buffer = vec![0u8; 1024 * 1024];
+    let mut read_bytes = 0u64;
+    loop {
+        let n = match scores.read(&mut buffer) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if n == 0 {
+            break;
+        }
+        read_bytes += n as u64;
+        ensure!(read_bytes <= bytes, "score file changed while hashing");
+        sha2::Digest::update(&mut hasher, &buffer[..n]);
+    }
     ensure!(
-        format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&data)) == outcome.scores_sha256,
+        read_bytes == bytes
+            && cache::same_file(&meta, &scores.metadata()?)
+            && format!("{:x}", sha2::Digest::finalize(hasher)) == outcome.scores_sha256,
         "score file does not match the result"
     );
+    scores.set_permissions(fs::Permissions::from_mode(0o600))?;
+    scores.sync_all()?;
+    drop(scores);
     let tensors = root.join(format!("{id}.safetensors"));
-    fs::write(&tensors, &data)?;
-    fs::set_permissions(&tensors, fs::Permissions::from_mode(0o600))?;
+    if let Err(err) = fs::rename(&src_path, &tensors) {
+        if err.raw_os_error() == Some(libc::EXDEV) {
+            // Cross-filesystem fallback: stream in 1 MiB chunks without loading into RAM.
+            let tmp = root.join(format!(".{id}.safetensors.new"));
+            let _ = fs::remove_file(&tmp);
+            let mut dst = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            let mut src = weight_source::open_regular(&src_path)?;
+            loop {
+                let n = match src.read(&mut buffer) {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    result => result?,
+                };
+                if n == 0 {
+                    break;
+                }
+                dst.write_all(&buffer[..n])?;
+            }
+            dst.sync_all()?;
+            drop(dst);
+            fs::rename(&tmp, &tensors)?;
+        } else {
+            return Err(err.into());
+        }
+    }
+    File::open(&root)?.sync_all()?;
     atomic(&root.join(format!("{id}.json")), &outcome)?;
     let mut kept: Vec<_> = fs::read_dir(&root)?
         .filter_map(|e| e.ok())
@@ -1836,6 +1922,9 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
     let mut next_sample = started + interval;
     let mut activity = supervised::Activity::default();
     let progress_file = work.join("progress.json");
+    let state_file = base.join("state.json");
+    let cancel_marker = base.join("cancelled");
+    let mut last_state_stamp: Option<StateStamp> = None;
     // The deadline and the stall limit start when the queue admits the job.
     let mut waiting = queued;
     let mut admitted_at = started;
@@ -1876,16 +1965,43 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
             reap_adopted();
         }
         // The marker file still works when the record cannot be read.
-        if base.join("cancelled").exists() {
+        if cancel_marker.exists() {
             stopping.get_or_insert(Instant::now());
         }
-        match w.require(id) {
-            Ok(r) => {
-                read_failures = 0;
-                if r.cancel {
-                    stopping.get_or_insert(Instant::now());
+        // Only deserialize `state.json` when its metadata changes or a previous
+        // read failed; avoids 10 Hz full-JSON parsing on healthy jobs.
+        let current_stamp = state_stamp(&state_file);
+        match current_stamp {
+            Ok(stamp) if last_state_stamp == Some(stamp) && read_failures == 0 => {}
+            Ok(stamp) => match w.record(id) {
+                Ok(Some(r)) => {
+                    read_failures = 0;
+                    last_state_stamp = Some(stamp);
+                    if r.cancel {
+                        stopping.get_or_insert(Instant::now());
+                    }
                 }
-            }
+                Ok(None) => {
+                    read_failures += 1;
+                    if read_failures == STATE_READ_FAILURES {
+                        eprintln!("Engine state monitor failed: job record disappeared");
+                        monitor_error = Some(
+                            "Worker could not read job state; check private supervisor.log".into(),
+                        );
+                        stopping.get_or_insert(Instant::now());
+                    }
+                }
+                Err(e) => {
+                    read_failures += 1;
+                    if read_failures == STATE_READ_FAILURES {
+                        eprintln!("Engine state monitor failed: {e:#}");
+                        monitor_error = Some(
+                            "Worker could not read job state; check private supervisor.log".into(),
+                        );
+                        stopping.get_or_insert(Instant::now());
+                    }
+                }
+            },
             Err(e) => {
                 read_failures += 1;
                 if read_failures == STATE_READ_FAILURES {
@@ -1897,10 +2013,18 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
                 }
             }
         }
-        let descendants = supervised::descendants(std::process::id());
+        let sample_due = Instant::now() >= next_sample;
+        let descendants = if child_status.is_some() || stopping.is_some() || sample_due {
+            Some(supervised::descendants(std::process::id()))
+        } else {
+            None
+        };
         // The group check covers a member that a children snapshot misses.
         let group_alive = child_status.is_some() && supervised::signal_group(group, 0);
-        if child_status.is_some() && descendants.is_empty() && !group_alive {
+        if child_status.is_some()
+            && descendants.as_deref().is_some_and(<[u32]>::is_empty)
+            && !group_alive
+        {
             empty_snapshots += 1;
             if empty_snapshots == 3 {
                 break;
@@ -1915,7 +2039,7 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
                 stopping = Some(Instant::now());
             }
         }
-        if Instant::now() >= next_sample {
+        if sample_due {
             next_sample = Instant::now() + interval;
             if let Err(e) = supervised::trim_log(&stderr, w.cfg.engine_log_cap_bytes) {
                 eprintln!("Engine log could not be cut: {e:#}");
@@ -1925,7 +2049,8 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
                     monitor_error = Some("Engine output exceeded its limit".into());
                     stopping = Some(Instant::now());
                 }
-                let idle = activity.idle(&descendants, &[&stderr, &output, &progress_file]);
+                let pids = descendants.as_deref().unwrap_or(&[]);
+                let idle = activity.idle(pids, &[&stderr, &output, &progress_file]);
                 // Waiting in an admission queue uses no CPU and is not a stall.
                 let state = report::live(base, &job.kind, wrapped, report::now());
                 if waiting
@@ -1945,17 +2070,34 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         if let Some(start) = stopping {
             // A queue stops its command and gives its ticket back first.
             let grace = Duration::from_secs(if queued { 20 } else { 2 });
-            let signal = if start.elapsed() < grace {
-                libc::SIGTERM
-            } else {
-                libc::SIGKILL
-            };
-            // Signal the group only while it still belongs to this engine.
-            if child_status.is_none() || group_alive {
-                supervised::signal_group(group, signal);
-            }
-            for pid in descendants.into_iter().rev() {
-                signal_descendant(pid, signal);
+            match stop_action(start.elapsed(), grace, UNKILLABLE_GRACE) {
+                StopAction::Abandon => {
+                    eprintln!(
+                        "Engine or descendant processes remained unkillable {} s after SIGKILL; abandoning wait",
+                        UNKILLABLE_GRACE.as_secs()
+                    );
+                    monitor_error.get_or_insert_with(|| {
+                        "Engine or descendant processes did not exit after SIGKILL; check private supervisor.log"
+                            .into()
+                    });
+                    break;
+                }
+                action => {
+                    let signal = match action {
+                        StopAction::Term => libc::SIGTERM,
+                        StopAction::Kill => libc::SIGKILL,
+                        StopAction::Abandon => unreachable!(),
+                    };
+                    // Signal the group only while it still belongs to this engine.
+                    if child_status.is_none() || group_alive {
+                        supervised::signal_group(group, signal);
+                    }
+                    let pids =
+                        descendants.unwrap_or_else(|| supervised::descendants(std::process::id()));
+                    for pid in pids.into_iter().rev() {
+                        signal_descendant(pid, signal);
+                    }
+                }
             }
         }
         thread::sleep(Duration::from_millis(100));
@@ -2629,6 +2771,28 @@ mod limit_tests {
             limit(false, false, hours(14), hours(12))
                 .unwrap()
                 .contains("deadline")
+        );
+    }
+
+    #[test]
+    fn stop_action_escalates_from_term_to_kill_to_abandon() {
+        let grace = Duration::from_secs(2);
+        let unkillable = Duration::from_secs(30);
+        assert_eq!(
+            stop_action(Duration::from_millis(500), grace, unkillable),
+            StopAction::Term
+        );
+        assert_eq!(
+            stop_action(Duration::from_secs(2), grace, unkillable),
+            StopAction::Kill
+        );
+        assert_eq!(
+            stop_action(Duration::from_secs(31), grace, unkillable),
+            StopAction::Kill
+        );
+        assert_eq!(
+            stop_action(Duration::from_secs(32), grace, unkillable),
+            StopAction::Abandon
         );
     }
 }

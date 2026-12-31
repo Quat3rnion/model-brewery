@@ -7,9 +7,13 @@
 
 use anyhow::{bail, ensure, Context, Result};
 use std::{
+    collections::BTreeSet,
     fs,
     io::{self, Read, Seek, SeekFrom, Write},
-    os::unix::process::CommandExt,
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::process::CommandExt,
+    },
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
@@ -78,63 +82,120 @@ pub(crate) fn spawn(cmd: &mut Command) -> io::Result<Child> {
 
 /// Kill the child, its process group and every descendant that left the group.
 pub(crate) fn kill_group(child: &mut Child) {
-    let members = members(child.id());
+    let root = child.id();
+    let members = descendants(root);
     // SAFETY: kill takes no pointers. The group id is our child's pid, which
     // stays reserved until the wait below.
-    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-    for (pid, _) in members {
-        // SAFETY: as above.
-        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    unsafe { libc::kill(-(root as i32), libc::SIGKILL) };
+    for pid in members.into_iter().rev() {
+        signal_descendant(root, pid, libc::SIGKILL);
     }
     let _ = child.kill();
     let _ = child.wait();
 }
 
-/// Every process in the helper's group, and every descendant of one, with its
-/// CPU ticks. A sandbox can start its own session, so the group is not enough.
-fn members(group: u32) -> Vec<(u32, u64)> {
-    let Ok(entries) = fs::read_dir("/proc") else {
+/// Direct child PIDs of `pid` from `/proc/<pid>/task/*/children`.
+fn children(pid: u32) -> Vec<u32> {
+    let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
         return Vec::new();
     };
-    let mut others = Vec::new();
-    let mut members = Vec::new();
-    for entry in entries.flatten() {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|n| n.parse::<u32>().ok())
-        else {
+    let mut pids = Vec::new();
+    for task in tasks.flatten() {
+        let Ok(list) = fs::read_to_string(task.path().join("children")) else {
             continue;
         };
-        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
-            continue;
-        };
-        // Fields after the command name, which can contain spaces.
-        let Some((_, rest)) = stat.rsplit_once(')') else {
-            continue;
-        };
-        let fields: Vec<_> = rest.split_ascii_whitespace().collect();
-        let number = |at: usize| fields.get(at).and_then(|f| f.parse::<u64>().ok());
-        // utime, stime, cutime and cstime.
-        let ticks = (11..15).filter_map(number).sum::<u64>();
-        if number(2) == Some(group.into()) {
-            members.push((pid, ticks));
-        } else {
-            others.push((pid, number(1).unwrap_or(0) as u32, ticks));
+        pids.extend(
+            list.split_ascii_whitespace()
+                .filter_map(|s| s.parse::<u32>().ok()),
+        );
+    }
+    pids
+}
+
+/// Descendants of `root` discovered by walking `/proc/<pid>/task/*/children`.
+/// Never scans unrelated PIDs on the host.
+fn descendants(root: u32) -> Vec<u32> {
+    let mut seen = BTreeSet::new();
+    let mut stack = children(root);
+    let mut ordered = Vec::new();
+    while let Some(pid) = stack.pop() {
+        if pid != root && seen.insert(pid) {
+            ordered.push(pid);
+            stack.extend(children(pid));
         }
     }
-    let mut at = 0;
-    while at < members.len() {
-        let parent = members[at].0;
-        others.retain(|&(pid, ppid, ticks)| {
-            if ppid == parent {
-                members.push((pid, ticks));
-            }
-            ppid != parent
-        });
-        at += 1;
+    ordered
+}
+
+/// Parse `(ppid, pgrp, cpu_ticks)` from `/proc/<pid>/stat`.
+fn proc_stat(pid: u32) -> Option<(u32, u32, u64)> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Fields after the command name, which can contain spaces or ')'.
+    let (_, rest) = stat.rsplit_once(')')?;
+    let fields: Vec<_> = rest.split_ascii_whitespace().collect();
+    let number = |at: usize| fields.get(at).and_then(|f| f.parse::<u64>().ok());
+    let ppid = number(1)? as u32;
+    let pgrp = number(2)? as u32;
+    // utime, stime, cutime and cstime.
+    let ticks = (11..15).filter_map(number).sum::<u64>();
+    Some((ppid, pgrp, ticks))
+}
+
+/// Verify that `pid` is currently a descendant of `root` (or in `root`'s
+/// process group while `root` is still unreaped).
+fn is_descendant_of(root: u32, pid: u32) -> bool {
+    let mut cur = pid;
+    for _ in 0..256 {
+        let Some((ppid, pgrp, _)) = proc_stat(cur) else {
+            return false;
+        };
+        if ppid == root || pgrp == root {
+            return true;
+        }
+        if ppid <= 1 || ppid == cur {
+            return false;
+        }
+        cur = ppid;
     }
-    members
+    false
+}
+
+/// Signal `pid` only after pinning it with `pidfd_open` and confirming its
+/// ancestry under `root`, preventing PID-reuse races.
+fn signal_descendant(root: u32, pid: u32, sig: i32) {
+    // SAFETY: SYS_pidfd_open takes no pointers and returns a file descriptor or -1.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if fd >= 0 {
+        // SAFETY: fd is a valid owned file descriptor returned by pidfd_open.
+        let pidfd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+        if is_descendant_of(root, pid) {
+            // SAFETY: pidfd is valid and siginfo pointer is null.
+            unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    pidfd.as_raw_fd(),
+                    sig,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0,
+                );
+            }
+        }
+    } else if io::Error::last_os_error().raw_os_error() == Some(libc::ENOSYS)
+        && is_descendant_of(root, pid)
+    {
+        // SAFETY: fallback only on kernels without pidfd_open after ancestry check.
+        unsafe { libc::kill(pid as i32, sig) };
+    }
+}
+
+/// `root` and every descendant of `root`, with each process's CPU ticks.
+fn members(root: u32) -> Vec<(u32, u64)> {
+    let mut pids = Vec::with_capacity(1);
+    pids.push(root);
+    pids.extend(descendants(root));
+    pids.into_iter()
+        .filter_map(|pid| proc_stat(pid).map(|(_, _, ticks)| (pid, ticks)))
+        .collect()
 }
 
 /// CPU ticks and I/O bytes of the helper's processes.
@@ -151,6 +212,36 @@ pub(crate) fn activity(group: u32) -> u64 {
         }
     }
     total
+}
+
+/// Non-reaping check for whether `pid` has exited (`WNOHANG | WNOWAIT`).
+/// Leaving `pid` unreaped preserves its PID/PGID reservation until group cleanup.
+fn child_exited(pid: u32) -> io::Result<Option<bool>> {
+    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+    // SAFETY: valid pointer to siginfo_t; P_PID waits only on our own child.
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid,
+            info.as_mut_ptr(),
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if rc == -1 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+    // SAFETY: waitid succeeded; si_pid == 0 means the child has not exited yet.
+    let info = unsafe { info.assume_init() };
+    if unsafe { info.si_pid() } as u32 == pid {
+        let clean = info.si_code == libc::CLD_EXITED && unsafe { info.si_status() } == 0;
+        Ok(Some(clean))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Run `cmd` to its end under `limits`. `work` holds the temporary log files.
@@ -236,13 +327,29 @@ pub(crate) fn capture(
             kill_group(&mut child);
             bail!("{failure}");
         }
-        match child.try_wait()? {
-            Some(status) => break status,
+        match child_exited(child.id())? {
+            Some(clean) => {
+                if clean {
+                    // Clean exit: terminate any stray group members while the child's
+                    // PID is still reserved (no `/proc` scan), then reap the child.
+                    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+                    break child.wait()?;
+                }
+                // Non-zero exit: clean up descendants before reaping.
+                let status = {
+                    let root = child.id();
+                    let extra = descendants(root);
+                    unsafe { libc::kill(-(root as i32), libc::SIGKILL) };
+                    for pid in extra.into_iter().rev() {
+                        signal_descendant(root, pid, libc::SIGKILL);
+                    }
+                    child.wait()?
+                };
+                break status;
+            }
             None => thread::sleep(Duration::from_millis(40)),
         }
     };
-    // Nothing from the group may outlive the helper or hold a pipe open.
-    kill_group(&mut child);
     if let Some(writer) = writer {
         let sent = writer
             .join()
@@ -360,5 +467,27 @@ mod tests {
         assert!(done.status.success());
         assert_eq!(done.stdout, b"fixture");
         assert_eq!(done.stderr.len(), 4096);
+    }
+
+    #[test]
+    fn descendants_and_ancestry_checks_exclude_unrelated_processes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = spawn(&mut sh("sleep 30 & echo $! > pid; wait", dir.path())).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let grand: u32 = loop {
+            if let Ok(text) = fs::read_to_string(dir.path().join("pid")) {
+                if let Ok(pid) = text.trim().parse() {
+                    break pid;
+                }
+            }
+            assert!(Instant::now() < deadline, "grandchild pid never appeared");
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert!(descendants(child.id()).contains(&grand));
+        assert!(is_descendant_of(child.id(), grand));
+        // An unrelated process (our own process) must never match child's ancestry.
+        assert!(!is_descendant_of(child.id(), std::process::id()));
+        kill_group(&mut child);
+        assert!(gone(&grand.to_string()));
     }
 }

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api, ApiError, errorText } from '../lib/api';
-  import { onMount, tick } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
+  import { SvelteMap } from 'svelte/reactivity';
   import { adminActionAllowed, parseAdminState, type AdminAction, type AdminState } from '../lib/admin';
   import { focusAfterRemoval, keepFocus } from '../lib/focus';
   import { formatTime } from '../lib/format';
@@ -31,9 +32,24 @@
   let busy = $state<string | null>(null);
   /** The result of the last action. It shows in the section with the button. */
   let outcome = $state<{ section: Section; host: string; error?: boolean; text: string } | null>(null);
-  let visitedHosts = $state<string[]>([]);
+  let pollError = $state<string | null>(null);
+  /** Hosts with unsaved local sub-component edits (HostPolicy / ModelDirectories / WeightEditorSettings). */
+  const dirtyLocal = new SvelteMap<string, Set<string>>();
   let directoryStatus = $state<{host:string;message:string;error?:boolean}|null>(null);
   let mounted = false;
+  function trackHostDraft(id: string, host: string, dirty: boolean) {
+    untrack(() => {
+      trackDraft(id, host, dirty);
+      const current = dirtyLocal.get(host);
+      const had = current?.has(id) ?? false;
+      if (had === dirty) return;
+      const next = new Set(current);
+      if (dirty) next.add(id);
+      else next.delete(id);
+      if (next.size) dirtyLocal.set(host, next);
+      else dirtyLocal.delete(host);
+    });
+  }
   type Section = 'policy' | 'weights' | 'enrollment' | 'runtimes';
   const SECTION: Record<string, Section> = { set_host_policy: 'policy', set_host_resources: 'policy', set_weight_editor: 'weights', setup_weight_editor: 'weights',
     install_runtime: 'runtimes', enable_runtime: 'runtimes', disable_runtime: 'runtimes' };
@@ -47,12 +63,12 @@
     return ids.map(id => document.getElementById(id)).find(el => el && !el.matches(':disabled')) ?? null;
   }
   const policy = $derived(hostId ? st?.hosts?.find(h => h.id === hostId) : st?.hosts?.[0]);
+  const mountedHosts = $derived((st?.hosts ?? []).filter(h => h.id === policy?.id || dirtyLocal.has(h.id)));
   $effect(() => {
     if (settingsLoaded && !hostId && st) {
       const firstHost = policy?.id ?? st.workers[0]?.id;
       if (firstHost) selectHost(firstHost);
     }
-    if (policy && !visitedHosts.includes(policy.id)) visitedHosts = [...visitedHosts, policy.id];
   });
   let deferredRequest: string | undefined;
   $effect(() => {
@@ -67,7 +83,7 @@
     const initialFocus = document.activeElement;
     const allowed = (el: Element | null) => el === document.body || (el instanceof HTMLAnchorElement && el.hash === hash);
     const ready = focusRequest === 'infrastructure' ||
-      (settingsLoaded && (!!st || status === 'unavailable' || status === 'error') && (!policy || visitedHosts.includes(policy.id)));
+      (settingsLoaded && (!!st || status === 'unavailable' || status === 'error'));
     const visit = route.capture();
     const cancel = (event: FocusEvent) => {
       if (event.target instanceof Element && !allowed(event.target)) clearFocus();
@@ -104,6 +120,7 @@
       st = s;
       status = 'ok';
       error = null;
+      pollError = null;
     } catch (e) {
       handle(e);
     }
@@ -129,16 +146,29 @@
   // The controller answers before a long check or update ends. Follow it. Nothing else on this page needs a loop.
   const poll = new Poller<unknown>({
     load: (signal) => api.adminState(signal),
-    done: (raw) => { if (!busy) st = parseAdminState(raw) ?? st; },
+    done: (raw) => {
+      pollError = null;
+      if (!busy) st = parseAdminState(raw) ?? st;
+    },
+    failed: (e) => { pollError = errorText(e); },
     every: () => checking && !busy ? 2000 : null,
   });
-  keyed(() => checking && !busy, (on) => { if (on) poll.start(); else poll.stop(); });
+  keyed(() => checking && !busy, (on) => {
+    if (on) poll.start();
+    else {
+      poll.stop();
+      pollError = null;
+    }
+  });
   /** Read the state again without a change of the page around it. */
   async function reread() {
     if (busy) return;
     try {
       const next = parseAdminState(await api.adminState());
-      if (next && mounted && !busy) st = next;
+      if (next && mounted && !busy) {
+        st = next;
+        pollError = null;
+      }
     } catch { /* The page keeps the last values. Refresh infrastructure shows the error. */ }
   }
   async function sendLane(action: LaneAction): Promise<unknown> {
@@ -149,6 +179,7 @@
       const next = parseAdminState(raw);
       if (!next) throw new Error('Invalid infrastructure settings response. Refresh to check the outcome.');
       st = next;
+      pollError = null;
       void brewery.refresh();
       void refreshReadiness();
       return raw;
@@ -217,6 +248,7 @@
     {#if status === 'loading' && !st}<p class="muted">Loading…</p>{/if}
     {#if status === 'unavailable'}<p class="note warn">Infrastructure settings unavailable: {error}</p>{/if}
     {#if status === 'error'}<div class="note bad" role="alert"><p>{error}{#if st} The page shows the last loaded values. You cannot change them until a refresh succeeds.{/if}</p><button type="button" class="btn small" onclick={refresh}>Retry</button></div>{/if}
+    {#if pollError}<p class="note bad small" role="alert">Could not check worker status: {pollError}</p>{/if}
 
     {#if st}
       <section class="panel" aria-labelledby="host-controls-h">
@@ -234,23 +266,23 @@
               <p class="note warn small">{#each drafted as h, i (h.id)}{i ? ', ' : ''}<a href={settingsLink(h.id, 'resources')}
                 onclick={(e) => { if (e.currentTarget.hash === route.hash) void focusAfterRemoval(() => selectHost(h.id), () => document.getElementById('resources-h')); }}>Unsaved settings of {h.name}</a>{/each}</p>
             {/if}
-            {#each st.hosts.filter(h => visitedHosts.includes(h.id)) as host (host.id)}
+            {#each mountedHosts as host (host.id)}
               {@const active = host.id === policy?.id}
               <div class:stack={active} hidden={!active}>
-                <WorkerSettings {host} {active} busy={blocked} send={sendLane} reload={reread}>
+                <WorkerSettings {host} {active} busy={blocked} {pollError} send={sendLane} reload={reread}>
                   {#snippet editor()}
                     <WeightEditorSettings {host} {active} policies={st?.hosts ?? []} busy={blocked} save={act} formatsBelow={!!host.lanes?.some(l => l.fields.some(f => f.name.startsWith('formats.')))}
-                      onDirty={(dirty) => trackDraft(`editor:${host.id}`, host.id, dirty)} />
+                      onDirty={(dirty) => trackHostDraft(`editor:${host.id}`, host.id, dirty)} />
                     {@render result('weights', host.id)}
                   {/snippet}
                   {#snippet directories()}
                     <ModelDirectories {host} {active} busy={blocked} save={saveDirectory}
-                      onDirty={(dirty) => trackDraft(`directory:${host.id}`, host.id, dirty)} />
+                      onDirty={(dirty) => trackHostDraft(`directory:${host.id}`, host.id, dirty)} />
                     {#if directoryStatus?.host===host.id}<p class="note small" class:bad={directoryStatus.error} role={directoryStatus.error?'alert':'status'}>{directoryStatus.message}</p>{/if}
                   {/snippet}
                   {#snippet policy()}
                     <HostPolicy {host} {active} busy={blocked} save={act} resourcesAbove={!!host.lanes?.some(l => l.fields.some(f => f.name === 'cpu_threads'))}
-                      onDirty={(dirty) => trackDraft(`policy:${host.id}`, host.id, dirty)} />
+                      onDirty={(dirty) => trackHostDraft(`policy:${host.id}`, host.id, dirty)} />
                     {@render result('policy', host.id)}
                   {/snippet}
                 </WorkerSettings>

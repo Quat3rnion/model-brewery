@@ -12,8 +12,27 @@ pub const STANDALONE_CAPABILITY: &str = "gguf_safetensors_output";
 pub const ROCMFPX_CAPABILITY: &str = "gguf_rocmfpx_output";
 pub const LAYER_RECIPE_CAPABILITY: &str = "gguf_layer_recipe";
 pub const INDEXED_SCRATCH_CAPABILITY: &str = "gguf_indexed_scratch_output";
+pub const MAX_TENSOR_OVERRIDES: usize = 16384;
+pub const MAX_LAYER_OVERRIDES: usize = 1024;
 
-pub fn layer_recipe(value: &Value) -> Result<(), String> {
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LayerRecipeMeta {
+    pub requires_imatrix: bool,
+    pub encoder_family: Option<EncoderFamily>,
+    pub encoder_revision: String,
+}
+
+fn valid_tensor_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 63
+        && !name.starts_with('.')
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+pub fn layer_recipe(value: &Value) -> Result<LayerRecipeMeta, String> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Recipe {
@@ -21,25 +40,62 @@ pub fn layer_recipe(value: &Value) -> Result<(), String> {
         source_sha256: String,
         default_type: String,
         layers: BTreeMap<String, String>,
+        #[serde(default)]
+        tensors: BTreeMap<String, String>,
     }
+    let catalog = CATALOG.as_ref().map_err(|_| "GGUF catalog unavailable")?;
     let policy: Recipe =
         serde_json::from_value(value.clone()).map_err(|_| "invalid layer recipe")?;
-    let supported = |ty: &str| matches!(ty, "F32" | "F16" | "BF16" | "Q8_0");
     if policy.schema != "brewery.layer-quant.v1"
         || !valid_revision(&policy.source_sha256)
-        || !supported(&policy.default_type)
-        || policy.layers.len() > 256
-        || policy.layers.iter().any(|(layer, ty)| {
+        || policy.layers.len() > MAX_LAYER_OVERRIDES
+        || policy.tensors.len() > MAX_TENSOR_OVERRIDES
+        || policy.layers.keys().any(|layer| {
             layer
                 .parse::<u32>()
                 .ok()
                 .is_none_or(|id| id.to_string() != *layer)
-                || !supported(ty)
         })
+        || policy.tensors.keys().any(|name| !valid_tensor_name(name))
     {
         return Err("invalid or unsupported GGUF layer recipe".into());
     }
-    Ok(())
+    let mut requires_imatrix = false;
+    let mut encoder_family = None;
+    let mut rocmfpx_supported = true;
+    for ty in std::iter::once(&policy.default_type)
+        .chain(policy.layers.values())
+        .chain(policy.tensors.values())
+    {
+        if ty == "F32" {
+            continue;
+        }
+        let entry = catalog
+            .tensor_types
+            .iter()
+            .find(|t| t.id == *ty)
+            .ok_or("invalid or unsupported GGUF layer recipe")?;
+        requires_imatrix |= entry.requires_imatrix;
+        encoder_family = encoder_family.or(entry.encoder_family);
+        rocmfpx_supported &= entry.rocmfpx_supported != Some(false);
+    }
+    if encoder_family.is_some() && !rocmfpx_supported {
+        return Err("preset or tensor type is not supported by the ROCmFPX encoder".into());
+    }
+    let encoder_revision = match encoder_family {
+        None => &catalog.encoder_revision,
+        Some(EncoderFamily::Rocmfpx)
+            if catalog.rocmfpx_encoder_revision == brewery_worker::ROCMFPX_REVISION =>
+        {
+            &catalog.rocmfpx_encoder_revision
+        }
+        Some(EncoderFamily::Rocmfpx) => return Err("ROCmFPX catalog revision mismatch".into()),
+    };
+    Ok(LayerRecipeMeta {
+        requires_imatrix,
+        encoder_family,
+        encoder_revision: encoder_revision.clone(),
+    })
 }
 
 pub fn layer_receipt(job: &Job, result: &Value, recipe: &Value) -> Result<(), String> {
@@ -144,7 +200,7 @@ struct Entry {
     rocmfpx_supported: Option<bool>,
 }
 
-#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EncoderFamily {
     Rocmfpx,
@@ -169,24 +225,14 @@ impl Selection {
             .iter()
             .find(|p| p.id == preset)
             .ok_or("unknown GGUF preset")?;
-        if overrides.len() > 256 {
+        if overrides.len() > MAX_TENSOR_OVERRIDES {
             return Err("too many GGUF tensor overrides".into());
-        }
-        if matches!(preset.id.as_str(), "F16" | "F32" | "BF16") && !overrides.is_empty() {
-            return Err("floating-point GGUF presets do not accept tensor overrides".into());
         }
         let mut requires_imatrix = preset.requires_imatrix;
         let mut encoder_family = preset.encoder_family;
         let mut rocmfpx_supported = preset.rocmfpx_supported != Some(false);
         for (name, choice) in &overrides {
-            if name.is_empty()
-                || name.len() > 63
-                || name.starts_with('.')
-                || name.contains("..")
-                || !name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-            {
+            if !valid_tensor_name(name) {
                 return Err("GGUF overrides must use exact tensor names".into());
             }
             let entry = catalog

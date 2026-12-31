@@ -324,6 +324,10 @@ pub const NOT_EDITABLE: &[(&str, &str)] = &[
         "BREWERY_HASH_THREADS",
         "follows cpu_threads unless the installation limits it",
     ),
+    (
+        "BREWERY_EVAL_CONCURRENCY",
+        "baseline endpoint concurrency is configured per source or environment",
+    ),
     ("BREWERY_CONTRAST_CACHE", "private state location"),
     ("BREWERY_SCRATCH_CHECKS_CACHE", "private state location"),
     (

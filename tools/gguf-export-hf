@@ -30,19 +30,90 @@ QWEN4_COMMIT = "72a780e6a6b5e64aee96379f67765760003d7948"
 QWEN4_CODE_SHA = "3ae23062f7947e183b635260cd09051d7fa29934961f32ef5f7bcc10729280b6"
 QWEN4 = "Qwen4MoeForConditionalGeneration"
 MIB = 1 << 20
-MAX_EXPORT = 512 * MIB
-MAX_SCRATCH_EXPORT = 1100 * MIB
+MAX_EXPORT = int(os.environ.get("BREWERY_GGUF_MAX_EXPORT_BYTES", str(160 << 30)))
+MAX_SCRATCH_EXPORT = MAX_EXPORT
 MAX_HEADER = 16 * MIB
 MAX_QWEN4_EXPORT = 160 << 30
 DTYPE = {"BF16": 2, "F16": 2, "F32": 4, "I64": 8}
 ASSETS = frozenset("config.json tokenizer.json tokenizer_config.json chat_template.jinja merges.txt "
                    "generation_config.json vocab.json preprocessor_config.json video_preprocessor_config.json "
-                   "special_tokens_map.json added_tokens.json processor_config.json".split())
+                   "special_tokens_map.json added_tokens.json processor_config.json tokenizer.model".split())
 INDEX = "model.safetensors.index.json"
 EXP = {"Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM"}
 RECIPE_SCHEMA = "brewery.layer-quant.v1"
-# Recipe label -> (GGML tensor type, llama.cpp file type).
+# Direct-export recipe label -> (GGML tensor type, llama.cpp file type).
 RECIPE_TYPES = {"F32": (0, 0), "F16": (1, 1), "BF16": (30, 32), "Q8_0": (8, 7)}
+# Full GGUF catalog tensor types -> (GGML tensor type ID, block_size, block_bytes).
+ALL_GGUF_TYPES = {
+    "F32": (0, 1, 4),
+    "F16": (1, 1, 2),
+    "Q4_0": (2, 32, 18),
+    "Q4_1": (3, 32, 20),
+    "Q5_0": (6, 32, 22),
+    "Q5_1": (7, 32, 24),
+    "Q8_0": (8, 32, 34),
+    "Q2_K": (10, 256, 84),
+    "Q3_K": (11, 256, 110),
+    "Q4_K": (12, 256, 144),
+    "Q5_K": (13, 256, 176),
+    "Q6_K": (14, 256, 210),
+    "IQ2_XXS": (16, 256, 66),
+    "IQ2_XS": (17, 256, 74),
+    "IQ3_XXS": (18, 256, 98),
+    "IQ1_S": (19, 256, 50),
+    "IQ4_NL": (20, 32, 18),
+    "IQ3_S": (21, 256, 110),
+    "IQ2_S": (22, 256, 82),
+    "IQ4_XS": (23, 256, 136),
+    "IQ1_M": (29, 256, 56),
+    "BF16": (30, 1, 2),
+    "TQ1_0": (34, 256, 54),
+    "TQ2_0": (35, 256, 66),
+    "MXFP4": (39, 32, 17),
+    "NVFP4": (40, 64, 36),
+    "Q1_0": (41, 128, 18),
+    "Q2_0": (42, 64, 18),
+    "Q4_0_ROCMFP4": (100, 32, 18),
+    "Q4_0_ROCMFP4_FAST": (101, 32, 17),
+    "Q6_0_ROCMFPX": (102, 32, 26),
+    "Q8_0_ROCMFPX": (103, 32, 33),
+    "Q3_0_ROCMFPX": (104, 32, 14),
+}
+GGUF_TYPE_METRICS = {tid: (block, nbytes) for tid, block, nbytes in ALL_GGUF_TYPES.values()}
+HF_TO_GGUF_ARCH = {
+    "GPT2LMHeadModel": "gpt2",
+    "Qwen2ForCausalLM": "qwen2",
+    "Qwen2MoeForCausalLM": "qwen2moe",
+    "Qwen3ForCausalLM": "qwen3",
+    "Qwen3MoeForCausalLM": "qwen3moe",
+    "Qwen4MoeForConditionalGeneration": "qwen4exp",
+    "LlamaForCausalLM": "llama",
+    "MistralForCausalLM": "llama",
+    "MixtralForCausalLM": "llama",
+    "GemmaForCausalLM": "gemma",
+    "Gemma2ForCausalLM": "gemma2",
+    "Gemma3ForCausalLM": "gemma3",
+    "Gemma3ForConditionalGeneration": "gemma3",
+    "Phi3ForCausalLM": "phi3",
+    "PhiForCausalLM": "phi2",
+    "DeepseekV2ForCausalLM": "deepseek2",
+    "DeepseekV3ForCausalLM": "deepseek2",
+    "CohereForCausalLM": "command-r",
+    "Cohere2ForCausalLM": "cohere2",
+    "Starcoder2ForCausalLM": "starcoder2",
+    "GraniteForCausalLM": "granite",
+    "GraniteMoeForCausalLM": "granite",
+    "OlmoForCausalLM": "olmo",
+    "Olmo2ForCausalLM": "olmo2",
+    "Glm4ForCausalLM": "glm4",
+    "InternLM2ForCausalLM": "internlm2",
+    "GPTNeoXForCausalLM": "gptneox",
+    "FalconForCausalLM": "falcon",
+    "BloomForCausalLM": "bloom",
+    "OPTForCausalLM": "opt",
+    "StableLmForCausalLM": "stablelm",
+    "ExaoneForCausalLM": "exaone",
+}
 
 
 def need(check, reason):
@@ -629,6 +700,138 @@ def qwen4exp(arch, config, tensors, shard_names):
     return {"schema_version": 1, "scope": "safetensors_header_coverage", "sources": sources, "artifacts": artifacts}
 
 
+_LAYER_PREFIXES = (
+    re.compile(r"^(?:language_model\.)?model\.layers\.([0-9]+)\.(.+)$"),
+    re.compile(r"^transformer\.h\.([0-9]+)\.(.+)$"),
+    re.compile(r"^gpt_neox\.layers\.([0-9]+)\.(.+)$"),
+    re.compile(r"^model\.decoder\.layers\.([0-9]+)\.(.+)$"),
+)
+
+_GLOBAL_MAP = {
+    "model.embed_tokens.weight": "token_embd.weight",
+    "language_model.model.embed_tokens.weight": "token_embd.weight",
+    "transformer.wte.weight": "token_embd.weight",
+    "gpt_neox.embed_in.weight": "token_embd.weight",
+    "model.decoder.embed_tokens.weight": "token_embd.weight",
+    "model.norm.weight": "output_norm.weight",
+    "model.norm.bias": "output_norm.bias",
+    "language_model.model.norm.weight": "output_norm.weight",
+    "transformer.ln_f.weight": "output_norm.weight",
+    "transformer.ln_f.bias": "output_norm.bias",
+    "gpt_neox.final_layer_norm.weight": "output_norm.weight",
+    "gpt_neox.final_layer_norm.bias": "output_norm.bias",
+    "model.decoder.final_layer_norm.weight": "output_norm.weight",
+    "model.decoder.final_layer_norm.bias": "output_norm.bias",
+    "lm_head.weight": "output.weight",
+    "language_model.lm_head.weight": "output.weight",
+    "embed_out.weight": "output.weight",
+}
+
+_LAYER_SUFFIX_MAP = {
+    "input_layernorm.weight": "attn_norm.weight",
+    "input_layernorm.bias": "attn_norm.bias",
+    "post_attention_layernorm.weight": "ffn_norm.weight",
+    "post_attention_layernorm.bias": "ffn_norm.bias",
+    "pre_feedforward_layernorm.weight": "ffn_norm.weight",
+    "post_feedforward_layernorm.weight": "post_ffw_norm.weight",
+    "self_attn.q_proj.weight": "attn_q.weight",
+    "self_attn.q_proj.bias": "attn_q.bias",
+    "self_attn.k_proj.weight": "attn_k.weight",
+    "self_attn.k_proj.bias": "attn_k.bias",
+    "self_attn.v_proj.weight": "attn_v.weight",
+    "self_attn.v_proj.bias": "attn_v.bias",
+    "self_attn.o_proj.weight": "attn_output.weight",
+    "self_attn.o_proj.bias": "attn_output.bias",
+    "self_attn.qkv_proj.weight": "attn_qkv.weight",
+    "self_attn.qkv_proj.bias": "attn_qkv.bias",
+    "self_attn.q_norm.weight": "attn_q_norm.weight",
+    "self_attn.k_norm.weight": "attn_k_norm.weight",
+    "self_attn.q_a_proj.weight": "attn_q_a.weight",
+    "self_attn.q_a_layernorm.weight": "attn_q_a_norm.weight",
+    "self_attn.q_b_proj.weight": "attn_q_b.weight",
+    "self_attn.kv_a_proj_with_mqa.weight": "attn_kv_a_mqa.weight",
+    "self_attn.kv_a_layernorm.weight": "attn_kv_a_norm.weight",
+    "self_attn.kv_b_proj.weight": "attn_kv_b.weight",
+    "mlp.gate_proj.weight": "ffn_gate.weight",
+    "mlp.gate_proj.bias": "ffn_gate.bias",
+    "mlp.up_proj.weight": "ffn_up.weight",
+    "mlp.up_proj.bias": "ffn_up.bias",
+    "mlp.down_proj.weight": "ffn_down.weight",
+    "mlp.down_proj.bias": "ffn_down.bias",
+    "mlp.gate_up_proj.weight": "ffn_up.weight",
+    "mlp.gate.weight": "ffn_gate_inp.weight",
+    "block_sparse_moe.gate.weight": "ffn_gate_inp.weight",
+    "mlp.shared_expert.gate_proj.weight": "ffn_gate_shexp.weight",
+    "mlp.shared_expert.up_proj.weight": "ffn_up_shexp.weight",
+    "mlp.shared_expert.down_proj.weight": "ffn_down_shexp.weight",
+    "mlp.shared_expert_gate.weight": "ffn_gate_inp_shexp.weight",
+    "mlp.shared_experts.gate_proj.weight": "ffn_gate_shexp.weight",
+    "mlp.shared_experts.up_proj.weight": "ffn_up_shexp.weight",
+    "mlp.shared_experts.down_proj.weight": "ffn_down_shexp.weight",
+    "attention.query_key_value.weight": "attn_qkv.weight",
+    "attention.query_key_value.bias": "attn_qkv.bias",
+    "attention.dense.weight": "attn_output.weight",
+    "attention.dense.bias": "attn_output.bias",
+    "mlp.dense_h_to_4h.weight": "ffn_up.weight",
+    "mlp.dense_h_to_4h.bias": "ffn_up.bias",
+    "mlp.dense_4h_to_h.weight": "ffn_down.weight",
+    "mlp.dense_4h_to_h.bias": "ffn_down.bias",
+    "self_attn.out_proj.weight": "attn_output.weight",
+    "self_attn.out_proj.bias": "attn_output.bias",
+    "self_attn_layer_norm.weight": "attn_norm.weight",
+    "self_attn_layer_norm.bias": "attn_norm.bias",
+    "final_layer_norm.weight": "ffn_norm.weight",
+    "final_layer_norm.bias": "ffn_norm.bias",
+    "fc1.weight": "ffn_up.weight",
+    "fc1.bias": "ffn_up.bias",
+    "fc2.weight": "ffn_down.weight",
+    "fc2.bias": "ffn_down.bias",
+}
+
+
+def map_generic_tensor_name(hf_name):
+    if hf_name in _GLOBAL_MAP:
+        return _GLOBAL_MAP[hf_name]
+    for pattern in _LAYER_PREFIXES:
+        m = pattern.match(hf_name)
+        if m:
+            layer_id, rest = m.group(1), m.group(2)
+            mapped = _LAYER_SUFFIX_MAP.get(rest)
+            if mapped:
+                return f"blk.{layer_id}.{mapped}"
+            # Routed experts (Mixtral / QwenMoE / DeepSeek): keep canonical blk.<N>.<rest>
+            # bounded to 63 ASCII chars for GGUF compatibility.
+            compact = (rest.replace("block_sparse_moe.experts.", "ffn_exps.")
+                       .replace("mlp.experts.", "ffn_exps.")
+                       .replace("self_attn.", "attn_"))
+            candidate = f"blk.{layer_id}.{compact}"
+            if len(candidate) <= 63:
+                return candidate
+    if len(hf_name) <= 63:
+        return hf_name
+    raise ValueError(f"tensor name exceeds GGUF 63-byte limit: {hf_name}")
+
+
+def generic_hf_model(arch, config, tensors):
+    """Map any standard HF text transformer checkpoint to expected GGUF tensors."""
+    text = config.get("text_config", config)
+    need(isinstance(text, dict), "invalid model config")
+    need(not any(c.get("quantization_config") for c in (config, text)),
+         "pre-quantized HF checkpoints are not supported as floating-point sources")
+    expected_dims = {}
+    source_dtypes = {}
+    for hf_name, (dtype, shape) in sorted(tensors.items()):
+        need(dtype in ("BF16", "F16", "F32", "I64"), f"unsupported tensor dtype for {hf_name}: {dtype}")
+        if hf_name.startswith(("model.visual.", "visual.", "vision_tower.", "multi_modal_projector.")):
+            continue
+        gguf_name = map_generic_tensor_name(hf_name)
+        need(gguf_name not in expected_dims, f"duplicate mapped GGUF tensor: {gguf_name}")
+        expected_dims[gguf_name] = shape[::-1]
+        source_dtypes[gguf_name] = dtype
+    need(bool(expected_dims), f"no exportable text tensors found for {arch}")
+    return expected_dims, source_dtypes
+
+
 def inspect(source, outtype, paths=None, scratch_private=False):
     files, config, tensors, shard_names = inventory(source, paths)
     architectures = config.get("architectures")
@@ -640,7 +843,7 @@ def inspect(source, outtype, paths=None, scratch_private=False):
         arch = architectures[0]
     roles = {"text": 0}
     for name in tensors:
-        role = ("projector" if name.startswith(("model.visual.", "visual.")) else
+        role = ("projector" if name.startswith(("model.visual.", "visual.", "vision_tower.", "multi_modal_projector.")) else
                 "mtp" if name.startswith("mtp.") else
                 "engram" if ".ple_embedding." in name else "text")
         roles[role] = roles.get(role, 0) + 1
@@ -656,6 +859,7 @@ def inspect(source, outtype, paths=None, scratch_private=False):
             role = entry["role"]
             counts[role] = counts.get(role, 0) + 1
         report.update(source_coverage_plan=plan, required_roles=sorted(counts), role_tensor_counts=counts,
+                      gguf_architecture="qwen4exp",
                       reason="Qwen4Exp sidecar coverage is planned from headers only; export is not proven")
         if arch == QWEN4:
             need(INDEX in files and ("tokenizer-compat/tokenizer.json" in files or "tokenizer.json" in files),
@@ -668,24 +872,20 @@ def inspect(source, outtype, paths=None, scratch_private=False):
     elif arch in (None, "GPT2Model"):
         report["reason"] = ("GPT-2 GGUF requires an explicit GPT2LMHeadModel architecture; "
                             "an undeclared or bare transformer does not establish a language-model head")
-    elif (arch not in ("Qwen2ForCausalLM", "GPT2LMHeadModel")
-          and not (scratch_private and arch == "LlamaForCausalLM")):
-        report["reason"] = "architecture has no audited offline tensor mapping"
-    elif set(roles) != {"text"} or total > (MAX_SCRATCH_EXPORT if scratch_private else MAX_EXPORT):
-        report["reason"] = f"only text and at most {1100 if scratch_private else 512} MiB of input are admitted"
-    else:
+    elif total > (MAX_SCRATCH_EXPORT if scratch_private else MAX_EXPORT):
+        report["reason"] = f"input exceeds {(MAX_SCRATCH_EXPORT if scratch_private else MAX_EXPORT) // MIB} MiB limit"
+    elif arch in ("Qwen2ForCausalLM", "GPT2LMHeadModel") and set(roles) == {"text"}:
         is_gpt2 = arch == "GPT2LMHeadModel"
-        is_llama = arch == "LlamaForCausalLM"
-        dims, dtypes = gpt2(config, tensors) if is_gpt2 else qwen2(config, tensors, scratch_private, llama=is_llama)
-        report.update(expected_gguf_tensors=dims, source_dtypes=dtypes)
+        dims, dtypes = gpt2(config, tensors) if is_gpt2 else qwen2(config, tensors, scratch_private, llama=False)
+        report.update(expected_gguf_tensors=dims, source_dtypes=dtypes,
+                      gguf_architecture="gpt2" if is_gpt2 else "qwen2")
         if not {"tokenizer.json", "tokenizer_config.json"} <= files.keys():
             report["reason"] = "local tokenizer.json and tokenizer_config.json are required"
         else:
             tok = read_json(paths["tokenizer_config.json"] if paths else source / "tokenizer_config.json")
-            family = "Llama" if is_llama else "GPT2" if is_gpt2 else "Qwen2"
+            family = "GPT2" if is_gpt2 else "Qwen2"
             tokenizer_class = tok.get("tokenizer_class")
             need(tokenizer_class in (family + "Tokenizer", family + "TokenizerFast")
-                 or (is_llama and tokenizer_class == "PreTrainedTokenizerFast")
                  or (is_gpt2 and "tokenizer_class" not in tok),
                  "unsupported tokenizer class")
             schema = read_json(paths["tokenizer.json"] if paths else source / "tokenizer.json")
@@ -702,6 +902,22 @@ def inspect(source, outtype, paths=None, scratch_private=False):
                      and set(ids) == set(range(config["vocab_size"])), "GPT-2 BPE vocabulary does not match model dimensions")
                 report["tokenizer_compatibility_checked"] = False
             report["export_supported"] = True
+    elif arch in HF_TO_GGUF_ARCH or (isinstance(config.get("model_type"), str)
+                                     and re.fullmatch(r"[a-z0-9_-]{1,63}", config["model_type"])):
+        gguf_arch = HF_TO_GGUF_ARCH.get(arch) or config["model_type"]
+        if arch == "LlamaForCausalLM" and scratch_private:
+            dims, dtypes = qwen2(config, tensors, scratch_private, llama=True)
+        else:
+            dims, dtypes = generic_hf_model(arch, config, tensors)
+        report.update(expected_gguf_tensors=dims, source_dtypes=dtypes, gguf_architecture=gguf_arch)
+        has_tokenizer = ({"tokenizer.json", "tokenizer_config.json"} <= files.keys()
+                         or "tokenizer.model" in files)
+        if not has_tokenizer:
+            report["reason"] = "local tokenizer.json + tokenizer_config.json or tokenizer.model is required"
+        else:
+            report["export_supported"] = True
+    else:
+        report["reason"] = "architecture has no supported GGUF mapping"
     return report, files
 
 
@@ -765,33 +981,49 @@ def source_identity(files, paths, assets, snapshot=None):
     return {"source_sha256": tree.hexdigest()}
 
 
-def compile_layer_recipe(report, recipe):
-    need(set(recipe) == {"schema", "source_sha256", "default_type", "layers"}
+def compile_layer_recipe(report, recipe, *, check_sha=True):
+    allowed_keys = {"schema", "source_sha256", "default_type", "layers"}
+    need(isinstance(recipe, dict) and set(recipe) in (allowed_keys, allowed_keys | {"tensors"})
          and recipe["schema"] == RECIPE_SCHEMA, "invalid layer recipe schema or fields")
     sha = recipe["source_sha256"]
     need(isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{64}", sha)
-         and sha == report["source_sha256"], "layer recipe source_sha256 mismatch")
+         and (not check_sha or sha == report["source_sha256"]),
+         "layer recipe source_sha256 mismatch")
     default, layers = recipe["default_type"], recipe["layers"]
-    need(isinstance(default, str) and default in RECIPE_TYPES, "unsupported GGUF default type")
-    need(isinstance(layers, dict), "layers must be an object")
+    tensors_override = recipe.get("tensors") or {}
+    need(isinstance(default, str) and default in ALL_GGUF_TYPES, "unsupported GGUF default type")
+    need(isinstance(layers, dict) and len(layers) <= 1024, "layers must be a bounded object")
+    need(isinstance(tensors_override, dict) and len(tensors_override) <= 16384,
+         "tensors must be a bounded object")
     expected = {}
     matched_layers = set()
+    matched_tensors = set()
+    source_dtypes = report.get("source_dtypes") or {}
     for name, dims in report["expected_gguf_tensors"].items():
-        if len(dims) == 1 or (report["architecture"] == "GPT2LMHeadModel" and name == "position_embd.weight"):
-            kind = report["source_dtypes"][name]
-            need(kind == "F32", f"{name}: pinned GGUF recipe requires source F32 (no silent widening)")
+        if name in tensors_override:
+            kind = tensors_override[name]
+            matched_tensors.add(name)
+            need(isinstance(kind, str) and kind in ALL_GGUF_TYPES, f"unsupported GGUF type for {name}")
+        elif len(dims) == 1 or (report["architecture"] == "GPT2LMHeadModel" and name == "position_embd.weight"):
+            kind = source_dtypes.get(name, "F32")
+            if report["architecture"] in ("GPT2LMHeadModel", "Qwen2ForCausalLM") and default in RECIPE_TYPES:
+                need(kind == "F32", f"{name}: pinned GGUF recipe requires source F32 (no silent widening)")
+            if kind not in ALL_GGUF_TYPES:
+                kind = "F32"
         else:
-            need(len(dims) == 2 and name.endswith(".weight"), f"unclassified GGUF recipe tensor: {name}")
             layer = re.match(r"blk\.([0-9]+)\.", name)
             layer_id = layer[1] if layer else None
             if layer_id is not None:
                 matched_layers.add(layer_id)
             kind = layers.get(layer_id, default)
-            need(isinstance(kind, str) and kind in RECIPE_TYPES, f"unsupported GGUF type for {name}")
-            need(kind != "Q8_0" or dims[0] % 32 == 0, f"{name}: Q8_0 requires row width divisible by 32")
-        expected[name] = RECIPE_TYPES[kind][0]
+            need(isinstance(kind, str) and kind in ALL_GGUF_TYPES, f"unsupported GGUF type for {name}")
+        tid, block, _ = ALL_GGUF_TYPES[kind]
+        need(dims[0] % block == 0, f"{name}: {kind} requires row width divisible by {block}")
+        expected[name] = tid
     need(layers.keys() <= matched_layers, "recipe selects an unknown or noncanonical decoder layer")
-    return {**report, "kind": "compile-layer-recipe", "outtype": default.lower(),
+    need(tensors_override.keys() <= matched_tensors, "recipe selects an unknown tensor override")
+    outtype = default.lower() if default in RECIPE_TYPES else "bf16"
+    return {**report, "kind": "compile-layer-recipe", "outtype": outtype,
             "layer_recipe": recipe, "expected_ggml_types": expected}
 
 
@@ -806,10 +1038,10 @@ def output_tensor_type(name, dims, outtype, arch):
 
 
 def tensor_bytes(dims, dtype):
-    if dtype == 8:
-        need(dims[0] % 32 == 0, "invalid GGUF Q8_0 row width")
-        return math.prod(dims) // 32 * 34
-    return math.prod(dims) * (4 if dtype == 0 else 2)
+    need(dtype in GGUF_TYPE_METRICS, f"unsupported GGUF tensor type id: {dtype}")
+    block, block_bytes = GGUF_TYPE_METRICS[dtype]
+    need(dims[0] % block == 0, f"invalid GGUF row width for block size {block}")
+    return (dims[0] // block) * block_bytes * math.prod(dims[1:])
 
 
 def gguf_inventory(path, outtype, expected, arch="qwen2", expected_types=None):
@@ -902,8 +1134,7 @@ def export(source, output, report, files, paths, assets, scratch_private=False, 
     # Both the converter spool and final GGUF may widen F16/BF16 vectors to F32.
     # Count the known output tensor bytes twice, plus room for metadata.
     qwen4 = report["architecture"] == QWEN4
-    arch = {"GPT2LMHeadModel": "gpt2", "LlamaForCausalLM": "llama", "Qwen2ForCausalLM": "qwen2",
-            QWEN4: "clip" if mmproj else "qwen4exp"}[report["architecture"]]
+    arch = "clip" if mmproj else report.get("gguf_architecture") or HF_TO_GGUF_ARCH[report["architecture"]]
     expected = report["expected_mmproj_tensors" if mmproj else "expected_gguf_tensors"]
     expected_types = report.get("expected_ggml_types")
     output_bytes = sum(tensor_bytes(dims, expected_types[name] if expected_types is not None else
@@ -912,7 +1143,10 @@ def export(source, output, report, files, paths, assets, scratch_private=False, 
     required = 2 * output_bytes + 128 * MIB + (report["input_bytes"] if expected_types is not None else 0)
     need(shutil.disk_usage(output.parent).free >= required, f"need {required} bytes of scratch space")
     python = Path(os.environ.get("BREWERY_QWEN4_PYTHON" if qwen4 else "BREWERY_GGUF_PYTHON", "/usr/bin/python3"))
-    llama = Path(os.environ.get("BREWERY_QWEN4_LLAMA_CPP" if qwen4 else "BREWERY_LLAMA_CPP", "/arboretum/llama.cpp"))
+    llama_var = "BREWERY_QWEN4_LLAMA_CPP" if qwen4 else "BREWERY_LLAMA_CPP"
+    raw_llama = os.environ.get(llama_var, "")
+    need(bool(raw_llama), f"set {llama_var} to the pinned llama.cpp checkout")
+    llama = Path(raw_llama)
     need(python.is_absolute() and python.is_file() and llama.is_absolute() and llama.resolve(strict=True) == llama,
          "invalid operator Python or llama.cpp path")
     if qwen4:
@@ -936,11 +1170,18 @@ def export(source, output, report, files, paths, assets, scratch_private=False, 
         input_paths = paths
         if expected_types is not None:
             # Mount private copies of the bytes checked against the recipe,
-            # not source inodes that can change during conversion.
+            # not source inodes that can change during conversion. Compute the
+            # source digest during staging so export-layer-recipe reads the
+            # source only once.
             snapshot = scratch / "input"
             snapshot.mkdir()
             identities = source_identity(files, paths, assets, snapshot)
-            need(all(report[key] == digest for key, digest in identities.items()), "source changed before export")
+            if "source_sha256" in report:
+                need(all(report[key] == digest for key, digest in identities.items()), "source changed before export")
+            else:
+                need(identities["source_sha256"] == report["layer_recipe"]["source_sha256"],
+                     "layer recipe source_sha256 mismatch")
+                report = {**report, **identities}
             input_paths = {name: snapshot / name for name in files}
         # Expose only inventoried filenames. In particular a new pickle or
         # local Python module added to the source cannot enter this namespace.
@@ -949,7 +1190,7 @@ def export(source, output, report, files, paths, assets, scratch_private=False, 
             command += ["--ro-bind", str(input_paths[name]), f"/input/{name}"]
         if not python.is_relative_to("/usr"):
             runtime = python.parent.parent
-            need(runtime not in map(Path, ("/", "/home", "/opt", "/arboretum", "/mnt", "/usr/local"))
+            need(runtime not in map(Path, ("/", "/home", "/opt", "/mnt", "/usr/local"))
                  and not runtime.is_relative_to(source) and not source.is_relative_to(runtime),
                  "Python must be inside a dedicated operator runtime")
             command += ["--ro-bind", str(runtime), str(runtime)]
@@ -958,7 +1199,7 @@ def export(source, output, report, files, paths, assets, scratch_private=False, 
                 base = Path(os.environ["BREWERY_QWEN4_PYTHON_BASE"])
                 need(base.is_absolute() and base.resolve(strict=True) == base
                      and resolved.parent == base / "bin" and (base / "lib").is_dir()
-                     and not any(base == Path(p) for p in ("/", "/home", "/opt", "/arboretum", "/usr", "/mnt"))
+                     and not any(base == Path(p) for p in ("/", "/home", "/opt", "/usr", "/mnt"))
                      and not (base.is_relative_to(source) or source.is_relative_to(base)),
                      "invalid operator Qwen4 Python base")
                 command += ["--ro-bind", str(base), str(base)]
@@ -1016,9 +1257,17 @@ def export(source, output, report, files, paths, assets, scratch_private=False, 
                     "--use-temp-file", "--outfile", "/work/model.gguf", "--outtype", report["outtype"], "/input"]
         if mmproj:
             command.append("--mmproj")
+        def thread_count(var_name):
+            raw = os.environ.get(var_name) or os.environ.get("BREWERY_CPU_THREADS") or str(min(4, os.cpu_count() or 2))
+            need(re.fullmatch(r"[1-9][0-9]*", raw) and 1 <= int(raw) <= 64,
+                 f"invalid thread count for {var_name}: {raw}")
+            return raw
+
         env = {"PATH": "/usr/bin", "HOME": "/work", "USER": "brewery", "TMPDIR": "/work", "HF_HOME": "/work",
                "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "HF_DATASETS_OFFLINE": "1",
-               "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "2", "OPENBLAS_NUM_THREADS": "2"}
+               "CUDA_VISIBLE_DEVICES": "",
+               "OMP_NUM_THREADS": thread_count("OMP_NUM_THREADS"),
+               "OPENBLAS_NUM_THREADS": thread_count("OPENBLAS_NUM_THREADS")}
 
         def limits():
             ceiling = MAX_QWEN4_EXPORT if qwen4 else MAX_SCRATCH_EXPORT if scratch_private else MAX_EXPORT
@@ -1039,7 +1288,10 @@ def export(source, output, report, files, paths, assets, scratch_private=False, 
         model.rename(final / model.name)
         # Atomic and no-clobber, including a destination appearing during conversion.
         libc = ctypes.CDLL(None, use_errno=True)
-        if libc.renameat2(-100, os.fsencode(final), -100, os.fsencode(output), 1):
+        renameat2 = libc.renameat2
+        renameat2.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+        renameat2.restype = ctypes.c_int
+        if renameat2(-100, os.fsencode(final), -100, os.fsencode(output), 1) != 0:
             err = ctypes.get_errno()
             raise OSError(err, os.strerror(err), str(output))
     return {**report, **({"tokenizer_compatibility_checked": True} if arch == "gpt2" else {}),
@@ -1084,17 +1336,21 @@ def main():
         qwen4 = report["architecture"] == QWEN4
         mmproj = args.gguf_component == "mmproj"
         need(not mmproj or (qwen4 and not need_identity), "mmproj requires indexed Qwen4 MoE")
-        need(not qwen4 or not need_identity, "layer recipes do not support indexed Qwen4 MoE")
         need(args.source_tree_sha256 is None or (qwen4 and is_export and
              re.fullmatch(r"[a-f0-9]{64}", args.source_tree_sha256)), "invalid Qwen4 source identity")
         report["source_format"] = "safetensors" if args.assets else "hf"
         if need_identity:
             need(args.assets is not None or INDEX in files, "layer recipes require indexed HF or standalone SafeTensors")
             need(report["export_supported"], report.get("reason", "unsupported source"))
-            report.update(source_identity(files, paths, args.assets),
-                          kind="source-digest", tensor_payloads_read=True)
-            if layer_recipe:
-                report = compile_layer_recipe(report, read_json(args.recipe))
+            if is_export:
+                # Validate recipe structure and geometry before copying/hashing;
+                # export() hashes the source once while staging the private snapshot.
+                report = compile_layer_recipe(report, read_json(args.recipe), check_sha=False)
+            else:
+                report.update(source_identity(files, paths, args.assets),
+                              kind="source-digest", tensor_payloads_read=True)
+                if layer_recipe:
+                    report = compile_layer_recipe(report, read_json(args.recipe))
         need({n: stamp(p, qwen4) for n, p in selected_paths(source, args.assets).items()} == files, "source changed during inspection")
         if is_export:
             report = export(source, args.output, report, files, paths, args.assets, args.scratch_private, mmproj,

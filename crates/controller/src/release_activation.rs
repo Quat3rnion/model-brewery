@@ -79,8 +79,7 @@ impl Activation {
             return Ok(Some(self.mutations.clone().read_owned().await));
         }
         let lease = self.mutations.clone().read_owned().await;
-        let draining = self
-            .receipt()?
+        let draining = crate::blocking(|| self.receipt())?
             .is_some_and(|receipt| receipt.state.guards_writes());
         Ok((!draining).then_some(lease))
     }
@@ -131,7 +130,7 @@ fn activator_alive(receipt: &Path) -> io::Result<bool> {
 }
 
 pub(crate) async fn status(State(app): State<Arc<App>>) -> Result<Json<Value>, ApiError> {
-    let Some(receipt) = app.activation.receipt()? else {
+    let Some(receipt) = crate::blocking(|| app.activation.receipt())? else {
         let state = if app.activation.path.is_some() {
             "idle"
         } else {
@@ -144,10 +143,11 @@ pub(crate) async fn status(State(app): State<Arc<App>>) -> Result<Json<Value>, A
         // Never wait for the write side: a queued writer holds back each new
         // mutation, a cancel included. A held lease already means "busy".
         let barrier = app.activation.mutations.try_write();
-        let busy = (receipt.state == Phase::Draining && barrier.is_err()) || {
-            let store = app.store.lock().map_err(ApiError::storage)?;
-            store.activation_busy().map_err(ApiError::storage)? || app.agent.tool_active()
-        };
+        let busy = (receipt.state == Phase::Draining && barrier.is_err())
+            || app
+                .read_store(|store| store.activation_busy())
+                .map_err(ApiError::storage)?
+            || app.agent.tool_active();
         reply["busy"] = json!(busy);
         if receipt.state == Phase::Draining && !busy {
             reply["state"] = json!("ready");
@@ -165,7 +165,7 @@ pub(crate) async fn admission(
         return Ok(next.run(req).await);
     }
     let admitted = app.activation.mutations.clone().read_owned().await;
-    if let Some(receipt) = app.activation.receipt()?
+    if let Some(receipt) = crate::blocking(|| app.activation.receipt())?
         && receipt.state.guards_writes()
         && !(receipt.state == Phase::Draining && is_cancel(&req))
     {
@@ -191,6 +191,7 @@ fn is_cancel(req: &Request) -> bool {
     req.method() == Method::POST
         && matches!(
             path.split('/').collect::<Vec<_>>().as_slice(),
-            ["", "jobs" | "conversions", _, "cancel"] | ["", "agent", "sessions", _, "cancel"]
+            ["", "jobs" | "conversions" | "flows", _, "cancel"]
+                | ["", "agent", "sessions", _, "cancel"]
         )
 }
