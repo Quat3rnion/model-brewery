@@ -60,7 +60,7 @@ Job kinds that only the controller makes: `scratch_gguf`, `scratch_checks`, `scr
 
 Model and input kinds (`ModelKind`): `gguf`, `hf`, `safetensors`, `weights`, `hgn`, `hgn-archive`, `brewery-bundle`, `hgn-v2`, `ht43`, `gsm8k-baseline`, `gsm8k-predictions`, `gsm8k-evaluation`, `assets`, `imatrix`, `imatrix-calibration`, `ngram`, `vision`, `mtp`, `weight-calibration`, `qsa-corpus`, `qsa-indexer`, `strata`.
 
-Change feed kinds (`ChangeEvent`): `job.created`, `job.updated`, `model.created`, `model.updated`, `model.deleted`, `prompt.created`, `prompt.updated`, `prompt.deleted`, `conversion.created`, `conversion.updated`, `scratch.created`, `scratch.updated`, `finding.created`, `finding.updated`, `hosts.changed`.
+Change feed kinds (`ChangeEvent`): `job.created`, `job.updated`, `model.created`, `model.updated`, `model.deleted`, `prompt.created`, `prompt.updated`, `prompt.deleted`, `conversion.created`, `conversion.updated`, `scratch.created`, `scratch.updated`, `finding.created`, `finding.updated`, `flow.created`, `flow.updated`, `hosts.changed`.
 <!-- /contract:kinds -->
 
 ## Loop

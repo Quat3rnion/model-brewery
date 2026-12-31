@@ -7,32 +7,7 @@ fn raw_request(
     body: Option<Value>,
     headers: &str,
 ) -> (u16, String) {
-    let addr = app.addr.unwrap();
-    let mut conn = TcpStream::connect(addr).unwrap();
-    conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let body = body.as_ref().map(Value::to_string);
-    let host = if headers.contains("Host:") {
-        String::new()
-    } else {
-        format!("Host: {addr}\r\n")
-    };
-    write!(conn, "{method} {path} HTTP/1.0\r\n{host}{headers}").unwrap();
-    if let Some(body) = &body {
-        write!(
-            conn,
-            "Content-Type: application/json\r\nContent-Length: {}\r\n",
-            body.len()
-        )
-        .unwrap();
-    }
-    write!(conn, "\r\n{}", body.as_deref().unwrap_or("")).unwrap();
-    let mut data = String::new();
-    conn.read_to_string(&mut data).unwrap();
-    let (head, body) = data.split_once("\r\n\r\n").unwrap();
-    (
-        head.split_whitespace().nth(1).unwrap().parse().unwrap(),
-        body.to_owned(),
-    )
+    app.request(method, path, body, headers)
 }
 
 fn raw_json(

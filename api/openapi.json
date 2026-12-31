@@ -2604,6 +2604,138 @@
           "503": {"$ref": "#/components/responses/ReleaseDraining"}
         }
       }
+    },
+    "/api/flows": {
+      "get": {
+        "operationId": "listFlows",
+        "summary": "List automation flows, newest first, one page at a time",
+        "parameters": [
+          {"name": "cursor", "in": "query", "schema": {"type": "string"}, "description": "next_cursor of the previous page. Opaque."},
+          {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50}, "description": "Page size."}
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of automation flows.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/FlowListResponse"}}}
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "500": {"$ref": "#/components/responses/StorageError"}
+        }
+      },
+      "post": {
+        "operationId": "createFlow",
+        "summary": "Create and start an automation flow",
+        "description": "Validates the acyclic step DAG and artifact bindings, persists the flow, and starts runnable steps. Setting preauthorize_publish to true requires HF operator bearer auth or a configured encrypted HF token vault, and still requires quality_status passed before any unattended Hugging Face upload. A new request returns 201; a matching retry with the same Idempotency-Key returns 200; a different body for the same key returns 409.",
+        "security": [{}, {"HfOperatorBearer": []}],
+        "parameters": [{"$ref": "#/components/parameters/IdempotencyKey"}],
+        "requestBody": {
+          "required": true,
+          "x-brewery-max-body-bytes": 262144,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/NewFlow"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Idempotent replay with matching key and body. Returns the current flow.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Flow"}}}
+          },
+          "201": {
+            "description": "New automation flow created.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Flow"}}},
+            "links": {"flow": {"operationId": "getFlow", "parameters": {"id": "$response.body#/id"}}}
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "409": {
+            "description": "The Idempotency-Key was already used for a different request.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "413": {"$ref": "#/components/responses/PayloadTooLarge"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "422": {"$ref": "#/components/responses/InvalidJsonData"},
+          "500": {"$ref": "#/components/responses/StorageError"},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"}
+        }
+      }
+    },
+    "/api/flows/{id}": {
+      "get": {
+        "operationId": "getFlow",
+        "summary": "Read one automation flow with live child state",
+        "description": "Returns the flow, every step with outputs and status, and live child_state summaries for linked conversions, rotation searches, scratch revisions, and jobs.",
+        "parameters": [{"$ref": "#/components/parameters/ResourceId"}],
+        "responses": {
+          "200": {
+            "description": "The flow detail.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/FlowDetail"}}}
+          },
+          "400": {"$ref": "#/components/responses/InvalidPath"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "500": {"$ref": "#/components/responses/StorageError"}
+        }
+      }
+    },
+    "/api/flows/{id}/steps/{step_id}/approve": {
+      "post": {
+        "operationId": "approveFlowStep",
+        "summary": "Approve a waiting approval_gate step in an automation flow",
+        "description": "Operator-only. Marks a waiting_approval gate step succeeded so downstream steps can run. If any transitive downstream step is publish_hf, requires HF operator bearer auth or a configured encrypted HF token vault. Accepts an optional override_reason for manual approval when quality_status is not passed.",
+        "security": [{}, {"HfOperatorBearer": []}],
+        "parameters": [
+          {"$ref": "#/components/parameters/ResourceId"},
+          {"name": "step_id", "in": "path", "required": true, "schema": {"$ref": "#/components/schemas/FlowStepId"}}
+        ],
+        "requestBody": {
+          "required": true,
+          "x-brewery-max-body-bytes": 4096,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApproveFlowStepRequest"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "The updated flow.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Flow"}}}
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "409": {
+            "description": "The flow is already finished or the step is not waiting_approval.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "413": {"$ref": "#/components/responses/PayloadTooLarge"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "422": {"$ref": "#/components/responses/InvalidJsonData"},
+          "500": {"$ref": "#/components/responses/StorageError"},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"}
+        }
+      }
+    },
+    "/api/flows/{id}/cancel": {
+      "post": {
+        "operationId": "cancelFlow",
+        "summary": "Cancel an automation flow and its active child operations",
+        "description": "Send an empty JSON object. Cancels running child jobs, conversions, and rotation searches, skips pending steps, and marks the flow cancelled. Idempotent if the flow is already terminal.",
+        "parameters": [{"$ref": "#/components/parameters/ResourceId"}],
+        "requestBody": {
+          "required": true,
+          "x-brewery-max-body-bytes": 2048,
+          "content": {"application/json": {"schema": {"type": "object", "additionalProperties": false, "required": [], "properties": {}}}}
+        },
+        "responses": {
+          "200": {
+            "description": "The updated flow.",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Flow"}}}
+          },
+          "400": {"$ref": "#/components/responses/InvalidPath"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "422": {"$ref": "#/components/responses/InvalidJsonData"},
+          "500": {"$ref": "#/components/responses/StorageError"},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"}
+        }
+      }
     }
   },
   "components": {
@@ -3888,10 +4020,10 @@
         "properties": {
           "id": {"$ref": "#/components/schemas/EventCursor"},
           "entity_id": {"type": "string", "description": "ID of the changed record. For hosts.changed, a worker ID, or * for several or all workers."},
-          "kind": {"enum": ["job.created", "job.updated", "model.created", "model.updated", "model.deleted", "prompt.created", "prompt.updated", "prompt.deleted", "conversion.created", "conversion.updated", "scratch.created", "scratch.updated", "finding.created", "finding.updated", "hosts.changed"]},
-          "state": {"type": "string", "description": "The current state of a job, conversion or scratch revision."}
+          "kind": {"enum": ["job.created", "job.updated", "model.created", "model.updated", "model.deleted", "prompt.created", "prompt.updated", "prompt.deleted", "conversion.created", "conversion.updated", "scratch.created", "scratch.updated", "finding.created", "finding.updated", "flow.created", "flow.updated", "hosts.changed"]},
+          "state": {"type": "string", "description": "The current state of a job, conversion, scratch revision or flow."}
         },
-        "if": {"properties": {"kind": {"enum": ["job.created", "job.updated", "conversion.created", "conversion.updated", "scratch.created", "scratch.updated"]}}},
+        "if": {"properties": {"kind": {"enum": ["job.created", "job.updated", "conversion.created", "conversion.updated", "scratch.created", "scratch.updated", "flow.created", "flow.updated"]}}},
         "then": {"required": ["state"]}, "else": {"not": {"required": ["state"]}}
       },
       "ResyncEvent": {
@@ -6320,7 +6452,181 @@
       "AdminUpdateWorkerAction": {"type": "object", "additionalProperties": false, "description": "Update in place, or go back to the previous install. For an installed SSH worker or a remote editor. The editor keeps its generation, state and scratch.", "required": ["action", "worker", "lane", "revision"], "properties": {"action": {"enum": ["update_worker", "rollback_worker"]}, "worker": {"$ref": "#/components/schemas/HostId"}, "lane": {"$ref": "#/components/schemas/WorkerLaneId"}, "revision": {"type": "integer", "minimum": 0, "description": "Echo the current revision of the lane."}}},
       "NewWeightPrepare": {"type": "object", "additionalProperties": false, "required": ["worker", "lane", "model_id"], "properties": {"worker": {"$ref": "#/components/schemas/HostId"}, "lane": {"$ref": "#/components/schemas/WorkerLaneId"}, "model_id": {"$ref": "#/components/schemas/Id"}}},
       "WeightPrepareResult": {"type": "object", "additionalProperties": false, "description": "The bytes that this worker read at that time. It does not claim Hub origin or release qualification.", "required": ["kind", "basis", "bundle_sha256", "index_sha256", "index_bytes", "bytes", "members", "completed_at_ms"], "properties": {"kind": {"const": "weight_prepare"}, "basis": {"const": "operator_local"}, "bundle_sha256": {"$ref": "#/components/schemas/Sha256"}, "index_sha256": {"$ref": "#/components/schemas/Sha256"}, "index_bytes": {"type": "integer", "minimum": 0}, "bytes": {"type": "integer", "minimum": 0}, "members": {"type": "integer", "minimum": 0}, "completed_at_ms": {"$ref": "#/components/schemas/UnixMillis"}}},
-      "JobErrorCode": {"type": "string", "enum": ["weight_prepare_required", "weight_source_changed", "weight_proof_invalid", "setting_unavailable"]}
+      "JobErrorCode": {"type": "string", "enum": ["weight_prepare_required", "weight_source_changed", "weight_proof_invalid", "setting_unavailable"]},
+      "FlowStatus": {"type": "string", "enum": ["running", "awaiting_approval", "succeeded", "failed", "cancelled"]},
+      "FlowStepKind": {"type": "string", "enum": ["convert", "create_scratch", "rotation_search", "approval_gate", "publish_hf"]},
+      "FlowStepStatus": {"type": "string", "enum": ["pending", "waiting_approval", "running", "succeeded", "failed", "cancelled", "skipped"]},
+      "FlowStepOutputKind": {"type": "string", "enum": ["artifact_model_id", "scratch_id", "final_revision_id", "private_gguf"]},
+      "FlowStepId": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_-]{1,64}$"},
+      "FlowArtifactBinding": {
+        "oneOf": [
+          {"type": "object", "additionalProperties": false, "required": ["model_id"], "properties": {"model_id": {"$ref": "#/components/schemas/Id"}}},
+          {"type": "object", "additionalProperties": false, "required": ["from_step", "output"], "properties": {"from_step": {"$ref": "#/components/schemas/FlowStepId"}, "output": {"$ref": "#/components/schemas/FlowStepOutputKind"}}}
+        ]
+      },
+      "FlowChildRef": {
+        "oneOf": [
+          {"type": "object", "additionalProperties": false, "required": ["conversion_id"], "properties": {"conversion_id": {"$ref": "#/components/schemas/Id"}}},
+          {"type": "object", "additionalProperties": false, "required": ["rotation_search_id"], "properties": {"rotation_search_id": {"$ref": "#/components/schemas/Id"}}},
+          {"type": "object", "additionalProperties": false, "required": ["scratch_id"], "properties": {"scratch_id": {"$ref": "#/components/schemas/Id"}}},
+          {"type": "object", "additionalProperties": false, "required": ["job_id"], "properties": {"job_id": {"$ref": "#/components/schemas/Id"}}}
+        ]
+      },
+      "NewFlowStep": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["step_id", "kind"],
+        "properties": {
+          "step_id": {"$ref": "#/components/schemas/FlowStepId"},
+          "kind": {"$ref": "#/components/schemas/FlowStepKind"},
+          "depends_on": {"type": "array", "maxItems": 16, "items": {"$ref": "#/components/schemas/FlowStepId"}},
+          "config": {"type": "object"}
+        }
+      },
+      "NewFlow": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["steps"],
+        "properties": {
+          "name": {"type": "string", "minLength": 1, "maxLength": 128},
+          "preauthorize_publish": {"type": "boolean", "default": false, "description": "Operator-only. Allows unattended publish_hf execution when all upstream checks pass with quality_status passed."},
+          "fail_fast": {"type": "boolean", "default": true, "description": "When true, failing or cancelling any step cancels active siblings and skips pending steps."},
+          "steps": {"type": "array", "minItems": 1, "maxItems": 16, "items": {"$ref": "#/components/schemas/NewFlowStep"}}
+        }
+      },
+      "FlowStep": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["step_id", "kind", "depends_on", "config", "status"],
+        "properties": {
+          "step_id": {"$ref": "#/components/schemas/FlowStepId"},
+          "kind": {"$ref": "#/components/schemas/FlowStepKind"},
+          "depends_on": {"type": "array", "items": {"$ref": "#/components/schemas/FlowStepId"}},
+          "config": {"type": "object"},
+          "status": {"$ref": "#/components/schemas/FlowStepStatus"},
+          "child_ref": {"$ref": "#/components/schemas/FlowChildRef"},
+          "outputs": {"type": "object", "additionalProperties": true},
+          "error": {"type": "string"},
+          "override_reason": {"type": "string"},
+          "approved_by": {"type": "string"},
+          "approved_at_ms": {"$ref": "#/components/schemas/UnixMillis"},
+          "started_at_ms": {"$ref": "#/components/schemas/UnixMillis"},
+          "finished_at_ms": {"$ref": "#/components/schemas/UnixMillis"}
+        }
+      },
+      "Flow": {
+        "type": "object",
+        "required": ["id", "status", "preauthorize_publish", "fail_fast", "qualification", "created_at_ms", "updated_at_ms", "steps"],
+        "properties": {
+          "id": {"$ref": "#/components/schemas/Id"},
+          "name": {"type": "string"},
+          "status": {"$ref": "#/components/schemas/FlowStatus"},
+          "preauthorize_publish": {"type": "boolean"},
+          "fail_fast": {"type": "boolean"},
+          "authorized_by": {"type": "string"},
+          "authorized_at_ms": {"$ref": "#/components/schemas/UnixMillis"},
+          "qualification": {"const": "not release-qualified"},
+          "created_at_ms": {"$ref": "#/components/schemas/UnixMillis"},
+          "updated_at_ms": {"$ref": "#/components/schemas/UnixMillis"},
+          "finished_at_ms": {"$ref": "#/components/schemas/UnixMillis"},
+          "error": {"type": "string"},
+          "steps": {"type": "array", "items": {"$ref": "#/components/schemas/FlowStep"}}
+        }
+      },
+      "FlowChildState": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "id", "state", "stage", "quality_status", "quality_reason", "artifact_model_id", "error"],
+            "properties": {
+              "kind": {"const": "conversion"},
+              "id": {"$ref": "#/components/schemas/Id"},
+              "state": {"type": "string"},
+              "stage": {"type": "string"},
+              "quality_status": {"type": ["string", "null"]},
+              "quality_reason": {"type": ["string", "null"]},
+              "artifact_model_id": {"type": ["string", "null"]},
+              "error": {"type": ["string", "null"]}
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "id", "status", "phase", "round", "accepted_rounds", "rounds", "reason", "final_revision_id"],
+            "properties": {
+              "kind": {"const": "rotation_search"},
+              "id": {"$ref": "#/components/schemas/Id"},
+              "status": {"type": "string"},
+              "phase": {"type": "string"},
+              "round": {"type": "integer", "minimum": 0},
+              "accepted_rounds": {"type": "integer", "minimum": 0},
+              "rounds": {"type": ["array", "null"], "items": {"type": "object"}},
+              "reason": {"type": ["string", "null"]},
+              "final_revision_id": {"type": ["string", "null"]}
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "id", "state", "sha256"],
+            "properties": {
+              "kind": {"const": "scratch"},
+              "id": {"$ref": "#/components/schemas/Id"},
+              "state": {"type": "string"},
+              "sha256": {"type": ["string", "null"]}
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "id", "state", "progress", "error"],
+            "properties": {
+              "kind": {"const": "job"},
+              "id": {"$ref": "#/components/schemas/Id"},
+              "state": {"$ref": "#/components/schemas/JobState"},
+              "progress": {"type": "string"},
+              "error": {"type": ["string", "null"]},
+              "progress_detail": {"$ref": "#/components/schemas/ProgressDetail"}
+            }
+          }
+        ]
+      },
+      "FlowDetail": {
+        "allOf": [
+          {"$ref": "#/components/schemas/Flow"},
+          {
+            "type": "object",
+            "properties": {
+              "child_state": {
+                "type": "object",
+                "additionalProperties": {"$ref": "#/components/schemas/FlowChildState"}
+              }
+            }
+          }
+        ]
+      },
+      "FlowListResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["flows", "next_cursor"],
+        "properties": {
+          "flows": {"type": "array", "items": {"$ref": "#/components/schemas/Flow"}},
+          "next_cursor": {"type": ["string", "null"], "description": "Null on the last page."}
+        }
+      },
+      "ApproveFlowStepRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "override_reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "description": "Optional operator justification for manually approving a downstream publish_hf step when quality_status is not passed."
+          }
+        }
+      }
     }
   }
 }

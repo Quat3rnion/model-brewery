@@ -991,3 +991,198 @@ fn mcp_capabilities_do_not_read_the_job_history() {
     let full = call(&app, "get_state", json!({}));
     assert_eq!(full["result"]["isError"], true, "{full}");
 }
+
+#[test]
+fn mcp_flow_tools_enforce_publish_safety_and_exclude_approve_and_hf_token() {
+    let mut t = Fixture::new();
+    fs::write(
+        t.path("dispatch.json"),
+        json!({"hosts":{"alpha":{"local":true,"capabilities":{
+            "gguf_output":true,"gguf_quality":true,"publish_hf":true
+        }}}})
+        .to_string(),
+    )
+    .unwrap();
+    t.touch("hold");
+    t.launch();
+
+    let (status, body) = t.request(
+        "POST",
+        "/mcp",
+        Some(json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})),
+        &format!("{ACCEPT}{VERSION}"),
+    );
+    assert_eq!(status, 200, "{body}");
+    let listed: Value = serde_json::from_str(&body).unwrap();
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let find_tool = |name: &str| tools.iter().find(|entry| entry["name"] == name);
+    for name in ["list_flows", "get_flow", "create_flow", "cancel_flow"] {
+        assert!(find_tool(name).is_some(), "missing MCP flow tool {name}");
+    }
+    assert_eq!(
+        find_tool("list_flows").unwrap()["annotations"]["readOnlyHint"],
+        true
+    );
+    assert_eq!(
+        find_tool("get_flow").unwrap()["annotations"]["readOnlyHint"],
+        true
+    );
+    assert_eq!(
+        find_tool("create_flow").unwrap()["annotations"]["readOnlyHint"],
+        false
+    );
+    assert_eq!(
+        find_tool("cancel_flow").unwrap()["annotations"]["readOnlyHint"],
+        false
+    );
+    for entry in tools {
+        let name = entry["name"].as_str().unwrap();
+        assert!(
+            !name.contains("approve"),
+            "approval tool must not be exposed on MCP: {name}"
+        );
+        assert!(
+            !name.contains("hf_token") && !name.contains("publish_hf"),
+            "HF token/publish tool must not be exposed on MCP: {name}"
+        );
+    }
+    assert!(
+        find_tool("create_flow").unwrap()["inputSchema"]["properties"]
+            .get("preauthorize_publish")
+            .is_none(),
+        "create_flow MCP schema must not expose preauthorize_publish"
+    );
+
+    let source = t.register("alpha", "gguf", "/models/source.gguf");
+
+    let preauth = call(
+        &t,
+        "create_flow",
+        json!({
+            "idempotency_key": "mcp-flow-preauth",
+            "name": "forbidden-preauth",
+            "preauthorize_publish": true,
+            "steps": [
+                {
+                    "step_id": "conv",
+                    "kind": "convert",
+                    "depends_on": [],
+                    "config": {
+                        "source": {"model_id": source},
+                        "format": "gguf",
+                        "host": "alpha",
+                        "options": {"preset": "Q8_0"}
+                    }
+                },
+                {
+                    "step_id": "gate",
+                    "kind": "approval_gate",
+                    "depends_on": ["conv"],
+                    "config": {"skippable_when_preauthorized": true}
+                },
+                {
+                    "step_id": "pub",
+                    "kind": "publish_hf",
+                    "depends_on": ["gate"],
+                    "config": {
+                        "source": {"from_step": "conv", "output": "artifact_model_id"},
+                        "repo_id": "org/model-q8"
+                    }
+                }
+            ]
+        }),
+    );
+    assert_eq!(preauth["error"]["code"], -32602, "{preauth}");
+
+    let ungated = call(
+        &t,
+        "create_flow",
+        json!({
+            "idempotency_key": "mcp-flow-ungated",
+            "name": "forbidden-ungated",
+            "steps": [
+                {
+                    "step_id": "conv",
+                    "kind": "convert",
+                    "depends_on": [],
+                    "config": {
+                        "source": {"model_id": source},
+                        "format": "gguf",
+                        "host": "alpha",
+                        "options": {"preset": "Q8_0"}
+                    }
+                },
+                {
+                    "step_id": "pub",
+                    "kind": "publish_hf",
+                    "depends_on": ["conv"],
+                    "config": {
+                        "source": {"from_step": "conv", "output": "artifact_model_id"},
+                        "repo_id": "org/model-q8"
+                    }
+                }
+            ]
+        }),
+    );
+    assert_eq!(ungated["error"]["code"], -32602, "{ungated}");
+
+    let ok = |name, args| {
+        let reply = call(&t, name, args);
+        assert_eq!(reply["result"]["isError"], false, "{name}: {reply}");
+        reply["result"]["structuredContent"].clone()
+    };
+    let created = ok(
+        "create_flow",
+        json!({
+            "idempotency_key": "mcp-flow-gated",
+            "name": "safe-gated-flow",
+            "steps": [
+                {
+                    "step_id": "conv",
+                    "kind": "convert",
+                    "depends_on": [],
+                    "config": {
+                        "source": {"model_id": source},
+                        "format": "gguf",
+                        "host": "alpha",
+                        "options": {"preset": "Q8_0"}
+                    }
+                },
+                {
+                    "step_id": "gate",
+                    "kind": "approval_gate",
+                    "depends_on": ["conv"],
+                    "config": {"skippable_when_preauthorized": true}
+                },
+                {
+                    "step_id": "pub",
+                    "kind": "publish_hf",
+                    "depends_on": ["gate"],
+                    "config": {
+                        "source": {"from_step": "conv", "output": "artifact_model_id"},
+                        "repo_id": "org/model-q8"
+                    }
+                }
+            ]
+        }),
+    );
+    assert_eq!(created["preauthorize_publish"], false);
+    let flow_id = created["id"].as_str().unwrap();
+
+    let listed_flows = ok("list_flows", json!({}));
+    assert!(
+        listed_flows["flows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|flow| flow["id"] == flow_id),
+        "{listed_flows}"
+    );
+
+    let detail = ok("get_flow", json!({"id": flow_id}));
+    assert_eq!(detail["id"], flow_id);
+    assert_eq!(detail["name"], "safe-gated-flow");
+
+    let cancelled = ok("cancel_flow", json!({"id": flow_id}));
+    assert_eq!(cancelled["status"], "cancelled");
+}
