@@ -20,6 +20,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
+use uuid::Uuid;
 
 pub const SELF_EDIT_SYSTEM_PROMPT: &str = include_str!("self_edit_prompt.md");
 
@@ -1091,6 +1092,7 @@ struct LoopState {
     baseline_cache: BaselineCache,
     prior_mcnemar_p_values: Vec<f64>,
     steps_used: u64,
+    next_edit_seq: u64,
     edits_attempted: usize,
     tokens_used: u64,
     consecutive_failures: u32,
@@ -1100,14 +1102,110 @@ struct LoopState {
     winning_edits: Vec<WinningEditSpec>,
 }
 
-fn persist_run(store: &StoreLock, run: &SelfEditRun) {
-    let Ok(guard) = store.lock();
-    let _ = guard.update_live_self_edit_run(run);
+struct ToolOutcome {
+    result: Value,
+    abort: Option<String>,
 }
 
-fn persist_edit(store: &StoreLock, record: &LiveEditRecord) {
+impl ToolOutcome {
+    fn ok(result: Value) -> Self {
+        Self {
+            result,
+            abort: None,
+        }
+    }
+
+    fn abort(result: Value, reason: String) -> Self {
+        Self {
+            result,
+            abort: Some(reason),
+        }
+    }
+}
+
+fn persist_run(store: &StoreLock, run: &SelfEditRun) -> Result<()> {
+    let Ok(guard) = store.lock();
+    guard
+        .update_live_self_edit_run(run)
+        .map_err(|e| anyhow!("persist_failed: update_live_self_edit_run: {e}"))
+}
+
+fn persist_edit(store: &StoreLock, record: &LiveEditRecord) -> Result<()> {
     let Ok(mut guard) = store.lock();
-    let _ = guard.add_live_edit(record);
+    guard
+        .add_live_edit(record)
+        .map(|_| ())
+        .map_err(|e| anyhow!("persist_failed: add_live_edit: {e}"))
+}
+
+fn mint_edit_id(prefix: &str, seq: Option<u64>) -> String {
+    let suffix = Uuid::new_v4().simple().to_string();
+    match seq {
+        Some(n) => format!("{prefix}-{n}-{}", &suffix[..8]),
+        None => format!("{prefix}-{}", &suffix[..12]),
+    }
+}
+
+fn undo_confirmed(val: &Value) -> bool {
+    val.get("undone") == Some(&Value::Bool(true))
+}
+
+fn remove_confirmed_undo_entry(
+    active_edits: &mut Vec<ActiveEdit>,
+    requested: Option<&str>,
+    returned: Option<&str>,
+) -> Option<ActiveEdit> {
+    if let Some(target_id) = returned.or(requested) {
+        if active_edits
+            .last()
+            .is_some_and(|e| e.response.edit_id == target_id)
+        {
+            return active_edits.pop();
+        }
+        if let Some(idx) = active_edits
+            .iter()
+            .rposition(|e| e.response.edit_id == target_id)
+        {
+            return Some(active_edits.remove(idx));
+        }
+        return None;
+    }
+    active_edits.pop()
+}
+
+async fn ensure_clean_baseline(
+    client: &DaemonClient,
+    daemon_sid: &str,
+) -> (bool, Option<CheckRestoreResponse>, Option<String>) {
+    let restore_res = client.restore(daemon_sid, &RestoreRequest::default()).await;
+    let check_res = client.check_restore(daemon_sid).await;
+    let check_ok = matches!(
+        &check_res,
+        Ok(c) if c.weights_clean && c.unexpected_changes.is_empty()
+    );
+    let mut errors = Vec::new();
+    if let Err(err) = &restore_res {
+        errors.push(format!("restore failed: {err}"));
+    }
+    match &check_res {
+        Ok(c) if !c.weights_clean || !c.unexpected_changes.is_empty() => {
+            errors.push(format!(
+                "check_restore dirty (weights_clean={}, modified={:?}, unexpected={:?})",
+                c.weights_clean, c.modified_tensors, c.unexpected_changes
+            ));
+        }
+        Err(err) => {
+            errors.push(format!("check_restore failed: {err}"));
+        }
+        Ok(_) => {}
+    }
+    let clean = restore_res.is_ok() && check_ok;
+    let error = if errors.is_empty() {
+        None
+    } else {
+        Some(errors.join("; "))
+    };
+    (clean, check_res.ok(), error)
 }
 
 fn is_better_candidate(
@@ -1146,7 +1244,7 @@ fn scorecard_tool_summary(card: &ValidationScorecard) -> Value {
         "holm_adjusted_p_value": card.holm_adjusted_p_value,
         "mcnemar_passed": card.mcnemar_passed,
         "restored_clean": card.restored_clean,
-        "weights_restored_to_baseline": true,
+        "weights_restored_to_baseline": card.restored_clean,
         "release_qualified": false,
         "qualification_notice": NOT_RELEASE_QUALIFIED,
     })
@@ -1158,14 +1256,14 @@ async fn perform_auto_rollback(
     state: &mut LoopState,
     reason: &str,
     probe: Option<&CoherenceProbeResult>,
-) -> Value {
-    let Some(edit) = state.active_edits.pop() else {
-        return json!({
+) -> ToolOutcome {
+    let Some(edit) = state.active_edits.last().cloned() else {
+        return ToolOutcome::ok(json!({
             "ok": false,
             "auto_rolled_back": false,
             "reason": reason,
             "message": "No active edit to roll back."
-        });
+        }));
     };
     let undo_res = client
         .undo(
@@ -1175,17 +1273,64 @@ async fn perform_auto_rollback(
             },
         )
         .await;
-    let check_res: Option<CheckRestoreResponse> =
-        client.check_restore(&state.daemon_sid).await.ok();
-    let spill_ok = undo_res.is_ok()
-        && check_res
+    let (undo_ok, undo_error) = match &undo_res {
+        Ok(val) if undo_confirmed(val) => (true, None),
+        Ok(val) => (
+            false,
+            Some(format!("undo did not confirm undone=true (reply={val})")),
+        ),
+        Err(err) => (false, Some(err.to_string())),
+    };
+    let initial_check = client.check_restore(&state.daemon_sid).await;
+    let initial_unexpected = match &initial_check {
+        Ok(c) => !c.unexpected_changes.is_empty(),
+        Err(_) => true,
+    };
+
+    let mut restored_via_fallback = false;
+    let mut restore_error: Option<String> = None;
+    let mut final_check = initial_check.ok();
+    let mut rolled_back_ok = false;
+    let mut fatal: Option<String> = None;
+
+    if undo_ok && !initial_unexpected {
+        remove_confirmed_undo_entry(
+            &mut state.active_edits,
+            Some(&edit.response.edit_id),
+            undo_res
+                .as_ref()
+                .ok()
+                .and_then(|v| v.get("edit_id"))
+                .and_then(Value::as_str),
+        );
+        rolled_back_ok = true;
+    } else {
+        let (clean, post_check, err) = ensure_clean_baseline(client, &state.daemon_sid).await;
+        if post_check.is_some() {
+            final_check = post_check;
+        }
+        if clean {
+            state.active_edits.clear();
+            restored_via_fallback = true;
+            rolled_back_ok = true;
+        } else {
+            restore_error = err.clone();
+            fatal = Some(format!(
+                "rollback_failed: undo failed ({}) and fallback restore did not verify clean weights ({})",
+                undo_error.as_deref().unwrap_or("unexpected_changes"),
+                err.as_deref().unwrap_or("unknown error")
+            ));
+        }
+    }
+
+    let spill_ok = rolled_back_ok
+        && final_check
             .as_ref()
             .is_none_or(|c| c.unexpected_changes.is_empty());
-    let undo_error = undo_res.err().map(|e| e.to_string());
     let record = LiveEditRecord {
         seq: None,
         session_id: state.session_id.clone(),
-        edit_id: format!("rollback-{}", edit.response.edit_id),
+        edit_id: mint_edit_id("rollback", None),
         tensor: edit.response.tensor.clone(),
         op: "auto_rollback".into(),
         params: json!({
@@ -1193,8 +1338,10 @@ async fn perform_auto_rollback(
             "rolled_back_op": edit.op,
             "reason": reason,
             "probe": probe,
-            "check_restore": check_res,
+            "check_restore": final_check,
             "undo_error": undo_error,
+            "restored_via_fallback": restored_via_fallback,
+            "restore_error": restore_error,
         }),
         bytes_modified: 0,
         requested_norm: 0.0,
@@ -1202,23 +1349,44 @@ async fn perform_auto_rollback(
         max_quant_error: 0.0,
         spill_check_ok: spill_ok,
         patches: Vec::new(),
-        undone: undo_error.is_none(),
+        undone: rolled_back_ok,
         created_at_ms: now_ms(),
     };
-    persist_edit(store, &record);
-    state.consecutive_failures = 0;
-    json!({
+    if let Err(err) = persist_edit(store, &record) {
+        let msg = format!(
+            "{}{err}",
+            fatal
+                .as_deref()
+                .map(|s| format!("{s}; "))
+                .unwrap_or_default()
+        );
+        fatal = Some(msg);
+    }
+    if rolled_back_ok {
+        state.consecutive_failures = 0;
+    }
+    let result = json!({
         "ok": false,
-        "auto_rolled_back": undo_error.is_none(),
+        "auto_rolled_back": rolled_back_ok,
+        "restored_via_fallback": restored_via_fallback,
         "rolled_back_edit_id": edit.response.edit_id,
         "tensor": edit.response.tensor,
         "reason": reason,
         "probe": probe,
-        "check_restore": check_res,
+        "check_restore": final_check,
         "undo_error": undo_error,
-        "message": "The edit was automatically undone after failure. Try a smaller magnitude or different tensor.",
+        "restore_error": restore_error,
+        "message": if rolled_back_ok {
+            "The edit was automatically undone after failure. Try a smaller magnitude or different tensor."
+        } else {
+            "Automatic rollback and fallback restore failed; aborting run to avoid running on corrupted weights."
+        },
         "release_qualified": false,
-    })
+    });
+    ToolOutcome {
+        result,
+        abort: fatal,
+    }
 }
 
 async fn execute_tool(
@@ -1229,7 +1397,7 @@ async fn execute_tool(
     state: &mut LoopState,
     name: &str,
     args: &Value,
-) -> Value {
+) -> ToolOutcome {
     match name {
         "live_status" => {
             let active: Vec<Value> = state
@@ -1246,7 +1414,7 @@ async fn execute_tool(
                     })
                 })
                 .collect();
-            json!({
+            ToolOutcome::ok(json!({
                 "session_id": state.session_id,
                 "steps_used": state.steps_used,
                 "max_steps": req.max_steps,
@@ -1259,7 +1427,7 @@ async fn execute_tool(
                 "winning_snapshot_id": state.winning_snapshot_id,
                 "release_qualified": false,
                 "qualification_notice": NOT_RELEASE_QUALIFIED,
-            })
+            }))
         }
         "live_tensors" => {
             let query = TensorQuery {
@@ -1276,10 +1444,10 @@ async fn execute_tool(
                 ),
                 query: args.get("query").and_then(Value::as_str).map(str::to_owned),
             };
-            match client.list_tensors(&state.daemon_sid, &query).await {
+            ToolOutcome::ok(match client.list_tensors(&state.daemon_sid, &query).await {
                 Ok(val) => val,
                 Err(err) => json!({ "ok": false, "error": err.to_string() }),
-            }
+            })
         }
         "live_read" => {
             let Some(tensor) = args
@@ -1287,7 +1455,9 @@ async fn execute_tool(
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
             else {
-                return json!({ "ok": false, "error": "tensor must be a non-empty string" });
+                return ToolOutcome::ok(
+                    json!({ "ok": false, "error": "tensor must be a non-empty string" }),
+                );
             };
             let read_req = ReadRequest {
                 tensor: tensor.to_owned(),
@@ -1304,10 +1474,12 @@ async fn execute_tool(
                     .and_then(Value::as_u64)
                     .and_then(|v| usize::try_from(v).ok()),
             };
-            match client.read_tensor(&state.daemon_sid, &read_req).await {
-                Ok(val) => val,
-                Err(err) => json!({ "ok": false, "error": err.to_string() }),
-            }
+            ToolOutcome::ok(
+                match client.read_tensor(&state.daemon_sid, &read_req).await {
+                    Ok(val) => val,
+                    Err(err) => json!({ "ok": false, "error": err.to_string() }),
+                },
+            )
         }
         "live_edit" => {
             // Enforce hypothesis + forecast BEFORE touching the daemon or direction resolver.
@@ -1317,10 +1489,10 @@ async fn execute_tool(
                 .map(str::trim)
                 .unwrap_or("");
             if hypothesis.is_empty() {
-                return json!({
+                return ToolOutcome::ok(json!({
                     "ok": false,
                     "error": "missing_hypothesis: live_edit requires a non-empty hypothesis before applying any weight change"
-                });
+                }));
             }
             let forecast = args
                 .get("forecast")
@@ -1328,43 +1500,45 @@ async fn execute_tool(
                 .map(str::trim)
                 .unwrap_or("");
             if forecast.is_empty() {
-                return json!({
+                return ToolOutcome::ok(json!({
                     "ok": false,
                     "error": "missing_forecast: live_edit requires a non-empty forecast before applying any weight change"
-                });
+                }));
             }
             if state.edits_attempted as u64 >= req.max_edits {
-                return json!({
+                return ToolOutcome::ok(json!({
                     "ok": false,
                     "error": format!("edit_budget_exhausted: max_edits ({}) reached", req.max_edits)
-                });
+                }));
             }
             let Some(tensor) = args
                 .get("tensor")
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
             else {
-                return json!({ "ok": false, "error": "tensor must be a non-empty string" });
+                return ToolOutcome::ok(
+                    json!({ "ok": false, "error": "tensor must be a non-empty string" }),
+                );
             };
             let Some(op) = args
                 .get("op")
                 .and_then(Value::as_str)
                 .filter(|s| ALLOWED_EDIT_OPS.contains(s))
             else {
-                return json!({ "ok": false, "error": "unsupported edit op" });
+                return ToolOutcome::ok(json!({ "ok": false, "error": "unsupported edit op" }));
             };
             let max_edit_bytes = match args.get("max_edit_bytes") {
                 None | Some(Value::Null) => req.max_edit_bytes_per_op,
                 Some(v) => match v.as_u64() {
                     Some(n) if n > 0 && n <= req.max_edit_bytes_per_op => n,
                     _ => {
-                        return json!({
+                        return ToolOutcome::ok(json!({
                             "ok": false,
                             "error": format!(
                                 "max_edit_bytes must be within 1..={}",
                                 req.max_edit_bytes_per_op
                             )
-                        });
+                        }));
                     }
                 },
             };
@@ -1380,14 +1554,18 @@ async fn execute_tool(
             .await
             {
                 Ok(pair) => pair,
-                Err(err) => return json!({ "ok": false, "error": err.to_string() }),
+                Err(err) => {
+                    return ToolOutcome::ok(json!({ "ok": false, "error": err.to_string() }));
+                }
             };
-            let edit_id = args
+            let requested_label = args
                 .get("edit_id")
                 .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("se-{}-{}", state.run.id, state.edits_attempted + 1));
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(128).collect::<String>());
+            state.next_edit_seq = state.next_edit_seq.saturating_add(1);
+            let edit_id = mint_edit_id("se", Some(state.next_edit_seq));
 
             state.edits_attempted += 1;
             let resp = match client
@@ -1405,13 +1583,18 @@ async fn execute_tool(
                 .await
             {
                 Ok(resp) => resp,
-                Err(err) => return json!({ "ok": false, "error": err.to_string() }),
+                Err(err) => {
+                    return ToolOutcome::ok(json!({ "ok": false, "error": err.to_string() }));
+                }
             };
 
             let mut record_params = stored_params;
             if let Some(obj) = record_params.as_object_mut() {
                 obj.insert("hypothesis".into(), json!(hypothesis));
                 obj.insert("forecast".into(), json!(forecast));
+                if let Some(label) = requested_label {
+                    obj.insert("requested_label".into(), json!(label));
+                }
             }
             let record = LiveEditRecord {
                 seq: None,
@@ -1429,17 +1612,22 @@ async fn execute_tool(
                 undone: false,
                 created_at_ms: now_ms(),
             };
-            persist_edit(store, &record);
             state.active_edits.push(ActiveEdit {
                 response: resp.clone(),
                 op: op.to_owned(),
                 hypothesis: hypothesis.to_owned(),
                 forecast: forecast.to_owned(),
             });
+            if let Err(err) = persist_edit(store, &record) {
+                return ToolOutcome::abort(
+                    json!({ "ok": false, "error": err.to_string() }),
+                    err.to_string(),
+                );
+            }
 
             // Run post-edit coherence watchdog before returning control to the mutated model.
             match run_coherence_probe(client, &state.daemon_sid).await {
-                Ok(probe) if probe.passed => json!({
+                Ok(probe) if probe.passed => ToolOutcome::ok(json!({
                     "ok": true,
                     "edit_id": resp.edit_id,
                     "tensor": resp.tensor,
@@ -1451,7 +1639,7 @@ async fn execute_tool(
                     "spill_check_ok": resp.spill_check_ok,
                     "coherence_probe": probe,
                     "release_qualified": false,
-                }),
+                })),
                 Ok(probe) => {
                     let reason = format!("coherence_probe_failed: {}", probe.reasons.join("; "));
                     perform_auto_rollback(client, store, state, &reason, Some(&probe)).await
@@ -1478,31 +1666,47 @@ async fn execute_tool(
                 .await
             {
                 Ok(val) => {
-                    if let Some(popped) = state.active_edits.pop() {
-                        persist_edit(
-                            store,
-                            &LiveEditRecord {
-                                seq: None,
-                                session_id: state.session_id.clone(),
-                                edit_id: format!("undo-{}", popped.response.edit_id),
-                                tensor: popped.response.tensor,
-                                op: "undo".into(),
-                                params: json!({ "undone_edit_id": popped.response.edit_id }),
-                                bytes_modified: 0,
-                                requested_norm: 0.0,
-                                stored_norm: 0.0,
-                                max_quant_error: 0.0,
-                                spill_check_ok: true,
-                                patches: Vec::new(),
-                                undone: true,
-                                created_at_ms: now_ms(),
-                            },
+                    if !undo_confirmed(&val) {
+                        return ToolOutcome::ok(json!({
+                            "ok": false,
+                            "undone": false,
+                            "error": "undo_not_confirmed: daemon did not report undone=true",
+                            "reply": val,
+                        }));
+                    }
+                    let returned_id = val.get("edit_id").and_then(Value::as_str);
+                    if let Some(popped) = remove_confirmed_undo_entry(
+                        &mut state.active_edits,
+                        requested.as_deref(),
+                        returned_id,
+                    ) && let Err(err) = persist_edit(
+                        store,
+                        &LiveEditRecord {
+                            seq: None,
+                            session_id: state.session_id.clone(),
+                            edit_id: mint_edit_id("undo", None),
+                            tensor: popped.response.tensor,
+                            op: "undo".into(),
+                            params: json!({ "undone_edit_id": popped.response.edit_id }),
+                            bytes_modified: 0,
+                            requested_norm: 0.0,
+                            stored_norm: 0.0,
+                            max_quant_error: 0.0,
+                            spill_check_ok: true,
+                            patches: Vec::new(),
+                            undone: true,
+                            created_at_ms: now_ms(),
+                        },
+                    ) {
+                        return ToolOutcome::abort(
+                            json!({ "ok": false, "error": err.to_string() }),
+                            err.to_string(),
                         );
                     }
                     state.consecutive_failures = 0;
-                    val
+                    ToolOutcome::ok(val)
                 }
-                Err(err) => json!({ "ok": false, "error": err.to_string() }),
+                Err(err) => ToolOutcome::ok(json!({ "ok": false, "error": err.to_string() })),
             }
         }
         "live_restore" => {
@@ -1527,26 +1731,30 @@ async fn execute_tool(
                         state.active_edits.clear();
                     }
                     state.consecutive_failures = 0;
-                    json!({
+                    ToolOutcome::ok(json!({
                         "ok": true,
                         "restored_tensors": resp.restored_tensors,
                         "bytes_restored": resp.bytes_restored,
-                    })
+                    }))
                 }
-                Err(err) => json!({ "ok": false, "error": err.to_string() }),
+                Err(err) => ToolOutcome::ok(json!({ "ok": false, "error": err.to_string() })),
             }
         }
-        "live_check_restore" => match client.check_restore(&state.daemon_sid).await {
-            Ok(resp) => serde_json::to_value(resp).unwrap_or_else(|_| json!({ "ok": false })),
-            Err(err) => json!({ "ok": false, "error": err.to_string() }),
-        },
+        "live_check_restore" => {
+            ToolOutcome::ok(match client.check_restore(&state.daemon_sid).await {
+                Ok(resp) => serde_json::to_value(resp).unwrap_or_else(|_| json!({ "ok": false })),
+                Err(err) => json!({ "ok": false, "error": err.to_string() }),
+            })
+        }
         "live_ask" => {
             let Some(prompt) = args
                 .get("prompt")
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
             else {
-                return json!({ "ok": false, "error": "prompt must be a non-empty string" });
+                return ToolOutcome::ok(
+                    json!({ "ok": false, "error": "prompt must be a non-empty string" }),
+                );
             };
             let max_tokens = args
                 .get("max_tokens")
@@ -1559,37 +1767,39 @@ async fn execute_tool(
                 .filter(|t| t.is_finite() && (0.0..=2.0).contains(t))
                 .unwrap_or(0.0);
             let seed = args.get("seed").and_then(Value::as_u64);
-            match client
-                .ask(
-                    &state.daemon_sid,
-                    &AskRequest {
-                        messages: vec![json!({ "role": "user", "content": prompt })],
-                        max_tokens: Some(max_tokens),
-                        temperature: Some(temperature),
-                        seed,
-                        require_uncached: Some(true),
-                        purpose: Some("self_edit".into()),
-                        timeout_secs: Some(60),
-                    },
-                )
-                .await
-            {
-                Ok(resp) => json!({
-                    "ok": true,
-                    "content": resp.content,
-                    "reasoning_content": resp.reasoning_content,
-                    "cache_n": resp.cache_n,
-                    "finish_reason": resp.finish_reason,
-                }),
-                Err(err) => json!({ "ok": false, "error": err.to_string() }),
-            }
+            ToolOutcome::ok(
+                match client
+                    .ask(
+                        &state.daemon_sid,
+                        &AskRequest {
+                            messages: vec![json!({ "role": "user", "content": prompt })],
+                            max_tokens: Some(max_tokens),
+                            temperature: Some(temperature),
+                            seed,
+                            require_uncached: Some(true),
+                            purpose: Some("self_edit".into()),
+                            timeout_secs: Some(60),
+                        },
+                    )
+                    .await
+                {
+                    Ok(resp) => json!({
+                        "ok": true,
+                        "content": resp.content,
+                        "reasoning_content": resp.reasoning_content,
+                        "cache_n": resp.cache_n,
+                        "finish_reason": resp.finish_reason,
+                    }),
+                    Err(err) => json!({ "ok": false, "error": err.to_string() }),
+                },
+            )
         }
         "live_validate" => {
             if state.active_edits.is_empty() {
-                return json!({
+                return ToolOutcome::ok(json!({
                     "ok": false,
                     "error": "no_active_edits: apply at least one edit before running live_validate"
-                });
+                }));
             }
             let responses: Vec<EditResponse> = state
                 .active_edits
@@ -1626,10 +1836,6 @@ async fn execute_tool(
             )
             .await;
 
-            // `evaluate_candidate` always restores weights to clean baseline.
-            state.active_edits.clear();
-            state.consecutive_failures = 0;
-
             match eval_res {
                 Ok(scorecard) => {
                     state.prior_mcnemar_p_values.push(scorecard.mcnemar_p_value);
@@ -1647,19 +1853,64 @@ async fn execute_tool(
                         state.winning_edits = specs;
                         state.winning_scorecard = Some(scorecard.clone());
                     }
-                    scorecard_tool_summary(&scorecard)
+                    let mut summary = scorecard_tool_summary(&scorecard);
+                    if scorecard.restored_clean {
+                        state.active_edits.clear();
+                        state.consecutive_failures = 0;
+                        ToolOutcome::ok(summary)
+                    } else {
+                        let (clean, check_res, restore_err) =
+                            ensure_clean_baseline(client, &state.daemon_sid).await;
+                        summary["weights_restored_to_baseline"] = json!(clean);
+                        summary["fallback_restore_used"] = json!(true);
+                        summary["check_restore"] = json!(check_res);
+                        if clean {
+                            state.active_edits.clear();
+                            state.consecutive_failures = 0;
+                            ToolOutcome::ok(summary)
+                        } else {
+                            summary["restore_error"] = json!(restore_err);
+                            let reason = format!(
+                                "validation_restore_failed: scorecard reported restored_clean=false and baseline restore failed ({})",
+                                restore_err.as_deref().unwrap_or("unknown error")
+                            );
+                            ToolOutcome::abort(summary, reason)
+                        }
+                    }
                 }
-                Err(err) => json!({
-                    "ok": false,
-                    "error": format!("validation_failed: {err}"),
-                    "weights_restored_to_baseline": true,
-                }),
+                Err(err) => {
+                    let (clean, check_res, restore_err) =
+                        ensure_clean_baseline(client, &state.daemon_sid).await;
+                    if clean {
+                        state.active_edits.clear();
+                        state.consecutive_failures = 0;
+                        ToolOutcome::ok(json!({
+                            "ok": false,
+                            "error": format!("validation_failed: {err}"),
+                            "weights_restored_to_baseline": true,
+                            "check_restore": check_res,
+                        }))
+                    } else {
+                        let result = json!({
+                            "ok": false,
+                            "error": format!("validation_failed: {err}"),
+                            "weights_restored_to_baseline": false,
+                            "check_restore": check_res,
+                            "restore_error": restore_err,
+                        });
+                        let reason = format!(
+                            "validation_restore_failed: validation failed ({err}) and baseline restore could not be verified ({})",
+                            restore_err.as_deref().unwrap_or("unknown error")
+                        );
+                        ToolOutcome::abort(result, reason)
+                    }
+                }
             }
         }
-        other => json!({
+        other => ToolOutcome::ok(json!({
             "ok": false,
             "error": format!("unknown_tool: {other} is not in the session-scoped tool catalog")
-        }),
+        })),
     }
 }
 
@@ -1728,13 +1979,16 @@ async fn handle_turn_failure(
                 "kind": kind,
                 "strike": strike,
                 "error": detail,
-                "auto_rollback": rb,
+                "auto_rollback": rb.result,
             }));
+            if let Some(fatal) = rb.abort {
+                return Some(fatal);
+            }
             state.messages.push(json!({
                 "role": "user",
                 "content": json!({
                     "notice": "The previous edit was automatically rolled back after 2 consecutive malformed tool-call or HTTP 500 turns.",
-                    "rollback": rb,
+                    "rollback": rb.result,
                 }).to_string()
             }));
         } else {
@@ -1855,16 +2109,22 @@ async fn run_loop(
             timeout_secs: Some(remaining.as_secs().clamp(1, MAX_PROXY_TIMEOUT_SECS)),
         };
 
-        state.steps_used += 1;
-        let proxy_res = tokio::select! {
-            changed = cancel_rx.changed() => {
-                if changed.is_ok() && *cancel_rx.borrow() {
-                    return (
-                        LiveRunStatus::Cancelled,
-                        "Self-edit run cancelled during turn; weights restored to baseline (not release-qualified).".into(),
-                    );
+        let wait_cancel = async {
+            loop {
+                if cancel_rx.changed().await.is_err() {
+                    std::future::pending::<()>().await;
                 }
-                continue;
+                if *cancel_rx.borrow() {
+                    break;
+                }
+            }
+        };
+        let proxy_res = tokio::select! {
+            () = wait_cancel => {
+                return (
+                    LiveRunStatus::Cancelled,
+                    "Self-edit run cancelled during turn; weights restored to baseline (not release-qualified).".into(),
+                );
             }
             () = tokio::time::sleep_until(deadline) => {
                 return (
@@ -1875,7 +2135,10 @@ async fn run_loop(
                     ),
                 );
             }
-            res = client.proxy_chat(&state.daemon_sid, &proxy_req) => res,
+            res = client.proxy_chat(&state.daemon_sid, &proxy_req) => {
+                state.steps_used += 1;
+                res
+            }
         };
 
         let wrapper = match proxy_res {
@@ -1892,7 +2155,9 @@ async fn run_loop(
                     return (LiveRunStatus::Failed, fatal);
                 }
                 state.run.updated_at_ms = now_ms();
-                persist_run(store, &state.run);
+                if let Err(err) = persist_run(store, &state.run) {
+                    return (LiveRunStatus::Failed, err.to_string());
+                }
                 continue;
             }
             Err(err) => {
@@ -1912,7 +2177,9 @@ async fn run_loop(
                 return (LiveRunStatus::Failed, fatal);
             }
             state.run.updated_at_ms = now_ms();
-            persist_run(store, &state.run);
+            if let Err(err) = persist_run(store, &state.run) {
+                return (LiveRunStatus::Failed, err.to_string());
+            }
             continue;
         }
         if upstream_status >= 400 {
@@ -1940,7 +2207,9 @@ async fn run_loop(
                     return (LiveRunStatus::Failed, fatal);
                 }
                 state.run.updated_at_ms = now_ms();
-                persist_run(store, &state.run);
+                if let Err(err) = persist_run(store, &state.run) {
+                    return (LiveRunStatus::Failed, err.to_string());
+                }
                 continue;
             }
         };
@@ -1950,8 +2219,9 @@ async fn run_loop(
         state.messages.push(parsed.assistant_message.clone());
 
         let mut tool_records = Vec::new();
+        let mut tool_abort: Option<String> = None;
         for call in &parsed.calls {
-            let result = execute_tool(
+            let outcome = execute_tool(
                 client,
                 store,
                 direction_resolver,
@@ -1961,7 +2231,7 @@ async fn run_loop(
                 &call.arguments,
             )
             .await;
-            let result_text = result.to_string();
+            let result_text = outcome.result.to_string();
             state.messages.push(json!({
                 "role": "tool",
                 "tool_call_id": call.id,
@@ -1970,8 +2240,12 @@ async fn run_loop(
             tool_records.push(json!({
                 "id": call.id,
                 "name": call.name,
-                "result": result,
+                "result": outcome.result,
             }));
+            if let Some(reason) = outcome.abort {
+                tool_abort = Some(reason);
+                break;
+            }
         }
 
         state.run.steps.push(json!({
@@ -1987,7 +2261,12 @@ async fn run_loop(
             "tool_results": tool_records,
         }));
         state.run.updated_at_ms = now_ms();
-        persist_run(store, &state.run);
+        if let Err(err) = persist_run(store, &state.run) {
+            return (LiveRunStatus::Failed, err.to_string());
+        }
+        if let Some(reason) = tool_abort {
+            return (LiveRunStatus::Failed, reason);
+        }
 
         if parsed.calls.is_empty() {
             let msg = if let Some(ref card) = state.winning_scorecard {
@@ -2071,6 +2350,7 @@ pub async fn run_self_edit(
         baseline_cache: BaselineCache::default(),
         prior_mcnemar_p_values: Vec::new(),
         steps_used: 0,
+        next_edit_seq: 0,
         edits_attempted: 0,
         tokens_used: 0,
         consecutive_failures: 0,
@@ -2108,11 +2388,12 @@ pub async fn run_self_edit(
     state.run.finished_at_ms = Some(finished_at_ms);
     state.run.release_qualified = false;
     state.run.qualification_notice = NOT_RELEASE_QUALIFIED.to_owned();
-    persist_run(store, &state.run);
+    let persist_res = persist_run(store, &state.run);
 
     if let Err(restore_err) = restore_res {
         bail!("restore_failed: mandatory exit weight restore failed: {restore_err}");
     }
+    persist_res?;
 
     Ok(SelfEditOutcome {
         run: state.run,
@@ -2201,6 +2482,9 @@ mod tests {
         active_edits: Vec<String>,
         weights_mode: String,
         proxy_statuses: Vec<u16>,
+        undo_returns_false: bool,
+        fail_restore: bool,
+        fail_snapshot_delta: bool,
     }
 
     impl MockLiveDaemon {
@@ -2217,6 +2501,9 @@ mod tests {
                 active_edits: Vec::new(),
                 weights_mode: "clean".into(),
                 proxy_statuses: Vec::new(),
+                undo_returns_false: false,
+                fail_restore: false,
+                fail_snapshot_delta: false,
             }
         }
     }
@@ -2337,6 +2624,9 @@ mod tests {
                      Json(req): Json<UndoRequest>| async move {
                         let mut guard = st.lock().unwrap();
                         guard.undo_requests.push(req);
+                        if guard.undo_returns_false {
+                            return Json(json!({ "undone": false, "edit_id": Value::Null }));
+                        }
                         let popped = guard.active_edits.pop();
                         if guard.active_edits.is_empty() {
                             guard.weights_mode = "clean".into();
@@ -2352,12 +2642,21 @@ mod tests {
                      AxumPath(_id): AxumPath<String>| async move {
                         let mut guard = st.lock().unwrap();
                         guard.restore_calls += 1;
+                        if guard.fail_restore {
+                            return (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(json!({ "code": "restore_failed", "message": "injected restore error" })),
+                            );
+                        }
                         guard.active_edits.clear();
                         guard.weights_mode = "clean".into();
-                        Json(RestoreResponse {
-                            restored_tensors: vec!["blk.0.attn_q.weight".into()],
-                            bytes_restored: 64,
-                        })
+                        (
+                            StatusCode::OK,
+                            Json(json!(RestoreResponse {
+                                restored_tensors: vec!["blk.0.attn_q.weight".into()],
+                                bytes_restored: 64,
+                            })),
+                        )
                     },
                 ),
             )
@@ -2387,8 +2686,18 @@ mod tests {
                     |State(st): State<Arc<Mutex<MockLiveDaemon>>>,
                      AxumPath(_id): AxumPath<String>,
                      Json(req): Json<SnapshotDeltaRequest>| async move {
-                        st.lock().unwrap().snapshot_calls.push(req.snapshot_id.clone());
-                        Json(json!({ "snapshot_id": req.snapshot_id, "tensor_count": 1 }))
+                        let mut guard = st.lock().unwrap();
+                        if guard.fail_snapshot_delta {
+                            return (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(json!({ "code": "snapshot_failed", "message": "injected snapshot error" })),
+                            );
+                        }
+                        guard.snapshot_calls.push(req.snapshot_id.clone());
+                        (
+                            StatusCode::OK,
+                            Json(json!({ "snapshot_id": req.snapshot_id, "tensor_count": 1 })),
+                        )
                     },
                 ),
             )
@@ -3281,5 +3590,690 @@ mod tests {
             .unwrap();
         assert_eq!(persisted.status, LiveRunStatus::Cancelled);
         let _ = stop.send(());
+    }
+
+    #[tokio::test]
+    async fn auto_rollback_handles_undone_false_and_falls_back_to_restore() {
+        // Subcase A: live_undo returning {"undone": false} keeps active edit tracked
+        // and does not persist an undo record.
+        let undo_script = MockScript {
+            responses: vec![
+                json!({
+                    "timings": { "cache_n": 0 },
+                    "usage": { "prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20 },
+                    "choices": [{
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{
+                                "id": "u1",
+                                "type": "function",
+                                "function": {
+                                    "name": "live_edit",
+                                    "arguments": json!({
+                                        "tensor": "blk.0.attn_q.weight",
+                                        "op": "scale",
+                                        "params": { "factor": 1.01 },
+                                        "hypothesis": "Small test",
+                                        "forecast": "Mild shift"
+                                    }).to_string()
+                                }
+                            }]
+                        }
+                    }]
+                }),
+                json!({
+                    "timings": { "cache_n": 0 },
+                    "usage": { "prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20 },
+                    "choices": [{
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{
+                                "id": "u2",
+                                "type": "function",
+                                "function": { "name": "live_undo", "arguments": "{}" }
+                            }]
+                        }
+                    }]
+                }),
+                json!({
+                    "timings": { "cache_n": 0 },
+                    "usage": { "prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20 },
+                    "choices": [{
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{
+                                "id": "u3",
+                                "type": "function",
+                                "function": { "name": "live_status", "arguments": "{}" }
+                            }]
+                        }
+                    }]
+                }),
+                json!({
+                    "timings": { "cache_n": 0 },
+                    "usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 },
+                    "choices": [{
+                        "finish_reason": "stop",
+                        "message": { "role": "assistant", "content": "Done." }
+                    }]
+                }),
+            ],
+            ..Default::default()
+        };
+        let mut daemon_a = MockLiveDaemon::new(undo_script);
+        daemon_a.undo_returns_false = true;
+        let mock_a = Arc::new(Mutex::new(daemon_a));
+        let (_d, sock, stop) = spawn_mock(Arc::clone(&mock_a)).await;
+        let (_sd, store) = temp_store();
+        let client = DaemonClient::connect(DaemonEndpoint::Local {
+            socket_path: sock,
+            token: "tok".into(),
+        })
+        .await
+        .unwrap();
+        let resolver = MapDirectionResolver {
+            vectors: BTreeMap::new(),
+        };
+        let (_tx, rx) = watch::channel(false);
+        let outcome = run_self_edit(
+            &client,
+            &store,
+            &resolver,
+            &sample_session(true),
+            "run-live-undo-false".into(),
+            sample_request(),
+            rx,
+        )
+        .await
+        .unwrap();
+        let undo_res = &outcome.run.steps[1]["tool_results"][0]["result"];
+        assert_eq!(undo_res["ok"], json!(false));
+        assert_eq!(undo_res["undone"], json!(false));
+        let status_res = &outcome.run.steps[2]["tool_results"][0]["result"];
+        assert_eq!(
+            status_res["active_edits"].as_array().unwrap().len(),
+            1,
+            "failed undo must not drop active edit"
+        );
+        assert!(
+            store
+                .read()
+                .live_edits("ls-1")
+                .unwrap()
+                .iter()
+                .all(|e| e.op != "undo"),
+            "failed undo must not persist an undo record"
+        );
+        let _ = stop.send(());
+
+        // Subcase B: coherence auto_rollback where /undo returns {"undone": false}
+        // falls back to full restore + check_restore cleanly.
+        let corrupt_script = MockScript {
+            corrupt_after_edit: true,
+            responses: vec![
+                json!({
+                    "timings": { "cache_n": 0 },
+                    "usage": { "prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20 },
+                    "choices": [{
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{
+                                "id": "rb1",
+                                "type": "function",
+                                "function": {
+                                    "name": "live_edit",
+                                    "arguments": json!({
+                                        "tensor": "blk.0.attn_q.weight",
+                                        "op": "scale",
+                                        "params": { "factor": 50.0 },
+                                        "hypothesis": "Bad edit",
+                                        "forecast": "Likely breaks coherence"
+                                    }).to_string()
+                                }
+                            }]
+                        }
+                    }]
+                }),
+                json!({
+                    "timings": { "cache_n": 0 },
+                    "usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 },
+                    "choices": [{
+                        "finish_reason": "stop",
+                        "message": { "role": "assistant", "content": "Recovered via fallback restore." }
+                    }]
+                }),
+            ],
+            ..Default::default()
+        };
+        let mut daemon_b = MockLiveDaemon::new(corrupt_script);
+        daemon_b.undo_returns_false = true;
+        let mock_b = Arc::new(Mutex::new(daemon_b));
+        let (_d2, sock2, stop2) = spawn_mock(Arc::clone(&mock_b)).await;
+        let (_sd2, store2) = temp_store();
+        let client2 = DaemonClient::connect(DaemonEndpoint::Local {
+            socket_path: sock2,
+            token: "tok".into(),
+        })
+        .await
+        .unwrap();
+        let (_tx2, rx2) = watch::channel(false);
+        let outcome2 = run_self_edit(
+            &client2,
+            &store2,
+            &resolver,
+            &sample_session(true),
+            "run-rb-fallback".into(),
+            sample_request(),
+            rx2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome2.run.status, LiveRunStatus::Succeeded);
+        let rb_res = &outcome2.run.steps[0]["tool_results"][0]["result"];
+        assert_eq!(rb_res["auto_rolled_back"], json!(true));
+        assert_eq!(rb_res["restored_via_fallback"], json!(true));
+        assert!(rb_res["undo_error"].as_str().is_some());
+        let edits2 = store2.read().live_edits("ls-1").unwrap();
+        let rb_rec = edits2.iter().find(|e| e.op == "auto_rollback").unwrap();
+        assert!(rb_rec.undone);
+        assert_eq!(rb_rec.params["restored_via_fallback"], json!(true));
+        assert!(mock_b.lock().unwrap().restore_calls >= 2);
+        let _ = stop2.send(());
+    }
+
+    #[tokio::test]
+    async fn auto_rollback_aborts_run_when_undo_and_restore_fail() {
+        let script = MockScript {
+            corrupt_after_edit: true,
+            responses: vec![
+                json!({
+                    "timings": { "cache_n": 0 },
+                    "usage": { "prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20 },
+                    "choices": [{
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{
+                                "id": "rb-fail",
+                                "type": "function",
+                                "function": {
+                                    "name": "live_edit",
+                                    "arguments": json!({
+                                        "tensor": "blk.0.attn_q.weight",
+                                        "op": "scale",
+                                        "params": { "factor": 50.0 },
+                                        "hypothesis": "Bad edit",
+                                        "forecast": "Breaks coherence"
+                                    }).to_string()
+                                }
+                            }]
+                        }
+                    }]
+                }),
+                json!({
+                    "timings": { "cache_n": 0 },
+                    "usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 },
+                    "choices": [{
+                        "finish_reason": "stop",
+                        "message": { "role": "assistant", "content": "Should never execute." }
+                    }]
+                }),
+            ],
+            ..Default::default()
+        };
+        let mut daemon = MockLiveDaemon::new(script);
+        daemon.undo_returns_false = true;
+        daemon.fail_restore = true;
+        let mock = Arc::new(Mutex::new(daemon));
+        let (_d, sock, stop) = spawn_mock(Arc::clone(&mock)).await;
+        let (_sd, store) = temp_store();
+        let client = DaemonClient::connect(DaemonEndpoint::Local {
+            socket_path: sock,
+            token: "tok".into(),
+        })
+        .await
+        .unwrap();
+        let resolver = MapDirectionResolver {
+            vectors: BTreeMap::new(),
+        };
+        let (_tx, rx) = watch::channel(false);
+
+        let err = run_self_edit(
+            &client,
+            &store,
+            &resolver,
+            &sample_session(true),
+            "run-rb-fatal".into(),
+            sample_request(),
+            rx,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("restore_failed"));
+        let persisted = store
+            .read()
+            .live_self_edit_run("run-rb-fatal")
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.status, LiveRunStatus::Failed);
+        assert!(
+            persisted
+                .message
+                .as_deref()
+                .unwrap_or("")
+                .contains("rollback_failed")
+        );
+        let edits = store.read().live_edits("ls-1").unwrap();
+        let rb_rec = edits.iter().find(|e| e.op == "auto_rollback").unwrap();
+        assert!(!rb_rec.undone);
+        assert!(!rb_rec.spill_check_ok);
+        assert_eq!(
+            mock.lock().unwrap().chat_requests.len(),
+            1,
+            "must abort before handing control back to corrupted model"
+        );
+        let _ = stop.send(());
+    }
+
+    #[tokio::test]
+    async fn dropped_cancel_sender_does_not_hot_loop_or_burn_steps() {
+        let mock = Arc::new(Mutex::new(MockLiveDaemon::new(MockScript::default())));
+        let (_d, sock, stop) = spawn_mock(Arc::clone(&mock)).await;
+        let (_sd, store) = temp_store();
+        let client = DaemonClient::connect(DaemonEndpoint::Local {
+            socket_path: sock,
+            token: "tok".into(),
+        })
+        .await
+        .unwrap();
+        let resolver = MapDirectionResolver {
+            vectors: BTreeMap::new(),
+        };
+        let (_, rx) = watch::channel(false);
+
+        let outcome = run_self_edit(
+            &client,
+            &store,
+            &resolver,
+            &sample_session(true),
+            "run-dropped-cancel".into(),
+            sample_request(),
+            rx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.run.status, LiveRunStatus::Succeeded);
+        assert_eq!(outcome.run.steps.len(), 1);
+        assert_eq!(mock.lock().unwrap().chat_requests.len(), 1);
+        let _ = stop.send(());
+    }
+
+    #[tokio::test]
+    async fn minted_edit_ids_are_unique_and_persist_errors_propagate() {
+        let script = MockScript {
+            responses: vec![
+                json!({
+                    "timings": { "cache_n": 0 },
+                    "usage": { "prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20 },
+                    "choices": [{
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [
+                                {
+                                    "id": "m1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "live_edit",
+                                        "arguments": json!({
+                                            "edit_id": "dup",
+                                            "tensor": "blk.0.attn_q.weight",
+                                            "op": "scale",
+                                            "params": { "factor": 1.01 },
+                                            "hypothesis": "First edit",
+                                            "forecast": "Tiny change"
+                                        }).to_string()
+                                    }
+                                },
+                                {
+                                    "id": "m2",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "live_edit",
+                                        "arguments": json!({
+                                            "edit_id": "dup",
+                                            "tensor": "blk.0.attn_q.weight",
+                                            "op": "scale",
+                                            "params": { "factor": 1.01 },
+                                            "hypothesis": "Second edit",
+                                            "forecast": "Tiny change"
+                                        }).to_string()
+                                    }
+                                }
+                            ]
+                        }
+                    }]
+                }),
+                json!({
+                    "timings": { "cache_n": 0 },
+                    "usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 },
+                    "choices": [{
+                        "finish_reason": "stop",
+                        "message": { "role": "assistant", "content": "Finished." }
+                    }]
+                }),
+            ],
+            ..Default::default()
+        };
+        let mock = Arc::new(Mutex::new(MockLiveDaemon::new(script)));
+        let (_d, sock, stop) = spawn_mock(Arc::clone(&mock)).await;
+        let (_sd, store) = temp_store();
+        let client = DaemonClient::connect(DaemonEndpoint::Local {
+            socket_path: sock,
+            token: "tok".into(),
+        })
+        .await
+        .unwrap();
+        let resolver = MapDirectionResolver {
+            vectors: BTreeMap::new(),
+        };
+        let (_tx, rx) = watch::channel(false);
+
+        let outcome = run_self_edit(
+            &client,
+            &store,
+            &resolver,
+            &sample_session(true),
+            "run-mint-id".into(),
+            sample_request(),
+            rx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.run.status, LiveRunStatus::Succeeded);
+        let st = mock.lock().unwrap();
+        let id1 = st.edit_requests[0].edit_id.as_deref().unwrap();
+        let id2 = st.edit_requests[1].edit_id.as_deref().unwrap();
+        assert_ne!(id1, id2);
+        assert_ne!(id1, "dup");
+        assert_ne!(id2, "dup");
+        let edits = store.read().live_edits("ls-1").unwrap();
+        assert_eq!(edits.len(), 2);
+        assert_eq!(edits[0].params["requested_label"], json!("dup"));
+        assert_eq!(edits[1].params["requested_label"], json!("dup"));
+        assert_ne!(edits[0].edit_id, edits[1].edit_id);
+
+        // Verify persist_run returns Err on missing row instead of silently ignoring.
+        let mut missing_run = outcome.run.clone();
+        missing_run.id = "does-not-exist".into();
+        let err = persist_run(&store, &missing_run).unwrap_err();
+        assert!(err.to_string().contains("persist_failed"));
+
+        // Verify persist_edit returns Err when the SQLite write fails.
+        let dir = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let raw_store = Store::open(dir.path()).unwrap();
+        let raw_lock = StoreLock::new(raw_store).unwrap();
+        let db_path = dir.path().join("controller.db");
+        assert!(db_path.exists(), "expected controller.db to exist");
+        let conn = rusqlite::Connection::open(db_path).unwrap();
+        conn.execute_batch("DROP TABLE live_edits;").unwrap();
+        let drop_err = persist_edit(
+            &raw_lock,
+            &LiveEditRecord {
+                seq: None,
+                session_id: "ls-1".into(),
+                edit_id: "e1".into(),
+                tensor: "t".into(),
+                op: "scale".into(),
+                params: json!({}),
+                bytes_modified: 0,
+                requested_norm: 0.0,
+                stored_norm: 0.0,
+                max_quant_error: 0.0,
+                spill_check_ok: false,
+                patches: vec![],
+                undone: false,
+                created_at_ms: 0,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            drop_err.to_string().contains("persist_failed"),
+            "unexpected error: {drop_err}"
+        );
+        let _ = stop.send(());
+    }
+
+    #[tokio::test]
+    async fn live_validate_error_and_dirty_restore_do_not_misreport_or_drop_active_edits() {
+        // Check scorecard_tool_summary reflects restored_clean accurately.
+        let card = ValidationScorecard {
+            verdict: ValidationVerdict::Rejected,
+            reasons: vec!["x".into()],
+            battery_kind: "custom".into(),
+            snapshot_id: "snap-1".into(),
+            target: crate::live::grader::PairedCounts {
+                total: 1,
+                baseline_passed: 0,
+                candidate_passed: 0,
+                improved: 0,
+                regressed: 0,
+                gain: 0,
+            },
+            neighbor: crate::live::grader::PairedCounts {
+                total: 0,
+                baseline_passed: 0,
+                candidate_passed: 0,
+                improved: 0,
+                regressed: 0,
+                gain: 0,
+            },
+            held_out: None,
+            negative_rate_delta: None,
+            held_out_negative_rate_delta: None,
+            stability_0_9x: crate::live::grader::StabilityCheck {
+                scale: 0.9,
+                target: crate::live::grader::PairedCounts {
+                    total: 1,
+                    baseline_passed: 0,
+                    candidate_passed: 0,
+                    improved: 0,
+                    regressed: 0,
+                    gain: 0,
+                },
+                neighbor_regressions: 0,
+                negative_rate_delta: None,
+                min_required_gain: 1,
+                passed: false,
+            },
+            stability_1_1x: crate::live::grader::StabilityCheck {
+                scale: 1.1,
+                target: crate::live::grader::PairedCounts {
+                    total: 1,
+                    baseline_passed: 0,
+                    candidate_passed: 0,
+                    improved: 0,
+                    regressed: 0,
+                    gain: 0,
+                },
+                neighbor_regressions: 0,
+                negative_rate_delta: None,
+                min_required_gain: 1,
+                passed: false,
+            },
+            stability_passed: false,
+            control_runs: vec![],
+            control_gains: vec![],
+            permutation_p_value: 1.0,
+            permutation_passed: false,
+            mcnemar_b: 0,
+            mcnemar_c: 0,
+            mcnemar_p_value: 1.0,
+            holm_adjusted_p_value: 1.0,
+            mcnemar_passed: false,
+            restored_clean: false,
+            restored_tensors: vec![],
+            release_qualified: false,
+            not_release_qualified: true,
+            qualification_notice: NOT_RELEASE_QUALIFIED.into(),
+        };
+        let summary = scorecard_tool_summary(&card);
+        assert_eq!(summary["weights_restored_to_baseline"], json!(false));
+
+        // Subcase A: live_validate fails on snapshot-delta, but explicit restore succeeds.
+        let make_script = || MockScript {
+            responses: vec![
+                json!({
+                    "timings": { "cache_n": 0 },
+                    "usage": { "prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20 },
+                    "choices": [{
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{
+                                "id": "v1",
+                                "type": "function",
+                                "function": {
+                                    "name": "live_edit",
+                                    "arguments": json!({
+                                        "tensor": "blk.0.attn_q.weight",
+                                        "op": "scale",
+                                        "params": { "factor": 1.01 },
+                                        "hypothesis": "Test edit",
+                                        "forecast": "Tiny change"
+                                    }).to_string()
+                                }
+                            }]
+                        }
+                    }]
+                }),
+                json!({
+                    "timings": { "cache_n": 0 },
+                    "usage": { "prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20 },
+                    "choices": [{
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{
+                                "id": "v2",
+                                "type": "function",
+                                "function": { "name": "live_validate", "arguments": "{}" }
+                            }]
+                        }
+                    }]
+                }),
+                json!({
+                    "timings": { "cache_n": 0 },
+                    "usage": { "prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20 },
+                    "choices": [{
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{
+                                "id": "v3",
+                                "type": "function",
+                                "function": { "name": "live_status", "arguments": "{}" }
+                            }]
+                        }
+                    }]
+                }),
+                json!({
+                    "timings": { "cache_n": 0 },
+                    "usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 },
+                    "choices": [{
+                        "finish_reason": "stop",
+                        "message": { "role": "assistant", "content": "Finished." }
+                    }]
+                }),
+            ],
+            ..Default::default()
+        };
+
+        let mut daemon_a = MockLiveDaemon::new(make_script());
+        daemon_a.fail_snapshot_delta = true;
+        let mock_a = Arc::new(Mutex::new(daemon_a));
+        let (_d, sock, stop) = spawn_mock(Arc::clone(&mock_a)).await;
+        let (_sd, store) = temp_store();
+        let client = DaemonClient::connect(DaemonEndpoint::Local {
+            socket_path: sock,
+            token: "tok".into(),
+        })
+        .await
+        .unwrap();
+        let resolver = MapDirectionResolver {
+            vectors: BTreeMap::new(),
+        };
+        let (_tx, rx) = watch::channel(false);
+        let outcome_a = run_self_edit(
+            &client,
+            &store,
+            &resolver,
+            &sample_session(true),
+            "run-val-err-clean".into(),
+            sample_request(),
+            rx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome_a.run.status, LiveRunStatus::Succeeded);
+        let val_res_a = &outcome_a.run.steps[1]["tool_results"][0]["result"];
+        assert_eq!(val_res_a["weights_restored_to_baseline"], json!(true));
+        let status_a = &outcome_a.run.steps[2]["tool_results"][0]["result"];
+        assert!(status_a["active_edits"].as_array().unwrap().is_empty());
+        let _ = stop.send(());
+
+        // Subcase B: live_validate fails AND restore fails -> weights_restored_to_baseline is false
+        // and the run aborts cleanly without taking another model turn.
+        let mut daemon_b = MockLiveDaemon::new(make_script());
+        daemon_b.fail_snapshot_delta = true;
+        daemon_b.fail_restore = true;
+        let mock_b = Arc::new(Mutex::new(daemon_b));
+        let (_d2, sock2, stop2) = spawn_mock(Arc::clone(&mock_b)).await;
+        let (_sd2, store2) = temp_store();
+        let client2 = DaemonClient::connect(DaemonEndpoint::Local {
+            socket_path: sock2,
+            token: "tok".into(),
+        })
+        .await
+        .unwrap();
+        let (_tx2, rx2) = watch::channel(false);
+        let err_b = run_self_edit(
+            &client2,
+            &store2,
+            &resolver,
+            &sample_session(true),
+            "run-val-err-dirty".into(),
+            sample_request(),
+            rx2,
+        )
+        .await
+        .unwrap_err();
+        assert!(err_b.to_string().contains("restore_failed"));
+        let persisted_b = store2
+            .read()
+            .live_self_edit_run("run-val-err-dirty")
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted_b.status, LiveRunStatus::Failed);
+        let val_res_b = &persisted_b.steps[1]["tool_results"][0]["result"];
+        assert_eq!(val_res_b["weights_restored_to_baseline"], json!(false));
+        assert_eq!(mock_b.lock().unwrap().chat_requests.len(), 2);
+        let _ = stop2.send(());
     }
 }
