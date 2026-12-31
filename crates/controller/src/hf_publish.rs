@@ -63,12 +63,13 @@ pub(crate) fn authorize_operator_or_vault(app: &App, headers: &HeaderMap) -> Res
             "Hugging Face operator credentials required".into(),
         ));
     };
-    let vault = crate::hf_token_vault::HfTokenVault::open(&app.data_dir).map_err(|_| {
-        ApiError(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Hugging Face token vault unavailable".into(),
-        )
-    })?;
+    let vault =
+        crate::hf_token_vault::HfTokenVault::open_existing(&app.data_dir).map_err(|_| {
+            ApiError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Hugging Face token vault unavailable".into(),
+            )
+        })?;
     let _token = vault.decrypt(&record).map_err(|_| {
         ApiError(
             StatusCode::SERVICE_UNAVAILABLE,

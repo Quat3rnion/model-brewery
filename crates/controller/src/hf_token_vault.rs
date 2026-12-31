@@ -72,37 +72,23 @@ impl std::fmt::Debug for HfTokenVault {
 impl HfTokenVault {
     /// Load or create the mode-`0600` 32-byte key file inside `data_dir`.
     pub fn open(data_dir: &Path) -> anyhow::Result<Self> {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(data_dir)
-            .context("failed to create HF token vault directory")?;
-        let directory = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(data_dir)
-            .context("failed to open HF token vault directory")?;
-        let dir_meta = directory.metadata()?;
-        // SAFETY: geteuid has no arguments and no memory or process side effects.
-        let uid = unsafe { libc::geteuid() };
-        if dir_meta.uid() != uid || dir_meta.mode() & 0o077 != 0 {
-            bail!("HF token vault directory must be private (mode 0700)");
-        }
-        let dir_fd = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
+        let (directory, dir_fd, uid) = open_vault_dir(data_dir, true)?;
         let key_path = dir_fd.join(KEY_FILE_NAME);
         let rng = SystemRandom::new();
-
-        let mut key_bytes = match read_key_file(&key_path, uid)? {
+        let key_bytes = match read_key_file(&key_path, uid)? {
             Some(bytes) => bytes,
             None => create_key_file(&directory, &dir_fd, &key_path, &rng, uid)?,
         };
-        let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes)
-            .map_err(|_| anyhow::anyhow!("invalid HF token vault key"))?;
-        clear_bytes(&mut key_bytes);
-        Ok(Self {
-            key: LessSafeKey::new(unbound),
-            rng,
-        })
+        vault_from_key(key_bytes, rng)
+    }
+
+    /// Load an existing mode-`0600` 32-byte key file without creating one.
+    pub fn open_existing(data_dir: &Path) -> anyhow::Result<Self> {
+        let (_directory, dir_fd, uid) = open_vault_dir(data_dir, false)?;
+        let key_path = dir_fd.join(KEY_FILE_NAME);
+        let key_bytes = read_key_file(&key_path, uid)?
+            .ok_or_else(|| anyhow::anyhow!("HF token vault key file is missing"))?;
+        vault_from_key(key_bytes, SystemRandom::new())
     }
 
     pub fn encrypt(&self, plaintext: &str) -> anyhow::Result<EncryptedToken> {
@@ -164,6 +150,39 @@ pub fn mask_hint(token: &str) -> String {
         return format!("...{}", &token[token.len() - 4..]);
     }
     "...".to_owned()
+}
+
+fn open_vault_dir(data_dir: &Path, create: bool) -> anyhow::Result<(File, PathBuf, u32)> {
+    if create {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(data_dir)
+            .context("failed to create HF token vault directory")?;
+    }
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(data_dir)
+        .context("failed to open HF token vault directory")?;
+    let dir_meta = directory.metadata()?;
+    // SAFETY: geteuid has no arguments and no memory or process side effects.
+    let uid = unsafe { libc::geteuid() };
+    if dir_meta.uid() != uid || dir_meta.mode() & 0o077 != 0 {
+        bail!("HF token vault directory must be private (mode 0700)");
+    }
+    let dir_fd = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
+    Ok((directory, dir_fd, uid))
+}
+
+fn vault_from_key(mut key_bytes: [u8; KEY_LEN], rng: SystemRandom) -> anyhow::Result<HfTokenVault> {
+    let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes)
+        .map_err(|_| anyhow::anyhow!("invalid HF token vault key"))?;
+    clear_bytes(&mut key_bytes);
+    Ok(HfTokenVault {
+        key: LessSafeKey::new(unbound),
+        rng,
+    })
 }
 
 fn read_key_file(key_path: &Path, uid: u32) -> anyhow::Result<Option<[u8; KEY_LEN]>> {
@@ -327,5 +346,15 @@ mod tests {
         assert!(vault_b.encrypt("").is_err());
         assert!(vault_b.encrypt("hf_caf\u{00e9}").is_err());
         assert!(vault_b.encrypt("hf_bad\nline").is_err());
+    }
+
+    #[test]
+    fn open_existing_fails_without_creating_key_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let key_path = dir.path().join(KEY_FILE_NAME);
+        assert!(!key_path.exists());
+        assert!(HfTokenVault::open_existing(dir.path()).is_err());
+        assert!(!key_path.exists());
     }
 }

@@ -215,7 +215,11 @@ async fn main() -> Result<(), Error> {
     let dist = std::path::absolute(env_path("BREWERY_WEB_DIST", "web/dist"))?;
     let dist = dist.canonicalize().unwrap_or(dist);
     let store = Store::open(&data)?;
-    if let Err(error) = hf_token_vault::HfTokenVault::open(&data) {
+    if store
+        .hf_token_vault_status()
+        .is_ok_and(|status| status.configured)
+        && let Err(error) = hf_token_vault::HfTokenVault::open_existing(&data)
+    {
         eprintln!("HF token vault unavailable: {error}");
     }
     // Cleanup only. A row that does not decode must not stop the controller.

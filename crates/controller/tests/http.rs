@@ -1914,6 +1914,7 @@ fn hf_token_vault_persists_encrypted_across_restart_and_never_exposes_plaintext(
         app.json("GET", ROUTE, None, 200),
         json!({"configured": false, "updated_at_ms": null, "hint": null})
     );
+    assert!(!app.path("state/hf-token.key").exists());
 
     for foreign in [
         "Origin: https://foreign.example\r\n",
@@ -2032,6 +2033,21 @@ fn hf_publish_respects_operator_auth_when_configured_and_allows_vault_when_absen
     assert!(!response.contains(TOKEN));
     let job: Value = serde_json::from_str(&response).unwrap();
     assert_eq!(job["kind"], "publish_hf");
+
+    // If the vault DB row exists but hf-token.key is missing, publish must fail
+    // with 503 and must not silently mint a replacement key file.
+    let key_path = app.path("state/hf-token.key");
+    fs::remove_file(&key_path).unwrap();
+    let hdr_missing = "Idempotency-Key: vault-publish-missing-key\r\n";
+    let (status, response) = app.request(
+        "POST",
+        "/api/admin/hf-publish",
+        Some(body.clone()),
+        hdr_missing,
+    );
+    assert_eq!(status, 503, "{response}");
+    assert!(!response.contains(TOKEN));
+    assert!(!key_path.exists());
     app.stop();
 
     // When BREWERY_HF_OPERATOR_FILE is configured, the vaulted token must not bypass bearer auth.
