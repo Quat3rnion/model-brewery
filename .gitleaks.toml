@@ -11,6 +11,7 @@ condition = "AND"
 paths = [
   '''^tools/brewery-runtime-eval\.py$''',
   '''^crates/engine/src/qwen4_direction\.py$''',
+  '''^crates/engine/src/contrastive_lora\.py$''',
   '''^tools/heretic/run\.py$''',
 ]
 regexTarget = "line"
@@ -47,3 +48,11 @@ condition = "AND"
 paths = ['''^crates/controller/tests/http\.rs$''']
 regexTarget = "line"
 regexes = ['''^\s*let hdr2? = "Idempotency-Key: vault-publish-[12]\\r\\n";\s*$''']
+
+[[allowlists]]
+description = "Synthetic idempotency key in biprojected flow DAG HTTP test"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^crates/controller/tests/support/flows\.rs$''']
+regexTarget = "line"
+regexes = ['''^\s*"Idempotency-Key: valid-biproj-dag-1\\r\\n",?\s*$''']
