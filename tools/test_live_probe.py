@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -12,6 +13,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import live_probe
@@ -680,6 +682,304 @@ class TestLiveProbe(unittest.TestCase):
             with self.assertRaises(live_probe.ProbeError) as ctx:
                 backend.identity_check()
             self.assertEqual(ctx.exception.code, "engine_restarted")
+
+    def test_proc_mem_backend_maps_filter_and_single_fd_io(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp) / "proc"
+            pid_dir = proc / "4321"
+            pid_dir.mkdir(parents=True)
+            stat_fields = ["S"] + ["0"] * 18 + ["77777"] + ["0"] * 10
+            (pid_dir / "stat").write_text(
+                f"4321 (flash_serve) {' '.join(stat_fields)}\n", encoding="ascii"
+            )
+            (pid_dir / "maps").write_text(
+                "\n".join(
+                    [
+                        "00001000-00005000 rw-p 00000000 00:00 0 /tmp/weights.hgn",
+                        "00006000-00007000 rw-s 00000000 00:00 0 /tmp/shared.bin",
+                        "00008000-00009000 r--s 00000000 00:00 0 /tmp/readonly.hgn",
+                        "0000a000-0000b000 r--p 00000000 00:00 0 /tmp/ro_priv.bin",
+                        "0000c000-0000d000 r-xp 00000000 00:00 0 /usr/local/bin/flash_serve",
+                        "0000e000-0000f000 rw-p 00000000 00:00 0 [vdso]",
+                        "00010000-00011000 rw-p 00000000 00:00 0 [vvar]",
+                        "00012000-00013000 rw-p 00000000 00:00 0 [vsyscall]",
+                        "00014000-00015000 rw-p 00000000 00:00 0",
+                    ]
+                )
+                + "\n",
+                encoding="ascii",
+            )
+            mem_path = pid_dir / "mem"
+            mem_data = bytearray(0x6000)
+            for i in range(len(mem_data)):
+                mem_data[i] = i & 0xFF
+            mem_path.write_bytes(mem_data)
+
+            backend = live_probe.ProcMemBackend(4321, start_ticks=77777, proc_root=proc)
+            self.assertEqual(
+                backend.writable_ranges(),
+                [
+                    (0x1000, 0x5000),
+                    (0x6000, 0x7000),
+                    (0x14000, 0x15000),
+                ],
+            )
+
+            real_open = os.open
+            real_pread = os.pread
+            real_pwrite = os.pwrite
+            open_calls = 0
+            pread_spans: list[tuple[int, int]] = []
+            pwrite_spans: list[tuple[int, int]] = []
+
+            def counting_open(path: object, flags: int, *args: object) -> int:
+                nonlocal open_calls
+                if str(path) == str(mem_path):
+                    open_calls += 1
+                return real_open(path, flags, *args)
+
+            def counting_pread(fd: int, n: int, offset: int) -> bytes:
+                pread_spans.append((offset, n))
+                return real_pread(fd, n, offset)
+
+            def counting_pwrite(fd: int, buf: bytes, offset: int) -> int:
+                pwrite_spans.append((offset, len(buf)))
+                return real_pwrite(fd, buf, offset)
+
+            with (
+                mock.patch("os.open", side_effect=counting_open),
+                mock.patch("os.pread", side_effect=counting_pread),
+                mock.patch("os.pwrite", side_effect=counting_pwrite),
+            ):
+                got = live_probe._backend_read(backend, 0x1FF0, 9000)
+                self.assertEqual(got, bytes(mem_data[0x1FF0 : 0x1FF0 + 9000]))
+                self.assertEqual(open_calls, 1)
+                patch_bytes = bytes([(i * 3) & 0xFF for i in range(9000)])
+                live_probe._backend_write(backend, 0x1FF0, patch_bytes)
+                self.assertEqual(open_calls, 2)
+
+            for off, n in pread_spans + pwrite_spans:
+                self.assertGreater(n, 0)
+                self.assertLessEqual(n, 4096)
+                self.assertEqual(off // 4096, (off + n - 1) // 4096)
+            self.assertEqual(mem_path.read_bytes()[0x1FF0 : 0x1FF0 + 9000], patch_bytes)
+
+    def test_map_tensors_nonzero_anchor_skips_zero_prefix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hgn_path = root / "zero_prefix.hgn"
+            raw = bytearray(512)
+            raw[300:] = bytes(((i * 19 + 7) & 0xFF) or 1 for i in range(212))
+            _build_hgn_v2(hgn_path, [("prefixed.weight", (128,), 1, 0, bytes(raw))])
+
+            class CountingBackend(live_probe.MemoryFileBackend):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.read_calls = 0
+
+                def read(self, addr: int, length: int) -> bytes:
+                    self.read_calls += 1
+                    return super().read(addr, length)
+
+            backend = CountingBackend()
+            vma = bytearray(0x10000)
+            vma[0x8000 : 0x8000 + len(raw)] = raw
+            backend.add_region(0x700000, vma, perms="rw-p", name="zero_vma")
+
+            session = live_probe.LiveProbeSession(
+                checkpoint_path=hgn_path,
+                checkpoint_format="hgn",
+                approved_roots=[root],
+                backend=backend,
+                pid=21,
+                start_ticks=33,
+            )
+            summary = session.map_tensors()
+            self.assertEqual(summary["mapped_tensors"], 1)
+            # Only the 16 4KB chunks of the VMA plus anchor/verify/guard reads -- nowhere near 0x8000.
+            self.assertLess(backend.read_calls, 64)
+
+    def test_scalar_read_and_edit_are_range_scoped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hgn_path = root / "scoped.hgn"
+            raw_f32 = _f32_bytes([float(i + 1) * 0.25 for i in range(4096)])
+            raw_q8g = _q8g64_payload(64, 64, 0.01, -1.0, seed=5)
+            _build_hgn_v2(
+                hgn_path,
+                [
+                    ("big_f32.weight", (64, 64), 1, 0, raw_f32),
+                    ("big_q8g.weight", (64, 64), 7, 0, raw_q8g),
+                ],
+            )
+
+            class ByteCountingBackend(live_probe.MemoryFileBackend):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.bytes_read = 0
+
+                def read(self, addr: int, length: int) -> bytes:
+                    self.bytes_read += length
+                    return super().read(addr, length)
+
+            backend = ByteCountingBackend()
+            arena = bytearray(0x8000)
+            arena[: len(raw_f32)] = raw_f32
+            arena[0x5000 : 0x5000 + len(raw_q8g)] = raw_q8g
+            backend.add_region(0x800000, arena, perms="rw-p", name="arena")
+
+            session = live_probe.LiveProbeSession(
+                checkpoint_path=hgn_path,
+                checkpoint_format="hgn",
+                approved_roots=[root],
+                backend=backend,
+                pid=22,
+                start_ticks=44,
+            )
+            session.map_tensors()
+
+            backend.bytes_read = 0
+            rd_f32 = session.read_tensor("big_f32.weight", 1, 2, 4)
+            self.assertEqual(len(rd_f32["memory_values"]), 4)
+            self.assertEqual(backend.bytes_read, 16)
+
+            backend.bytes_read = 0
+            session.apply_edit(
+                {
+                    "edit_id": "sc-f32",
+                    "tensor": "big_f32.weight",
+                    "op": "set_scalar",
+                    "params": {"row": 1, "col": 2, "value": 9.5},
+                }
+            )
+            # Only the 4-byte element plus boundary/gap guards -- far below 16 KB.
+            self.assertLess(backend.bytes_read, 1024)
+
+            backend.bytes_read = 0
+            rd_q8g = session.read_tensor("big_q8g.weight", 2, 3, 4)
+            self.assertEqual(len(rd_q8g["memory_values"]), 4)
+            self.assertEqual(backend.bytes_read, 68)
+
+            backend.bytes_read = 0
+            res_q8g = session.apply_edit(
+                {
+                    "edit_id": "sc-q8g",
+                    "tensor": "big_q8g.weight",
+                    "op": "set_scalar",
+                    "params": {"row": 2, "col": 3, "value": 0.0},
+                }
+            )
+            self.assertEqual(res_q8g["bytes_modified"], 1)
+            self.assertLess(backend.bytes_read, 1024)
+
+    def test_emergency_restore_failure_and_self_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hgn_path = root / "self_guard.hgn"
+            raw_a = _f32_bytes([float(i + 1) for i in range(32)])
+            raw_b = _f32_bytes([float(i + 101) for i in range(32)])
+            _build_hgn_v2(
+                hgn_path,
+                [
+                    ("a.weight", (4, 8), 1, 0, raw_a),
+                    ("b.weight", (4, 8), 1, 0, raw_b),
+                ],
+            )
+            addr_a = 0x900000
+            addr_b = 0x900100
+
+            class SelfCorruptingBackend(live_probe.MemoryFileBackend):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.tripped = False
+
+                def write(self, addr: int, data: bytes) -> None:
+                    super().write(addr, data)
+                    if not self.tripped and addr_a <= addr < addr_a + len(raw_a):
+                        self.tripped = True
+                        super().write(addr_a + 16, b"\xAA\xBB\xCC\xDD")
+
+            b1 = SelfCorruptingBackend()
+            arena1 = bytearray(0x400)
+            arena1[: len(raw_a)] = raw_a
+            arena1[0x100 : 0x100 + len(raw_b)] = raw_b
+            b1.add_region(addr_a, arena1, perms="rw-p", name="arena")
+            s1 = live_probe.LiveProbeSession(hgn_path, "hgn", [root], b1, 1, 1)
+            s1.map_tensors()
+            with self.assertRaises(live_probe.ProbeError) as ctx1:
+                s1.apply_edit(
+                    {
+                        "edit_id": "self-spill",
+                        "tensor": "a.weight",
+                        "op": "set_scalar",
+                        "params": {"row": 0, "col": 0, "value": 999.0},
+                    }
+                )
+            self.assertEqual(ctx1.exception.code, "spill_detected")
+            self.assertEqual(b1.read(addr_a, len(raw_a)), raw_a)
+
+            class StickyCorruptBackend(live_probe.MemoryFileBackend):
+                def write(self, addr: int, data: bytes) -> None:
+                    if addr >= addr_b and addr < addr_b + len(raw_b):
+                        # Simulate failed emergency restore on tensor B.
+                        return
+                    super().write(addr, data)
+                    if addr_a <= addr < addr_a + len(raw_a):
+                        super().write(addr_b, b"\xDE\xAD\xBE\xEF\x00\x00\x00\x00")
+
+            b2 = StickyCorruptBackend()
+            arena2 = bytearray(0x400)
+            arena2[: len(raw_a)] = raw_a
+            arena2[0x100 : 0x100 + len(raw_b)] = raw_b
+            b2.add_region(addr_a, arena2, perms="rw-p", name="arena")
+            s2 = live_probe.LiveProbeSession(hgn_path, "hgn", [root], b2, 2, 2)
+            s2.map_tensors()
+            with self.assertRaises(live_probe.ProbeError) as ctx2:
+                s2.apply_edit(
+                    {
+                        "edit_id": "sticky-spill",
+                        "tensor": "a.weight",
+                        "op": "set_scalar",
+                        "params": {"row": 0, "col": 0, "value": 999.0},
+                    }
+                )
+            self.assertEqual(ctx2.exception.code, "spill_detected")
+            self.assertIn("FAILED", ctx2.exception.message)
+            self.assertIn("b.weight", s2._modified)
+            self.assertIn("b.weight", s2.check_restore()["unexpected_changes"])
+
+    def test_apply_scaled_net_delta_atomic_on_overflow(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hgn_path = root / "atomic.hgn"
+            raw_a = _f32_bytes([1.0, 2.0, 3.0, 4.0])
+            raw_b = _f16_bytes([1.0, 2.0, 3.0, 4.0])
+            _build_hgn_v2(
+                hgn_path,
+                [
+                    ("a.weight", (4,), 1, 0, raw_a),
+                    ("b.weight", (4,), 2, 0, raw_b),
+                ],
+            )
+            backend = live_probe.MemoryFileBackend()
+            arena = bytearray(0x400)
+            arena[: len(raw_a)] = raw_a
+            arena[0x100 : 0x100 + len(raw_b)] = raw_b
+            backend.add_region(0xA00000, arena, perms="rw-p", name="arena")
+            session = live_probe.LiveProbeSession(hgn_path, "hgn", [root], backend, 3, 3)
+            session.map_tensors()
+
+            session.apply_edit({"edit_id": "e-a", "tensor": "a.weight", "op": "add_constant", "params": {"value": 10.0}})
+            session.apply_edit({"edit_id": "e-b", "tensor": "b.weight", "op": "add_constant", "params": {"value": 40000.0}})
+            session.snapshot_net_delta("overflow-snap")
+            a_before = session.read_tensor("a.weight", 0, 0, 4)["memory_values"]
+            undo_len = len(session._undo_stack)
+
+            with self.assertRaises(live_probe.ProbeError) as ctx:
+                session.apply_scaled_net_delta(2.0, "overflow-snap")
+            self.assertEqual(ctx.exception.code, "overflow")
+            self.assertEqual(session.read_tensor("a.weight", 0, 0, 4)["memory_values"], a_before)
+            self.assertEqual(len(session._undo_stack), undo_len)
 
     def test_stdio_protocol_and_http_relay(self) -> None:
         class EchoHandler(BaseHTTPRequestHandler):

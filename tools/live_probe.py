@@ -227,6 +227,8 @@ class MemoryBackend(Protocol):
 class ProcMemBackend:
     """Real /proc/<pid>/mem backend with start_ticks verification and 4KB slicing."""
 
+    handles_4k_slicing = True
+
     def __init__(
         self,
         pid: int,
@@ -389,9 +391,14 @@ class MemoryFileBackend:
 
 
 def _backend_read(backend: MemoryBackend, addr: int, length: int) -> bytes:
-    chunks = slice_4k_ranges(addr, length)
-    if not chunks:
+    if length == 0:
         return b""
+    if getattr(backend, "handles_4k_slicing", False):
+        piece = backend.read(addr, length)
+        if len(piece) != length:
+            raise ProbeError("io_error", f"short backend read at 0x{addr:x}")
+        return piece
+    chunks = slice_4k_ranges(addr, length)
     out = bytearray()
     for chunk_addr, chunk_len in chunks:
         piece = backend.read(chunk_addr, chunk_len)
@@ -402,9 +409,12 @@ def _backend_read(backend: MemoryBackend, addr: int, length: int) -> bytes:
 
 
 def _backend_write(backend: MemoryBackend, addr: int, data: bytes) -> None:
-    chunks = slice_4k_ranges(addr, len(data))
-    if not chunks:
+    if not data:
         return
+    if getattr(backend, "handles_4k_slicing", False):
+        backend.write(addr, data)
+        return
+    chunks = slice_4k_ranges(addr, len(data))
     backend.identity_check()
     pos = 0
     for chunk_addr, chunk_len in chunks:
@@ -1261,6 +1271,46 @@ def _edit_metrics(before: list[float], requested: list[float], after: list[float
 # ---------------------------------------------------------------------------
 
 
+def _find_nonzero_anchor_offset(fd: int, base_offset: int, length: int, alen: int) -> int:
+    """Return an offset in [0, length - alen] whose alen-byte window is non-zero."""
+    if alen <= 0 or length <= alen:
+        return 0
+    first = os.pread(fd, alen, base_offset)
+    if any(first):
+        return 0
+    pos = 0
+    chunk_size = 1 << 20
+    while pos < length:
+        take = min(chunk_size, length - pos)
+        raw = os.pread(fd, take, base_offset + pos)
+        if len(raw) != take:
+            raise ProbeError("invalid_checkpoint", "truncated tensor payload on disk")
+        for idx, b in enumerate(raw):
+            if b:
+                return min(pos + idx, length - alen)
+        pos += take
+    return 0
+
+
+def _subtract_intervals(base: tuple[int, int], cuts: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Subtract sorted/unsorted [start, end) intervals from base."""
+    segments = [base]
+    for c_start, c_end in sorted(cuts):
+        next_segs: list[tuple[int, int]] = []
+        for s, e in segments:
+            if c_end <= s or c_start >= e:
+                next_segs.append((s, e))
+            else:
+                if s < c_start:
+                    next_segs.append((s, c_start))
+                if c_end < e:
+                    next_segs.append((c_end, e))
+        segments = next_segs
+        if not segments:
+            break
+    return segments
+
+
 @dataclass
 class _UndoEntry:
     edit_id: str
@@ -1324,7 +1374,7 @@ class LiveProbeSession:
         try:
             pos = 0
             while pos < rec.byte_length:
-                take = min(PAGE_SIZE, rec.byte_length - pos)
+                take = min(1 << 20, rec.byte_length - pos)
                 disk_chunk = os.pread(fd, take, rec.source_offset + pos)
                 live_chunk = _backend_read(self.backend, rec.vaddr + pos, take)
                 if disk_chunk != live_chunk:
@@ -1379,10 +1429,32 @@ class LiveProbeSession:
             guards.append((t_end, _backend_read(self.backend, t_end, post_hi - t_end)))
         return guards
 
+    def _self_unpatched_guards(
+        self,
+        rec: TensorRecord,
+        diff: list[tuple[int, bytes]],
+    ) -> list[tuple[int, bytes]]:
+        assert rec.vaddr is not None
+        cuts = [(rel, rel + len(chunk)) for rel, chunk in diff]
+        g = min(GUARD_BYTES, rec.byte_length)
+        windows = [(0, g)]
+        if rec.byte_length > g:
+            tail_start = max(g, rec.byte_length - g)
+            windows.append((tail_start, rec.byte_length))
+        segments: list[tuple[int, int]] = []
+        for win in windows:
+            segments.extend(_subtract_intervals(win, cuts))
+        return [
+            (rec.vaddr + s, _backend_read(self.backend, rec.vaddr + s, e - s))
+            for s, e in segments
+            if e > s
+        ]
+
     def _check_guards_and_recover(
         self,
         edited_rec: TensorRecord,
         pre_gaps: list[tuple[int, bytes]],
+        self_guards: list[tuple[int, bytes]],
     ) -> None:
         corrupted: list[str] = []
         for name, rec in self._records.items():
@@ -1393,6 +1465,13 @@ class LiveProbeSession:
             tail = _backend_read(self.backend, rec.vaddr + rec.byte_length - g, g)
             if head != self._head_guards[name] or tail != self._tail_guards[name]:
                 corrupted.append(name)
+        self_corrupted = False
+        for s_addr, s_bytes in self_guards:
+            if _backend_read(self.backend, s_addr, len(s_bytes)) != s_bytes:
+                self_corrupted = True
+                break
+        if self_corrupted:
+            corrupted.append(edited_rec.name)
         gap_corrupted = False
         for g_addr, g_bytes in pre_gaps:
             if _backend_read(self.backend, g_addr, len(g_bytes)) != g_bytes:
@@ -1408,19 +1487,31 @@ class LiveProbeSession:
         for name in list(self._modified):
             if name not in restore_names:
                 restore_names.append(name)
+        failed_restores: list[str] = []
         for name in restore_names:
             rec = self._records[name]
             if rec.mapped and rec.vaddr is not None:
                 disk = self._disk_bytes(rec)
                 _backend_write(self.backend, rec.vaddr, disk)
-                self._capture_tensor_guards(rec, disk)
-                self._modified.discard(name)
+                verify = _backend_read(self.backend, rec.vaddr, rec.byte_length)
+                if verify == disk:
+                    self._capture_tensor_guards(rec, disk)
+                    self._modified.discard(name)
+                else:
+                    self._modified.add(name)
+                    self._unexpected_changes.add(name)
+                    failed_restores.append(name)
         self._undo_stack.clear()
         self._unexpected_changes.update(corrupted)
         if gap_corrupted:
             self._unexpected_changes.add(f"{edited_rec.name}:adjacent_gap")
         self._spill_locked = True
         detail = ", ".join(corrupted) if corrupted else f"gap around {edited_rec.name}"
+        if failed_restores:
+            raise ProbeError(
+                "spill_detected",
+                f"boundary spill detected ({detail}); emergency restore FAILED for {', '.join(failed_restores)}",
+            )
         raise ProbeError("spill_detected", f"boundary spill detected ({detail}); emergency restore completed")
 
     def map_tensors(self) -> dict[str, Any]:
@@ -1437,9 +1528,9 @@ class LiveProbeSession:
             self._undo_stack.clear()
             self._spill_locked = False
 
-            # Build 3-point anchors for candidate tensors.
-            candidates: list[tuple[TensorRecord, int, int, int, bytes, bytes, bytes]] = []
-            sig_counts: dict[tuple[int, bytes, bytes, bytes], int] = {}
+            # Build 3-point anchors for candidate tensors (non-zero primary anchor).
+            candidates: list[tuple[TensorRecord, int, int, int, int, bytes, bytes, bytes]] = []
+            sig_counts: dict[tuple[int, int, bytes, int, bytes, int, bytes], int] = {}
             for rec in records:
                 if rec.byte_length == 0:
                     rec.editable = False
@@ -1453,7 +1544,7 @@ class LiveProbeSession:
                         rec.reason = "All-zero tensor is ambiguous"
                         continue
                     alen = min(GUARD_BYTES, rec.byte_length)
-                    o0 = 0
+                    o0 = _find_nonzero_anchor_offset(fd, rec.source_offset, rec.byte_length, alen)
                     o1 = max(0, (rec.byte_length - alen) // 2)
                     o2 = max(0, rec.byte_length - alen)
                     a0 = os.pread(fd, alen, rec.source_offset + o0)
@@ -1461,14 +1552,14 @@ class LiveProbeSession:
                     a2 = os.pread(fd, alen, rec.source_offset + o2)
                 finally:
                     os.close(fd)
-                sig = (rec.byte_length, a0, a1, a2)
+                sig = (rec.byte_length, o0, a0, o1, a1, o2, a2)
                 sig_counts[sig] = sig_counts.get(sig, 0) + 1
-                candidates.append((rec, o1, o2, alen, a0, a1, a2))
+                candidates.append((rec, o0, o1, o2, alen, a0, a1, a2))
 
-            unique_candidates: list[tuple[TensorRecord, int, int, int, bytes, bytes, bytes]] = []
+            unique_candidates: list[tuple[TensorRecord, int, int, int, int, bytes, bytes, bytes]] = []
             for item in candidates:
-                rec, _, _, _, a0, a1, a2 = item
-                if sig_counts[(rec.byte_length, a0, a1, a2)] > 1:
+                rec, o0, o1, o2, _, a0, a1, a2 = item
+                if sig_counts[(rec.byte_length, o0, a0, o1, a1, o2, a2)] > 1:
                     rec.editable = False
                     rec.reason = "Ambiguous tensor signature matches another tensor"
                 else:
@@ -1481,13 +1572,13 @@ class LiveProbeSession:
                 active = [item for item in unique_candidates if item[0].byte_length <= vma_len and len(hits[item[0].name]) < 2]
                 if not active:
                     continue
-                max_alen = max(item[3] for item in active)
+                max_alen = max(item[4] for item in active)
                 overlap = max(0, max_alen - 1)
                 cursor = vma_start
                 while cursor < vma_end:
                     take = min(SCAN_CHUNK_BYTES, vma_end - cursor)
                     buf = _backend_read(self.backend, cursor, take)
-                    for rec, o1, o2, alen, a0, a1, a2 in active:
+                    for rec, o0, o1, o2, alen, a0, a1, a2 in active:
                         if len(hits[rec.name]) >= 2:
                             continue
                         search_from = 0
@@ -1496,11 +1587,11 @@ class LiveProbeSession:
                             if idx < 0:
                                 break
                             search_from = idx + 1
-                            cand_addr = cursor + idx
+                            cand_addr = cursor + idx - o0
+                            if cand_addr < vma_start or cand_addr + rec.byte_length > vma_end:
+                                continue
                             # Deduplicate candidates seen across sliding-window overlap.
                             if cand_addr in hits[rec.name]:
-                                continue
-                            if cand_addr + rec.byte_length > vma_end:
                                 continue
                             if _backend_read(self.backend, cand_addr + o1, alen) != a1:
                                 continue
@@ -1550,7 +1641,7 @@ class LiveProbeSession:
         try:
             pos = 0
             while pos < rec.byte_length:
-                take = min(PAGE_SIZE, rec.byte_length - pos)
+                take = min(1 << 20, rec.byte_length - pos)
                 disk = os.pread(fd, take, rec.source_offset + pos)
                 mem = _backend_read(self.backend, addr + pos, take)
                 if disk != mem:
@@ -1614,6 +1705,60 @@ class LiveProbeSession:
             raise ProbeError("tensor_readonly", rec.reason or f"tensor is read-only: {name}")
         return rec
 
+    def _read_range(self, rec: TensorRecord, source: str, rel_offset: int, length: int) -> bytes:
+        if source == "disk":
+            assert rec.disk_path is not None
+            return _read_disk_bytes(rec.disk_path, rec.source_offset + rel_offset, length)
+        assert rec.vaddr is not None
+        return _backend_read(self.backend, rec.vaddr + rel_offset, length)
+
+    def _read_slice_values(
+        self,
+        rec: TensorRecord,
+        source: str,
+        start: int,
+        end: int,
+    ) -> list[float]:
+        if rec.dtype in FLOAT_DTYPES:
+            width = 4 if rec.dtype == "F32" else 2
+            raw = self._read_range(rec, source, start * width, (end - start) * width)
+            return decode_tensor_bytes(rec.dtype, (end - start,), raw)
+        if rec.dtype in GGML_LAYOUTS:
+            block_bytes = GGML_LAYOUTS[rec.dtype][0]
+            first_block = start // 32
+            last_block = (end - 1) // 32
+            rel_off = first_block * block_bytes
+            byte_len = (last_block - first_block + 1) * block_bytes
+            raw = self._read_range(rec, source, rel_off, byte_len)
+            decoder = _decode_q4_0_block if rec.dtype == "Q4_0" else _decode_q8_0_block
+            decoded: list[float] = []
+            for off in range(0, len(raw), block_bytes):
+                decoded.extend(decoder(raw[off : off + block_bytes]))
+            skip = start - first_block * 32
+            return decoded[skip : skip + (end - start)]
+        if rec.dtype == "Q8G64":
+            _, cols = _shape_rows_cols(rec.shape)
+            stride = cols + cols // 16
+            r0 = start // cols
+            r1 = (end - 1) // cols
+            out: list[float] = []
+            for r in range(r0, r1 + 1):
+                c_lo = start - r * cols if r == r0 else 0
+                c_hi = end - r * cols if r == r1 else cols
+                g0 = c_lo // 64
+                g1 = (c_hi - 1) // 64
+                row_off = r * stride
+                codes = self._read_range(rec, source, row_off + g0 * 64, (g1 - g0 + 1) * 64)
+                metas = self._read_range(rec, source, row_off + cols + g0 * 4, (g1 - g0 + 1) * 4)
+                row_vals: list[float] = []
+                for gi in range(g1 - g0 + 1):
+                    scale, bias = struct.unpack_from("<ee", metas, gi * 4)
+                    row_vals.extend(_decode_q8g64_group(codes[gi * 64 : (gi + 1) * 64], scale, bias))
+                skip = c_lo - g0 * 64
+                out.extend(row_vals[skip : skip + (c_hi - c_lo)])
+            return out
+        raise ProbeError("unsupported_dtype", f"cannot read dtype {rec.dtype} as floats")
+
     def read_tensor(self, name: str, row: int = 0, col: int = 0, count: int = 16) -> dict[str, Any]:
         with self._lock:
             rec = self._require_tensor(name)
@@ -1627,10 +1772,9 @@ class LiveProbeSession:
             if start >= total:
                 raise ProbeError("out_of_range", f"coordinate ({row}, {col}) outside shape {rec.shape}")
             end = min(total, start + count)
-            disk_vals = decode_tensor_bytes(rec.dtype, rec.shape, self._disk_bytes(rec))[start:end]
+            disk_vals = self._read_slice_values(rec, "disk", start, end)
             if rec.mapped and rec.vaddr is not None:
-                live_raw = _backend_read(self.backend, rec.vaddr, rec.byte_length)
-                mem_vals = decode_tensor_bytes(rec.dtype, rec.shape, live_raw)[start:end]
+                mem_vals = self._read_slice_values(rec, "live", start, end)
             else:
                 mem_vals = None
             stats_vals = mem_vals if mem_vals is not None else disk_vals
@@ -1654,7 +1798,7 @@ class LiveProbeSession:
         rec: TensorRecord,
         op: str,
         params: dict[str, Any],
-    ) -> tuple[bytes, list[float], list[float], list[float]]:
+    ) -> tuple[list[tuple[int, bytes, bytes]], list[float], list[float], list[float]]:
         assert rec.vaddr is not None
         rows, cols = _shape_rows_cols(rec.shape)
         if "index" in params and len(rec.shape) == 1:
@@ -1668,11 +1812,10 @@ class LiveProbeSession:
         value = _finite_float(params.get(val_key), val_key)
         requant = bool(params.get("requantize_block", False))
 
-        old_raw = _backend_read(self.backend, rec.vaddr, rec.byte_length)
         if rec.dtype in FLOAT_DTYPES:
             width = 4 if rec.dtype == "F32" else 2
             elem_off = (row * cols + col) * width
-            old_cell = old_raw[elem_off : elem_off + width]
+            old_cell = _backend_read(self.backend, rec.vaddr + elem_off, width)
             if rec.dtype == "F32":
                 before = struct.unpack("<f", old_cell)[0]
                 target = value if op == "set_scalar" else before + value
@@ -1688,8 +1831,7 @@ class LiveProbeSession:
                 target = value if op == "set_scalar" else before + value
                 new_cell = _encode_bf16(target)
                 after = _decode_bf16_raw(new_cell)
-            new_raw = old_raw[:elem_off] + new_cell + old_raw[elem_off + width :]
-            return new_raw, [before], [target], [after]
+            return [(elem_off, old_cell, new_cell)], [before], [target], [after]
 
         if rec.dtype in GGML_LAYOUTS:
             block_bytes = GGML_LAYOUTS[rec.dtype][0]
@@ -1697,13 +1839,12 @@ class LiveProbeSession:
             block_idx = flat_idx // 32
             cell_idx = flat_idx % 32
             b_off = block_idx * block_bytes
-            block = old_raw[b_off : b_off + block_bytes]
+            block = _backend_read(self.backend, rec.vaddr + b_off, block_bytes)
             if not requant:
                 new_block, before, target, after = _ggml_fixed_scale_edit(
                     block, rec.dtype, cell_idx, op, value
                 )
-                new_raw = old_raw[:b_off] + new_block + old_raw[b_off + block_bytes :]
-                return new_raw, [before], [target], [after]
+                return [(b_off, block, new_block)], [before], [target], [after]
             decoder = _decode_q4_0_block if rec.dtype == "Q4_0" else _decode_q8_0_block
             encoder = _encode_q4_0_block if rec.dtype == "Q4_0" else _encode_q8_0_block
             before_vals = decoder(block)
@@ -1711,8 +1852,7 @@ class LiveProbeSession:
             req_vals[cell_idx] = value if op == "set_scalar" else before_vals[cell_idx] + value
             new_block = encoder(req_vals)
             after_vals = decoder(new_block)
-            new_raw = old_raw[:b_off] + new_block + old_raw[b_off + block_bytes :]
-            return new_raw, before_vals, req_vals, after_vals
+            return [(b_off, block, new_block)], before_vals, req_vals, after_vals
 
         if rec.dtype == "Q8G64":
             stride = cols + cols // 16
@@ -1720,25 +1860,29 @@ class LiveProbeSession:
             group = col // 64
             cell_idx = col % 64
             meta_off = row_off + cols + 4 * group
-            scale, bias = struct.unpack_from("<ee", old_raw, meta_off)
+            meta_raw = _backend_read(self.backend, rec.vaddr + meta_off, 4)
+            scale, bias = struct.unpack("<ee", meta_raw)
             if not requant:
                 code_off = row_off + col
+                old_code_raw = _backend_read(self.backend, rec.vaddr + code_off, 1)
                 new_code, before, target, after = _q8g64_fixed_scale_edit(
-                    old_raw[code_off], scale, bias, op, value
+                    old_code_raw[0], scale, bias, op, value
                 )
-                new_raw = old_raw[:code_off] + bytes((new_code,)) + old_raw[code_off + 1 :]
-                return new_raw, [before], [target], [after]
+                return [(code_off, old_code_raw, bytes((new_code,)))], [before], [target], [after]
             codes_off = row_off + 64 * group
-            before_vals = _decode_q8g64_group(old_raw[codes_off : codes_off + 64], scale, bias)
+            old_codes = _backend_read(self.backend, rec.vaddr + codes_off, 64)
+            before_vals = _decode_q8g64_group(old_codes, scale, bias)
             req_vals = list(before_vals)
             req_vals[cell_idx] = value if op == "set_scalar" else before_vals[cell_idx] + value
             new_codes, new_meta = _encode_q8g64_group(req_vals)
             n_scale, n_bias = struct.unpack("<ee", new_meta)
             after_vals = _decode_q8g64_group(new_codes, n_scale, n_bias)
-            buf = bytearray(old_raw)
-            buf[codes_off : codes_off + 64] = new_codes
-            buf[meta_off : meta_off + 4] = new_meta
-            return bytes(buf), before_vals, req_vals, after_vals
+            return (
+                [(codes_off, old_codes, new_codes), (meta_off, meta_raw, new_meta)],
+                before_vals,
+                req_vals,
+                after_vals,
+            )
 
         raise ProbeError("unsupported_dtype", f"unsupported scalar edit dtype: {rec.dtype}")
 
@@ -1747,7 +1891,7 @@ class LiveProbeSession:
         rec: TensorRecord,
         op: str,
         params: dict[str, Any],
-    ) -> tuple[bytes, list[float], list[float], list[float]]:
+    ) -> tuple[bytes, bytes, list[float], list[float], list[float]]:
         assert rec.vaddr is not None
         rows, cols = _shape_rows_cols(rec.shape)
         old_raw = _backend_read(self.backend, rec.vaddr, rec.byte_length)
@@ -1863,18 +2007,17 @@ class LiveProbeSession:
 
         new_raw = encode_tensor_values(rec.dtype, rec.shape, req_vals)
         after_vals = decode_tensor_bytes(rec.dtype, rec.shape, new_raw)
-        return new_raw, before_vals, req_vals, after_vals
+        return old_raw, new_raw, before_vals, req_vals, after_vals
 
-    def _commit_raw_update(
+    def _commit_diff_update(
         self,
         rec: TensorRecord,
         edit_id: str,
-        new_raw: bytes,
+        diff: list[tuple[int, bytes]],
+        old_patches: list[tuple[int, bytes]],
         max_edit_bytes: int | None,
     ) -> tuple[list[tuple[int, bytes]], list[dict[str, Any]], int]:
         assert rec.vaddr is not None
-        old_raw = _backend_read(self.backend, rec.vaddr, rec.byte_length)
-        diff = _diff_patches(old_raw, new_raw)
         bytes_modified = sum(len(chunk) for _, chunk in diff)
         if max_edit_bytes is not None and bytes_modified > max_edit_bytes:
             raise ProbeError(
@@ -1884,12 +2027,12 @@ class LiveProbeSession:
         if not diff:
             return [], [], 0
         pre_gaps = self._tensor_gap_guards(rec)
-        old_patches = [(rel, old_raw[rel : rel + len(chunk)]) for rel, chunk in diff]
+        self_guards = self._self_unpatched_guards(rec, diff)
         for rel, chunk in diff:
             _backend_write(self.backend, rec.vaddr + rel, chunk)
-        self._check_guards_and_recover(rec, pre_gaps)
+        self._check_guards_and_recover(rec, pre_gaps, self_guards)
         self._refresh_guards_for_tensor(rec)
-        if self._disk_equals_live(rec):
+        if rec.name in self._modified and self._disk_equals_live(rec):
             self._modified.discard(rec.name)
         else:
             self._modified.add(rec.name)
@@ -1903,6 +2046,22 @@ class LiveProbeSession:
             for rel, chunk in diff
         ]
         return diff, encoded_patches, bytes_modified
+
+    def _commit_range_patches(
+        self,
+        rec: TensorRecord,
+        edit_id: str,
+        ranges: list[tuple[int, bytes, bytes]],
+        max_edit_bytes: int | None,
+    ) -> tuple[list[tuple[int, bytes]], list[dict[str, Any]], int]:
+        diff: list[tuple[int, bytes]] = []
+        old_patches: list[tuple[int, bytes]] = []
+        for rel_off, old_seg, new_seg in ranges:
+            for sub_off, chunk in _diff_patches(old_seg, new_seg):
+                abs_rel = rel_off + sub_off
+                diff.append((abs_rel, chunk))
+                old_patches.append((abs_rel, old_seg[sub_off : sub_off + len(chunk)]))
+        return self._commit_diff_update(rec, edit_id, diff, old_patches, max_edit_bytes)
 
     def apply_edit(self, spec: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
@@ -1919,10 +2078,13 @@ class LiveProbeSession:
                 raise ProbeError("invalid_params", "edit requires tensor (str), op (str), and params (dict)")
             rec = self._require_editable(tensor_name)
             if op in {"set_scalar", "add_scalar"}:
-                new_raw, before_vals, req_vals, after_vals = self._apply_scalar_edit(rec, op, params)
+                ranges, before_vals, req_vals, after_vals = self._apply_scalar_edit(rec, op, params)
+                _, patches, bytes_modified = self._commit_range_patches(rec, edit_id, ranges, max_edit_bytes)
             else:
-                new_raw, before_vals, req_vals, after_vals = self._apply_bulk_edit(rec, op, params)
-            _, patches, bytes_modified = self._commit_raw_update(rec, edit_id, new_raw, max_edit_bytes)
+                old_raw, new_raw, before_vals, req_vals, after_vals = self._apply_bulk_edit(rec, op, params)
+                diff = _diff_patches(old_raw, new_raw)
+                old_patches = [(rel, old_raw[rel : rel + len(chunk)]) for rel, chunk in diff]
+                _, patches, bytes_modified = self._commit_diff_update(rec, edit_id, diff, old_patches, max_edit_bytes)
             requested_norm, stored_norm, max_quant_error = _edit_metrics(before_vals, req_vals, after_vals)
             return {
                 "edit_id": edit_id,
@@ -1969,23 +2131,42 @@ class LiveProbeSession:
             if snap_id is None or snap_id not in self._snapshots:
                 raise ProbeError("snapshot_not_found", f"unknown snapshot_id: {snap_id}")
             deltas = self._snapshots[snap_id]
-            total_bytes = 0
-            tensor_results: list[dict[str, Any]] = []
+            # Phase 1: validate, decode, encode, and diff all snapshot tensors before writing any.
+            prepared: list[
+                tuple[
+                    TensorRecord,
+                    list[tuple[int, bytes]],
+                    list[tuple[int, bytes]],
+                    list[float],
+                    list[float],
+                    list[float],
+                ]
+            ] = []
             for name in sorted(deltas):
                 rec = self._require_editable(name)
+                assert rec.vaddr is not None
                 disk_vals = decode_tensor_bytes(rec.dtype, rec.shape, self._disk_bytes(rec))
                 delta = deltas[name]
                 req_vals = [orig + s * dw for orig, dw in zip(disk_vals, delta)]
                 new_raw = encode_tensor_values(rec.dtype, rec.shape, req_vals)
                 after_vals = decode_tensor_bytes(rec.dtype, rec.shape, new_raw)
-                _, _, modified_bytes = self._commit_raw_update(
-                    rec, f"scaled:{snap_id}:{s}", new_raw, None
+                old_raw = _backend_read(self.backend, rec.vaddr, rec.byte_length)
+                diff = _diff_patches(old_raw, new_raw)
+                old_patches = [(rel, old_raw[rel : rel + len(chunk)]) for rel, chunk in diff]
+                prepared.append((rec, diff, old_patches, disk_vals, req_vals, after_vals))
+
+            # Phase 2: commit all prepared tensors.
+            total_bytes = 0
+            tensor_results: list[dict[str, Any]] = []
+            for rec, diff, old_patches, disk_vals, req_vals, after_vals in prepared:
+                _, _, modified_bytes = self._commit_diff_update(
+                    rec, f"scaled:{snap_id}:{s}", diff, old_patches, None
                 )
                 req_norm, sto_norm, max_err = _edit_metrics(disk_vals, req_vals, after_vals)
                 total_bytes += modified_bytes
                 tensor_results.append(
                     {
-                        "tensor": name,
+                        "tensor": rec.name,
                         "bytes_modified": modified_bytes,
                         "requested_norm": req_norm,
                         "stored_norm": sto_norm,
@@ -2013,12 +2194,13 @@ class LiveProbeSession:
             rec = self._require_tensor(top.tensor_name)
             assert rec.vaddr is not None
             pre_gaps = self._tensor_gap_guards(rec)
+            self_guards = self._self_unpatched_guards(rec, top.old_patches)
             restored = 0
             for rel, raw in top.old_patches:
                 _backend_write(self.backend, rec.vaddr + rel, raw)
                 restored += len(raw)
             self._undo_stack.pop()
-            self._check_guards_and_recover(rec, pre_gaps)
+            self._check_guards_and_recover(rec, pre_gaps, self_guards)
             self._refresh_guards_for_tensor(rec)
             if self._disk_equals_live(rec):
                 self._modified.discard(rec.name)
