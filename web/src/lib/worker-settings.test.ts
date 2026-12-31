@@ -167,3 +167,49 @@ it('names the GPU queue for what it reserves', () => {
     .toEqual([{ family: 'GPU', tools: ['tools.exl3_gpu_queue'] }, { family: 'EXL3', tools: ['tools.exl3_checkpoint'] }]);
   expect(settingLabel('offline_system_libraries')).toBe('System libraries of the offline tools');
 });
+
+it('handles live-daemon settings in human units and labels read-only pins', () => {
+  expect(showValue(setting('live_lease_ttl_secs'), 60)).toBe('1 minute');
+  expect(showValue(setting('live_lease_ttl_secs'), 15)).toBe('15 seconds');
+  expect(showValue(setting('live_max_edit_bytes'), 67_108_864)).toBe('64 MiB');
+  expect(showValue(setting('live_max_edit_bytes'), 4096)).toBe('4 KiB');
+  expect(showValue(setting('live_random_controls_default'), 10)).toBe('10');
+  expect(showValue(setting('live_drain_timeout_secs'), 15)).toBe('15 seconds');
+  expect(showValue(setting('live_isolated_enabled'), false)).toBe('Off');
+  expect(showValue(setting('live_isolated_enabled'), true)).toBe('On');
+
+  const testLane = lane();
+  expect(compose(testLane, {
+    live_lease_ttl_secs: { text: '2', unit: 'minutes' },
+    live_max_edit_bytes: { text: '64', unit: 'MiB' },
+    live_random_controls_default: { text: '12', unit: '' },
+    live_drain_timeout_secs: { text: '30', unit: 'seconds' },
+    live_isolated_enabled: true,
+  })).toEqual({
+    errors: {},
+    overrides: {
+      live_lease_ttl_secs: 120,
+      live_max_edit_bytes: 64 * 1024 ** 2,
+      live_random_controls_default: 12,
+      live_drain_timeout_secs: 30,
+      live_isolated_enabled: true,
+    },
+  });
+
+  expect(compose(testLane, {
+    live_lease_ttl_secs: { text: '5', unit: 'seconds' },
+    live_random_controls_default: { text: '2', unit: '' },
+    live_drain_timeout_secs: { text: '0', unit: 'seconds' },
+    live_max_edit_bytes: { text: '1', unit: 'KiB' },
+  }).errors).toEqual({
+    live_lease_ttl_secs: 'Enter a value from 15 seconds to 10 minutes.',
+    live_random_controls_default: 'Enter a whole number from 3 to 20.',
+    live_drain_timeout_secs: 'Enter a value from 1 second to 2 minutes.',
+    live_max_edit_bytes: 'Enter a value from 4 KiB to 256 MiB.',
+  });
+
+  expect(settingLabel('BREWERY_LIVE_DAEMON_SOCKET')).not.toBe('BREWERY_LIVE_DAEMON_SOCKET');
+  expect(settingLabel('BREWERY_LIVE_DAEMON_TOKEN_PATH')).not.toBe('BREWERY_LIVE_DAEMON_TOKEN_PATH');
+  expect(settingLabel('BREWERY_LIVE_PROBE_IMAGE_ID')).not.toBe('BREWERY_LIVE_PROBE_IMAGE_ID');
+  expect(settingLabel('BREWERY_LIVE_ALLOWED_CONTAINER_PREFIX')).not.toBe('BREWERY_LIVE_ALLOWED_CONTAINER_PREFIX');
+});

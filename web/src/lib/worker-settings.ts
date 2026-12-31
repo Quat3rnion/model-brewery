@@ -37,6 +37,11 @@ export const SETTINGS: Setting[] = [
   { name: 'engine_deadline_secs', section: 'job-limits', kind: 'duration', label: 'Longest run', help: 'The worker stops a job that runs longer than this.', units: ['seconds', 'minutes', 'hours', 'days'], unit: 'hours', min: 1, max: DAYS_30, words: 'deadline timeout time' },
   { name: 'engine_stall_secs', section: 'job-limits', kind: 'duration', label: 'Longest stall', help: 'The worker stops a job that shows no progress for this time.', units: ['seconds', 'minutes', 'hours', 'days'], unit: 'minutes', min: 1, max: DAYS_30, words: 'timeout hang time' },
   { name: 'engine_log_cap_bytes', section: 'job-limits', kind: 'bytes', label: 'Log size', help: 'The largest engine log that the worker keeps for one job.', units: ['KiB', 'MiB', 'GiB'], unit: 'MiB', min: 4096, max: 4 * 1024 ** 3, words: 'stderr output cap' },
+  { name: 'live_lease_ttl_secs', section: 'job-limits', kind: 'duration', label: 'Live session lease', help: 'Time before an unrenewed live weight session expires and restores all edits.', units: ['seconds', 'minutes'], unit: 'seconds', min: 15, max: 600, words: 'live daemon watchdog ttl' },
+  { name: 'live_max_edit_bytes', section: 'job-limits', kind: 'bytes', label: 'Live edit limit', help: 'The largest live weight edit that one session holds before restore.', units: ['KiB', 'MiB'], unit: 'MiB', min: 4096, max: 256 * 1024 ** 2, words: 'live daemon memory size' },
+  { name: 'live_random_controls_default', section: 'job-limits', kind: 'count', label: 'Live random controls', help: 'Default number of random control pairs for live self-edit grading.', min: 3, max: 20, words: 'live daemon self-edit scorecard' },
+  { name: 'live_drain_timeout_secs', section: 'job-limits', kind: 'duration', label: 'Live traffic drain wait', help: 'Time to wait for active requests to finish before a live weight write.', units: ['seconds', 'minutes'], unit: 'seconds', min: 1, max: 120, words: 'live daemon slots halogen' },
+  { name: 'live_isolated_enabled', section: 'job-limits', kind: 'switch', label: 'Isolated live containers', help: 'Allow launching an isolated Halogen container for live weight editing.', words: 'live daemon docker container' },
 ];
 const known = new Map(SETTINGS.map((s) => [s.name, s]));
 
@@ -259,7 +264,14 @@ export function toolAnswer(check: WorkerDraftCheck | undefined, name: string, pa
   const state = check?.effective?.tools[toolId(name)];
   return state && state.requested_path === path ? state : null;
 }
-const FIXED_NAMES: Record<string, string> = { offline_system_libraries: 'System libraries of the offline tools' };
+const FIXED_NAMES: Record<string, string> = {
+  offline_system_libraries: 'System libraries of the offline tools',
+  BREWERY_HALOGEN_IMAGE_ID: 'Halogen container image pin',
+  BREWERY_LIVE_DAEMON_SOCKET: 'Live daemon socket path',
+  BREWERY_LIVE_DAEMON_TOKEN_PATH: 'Live daemon token path',
+  BREWERY_LIVE_PROBE_IMAGE_ID: 'Live probe image pin',
+  BREWERY_LIVE_ALLOWED_CONTAINER_PREFIX: 'Allowed live container prefix',
+};
 export const settingLabel = (name: string) => known.get(name)?.label ?? FIXED_NAMES[name] ?? (name === 'directories' ? 'Model directories' : name.startsWith('tools.') ? toolLabel(toolId(name)) : name);
 
 const below = (root: string, path: string) => path === root || path.startsWith(`${root}/`);
