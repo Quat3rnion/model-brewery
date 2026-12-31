@@ -14,6 +14,7 @@
   import Transfers from './views/Transfers.svelte';
   import Compare from './views/Compare.svelte';
   import Convert from './views/Convert.svelte';
+  import Flows from './views/Flows.svelte';
   import Evaluate from './views/Evaluate.svelte';
   import Benchmarks from './views/Benchmarks.svelte';
   import Calibration from './views/Calibration.svelte';
@@ -188,6 +189,7 @@
     {:else if route.view === 'transfers'}<Transfers />
     {:else if route.view === 'compare'}<Compare />
     {:else if route.view === 'convert'}<Convert />
+    {:else if route.view === 'flows'}<Flows />
     {:else if route.view === 'evaluate'}<Evaluate />
     {:else if route.view === 'benchmarks'}<Benchmarks />
     {:else if route.view === 'calibration'}<Calibration />
@@ -434,7 +436,7 @@
     border-bottom: 1px solid var(--warn-line);
     font-size: var(--fs-sm);
   }
-  /* 14 sections need a row of their own below this width. The first row
+  /* 15 sections need a row of their own below this width. The first row
      scrolls away and the sections stay. */
   @media (max-width: 1560px) {
     .top {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { detailFraction, detailLines, feedRates, isStale, legacyDetail, liveFor, parseLive, phaseLabel, pollPlan, readDetail, readThreads, Received, shownDetail, threadsFor, STALE_MS, summarizeHistory, unitLabel } from './progress';
+import { detailFraction, detailLines, feedRates, formatUploadProgress, isStale, legacyDetail, liveFor, parseLive, phaseLabel, pollPlan, readDetail, readThreads, Received, shownDetail, threadsFor, STALE_MS, summarizeHistory, unitLabel } from './progress';
 import { rateText, RateTracker } from './rate';
 import type { JobEvent, JobSummary } from './types';
 
@@ -234,5 +234,55 @@ describe('CPU thread activity', () => {
     expect(threadsFor({ ...run, state: 'succeeded' }, d, NOW)).toBeNull();
     expect(threadsFor(run, d, NOW + STALE_MS)).toBeNull();
     expect(threadsFor(run, readDetail(detail({ threads: two, updated_at_ms: undefined }))!, NOW)).toBeNull();
+  });
+});
+
+describe('hf_publish upload progress', () => {
+  const uploadDetail = (over: Record<string, unknown> = {}) =>
+    readDetail({
+      phase: 'hf_publish_upload',
+      unit: 'bytes',
+      completed: 2 * 1024 * 1024 * 1024,
+      total: 4 * 1024 * 1024 * 1024,
+      current_file: 'weights-00001-of-00002.gguf',
+      files_completed: 1,
+      files_total: 3,
+      updated_at_ms: NOW,
+      ...over,
+    })!;
+
+  it('labels hf_publish phases and uses upload verb for current file', () => {
+    expect(phaseLabel('hf_publish_stage')).toBe('Preparing and checking publication files');
+    expect(phaseLabel('hf_publish_upload')).toBe('Sending files to Hugging Face');
+    expect(phaseLabel('hf_publish_verify')).toBe('Checking published files at the pinned commit');
+    const l = detailLines(uploadDetail(), NOW);
+    expect(l.main).toBe('Sending files to Hugging Face: 2.00 GiB of 4.00 GiB (50%)');
+    expect(l.extra).toContain('1 of 3 files complete');
+    expect(l.extra).toContain('Uploading: weights-00001-of-00002.gguf');
+  });
+
+  it('formatUploadProgress computes percentage, bytes transferred, file count, and MB/s from two samples', () => {
+    const prev = uploadDetail({ completed: 1_500_000_000, updated_at_ms: NOW - 2_000 });
+    const curr = uploadDetail({ completed: 1_700_000_000, total: 3_400_000_000, updated_at_ms: NOW });
+    const out = formatUploadProgress(curr, prev);
+    expect(out.percent).toBe(50);
+    expect(out.transferred).toBe('1.58 GiB / 3.17 GiB');
+    expect(out.files).toBe('file 1/3');
+    expect(out.currentFile).toBe('weights-00001-of-00002.gguf');
+    expect(out.rateMbPerSec).toBeCloseTo(100, 5);
+    expect(out.rateLabel).toBe('100 MB/s');
+    expect(out.summary).toBe('50% · file 1/3 · 1.58 GiB / 3.17 GiB · 100 MB/s · weights-00001-of-00002.gguf');
+  });
+
+  it('formatUploadProgress omits rate when dt <= 0, counter resets, or prevSample is missing', () => {
+    const curr = uploadDetail({ completed: 512 * 1024 * 1024, total: 1024 * 1024 * 1024, updated_at_ms: NOW });
+    expect(formatUploadProgress(curr, null).rateLabel).toBeNull();
+    expect(formatUploadProgress(curr, curr).rateLabel).toBeNull();
+    const future = uploadDetail({ completed: 256 * 1024 * 1024, updated_at_ms: NOW + 1_000 });
+    expect(formatUploadProgress(curr, future).rateLabel).toBeNull();
+    const higher = uploadDetail({ completed: 600 * 1024 * 1024, updated_at_ms: NOW - 1_000 });
+    expect(formatUploadProgress(curr, higher).rateLabel).toBeNull();
+    const otherPhase = uploadDetail({ phase: 'hf_publish_stage', completed: 0, updated_at_ms: NOW - 1_000 });
+    expect(formatUploadProgress(curr, otherPhase).rateLabel).toBeNull();
   });
 });

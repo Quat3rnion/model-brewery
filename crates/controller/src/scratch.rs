@@ -33,13 +33,15 @@ type Mutation = Result<(StatusCode, Json<Revision>)>;
 const LIMIT: u32 = 64;
 const PROVENANCE: &str = "provenance.json";
 #[path = "scratch_ablation.rs"]
-mod ablation;
+pub(crate) mod ablation;
 #[path = "scratch_ablation_search.rs"]
 pub(crate) mod ablation_search;
 #[path = "scratch_answers.rs"]
 pub(crate) mod answers;
 #[path = "scratch_checks.rs"]
 mod checks;
+#[path = "scratch_contrastive_lora.rs"]
+pub(crate) mod contrastive_lora;
 #[path = "scratch_experts.rs"]
 mod experts;
 #[path = "scratch_heretic.rs"]
@@ -295,6 +297,8 @@ pub struct Provenance {
     locate_edit: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     heretic: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    contrastive_lora: Option<serde_json::Value>,
     created_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     compiled_program: Option<program::Recipe>,
@@ -324,9 +328,9 @@ impl Provenance {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Create {
-    parent_id: String,
-    parent_sha256: String,
+pub(crate) struct Create {
+    pub(crate) parent_id: String,
+    pub(crate) parent_sha256: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -376,6 +380,10 @@ pub fn router() -> Router<Arc<App>> {
         .route("/scratch/{id}/alphaedit", post(locate::alphaedit))
         .route("/scratch/{id}/prune", post(prune::model))
         .route("/scratch/{id}/ablate_direction", post(ablation::model))
+        .route(
+            "/scratch/{id}/contrastive-lora",
+            post(contrastive_lora::submit),
+        )
         .route("/scratch/{id}/rotate_neurons", post(rotate::model))
         .route(
             "/scratch/{id}/search_ablation",
@@ -420,7 +428,7 @@ async fn delta(State(app): State<Arc<App>>, Path(id): Path<String>) -> Result<Js
     Ok(Json(record(&store, &id)?.delta))
 }
 
-async fn create(
+pub(crate) async fn create(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
     payload: Payload<Create>,
@@ -937,6 +945,7 @@ fn build_special(
         ),
         locate_edit: None,
         heretic: None,
+        contrastive_lora: None,
         created_at_ms: now(),
         compiled_program: None,
         indexed_hf: None,

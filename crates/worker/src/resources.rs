@@ -154,6 +154,7 @@ pub fn engine_job(kind: &str) -> bool {
             | crate::judge::JOB
             | crate::neuron_score::JOB
             | crate::locate_edit::JOB
+            | crate::contrastive_lora::JOB
             | "evaluate"
             | "baseline"
             | "benchmark"

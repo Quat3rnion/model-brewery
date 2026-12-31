@@ -164,6 +164,7 @@ fn contract_covers_the_controller_operations_and_resolves_local_refs() {
             "qwen4_ablation_screen",
             "heretic",
             "heretic_reproduce",
+            "contrastive_lora",
             "imported_direction",
             "runtime",
             "weight_prepare"

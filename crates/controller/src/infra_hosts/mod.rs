@@ -598,6 +598,7 @@ mod tests {
             hf_probes: Default::default(),
         };
         let app = Arc::new(App {
+            data_dir: data.to_path_buf(),
             store: crate::store::StoreLock::new(store).unwrap(),
             hosts: Default::default(),
             configured_offline_hosts: Default::default(),
@@ -630,6 +631,7 @@ mod tests {
             diffs: Default::default(),
             activation: Default::default(),
             campaigns: Default::default(),
+            flows: Default::default(),
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

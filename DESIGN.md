@@ -4,7 +4,7 @@ This guide records the current Model Brewery web interface. It is not a redesign
 
 ## Surface and routes
 
-`web/src/App.svelte` owns the shared header, section links, connection status, and active-job strip. The visible sections are Library, Jobs, Transfers, Compare, Trace, Edits, Abliteration, Agent, Findings, Convert, Evaluate, Benchmarks, Calibration, and Settings.
+`web/src/App.svelte` owns the shared header, section links, connection status, and active-job strip. The visible sections are Library, Jobs, Transfers, Compare, Trace, Edits, Abliteration, Agent, Findings, Convert, Flows, Evaluate, Benchmarks, Calibration, and Settings.
 
 Keep nested routes under their parent section. Profiles uses Convert in the header. Weight edits uses Library. Job details use Jobs. Infrastructure settings stay under Settings. `App.svelte` marks the parent link with `aria-current="page"`.
 
@@ -80,8 +80,11 @@ the experiment timeline, artifact links, verdict, and provenance for that
 version. Show the original and replay numbers side by side. Label differences
 in text; a difference does not determine the verdict.
 
-**Abliteration** is a read-only view of direction, native search and Heretic
-jobs. Select a run with `#/abliteration?job=<id>`. A direction plot marks the
+**Flows** (`#/flows`, optional `?id=<flow_id>`) manages durable branching DAG pipelines. It reuses `Poller` + `feed.ts` (`flow` subject for the list and full event feed for the active flow detail so live `publish_hf` `job.updated` progress streams immediately). The builder offers **Stock + Abliterated → Quantize → HF Upload** (supporting **Rogue Rotation**, **Heretic**, **Norm-Preserving Biprojected**, and **Contrastive LoRA / DPO** via the Abliteration method selector), **Quantize → HF Upload**, and **Custom DAG** templates, plus the optional **Pre-authorize Hugging Face upload if all upstream checks pass** checkbox. Pre-authorization skips the upload gate only when upstream quality status is `passed`, verification succeeded, and (for rotation-search branches) at least one round is accepted; otherwise the flow pauses at `approval_gate` for manual review with optional `override_reason`. Live `publish_hf` steps render a `progressbar` with phase label, percent, file count, transferred bytes, and MB/s rate via `formatUploadProgress`. Cancellation uses `Confirm.svelte`, and all outputs are labeled `not release-qualified`.
+
+**Settings** keeps the per-worker token settings (`HfTokenSettings.svelte`, `/api/settings/hf-tokens`) separate from the encrypted controller publishing token vault (`HfTokenVaultSettings.svelte`, `/api/settings/hf-token`). The encrypted controller vault token is synced on demand to eligible publishing workers when a worker token is not already configured. The vault panel shows only `Configured` / `Not configured`, the masked hint, and the update time; it never renders or stores the plaintext token in reactive state.
+
+**Abliteration** (`#/abliteration`) provides a keyboard-accessible segmented method switcher (`role="tablist"`) for **Rogue Rotation**, **Heretic**, **Biprojected** (existing v2 direction or auto-fit from an evaluation set, with `norm_preserving`, `projected`, or `plain` variants and layer-band kernels), and **Contrastive LoRA / DPO** (bounded `fit`-split training merged into a private BF16 SafeTensors child), alongside a read-only run history of direction, native search, Heretic, and Contrastive LoRA jobs. Select a run with `#/abliteration?job=<id>`. A direction plot marks the
 selected layer. The screen plot uses circles for fitted trials and squares for
 matched random controls. Tables give the numeric plot values and paired child
 results. Keep Heretic optimization scores separate from the held-out scores

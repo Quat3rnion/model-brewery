@@ -119,6 +119,10 @@ offline profile and a local GPU queue. Use `reproduce_heretic` only with a
 verified single-file Hugging Face download and a community v4 manifest.
 Read the job with `get_job` and the child with `get_scratch`. For standalone
 weights, convert a byte-identical scratch baseline with the same assets.
+Use `contrastive_lora` for a bounded KL-anchored Contrastive LoRA or DPO edit
+on a SafeTensors or indexed HF scratch parent. It reads only the `tune` split
+of an operator-registered evaluation set and merges into a private scratch
+child. Poll `get_job` and read `get_scratch`.
 
 For a native HGN child, call `run_checks` with its exact hash and no
 `behavior_direction` or `registered_marker`. Poll `get_job` and read `get_checks`. Require both the
@@ -192,6 +196,10 @@ Read the new version and compare the same paths. Do not treat a replay or
 a change in runtime pins as proof of the original verdict.
 
 Use `request_publish` only if the user asks and after reviewing the checks.
+Use `create_flow` for a multi-step automation pipeline, `list_flows` and
+`get_flow` to monitor progress, and `cancel_flow` only when requested or when
+your submission was incorrect; any publication step stays paused for operator
+review.
 Report any integrity or program correctness failure as a blocker. Say
 "not release-qualified" when reporting experiment results.
 

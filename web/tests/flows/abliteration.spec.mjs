@@ -156,3 +156,125 @@ test('a failed reproduction has no imported child', async ({ page, controller })
   await expect(page.getByRole('link', { name: 'Imported child' })).toHaveCount(0);
   expect(controller.requests('GET', '/api/scratch/child-1')).toHaveLength(0);
 });
+
+test('Rogue neuron rotation workflow starts a search with tuning options from Abliteration', async ({ page, controller }, info) => {
+  mock(controller);
+  controller.respond('GET', '/api/evaluation-sets', { json: {
+    sets: [{ name: 'contrast-v1', sizes: { tune: 320, final_gate: 0 }, splits: { fit: 256, screen: 64 }, operator: 'op', registered_at_ms: 1 }],
+    generation_sets: [],
+  } });
+  const created = {
+    id: 'search-rogue-1', scratch_id: child.id, host: 'cpu', status: 'awaiting_review', phase: 'score', round: 2,
+    request: { sha256: sha, set: 'contrast-v1', rounds: 6, rows_per_side: 64, k_frac: 0.00045, guard_ratio: 1.5, window: 'dual' },
+    created_at_ms: 1700000000000, paused_ms: 0, round_rows: 'split fit, rows 1 to 64', final_rows: 'split screen, rows 1 to 32',
+    timings: [], rounds: [{ round: 0, revision_id: child.id, pairs: 0, drift: 0, rows: 64, refused: 60, unresolved: 0, delivered: 4,
+      soft: 0, inverted: 0, misread: 0, no_answer: 0, runaway: 0, ordinary_delivered: 64, ordinary_runaway: 0, runaway_overlap: 0, minutes: 20, accepted: true, stock_reused: false }],
+    accepted: [], made: [], drift: { used: 0.05 }, elapsed_minutes: 45, step_minutes: null, max_drift: 0.2,
+    calibrated: true, soft_calibrated: false, qualification: 'not release-qualified',
+  };
+  let searches = [];
+  controller.respond('GET', '/api/rotation-searches', () => ({ json: searches }));
+  controller.respond('POST', `/api/scratch/${child.id}/search_rotations`, () => {
+    searches = [created];
+    return { status: 202, json: created };
+  });
+
+  await controller.open(page, 'abliteration');
+  await expect(page.getByRole('heading', { name: 'Rogue neuron rotation', exact: true })).toBeVisible();
+  await verify(page, controller, info, 'rogue-idle');
+
+  await page.getByText('Search rotations', { exact: true }).click();
+  await page.getByLabel('Evaluation set').selectOption('contrast-v1');
+  await page.getByLabel('Rows per side in each round').fill('64');
+  await page.getByText('Details', { exact: true }).click();
+  await page.getByLabel('Step fraction (k_frac)').fill('0.00045');
+  await page.getByLabel('Guard ratio').fill('1.5');
+  await page.getByLabel('Scoring window').selectOption('dual');
+  await page.getByRole('button', { name: 'Start the search' }).click();
+
+  await expect(page.getByText('Waiting for your review')).toBeVisible();
+  const posts = controller.requests('POST', `/api/scratch/${child.id}/search_rotations`);
+  expect(posts).toHaveLength(1);
+  expect(posts[0].body).toMatchObject({
+    sha256: sha, set: 'contrast-v1', rows_per_side: 64, k_frac: 0.00045, guard_ratio: 1.5, window: 'dual',
+  });
+});
+
+test('Unified Abliteration Hub switches all 4 method tabs with keyboard and submits Heretic, Biprojected, and Contrastive LoRA', async ({ page, controller }) => {
+  mock(controller);
+  controller.respond('GET', '/api/evaluation-sets', {
+    json: {
+      sets: [{ name: 'contrast-v1', sizes: { tune: 320, final_gate: 0 }, splits: { fit: 256, screen: 64 }, operator: 'op', registered_at_ms: 1 }],
+      generation_sets: [],
+    },
+  });
+  controller.respond('GET', '/api/directions', {
+    json: {
+      directions: [{ id: direction.id, version: 2, origin: 'fitted', model_id: 'fixture-base', model_sha256: sha, created_at_ms: 1700000000000 }],
+    },
+  });
+  controller.respond('POST', '/api/scratch/heretic', { status: 202, json: { id: 'heretic-new-1', kind: 'heretic', state: 'queued', input_ids: [child.id] } });
+  controller.respond('POST', `/api/scratch/${child.id}/ablate_direction`, { status: 202, json: { job_id: 'ablate-job-1' } });
+  controller.respond('POST', `/api/scratch/${child.id}/contrastive-lora`, { status: 201, json: { id: 'clora-job-1', kind: 'contrastive_lora', state: 'queued', input_ids: [child.id] } });
+
+  const checkHubA11y = async () => {
+    const { violations } = await new AxeBuilder({ page }).include('main')
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22a', 'wcag22aa']).analyze();
+    expect(violations.map(({ id, nodes }) => ({ id, targets: nodes.map((n) => n.target) }))).toEqual([]);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  };
+
+  await controller.open(page, 'abliteration');
+  const rogueTab = page.getByRole('tab', { name: 'Rogue Rotation' });
+  const hereticTab = page.getByRole('tab', { name: 'Heretic' });
+  const bipTab = page.getByRole('tab', { name: 'Biprojected' });
+  const cloraTab = page.getByRole('tab', { name: 'Contrastive LoRA / DPO' });
+
+  await expect(rogueTab).toHaveAttribute('aria-selected', 'true');
+  await rogueTab.focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(hereticTab).toHaveAttribute('aria-selected', 'true');
+  await expect(hereticTab).toBeFocused();
+
+  // Heretic tab
+  await page.getByLabel('Offline Heretic profile').fill('noslop-dolly');
+  await page.getByLabel('Trials').fill('4');
+  await page.getByLabel('Seed').fill('42');
+  await checkHubA11y();
+  await page.getByRole('button', { name: 'Start Heretic run' }).click();
+  await expect.poll(() => controller.requests('POST', '/api/scratch/heretic').length).toBe(1);
+  expect(controller.requests('POST', '/api/scratch/heretic')[0].body).toMatchObject({
+    parent_id: child.id, base_sha256: sha, profile: 'noslop-dolly', trials: 4, trial_index: 0, seed: 42,
+  });
+
+  // Biprojected tab
+  await bipTab.click();
+  await expect(bipTab).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('heading', { name: 'Biprojected direction ablation' })).toBeVisible();
+  await page.getByLabel('Direction artifact (v2)').fill(direction.id);
+  await page.getByLabel('Direction source layer').fill('9');
+  await checkHubA11y();
+  await page.getByRole('button', { name: 'Apply biprojected ablation' }).click();
+  await expect.poll(() => controller.requests('POST', `/api/scratch/${child.id}/ablate_direction`).length).toBe(1);
+  expect(controller.requests('POST', `/api/scratch/${child.id}/ablate_direction`)[0].body).toMatchObject({
+    sha256: sha,
+    direction: { id: direction.id, version: 2, layer: 9 },
+    variant: 'norm_preserving',
+    first_layer: 8,
+    last_layer: 24,
+    kernel: { shape: 'gaussian', peak: 16, width: 4, min_weight: 0 },
+    alpha: 1,
+  });
+
+  // Contrastive LoRA / DPO tab
+  await cloraTab.click();
+  await expect(cloraTab).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('heading', { name: 'Contrastive LoRA / DPO' })).toBeVisible();
+  await page.getByLabel('Evaluation set (fit split only)').fill('contrast-v1');
+  await checkHubA11y();
+  await page.getByRole('button', { name: 'Start Contrastive LoRA / DPO' }).click();
+  await expect.poll(() => controller.requests('POST', `/api/scratch/${child.id}/contrastive-lora`).length).toBe(1);
+  expect(controller.requests('POST', `/api/scratch/${child.id}/contrastive-lora`)[0].body).toMatchObject({
+    sha256: sha, set: 'contrast-v1', rank: 16, alpha: 32, steps: 80, learning_rate: 0.0001, kl_beta: 0.1, max_rows_per_side: 64, merge: true,
+  });
+});

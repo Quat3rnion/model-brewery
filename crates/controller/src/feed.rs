@@ -77,6 +77,14 @@ pub fn install(conn: &Connection) -> rusqlite::Result<()> {
         CREATE TRIGGER IF NOT EXISTS state_feed_finding_update AFTER UPDATE ON findings
         WHEN OLD.body IS NOT NEW.body BEGIN
             INSERT INTO state_feed(kind, entity_id) VALUES ('finding.updated', NEW.id);
+        END;
+        CREATE TRIGGER IF NOT EXISTS state_feed_flow_insert AFTER INSERT ON flows BEGIN
+            INSERT INTO state_feed(kind, entity_id, state)
+                VALUES ('flow.created', NEW.id, NEW.status);
+        END;
+        CREATE TRIGGER IF NOT EXISTS state_feed_flow_update AFTER UPDATE ON flows BEGIN
+            INSERT INTO state_feed(kind, entity_id, state)
+                VALUES ('flow.updated', NEW.id, NEW.status);
         END;"
     ))?;
     tx.commit()

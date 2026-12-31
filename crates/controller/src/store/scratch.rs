@@ -1,7 +1,9 @@
 //! Scratch revision listing, the revision limit and retention queries.
 use super::{Result, Store, read_list};
 use crate::scratch::Revision;
-use brewery_worker::{heretic, hgn_edit, locate_edit, weight_source::scratch::indexed};
+use brewery_worker::{
+    contrastive_lora, heretic, hgn_edit, locate_edit, weight_source::scratch::indexed,
+};
 use rusqlite::params;
 
 /// Published revisions (they keep a Library ID) and every ancestor of one.
@@ -36,13 +38,14 @@ impl Store {
     pub fn scratch_reserved(&self) -> Result<u32> {
         let pending: u32 = self.conn.query_row(
             "SELECT count(*) FROM jobs WHERE state IN ('queued','running')
-             AND json_extract(body,'$.kind') IN (?1,?2,?3,?4,?5)",
+             AND json_extract(body,'$.kind') IN (?1,?2,?3,?4,?5,?6)",
             params![
                 locate_edit::JOB,
                 heretic::RUN,
                 heretic::REPRODUCE,
                 hgn_edit::JOB,
-                indexed::JOB
+                indexed::JOB,
+                contrastive_lora::JOB
             ],
             |row| row.get(0),
         )?;

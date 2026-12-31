@@ -3,6 +3,7 @@ pub mod answer_cache;
 pub mod behavior_direction;
 pub mod circuit;
 pub mod compiled_program;
+pub mod contrastive_lora;
 pub mod damage;
 pub mod device;
 pub mod direction_model;

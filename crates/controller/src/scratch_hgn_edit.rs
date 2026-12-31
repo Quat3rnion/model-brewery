@@ -260,6 +260,7 @@ pub(crate) fn finish(
             runtime_version,
             locate_edit: None,
             heretic: None,
+            contrastive_lora: None,
             created_at_ms: now(),
             compiled_program: None,
             rotation: None,

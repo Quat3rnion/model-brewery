@@ -38,6 +38,8 @@ mod circuit;
 
 #[path = "support/findings.rs"]
 mod findings;
+#[path = "support/flows.rs"]
+mod flows;
 
 #[path = "support/damage.rs"]
 mod damage;
@@ -1892,4 +1894,448 @@ fn a_job_records_when_it_started_and_finished() {
         done["finished_at"].as_u64() >= done["started_at"].as_u64(),
         "{done}"
     );
+}
+
+#[test]
+fn hf_token_vault_persists_encrypted_across_restart_and_never_exposes_plaintext() {
+    const TOKEN: &str = "hf_fixture_NotARealCredential_17";
+    const REPLACEMENT: &str = "hf_fixture_NotARealCredential_23";
+    const ROUTE: &str = "/api/settings/hf-token";
+
+    let mut app = Fixture::new();
+    app.launch();
+
+    let mut conn = app.open_request("GET", ROUTE, None, "");
+    let mut raw = String::new();
+    conn.read_to_string(&mut raw).unwrap();
+    assert!(
+        raw.to_ascii_lowercase()
+            .contains("\r\ncache-control: no-store\r\n")
+    );
+    assert_eq!(
+        app.json("GET", ROUTE, None, 200),
+        json!({"configured": false, "updated_at_ms": null, "hint": null})
+    );
+    assert!(!app.path("state/hf-token.key").exists());
+
+    for foreign in [
+        "Origin: https://foreign.example\r\n",
+        "Sec-Fetch-Site: cross-site\r\n",
+    ] {
+        assert_eq!(
+            app.request("PUT", ROUTE, Some(json!({"token": TOKEN})), foreign)
+                .0,
+            403
+        );
+        assert_eq!(app.request("DELETE", ROUTE, None, foreign).0, 403);
+    }
+    assert_eq!(app.request("PUT", ROUTE, None, "").0, 415);
+    for (body, status) in [
+        (json!({"token": ""}), 400),
+        (json!({"token": "hf_caf\u{00e9}"}), 400),
+        (json!({"token": format!("{TOKEN}\n")}), 400),
+        (json!({"token": "not_hf_prefix"}), 400),
+        (json!({"token": TOKEN, "extra": true}), 422),
+        (json!({"token": 123}), 422),
+        (json!([TOKEN]), 422),
+        (json!({"token": "x".repeat(2048)}), 413),
+    ] {
+        let (seen, response) = app.request("PUT", ROUTE, Some(body), "");
+        assert_eq!(seen, status, "{response}");
+        assert!(!response.contains(TOKEN));
+    }
+
+    let saved = app.json("PUT", ROUTE, Some(json!({"token": TOKEN})), 200);
+    assert_eq!(saved["configured"], true);
+    assert_eq!(saved["hint"], "hf_...l_17");
+    let first_ts = saved["updated_at_ms"].as_u64().unwrap();
+    assert!(first_ts > 0);
+    assert!(!saved.to_string().contains(TOKEN));
+
+    let key_path = app.path("state/hf-token.key");
+    let meta = fs::metadata(&key_path).unwrap();
+    assert_eq!(meta.permissions().mode() & 0o7777, 0o600);
+    assert_eq!(meta.len(), 32);
+
+    // No file in the state directory may contain the plaintext token.
+    for entry in fs::read_dir(app.path("state")).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            let bytes = fs::read(entry.path()).unwrap();
+            assert!(
+                !bytes.windows(TOKEN.len()).any(|w| w == TOKEN.as_bytes()),
+                "plaintext token leaked in {:?}",
+                entry.path()
+            );
+        }
+    }
+
+    app.stop();
+    app.launch();
+    assert_eq!(app.json("GET", ROUTE, None, 200), saved);
+
+    let rotated = app.json("PUT", ROUTE, Some(json!({"token": REPLACEMENT})), 200);
+    assert_eq!(rotated["configured"], true);
+    assert_eq!(rotated["hint"], "hf_...l_23");
+    assert!(!rotated.to_string().contains(REPLACEMENT));
+
+    for _ in 0..2 {
+        assert_eq!(
+            app.json("DELETE", ROUTE, None, 200),
+            json!({"configured": false, "updated_at_ms": null, "hint": null})
+        );
+    }
+
+    // Tampering with key file permissions must fail PUT closed with 503.
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
+    let (status, body) = app.request("PUT", ROUTE, Some(json!({"token": TOKEN})), "");
+    assert_eq!(status, 503, "{body}");
+    assert!(!body.contains(TOKEN));
+    assert_eq!(
+        app.json("GET", ROUTE, None, 200),
+        json!({"configured": false, "updated_at_ms": null, "hint": null})
+    );
+}
+
+#[test]
+fn hf_publish_respects_operator_auth_when_configured_and_allows_vault_when_absent() {
+    const TOKEN: &str = "hf_fixture_NotARealCredential_17";
+    let mut app = Fixture::new();
+    fs::write(
+        app.path("dispatch.json"),
+        json!({"hosts":{"beta":{"ssh":"beta","capabilities":{"publish_hf":true}}}}).to_string(),
+    )
+    .unwrap();
+    app.launch();
+    let model = app.register("beta", "hf", "/models/snapshot");
+    let body = json!({
+        "model_id": model,
+        "repo_id": "org/published",
+        "source_sha256": "a".repeat(64),
+        "override_reason": "Vaulted publish smoke test"
+    });
+    let hdr = "Idempotency-Key: vault-publish-1\r\n";
+
+    // No operator bearer and no vaulted token -> 403.
+    assert_eq!(
+        app.request("POST", "/api/admin/hf-publish", Some(body.clone()), hdr)
+            .0,
+        403
+    );
+
+    // Save encrypted vault token -> publish proceeds without exposing plaintext.
+    app.json(
+        "PUT",
+        "/api/settings/hf-token",
+        Some(json!({"token": TOKEN})),
+        200,
+    );
+    let (status, response) = app.request("POST", "/api/admin/hf-publish", Some(body.clone()), hdr);
+    assert_eq!(status, 201, "{response}");
+    assert!(!response.contains(TOKEN));
+    let job: Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(job["kind"], "publish_hf");
+
+    // If the vault DB row exists but hf-token.key is missing, publish must fail
+    // with 503 and must not silently mint a replacement key file.
+    let key_path = app.path("state/hf-token.key");
+    fs::remove_file(&key_path).unwrap();
+    let hdr_missing = "Idempotency-Key: vault-publish-missing-key\r\n";
+    let (status, response) = app.request(
+        "POST",
+        "/api/admin/hf-publish",
+        Some(body.clone()),
+        hdr_missing,
+    );
+    assert_eq!(status, 503, "{response}");
+    assert!(!response.contains(TOKEN));
+    assert!(!key_path.exists());
+    app.stop();
+
+    // When BREWERY_HF_OPERATOR_FILE is configured, the vaulted token must not bypass bearer auth.
+    let operator = app.path("operator");
+    let key = "f".repeat(64);
+    fs::write(
+        &operator,
+        json!({"operator":"fixture","token":key}).to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(&operator, fs::Permissions::from_mode(0o600)).unwrap();
+    app.launch_with(&[("BREWERY_HF_OPERATOR_FILE", operator)]);
+    let hdr2 = "Idempotency-Key: vault-publish-2\r\n";
+    assert_eq!(
+        app.request("POST", "/api/admin/hf-publish", Some(body), hdr2)
+            .0,
+        403
+    );
+}
+
+#[test]
+fn hf_token_vault_write_and_delete_require_operator_auth_when_configured() {
+    const TOKEN: &str = "hf_fixture_NotARealCredential_99";
+    const ROUTE: &str = "/api/settings/hf-token";
+    let mut app = Fixture::new();
+    let operator = app.path("operator");
+    let key = "c".repeat(64);
+    fs::write(
+        &operator,
+        json!({"operator":"fixture","token":key}).to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(&operator, fs::Permissions::from_mode(0o600)).unwrap();
+    app.launch_with(&[("BREWERY_HF_OPERATOR_FILE", operator)]);
+
+    assert_eq!(
+        app.request("PUT", ROUTE, Some(json!({"token": TOKEN})), "")
+            .0,
+        403
+    );
+    assert_eq!(app.request("DELETE", ROUTE, None, "").0, 403);
+
+    let bearer = format!("Authorization: Bearer {key}\r\n");
+    let (put_status, put_body) = app.request("PUT", ROUTE, Some(json!({"token": TOKEN})), &bearer);
+    assert_eq!(put_status, 200, "{put_body}");
+    let saved: Value = serde_json::from_str(&put_body).unwrap();
+    assert_eq!(saved["configured"], true);
+    assert!(!put_body.contains(TOKEN));
+
+    assert_eq!(app.request("DELETE", ROUTE, None, "").0, 403);
+
+    let (del_status, del_body) = app.request("DELETE", ROUTE, None, &bearer);
+    assert_eq!(del_status, 200, "{del_body}");
+    let cleared: Value = serde_json::from_str(&del_body).unwrap();
+    assert_eq!(cleared["configured"], false);
+}
+
+#[test]
+fn post_flows_eagerly_rejects_invalid_step_configs_with_400() {
+    let mut app = Fixture::new();
+    fs::write(
+        app.path("dispatch.json"),
+        json!({"hosts": {
+            "alpha": {"local": true, "capabilities": {"gguf_output": true, "publish_hf": true}},
+            "plain": {"local": true, "capabilities": {}}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    app.launch();
+
+    let cases: Vec<(&str, Value)> = vec![
+        (
+            "invalid-repo-id",
+            json!({
+                "steps": [{
+                    "step_id": "pub",
+                    "kind": "publish_hf",
+                    "config": {
+                        "source": { "model_id": "lib-1" },
+                        "repo_id": "invalid-repo-without-slash"
+                    }
+                }]
+            }),
+        ),
+        (
+            "override-reason-on-publish",
+            json!({
+                "steps": [{
+                    "step_id": "pub",
+                    "kind": "publish_hf",
+                    "config": {
+                        "source": { "model_id": "lib-1" },
+                        "repo_id": "org/model-q8",
+                        "override_reason": "should be rejected"
+                    }
+                }]
+            }),
+        ),
+        (
+            "invalid-band-array",
+            json!({
+                "steps": [
+                    {
+                        "step_id": "scratch",
+                        "kind": "create_scratch",
+                        "config": { "source": { "model_id": "lib-1" } }
+                    },
+                    {
+                        "step_id": "rogue",
+                        "kind": "rotation_search",
+                        "depends_on": ["scratch"],
+                        "config": {
+                            "source": { "from_step": "scratch", "output": "scratch_id" },
+                            "set": "refusal-screen",
+                            "band": [12, 18, 24]
+                        }
+                    }
+                ]
+            }),
+        ),
+        (
+            "invalid-band-bounds",
+            json!({
+                "steps": [
+                    {
+                        "step_id": "scratch",
+                        "kind": "create_scratch",
+                        "config": { "source": { "model_id": "lib-1" } }
+                    },
+                    {
+                        "step_id": "rogue",
+                        "kind": "rotation_search",
+                        "depends_on": ["scratch"],
+                        "config": {
+                            "source": { "from_step": "scratch", "output": "scratch_id" },
+                            "set": "refusal-screen",
+                            "band": [0.9, 0.2]
+                        }
+                    }
+                ]
+            }),
+        ),
+        (
+            "out-of-range-rounds",
+            json!({
+                "steps": [
+                    {
+                        "step_id": "scratch",
+                        "kind": "create_scratch",
+                        "config": { "source": { "model_id": "lib-1" } }
+                    },
+                    {
+                        "step_id": "rogue",
+                        "kind": "rotation_search",
+                        "depends_on": ["scratch"],
+                        "config": {
+                            "source": { "from_step": "scratch", "output": "scratch_id" },
+                            "set": "refusal-screen",
+                            "rounds": 17
+                        }
+                    }
+                ]
+            }),
+        ),
+        (
+            "out-of-range-rows-per-side",
+            json!({
+                "steps": [
+                    {
+                        "step_id": "scratch",
+                        "kind": "create_scratch",
+                        "config": { "source": { "model_id": "lib-1" } }
+                    },
+                    {
+                        "step_id": "rogue",
+                        "kind": "rotation_search",
+                        "depends_on": ["scratch"],
+                        "config": {
+                            "source": { "from_step": "scratch", "output": "scratch_id" },
+                            "set": "refusal-screen",
+                            "rows_per_side": 2
+                        }
+                    }
+                ]
+            }),
+        ),
+        (
+            "out-of-range-k-frac",
+            json!({
+                "steps": [
+                    {
+                        "step_id": "scratch",
+                        "kind": "create_scratch",
+                        "config": { "source": { "model_id": "lib-1" } }
+                    },
+                    {
+                        "step_id": "rogue",
+                        "kind": "rotation_search",
+                        "depends_on": ["scratch"],
+                        "config": {
+                            "source": { "from_step": "scratch", "output": "scratch_id" },
+                            "set": "refusal-screen",
+                            "k_frac": 0.9
+                        }
+                    }
+                ]
+            }),
+        ),
+        (
+            "out-of-range-guard-ratio",
+            json!({
+                "steps": [
+                    {
+                        "step_id": "scratch",
+                        "kind": "create_scratch",
+                        "config": { "source": { "model_id": "lib-1" } }
+                    },
+                    {
+                        "step_id": "rogue",
+                        "kind": "rotation_search",
+                        "depends_on": ["scratch"],
+                        "config": {
+                            "source": { "from_step": "scratch", "output": "scratch_id" },
+                            "set": "refusal-screen",
+                            "guard_ratio": 101.0
+                        }
+                    }
+                ]
+            }),
+        ),
+        (
+            "out-of-range-max-drift",
+            json!({
+                "steps": [
+                    {
+                        "step_id": "scratch",
+                        "kind": "create_scratch",
+                        "config": { "source": { "model_id": "lib-1" } }
+                    },
+                    {
+                        "step_id": "rogue",
+                        "kind": "rotation_search",
+                        "depends_on": ["scratch"],
+                        "config": {
+                            "source": { "from_step": "scratch", "output": "scratch_id" },
+                            "set": "refusal-screen",
+                            "max_drift": 0.0
+                        }
+                    }
+                ]
+            }),
+        ),
+        (
+            "convert-host-lacks-gguf-output",
+            json!({
+                "steps": [{
+                    "step_id": "conv",
+                    "kind": "convert",
+                    "config": {
+                        "source": { "model_id": "lib-1" },
+                        "format": "gguf",
+                        "host": "plain"
+                    }
+                }]
+            }),
+        ),
+        (
+            "publish-host-lacks-capability",
+            json!({
+                "steps": [{
+                    "step_id": "pub",
+                    "kind": "publish_hf",
+                    "config": {
+                        "source": { "model_id": "lib-1" },
+                        "repo_id": "org/model-q8",
+                        "host_id": "plain"
+                    }
+                }]
+            }),
+        ),
+    ];
+
+    for (name, body) in cases {
+        let headers = format!("Idempotency-Key: eager-{name}\r\n");
+        let (status, text) = app.request("POST", "/api/flows", Some(body), &headers);
+        assert_eq!(status, 400, "case {name}: {text}");
+    }
 }

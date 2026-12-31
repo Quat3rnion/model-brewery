@@ -67,6 +67,13 @@ pub fn router(app: Shared, listen: SocketAddr, dist: PathBuf) -> Router {
         )
         .route("/settings/hf-tokens", get(get_hf_tokens))
         .route(
+            "/settings/hf-token",
+            get(get_hf_token_vault)
+                .put(put_hf_token_vault)
+                .delete(delete_hf_token_vault)
+                .layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
             "/settings/{host}/hf-token",
             axum::routing::put(set_hf_token)
                 .delete(remove_hf_token)
@@ -130,6 +137,7 @@ pub fn router(app: Shared, listen: SocketAddr, dist: PathBuf) -> Router {
         .merge(crate::registered_evaluation::router())
         .merge(crate::answer_labels::router())
         .merge(crate::hf_publish::router())
+        .merge(crate::flow::router())
         .merge(crate::interventions::router())
         .merge(crate::sae::router())
         .merge(crate::crosscoder::router())
@@ -560,6 +568,64 @@ async fn get_hf_tokens(State(app): State<Shared>, headers: HeaderMap) -> Result<
     .flatten()
     .collect::<Vec<_>>();
     Ok(Json(json!({"hosts":statuses})))
+}
+
+async fn get_hf_token_vault(State(app): State<Shared>) -> Result<Json<Value>> {
+    let status = app
+        .read_store(|store| store.hf_token_vault_status())
+        .map_err(ApiError::storage)?;
+    Ok(Json(json!(status)))
+}
+
+async fn put_hf_token_vault(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    payload: std::result::Result<Json<Box<RawValue>>, JsonRejection>,
+) -> Result<Json<Value>> {
+    if app.hf_operator.is_some() {
+        crate::hf_publish::authenticate(&app, &headers)?;
+    }
+    let set: hf_tokens::Set = read_hf_token_request(payload)?;
+    if set.token.is_empty()
+        || !set.token.is_ascii()
+        || !brewery_worker::hf_download::valid_token(&set.token)
+    {
+        return Err(ApiError::bad("invalid Hugging Face token format"));
+    }
+    let vault = crate::hf_token_vault::HfTokenVault::open(&app.data_dir).map_err(|_| {
+        ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Hugging Face token vault unavailable".into(),
+        )
+    })?;
+    let encrypted = vault.encrypt(&set.token).map_err(|_| {
+        ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Hugging Face token vault unavailable".into(),
+        )
+    })?;
+    let status = crate::hf_token_vault::HfTokenStatus {
+        configured: true,
+        updated_at_ms: Some(encrypted.updated_at_ms),
+        hint: Some(encrypted.hint.clone()),
+    };
+    app.with_store(|store| store.put_hf_token_vault(&encrypted))
+        .map_err(ApiError::storage)?;
+    Ok(Json(json!(status)))
+}
+
+async fn delete_hf_token_vault(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+) -> Result<Json<Value>> {
+    if app.hf_operator.is_some() {
+        crate::hf_publish::authenticate(&app, &headers)?;
+    }
+    app.with_store(|store| store.delete_hf_token_vault())
+        .map_err(ApiError::storage)?;
+    Ok(Json(json!(
+        crate::hf_token_vault::HfTokenStatus::unconfigured()
+    )))
 }
 
 async fn set_hf_token(

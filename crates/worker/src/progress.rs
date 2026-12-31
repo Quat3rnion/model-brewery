@@ -279,4 +279,38 @@ mod answer_tests {
             assert_eq!(reply.progress, format!("{label} 12 of 32"));
         }
     }
+
+    #[test]
+    fn hf_publish_upload_byte_progress_validates_and_formats() {
+        let base = tempfile::tempdir().unwrap();
+        fs::create_dir(base.path().join("work")).unwrap();
+        fs::write(
+            base.path().join("work/progress.json"),
+            serde_json::json!({
+                "phase": "hf_publish_upload",
+                "unit": "bytes",
+                "completed": 1_048_576,
+                "total": 4_194_304,
+                "current_file": "weights.gguf",
+                "files_completed": 1,
+                "files_total": 3,
+                "updated_at_ms": now_ms(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let detail = engine(base.path(), 0).expect("hf_publish_upload detail");
+        assert!(detail.valid());
+        assert_eq!(detail.unit, ProgressUnit::Bytes);
+        assert_eq!(detail.files_completed, Some(1));
+        assert_eq!(detail.files_total, Some(3));
+        assert_eq!(detail.current_file.as_deref(), Some("weights.gguf"));
+        let mut reply = Reply::new("running", "");
+        apply(&mut reply, detail);
+        assert_eq!(
+            reply.progress,
+            "Sending files to Hugging Face: 1048576 / 4194304 bytes"
+        );
+        assert!(reply.progress_detail.is_some());
+    }
 }

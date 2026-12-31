@@ -33,6 +33,10 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("update_prompt", "put", "/api/prompts/{id}"),
     ("delete_prompt", "delete", "/api/prompts/{id}"),
     ("list_conversions", "get", "/api/conversions/history"),
+    ("list_flows", "get", "/api/flows"),
+    ("get_flow", "get", "/api/flows/{id}"),
+    ("create_flow", "post", "/api/flows"),
+    ("cancel_flow", "post", "/api/flows/{id}/cancel"),
     ("list_jobs", "get", "/api/jobs"),
     ("get_conversion", "get", "/api/conversions/{id}"),
     ("create_conversion", "post", "/api/conversions"),
@@ -130,6 +134,11 @@ const ROUTES: &[(&str, &str, &str)] = &[
         "ablate_direction",
         "post",
         "/api/scratch/{id}/ablate_direction",
+    ),
+    (
+        "contrastive_lora",
+        "post",
+        "/api/scratch/{id}/contrastive-lora",
     ),
     ("rotate_neurons", "post", "/api/scratch/{id}/rotate_neurons"),
     ("list_rotation_lists", "get", "/api/rotation-lists"),
@@ -234,6 +243,7 @@ const PARTIAL: &[&str] = &[
     "get_checks",
     "get_conversion",
     "get_finding",
+    "get_flow",
     "get_gguf_catalog",
     "get_job",
     "get_profile_catalog",
@@ -253,7 +263,11 @@ const FINDINGS_PAGE: u64 = 20;
 
 /// History tools page with the cursor of the controller, and the key of their
 /// rows.
-const HISTORY: &[(&str, &str)] = &[("list_jobs", "jobs"), ("list_conversions", "conversions")];
+const HISTORY: &[(&str, &str)] = &[
+    ("list_jobs", "jobs"),
+    ("list_conversions", "conversions"),
+    ("list_flows", "flows"),
+];
 const HISTORY_PAGE: u64 = 20;
 
 /// The controller pages findings with a cursor. Keep what fits one turn and
@@ -398,6 +412,12 @@ impl Server {
                         .remove("interventions");
                     route.schema.as_object_mut().unwrap().remove("anyOf");
                 }
+                if name == "create_flow" {
+                    route.schema["properties"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("preauthorize_publish");
+                }
                 (name, route)
             })
             .collect();
@@ -422,8 +442,17 @@ impl Server {
                 "get_conversion" => {
                     "Read state, stage, job_ids, stage_progress and GGUF quality_status. not_checked means structural-only. Use get_job for the runtime metrics or private export receipt. Running includes a queued child. Stop on failure. Success is not release qualification."
                 }
-                "cancel_conversion" | "cancel_job" => {
+                "cancel_conversion" | "cancel_job" | "cancel_flow" => {
                     "Request cancellation only if the user asks or your own submission was incorrect. Poll until terminal; a timeout does not prove cancellation."
+                }
+                "list_flows" => {
+                    "List automation flows, newest first, one page at a time using cursor pagination."
+                }
+                "get_flow" => {
+                    "Read one automation flow, its step statuses and outputs, and live child_state summaries for linked conversions, rotation searches, scratch revisions, and jobs. Results are not release-qualified."
+                }
+                "create_flow" => {
+                    "Create and start an automation flow DAG. MCP enforces preauthorize_publish false and requires an ancestor approval_gate before every publish_hf step; only the operator can approve gates in the workbench or REST API. Save the idempotency_key and retry only with the same key and arguments. Results are not release-qualified."
                 }
                 "get_gguf_catalog" => {
                     "Read the pinned GGUF presets and tensor types. Use only catalog entries and supply an imatrix when the entry requires it. A catalog entry does not prove worker or source support."
@@ -502,6 +531,9 @@ impl Server {
                 }
                 "reproduce_heretic" => {
                     "Import a verified community Heretic v4 manifest using a matching pinned Library SafeTensors download. A Brewery journal is not a v4 manifest. Read get_job for the scratch child and use run_checks after conversion."
+                }
+                "contrastive_lora" => {
+                    "Queue a bounded KL-anchored Contrastive LoRA / DPO scratch edit on a SafeTensors or indexed HF scratch parent. Uses only the tune/fit split of an operator-registered evaluation set; never reads screen or final_gate. Merges LoRA deltas into a private BF16 SafeTensors scratch child. Poll get_job for scratch_id, final_loss, and mean_kl. Results are not release-qualified."
                 }
                 "run_checks" => {
                     "Check the exact scratch child. For native HGN, pass id and sha256 without behavior_direction or registered_marker. The source worker audits the stored writers and compares CPU forward scores with the immediate parent. For SafeTensors, convert both revisions with identical GGUF assets. Use behavior_direction.prompt_sets for held-out behavior scores or registered_marker to score one evaluation partition listed by list_evaluation_sets. Reserve final_gate for final evaluation. thresholds sets operator limits on measured metrics: smoke and behavior pass or fail against them and report measured without them. Poll get_job if queued and read get_checks."
@@ -692,6 +724,16 @@ impl Server {
                 .is_some_and(|rules| !rules.is_empty())
         {
             return Err("create_direction_intervention requires nonempty direction_rules");
+        }
+        if name == "create_flow" {
+            if args.contains_key("preauthorize_publish") {
+                return Err("preauthorize_publish is operator-only and cannot be set via MCP");
+            }
+            if flow_has_ungated_publish(&args) {
+                return Err(
+                    "create_flow via MCP requires an ancestor approval_gate before every publish_hf step",
+                );
+            }
         }
         let list = LISTS.iter().find(|&&(list, _)| list == name);
         let select = if list.is_some() || PARTIAL.contains(&name) {
@@ -1063,6 +1105,55 @@ impl Route {
         };
         Ok((path, key, allow_duplicate, body))
     }
+}
+
+fn flow_has_ungated_publish(args: &Map<String, Value>) -> bool {
+    let Some(steps) = args.get("steps").and_then(Value::as_array) else {
+        return false;
+    };
+    let mut kinds: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut deps: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for step in steps {
+        let Some(step_id) = step.get("step_id").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some(kind) = step.get("kind").and_then(Value::as_str) {
+            kinds.insert(step_id, kind);
+        }
+        let step_deps = step
+            .get("depends_on")
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        deps.insert(step_id, step_deps);
+    }
+    for step in steps {
+        if step.get("kind").and_then(Value::as_str) != Some("publish_hf") {
+            continue;
+        }
+        let Some(step_id) = step.get("step_id").and_then(Value::as_str) else {
+            return true;
+        };
+        let mut stack: Vec<&str> = deps.get(step_id).cloned().unwrap_or_default();
+        let mut visited: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        let mut has_gate = false;
+        while let Some(ancestor) = stack.pop() {
+            if !visited.insert(ancestor) {
+                continue;
+            }
+            if kinds.get(ancestor).copied() == Some("approval_gate") {
+                has_gate = true;
+                break;
+            }
+            if let Some(parent_deps) = deps.get(ancestor) {
+                stack.extend(parent_deps.iter().copied());
+            }
+        }
+        if !has_gate {
+            return true;
+        }
+    }
+    false
 }
 
 fn multipart(body: &[u8]) -> Result<(String, Vec<u8>), Value> {

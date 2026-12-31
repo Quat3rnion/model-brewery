@@ -15,9 +15,11 @@ mod domain;
 mod eligibility;
 mod feed;
 mod findings;
+mod flow;
 mod gguf;
 mod hf_download;
 mod hf_publish;
+mod hf_token_vault;
 mod hf_tokens;
 mod idempotency;
 mod infra_hosts;
@@ -62,6 +64,7 @@ use tokio::net::TcpListener;
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
 struct App {
+    data_dir: PathBuf,
     store: store::StoreLock,
     // Startup probes replace these after the listener is up.
     hosts: RwLock<Vec<Host>>,
@@ -96,6 +99,8 @@ struct App {
     activation: release_activation::Activation,
     /// One rotation search changes at a time.
     campaigns: tokio::sync::Mutex<()>,
+    /// One automation flow transition runs at a time (acquire before `campaigns`).
+    flows: tokio::sync::Mutex<()>,
 }
 
 /// Run blocking store or file work without holding up the async worker: Tokio
@@ -213,6 +218,13 @@ async fn main() -> Result<(), Error> {
     let dist = std::path::absolute(env_path("BREWERY_WEB_DIST", "web/dist"))?;
     let dist = dist.canonicalize().unwrap_or(dist);
     let store = Store::open(&data)?;
+    if store
+        .hf_token_vault_status()
+        .is_ok_and(|status| status.configured)
+        && let Err(error) = hf_token_vault::HfTokenVault::open_existing(&data)
+    {
+        eprintln!("HF token vault unavailable: {error}");
+    }
     // Cleanup only. A row that does not decode must not stop the controller.
     if let Err(error) = scratch::reconcile(&store) {
         eprintln!("Scratch cleanup stopped: {error}");
@@ -282,6 +294,7 @@ async fn main() -> Result<(), Error> {
     }
     let dispatcher = Arc::new(dispatcher);
     let app = Arc::new(App {
+        data_dir: data.clone(),
         store: store::StoreLock::new(store)?,
         hosts: RwLock::new(hosts),
         configured_offline_hosts,
@@ -323,6 +336,7 @@ async fn main() -> Result<(), Error> {
         diffs: diff::Service::default(),
         activation,
         campaigns: Default::default(),
+        flows: Default::default(),
     });
     // Report unusable saved policies now. They exclude a worker and do not stop startup.
     for host in app.effective_hosts()? {
@@ -356,6 +370,7 @@ async fn main() -> Result<(), Error> {
             app.clone(),
             dispatcher.poll,
         ));
+        tokio::spawn(flow::drive(app.clone(), dispatcher.poll));
         dispatch::run(app, dispatcher).await
     });
     // A persistence/queue failure must be visible, not an HTTP server that silently stops dispatching.

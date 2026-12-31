@@ -191,6 +191,7 @@ fn is_cancel(req: &Request) -> bool {
     req.method() == Method::POST
         && matches!(
             path.split('/').collect::<Vec<_>>().as_slice(),
-            ["", "jobs" | "conversions", _, "cancel"] | ["", "agent", "sessions", _, "cancel"]
+            ["", "jobs" | "conversions" | "flows", _, "cancel"]
+                | ["", "agent", "sessions", _, "cancel"]
         )
 }

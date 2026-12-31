@@ -121,6 +121,9 @@
 | `getAgentSession` | Excluded: Workbench agent session management. |
 | `cancelAgentSession` | Excluded: Workbench agent session management. |
 | `getHfTokenStatus` | Excluded: Hugging Face credential management. |
+| `getHfTokenVaultStatus` | Excluded: Hugging Face credential management. |
+| `setHfTokenVault` | Excluded: Hugging Face credential management. |
+| `deleteHfTokenVault` | Excluded: Hugging Face credential management. |
 | `publishHf` | Excluded: Only the operator can upload artifacts to Hugging Face. |
 | `setHfToken` | Excluded: Hugging Face credential management. |
 | `removeHfToken` | Excluded: Hugging Face credential management. |
@@ -148,4 +151,10 @@
 | `listJobs` | `list_jobs` |
 | `getConversion` | `get_conversion` |
 | `cancelConversion` | `cancel_conversion` |
+| `listFlows` | `list_flows` |
+| `createFlow` | `create_flow` |
+| `getFlow` | `get_flow` |
+| `approveFlowStep` | Excluded: Only the operator approves flow approval gates. |
+| `cancelFlow` | `cancel_flow` |
 | `getReleaseActivation` | `get_release_activation` |
+| `runContrastiveLora` | `contrastive_lora` |

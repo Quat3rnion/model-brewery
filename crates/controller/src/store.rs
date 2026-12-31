@@ -21,6 +21,7 @@ pub(crate) mod agent;
 mod answers;
 mod crosscoder;
 mod findings;
+mod flow;
 pub(crate) mod history;
 mod interventions;
 mod registered_evaluation;
@@ -224,7 +225,17 @@ impl Store {
         answers::install(&conn)?;
         rotation_search::install(&conn)?;
         history::install(&conn)?;
+        flow::install(&conn)?;
         crate::feed::install(&conn)?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS hf_token_vault(
+                 id INTEGER PRIMARY KEY CHECK(id=1),
+                 nonce BLOB NOT NULL,
+                 ciphertext BLOB NOT NULL,
+                 hint TEXT NOT NULL,
+                 updated_at_ms INTEGER NOT NULL
+             );",
+        )?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         fail_unreadable_jobs(&conn)?;
         backfill_model_metadata(&mut conn)?;
@@ -253,6 +264,75 @@ impl Store {
 
     pub fn scratch_root(&self) -> &Path {
         &self.scratch
+    }
+
+    pub fn hf_token_vault_status(&self) -> Result<crate::hf_token_vault::HfTokenStatus> {
+        let row: Option<(String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT hint, updated_at_ms FROM hf_token_vault WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match row {
+            Some((hint, updated_at_ms)) => Ok(crate::hf_token_vault::HfTokenStatus {
+                configured: true,
+                updated_at_ms: Some(u64::try_from(updated_at_ms)?),
+                hint: Some(hint),
+            }),
+            None => Ok(crate::hf_token_vault::HfTokenStatus::unconfigured()),
+        }
+    }
+
+    pub fn hf_token_vault_record(&self) -> Result<Option<crate::hf_token_vault::EncryptedToken>> {
+        let row: Option<(Vec<u8>, Vec<u8>, String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT nonce, ciphertext, hint, updated_at_ms FROM hf_token_vault WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        match row {
+            Some((nonce_vec, ciphertext, hint, updated_at_ms)) => {
+                let nonce: [u8; crate::hf_token_vault::NONCE_LEN] = nonce_vec
+                    .try_into()
+                    .map_err(|_| "invalid HF token vault nonce length")?;
+                Ok(Some(crate::hf_token_vault::EncryptedToken {
+                    nonce,
+                    ciphertext,
+                    hint,
+                    updated_at_ms: u64::try_from(updated_at_ms)?,
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn put_hf_token_vault(&self, token: &crate::hf_token_vault::EncryptedToken) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO hf_token_vault(id, nonce, ciphertext, hint, updated_at_ms)
+             VALUES (1, ?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET
+               nonce = excluded.nonce,
+               ciphertext = excluded.ciphertext,
+               hint = excluded.hint,
+               updated_at_ms = excluded.updated_at_ms",
+            params![
+                token.nonce.as_slice(),
+                token.ciphertext.as_slice(),
+                token.hint,
+                i64::try_from(token.updated_at_ms)?,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_hf_token_vault(&self) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM hf_token_vault WHERE id = 1", [])?;
+        Ok(())
     }
 
     pub fn is_scratch_path(&self, path: &Path) -> bool {
@@ -586,6 +666,7 @@ impl Store {
         self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM jobs WHERE state IN ('queued','running'))
                  OR EXISTS(SELECT 1 FROM conversions WHERE state IN ('queued','running'))
+                 OR EXISTS(SELECT 1 FROM flows WHERE status = 'running')
                  OR EXISTS(SELECT 1 FROM agent_sessions WHERE json_extract(body,'$.status')='running')
                  OR EXISTS(SELECT 1 FROM findings WHERE json_extract(body,'$.state')='running')",
             [],
@@ -1676,6 +1757,13 @@ impl Store {
             } else if job.kind == brewery_worker::weight_source::scratch::indexed::JOB {
                 crate::scratch::indexed::finish(self, job, result.as_ref().unwrap_or(&Value::Null))
                     .map(Some)
+            } else if job.kind == brewery_worker::contrastive_lora::JOB {
+                crate::scratch::contrastive_lora::finish(
+                    self,
+                    job,
+                    result.as_ref().unwrap_or(&Value::Null),
+                )
+                .map(Some)
             } else if job.kind == brewery_worker::locate_edit::JOB {
                 crate::scratch::locate::finish(
                     self,
