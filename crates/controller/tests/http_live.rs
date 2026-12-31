@@ -28,7 +28,10 @@ use std::{
     thread::sleep,
     time::{Duration, Instant},
 };
-use tokio::{net::UnixListener, sync::oneshot};
+use tokio::{
+    net::UnixListener,
+    sync::{Notify, oneshot},
+};
 
 const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const EXPORT_OPERATOR_TOKEN: &str =
@@ -65,6 +68,10 @@ struct MockDaemonState {
     chat_turn: usize,
     last_query: Option<String>,
     sessions_created: usize,
+    omit_undo_edit_id: bool,
+    fail_delete_500: bool,
+    hold_health: Option<Arc<Notify>>,
+    health_entered: Option<Arc<Notify>>,
 }
 
 impl MockDaemonState {
@@ -82,6 +89,10 @@ impl MockDaemonState {
             chat_turn: 0,
             last_query: None,
             sessions_created: 0,
+            omit_undo_edit_id: false,
+            fail_delete_500: false,
+            hold_health: None,
+            health_entered: None,
         }
     }
 
@@ -277,6 +288,9 @@ async fn spawn_mock_daemon(
                  AxumPath(id): AxumPath<String>| async move {
                     let mut guard = st.lock().unwrap();
                     check_daemon_auth(&headers, &guard.expected_token)?;
+                    if guard.fail_delete_500 {
+                        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                    }
                     guard.delete_calls += 1;
                     guard.weights = WeightsState::Clean;
                     guard.active_edits.clear();
@@ -308,7 +322,15 @@ async fn spawn_mock_daemon(
         .route(
             "/v1/sessions/{id}/health",
             get(|State(st): State<Arc<Mutex<MockDaemonState>>>, headers: HeaderMap| async move {
-                check_daemon_auth(&headers, &st.lock().unwrap().expected_token)?;
+                let (hold, entered) = {
+                    let mut guard = st.lock().unwrap();
+                    check_daemon_auth(&headers, &guard.expected_token)?;
+                    (guard.hold_health.take(), guard.health_entered.take())
+                };
+                if let (Some(entered), Some(hold)) = (entered, hold) {
+                    entered.notify_one();
+                    hold.notified().await;
+                }
                 Ok::<_, StatusCode>(Json(json!({
                     "status": 200,
                     "body": { "status": "ok", "supported": { "tools": true } }
@@ -357,6 +379,9 @@ async fn spawn_mock_daemon(
                  headers: HeaderMap,
                  Json(req): Json<ReadRequest>| async move {
                     check_daemon_auth(&headers, &st.lock().unwrap().expected_token)?;
+                    if req.tensor == "__force_401__" {
+                        return Err(StatusCode::UNAUTHORIZED);
+                    }
                     Ok::<_, StatusCode>(Json(json!({
                         "tensor": req.tensor,
                         "shape": [4, 4],
@@ -455,9 +480,10 @@ async fn spawn_mock_daemon(
                     if guard.active_edits.is_empty() {
                         guard.weights = WeightsState::Clean;
                     }
+                    let omit_id = guard.omit_undo_edit_id;
                     Ok::<_, StatusCode>(Json(json!({
                         "undone": popped.is_some(),
-                        "edit_id": popped.map(|(id, _)| id),
+                        "edit_id": if omit_id { Value::Null } else { json!(popped.map(|(id, _)| id)) },
                         "modified_tensors": guard.active_edits.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>()
                     })))
                 },
@@ -996,15 +1022,55 @@ async fn live_lifecycle_self_edit_export_auth_and_scoped_mcp() {
         409,
     );
 
-    // 4. Uncached self-edit run: start -> poll -> scorecard + mandatory restore + sealed held-out.
+    // 4. Uncached self-edit run: hold /health preflight to verify atomic reservation blocks
+    //    both overlapping self-edit and overlapping delete with 409, then poll to completion.
+    let health_entered = Arc::new(Notify::new());
+    let hold_health = Arc::new(Notify::new());
+    {
+        let mut guard = mock.lock().unwrap();
+        guard.health_entered = Some(Arc::clone(&health_entered));
+        guard.hold_health = Some(Arc::clone(&hold_health));
+    }
     let restores_before = mock.lock().unwrap().restore_calls;
-    let started = fix.request(
+    let addr = fix.addr;
+    let sid_bg = sid.clone();
+    let body_bg = self_edit_body.clone();
+    let starter = tokio::task::spawn_blocking(move || {
+        let mut conn = TcpStream::connect(addr).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        let payload = body_bg.to_string();
+        let req = format!(
+            "POST /api/live/sessions/{sid_bg}/self-edit HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+            payload.len()
+        );
+        conn.write_all(req.as_bytes()).unwrap();
+        let mut raw = String::new();
+        conn.read_to_string(&mut raw).unwrap();
+        raw
+    });
+    health_entered.notified().await;
+    // Overlapping start_self_edit and delete_session MUST both get 409 while preflight awaits.
+    fix.request(
         "POST",
         &format!("/api/live/sessions/{sid}/self-edit"),
-        Some(self_edit_body),
+        Some(self_edit_body.clone()),
         "",
-        202,
+        409,
     );
+    fix.request(
+        "DELETE",
+        &format!("/api/live/sessions/{sid}"),
+        None,
+        "",
+        409,
+    );
+    hold_health.notify_one();
+
+    let raw_started = starter.await.unwrap();
+    let (head, body_str) = raw_started.split_once("\r\n\r\n").unwrap();
+    assert!(head.contains(" 202 "), "{raw_started}");
+    let started: Value = serde_json::from_str(body_str).unwrap();
     let run_id = started["id"].as_str().unwrap().to_owned();
     assert_eq!(started["status"], "running");
 
@@ -1109,6 +1175,93 @@ async fn live_lifecycle_self_edit_export_auth_and_scoped_mcp() {
         json!({ "id": sid, "offset": 0, "limit": 10, "query": "blk.0" }),
     );
     assert_eq!(mcp_tensors["result"]["isError"], false, "{mcp_tensors}");
+
+    // 6b. HTTP validate route + empty undone_edit_id fallback + backend 401 -> 502 mapping.
+    fix.request(
+        "POST",
+        &format!("/api/live/sessions/{sid}/read"),
+        Some(json!({ "tensor": "__force_401__" })),
+        "",
+        502,
+    );
+    fix.request(
+        "POST",
+        &format!("/api/live/sessions/{sid}/edit"),
+        Some(json!({
+            "tensor": "blk.0.attn_q.weight",
+            "op": "add_scalar",
+            "params": { "value": 0.1 }
+        })),
+        "",
+        200,
+    );
+    let validated = fix.request(
+        "POST",
+        &format!("/api/live/sessions/{sid}/validate"),
+        Some(json!({
+            "battery": self_edit_body["battery"],
+            "validation": self_edit_body["validation"]
+        })),
+        "",
+        200,
+    );
+    assert_eq!(validated["verdict"], "passed");
+    assert_eq!(validated["restored_clean"], true);
+    assert_eq!(validated["release_qualified"], false);
+
+    // Apply another edit, undo with daemon returning null edit_id, verify validate sees no active edits.
+    fix.request(
+        "POST",
+        &format!("/api/live/sessions/{sid}/restore"),
+        Some(json!({})),
+        "",
+        200,
+    );
+    fix.request(
+        "POST",
+        &format!("/api/live/sessions/{sid}/edit"),
+        Some(json!({
+            "tensor": "blk.0.attn_q.weight",
+            "op": "add_scalar",
+            "params": { "value": 0.1 }
+        })),
+        "",
+        200,
+    );
+    mock.lock().unwrap().omit_undo_edit_id = true;
+    let null_undo = fix.request(
+        "POST",
+        &format!("/api/live/sessions/{sid}/undo"),
+        Some(json!({})),
+        "",
+        200,
+    );
+    mock.lock().unwrap().omit_undo_edit_id = false;
+    assert_eq!(null_undo["undone"], true);
+    assert!(null_undo["edit_id"].is_null());
+    fix.request(
+        "POST",
+        &format!("/api/live/sessions/{sid}/validate"),
+        Some(json!({
+            "battery": self_edit_body["battery"],
+            "validation": self_edit_body["validation"]
+        })),
+        "",
+        400,
+    );
+
+    // Transient delete failure returns 502 and leaves session active without stopping heartbeat.
+    mock.lock().unwrap().fail_delete_500 = true;
+    fix.request(
+        "DELETE",
+        &format!("/api/live/sessions/{sid}"),
+        None,
+        "",
+        502,
+    );
+    mock.lock().unwrap().fail_delete_500 = false;
+    let still_active = fix.request("GET", &format!("/api/live/sessions/{sid}"), None, "", 200);
+    assert_eq!(still_active["session"]["status"], "ready");
 
     // 7. Delete sessions.
     let deleted = fix.request(

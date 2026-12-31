@@ -182,17 +182,6 @@ struct LiveSessionDetail {
     runs: Vec<LiveSelfEditSummary>,
 }
 
-struct RunCleanupGuard {
-    app: Arc<App>,
-    run_id: String,
-}
-
-impl Drop for RunCleanupGuard {
-    fn drop(&mut self) {
-        self.app.live.finish_run(&self.run_id);
-    }
-}
-
 fn daemon_api_error(err: DaemonError) -> ApiError {
     match err {
         DaemonError::Api {
@@ -200,8 +189,14 @@ fn daemon_api_error(err: DaemonError) -> ApiError {
             code,
             message,
         } => {
-            let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
-            ApiError(status, format!("{code}: {message}"))
+            let mapped = match status {
+                400 => StatusCode::BAD_REQUEST,
+                404 => StatusCode::NOT_FOUND,
+                409 => StatusCode::CONFLICT,
+                503 => StatusCode::SERVICE_UNAVAILABLE,
+                _ => StatusCode::BAD_GATEWAY,
+            };
+            ApiError(mapped, format!("{code}: {message}"))
         }
         DaemonError::VersionMismatch { .. }
         | DaemonError::ProtocolMismatch { .. }
@@ -210,7 +205,8 @@ fn daemon_api_error(err: DaemonError) -> ApiError {
     }
 }
 
-fn daemon_error_response(err: DaemonError) -> Response {
+async fn daemon_error_response(app: &App, host_id: &str, err: DaemonError) -> Response {
+    app.live.evict_if_stale(host_id, &err).await;
     daemon_api_error(err).into_response()
 }
 
@@ -418,7 +414,12 @@ fn derive_candidate_targets(edits: &[LiveEditRecord]) -> Vec<CandidateTarget> {
                 }
             }
             "undo" => {
-                if let Some(target_id) = edit.params.get("undone_edit_id").and_then(Value::as_str) {
+                let target = edit
+                    .params
+                    .get("undone_edit_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty());
+                if let Some(target_id) = target {
                     if let Some(pos) = active.iter().rposition(|(id, _, _)| *id == target_id) {
                         active.remove(pos);
                     }
@@ -431,6 +432,7 @@ fn derive_candidate_targets(edits: &[LiveEditRecord]) -> Vec<CandidateTarget> {
                     .params
                     .get("rolled_back_edit_id")
                     .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
                     && let Some(pos) = active.iter().rposition(|(id, _, _)| *id == target_id)
                 {
                     active.remove(pos);
@@ -466,13 +468,13 @@ async fn list_containers(State(app): State<Arc<App>>, Query(query): Query<HostQu
         };
     let client = match app.live.client(&host_id, ssh_registered).await {
         Ok(c) => c,
-        Err(err) => return daemon_error_response(err),
+        Err(err) => return daemon_error_response(&app, &host_id, err).await,
     };
     match client.list_containers().await {
         Ok(containers) => {
             Json(json!({ "host_id": host_id, "containers": containers })).into_response()
         }
-        Err(err) => daemon_error_response(err),
+        Err(err) => daemon_error_response(&app, &host_id, err).await,
     }
 }
 
@@ -530,11 +532,11 @@ async fn create_session(
 
     let client = match app.live.client(&host_id, ssh_registered).await {
         Ok(c) => c,
-        Err(err) => return daemon_error_response(err),
+        Err(err) => return daemon_error_response(&app, &host_id, err).await,
     };
     let status = match client.create_session(&create_req).await {
         Ok(s) => s,
-        Err(err) => return daemon_error_response(err),
+        Err(err) => return daemon_error_response(&app, &host_id, err).await,
     };
     let id = Uuid::new_v4().hyphenated().to_string();
     let record = record_from_daemon_status(id.clone(), host_id, &status);
@@ -584,18 +586,14 @@ async fn get_session(State(app): State<Arc<App>>, Path(id): Path<String>) -> Res
 }
 
 async fn delete_session(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
+    let _op_guard = match app.live.try_reserve_delete(&id) {
+        Ok(guard) => guard,
+        Err(msg) => return ApiError(StatusCode::CONFLICT, msg.into()).into_response(),
+    };
     let mut session = match load_session(&app, &id) {
         Ok(s) => s,
         Err(err) => return err.into_response(),
     };
-    if app.live.session_has_active_run(&id) {
-        return ApiError(
-            StatusCode::CONFLICT,
-            "cannot delete live session while a self-edit run is active".into(),
-        )
-        .into_response();
-    }
-    app.live.stop_heartbeat(&id);
     if session.status.is_active()
         && let Some(ref daemon_sid) = session.daemon_session_id
     {
@@ -610,7 +608,10 @@ async fn delete_session(State(app): State<Arc<App>>, Path(id): Path<String>) -> 
                 session.lease_expires_at_ms = status.lease_expires_at_ms;
                 session.last_error = status.last_error;
             }
-            Err(err) => return daemon_error_response(err),
+            Err(DaemonError::Api { status: 404, .. }) => {
+                session.status = LiveSessionStatus::Closed;
+            }
+            Err(err) => return daemon_error_response(&app, &session.host_id, err).await,
         }
     } else if session.status.is_active() {
         session.status = LiveSessionStatus::Closed;
@@ -618,6 +619,7 @@ async fn delete_session(State(app): State<Arc<App>>, Path(id): Path<String>) -> 
     if session.status.is_active() {
         session.status = LiveSessionStatus::Closed;
     }
+    app.live.stop_heartbeat(&id);
     session.updated_at_ms = now_ms();
     if let Err(err) = app.with_store(|store| store.update_live_session(&session)) {
         return ApiError::storage(err).into_response();
@@ -640,7 +642,7 @@ async fn list_tensors(
     };
     match client.list_tensors(&daemon_sid, &query).await {
         Ok(val) => Json(val).into_response(),
-        Err(err) => daemon_error_response(err),
+        Err(err) => daemon_error_response(&app, &session.host_id, err).await,
     }
 }
 
@@ -666,7 +668,7 @@ async fn read_tensor(
     };
     match client.read_tensor(&daemon_sid, &body).await {
         Ok(val) => Json(val).into_response(),
-        Err(err) => daemon_error_response(err),
+        Err(err) => daemon_error_response(&app, &session.host_id, err).await,
     }
 }
 
@@ -745,7 +747,7 @@ async fn edit_tensor(
         .await
     {
         Ok(r) => r,
-        Err(err) => return daemon_error_response(err),
+        Err(err) => return daemon_error_response(&app, &session.host_id, err).await,
     };
 
     if let Some(obj) = stored_params.as_object_mut() {
@@ -805,22 +807,25 @@ async fn undo_edit(
     };
     let reply = match client.undo(&daemon_sid, &body).await {
         Ok(v) => v,
-        Err(err) => return daemon_error_response(err),
+        Err(err) => return daemon_error_response(&app, &session.host_id, err).await,
     };
     if reply.get("undone") == Some(&Value::Bool(true)) {
         let undone_id = reply
             .get("edit_id")
             .and_then(Value::as_str)
-            .or(body.edit_id.as_deref())
-            .unwrap_or("")
-            .to_owned();
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| body.edit_id.as_deref().filter(|s| !s.trim().is_empty()));
+        let undone_param = match undone_id {
+            Some(id) => Value::String(id.to_owned()),
+            None => Value::Null,
+        };
         let record = LiveEditRecord {
             seq: None,
             session_id: session.id.clone(),
             edit_id: format!("undo-{}", &Uuid::new_v4().simple().to_string()[..12]),
             tensor: String::new(),
             op: "undo".into(),
-            params: json!({ "undone_edit_id": undone_id }),
+            params: json!({ "undone_edit_id": undone_param }),
             bytes_modified: 0,
             requested_norm: 0.0,
             stored_norm: 0.0,
@@ -830,7 +835,9 @@ async fn undo_edit(
             undone: true,
             created_at_ms: now_ms(),
         };
-        let _ = app.with_store(|store| store.add_live_edit(&record));
+        if let Err(err) = app.with_store(|store| store.add_live_edit(&record)) {
+            return ApiError::storage(err).into_response();
+        }
         refresh_session_modified(&app, session, &client, &daemon_sid).await;
     }
     Json(reply).into_response()
@@ -855,7 +862,7 @@ async fn restore_weights(
     };
     let resp = match client.restore(&daemon_sid, &body).await {
         Ok(r) => r,
-        Err(err) => return daemon_error_response(err),
+        Err(err) => return daemon_error_response(&app, &session.host_id, err).await,
     };
     let record = LiveEditRecord {
         seq: None,
@@ -873,7 +880,9 @@ async fn restore_weights(
         undone: true,
         created_at_ms: now_ms(),
     };
-    let _ = app.with_store(|store| store.add_live_edit(&record));
+    if let Err(err) = app.with_store(|store| store.add_live_edit(&record)) {
+        return ApiError::storage(err).into_response();
+    }
     refresh_session_modified(&app, session, &client, &daemon_sid).await;
     Json(resp).into_response()
 }
@@ -889,7 +898,7 @@ async fn check_restore(State(app): State<Arc<App>>, Path(id): Path<String>) -> R
     };
     match client.check_restore(&daemon_sid).await {
         Ok(resp) => Json(resp).into_response(),
-        Err(err) => daemon_error_response(err),
+        Err(err) => daemon_error_response(&app, &session.host_id, err).await,
     }
 }
 
@@ -928,7 +937,7 @@ async fn ask_model(
     };
     match client.ask(&daemon_sid, &req).await {
         Ok(resp) => Json(resp).into_response(),
-        Err(err) => daemon_error_response(err),
+        Err(err) => daemon_error_response(&app, &session.host_id, err).await,
     }
 }
 
@@ -982,11 +991,13 @@ async fn validate_candidate(
         &body.prior_mcnemar_p_values,
     )
     .await;
+    let host_id = session.host_id.clone();
     refresh_session_modified(&app, session, &client, &daemon_sid).await;
     match res {
         Ok(card) => Json(card).into_response(),
         Err(err) => {
             let msg = err.to_string();
+            app.live.evict_if_error_message(&host_id, &msg).await;
             if msg.starts_with("invalid_candidate:") {
                 ApiError::bad(msg).into_response()
             } else if msg.starts_with("tensor_not_found:") {
@@ -1080,7 +1091,7 @@ async fn export_checkpoint(
             resp.qualification_notice = NOT_RELEASE_QUALIFIED.to_owned();
             Json(resp).into_response()
         }
-        Err(err) => daemon_error_response(err),
+        Err(err) => daemon_error_response(&app, &session.host_id, err).await,
     }
 }
 
@@ -1096,17 +1107,14 @@ async fn start_self_edit(
     if let Err(err) = req.validate() {
         return ApiError::bad(err.to_string()).into_response();
     }
+    let mut op_guard = match app.live.try_reserve_self_edit(&id) {
+        Ok(guard) => guard,
+        Err(msg) => return ApiError(StatusCode::CONFLICT, msg.into()).into_response(),
+    };
     let (session, daemon_sid) = match load_active_session(&app, &id) {
         Ok(pair) => pair,
         Err(err) => return err.into_response(),
     };
-    if app.live.session_has_active_run(&session.id) {
-        return ApiError(
-            StatusCode::CONFLICT,
-            "a self-edit run is already active on this live session".into(),
-        )
-        .into_response();
-    }
     let client = match daemon_client(&app, &session.host_id).await {
         Ok(c) => c,
         Err(err) => return err.into_response(),
@@ -1115,6 +1123,9 @@ async fn start_self_edit(
         Ok(model_id) => model_id,
         Err(err) => {
             let msg = err.to_string();
+            app.live
+                .evict_if_error_message(&session.host_id, &msg)
+                .await;
             let status = if msg.starts_with("prefix_cache_enabled:")
                 || msg.starts_with("tools_unsupported:")
                 || msg.starts_with("health_unhealthy:")
@@ -1135,16 +1146,13 @@ async fn start_self_edit(
     }
     let (cancel_tx, cancel_rx) = watch::channel(false);
     app.live
-        .register_run(run_id.clone(), session.id.clone(), cancel_tx);
+        .promote_self_edit(&mut op_guard, run_id.clone(), cancel_tx);
 
     let app_task = app.clone();
     let run_task = run.clone();
     let run_id_task = run_id.clone();
     tokio::spawn(async move {
-        let _cleanup = RunCleanupGuard {
-            app: app_task.clone(),
-            run_id: run_id_task.clone(),
-        };
+        let _op_guard = op_guard;
         let resolver = StoreDirectionResolver::new(&app_task.store);
         let outcome = self_edit::run_self_edit_persisted(
             &client,
@@ -1159,6 +1167,10 @@ async fn start_self_edit(
         .await;
         if let Err(err) = outcome {
             let msg = err.to_string();
+            app_task
+                .live
+                .evict_if_error_message(&session.host_id, &msg)
+                .await;
             app_task.with_store(|store| {
                 if let Ok(Some(mut current)) = store.live_self_edit_run(&run_id_task)
                     && !current.status.is_terminal()
@@ -1195,4 +1207,102 @@ async fn cancel_self_edit_run(State(app): State<Arc<App>>, Path(run_id): Path<St
         run.message = Some("Cancellation requested.".into());
     }
     Json(run).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn daemon_api_error_maps_auth_and_unexpected_statuses_to_bad_gateway() {
+        for status in [401u16, 403, 418, 500, 302] {
+            let err = daemon_api_error(DaemonError::Api {
+                status,
+                code: "backend_err".into(),
+                message: "nope".into(),
+            });
+            assert_eq!(err.0, StatusCode::BAD_GATEWAY, "status {status}");
+        }
+        assert_eq!(
+            daemon_api_error(DaemonError::Api {
+                status: 400,
+                code: "bad".into(),
+                message: "m".into(),
+            })
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            daemon_api_error(DaemonError::Api {
+                status: 404,
+                code: "missing".into(),
+                message: "m".into(),
+            })
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            daemon_api_error(DaemonError::Api {
+                status: 409,
+                code: "conflict".into(),
+                message: "m".into(),
+            })
+            .0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            daemon_api_error(DaemonError::Api {
+                status: 503,
+                code: "busy".into(),
+                message: "m".into(),
+            })
+            .0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[test]
+    fn derive_candidate_targets_pops_on_null_or_empty_undone_edit_id() {
+        let mk = |edit_id: &str, op: &str, tensor: &str, norm: f64, params: Value, undone: bool| {
+            LiveEditRecord {
+                seq: None,
+                session_id: "s".into(),
+                edit_id: edit_id.into(),
+                tensor: tensor.into(),
+                op: op.into(),
+                params,
+                bytes_modified: 16,
+                requested_norm: norm,
+                stored_norm: norm,
+                max_quant_error: 0.0,
+                spill_check_ok: true,
+                patches: Vec::new(),
+                undone,
+                created_at_ms: 0,
+            }
+        };
+        let edits = vec![
+            mk("e1", "add_scalar", "t1", 0.3, json!({}), false),
+            mk("e2", "add_scalar", "t2", 0.4, json!({}), false),
+            mk("u1", "undo", "", 0.0, json!({ "undone_edit_id": "" }), true),
+            mk(
+                "u2",
+                "undo",
+                "",
+                0.0,
+                json!({ "undone_edit_id": null }),
+                true,
+            ),
+        ];
+        assert!(derive_candidate_targets(&edits).is_empty());
+
+        let one_left = vec![
+            mk("e1", "add_scalar", "t1", 0.3, json!({}), false),
+            mk("e2", "add_scalar", "t2", 0.4, json!({}), false),
+            mk("u1", "undo", "", 0.0, json!({ "undone_edit_id": "" }), true),
+        ];
+        let targets = derive_candidate_targets(&one_left);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].tensor, "t1");
+    }
 }

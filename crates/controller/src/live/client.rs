@@ -318,7 +318,6 @@ impl TunnelGuard {
         }
     }
 
-    #[allow(dead_code)]
     async fn close(&self) {
         let child = self.child.lock().unwrap().take();
         if let Some(mut child) = child {
@@ -467,7 +466,6 @@ impl DaemonClient {
         Ok(client)
     }
 
-    #[allow(dead_code)]
     pub async fn close(&self) {
         if let Some(tunnel) = &self.inner.tunnel {
             tunnel.close().await;

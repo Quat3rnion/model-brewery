@@ -14,7 +14,7 @@ use std::{
     io::Read,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
@@ -204,9 +204,33 @@ struct SocketOverride {
     token_path: Option<PathBuf>,
 }
 
-struct ActiveRun {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SessionOp {
+    SelfEditStarting,
+    SelfEditRunning(String),
+    Deleting,
+}
+
+#[derive(Default)]
+struct LiveRuntimeState {
+    session_ops: HashMap<String, SessionOp>,
+    active_runs: HashMap<String, watch::Sender<bool>>,
+}
+
+pub(crate) struct SessionOpGuard {
+    service: Arc<Service>,
     session_id: String,
-    cancel_tx: watch::Sender<bool>,
+    run_id: Option<String>,
+}
+
+impl Drop for SessionOpGuard {
+    fn drop(&mut self) {
+        let mut state = self.service.state.lock().expect("live state lock");
+        state.session_ops.remove(&self.session_id);
+        if let Some(ref run_id) = self.run_id {
+            state.active_runs.remove(run_id);
+        }
+    }
 }
 
 pub(crate) struct Service {
@@ -217,7 +241,7 @@ pub(crate) struct Service {
     default_token_path: Option<PathBuf>,
     clients: AsyncMutex<HashMap<String, DaemonClient>>,
     heartbeats: Mutex<HashMap<String, HeartbeatHandle>>,
-    active_runs: Mutex<HashMap<String, ActiveRun>>,
+    state: Mutex<LiveRuntimeState>,
 }
 
 impl Service {
@@ -269,47 +293,87 @@ impl Service {
             default_token_path,
             clients: AsyncMutex::new(HashMap::new()),
             heartbeats: Mutex::new(HashMap::new()),
-            active_runs: Mutex::new(HashMap::new()),
+            state: Mutex::new(LiveRuntimeState::default()),
         })
     }
 
     pub(crate) fn has_active(&self) -> bool {
-        !self.active_runs.lock().expect("live runs lock").is_empty()
+        let state = self.state.lock().expect("live state lock");
+        !state.active_runs.is_empty() || !state.session_ops.is_empty()
     }
 
-    pub(crate) fn session_has_active_run(&self, session_id: &str) -> bool {
-        self.active_runs
-            .lock()
-            .expect("live runs lock")
-            .values()
-            .any(|run| run.session_id == session_id)
+    pub(crate) fn try_reserve_self_edit(
+        self: &Arc<Self>,
+        session_id: &str,
+    ) -> Result<SessionOpGuard, &'static str> {
+        let mut state = self.state.lock().expect("live state lock");
+        match state.session_ops.get(session_id) {
+            Some(SessionOp::SelfEditStarting | SessionOp::SelfEditRunning(_)) => {
+                return Err("a self-edit run is already active on this live session");
+            }
+            Some(SessionOp::Deleting) => {
+                return Err("cannot start self-edit while live session is being deleted");
+            }
+            None => {}
+        }
+        state
+            .session_ops
+            .insert(session_id.to_owned(), SessionOp::SelfEditStarting);
+        Ok(SessionOpGuard {
+            service: Arc::clone(self),
+            session_id: session_id.to_owned(),
+            run_id: None,
+        })
     }
 
-    pub(crate) fn register_run(
+    pub(crate) fn try_reserve_delete(
+        self: &Arc<Self>,
+        session_id: &str,
+    ) -> Result<SessionOpGuard, &'static str> {
+        let mut state = self.state.lock().expect("live state lock");
+        match state.session_ops.get(session_id) {
+            Some(SessionOp::SelfEditStarting | SessionOp::SelfEditRunning(_)) => {
+                return Err("cannot delete live session while a self-edit run is active");
+            }
+            Some(SessionOp::Deleting) => {
+                return Err("live session deletion is already in progress");
+            }
+            None => {}
+        }
+        state
+            .session_ops
+            .insert(session_id.to_owned(), SessionOp::Deleting);
+        Ok(SessionOpGuard {
+            service: Arc::clone(self),
+            session_id: session_id.to_owned(),
+            run_id: None,
+        })
+    }
+
+    pub(crate) fn promote_self_edit(
         &self,
+        guard: &mut SessionOpGuard,
         run_id: String,
-        session_id: String,
         cancel_tx: watch::Sender<bool>,
     ) {
-        self.active_runs.lock().expect("live runs lock").insert(
-            run_id,
-            ActiveRun {
-                session_id,
-                cancel_tx,
-            },
+        let mut state = self.state.lock().expect("live state lock");
+        state.session_ops.insert(
+            guard.session_id.clone(),
+            SessionOp::SelfEditRunning(run_id.clone()),
         );
-    }
-
-    pub(crate) fn finish_run(&self, run_id: &str) {
-        self.active_runs
-            .lock()
-            .expect("live runs lock")
-            .remove(run_id);
+        state.active_runs.insert(run_id.clone(), cancel_tx);
+        guard.run_id = Some(run_id);
     }
 
     pub(crate) fn cancel_run(&self, run_id: &str) -> bool {
-        if let Some(run) = self.active_runs.lock().expect("live runs lock").get(run_id) {
-            let _ = run.cancel_tx.send(true);
+        if let Some(cancel_tx) = self
+            .state
+            .lock()
+            .expect("live state lock")
+            .active_runs
+            .get(run_id)
+        {
+            let _ = cancel_tx.send(true);
             true
         } else {
             false
@@ -464,14 +528,162 @@ impl Service {
         host_id: &str,
         ssh_registered: bool,
     ) -> Result<DaemonClient, DaemonError> {
-        let mut clients = self.clients.lock().await;
-        if let Some(existing) = clients.get(host_id) {
-            return Ok(existing.clone());
+        {
+            let clients = self.clients.lock().await;
+            if let Some(existing) = clients.get(host_id) {
+                return Ok(existing.clone());
+            }
         }
         let endpoint = self.resolve_endpoint(host_id, ssh_registered)?;
         let client = DaemonClient::connect(endpoint).await?;
+        let mut clients = self.clients.lock().await;
+        if let Some(existing) = clients.get(host_id) {
+            let winner = existing.clone();
+            drop(clients);
+            client.close().await;
+            return Ok(winner);
+        }
         clients.insert(host_id.to_owned(), client.clone());
         Ok(client)
+    }
+
+    pub(crate) async fn evict_client(&self, host_id: &str) {
+        let removed = self.clients.lock().await.remove(host_id);
+        if let Some(client) = removed {
+            client.close().await;
+        }
+    }
+
+    pub(crate) async fn evict_if_stale(&self, host_id: &str, err: &DaemonError) {
+        let stale = matches!(
+            err,
+            DaemonError::Transport(_)
+                | DaemonError::Protocol(_)
+                | DaemonError::VersionMismatch { .. }
+                | DaemonError::ProtocolMismatch { .. }
+                | DaemonError::Api {
+                    status: 401 | 403,
+                    ..
+                }
+        );
+        if stale {
+            self.evict_client(host_id).await;
+        }
+    }
+
+    pub(crate) async fn evict_if_error_message(&self, host_id: &str, message: &str) {
+        if message.contains("live daemon transport error:")
+            || message.contains("live daemon protocol error:")
+            || message.contains("live daemon version mismatch:")
+            || message.contains("live daemon protocol mismatch:")
+        {
+            self.evict_client(host_id).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brewery_live_daemon::protocol::{DaemonCapabilities, HandshakeResponse, PROTOCOL_VERSION};
+    use std::{fs, os::unix::fs::PermissionsExt};
+    use tokio::net::UnixListener;
+
+    #[test]
+    fn session_op_reservations_prevent_overlap_and_release_on_drop() {
+        let dir = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let svc = Arc::new(Service::from_env(dir.path(), None).unwrap());
+        assert!(!svc.has_active());
+
+        let mut edit_guard = svc.try_reserve_self_edit("s-1").unwrap();
+        assert!(svc.has_active());
+        assert!(svc.try_reserve_self_edit("s-1").is_err());
+        assert!(svc.try_reserve_delete("s-1").is_err());
+
+        let (tx, rx) = watch::channel(false);
+        svc.promote_self_edit(&mut edit_guard, "run-1".into(), tx);
+        assert!(svc.cancel_run("run-1"));
+        assert!(*rx.borrow());
+
+        drop(edit_guard);
+        assert!(!svc.has_active());
+        assert!(!svc.cancel_run("run-1"));
+
+        let del_guard = svc.try_reserve_delete("s-1").unwrap();
+        assert!(svc.has_active());
+        assert!(svc.try_reserve_self_edit("s-1").is_err());
+        assert!(svc.try_reserve_delete("s-1").is_err());
+        drop(del_guard);
+        assert!(!svc.has_active());
+    }
+
+    #[tokio::test]
+    async fn client_eviction_closes_and_reconnects() {
+        let dir = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let sock = dir.path().join("evict.sock");
+        let token_path = dir.path().join("evict.token");
+        fs::write(&token_path, "secret-token").unwrap();
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let listener = UnixListener::bind(&sock).unwrap();
+        let app = axum::Router::new().route(
+            "/v1/handshake",
+            axum::routing::get(|| async {
+                axum::Json(HandshakeResponse {
+                    protocol_version: PROTOCOL_VERSION,
+                    workspace_version: client::CONTROLLER_VERSION.to_owned(),
+                    capabilities: DaemonCapabilities {
+                        attach_mode: true,
+                        isolated_mode: false,
+                        hgn_v2: true,
+                        loom: true,
+                        registered_eval: false,
+                        export: false,
+                        probe_embedded: false,
+                        gpu_lock_enabled: false,
+                    },
+                })
+            }),
+        );
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+
+        let mut host_transports = BTreeMap::new();
+        host_transports.insert("local".into(), HostTransport::Local);
+        let svc = Service {
+            tunnel_dir: dir.path().join("tunnels"),
+            host_transports,
+            overrides: BTreeMap::new(),
+            default_socket: Some(sock),
+            default_token_path: Some(token_path),
+            clients: AsyncMutex::new(HashMap::new()),
+            heartbeats: Mutex::new(HashMap::new()),
+            state: Mutex::new(LiveRuntimeState::default()),
+        };
+
+        let first = svc.client("local", false).await.unwrap();
+        let cached = svc.client("local", false).await.unwrap();
+        assert_eq!(format!("{first:?}"), format!("{cached:?}"));
+
+        svc.evict_if_stale("local", &DaemonError::Transport("broken pipe".into()))
+            .await;
+        assert!(!svc.clients.lock().await.contains_key("local"));
+        let reconnected = svc.client("local", false).await.unwrap();
+        assert!(reconnected.handshake().await.is_ok());
+
+        let _ = tx.send(());
     }
 }
 
