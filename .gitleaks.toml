@@ -56,3 +56,11 @@ condition = "AND"
 paths = ['''^crates/controller/tests/support/flows\.rs$''']
 regexTarget = "line"
 regexes = ['''^\s*"Idempotency-Key: valid-biproj-dag-1\\r\\n",?\s*$''']
+
+[[allowlists]]
+description = "Synthetic sentinel prompt strings in registered-eval non-leakage test"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^crates/live-daemon/tests/daemon\.rs$''']
+regexTarget = "line"
+regexes = ['''^\s*let secret_(?:tune|gate)_(?:pos|neg) = "SECRET_[A-Z0-9_]{24,25}";\s*$''']
