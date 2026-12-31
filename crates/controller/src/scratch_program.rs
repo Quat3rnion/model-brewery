@@ -211,6 +211,7 @@ fn build(app: &App, request: Compile, key: Option<&Submission<'_>>) -> Mutation 
         ),
         locate_edit: None,
         heretic: None,
+        contrastive_lora: None,
         created_at_ms: now(),
         compiled_program: Some(recipe),
         rotation: None,

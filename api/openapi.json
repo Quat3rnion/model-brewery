@@ -797,6 +797,26 @@
         }
       }
     },
+    "/api/scratch/{id}/contrastive-lora": {
+      "post": {
+        "operationId": "runContrastiveLora",
+        "summary": "Queue a bounded KL-anchored Contrastive LoRA / DPO scratch edit",
+        "description": "Queues a bounded contrastive_lora job bound to a scratch parent using only the tune/fit split of a registered evaluation set. Never reads screen or final_gate. Merges LoRA deltas into a private BF16 SafeTensors scratch child (not release-qualified).",
+        "parameters": [{"$ref": "#/components/parameters/ResourceId"}, {"$ref": "#/components/parameters/ScratchKey"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ContrastiveLoraRequest"}}}},
+        "responses": {
+          "200": {"description": "Idempotent replay: the queued job ID.", "content": {"application/json": {"schema": {"type": "object", "required": ["id"], "additionalProperties": false, "properties": {"id": {"$ref": "#/components/schemas/Id"}}}}}},
+          "201": {"description": "The queued contrastive_lora job.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Job"}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "409": {"description": "Digest mismatch or scratch state conflict.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "422": {"$ref": "#/components/responses/InvalidJsonData"},
+          "500": {"$ref": "#/components/responses/StorageError"}
+        }
+      }
+    },
     "/api/scratch/{id}/ablate_direction": {
       "post": {
         "operationId": "ablateScratchDirection",
@@ -3294,7 +3314,7 @@
           "schema": {"const": "brewery.scratch-provenance.v1"}, "parent_id": {"$ref": "#/components/schemas/Id"},
           "parent_sha256": {"$ref": "#/components/schemas/ScratchHash"}, "revision_id": {"$ref": "#/components/schemas/Id"},
           "revision_sha256": {"$ref": "#/components/schemas/ScratchHash"}, "worker": {"type": "string"},
-          "method": {"enum": ["copy", "direct", "compile_program", "linear", "task_arithmetic", "ties", "dare_linear", "dare_ties", "rome", "memit", "alphaedit", "prune", "ablate_direction", "rotate_neurons", "heretic", "heretic_reproduce", "revert"]},
+          "method": {"enum": ["copy", "direct", "compile_program", "linear", "task_arithmetic", "ties", "dare_linear", "dare_ties", "rome", "memit", "alphaedit", "prune", "ablate_direction", "rotate_neurons", "heretic", "heretic_reproduce", "contrastive_lora", "revert"]},
           "indexed_hf": {"type": "object", "description": "The pinned Library root, editor generation, and sorted parent and child file manifests."},
           "locate_edit": {"type": "object", "description": "Edit request, covariance digest, runtime library digests and optimization losses. CUDA receipts include backend and device in the nested provenance object."},
           "heretic": {"type": "object", "description": "Brewery Heretic journal: base and export digests, input and effective config, seed, selected trial index, optional scalar trial scores, offline prompt and asset digests, and runtime and lock digests.",
@@ -4034,7 +4054,7 @@
         "type": "object",
         "required": ["id", "kind", "host", "pool_slot", "state", "progress", "input_ids", "options", "cancel_requested", "has_result", "created_at", "updated_at"],
         "properties": {
-          "id": {"$ref": "#/components/schemas/Id"}, "kind": {"anyOf":[{"$ref":"#/components/schemas/JobKind"},{"enum":["scratch_gguf", "scratch_checks", "scratch_locate_edit", "scratch_hgn_ablation", "scratch_hgn_checks", "scratch_indexed_hf", "weight_spectra", "scratch_answer_check", "scratch_neuron_score", "search_ablation", "screen_ablation", "screen_hgn_ablation", "qwen4_ablation_screen", "heretic", "heretic_reproduce", "imported_direction", "runtime", "weight_prepare"]}]},
+          "id": {"$ref": "#/components/schemas/Id"}, "kind": {"anyOf":[{"$ref":"#/components/schemas/JobKind"},{"enum":["scratch_gguf", "scratch_checks", "scratch_locate_edit", "scratch_hgn_ablation", "scratch_hgn_checks", "scratch_indexed_hf", "weight_spectra", "scratch_answer_check", "scratch_neuron_score", "search_ablation", "screen_ablation", "screen_hgn_ablation", "qwen4_ablation_screen", "heretic", "heretic_reproduce", "contrastive_lora", "imported_direction", "runtime", "weight_prepare"]}]},
           "host": {"anyOf": [{"$ref": "#/components/schemas/HostId"}, {"const": "auto"}], "description": "Concrete worker ID, or auto before assignment of a pool conversion."},
           "requested_host": {"const": "auto", "description": "Present if auto conversion routing was requested."},
           "pool_slot": {"type": "boolean"}, "state": {"$ref": "#/components/schemas/JobState"}, "progress": {"type": "string"},
@@ -6454,7 +6474,24 @@
       "WeightPrepareResult": {"type": "object", "additionalProperties": false, "description": "The bytes that this worker read at that time. It does not claim Hub origin or release qualification.", "required": ["kind", "basis", "bundle_sha256", "index_sha256", "index_bytes", "bytes", "members", "completed_at_ms"], "properties": {"kind": {"const": "weight_prepare"}, "basis": {"const": "operator_local"}, "bundle_sha256": {"$ref": "#/components/schemas/Sha256"}, "index_sha256": {"$ref": "#/components/schemas/Sha256"}, "index_bytes": {"type": "integer", "minimum": 0}, "bytes": {"type": "integer", "minimum": 0}, "members": {"type": "integer", "minimum": 0}, "completed_at_ms": {"$ref": "#/components/schemas/UnixMillis"}}},
       "JobErrorCode": {"type": "string", "enum": ["weight_prepare_required", "weight_source_changed", "weight_proof_invalid", "setting_unavailable"]},
       "FlowStatus": {"type": "string", "enum": ["running", "awaiting_approval", "succeeded", "failed", "cancelled"]},
-      "FlowStepKind": {"type": "string", "enum": ["convert", "create_scratch", "rotation_search", "biprojected_abliterate", "heretic", "approval_gate", "publish_hf"]},
+      "ContrastiveLoraRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["sha256", "set"],
+        "properties": {
+          "sha256": {"$ref": "#/components/schemas/ScratchHash"},
+          "set": {"type": "string", "minLength": 1, "maxLength": 64},
+          "rank": {"type": "integer", "minimum": 4, "maximum": 64, "default": 16},
+          "alpha": {"type": "number", "minimum": 1, "maximum": 128, "default": 32},
+          "steps": {"type": "integer", "minimum": 10, "maximum": 500, "default": 80},
+          "learning_rate": {"type": "number", "exclusiveMinimum": 0, "maximum": 0.01, "default": 0.0001},
+          "kl_beta": {"type": "number", "minimum": 0.01, "maximum": 10, "default": 0.1},
+          "max_rows_per_side": {"type": "integer", "minimum": 8, "maximum": 256, "default": 64},
+          "target_modules": {"type": "array", "minItems": 1, "maxItems": 32, "items": {"type": "string", "minLength": 1, "maxLength": 64}},
+          "merge": {"type": "boolean", "default": true}
+        }
+      },
+      "FlowStepKind": {"type": "string", "enum": ["convert", "create_scratch", "rotation_search", "biprojected_abliterate", "heretic", "contrastive_lora", "approval_gate", "publish_hf"]},
       "FlowStepStatus": {"type": "string", "enum": ["pending", "waiting_approval", "running", "succeeded", "failed", "cancelled", "skipped"]},
       "FlowStepOutputKind": {"type": "string", "enum": ["artifact_model_id", "scratch_id", "final_revision_id", "private_gguf"]},
       "FlowStepId": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_-]{1,64}$"},

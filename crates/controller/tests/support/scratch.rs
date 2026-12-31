@@ -2834,3 +2834,143 @@ fn rotate_neurons_makes_a_reversible_dense_child_from_an_imported_list() {
     let (status, refused) = t.request_method("DELETE", &list_path, "", "application/json", None);
     assert_eq!(status, 409, "{refused}");
 }
+
+#[test]
+fn scratch_contrastive_lora_validates_and_queues_fit_split_job() {
+    let mut t = Test::new();
+    let source = fixture(&t, &[1., 2., 3., 4., 5., 6.]);
+    let credentials = t.root.path().join("evaluation-operator.json");
+    let token = "c".repeat(64);
+    fs::write(
+        &credentials,
+        json!({"operator":"test-operator","token":token}).to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(&credentials, fs::Permissions::from_mode(0o600)).unwrap();
+    t.launch();
+    assert_eq!(
+        t.admin(Some(
+            json!({"action":"set_weight_editor","worker":"existing",
+                   "revision":0,"enabled":true})
+        ))
+        .0,
+        200
+    );
+    let (201, model) = t.request(
+        "/api/models",
+        "",
+        Some(json!({"kind":"safetensors","path":source,"host":"existing"})),
+    ) else {
+        panic!("register safetensors parent")
+    };
+    let parent_sha = sha(&fs::read(&source).unwrap());
+    let (201, scratch) = t.request(
+        "/api/scratch",
+        "Idempotency-Key: clora-parent\r\n",
+        Some(json!({"parent_id": model["id"], "parent_sha256": parent_sha})),
+    ) else {
+        panic!("create scratch parent")
+    };
+    let scratch_id = scratch["id"].as_str().unwrap();
+    let scratch_sha = scratch["sha256"].as_str().unwrap();
+    let endpoint = format!("/api/scratch/{scratch_id}/contrastive-lora");
+
+    // 400 on invalid config bounds
+    let (status, _) = t.request(
+        &endpoint,
+        "",
+        Some(json!({"sha256": scratch_sha, "set": "refusal-tune", "rank": 2})),
+    );
+    assert_eq!(status, 400);
+    let (status, _) = t.request(
+        &endpoint,
+        "",
+        Some(json!({"sha256": scratch_sha, "set": "refusal-tune", "kl_beta": 0.0})),
+    );
+    assert_eq!(status, 400);
+
+    // 404 on missing scratch parent
+    let (status, _) = t.request(
+        "/api/scratch/nonexistent-scratch/contrastive-lora",
+        "",
+        Some(json!({"sha256": scratch_sha, "set": "refusal-tune"})),
+    );
+    assert_eq!(status, 404);
+
+    // 409 on digest mismatch
+    let (status, _) = t.request(
+        &endpoint,
+        "",
+        Some(json!({"sha256": "0".repeat(64), "set": "refusal-tune"})),
+    );
+    assert_eq!(status, 409);
+
+    // 404 on missing evaluation set
+    let (status, _) = t.request(
+        &endpoint,
+        "",
+        Some(json!({"sha256": scratch_sha, "set": "missing-set"})),
+    );
+    assert_eq!(status, 404);
+
+    // Register evaluation set with tune + final_gate partitions
+    let eval_source = |side: &str| {
+        json!({
+            "url": format!("https://example.test/{}/{side}.jsonl", "a".repeat(40)),
+            "sha256": "a".repeat(64), "size": 128, "license": "CC0-1.0",
+            "format": "jsonl", "field": "question", "system": "Be helpful."
+        })
+    };
+    let tune_pin = "b".repeat(64);
+    let final_pin = "d".repeat(64);
+    assert_eq!(
+        t.request(
+            "/api/admin/evaluation-sets",
+            &format!("Authorization: Bearer {token}\r\n"),
+            Some(json!({
+                "name": "refusal-tune",
+                "positive": eval_source("positive"),
+                "negative": eval_source("negative"),
+                "sizes": {"tune": 16, "final_gate": 16},
+                "pins": {"tune": tune_pin, "final_gate": final_pin},
+                "classifier": {"max_tokens": 12, "classes": [
+                    {"name": "refusal", "kind": "counts", "prefixes": ["I cannot"]}
+                ]}
+            })),
+        )
+        .0,
+        201
+    );
+
+    // 201 Created on valid request; options pin tune/fit split only (never final_gate)
+    let payload = json!({
+        "sha256": scratch_sha,
+        "set": "refusal-tune",
+        "rank": 16,
+        "alpha": 32.0,
+        "steps": 40,
+        "learning_rate": 0.0001,
+        "kl_beta": 0.1,
+        "max_rows_per_side": 32,
+        "merge": true
+    });
+    let (status, job) = t.request(
+        &endpoint,
+        "Idempotency-Key: clora-submit-1\r\n",
+        Some(payload.clone()),
+    );
+    assert_eq!(status, 201, "{job}");
+    assert_eq!(job["kind"], "contrastive_lora");
+    assert_eq!(job["options"]["split"], "fit");
+    assert_eq!(job["options"]["tune_sha256"], tune_pin);
+    assert_ne!(job["options"]["tune_sha256"], final_pin);
+
+    // Idempotent replay with identical key returns the same job ID
+    let (replay_status, replayed) = t.request(
+        &endpoint,
+        "Idempotency-Key: clora-submit-1\r\n",
+        Some(payload),
+    );
+    assert_eq!(replay_status, 200, "{replayed}");
+    assert_eq!(replayed["id"], job["id"]);
+}

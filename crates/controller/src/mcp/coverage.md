@@ -157,3 +157,4 @@
 | `approveFlowStep` | Excluded: Only the operator approves flow approval gates. |
 | `cancelFlow` | `cancel_flow` |
 | `getReleaseActivation` | `get_release_activation` |
+| `runContrastiveLora` | Excluded: Bounded contrastive LoRA MCP tool added in follow-up contract task. |

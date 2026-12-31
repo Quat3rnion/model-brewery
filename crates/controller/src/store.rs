@@ -1757,6 +1757,13 @@ impl Store {
             } else if job.kind == brewery_worker::weight_source::scratch::indexed::JOB {
                 crate::scratch::indexed::finish(self, job, result.as_ref().unwrap_or(&Value::Null))
                     .map(Some)
+            } else if job.kind == brewery_worker::contrastive_lora::JOB {
+                crate::scratch::contrastive_lora::finish(
+                    self,
+                    job,
+                    result.as_ref().unwrap_or(&Value::Null),
+                )
+                .map(Some)
             } else if job.kind == brewery_worker::locate_edit::JOB {
                 crate::scratch::locate::finish(
                     self,

@@ -462,6 +462,7 @@ pub(crate) fn finish(
             .into(),
         heretic: Some(journal.clone()),
         locate_edit: None,
+        contrastive_lora: None,
         created_at_ms: now(),
         compiled_program: None,
         rotation: None,

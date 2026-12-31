@@ -294,6 +294,21 @@ impl Record {
         ))
     }
 
+    /// The pinned `tune` / `fit` digest if this evaluation set has a tune partition.
+    /// Never returns `screen` or `final_gate`.
+    pub(crate) fn tune_pin(&self) -> Option<String> {
+        match &self.spec {
+            Registration::Marker(spec) if spec.sizes.tune > 0 => Some(spec.pins.tune.clone()),
+            Registration::Contrast(spec)
+                if spec.contrast_only.sources.fit_positive.rows > 0
+                    && spec.contrast_only.sources.fit_negative.rows > 0 =>
+            {
+                Some(spec.contrast_only.tune_sha256.clone())
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn summary(self) -> Summary {
         let splits = self.contrast().map(|(_, pairs)| Splits {
             fit: pairs.train,

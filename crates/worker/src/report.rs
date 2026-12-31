@@ -89,6 +89,7 @@ fn stage(kind: &str) -> &'static str {
         brewery_worker::neuron_score::JOB => "Scoring neurons",
         brewery_worker::hgn_checks::JOB => "Checking stored HGN writers and CPU forward",
         brewery_worker::locate_edit::JOB => "Computing locate-then-edit factors",
+        brewery_worker::contrastive_lora::JOB => "Running bounded contrastive LoRA training",
         "inspect" => "Inspecting model",
         "plan" => "Planning conversion",
         "convert" => "Converting model",

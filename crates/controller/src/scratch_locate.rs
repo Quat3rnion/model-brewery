@@ -268,6 +268,7 @@ pub(crate) fn finish(
         runtime_version: format!("{}-ggml-backward-f32; sha256:{}", backend.key(), pin.sha256),
         locate_edit: Some(locate),
         heretic: None,
+        contrastive_lora: None,
         created_at_ms: now(),
         compiled_program: None,
         rotation: None,

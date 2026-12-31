@@ -1122,3 +1122,115 @@ fn flow_accepts_biprojected_abliterate_and_heretic_end_to_end_dags() {
     );
     assert_eq!(flow_step(&heretic, "heretic_step")["kind"], "heretic");
 }
+
+#[test]
+fn flow_validates_and_accepts_contrastive_lora_dag() {
+    let mut app = Fixture::new();
+    fs::write(
+        app.path("dispatch.json"),
+        json!({"hosts":{
+            "alpha":{"local":true,"capabilities":{"gguf_output":true,"gguf_quality":true,"publish_hf":true}}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    app.launch();
+    let source = app.register("alpha", "gguf", "/models/source.gguf");
+
+    // 400 on invalid contrastive_lora bounds (rank=2, kl_beta=0.0, model_id source)
+    raw_json(
+        &app,
+        "POST",
+        "/api/flows",
+        Some(json!({
+            "steps": [{
+                "step_id": "clora",
+                "kind": "contrastive_lora",
+                "config": {
+                    "source": { "scratch_id": "scr-1" },
+                    "set": "refusal-tune",
+                    "rank": 2
+                }
+            }]
+        })),
+        "Idempotency-Key: clora-bad-rank\r\n",
+        400,
+    );
+    raw_json(
+        &app,
+        "POST",
+        "/api/flows",
+        Some(json!({
+            "steps": [{
+                "step_id": "clora",
+                "kind": "contrastive_lora",
+                "config": {
+                    "source": { "model_id": source },
+                    "set": "refusal-tune"
+                }
+            }]
+        })),
+        "Idempotency-Key: clora-bad-source\r\n",
+        400,
+    );
+
+    // 201 on valid create_scratch -> contrastive_lora -> convert -> approval_gate -> publish_hf DAG
+    let created = raw_json(
+        &app,
+        "POST",
+        "/api/flows",
+        Some(json!({
+            "name": "contrastive-lora-dag",
+            "preauthorize_publish": false,
+            "steps": [
+                {
+                    "step_id": "scratch",
+                    "kind": "create_scratch",
+                    "config": { "source": { "model_id": source } }
+                },
+                {
+                    "step_id": "clora",
+                    "kind": "contrastive_lora",
+                    "depends_on": ["scratch"],
+                    "config": {
+                        "source": { "from_step": "scratch", "output": "scratch_id" },
+                        "set": "refusal-tune",
+                        "rank": 16,
+                        "alpha": 32.0,
+                        "steps": 60,
+                        "learning_rate": 0.0001,
+                        "kl_beta": 0.1,
+                        "max_rows_per_side": 32,
+                        "merge": true
+                    }
+                },
+                {
+                    "step_id": "conv",
+                    "kind": "convert",
+                    "depends_on": ["clora"],
+                    "config": {
+                        "source": { "from_step": "clora", "output": "scratch_id" },
+                        "format": "gguf"
+                    }
+                },
+                {
+                    "step_id": "gate",
+                    "kind": "approval_gate",
+                    "depends_on": ["conv"]
+                },
+                {
+                    "step_id": "pub",
+                    "kind": "publish_hf",
+                    "depends_on": ["gate"],
+                    "config": {
+                        "source": { "from_step": "conv", "output": "private_gguf" },
+                        "repo_id": "org/clora-q8"
+                    }
+                }
+            ]
+        })),
+        "Idempotency-Key: valid-clora-dag-1\r\n",
+        201,
+    );
+    assert_eq!(flow_step(&created, "clora")["kind"], "contrastive_lora");
+}

@@ -94,6 +94,7 @@ pub enum FlowStepKind {
     RotationSearch,
     BiprojectedAbliterate,
     Heretic,
+    ContrastiveLora,
     ApprovalGate,
     PublishHf,
 }
@@ -106,6 +107,7 @@ impl FlowStepKind {
             Self::RotationSearch => "rotation_search",
             Self::BiprojectedAbliterate => "biprojected_abliterate",
             Self::Heretic => "heretic",
+            Self::ContrastiveLora => "contrastive_lora",
             Self::ApprovalGate => "approval_gate",
             Self::PublishHf => "publish_hf",
         }
@@ -605,6 +607,86 @@ fn parse_heretic_config(step_id: &str, config: &Value) -> Result<HereticStepConf
     Ok(parsed)
 }
 
+fn default_clora_rank() -> u32 {
+    brewery_worker::contrastive_lora::DEFAULT_RANK
+}
+
+fn default_clora_alpha() -> f64 {
+    brewery_worker::contrastive_lora::DEFAULT_ALPHA
+}
+
+fn default_clora_steps() -> u32 {
+    brewery_worker::contrastive_lora::DEFAULT_STEPS
+}
+
+fn default_clora_lr() -> f64 {
+    brewery_worker::contrastive_lora::DEFAULT_LEARNING_RATE
+}
+
+fn default_clora_kl_beta() -> f64 {
+    brewery_worker::contrastive_lora::DEFAULT_KL_BETA
+}
+
+fn default_clora_max_rows() -> usize {
+    brewery_worker::contrastive_lora::DEFAULT_MAX_ROWS_PER_SIDE
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContrastiveLoraStepConfig {
+    #[allow(dead_code)]
+    source: ArtifactBinding,
+    set: String,
+    #[serde(default = "default_clora_rank")]
+    rank: u32,
+    #[serde(default = "default_clora_alpha")]
+    alpha: f64,
+    #[serde(default = "default_clora_steps")]
+    steps: u32,
+    #[serde(default = "default_clora_lr")]
+    learning_rate: f64,
+    #[serde(default = "default_clora_kl_beta")]
+    kl_beta: f64,
+    #[serde(default = "default_clora_max_rows")]
+    max_rows_per_side: usize,
+    #[serde(default)]
+    target_modules: Option<Vec<String>>,
+    #[serde(default = "default_true")]
+    merge: bool,
+    #[serde(default)]
+    sha256: Option<String>,
+}
+
+fn parse_contrastive_lora_config(
+    step_id: &str,
+    config: &Value,
+) -> Result<ContrastiveLoraStepConfig, String> {
+    let parsed: ContrastiveLoraStepConfig = serde_json::from_value(config.clone())
+        .map_err(|error| format!("step '{step_id}': invalid contrastive_lora config: {error}"))?;
+    if let Some(sha) = parsed.sha256.as_deref()
+        && !brewery_worker::is_digest(sha)
+    {
+        return Err(format!(
+            "step '{step_id}': config.sha256 must be a lowercase SHA-256 digest"
+        ));
+    }
+    let req = brewery_worker::contrastive_lora::Request {
+        sha256: parsed.sha256.clone().unwrap_or_else(|| "0".repeat(64)),
+        set: parsed.set.clone(),
+        rank: parsed.rank,
+        alpha: parsed.alpha,
+        steps: parsed.steps,
+        learning_rate: parsed.learning_rate,
+        kl_beta: parsed.kl_beta,
+        max_rows_per_side: parsed.max_rows_per_side,
+        target_modules: parsed.target_modules.clone(),
+        merge: parsed.merge,
+    };
+    req.validate_params()
+        .map_err(|error| format!("step '{step_id}': invalid contrastive_lora config: {error}"))?;
+    Ok(parsed)
+}
+
 fn validate_publish_hf_config(step_id: &str, config: &Value) -> Result<(), String> {
     if config.get("override_reason").is_some() {
         return Err(format!(
@@ -953,6 +1035,33 @@ pub fn validate_flow_dag(req: &NewFlow) -> Result<(), String> {
                     }
                 }
                 parse_heretic_config(&step.step_id, &step.config)?;
+                StepOutput::Scratch
+            }
+            FlowStepKind::ContrastiveLora => {
+                match source_binding(&step.step_id, &step.config)? {
+                    ArtifactBinding::Scratch { .. } => {}
+                    ArtifactBinding::Model { .. } => {
+                        return Err(format!(
+                            "step '{}': contrastive_lora requires a scratch_id or upstream scratch revision",
+                            step.step_id
+                        ));
+                    }
+                    ArtifactBinding::FromStep { from_step, output } => {
+                        let src_idx =
+                            require_ancestor(idx, &step.step_id, &from_step, &by_id, &ancestors)?;
+                        if !matches!(
+                            (output, resolved[src_idx]),
+                            (StepOutputKind::ScratchId, StepOutput::Scratch)
+                                | (StepOutputKind::FinalRevisionId, StepOutput::FinalRevision)
+                        ) {
+                            return Err(format!(
+                                "step '{}': incompatible source output from step '{from_step}' for contrastive_lora",
+                                step.step_id
+                            ));
+                        }
+                    }
+                }
+                parse_contrastive_lora_config(&step.step_id, &step.config)?;
                 StepOutput::Scratch
             }
             FlowStepKind::ApprovalGate => {
@@ -2111,6 +2220,31 @@ fn poll_job(store: &Store, step: &FlowStep, jid: &str) -> Result<PollOutcome, Er
                         ]),
                     })
                 }
+                FlowStepKind::ContrastiveLora => {
+                    let Some(scratch_id) = result["scratch_id"].as_str() else {
+                        return Ok(PollOutcome::Failed(
+                            "contrastive_lora job succeeded without scratch_id".into(),
+                        ));
+                    };
+                    let rev = store
+                        .scratch(scratch_id)?
+                        .ok_or("contrastive_lora scratch revision is missing")?;
+                    let mut outputs = BTreeMap::from([
+                        ("scratch_id".into(), Value::String(rev.id)),
+                        ("sha256".into(), Value::String(rev.sha256)),
+                        ("job_id".into(), Value::String(jid.into())),
+                    ]);
+                    if let Some(loss) = result.get("final_loss").filter(|v| v.is_number()) {
+                        outputs.insert("final_loss".into(), loss.clone());
+                    }
+                    if let Some(kl) = result.get("mean_kl").filter(|v| v.is_number()) {
+                        outputs.insert("mean_kl".into(), kl.clone());
+                    }
+                    Ok(PollOutcome::Succeeded {
+                        child_ref: None,
+                        outputs,
+                    })
+                }
                 FlowStepKind::Convert => {
                     let Some(scratch_id) = job.input_ids.first() else {
                         return Ok(PollOutcome::Failed(
@@ -2548,7 +2682,9 @@ fn check_rotation_search_ancestors(flow: &Flow, mask: u16) -> Result<(), Dispatc
                     )));
                 }
             }
-            FlowStepKind::BiprojectedAbliterate | FlowStepKind::Heretic
+            FlowStepKind::BiprojectedAbliterate
+            | FlowStepKind::Heretic
+            | FlowStepKind::ContrastiveLora
                 if step.status != StepStatus::Succeeded =>
             {
                 return Err(DispatchError::permanent(format!(
@@ -2630,6 +2766,7 @@ async fn dispatch_step(
             dispatch_biprojected_abliterate(app, flow, step).await
         }
         FlowStepKind::Heretic => dispatch_heretic(app, flow, step).await,
+        FlowStepKind::ContrastiveLora => dispatch_contrastive_lora(app, flow, step).await,
         FlowStepKind::ApprovalGate => dispatch_approval_gate(app, flow, idx, ancestors),
         FlowStepKind::PublishHf => dispatch_publish_hf(app, flow, idx, ancestors).await,
     };
@@ -3234,6 +3371,47 @@ async fn dispatch_heretic(
     let job_id = reply["id"]
         .as_str()
         .ok_or_else(|| DispatchError::permanent("heretic reply missing id"))?
+        .to_owned();
+    Ok(DispatchOutcome::Started {
+        child_ref: ChildRef::Job(job_id),
+        outputs: BTreeMap::new(),
+    })
+}
+
+async fn dispatch_contrastive_lora(
+    app: &Arc<App>,
+    flow: &Flow,
+    step: &FlowStep,
+) -> Result<DispatchOutcome, DispatchError> {
+    let cfg = parse_contrastive_lora_config(&step.step_id, &step.config)
+        .map_err(DispatchError::permanent)?;
+    let (scratch_id, sha256) = resolve_abliteration_source(app, flow, step, cfg.sha256.clone())?;
+    let req = brewery_worker::contrastive_lora::Request {
+        sha256,
+        set: cfg.set,
+        rank: cfg.rank,
+        alpha: cfg.alpha,
+        steps: cfg.steps,
+        learning_rate: cfg.learning_rate,
+        kl_beta: cfg.kl_beta,
+        max_rows_per_side: cfg.max_rows_per_side,
+        target_modules: cfg.target_modules,
+        merge: cfg.merge,
+    };
+    let headers = step_headers(&flow.id, &step.step_id);
+    let reply = read_json_response(
+        scratch::contrastive_lora::submit(
+            State(app.clone()),
+            Path(scratch_id),
+            headers,
+            Ok(Json(req)),
+        )
+        .await,
+    )
+    .await?;
+    let job_id = reply["id"]
+        .as_str()
+        .ok_or_else(|| DispatchError::permanent("contrastive_lora reply missing id"))?
         .to_owned();
     Ok(DispatchOutcome::Started {
         child_ref: ChildRef::Job(job_id),
@@ -4509,6 +4687,94 @@ mod tests {
             assert!(
                 validate_flow_dag(&wrap(FlowStepKind::Heretic, bad_cfg.clone())).is_err(),
                 "expected heretic config {bad_cfg} to fail"
+            );
+        }
+
+        // ContrastiveLora: serialization, valid DAG, and invalid configs
+        assert_eq!(
+            serde_json::to_value(FlowStepKind::ContrastiveLora).unwrap(),
+            json!("contrastive_lora")
+        );
+        let valid_clora_dag = NewFlow {
+            name: Some("clora-e2e".into()),
+            fail_fast: true,
+            preauthorize_publish: false,
+            steps: vec![
+                step(
+                    "scratch",
+                    FlowStepKind::CreateScratch,
+                    &[],
+                    json!({ "source": { "model_id": "m-1" } }),
+                ),
+                step(
+                    "clora",
+                    FlowStepKind::ContrastiveLora,
+                    &["scratch"],
+                    json!({
+                        "source": { "from_step": "scratch", "output": "scratch_id" },
+                        "set": "refusal-tune",
+                        "rank": 16,
+                        "alpha": 32.0,
+                        "steps": 40,
+                        "learning_rate": 0.0001,
+                        "kl_beta": 0.1,
+                        "max_rows_per_side": 32,
+                        "merge": true
+                    }),
+                ),
+                step(
+                    "conv",
+                    FlowStepKind::Convert,
+                    &["clora"],
+                    json!({
+                        "source": { "from_step": "clora", "output": "scratch_id" },
+                        "format": "gguf"
+                    }),
+                ),
+                step("gate", FlowStepKind::ApprovalGate, &["conv"], json!({})),
+                step(
+                    "pub",
+                    FlowStepKind::PublishHf,
+                    &["gate"],
+                    json!({
+                        "source": { "from_step": "conv", "output": "private_gguf" },
+                        "repo_id": "org/clora-q8"
+                    }),
+                ),
+            ],
+        };
+        assert!(
+            validate_flow_dag(&valid_clora_dag).is_ok(),
+            "valid contrastive_lora DAG should pass"
+        );
+
+        for bad_cfg in [
+            // model_id source rejected (must be scratch_id or upstream scratch)
+            json!({ "source": { "model_id": "m-1" }, "set": "refusal-tune" }),
+            // invalid set name
+            json!({ "source": { "scratch_id": "scr-1" }, "set": "../escape" }),
+            // rank out of [4, 64]
+            json!({ "source": { "scratch_id": "scr-1" }, "set": "refusal-tune", "rank": 2 }),
+            json!({ "source": { "scratch_id": "scr-1" }, "set": "refusal-tune", "rank": 128 }),
+            // alpha out of [1, 128]
+            json!({ "source": { "scratch_id": "scr-1" }, "set": "refusal-tune", "alpha": 0.5 }),
+            // steps out of [10, 500]
+            json!({ "source": { "scratch_id": "scr-1" }, "set": "refusal-tune", "steps": 5 }),
+            json!({ "source": { "scratch_id": "scr-1" }, "set": "refusal-tune", "steps": 501 }),
+            // learning_rate out of (0, 1e-2]
+            json!({ "source": { "scratch_id": "scr-1" }, "set": "refusal-tune", "learning_rate": 0.0 }),
+            json!({ "source": { "scratch_id": "scr-1" }, "set": "refusal-tune", "learning_rate": 0.05 }),
+            // kl_beta out of [0.01, 10.0]
+            json!({ "source": { "scratch_id": "scr-1" }, "set": "refusal-tune", "kl_beta": 0.001 }),
+            json!({ "source": { "scratch_id": "scr-1" }, "set": "refusal-tune", "kl_beta": 11.0 }),
+            // max_rows_per_side out of [8, 256]
+            json!({ "source": { "scratch_id": "scr-1" }, "set": "refusal-tune", "max_rows_per_side": 4 }),
+            // invalid target_modules
+            json!({ "source": { "scratch_id": "scr-1" }, "set": "refusal-tune", "target_modules": [] }),
+        ] {
+            assert!(
+                validate_flow_dag(&wrap(FlowStepKind::ContrastiveLora, bad_cfg.clone())).is_err(),
+                "expected contrastive_lora config {bad_cfg} to fail"
             );
         }
     }

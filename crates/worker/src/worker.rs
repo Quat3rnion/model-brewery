@@ -184,6 +184,13 @@ impl ScratchAccess {
             {
                 &job.inputs[..]
             }
+            contrastive_lora::JOB
+                if job.prompt.is_none()
+                    && contrastive_lora::Options::parse(&job.options).is_ok()
+                    && (kinds().eq(["safetensors"]) || kinds().eq(["hf"])) =>
+            {
+                &job.inputs[..1]
+            }
             kind if heretic::job(kind)
                 && job.prompt.is_none()
                 && (kinds().eq(["safetensors"])
