@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { hereticMemoryWarning } from './abliteration';
 import type { FlowDetail, FlowStep } from './contract.gen';
 import {
   DEFAULT_FLOW_INPUT,
@@ -538,5 +539,24 @@ describe('flow templates and validation', () => {
       { label: 'Revision scr-lora-1', href: '#/edits?rev=scr-lora-1' },
       { label: 'Job lora-job-1', href: '#/jobs/lora-job-1' },
     ]);
+  });
+
+  it('estimates Heretic OOM risk by model checkpoint byte size', () => {
+    const gib = 1024 ** 3;
+    const high = hereticMemoryWarning(112 * gib);
+    expect(high.severity).toBe('high');
+    expect(high.title).toContain('≤128 GB');
+
+    const med = hereticMemoryWarning(50 * gib);
+    expect(med.severity).toBe('medium');
+    expect(med.title).toContain('≤64 GB');
+
+    const small = hereticMemoryWarning(16 * gib);
+    expect(small.severity).toBe('info');
+    expect(small.title).toContain('16.0 GiB');
+
+    const unknown = hereticMemoryWarning(undefined);
+    expect(unknown.severity).toBe('info');
+    expect(unknown.title).toContain('≤128 GB');
   });
 });

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { hereticMemoryWarning } from '../../lib/abliteration';
   import { api, errorText, type DirectionSummary } from '../../lib/api';
   import { fieldError, visibleBlockers } from '../../lib/blockers';
   import type { EvaluationSetSummary, Flow, HfTokenStatus, HfTokenVaultStatus } from '../../lib/contract.gen';
@@ -45,7 +46,9 @@
   const models = $derived(brewery.state?.models ?? []);
   const hosts = $derived(brewery.state?.hosts ?? []);
   const hfTokenConfigured = $derived(hfTokenStatus ? hfTokenStatus.configured : null);
-  const sourceModelHost = $derived(models.find((m) => m.id === input.sourceModelId)?.host ?? '');
+  const sourceModel = $derived(models.find((m) => m.id === input.sourceModelId) ?? null);
+  const sourceModelHost = $derived(sourceModel?.host ?? '');
+  const hereticMemWarn = $derived(hereticMemoryWarning(sourceModel?.bytes));
   const targetHosts = $derived.by(() => {
     if (input.template === 'quantize_publish') {
       return [input.stockHost.trim() || sourceModelHost].filter(Boolean);
@@ -411,6 +414,10 @@
             </div>
           </details>
         {:else if input.abliterationMethod === 'heretic'}
+          <div class="callout" class:warn={hereticMemWarn.severity === 'high' || hereticMemWarn.severity === 'medium'} role="status">
+            <p class="small"><strong>{hereticMemWarn.title}</strong></p>
+            <p class="small muted">{hereticMemWarn.detail}</p>
+          </div>
           <div class="grid-3">
             <div class="field">
               <label for="{uid}-heretic-profile">Offline Heretic profile</label>

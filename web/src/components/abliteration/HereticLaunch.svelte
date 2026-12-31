@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { hereticMemoryWarning } from '../../lib/abliteration';
   import { api, type RunHereticRequest } from '../../lib/api';
   import { fieldError, visibleBlockers, type Blocker } from '../../lib/blockers';
   import { entryLabel, formatTime, shortHash, stateLabel, stateTone } from '../../lib/format';
@@ -28,21 +29,28 @@
   const models = $derived((brewery.state?.models ?? []).filter((m) => m.kind === 'safetensors' || m.kind === 'hf'));
   const assetModels = $derived((brewery.state?.models ?? []).filter((m) => m.kind === 'assets'));
 
-  type SourceOption = { value: string; parentId: string; sha256: string; label: string; kind: string };
+  type SourceOption = { value: string; parentId: string; sha256: string; label: string; kind: string; bytes?: number };
   const sources = $derived<SourceOption[]>([
-    ...revs.map((r) => ({
-      value: `scratch:${r.id}`,
-      parentId: r.id,
-      sha256: r.sha256,
-      label: `Scratch ${r.id.slice(0, 8)} · ${r.provenance.method} · ${r.provenance.worker} (${r.kind === 'scratch_indexed_hf' ? 'indexed HF' : 'SafeTensors'})`,
-      kind: r.kind,
-    })),
+    ...revs.map((r) => {
+      const parentModel = r.library_model_id
+        ? (brewery.state?.models ?? []).find((m) => m.id === r.library_model_id)
+        : undefined;
+      return {
+        value: `scratch:${r.id}`,
+        parentId: r.id,
+        sha256: r.sha256,
+        label: `Scratch ${r.id.slice(0, 8)} · ${r.provenance.method} · ${r.provenance.worker} (${r.kind === 'scratch_indexed_hf' ? 'indexed HF' : 'SafeTensors'})`,
+        kind: r.kind,
+        bytes: parentModel?.bytes ?? r.gguf?.bytes,
+      };
+    }),
     ...models.map((m) => ({
       value: `model:${m.id}`,
       parentId: m.id,
       sha256: m.bundle_sha256 ?? '',
       label: `Library ${entryLabel(m, brewery.jobs)} (${m.kind} · ${m.host})`,
       kind: m.kind,
+      bytes: m.bytes,
     })),
   ]);
 
@@ -58,6 +66,7 @@
   let lastJobId = $state<string | null>(null);
 
   const selectedSource = $derived(sources.find((s) => s.value === sourceValue) ?? sources[0] ?? null);
+  const memWarn = $derived(hereticMemoryWarning(selectedSource?.bytes));
 
   $effect(() => {
     if (!sourceValue && sources[0]) {
@@ -135,6 +144,11 @@
   <p class="small muted">
     Queues a pinned offline Heretic study on an enabled GPU lane and imports the selected trial as a private scratch child. Heretic optimization scores stay separate from held-out Edits checks. Not release-qualified.
   </p>
+
+  <div class="callout" class:warn={memWarn.severity === 'high' || memWarn.severity === 'medium'} role="status">
+    <p class="small"><strong>{memWarn.title}</strong></p>
+    <p class="small muted">{memWarn.detail}</p>
+  </div>
 
   <div class="grid-2">
     <div class="field">
