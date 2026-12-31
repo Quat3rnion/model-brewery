@@ -1,9 +1,17 @@
 <script module lang="ts">
   const common = ['BF16', 'F16', 'F32'] as const;
   export const trellis = ['HT3', 'HT4'] as const;
-  export type OutputType = typeof common[number] | 'Q8_0' | 'Q8G64' | typeof trellis[number];
-  export const recipeTypes = (format: 'gguf' | 'hgn'): readonly OutputType[] =>
-    [...common, format === 'gguf' ? 'Q8_0' : 'Q8G64'];
+  export const ggufFallbackTypes = [
+    'BF16', 'F16', 'F32', 'Q8_0', 'Q6_K', 'Q5_K', 'Q5_1', 'Q5_0',
+    'Q4_K', 'Q4_1', 'Q4_0', 'Q3_K', 'Q2_K', 'IQ4_NL', 'IQ4_XS',
+    'IQ3_S', 'IQ3_XXS', 'IQ2_S', 'IQ2_XS', 'IQ2_XXS', 'IQ1_M', 'IQ1_S',
+    'MXFP4', 'NVFP4', 'TQ2_0', 'TQ1_0', 'Q2_0', 'Q1_0',
+  ] as const;
+  export type OutputType = string;
+  export const recipeTypes = (format: 'gguf' | 'hgn', catalogTypes?: readonly string[]): readonly OutputType[] =>
+    format === 'gguf'
+      ? (catalogTypes && catalogTypes.length ? ['F32', ...catalogTypes.filter((t) => t !== 'F32')] : ggufFallbackTypes)
+      : [...common, 'Q8G64'];
   export interface RecipeDraft {
     defaultType: OutputType;
     overrides: Record<number, OutputType | ''>;
@@ -156,9 +164,9 @@
     (readJob && rejected.get(readJob.id)));
   const detailError = $derived(readJob && detailErrors.get(readJob.id));
   const layers = $derived(complete ? [...new Set(inventory.pages.flatMap(({ tensors }) => tensors.flatMap(t => {
-    const match = /^(?:model\.layers|transformer\.h)\.(0|[1-9]\d*)\./.exec(t.name);
+    const match = /^(?:(?:language_model\.)?model\.layers|transformer\.h|gpt_neox\.layers|model\.decoder\.layers|blk)\.(0|[1-9]\d*)\./.exec(t.name);
     const layer = Number(match?.[1]);
-    return t.shape.length === 2 && Number.isSafeInteger(layer) ? [layer] : [];
+    return t.shape.length >= 2 && Number.isSafeInteger(layer) ? [layer] : [];
   })))].sort((a, b) => a - b) : []);
   const sourceSha = $derived(complete ? inventory.pages[0].source_sha256 : null);
   const trellisIssues = $derived.by(() => {
@@ -173,7 +181,7 @@
   ])]);
   const badGeometry = $derived(layers.some(n=>trellisIssues[n] && (draft.overrides[n]==='HT3' || draft.overrides[n]==='HT4')));
   const layerTypes = $derived(Object.fromEntries(layers.filter(layer => draft.overrides[layer]).map(layer => [layer, draft.overrides[layer]])));
-  const tooMany = $derived(Object.keys(layerTypes).length > 256);
+  const tooMany = $derived(Object.keys(layerTypes).length > 1024);
   const recipe = $derived(!problem && sourceSha && layers.length && !incompatible.length && !badGeometry && !tooMany ? {
     schema: 'brewery.layer-quant.v1',
     source_sha256: sourceSha,
@@ -233,10 +241,10 @@
     if (setup.length) out.push('Use a host that supports this recipe output.');
     if (conversions.status === 'unavailable') out.push('This controller has no managed conversion workflow.');
     if (!recipe && !problem) out.push(!complete ? 'Read the source layers first.' : !layers.length
-      ? 'Choose a source with recognized layer matrices.' : tooMany ? 'Use at most 256 layer overrides.' : 'Change the incompatible types.');
+      ? 'Choose a source with recognized layer matrices.' : tooMany ? 'Use at most 1024 layer overrides.' : 'Change the incompatible types.');
     if (problem) out.push('Resolve the source inventory problem above.');
-    if (format === 'hgn' && recipe && !Object.values(recipe.layers).some(type => type === 'HT3' || type === 'HT4')) {
-      out.push('Select HT3 or HT4 for at least one layer to run a managed HGN recipe.');
+    if (format === 'hgn' && recipe && !(recipe.default_type === 'Q8G64' || Object.values(recipe.layers).some(type => type === 'Q8G64' || type === 'HT3' || type === 'HT4'))) {
+      out.push('Select Q8G64, HT3 or HT4 for at least one layer or default to run a managed HGN recipe.');
     }
     if (standalone && !selectedAsset) out.push('Select matching config and tokenizer assets on the source host.');
     return out;
@@ -279,7 +287,7 @@
 {/snippet}
 
 <Blockers blockers={setup} />
-<p class="hint">Supported architectures: {format === 'gguf' ? 'GPT-2 and Qwen2' : 'dense Llama and Qwen2'}. The exporter checks the architecture and assets before it writes output.</p>
+<p class="hint">Supports any compatible transformer architecture. The exporter checks the architecture, geometry and assets before it writes output.</p>
 {#if readJob && !flash}
   <div class="row" role="status">
     <a bind:this={readLink} href="#/jobs/{encodeURIComponent(readJob.id)}" onclick={(event) => guardReadLink(event, launcher)}>Layer read job</a>
@@ -341,7 +349,7 @@
   {#if incompatible.length}
     <p id="recipe-codec-warning" class="note warn small" role="alert">{incompatible.join(', ')} cannot be used for {format.toUpperCase()}. Change the incompatible types or switch formats.</p>
   {/if}
-  {#if tooMany}<p class="note warn small" role="alert">Use at most 256 layer overrides.</p>{/if}
+  {#if tooMany}<p class="note warn small" role="alert">Use at most 1024 layer overrides.</p>{/if}
   <div><button type="button" class="btn" onclick={download} disabled={!recipe} aria-describedby={incompatible.length ? 'recipe-codec-warning' : undefined}>Download recipe</button></div>
   {#if format === 'gguf'}
     <p class="hint">Layer overrides apply to decoder layer matrices. The default also applies to other supported matrices.</p>

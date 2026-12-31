@@ -5012,8 +5012,8 @@
           "name": {"type": "string", "minLength": 1, "maxLength": 256, "x-brewery-max-utf8-bytes": 256},
           "preset": {"$ref": "#/components/schemas/GgufPreset"},
           "overrides": {
-            "type": "object", "maxProperties": 256, "additionalProperties": {"$ref": "#/components/schemas/GgufTensorType"},
-            "description": "Exact GGUF tensor name (1 to 63 ASCII letters, digits, dot, underscore or hyphen) to a raw tensor type. Floating-point presets (F16, BF16, F32) accept no override. The name is checked against the source inventory when the conversion runs, not when you save."
+            "type": "object", "maxProperties": 16384, "additionalProperties": {"$ref": "#/components/schemas/GgufTensorType"},
+            "description": "Exact GGUF tensor name (1 to 63 ASCII letters, digits, dot, underscore or hyphen) to a raw tensor type. Supported on all presets including floating-point presets. The name is checked against the source inventory when the conversion runs, not when you save."
           }
         }
       },
@@ -5073,18 +5073,28 @@
           }}
         }
       },
-      "GgufLayerRecipeTensorType": {"type": "string", "enum": ["F32", "F16", "BF16", "Q8_0"]},
+      "GgufLayerRecipeTensorType": {
+        "anyOf": [
+          {"const": "F32"},
+          {"$ref": "#/components/schemas/GgufTensorType"}
+        ]
+      },
       "GgufLayerRecipe": {
         "type": "object", "additionalProperties": false,
         "required": ["schema", "source_sha256", "default_type", "layers"],
         "properties": {
           "schema": {"const": "brewery.layer-quant.v1"},
-          "source_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}(?![\\s\\S])", "description": "Lowercase SHA-256 of the registered weight source: the file digest of standalone SafeTensors or the tree digest of an indexed HF snapshot. It is not the digest of the recipe, the output, or the combined source and assets bundle."},
+          "source_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}(?![\\s\\S])", "description": "Lowercase SHA-256 of the registered weight source: the file digest of standalone SafeTensors or GGUF, or the tree digest of an indexed HF snapshot."},
           "default_type": {"$ref": "#/components/schemas/GgufLayerRecipeTensorType"},
           "layers": {
-            "type": "object", "maxProperties": 256,
-            "description": "Maps zero-based layer IDs to tensor types. Keys are canonical decimal unsigned 32-bit integers: no signs or leading zeros. An empty map uses the default for every layer. The exporter checks that the named layers exist and that the requested types fit the source tensors.",
+            "type": "object", "maxProperties": 1024,
+            "description": "Maps zero-based layer IDs to any supported GGUF tensor type. Keys are canonical decimal unsigned 32-bit integers: no signs or leading zeros. An empty map uses the default for every layer.",
             "propertyNames": {"pattern": "^(?:0|[1-9][0-9]{0,8}|[1-3][0-9]{9}|4[01][0-9]{8}|42[0-8][0-9]{7}|429[0-3][0-9]{6}|4294[0-8][0-9]{5}|42949[0-5][0-9]{4}|429496[0-6][0-9]{3}|4294967[01][0-9]{2}|42949672[0-8][0-9]|429496729[0-5])(?![\\s\\S])"},
+            "additionalProperties": {"$ref": "#/components/schemas/GgufLayerRecipeTensorType"}
+          },
+          "tensors": {
+            "type": "object", "maxProperties": 16384,
+            "description": "Optional per-tensor overrides mapping exact GGUF tensor names to any supported GGUF tensor type.",
             "additionalProperties": {"$ref": "#/components/schemas/GgufLayerRecipeTensorType"}
           }
         }
@@ -5101,11 +5111,15 @@
           "source_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}(?![\\s\\S])", "description": "SHA-256 of standalone SafeTensors or the indexed HF source tree."},
           "default_type": {"enum": ["F32", "F16", "BF16", "Q8G64"]},
           "layers": {
-            "type": "object", "minProperties": 1, "maxProperties": 256,
-            "description": "At least one layer must select HT3 or HT4. Each trellis-encoded matrix needs both dimensions divisible by 128.",
-            "propertyNames": {"pattern": "^(?:0|[1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-5])(?![\\s\\S])"},
-            "additionalProperties": {"enum": ["F32", "F16", "BF16", "Q8G64", "HT3", "HT4"]},
-            "not": {"additionalProperties": {"enum": ["F32", "F16", "BF16", "Q8G64"]}}
+            "type": "object", "maxProperties": 1024,
+            "description": "Maps zero-based layer IDs to HGN tensor types across any supported model family. Each trellis-encoded matrix needs both dimensions divisible by 128.",
+            "propertyNames": {"pattern": "^(?:0|[1-9][0-9]{0,2}|10[01][0-9]|102[0-3])(?![\\s\\S])"},
+            "additionalProperties": {"enum": ["F32", "F16", "BF16", "Q8G64", "HT3", "HT4"]}
+          },
+          "tensors": {
+            "type": "object", "maxProperties": 16384,
+            "description": "Optional per-tensor overrides mapping exact SafeTensors names to HGN tensor types.",
+            "additionalProperties": {"enum": ["F32", "F16", "BF16", "Q8G64", "HT3", "HT4"]}
           }
         }
       },

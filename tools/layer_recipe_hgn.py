@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export bounded dense Llama or Qwen2 checkpoints to structural native HGN v2 bundles."""
+"""Export SafeTensors checkpoints across model families to structural native HGN v2 bundles."""
 
 import argparse
 from contextlib import contextmanager
@@ -51,19 +51,30 @@ def parse_recipe(path):
         need(stamp(info) == stamp(os.fstat(fd)), "recipe changed during read")
     recipe = parse_json(raw)
     required = {"schema", "source_sha256", "layers"}
-    need(isinstance(recipe, dict) and set(recipe) in (required, required | {"default_type"})
+    optional = {"default_type", "tensors"}
+    need(isinstance(recipe, dict) and required <= set(recipe) <= (required | optional)
          and recipe["schema"] == SCHEMA
          and isinstance(recipe["source_sha256"], str)
          and re.fullmatch("[0-9a-f]{64}", recipe["source_sha256"]),
          "invalid brewery.layer-quant.v1 recipe or source SHA-256")
     layers = recipe["layers"]
-    need(isinstance(layers, dict) and len(layers) <= 256
-         and all(re.fullmatch("0|[1-9][0-9]{0,2}", layer) for layer in layers),
+    need(isinstance(layers, dict) and len(layers) <= 1024
+         and all(re.fullmatch("0|[1-9][0-9]{0,3}", layer) and int(layer) < 1024 for layer in layers),
          "invalid layer IDs")
     for layer, target in layers.items():
         need(target in TARGETS,
              f"unsupported native HGN types: layer {layer} requests {target!r}; "
              f"supported types are {', '.join(TARGETS)} (HT43 is a profile, not a codec)")
+    tensors_override = recipe.get("tensors")
+    if tensors_override is not None:
+        need(isinstance(tensors_override, dict) and len(tensors_override) <= 16384,
+             "invalid tensor overrides")
+        for tname, target in tensors_override.items():
+            need(isinstance(tname, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,255}", tname)
+                 and not tname.startswith(".") and ".." not in tname,
+                 f"invalid tensor override name: {tname!r}")
+            need(target in TARGETS,
+                 f"unsupported native HGN type for tensor {tname}: {target!r}")
     need("default_type" not in recipe or recipe["default_type"] in DEFAULT_TARGETS,
          "invalid default native HGN type; HT3 and HT4 are layer overrides only")
     return recipe, hashlib.sha256(raw).hexdigest()
@@ -155,81 +166,159 @@ def check_tokenizer(path, vocab_size, model_label):
          f"tokenizer vocabulary IDs exceed {model_label} embeddings")
 
 
+_HGN_LAYER_PATTERNS = (
+    re.compile(r"^(?:language_model\.)?model\.layers\.([0-9]+)\."),
+    re.compile(r"^transformer\.h\.([0-9]+)\."),
+    re.compile(r"^gpt_neox\.layers\.([0-9]+)\."),
+    re.compile(r"^model\.decoder\.layers\.([0-9]+)\."),
+)
+
+
+def _layer_id(name):
+    for pattern in _HGN_LAYER_PATTERNS:
+        m = pattern.match(name)
+        if m:
+            return m.group(1)
+    return None
+
+
+def _arch_label(config):
+    archs = config.get("architectures")
+    if isinstance(archs, list) and len(archs) == 1 and isinstance(archs[0], str) and archs[0]:
+        return archs[0]
+    model_type = config.get("model_type")
+    if isinstance(model_type, str) and model_type:
+        return model_type
+    raise ValueError("config.json must declare architectures or model_type")
+
+
+def _vocab_size(config):
+    text = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
+    vocab = text.get("vocab_size") if isinstance(text, dict) else None
+    return vocab if type(vocab) is int and vocab > 0 else None
+
+
 def tensor_plan(tensors, recipe, config):
-    model_type = config.get("model_type") if isinstance(config, dict) else None
-    need(model_type in ARCHITECTURES and config.get("architectures") == [ARCHITECTURES[model_type]]
-         and not any(config.get(k) for k in (
-             "auto_map", "quantization_config", "vision_config", "text_config", "num_local_experts",
-             "mlp_bias", "rope_scaling",
-         )), "only dense LlamaForCausalLM or Qwen2ForCausalLM without custom code or RoPE scaling is supported")
-    qwen2 = model_type == "qwen2"
-    label = "Qwen2" if qwen2 else "Llama"
-    need(not config.get("use_sliding_window") and config.get("attention_bias", qwen2) is qwen2,
-         f"unsupported {label} attention configuration")
+    need(isinstance(config, dict), "invalid config.json")
+    text_cfg = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
+    need(not any(c.get(k) for c in (config, text_cfg) for k in ("auto_map", "quantization_config")),
+         "custom remote code and pre-quantized checkpoints are not supported")
+    model_type = config.get("model_type")
+    strict_dense = (
+        model_type in ARCHITECTURES
+        and config.get("architectures") == [ARCHITECTURES[model_type]]
+        and not any(config.get(k) for k in (
+            "vision_config", "text_config", "num_local_experts",
+            "mlp_bias", "rope_scaling", "use_sliding_window",
+        ))
+        and config.get("attention_bias", model_type == "qwen2") is (model_type == "qwen2")
+        and not (model_type == "qwen2" and config.get("tie_word_embeddings", False))
+        and not recipe.get("tensors")
+    )
+    assigned = recipe["layers"]
+    tensors_override = recipe.get("tensors") or {}
+    default = recipe.get("default_type")
 
-    def dim(key, limit):
-        value = config.get(key)
-        need(type(value) is int and 0 < value <= limit, f"invalid {label} config field: {key}")
-        return value
+    if strict_dense:
+        qwen2 = model_type == "qwen2"
+        label = "Qwen2" if qwen2 else "Llama"
 
-    hidden = dim("hidden_size", 8192 if qwen2 else 65536)
-    ffn = dim("intermediate_size", 32768 if qwen2 else 65536)
-    heads = dim("num_attention_heads", min(hidden, 128) if qwen2 else hidden)
-    kv_heads = dim("num_key_value_heads", heads) if qwen2 or "num_key_value_heads" in config else heads
-    depth = dim("num_hidden_layers", 64 if qwen2 else 256)
-    vocab = dim("vocab_size", 262144 if qwen2 else 1 << 20)
-    dim("max_position_embeddings", 1 << 24)
-    head_dim = hidden // heads
-    need(hidden % heads == heads % kv_heads == head_dim % 2 == 0
-         and config.get("head_dim", head_dim) == head_dim, f"unsupported {label} attention dimensions")
-    tied = config.get("tie_word_embeddings", False)
-    need(config.get("hidden_act", "silu") == "silu"
-         and type(tied) is bool and not (qwen2 and tied), f"unsupported {label} topology")
-    shapes = {"model.embed_tokens.weight": (vocab, hidden), "model.norm.weight": (hidden,)}
-    if not tied or "lm_head.weight" in tensors:
-        shapes["lm_head.weight"] = (vocab, hidden)
-    assigned, default = recipe["layers"], recipe.get("default_type")
-    need(all(int(layer) < depth for layer in assigned), f"layer ID outside {label} topology")
-    if qwen2:
-        need(default is not None, "Qwen2 recipe requires default_type for embeddings, head and unoverridden matrices")
-    per_matrix = {"model.embed_tokens.weight": default, "lm_head.weight": default} if qwen2 else {}
-    for layer in range(depth):
-        target = assigned.get(str(layer), default)
-        need(target is not None, f"missing layer assignment: {layer}")
-        prefix = f"model.layers.{layer}."
-        for suffix, shape in {
-            "self_attn.q_proj": (hidden, hidden),
-            "self_attn.k_proj": (kv_heads * head_dim, hidden),
-            "self_attn.v_proj": (kv_heads * head_dim, hidden),
-            "self_attn.o_proj": (hidden, hidden),
-            "mlp.gate_proj": (ffn, hidden),
-            "mlp.up_proj": (ffn, hidden),
-            "mlp.down_proj": (hidden, ffn),
-        }.items():
-            name = prefix + suffix + ".weight"
-            shapes[name], per_matrix[name] = shape, target
-            if qwen2 and suffix in ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"):
-                shapes[prefix + suffix + ".bias"] = shape[:1]
-        for norm in ("input_layernorm", "post_attention_layernorm"):
-            shapes[prefix + norm + ".weight"] = (hidden,)
-    missing, extra = shapes.keys() - tensors.keys(), tensors.keys() - shapes.keys()
-    need(not missing and not extra,
-         f"incomplete or unsupported {label} tensor topology: missing={sorted(missing)}, extra={sorted(extra)}")
+        def dim(key, limit):
+            value = config.get(key)
+            need(type(value) is int and 0 < value <= limit, f"invalid {label} config field: {key}")
+            return value
+
+        hidden = dim("hidden_size", 8192 if qwen2 else 65536)
+        ffn = dim("intermediate_size", 32768 if qwen2 else 65536)
+        heads = dim("num_attention_heads", min(hidden, 128) if qwen2 else hidden)
+        kv_heads = dim("num_key_value_heads", heads) if qwen2 or "num_key_value_heads" in config else heads
+        depth = dim("num_hidden_layers", 64 if qwen2 else 256)
+        vocab = dim("vocab_size", 262144 if qwen2 else 1 << 20)
+        dim("max_position_embeddings", 1 << 24)
+        head_dim = hidden // heads
+        need(hidden % heads == heads % kv_heads == head_dim % 2 == 0
+             and config.get("head_dim", head_dim) == head_dim, f"unsupported {label} attention dimensions")
+        tied = config.get("tie_word_embeddings", False)
+        need(config.get("hidden_act", "silu") == "silu" and type(tied) is bool, f"unsupported {label} topology")
+        shapes = {"model.embed_tokens.weight": (vocab, hidden), "model.norm.weight": (hidden,)}
+        if not tied or "lm_head.weight" in tensors:
+            shapes["lm_head.weight"] = (vocab, hidden)
+        need(all(int(layer) < depth for layer in assigned), f"layer ID outside {label} topology")
+        if qwen2:
+            need(default is not None, "Qwen2 recipe requires default_type for embeddings, head and unoverridden matrices")
+        per_matrix = {"model.embed_tokens.weight": default, "lm_head.weight": default} if qwen2 else {}
+        for layer in range(depth):
+            target = assigned.get(str(layer), default)
+            need(target is not None, f"missing layer assignment: {layer}")
+            prefix = f"model.layers.{layer}."
+            for suffix, shape in {
+                "self_attn.q_proj": (hidden, hidden),
+                "self_attn.k_proj": (kv_heads * head_dim, hidden),
+                "self_attn.v_proj": (kv_heads * head_dim, hidden),
+                "self_attn.o_proj": (hidden, hidden),
+                "mlp.gate_proj": (ffn, hidden),
+                "mlp.up_proj": (ffn, hidden),
+                "mlp.down_proj": (hidden, ffn),
+            }.items():
+                name = prefix + suffix + ".weight"
+                shapes[name], per_matrix[name] = shape, target
+                if qwen2 and suffix in ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"):
+                    shapes[prefix + suffix + ".bias"] = shape[:1]
+            for norm in ("input_layernorm", "post_attention_layernorm"):
+                shapes[prefix + norm + ".weight"] = (hidden,)
+        missing, extra = shapes.keys() - tensors.keys(), tensors.keys() - shapes.keys()
+        need(not missing and not extra,
+             f"incomplete or unsupported {label} tensor topology: missing={sorted(missing)}, extra={sorted(extra)}")
+        plan = []
+        for name, t in sorted(tensors.items()):
+            need(t.shape == shapes[name], f"incorrect {label} tensor shape: {name}")
+            need(t.dtype in FLOAT_BYTES, f"unsupported source tensor dtype: {name} ({t.dtype})")
+            if qwen2 and len(t.shape) == 1:
+                need(t.dtype == "F32", f"{name}: Qwen2 recipe requires source F32 vectors (no silent widening)")
+            target = per_matrix.get(name, t.dtype)
+            if target == "Q8G64":
+                need(t.shape[-1] % 64 == 0, f"Q8G64 probes require columns divisible by 64: {name}")
+            elif target in TRELLIS_BITS:
+                need(len(t.shape) == 2 and all(128 <= d <= 2**24 and d % 128 == 0 for d in t.shape),
+                     f"{target} requires rows and columns divisible by 128: {name} {t.shape}")
+            else:
+                need(FLOAT_BYTES[target] <= FLOAT_BYTES[t.dtype], f"widening is not supported: {name}")
+            plan.append({"name": name, "shape": t.shape, "dtype": t.dtype, "target": target})
+        return plan
+
+    label = _arch_label(config)
+    matched_layers = set()
+    matched_tensors = set()
     plan = []
     for name, t in sorted(tensors.items()):
-        need(t.shape == shapes[name], f"incorrect {label} tensor shape: {name}")
+        if name in tensors_override:
+            matched_tensors.add(name)
+            target = tensors_override[name]
+        elif t.dtype not in FLOAT_BYTES:
+            # Keep integral tables (e.g. PLE index tables) in their source dtype.
+            plan.append({"name": name, "shape": t.shape, "dtype": t.dtype, "target": t.dtype})
+            continue
+        elif len(t.shape) == 1:
+            target = t.dtype
+        else:
+            lid = _layer_id(name)
+            if lid is not None:
+                matched_layers.add(lid)
+                target = assigned.get(lid, default if default is not None else t.dtype)
+            else:
+                target = default if default is not None else t.dtype
         need(t.dtype in FLOAT_BYTES, f"unsupported source tensor dtype: {name} ({t.dtype})")
-        if qwen2 and len(t.shape) == 1:
-            need(t.dtype == "F32", f"{name}: Qwen2 recipe requires source F32 vectors (no silent widening)")
-        target = per_matrix.get(name, t.dtype)
         if target == "Q8G64":
-            need(t.shape[-1] % 64 == 0, f"Q8G64 probes require columns divisible by 64: {name}")
+            need(t.shape[-1] % 64 == 0, f"Q8G64 requires columns divisible by 64: {name}")
         elif target in TRELLIS_BITS:
             need(len(t.shape) == 2 and all(128 <= d <= 2**24 and d % 128 == 0 for d in t.shape),
                  f"{target} requires rows and columns divisible by 128: {name} {t.shape}")
         else:
             need(FLOAT_BYTES[target] <= FLOAT_BYTES[t.dtype], f"widening is not supported: {name}")
         plan.append({"name": name, "shape": t.shape, "dtype": t.dtype, "target": target})
+    need(bool(plan), f"no tensors found for {label}")
+    need(assigned.keys() <= matched_layers, f"layer ID outside {label} topology")
+    need(tensors_override.keys() <= matched_tensors, f"unknown tensor override for {label}")
     return plan
 
 
@@ -268,8 +357,12 @@ def checked_plan(source, recipe, assets, stage):
     assets_hashes = copy_assets(source, assets, stage)
     cfg = parse_json((stage / "config.json").read_bytes())
     plan = tensor_plan(source.tensors, recipe, cfg)
-    label = "Qwen2" if cfg["model_type"] == "qwen2" else "Llama"
-    check_tokenizer(stage / "tokenizer.json", cfg["vocab_size"], label)
+    label = ("Qwen2" if cfg.get("model_type") == "qwen2"
+             else "Llama" if cfg.get("model_type") == "llama"
+             else _arch_label(cfg))
+    vocab = _vocab_size(cfg)
+    if vocab is not None:
+        check_tokenizer(stage / "tokenizer.json", vocab, label)
     return assets_hashes, cfg, plan
 
 
@@ -295,7 +388,7 @@ def compile_recipe(source_path, recipe_path, assets, helper, work):
         # per-tensor metadata with at most two named rotation planes.
         sizes.update(asset_bytes=asset_bytes, receipt_max_bytes=4096 + 2048 * len(plan))
     source.check_current()
-    return {"architecture": cfg["architectures"][0], "asset_sha256": asset_hashes,
+    return {"architecture": _arch_label(cfg), "asset_sha256": asset_hashes,
             "recipe_sha256": recipe_sha, "tensors": plan, "sizes": sizes,
             "trellis": {"spec_commit": TRELLIS_SPEC_COMMIT,
                         "encoder_sha256": TRELLIS_ENCODER_SHA256}}
@@ -316,7 +409,7 @@ def verify(source_path, recipe_path, output, assets, helper, work):
             for name in [*asset_hashes, "model.hgn", RECEIPT]:
                 with open_at(root, [name], OPEN_FILE) as fd:
                     info = os.fstat(fd)
-                    limit = (128 << 20) if name == "model.hgn" else (
+                    limit = (1 << 40) if name == "model.hgn" else (
                         (8 << 20) if name == RECEIPT else ASSETS[name])
                     need(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
                          and 0 < info.st_size <= limit, f"invalid HGN archive member: {name}")
@@ -425,10 +518,10 @@ def make_receipt(recipe, recipe_sha, assets, plan, source_hashes, native, model,
     receipt = {
         "schema": "brewery.layer-quant-hgn.receipt.v1",
         "source_sha256": recipe["source_sha256"], "recipe_sha256": recipe_sha,
-        "format": "native_hgn_v2", "architecture": config["architectures"][0],
+        "format": "native_hgn_v2", "architecture": _arch_label(config),
         "structural_reader_verified": True,
         "runtime_load_verified": False,
-        "runtime_blocker": f"Halogen native HgnSource does not support {config['architectures'][0]}",
+        "runtime_blocker": f"Halogen native HgnSource does not support {_arch_label(config)}",
         "model": {"path": "model.hgn", "bytes": size, "sha256": model_sha},
         "asset_sha256": assets, "tensors": details,
     }

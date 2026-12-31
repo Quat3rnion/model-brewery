@@ -58,7 +58,7 @@ const PRESETS: &[(&str, u64)] = &[
     ("Q4_K", 15),
     ("Q5_K", 17),
 ];
-const IMATRIX_REQUIRED: &[&str] = &[
+pub(super) const IMATRIX_REQUIRED: &[&str] = &[
     "IQ1_M", "IQ1_S", "IQ2_M", "IQ2_S", "IQ2_XS", "IQ2_XXS", "IQ3_XS", "IQ3_XXS", "Q2_K_S",
 ];
 // llama_ftype (general.file_type), NOT the GGML tensor type number.
@@ -116,7 +116,7 @@ impl Tool {
         })
     }
 
-    fn rocmfpx(work: &Path) -> Result<Self> {
+    pub(super) fn rocmfpx(work: &Path) -> Result<Self> {
         const VAR: &str = "BREWERY_GGUF_ROCMFPX_QUANTIZER";
         const SHA: &str = "BREWERY_GGUF_ROCMFPX_SHA256";
         Self::pinned(work, VAR, SHA, "rocmfpx-quantize", "ROCmFPX quantizer")
@@ -355,7 +355,7 @@ fn run_inner(job: &Job, cwd: &Path, progress: &Progress, probe: bool) -> Result<
         None
     };
     ensure!(
-        options.tensor_types.len() <= 256,
+        options.tensor_types.len() <= 16384,
         "too many GGUF tensor overrides"
     );
     for (name, ty) in &options.tensor_types {
@@ -370,10 +370,6 @@ fn run_inner(job: &Job, cwd: &Path, progress: &Progress, probe: bool) -> Result<
                 .chain(options.tensor_types.values())
                 .any(|ty| IMATRIX_REQUIRED.contains(&ty.as_str())),
         "this GGUF selection requires a registered imatrix"
-    );
-    ensure!(
-        !matches!(preset, 0 | 1 | 32) || options.tensor_types.is_empty(),
-        "floating-point presets do not support tensor overrides"
     );
     let scratch = tempfile::Builder::new().prefix(".gguf-").tempdir_in(cwd)?;
     let work = scratch.path();
@@ -471,12 +467,8 @@ fn run_inner(job: &Job, cwd: &Path, progress: &Progress, probe: bool) -> Result<
         );
         if qwen4 {
             ensure!(
-                hf["llama_cpp_commit"] == QWEN4_REVISION
-                    && !fork
-                    && matches!(preset, 7 | 15 | 17 | 18 | 32)
-                    && options.tensor_types.is_empty()
-                    && imatrix.is_none(),
-                "Qwen4 GGUF supports BF16, Q8_0, Q6_K, Q5_K_M and Q4_K_M without overrides or imatrix"
+                hf["llama_cpp_commit"] == QWEN4_REVISION && !fork,
+                "Qwen4 GGUF requires the pinned upstream encoder"
             );
         }
         if probe {
@@ -516,7 +508,7 @@ fn run_inner(job: &Job, cwd: &Path, progress: &Progress, probe: bool) -> Result<
                 scratch_private,
                 options.component.as_deref(),
                 if qwen4 {
-                    Some(ids[0].sha256.as_str())
+                    ids.first().map(|id| id.sha256.as_str())
                 } else {
                     None
                 },
@@ -674,9 +666,7 @@ fn run_inner(job: &Job, cwd: &Path, progress: &Progress, probe: bool) -> Result<
             // require 256, while Q8_0 needs 32; explicitly plan Q8_0 instead
             // of allowing a silent upstream fallback for this known tensor.
             let mut planned_overrides = options.tensor_types.clone();
-            if qwen4 && matches!(preset, 7 | 15 | 17 | 18)
-                || qwen4_gguf && !matches!(preset, 1 | 32)
-            {
+            if (qwen4 || qwen4_gguf) && !matches!(preset, 1 | 32) {
                 for name in fp.tensors.keys().filter(|name| {
                     name.ends_with(".ple_conv1d.weight")
                         && !options.tensor_types.contains_key(*name)
@@ -686,8 +676,8 @@ fn run_inner(job: &Job, cwd: &Path, progress: &Progress, probe: bool) -> Result<
                     planned_overrides.insert(name.clone(), "BF16".into());
                 }
             }
-            if (qwen4 && matches!(preset, 15 | 17 | 18)
-                || qwen4_gguf && !matches!(preset, 1 | 32 | 2 | 3 | 7 | 8 | 9 | 25 | 38 | 40))
+            if (qwen4 || qwen4_gguf)
+                && !matches!(preset, 1 | 32 | 2 | 3 | 7 | 8 | 9 | 25 | 38 | 40)
                 && !options
                     .tensor_types
                     .contains_key("per_layer_token_embd.weight")
@@ -701,7 +691,7 @@ fn run_inner(job: &Job, cwd: &Path, progress: &Progress, probe: bool) -> Result<
                 cmd.args(["--tensor-type", "^per_layer_token_embd\\.weight$=Q8_0"]);
                 planned_overrides.insert("per_layer_token_embd.weight".into(), "Q8_0".into());
             }
-            if qwen4_gguf
+            if (qwen4 || qwen4_gguf)
                 && matches!(
                     options.gguf_type.as_str(),
                     "IQ1_S"
@@ -771,7 +761,7 @@ fn run_inner(job: &Job, cwd: &Path, progress: &Progress, probe: bool) -> Result<
                 Ok(BTreeMap::new())
             }
         };
-        let direct = mmproj || qwen4 && preset == 32;
+        let direct = mmproj || (qwen4 && preset == 32 && options.tensor_types.is_empty());
         let expected = if direct {
             fp.tensors
                 .iter()
@@ -1005,7 +995,7 @@ fn report_artifact(cwd: &Path, progress: &Progress, report: &Value, kind: &str) 
     Ok(integrity::identify_output(&path, progress)?.artifact(&path, "report"))
 }
 
-fn escape_exact(name: &str) -> String {
+pub(super) fn escape_exact(name: &str) -> String {
     let mut out = String::new();
     for b in name.bytes() {
         // llama-quantize lowercases the pattern, so hex-escape uppercase.

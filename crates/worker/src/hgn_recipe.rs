@@ -9,6 +9,19 @@ pub const OUTPUT: &str = "converted.hgn-bundle";
 pub const HELPER: &str = "BREWERY_LAYER_HGN_HELPER";
 pub const HELPER_SHA: &str = "BREWERY_LAYER_HGN_HELPER_SHA256";
 
+pub const MAX_LAYER_OVERRIDES: usize = 1024;
+pub const MAX_TENSOR_OVERRIDES: usize = 16384;
+
+fn valid_tensor_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && !name.starts_with('.')
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
 pub fn policy(value: &Value) -> Result<(), String> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -17,23 +30,34 @@ pub fn policy(value: &Value) -> Result<(), String> {
         source_sha256: String,
         default_type: String,
         layers: BTreeMap<String, String>,
+        #[serde(default)]
+        tensors: BTreeMap<String, String>,
     }
     let recipe: Recipe =
         serde_json::from_value(value.clone()).map_err(|_| "invalid native HGN layer recipe")?;
     let baseline = |ty: &str| matches!(ty, "F32" | "F16" | "BF16" | "Q8G64");
+    let quantized = |ty: &str| matches!(ty, "Q8G64" | "HT3" | "HT4");
     let trellis = |ty: &str| matches!(ty, "HT3" | "HT4");
+    let has_quantized = quantized(&recipe.default_type)
+        || recipe.layers.values().any(|ty| quantized(ty))
+        || recipe.tensors.values().any(|ty| quantized(ty));
     if recipe.schema != "brewery.layer-quant.v1"
         || !crate::is_digest(&recipe.source_sha256)
         || !baseline(&recipe.default_type)
-        || recipe.layers.len() > 256
-        || !recipe.layers.values().any(|ty| trellis(ty))
+        || recipe.layers.len() > MAX_LAYER_OVERRIDES
+        || recipe.tensors.len() > MAX_TENSOR_OVERRIDES
+        || !has_quantized
         || recipe.layers.iter().any(|(id, ty)| {
             !id.parse::<u32>()
-                .is_ok_and(|n| n < 256 && n.to_string() == *id)
+                .is_ok_and(|n| n < MAX_LAYER_OVERRIDES as u32 && n.to_string() == *id)
                 || !(baseline(ty) || trellis(ty))
         })
+        || recipe
+            .tensors
+            .iter()
+            .any(|(name, ty)| !valid_tensor_name(name) || !(baseline(ty) || trellis(ty)))
     {
-        return Err("managed native HGN recipes require an HT3 or HT4 layer override and a supported default type".into());
+        return Err("managed native HGN recipes require a quantized target (Q8G64, HT3 or HT4) and a supported default type".into());
     }
     Ok(())
 }

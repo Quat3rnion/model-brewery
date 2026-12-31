@@ -281,14 +281,19 @@ impl Conversion {
             {
                 return Err("layer_recipe cannot be combined with other options, a profile or a decode backend".into());
             }
-            if !matches!(source.kind.as_str(), "hf" | "safetensors")
+            let allowed_source = if request.format == Format::Gguf {
+                matches!(source.kind.as_str(), "hf" | "safetensors" | "gguf")
+            } else {
+                matches!(source.kind.as_str(), "hf" | "safetensors")
+            };
+            if !allowed_source
                 || request
                     .host
                     .as_deref()
                     .is_some_and(|host| host != source.host)
                 || inputs.iter().any(|input| input.host != source.host)
             {
-                return Err("layer_recipe requires indexed HF or standalone SafeTensors with assets, on the source worker, without an imatrix".into());
+                return Err("layer_recipe requires a supported source on the source worker".into());
             }
             if request.format.is_hgn() {
                 hgn_recipe::policy(policy)?;
@@ -301,10 +306,11 @@ impl Conversion {
                     return Err("native HGN recipes require one indexed HF source or standalone SafeTensors with registered assets".into());
                 }
             } else {
-                if crate::gguf::input_layout(&inputs, false)?.is_some() {
-                    return Err("GGUF layer recipes do not accept an imatrix".into());
+                let matrix = crate::gguf::input_layout(&inputs, false)?;
+                let meta = crate::gguf::layer_recipe(policy)?;
+                if meta.requires_imatrix && matrix.is_none() {
+                    return Err("this GGUF layer recipe requires a registered imatrix".into());
                 }
-                crate::gguf::layer_recipe(policy)?;
             }
         }
         let gguf = if request.format == Format::Gguf && layer_recipe.is_none() {
@@ -442,6 +448,8 @@ impl Conversion {
                 inputs.insert(1, output.ok_or("GGUF output missing")?);
             }
             if let Some(policy) = self.options.get("layer_recipe") {
+                let matrix = crate::gguf::input_layout(&inputs, verify)?;
+                let meta = crate::gguf::layer_recipe(policy)?;
                 let (mut job, mut envelope) = NewJob {
                     kind: stage.into(),
                     host: Some(self.host.clone()),
@@ -456,6 +464,17 @@ impl Conversion {
                 envelope
                     .options
                     .insert("output_format".into(), "gguf".into());
+                if let Some(index) = matrix {
+                    envelope.options.insert("imatrix".into(), json!(index));
+                }
+                if let Some(family) = meta.encoder_family {
+                    envelope
+                        .options
+                        .insert("encoder_family".into(), json!(family));
+                    envelope
+                        .options
+                        .insert("encoder_revision".into(), json!(meta.encoder_revision));
+                }
                 if let Some(plan) = recipe {
                     envelope
                         .options

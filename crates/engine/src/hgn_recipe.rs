@@ -119,7 +119,7 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     let size = |name: &str| {
         sizes[name]
             .as_u64()
-            .filter(|&n| (1..=128 << 20).contains(&n))
+            .filter(|&n| (1..=1u64 << 40).contains(&n))
             .with_context(|| format!("invalid native HGN plan size: {name}"))
     };
     let model_bytes = size("model_bytes")?;
