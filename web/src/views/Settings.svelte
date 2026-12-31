@@ -2,6 +2,7 @@
   import { SvelteMap } from 'svelte/reactivity';
   import Infrastructure from '../components/Infrastructure.svelte';
   import HfTokenSettings from '../components/HfTokenSettings.svelte';
+  import HfTokenVaultSettings from '../components/HfTokenVaultSettings.svelte';
   import AgentProviderSettings from '../components/AgentProviderSettings.svelte';
   import Blockers from '../components/Blockers.svelte';
   import FieldError from '../components/FieldError.svelte';
@@ -39,7 +40,7 @@
   const unsaved = $derived(Object.values(edits).some((edit) => hostDirty(edit.draft, edit.base)) || otherDrafts.size > 0);
   unsavedChanges(() => unsaved);
   function confirmRefresh(clearToken = false) {
-    const message = clearToken && otherDrafts.has('token')
+    const message = clearToken && (otherDrafts.has('token') || otherDrafts.has('hf-vault-token'))
       ? 'Refresh token status and discard the unsaved token?'
       : 'Refresh saved settings? Your unsaved edits stay in the form.';
     return !unsaved || window.confirm(message);
@@ -409,6 +410,7 @@
   <Infrastructure hostId={selectedId} selectHost={select} {confirmRefresh} {trackDraft} {focusRequest} settingsLoaded={loaded}
     clearFocus={() => focusRequest = ''} refreshReadiness={load} />
   <HfTokenSettings confirmRefresh={() => confirmRefresh(true)} onDirty={(dirty) => trackDraft('token', '', dirty)} />
+  <HfTokenVaultSettings confirmRefresh={() => confirmRefresh(true)} onDirty={(dirty) => trackDraft('hf-vault-token', '', dirty)} />
   <AgentProviderSettings confirmRefresh={() => confirmRefresh()} onDirty={(dirty) => trackDraft('agent-provider', '', dirty)} />
 </div>
 

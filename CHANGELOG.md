@@ -6,6 +6,9 @@ This file records the notable changes to Model Brewery. The format follows [Keep
 
 ### Added
 
+- **Automation flows**: `#/flows` runs durable branching DAG pipelines (up to 16 steps) with templates for **Stock + Rogue Abliterated → Quantize → HF Upload**, **Quantize → HF Upload**, and **Custom DAG**. Flows support explicit `approval_gate` review (with optional `override_reason`), launch-time pre-authorization restricted to `passed` and verified outputs, inline `rotation_search` Round 1 review controls, live `publish_hf` progress bars with MB/s rate, cancellation confirmation, and restart-safe execution. All outputs are labeled not release-qualified.
+- **Encrypted Hugging Face publishing token vault**: Settings manages the AES-256-GCM controller vault (`/api/settings/hf-token`) for Flows and `publish_hf` without returning or rendering plaintext tokens after save or exposing them to MCP.
+
 - **Rotate neurons**: import a list of 90 degree MLP column rotations (also a Rogue `edits.json`) and apply it to standalone SafeTensors or indexed Qwen4 MoE scratch, with `rotate_neurons` over REST, MCP and the Edits page. The edit can weaken safeguards and reduce accuracy.
 
 - **Neuron scores**: `score_neurons` makes a rotation list from the judged answers of one revision, over REST, MCP and the Edits page, with the Rogue score, guard, partner choice and drift limit. It runs on the pinned Qwen4 CPU runtime and changes no model. Not release-qualified.
