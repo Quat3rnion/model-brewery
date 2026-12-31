@@ -47,9 +47,9 @@
   });
   const rate = $derived(measured?.rate ?? null);
   const eta = $derived(measured?.eta ?? null);
-  let lastUploadKey = $state<string | null>(null);
+  let lastUploadKey: string | null = null;
   let prevUploadSample = $state<UploadProgressSample | null>(null);
-  let currUploadSample = $state<UploadProgressSample | null>(null);
+  let currUploadSample: UploadProgressSample | null = null;
   $effect(() => {
     if (!detail || !isHfPublishPhase(detail.phase) || detail.unit !== 'bytes' || !measuring) {
       lastUploadKey = null;

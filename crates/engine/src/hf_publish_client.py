@@ -9,8 +9,7 @@ from pathlib import Path
 
 # Exit codes: 3 import, 4 refused, 5 the branch moved, 6 transport.
 try:
-    from huggingface_hub import CommitOperationAdd, HfApi
-    from huggingface_hub.errors import HfHubHTTPError
+    import huggingface_hub  # noqa: F401
 except ImportError:
     sys.exit(3)
 
@@ -61,6 +60,10 @@ class _UploadTracker:
             self._current_file = self._names[0] if self._names else None
             self._write(force=True)
 
+    def on_bar_reset(self, bar_id):
+        with self._lock:
+            self._bars[bar_id] = 0
+
     def on_update(self, bar_id, bar_n, matched_file, bar_total):
         if bar_n < 0:
             return
@@ -68,16 +71,20 @@ class _UploadTracker:
             prev_n = self._bars.get(bar_id, 0)
             if bar_n > prev_n:
                 self._bars[bar_id] = bar_n
-                self._bytes = min(self._total, self._bytes + (bar_n - prev_n)) if self._total > 0 else self._bytes + (bar_n - prev_n)
+                self._bytes = (
+                    min(self._total, self._bytes + (bar_n - prev_n))
+                    if self._total > 0
+                    else self._bytes + (bar_n - prev_n)
+                )
             if matched_file is not None:
                 self._current_file = matched_file
-                if bar_total and bar_n >= bar_total:
+                if bar_total is not None and bar_total > 0 and bar_n >= bar_total:
                     self._done_files.add(matched_file)
             self._write(force=False)
 
-    def on_close(self, bar_id, matched_file):
+    def on_close(self, bar_id, matched_file, bar_n, bar_total):
         with self._lock:
-            if matched_file is not None:
+            if matched_file is not None and (bar_total is None or bar_n >= bar_total):
                 self._done_files.add(matched_file)
             self._bars.pop(bar_id, None)
             self._write(force=True)
@@ -118,14 +125,32 @@ class _UploadTracker:
 tracker = _UploadTracker(progress_path, files, total_bytes)
 
 
+def _patch_tqdm_references(orig_tqdm, tracked_tqdm):
+    for mod in list(sys.modules.values()):
+        if mod is None or not getattr(mod, "__name__", "").startswith("huggingface_hub"):
+            continue
+        try:
+            items = list(vars(mod).items())
+        except TypeError:
+            continue
+        for attr, value in items:
+            if attr.startswith("__") and attr.endswith("__"):
+                continue
+            if value is orig_tqdm:
+                try:
+                    setattr(mod, attr, tracked_tqdm)
+                except Exception:
+                    pass
+
+
 def _install_progress_hook():
     try:
         import huggingface_hub.utils.tqdm as hf_tqdm_mod
     except Exception:
-        return
+        return None
     orig_tqdm = getattr(hf_tqdm_mod, "tqdm", None)
     if orig_tqdm is None:
-        return
+        return None
 
     class _TrackedTqdm(orig_tqdm):
         def __init__(self, *args, **kwargs):
@@ -133,37 +158,56 @@ def _install_progress_hook():
                 kwargs.get("unit") == "B" or kwargs.get("unit_scale") is True
             )
             self._brewery_file = tracker.match_file(kwargs.get("desc"))
+            self._brewery_n = float(kwargs.get("initial") or 0)
+            self._brewery_total = kwargs.get("total")
             kwargs["disable"] = True
             super().__init__(*args, **kwargs)
 
         def update(self, n=1):
             res = super().update(n)
             if self._brewery_is_bytes and isinstance(n, (int, float)) and n > 0:
+                self._brewery_n += n
                 tracker.on_update(
                     id(self),
-                    int(getattr(self, "n", 0)),
+                    int(self._brewery_n),
                     self._brewery_file,
-                    getattr(self, "total", None),
+                    self._brewery_total,
                 )
             return res
 
+        def reset(self, total=None):
+            self._brewery_n = 0.0
+            if total is not None:
+                self._brewery_total = total
+            if self._brewery_is_bytes:
+                tracker.on_bar_reset(id(self))
+            return super().reset(total=total)
+
         def close(self):
             if self._brewery_is_bytes:
-                tracker.on_close(id(self), self._brewery_file)
+                tracker.on_close(
+                    id(self),
+                    self._brewery_file,
+                    int(self._brewery_n),
+                    self._brewery_total,
+                )
             return super().close()
 
     hf_tqdm_mod.tqdm = _TrackedTqdm
-    for mod in list(sys.modules.values()):
-        if mod is None or not getattr(mod, "__name__", "").startswith("huggingface_hub"):
-            continue
-        if getattr(mod, "tqdm", None) is orig_tqdm:
-            try:
-                setattr(mod, "tqdm", _TrackedTqdm)
-            except Exception:
-                pass
+    _patch_tqdm_references(orig_tqdm, _TrackedTqdm)
+    return orig_tqdm, _TrackedTqdm
 
 
-_install_progress_hook()
+_tqdm_hook = _install_progress_hook()
+
+try:
+    from huggingface_hub import CommitOperationAdd, HfApi
+    from huggingface_hub.errors import HfHubHTTPError
+except ImportError:
+    sys.exit(3)
+
+if _tqdm_hook is not None:
+    _patch_tqdm_references(*_tqdm_hook)
 
 hub = HfApi(endpoint=request["endpoint"], token=request["token"])
 for attempt in range(3):

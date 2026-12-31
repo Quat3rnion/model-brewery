@@ -756,4 +756,127 @@ mod tests {
         assert_eq!(sample.files_completed, 1);
         assert_eq!(sample.current_file, None);
     }
+
+    #[test]
+    fn tracked_tqdm_reports_incremental_bytes_when_disabled_and_patches_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let progress_path = dir.path().join("upload-progress.json");
+        let client_path = dir.path().join("client.py");
+        fs::write(&client_path, include_str!("hf_publish_client.py")).unwrap();
+
+        let harness = r#"
+import json, pathlib, sys, types
+from types import SimpleNamespace as NS
+
+class DisabledShortCircuitTqdm:
+    def __init__(self, *args, **kwargs):
+        self.disable = bool(kwargs.get("disable", False))
+        self.total = kwargs.get("total")
+        self.n = kwargs.get("initial", 0)
+    def update(self, n=1):
+        if self.disable:
+            return
+        self.n += n
+    def reset(self, total=None):
+        self.n = 0
+        if total is not None:
+            self.total = total
+    def close(self):
+        pass
+
+hub = types.ModuleType("huggingface_hub")
+utils = types.ModuleType("huggingface_hub.utils")
+tqdm_mod = types.ModuleType("huggingface_hub.utils.tqdm")
+lfs_mod = types.ModuleType("huggingface_hub.utils._lfs")
+errors = types.ModuleType("huggingface_hub.errors")
+
+tqdm_mod.tqdm = DisabledShortCircuitTqdm
+utils.tqdm = tqdm_mod
+# Simulate an aliased import like `from .utils.tqdm import tqdm as hf_tqdm`
+lfs_mod.hf_tqdm = DisabledShortCircuitTqdm
+
+class Status(Exception):
+    def __init__(self, code):
+        self.response = NS(status_code=code)
+
+errors.HfHubHTTPError = Status
+hub.CommitOperationAdd = lambda **kwargs: NS(**kwargs)
+
+progress_file = pathlib.Path(sys.argv[2])
+
+class API:
+    def __init__(self, endpoint, token):
+        self.endpoint, self.token = endpoint, token
+    def create_commit(self, **kwargs):
+        # Verify the aliased reference was patched to _TrackedTqdm
+        assert lfs_mod.hf_tqdm is not DisabledShortCircuitTqdm, "aliased hf_tqdm not patched"
+        bar1 = lfs_mod.hf_tqdm(total=1000, unit="B", desc="weights.gguf")
+        assert bar1.disable is True
+        bar1.update(300)
+        mid = json.loads(progress_file.read_text())
+        assert mid["bytes_uploaded"] == 300, mid
+        assert mid["files_completed"] == 0, mid
+        assert mid["current_file"] == "weights.gguf", mid
+        # Closing before reaching total must NOT mark the file complete
+        bar1.close()
+        early_close = json.loads(progress_file.read_text())
+        assert early_close["files_completed"] == 0, early_close
+        # Complete the second file and verify completion count increments
+        bar2 = lfs_mod.hf_tqdm(total=200, unit="B", desc="README.md")
+        bar2.update(200)
+        bar2.close()
+        done2 = json.loads(progress_file.read_text())
+        assert done2["bytes_uploaded"] == 500, done2
+        assert done2["files_completed"] == 1, done2
+        assert done2["current_file"] == "README.md", done2
+        return NS(oid="a" * 40)
+
+hub.HfApi = API
+sys.modules["huggingface_hub"] = hub
+sys.modules["huggingface_hub.utils"] = utils
+sys.modules["huggingface_hub.utils.tqdm"] = tqdm_mod
+sys.modules["huggingface_hub.utils._lfs"] = lfs_mod
+sys.modules["huggingface_hub.errors"] = errors
+
+code = pathlib.Path(sys.argv[1]).read_text()
+exec(compile(code, sys.argv[1], "exec"), {"__name__": "__main__"})
+"#;
+
+        let req = json!({
+            "repo": "org/demo",
+            "endpoint": "http://127.0.0.1:1",
+            "parent": "1".repeat(40),
+            "token": "synthetic-token",
+            "files": ["weights.gguf", "README.md"],
+            "file_sizes": {"weights.gguf": 1000, "README.md": 200},
+            "progress_file": progress_path,
+        });
+        let mut child = Command::new("python3")
+            .args(["-I", "-B", "-c", harness])
+            .arg(&client_path)
+            .arg(&progress_path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(req.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "python harness failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "a".repeat(40));
+        let final_snap: Value =
+            serde_json::from_str(&fs::read_to_string(&progress_path).unwrap()).unwrap();
+        assert_eq!(final_snap["bytes_uploaded"], 1200);
+        assert_eq!(final_snap["files_completed"], 2);
+    }
 }
