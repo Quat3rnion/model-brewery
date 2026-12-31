@@ -71,15 +71,36 @@
       : sessions.find((s) => s.id === selectedId) ?? null,
   );
   const sessionActive = $derived(!!session && SESSION_STATUS[session.status].active);
-  const runActive = $derived(runDetail?.status === 'running');
+  const sessionRun = $derived(
+    session && runDetail && runDetail.session_id === session.id ? runDetail : null,
+  );
+  const runActive = $derived(sessionRun?.status === 'running');
   const activeCacheBlocker = $derived(cacheBlocker(session));
   const timeline = $derived(
     buildEditTimeline(
-      sessionDetail?.edits ?? [],
-      (runDetail?.steps ?? []) as Record<string, unknown>[],
+      sessionDetail?.session.id === selectedId ? sessionDetail.edits : [],
+      (sessionRun?.steps ?? []) as Record<string, unknown>[],
     ),
   );
-  const scorecard = $derived(extractScorecard(runDetail));
+  const scorecard = $derived(extractScorecard(sessionRun));
+
+  function resetSessionState() {
+    sessionError = null;
+    runError = null;
+    restoreCheck = null;
+    restoreCheckError = null;
+    restoreResult = null;
+    sessionActionError = null;
+    exportResult = null;
+    exportError = null;
+    tensors = [];
+    tensorsError = null;
+    readTensorName = '';
+    readReply = null;
+    readError = null;
+    askReply = null;
+    askError = null;
+  }
 
   function updateQuery(nextSession: string | null, nextRun: string | null) {
     const params = new URLSearchParams();
@@ -92,12 +113,10 @@
   function selectSession(id: string | null, nextRun: string | null = null) {
     selectedId = id;
     selectedRunId = nextRun;
-    sessionError = null;
-    runError = null;
-    restoreCheck = null;
-    restoreResult = null;
-    exportResult = null;
-    exportError = null;
+    if (!nextRun || runDetail?.id !== nextRun || (id && runDetail.session_id !== id)) {
+      runDetail = null;
+    }
+    resetSessionState();
     updateQuery(id, nextRun);
   }
 
@@ -138,7 +157,15 @@
   keyed(
     () => hashParam(route.hash, 'session'),
     (id) => {
-      if (id && id !== selectedId) selectedId = id;
+      if (id && id !== selectedId) {
+        const nextRun = hashParam(route.hash, 'run');
+        selectedId = id;
+        selectedRunId = nextRun;
+        if (!nextRun || runDetail?.id !== nextRun || runDetail.session_id !== id) {
+          runDetail = null;
+        }
+        resetSessionState();
+      }
     },
   );
   keyed(
@@ -187,13 +214,18 @@
   keyed(
     () => selectedRunId,
     (runId) => {
-      runDetail = null;
+      if (runDetail?.id !== runId) runDetail = null;
       runError = null;
       if (!runId) return;
       const poller = new Poller<LiveSelfEditRunRecord | null>({
         load: feed.follow('live', (signal) => api.liveSelfEditRun(runId, signal)),
         done: (next) => {
           if (!next || selectedRunId !== runId) return;
+          if (selectedId && next.session_id !== selectedId) {
+            runDetail = null;
+            runError = 'The selected run belongs to a different live session.';
+            return;
+          }
           if (runDetail?.status === 'running' && next.status !== 'running') {
             announcement = `Self-edit run ended: ${RUN_STATUS[next.status].label}.`;
           }
@@ -432,7 +464,6 @@
       updateQuery(session.id, created.id);
       announcement = `Started self-edit run ${shortHash(created.id)}.`;
       void detailPoller?.refresh();
-      void runPoller?.refresh();
     } catch (err) {
       startError = errorText(err);
     } finally {
@@ -441,9 +472,11 @@
   }
 
   async function cancelRun() {
-    if (!runDetail) return;
-    const updated = await api.cancelLiveSelfEditRun(runDetail.id);
-    runDetail = updated;
+    if (!sessionRun) return;
+    const updated = await api.cancelLiveSelfEditRun(sessionRun.id);
+    if (selectedId && updated.session_id === selectedId) {
+      runDetail = updated;
+    }
     announcement = `Cancellation requested for run ${shortHash(updated.id)}.`;
     void detailPoller?.refresh();
   }
@@ -467,8 +500,8 @@
     try {
       const payload = {
         output_path: exportPath.trim(),
-        ...(runDetail?.summary?.registered_eval && scorecard?.verdict === 'passed'
-          ? { run_id: runDetail.id }
+        ...(sessionRun?.summary?.registered_eval && scorecard?.verdict === 'passed'
+          ? { run_id: sessionRun.id }
           : {}),
         ...(exportLabel.trim() ? { label: exportLabel.trim() } : {}),
       };
@@ -986,7 +1019,7 @@
         <Submit blockers={selfEditBlockers} busy={startBusy} onclick={() => void startSelfEdit()}>
           Start self-edit run
         </Submit>
-        {#if runDetail && runActive}
+        {#if sessionRun && runActive}
           <Confirm
             trigger="Cancel run"
             name="Confirm cancel run"
@@ -1036,9 +1069,9 @@
       <h2 id="lv-run-h">
         Live run{#if selectedRunId}{' '}<span class="mono">{shortHash(selectedRunId)}</span>{/if}
       </h2>
-      {#if runDetail}
+      {#if sessionRun}
         <div class="row">
-          <Badge tone={RUN_STATUS[runDetail.status].tone} label={RUN_STATUS[runDetail.status].label} />
+          <Badge tone={RUN_STATUS[sessionRun.status].tone} label={RUN_STATUS[sessionRun.status].label} />
           <Badge tone="warn" label={NOT_RELEASE_QUALIFIED} />
         </div>
       {/if}
@@ -1048,12 +1081,12 @@
         <LoadError text="Self-edit run could not be loaded: {runError}" retry={() => void runPoller?.refresh()} />
       {/if}
 
-      {#if !runDetail && timeline.length === 0}
+      {#if !sessionRun && timeline.length === 0}
         <p class="empty">No self-edit run selected yet. Start a run above to inspect edits, scorecard, and transcript.</p>
       {/if}
 
-      {#if runDetail?.message}
-        <p class="note info small break">{runDetail.message}</p>
+      {#if sessionRun?.message}
+        <p class="note info small break">{sessionRun.message}</p>
       {/if}
 
       <!-- Edit Timeline -->
@@ -1096,7 +1129,12 @@
                       {#if row.coherence === 'pass'}
                         <Badge tone="ok" label="Pass" />
                       {:else if row.coherence === 'fail'}
-                        <Badge tone="bad" label="Fail" title={row.coherenceReason || undefined} />
+                        <div class="coherence-fail">
+                          <Badge tone="bad" label="Fail" />
+                          {#if row.coherenceReason}
+                            <div class="xs muted break">{row.coherenceReason}</div>
+                          {/if}
+                        </div>
                       {:else}
                         <span class="muted">—</span>
                       {/if}
@@ -1205,11 +1243,11 @@
       {/if}
 
       <!-- Agent Transcript -->
-      {#if runDetail && runDetail.steps.length > 0}
+      {#if sessionRun && sessionRun.steps.length > 0}
         <div class="stack">
           <h3>Agent transcript</h3>
           <ol class="transcript">
-            {#each runDetail.steps as rawStep, idx (idx)}
+            {#each sessionRun.steps as rawStep, idx (idx)}
               {@const step = rawStep as Record<string, unknown>}
               {@const calls = stepToolCalls(step)}
               {@const results = stepToolResults(step)}
@@ -1265,7 +1303,7 @@
             <Badge tone="warn" label={NOT_RELEASE_QUALIFIED} />
           </div>
           <p class="xs muted">
-            Writes a new checkpoint containing {scorecard?.verdict === 'passed' && runDetail ? `the winning diff from run ${shortHash(runDetail.id)}` : 'the active live edits'}.
+            Writes a new checkpoint containing {scorecard?.verdict === 'passed' && sessionRun ? `the winning diff from run ${shortHash(sessionRun.id)}` : 'the active live edits'}.
             The original checkpoint stays untouched. Exported checkpoints are {NOT_RELEASE_QUALIFIED}.
           </p>
           <div class="grid-3">
@@ -1544,6 +1582,12 @@
     text-align: left;
     cursor: pointer;
     text-decoration: underline;
+  }
+  .coherence-fail {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
   }
   .disclosure > .body {
     padding: var(--s-3) 0 var(--s-4);

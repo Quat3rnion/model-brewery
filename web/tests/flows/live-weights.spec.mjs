@@ -61,6 +61,7 @@ test('Launch isolated Loom session, run self-edit, view rollback and scorecard, 
   await page.getByRole('button', { name: 'Start self-edit run' }).click();
 
   await expect(main.getByText('auto_rollback (restored)')).toBeVisible();
+  await expect(main.getByRole('cell', { name: /Fail.*repetition/i }).first()).toBeVisible();
   await expect(main.getByText('Passed', { exact: true }).first()).toBeVisible();
   await expect(main.getByText('0.9x: +2 gain (pass)')).toBeVisible();
   await expect(main.getByText('1.1x: +2 gain (pass)')).toBeVisible();
@@ -97,4 +98,56 @@ test('Launch isolated Loom session, run self-edit, view rollback and scorecard, 
   expect(controller.requests('POST', '/api/live/sessions/live-iso-1/restore')).toHaveLength(1);
 
   await scan(page, info);
+
+  // Switching to a different session via hash clears run, export, and Quick Read/Ask state
+  // and does not leak the prior session's run_id into exports on the new session.
+  const now = Date.now();
+  controller.change((data) => {
+    data.liveSessions.push({
+      id: 'live-iso-2',
+      daemon_session_id: 'daemon-live-iso-2',
+      host_id: 'worker-a',
+      mode: 'isolated',
+      status: 'ready',
+      container_id: 'ctr-iso-2',
+      container_name: 'halogen-isolated-2',
+      checkpoint_path: '/fixtures/second.loom',
+      checkpoint_format: 'loom',
+      api_port: 18082,
+      self_edit_allowed: true,
+      prompt_cache_mode: '0',
+      cache_dir_set: false,
+      total_tensors: 128,
+      mapped_tensors: 120,
+      editable_tensors: 96,
+      readonly_tensors: 24,
+      modified_tensors: [],
+      lease_ttl_secs: 1800,
+      lease_expires_at_ms: now + 1800_000,
+      created_at_ms: now,
+      updated_at_ms: now,
+      release_qualified: false,
+      qualification_notice: 'not release-qualified',
+    });
+    data.liveEdits['live-iso-2'] = [];
+  }, 'live.session.updated');
+
+  await page.evaluate(() => {
+    location.hash = '#/live?session=live-iso-2';
+  });
+  await expect(main.getByText('/fixtures/second.loom')).toBeVisible();
+  await expect(main.getByText('No self-edit run selected yet.', { exact: false })).toBeVisible();
+  await expect(main.getByRole('button', { name: 'model.layers.0.mlp.down_proj.weight' })).toHaveCount(0);
+  await expect(main.getByText('0.125')).toHaveCount(0);
+  await expect(main.getByText('4 (fixture greedy reply)')).toHaveCount(0);
+  await expect(main.getByText('Exported to /fixtures/sample-edited.loom', { exact: false })).toHaveCount(0);
+  await expect(page.getByLabel('Tensor name')).toHaveValue('');
+
+  await page.getByLabel('New output path').fill('/fixtures/second-edited.loom');
+  await page.getByRole('button', { name: 'Export checkpoint' }).click();
+  await page.getByRole('button', { name: 'Confirm export' }).click();
+  await expect(main.getByText('Exported to /fixtures/second-edited.loom', { exact: false })).toBeVisible();
+  const secondExports = controller.requests('POST', '/api/live/sessions/live-iso-2/export');
+  expect(secondExports).toHaveLength(1);
+  expect(secondExports[0].body).toEqual({ output_path: '/fixtures/second-edited.loom' });
 });
