@@ -650,7 +650,7 @@ fn flow_cancel_stops_active_children_and_skips_pending_steps() {
 }
 
 #[test]
-fn publish_hf_config_override_reason_cannot_bypass_missing_runtime_check() {
+fn publish_hf_config_override_reason_is_rejected_at_submission() {
     let mut app = Fixture::new();
     configure_hosts(&app);
     app.launch();
@@ -663,8 +663,7 @@ fn publish_hf_config_override_reason_cannot_bypass_missing_runtime_check() {
     );
     let beta_src = app.register("beta", "gguf", "/models/beta-unchecked.gguf");
 
-    // Pre-authorized flow with config.override_reason on an unchecked artifact must refuse.
-    let preauth = raw_json(
+    let rejected = raw_json(
         &app,
         "POST",
         "/api/flows",
@@ -687,40 +686,90 @@ fn publish_hf_config_override_reason_cannot_bypass_missing_runtime_check() {
                     "config": {
                         "source": { "from_step": "conv", "output": "artifact_model_id" },
                         "repo_id": "org/bypass-preauth",
-                        "override_reason": "config override must be ignored"
+                        "override_reason": "config override must be rejected"
                     }
                 }
             ]
         })),
         "Idempotency-Key: bypass-preauth\r\n",
-        201,
+        400,
     );
-    let preauth_failed = await_flow(&app, preauth["id"].as_str().unwrap(), |f| {
-        matches!(f["status"].as_str(), Some("succeeded" | "failed"))
-    });
-    assert_eq!(preauth_failed["status"], "failed", "{preauth_failed}");
-    assert_eq!(flow_step(&preauth_failed, "pub")["status"], "failed");
     assert!(
-        flow_step(&preauth_failed, "pub")["error"]
+        rejected["error"]
             .as_str()
-            .unwrap()
+            .unwrap_or("")
             .contains("override_reason"),
-        "{preauth_failed}"
+        "{rejected}"
     );
+    assert!(
+        !launched_kinds(&app).iter().any(|k| k == "publish_hf"),
+        "config.override_reason must never launch publish_hf"
+    );
+}
 
-    // Non-preauthorized flow approved manually WITHOUT override_reason must also ignore config.override_reason.
-    let manual = raw_json(
+#[test]
+fn flow_publish_hf_provisions_local_worker_token_file_from_encrypted_vault() {
+    const TOKEN: &str = "hf_fixture_VaultSyncLocalWorker_42";
+    let mut app = Fixture::new();
+    let slot = app.path("hf-slot");
+    fs::create_dir(&slot).unwrap();
+    fs::set_permissions(&slot, fs::Permissions::from_mode(0o700)).unwrap();
+    let token_file = slot.join("token");
+    let worker_cfg = app.path("alpha.json");
+    fs::write(
+        &worker_cfg,
+        json!({
+            "root": app.path("worker-alpha"),
+            "engine": "/bin/false",
+            "hf_publish": {
+                "python": "/bin/false",
+                "token_file": token_file,
+                "max_bytes": 1024
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        app.path("dispatch.json"),
+        json!({"hosts": {
+            "alpha": {
+                "local": true,
+                "worker": "/bin/false",
+                "config": worker_cfg,
+                "capabilities": {
+                    "gguf_output": true,
+                    "gguf_quality": true,
+                    "publish_hf": true
+                }
+            }
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    app.launch();
+    app.touch("conversion-fixture");
+    app.json(
+        "PUT",
+        "/api/settings/hf-token",
+        Some(json!({"token": TOKEN})),
+        200,
+    );
+    assert!(!token_file.exists());
+
+    let source = app.register("alpha", "gguf", "/models/alpha.gguf");
+    let created = raw_json(
         &app,
         "POST",
         "/api/flows",
         Some(json!({
-            "preauthorize_publish": false,
+            "preauthorize_publish": true,
             "steps": [
                 {
                     "step_id": "conv",
                     "kind": "convert",
                     "config": {
-                        "source": { "model_id": beta_src },
+                        "source": { "model_id": source },
                         "format": "gguf",
                         "options": { "preset": "Q8_0" }
                     }
@@ -728,7 +777,8 @@ fn publish_hf_config_override_reason_cannot_bypass_missing_runtime_check() {
                 {
                     "step_id": "gate",
                     "kind": "approval_gate",
-                    "depends_on": ["conv"]
+                    "depends_on": ["conv"],
+                    "config": { "skippable_when_preauthorized": true }
                 },
                 {
                     "step_id": "pub",
@@ -736,39 +786,32 @@ fn publish_hf_config_override_reason_cannot_bypass_missing_runtime_check() {
                     "depends_on": ["gate"],
                     "config": {
                         "source": { "from_step": "conv", "output": "artifact_model_id" },
-                        "repo_id": "org/bypass-manual",
-                        "override_reason": "config override must be ignored"
+                        "repo_id": "org/vault-synced"
                     }
                 }
             ]
         })),
-        "Idempotency-Key: bypass-manual\r\n",
+        "Idempotency-Key: vault-sync-local-1\r\n",
         201,
     );
-    let manual_id = manual["id"].as_str().unwrap();
-    await_flow(&app, manual_id, |f| f["status"] == "awaiting_approval");
-    raw_json(
-        &app,
-        "POST",
-        &format!("/api/flows/{manual_id}/steps/gate/approve"),
-        Some(json!({})),
-        "",
-        200,
-    );
-    let manual_failed = await_flow(&app, manual_id, |f| {
+    let flow_id = created["id"].as_str().unwrap();
+    let done = await_flow(&app, flow_id, |f| {
         matches!(f["status"].as_str(), Some("succeeded" | "failed"))
     });
-    assert_eq!(manual_failed["status"], "failed", "{manual_failed}");
-    assert_eq!(flow_step(&manual_failed, "pub")["status"], "failed");
-    assert!(
-        flow_step(&manual_failed, "pub")["error"]
-            .as_str()
-            .unwrap()
-            .contains("override reason"),
-        "{manual_failed}"
-    );
-    assert!(
-        !launched_kinds(&app).iter().any(|k| k == "publish_hf"),
-        "config.override_reason must never launch publish_hf"
-    );
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(flow_step(&done, "pub")["status"], "succeeded");
+    assert_eq!(fs::read_to_string(&token_file).unwrap(), TOKEN);
+    assert!(!done.to_string().contains(TOKEN));
+
+    for entry in fs::read_dir(app.path("state")).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            let bytes = fs::read(entry.path()).unwrap();
+            assert!(
+                !bytes.windows(TOKEN.len()).any(|w| w == TOKEN.as_bytes()),
+                "plaintext token leaked in {:?}",
+                entry.path()
+            );
+        }
+    }
 }

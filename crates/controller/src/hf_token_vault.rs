@@ -270,12 +270,18 @@ fn create_key_file(
     }
 }
 
-fn clear_bytes(bytes: &mut [u8]) {
+pub(crate) fn clear_bytes(bytes: &mut [u8]) {
     for byte in bytes {
         // SAFETY: byte is a valid, aligned, mutable reference within the slice.
         unsafe { std::ptr::write_volatile(byte, 0) };
     }
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn clear_string(secret: &mut String) {
+    // SAFETY: zero bytes are valid UTF-8 and we clear the string right after.
+    unsafe { clear_bytes(secret.as_bytes_mut()) };
+    secret.clear();
 }
 
 #[cfg(test)]

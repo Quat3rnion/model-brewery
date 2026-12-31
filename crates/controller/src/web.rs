@@ -579,8 +579,12 @@ async fn get_hf_token_vault(State(app): State<Shared>) -> Result<Json<Value>> {
 
 async fn put_hf_token_vault(
     State(app): State<Shared>,
+    headers: HeaderMap,
     payload: std::result::Result<Json<Box<RawValue>>, JsonRejection>,
 ) -> Result<Json<Value>> {
+    if app.hf_operator.is_some() {
+        crate::hf_publish::authenticate(&app, &headers)?;
+    }
     let set: hf_tokens::Set = read_hf_token_request(payload)?;
     if set.token.is_empty()
         || !set.token.is_ascii()
@@ -610,7 +614,13 @@ async fn put_hf_token_vault(
     Ok(Json(json!(status)))
 }
 
-async fn delete_hf_token_vault(State(app): State<Shared>) -> Result<Json<Value>> {
+async fn delete_hf_token_vault(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+) -> Result<Json<Value>> {
+    if app.hf_operator.is_some() {
+        crate::hf_publish::authenticate(&app, &headers)?;
+    }
     app.with_store(|store| store.delete_hf_token_vault())
         .map_err(ApiError::storage)?;
     Ok(Json(json!(

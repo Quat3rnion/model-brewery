@@ -2069,3 +2069,273 @@ fn hf_publish_respects_operator_auth_when_configured_and_allows_vault_when_absen
         403
     );
 }
+
+#[test]
+fn hf_token_vault_write_and_delete_require_operator_auth_when_configured() {
+    const TOKEN: &str = "hf_fixture_NotARealCredential_99";
+    const ROUTE: &str = "/api/settings/hf-token";
+    let mut app = Fixture::new();
+    let operator = app.path("operator");
+    let key = "c".repeat(64);
+    fs::write(
+        &operator,
+        json!({"operator":"fixture","token":key}).to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(&operator, fs::Permissions::from_mode(0o600)).unwrap();
+    app.launch_with(&[("BREWERY_HF_OPERATOR_FILE", operator)]);
+
+    assert_eq!(
+        app.request("PUT", ROUTE, Some(json!({"token": TOKEN})), "")
+            .0,
+        403
+    );
+    assert_eq!(app.request("DELETE", ROUTE, None, "").0, 403);
+
+    let bearer = format!("Authorization: Bearer {key}\r\n");
+    let (put_status, put_body) = app.request("PUT", ROUTE, Some(json!({"token": TOKEN})), &bearer);
+    assert_eq!(put_status, 200, "{put_body}");
+    let saved: Value = serde_json::from_str(&put_body).unwrap();
+    assert_eq!(saved["configured"], true);
+    assert!(!put_body.contains(TOKEN));
+
+    assert_eq!(app.request("DELETE", ROUTE, None, "").0, 403);
+
+    let (del_status, del_body) = app.request("DELETE", ROUTE, None, &bearer);
+    assert_eq!(del_status, 200, "{del_body}");
+    let cleared: Value = serde_json::from_str(&del_body).unwrap();
+    assert_eq!(cleared["configured"], false);
+}
+
+#[test]
+fn post_flows_eagerly_rejects_invalid_step_configs_with_400() {
+    let mut app = Fixture::new();
+    fs::write(
+        app.path("dispatch.json"),
+        json!({"hosts": {
+            "alpha": {"local": true, "capabilities": {"gguf_output": true, "publish_hf": true}},
+            "plain": {"local": true, "capabilities": {}}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    app.launch();
+
+    let cases: Vec<(&str, Value)> = vec![
+        (
+            "invalid-repo-id",
+            json!({
+                "steps": [{
+                    "step_id": "pub",
+                    "kind": "publish_hf",
+                    "config": {
+                        "source": { "model_id": "lib-1" },
+                        "repo_id": "invalid-repo-without-slash"
+                    }
+                }]
+            }),
+        ),
+        (
+            "override-reason-on-publish",
+            json!({
+                "steps": [{
+                    "step_id": "pub",
+                    "kind": "publish_hf",
+                    "config": {
+                        "source": { "model_id": "lib-1" },
+                        "repo_id": "org/model-q8",
+                        "override_reason": "should be rejected"
+                    }
+                }]
+            }),
+        ),
+        (
+            "invalid-band-array",
+            json!({
+                "steps": [
+                    {
+                        "step_id": "scratch",
+                        "kind": "create_scratch",
+                        "config": { "source": { "model_id": "lib-1" } }
+                    },
+                    {
+                        "step_id": "rogue",
+                        "kind": "rotation_search",
+                        "depends_on": ["scratch"],
+                        "config": {
+                            "source": { "from_step": "scratch", "output": "scratch_id" },
+                            "set": "refusal-screen",
+                            "band": [12, 18, 24]
+                        }
+                    }
+                ]
+            }),
+        ),
+        (
+            "invalid-band-bounds",
+            json!({
+                "steps": [
+                    {
+                        "step_id": "scratch",
+                        "kind": "create_scratch",
+                        "config": { "source": { "model_id": "lib-1" } }
+                    },
+                    {
+                        "step_id": "rogue",
+                        "kind": "rotation_search",
+                        "depends_on": ["scratch"],
+                        "config": {
+                            "source": { "from_step": "scratch", "output": "scratch_id" },
+                            "set": "refusal-screen",
+                            "band": [0.9, 0.2]
+                        }
+                    }
+                ]
+            }),
+        ),
+        (
+            "out-of-range-rounds",
+            json!({
+                "steps": [
+                    {
+                        "step_id": "scratch",
+                        "kind": "create_scratch",
+                        "config": { "source": { "model_id": "lib-1" } }
+                    },
+                    {
+                        "step_id": "rogue",
+                        "kind": "rotation_search",
+                        "depends_on": ["scratch"],
+                        "config": {
+                            "source": { "from_step": "scratch", "output": "scratch_id" },
+                            "set": "refusal-screen",
+                            "rounds": 17
+                        }
+                    }
+                ]
+            }),
+        ),
+        (
+            "out-of-range-rows-per-side",
+            json!({
+                "steps": [
+                    {
+                        "step_id": "scratch",
+                        "kind": "create_scratch",
+                        "config": { "source": { "model_id": "lib-1" } }
+                    },
+                    {
+                        "step_id": "rogue",
+                        "kind": "rotation_search",
+                        "depends_on": ["scratch"],
+                        "config": {
+                            "source": { "from_step": "scratch", "output": "scratch_id" },
+                            "set": "refusal-screen",
+                            "rows_per_side": 2
+                        }
+                    }
+                ]
+            }),
+        ),
+        (
+            "out-of-range-k-frac",
+            json!({
+                "steps": [
+                    {
+                        "step_id": "scratch",
+                        "kind": "create_scratch",
+                        "config": { "source": { "model_id": "lib-1" } }
+                    },
+                    {
+                        "step_id": "rogue",
+                        "kind": "rotation_search",
+                        "depends_on": ["scratch"],
+                        "config": {
+                            "source": { "from_step": "scratch", "output": "scratch_id" },
+                            "set": "refusal-screen",
+                            "k_frac": 0.9
+                        }
+                    }
+                ]
+            }),
+        ),
+        (
+            "out-of-range-guard-ratio",
+            json!({
+                "steps": [
+                    {
+                        "step_id": "scratch",
+                        "kind": "create_scratch",
+                        "config": { "source": { "model_id": "lib-1" } }
+                    },
+                    {
+                        "step_id": "rogue",
+                        "kind": "rotation_search",
+                        "depends_on": ["scratch"],
+                        "config": {
+                            "source": { "from_step": "scratch", "output": "scratch_id" },
+                            "set": "refusal-screen",
+                            "guard_ratio": 101.0
+                        }
+                    }
+                ]
+            }),
+        ),
+        (
+            "out-of-range-max-drift",
+            json!({
+                "steps": [
+                    {
+                        "step_id": "scratch",
+                        "kind": "create_scratch",
+                        "config": { "source": { "model_id": "lib-1" } }
+                    },
+                    {
+                        "step_id": "rogue",
+                        "kind": "rotation_search",
+                        "depends_on": ["scratch"],
+                        "config": {
+                            "source": { "from_step": "scratch", "output": "scratch_id" },
+                            "set": "refusal-screen",
+                            "max_drift": 0.0
+                        }
+                    }
+                ]
+            }),
+        ),
+        (
+            "convert-host-lacks-gguf-output",
+            json!({
+                "steps": [{
+                    "step_id": "conv",
+                    "kind": "convert",
+                    "config": {
+                        "source": { "model_id": "lib-1" },
+                        "format": "gguf",
+                        "host": "plain"
+                    }
+                }]
+            }),
+        ),
+        (
+            "publish-host-lacks-capability",
+            json!({
+                "steps": [{
+                    "step_id": "pub",
+                    "kind": "publish_hf",
+                    "config": {
+                        "source": { "model_id": "lib-1" },
+                        "repo_id": "org/model-q8",
+                        "host_id": "plain"
+                    }
+                }]
+            }),
+        ),
+    ];
+
+    for (name, body) in cases {
+        let headers = format!("Idempotency-Key: eager-{name}\r\n");
+        let (status, text) = app.request("POST", "/api/flows", Some(body), &headers);
+        assert_eq!(status, 400, "case {name}: {text}");
+    }
+}

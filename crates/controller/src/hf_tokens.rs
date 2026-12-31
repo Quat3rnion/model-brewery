@@ -338,4 +338,35 @@ impl Store {
         }
         Some(path)
     }
+
+    /// Returns the validated local token file path for a local worker, if any.
+    pub fn local_token_path(&self, id: &str) -> Option<PathBuf> {
+        if let Some(path) = self.file(id, false) {
+            return Some(path.to_path_buf());
+        }
+        if !self.local_ids.contains(id) || !self.worker_slot_allowed(id, false) {
+            return None;
+        }
+        let entry = self.local.get(id)?;
+        Worker::load(entry)
+            .ok()?
+            .token_path()
+            .map(Path::to_path_buf)
+    }
+
+    /// Reports whether a local worker's private token file currently holds a token.
+    pub fn local_configured(&self, id: &str) -> Option<bool> {
+        let path = self.local_token_path(id)?;
+        PrivateFile::open(&path)
+            .and_then(|file| file.configured())
+            .ok()
+    }
+
+    /// Writes `token` into a validated local worker's private token file.
+    pub fn set(&self, id: &str, token: &str) -> Result<bool, crate::Error> {
+        let path = self
+            .local_token_path(id)
+            .ok_or("worker has no validated local Hugging Face token slot")?;
+        Ok(PrivateFile::open(&path)?.change(Some(token))?)
+    }
 }

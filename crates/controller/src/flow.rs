@@ -17,7 +17,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use brewery_worker::hf_download::{PUBLISH, PublishRequest};
+use brewery_worker::hf_download::{PUBLISH, PublishRequest, TokenRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
@@ -352,6 +352,106 @@ fn check_optional_bool(step_id: &str, config: &Value, key: &str) -> Result<(), S
     Ok(())
 }
 
+fn explicit_host_id<'a>(step_id: &str, config: &'a Value) -> Result<Option<&'a str>, String> {
+    let raw = config.get("host").or_else(|| config.get("host_id"));
+    match raw {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(host)) if !host.trim().is_empty() => Ok(Some(host.trim())),
+        _ => Err(format!(
+            "step '{step_id}': config.host must be a non-empty string"
+        )),
+    }
+}
+
+fn validate_rotation_search_config(step_id: &str, config: &Value) -> Result<(), String> {
+    let mut obj = config
+        .as_object()
+        .cloned()
+        .ok_or_else(|| format!("step '{step_id}': config must be a JSON object"))?;
+    obj.remove("source");
+    obj.remove("auto_continue_round1");
+    if !obj.contains_key("sha256") {
+        obj.insert("sha256".into(), Value::String("0".repeat(64)));
+    }
+    let start_req: scratch::rotation_search::Start = serde_json::from_value(Value::Object(obj))
+        .map_err(|error| format!("step '{step_id}': invalid rotation_search config: {error}"))?;
+    start_req
+        .validate_params()
+        .map_err(|error| format!("step '{step_id}': invalid rotation_search config: {error}"))
+}
+
+fn validate_publish_hf_config(step_id: &str, config: &Value) -> Result<(), String> {
+    if config.get("override_reason").is_some() {
+        return Err(format!(
+            "step '{step_id}': config.override_reason is not allowed; provide override_reason when approving an approval_gate"
+        ));
+    }
+    let repo_id = config
+        .get("repo_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("step '{step_id}': config.repo_id is required"))?;
+    PublishRequest {
+        repo_id: repo_id.to_owned(),
+        source_sha256: "0".repeat(64),
+        override_reason: None,
+    }
+    .validate()
+    .map_err(|error| format!("step '{step_id}': invalid config.repo_id: {error}"))?;
+    explicit_host_id(step_id, config)?;
+    Ok(())
+}
+
+fn validate_flow_hosts(app: &App, req: &NewFlow) -> Result<(), ApiError> {
+    let hosts = app.effective_hosts().map_err(ApiError::storage)?;
+    if hosts.is_empty() {
+        return Ok(());
+    }
+    for step in &req.steps {
+        match step.kind {
+            FlowStepKind::Convert => {
+                if let Some(host_id) =
+                    explicit_host_id(&step.step_id, &step.config).map_err(ApiError::bad)?
+                {
+                    let Some(host) = hosts.iter().find(|h| h.id == host_id) else {
+                        return Err(ApiError::bad(format!(
+                            "step '{}': unknown convert host '{host_id}'",
+                            step.step_id
+                        )));
+                    };
+                    let format =
+                        convert_format(&step.step_id, &step.config).map_err(ApiError::bad)?;
+                    if format == Format::Gguf && !host.capabilities["gguf_output"] {
+                        return Err(ApiError::bad(format!(
+                            "step '{}': host '{host_id}' does not support gguf_output",
+                            step.step_id
+                        )));
+                    }
+                }
+            }
+            FlowStepKind::PublishHf => {
+                if let Some(host_id) =
+                    explicit_host_id(&step.step_id, &step.config).map_err(ApiError::bad)?
+                {
+                    let Some(host) = hosts.iter().find(|h| h.id == host_id) else {
+                        return Err(ApiError::bad(format!(
+                            "step '{}': unknown publish_hf host '{host_id}'",
+                            step.step_id
+                        )));
+                    };
+                    if !host.capabilities[PUBLISH] {
+                        return Err(ApiError::bad(format!(
+                            "step '{}': host '{host_id}' does not support publish_hf",
+                            step.step_id
+                        )));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn require_ancestor(
     step_idx: usize,
     step_id: &str,
@@ -451,6 +551,7 @@ pub fn validate_flow_dag(req: &NewFlow) -> Result<(), String> {
         resolved[idx] = match step.kind {
             FlowStepKind::Convert => {
                 let format = convert_format(&step.step_id, &step.config)?;
+                explicit_host_id(&step.step_id, &step.config)?;
                 match source_binding(&step.step_id, &step.config)? {
                     ArtifactBinding::Model { .. } => StepOutput::ArtifactModel {
                         format: Some(format),
@@ -531,6 +632,7 @@ pub fn validate_flow_dag(req: &NewFlow) -> Result<(), String> {
                         }
                     }
                 }
+                validate_rotation_search_config(&step.step_id, &step.config)?;
                 StepOutput::FinalRevision
             }
             FlowStepKind::ApprovalGate => {
@@ -544,6 +646,7 @@ pub fn validate_flow_dag(req: &NewFlow) -> Result<(), String> {
                 StepOutput::None
             }
             FlowStepKind::PublishHf => {
+                validate_publish_hf_config(&step.step_id, &step.config)?;
                 match source_binding(&step.step_id, &step.config)? {
                     ArtifactBinding::Model { .. } => {}
                     ArtifactBinding::FromStep { from_step, output } => {
@@ -666,6 +769,7 @@ async fn create(
         return Err(ApiError::bad("creating a flow requires an Idempotency-Key"));
     };
     validate_flow_dag(&request).map_err(ApiError::bad)?;
+    validate_flow_hosts(&app, &request)?;
     if let Some(replayed) = app.read_store(|store| match store.replay(&submission) {
         Ok(Replay::New) => Ok(None),
         Ok(Replay::Matched(id)) => {
@@ -2354,6 +2458,168 @@ fn dispatch_approval_gate(
     }
 }
 
+fn resolve_publish_target_host(
+    store: &Store,
+    source: &ResolvedPublishSource,
+) -> Result<String, DispatchError> {
+    if let Some(model) = store
+        .model(&source.model_id)
+        .map_err(DispatchError::transient)?
+    {
+        return Ok(model.host);
+    }
+    let scratch_source = scratch::hf_publish_source(
+        store,
+        &source.model_id,
+        &source.sha256,
+        source.producer_job_id.as_deref(),
+    )
+    .map_err(DispatchError::from_api)?;
+    Ok(scratch_source.model.host)
+}
+
+async fn ensure_publish_worker_token(
+    app: &Arc<App>,
+    target_host: &str,
+) -> Result<(), DispatchError> {
+    const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+    let uses_worker_settings = app.hf_tokens.uses_worker_settings(target_host);
+    let worker_configured = if uses_worker_settings {
+        if !app.hf_tokens.worker_slot_allowed(target_host, false) {
+            None
+        } else {
+            let status = tokio::time::timeout(
+                STATUS_TIMEOUT,
+                app.dispatcher.hf_token(target_host, TokenRequest::Status),
+            )
+            .await
+            .map_err(|_| {
+                DispatchError::transient(format!(
+                    "timed out checking Hugging Face token status on '{target_host}'"
+                ))
+            })?
+            .map_err(|_| {
+                DispatchError::transient(format!(
+                    "failed checking Hugging Face token status on '{target_host}'"
+                ))
+            })?;
+            Some(status)
+        }
+    } else {
+        app.hf_tokens.local_configured(target_host)
+    };
+
+    if worker_configured == Some(true) {
+        return Ok(());
+    }
+
+    let Some(worker_configured) = worker_configured else {
+        // Worker does not expose a managed token slot (e.g. external/mock worker).
+        if app.hf_operator.is_none() {
+            hf_publish::authorize_operator_or_vault(app, &HeaderMap::new())
+                .map_err(DispatchError::from_api)?;
+        }
+        return Ok(());
+    };
+    debug_assert!(!worker_configured);
+
+    let vault_record = app
+        .read_store(|store| store.hf_token_vault_record())
+        .map_err(DispatchError::transient)?;
+    let Some(record) = vault_record else {
+        if app.hf_operator.is_none() {
+            return Err(DispatchError::permanent(format!(
+                "worker '{target_host}' has no configured Hugging Face token and controller vault is empty"
+            )));
+        }
+        return Ok(());
+    };
+
+    let vault = crate::hf_token_vault::HfTokenVault::open_existing(&app.data_dir)
+        .map_err(|_| DispatchError::transient("Hugging Face token vault unavailable"))?;
+    let mut token = vault
+        .decrypt(&record)
+        .map_err(|_| DispatchError::transient("Hugging Face token vault unavailable"))?;
+
+    if uses_worker_settings {
+        let reservation = {
+            let store = app
+                .store
+                .lock()
+                .map_err(|_| DispatchError::transient("store lock"))?;
+            if store
+                .host_has_jobs(target_host)
+                .map_err(DispatchError::transient)?
+            {
+                crate::hf_token_vault::clear_string(&mut token);
+                return Err(DispatchError::transient(format!(
+                    "worker '{target_host}' has queued or running jobs; deferring HF token sync"
+                )));
+            }
+            match app.hf_tokens.reserve(target_host, &store) {
+                Some(reservation) => reservation,
+                None => {
+                    crate::hf_token_vault::clear_string(&mut token);
+                    return Err(DispatchError::transient(format!(
+                        "worker '{target_host}' token mutation already in progress"
+                    )));
+                }
+            }
+        };
+        let payload = std::mem::take(&mut token);
+        crate::hf_token_vault::clear_string(&mut token);
+        let result = app
+            .dispatcher
+            .hf_token(target_host, TokenRequest::Set { token: payload })
+            .await;
+        drop(reservation);
+        app.hosts_changed(target_host);
+        result.map_err(|_| {
+            DispatchError::transient(format!(
+                "failed syncing Hugging Face token to worker '{target_host}'"
+            ))
+        })?;
+        return Ok(());
+    }
+
+    if app.hf_tokens.local_token_path(target_host).is_some() {
+        let set_result = {
+            let store = app
+                .store
+                .lock()
+                .map_err(|_| DispatchError::transient("store lock"))?;
+            if store
+                .host_has_jobs(target_host)
+                .map_err(DispatchError::transient)?
+            {
+                crate::hf_token_vault::clear_string(&mut token);
+                return Err(DispatchError::transient(format!(
+                    "worker '{target_host}' has queued or running jobs; deferring HF token sync"
+                )));
+            }
+            let Some(_reservation) = app.hf_tokens.reserve(target_host, &store) else {
+                crate::hf_token_vault::clear_string(&mut token);
+                return Err(DispatchError::transient(format!(
+                    "worker '{target_host}' token mutation already in progress"
+                )));
+            };
+            let res = app.hf_tokens.set(target_host, &token);
+            crate::hf_token_vault::clear_string(&mut token);
+            res
+        };
+        app.hosts_changed(target_host);
+        set_result.map_err(|_| {
+            DispatchError::transient(format!(
+                "failed writing Hugging Face token to local worker '{target_host}'"
+            ))
+        })?;
+        return Ok(());
+    }
+
+    crate::hf_token_vault::clear_string(&mut token);
+    Ok(())
+}
+
 async fn dispatch_publish_hf(
     app: &Arc<App>,
     flow: &Flow,
@@ -2406,11 +2672,12 @@ async fn dispatch_publish_hf(
             "publish_hf requires preauthorize_publish or a manually approved approval_gate",
         ));
     };
-    if app.hf_operator.is_none() {
-        // Re-verify the encrypted HF token vault is still present and decryptable.
-        hf_publish::authorize_operator_or_vault(app, &HeaderMap::new())
-            .map_err(DispatchError::from_api)?;
-    }
+
+    let target_host = app.read_store(|store| -> Result<String, DispatchError> {
+        let source = resolve_publish_source(store, flow, step)?;
+        resolve_publish_target_host(store, &source)
+    })?;
+    ensure_publish_worker_token(app, &target_host).await?;
 
     let response = crate::blocking(|| -> Result<Response, DispatchError> {
         let store = app
@@ -2511,6 +2778,7 @@ mod tests {
                     &["scratch"],
                     json!({
                         "source": { "from_step": "scratch", "output": "scratch_id" },
+                        "set": "refusal-screen",
                         "rows_per_side": 64,
                         "auto_continue_round1": false
                     }),
@@ -3107,7 +3375,10 @@ mod tests {
                 "rogue",
                 FlowStepKind::RotationSearch,
                 &["scratch"],
-                json!({ "source": { "from_step": "scratch", "output": "scratch_id" } }),
+                json!({
+                    "source": { "from_step": "scratch", "output": "scratch_id" },
+                    "set": "refusal-screen"
+                }),
             ),
             step(
                 "ablit",
