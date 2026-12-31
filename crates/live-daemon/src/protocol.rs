@@ -74,6 +74,7 @@ pub struct DaemonCapabilities {
     pub registered_eval: bool,
     pub export: bool,
     pub probe_embedded: bool,
+    pub gpu_lock_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

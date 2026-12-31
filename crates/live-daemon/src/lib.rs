@@ -65,21 +65,56 @@ pub struct DaemonState {
     inner: Arc<DaemonInner>,
 }
 
+struct SessionRegistry {
+    active: BTreeMap<String, Arc<ActiveSession>>,
+    creating: bool,
+}
+
 struct DaemonInner {
     config: DaemonConfig,
     runtime: Arc<dyn DockerRuntime>,
-    active: Mutex<BTreeMap<String, Arc<ActiveSession>>>,
+    registry: Mutex<SessionRegistry>,
     history: Mutex<BTreeMap<String, SessionRecord>>,
+    inflight_cleanups: Mutex<usize>,
+    cleanups_done: tokio::sync::Notify,
     shutdown_tx: watch::Sender<bool>,
+}
+
+struct SessionSlotGuard {
+    state: DaemonState,
+    armed: bool,
+}
+
+impl Drop for SessionSlotGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.state.inner.registry.lock().unwrap().creating = false;
+        }
+    }
+}
+
+struct CleanupGuard {
+    state: DaemonState,
+}
+
+impl Drop for CleanupGuard {
+    fn drop(&mut self) {
+        let mut count = self.state.inner.inflight_cleanups.lock().unwrap();
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            drop(count);
+            self.state.inner.cleanups_done.notify_waiters();
+        }
+    }
 }
 
 struct SessionRecord {
     status: SessionStatus,
     patches: Vec<PatchRecord>,
+    patches_stale: bool,
 }
 
 struct UndoLogEntry {
-    #[allow(dead_code)]
     edit_id: String,
     tensor: String,
     patches: Vec<PatchRecord>,
@@ -95,7 +130,7 @@ struct ActiveSession {
     self_edit_allowed: bool,
     probe: Arc<dyn ProbeTransport>,
     lease: SessionLease,
-    write_lock: tokio::sync::Mutex<()>,
+    write_lock: tokio::sync::RwLock<()>,
     meta: Mutex<SessionMeta>,
     gpu_lock: Mutex<Option<Box<dyn GpuLockHandle>>>,
     cleaned: AtomicBool,
@@ -104,6 +139,7 @@ struct ActiveSession {
 struct SessionMeta {
     status: SessionStatus,
     undo_log: Vec<UndoLogEntry>,
+    patches_stale: bool,
 }
 
 impl ActiveSession {
@@ -213,8 +249,13 @@ impl DaemonState {
             inner: Arc::new(DaemonInner {
                 config,
                 runtime,
-                active: Mutex::new(BTreeMap::new()),
+                registry: Mutex::new(SessionRegistry {
+                    active: BTreeMap::new(),
+                    creating: false,
+                }),
                 history: Mutex::new(BTreeMap::new()),
+                inflight_cleanups: Mutex::new(0),
+                cleanups_done: tokio::sync::Notify::new(),
                 shutdown_tx,
             }),
         }
@@ -222,37 +263,55 @@ impl DaemonState {
 
     pub async fn shutdown_all(&self) {
         let _ = self.inner.shutdown_tx.send(true);
-        let ids: Vec<String> = self.inner.active.lock().unwrap().keys().cloned().collect();
+        let ids: Vec<String> = self
+            .inner
+            .registry
+            .lock()
+            .unwrap()
+            .active
+            .keys()
+            .cloned()
+            .collect();
         for id in ids {
             let _ = self.cleanup_session(&id, SessionState::Closed).await;
+        }
+        loop {
+            let notified = self.inner.cleanups_done.notified();
+            if *self.inner.inflight_cleanups.lock().unwrap() == 0 {
+                break;
+            }
+            notified.await;
         }
     }
 
     fn get_active(&self, id: &str) -> Result<Arc<ActiveSession>, AppError> {
         self.inner
-            .active
+            .registry
             .lock()
             .unwrap()
+            .active
             .get(id)
             .cloned()
             .ok_or_else(|| AppError::not_found(format!("active session not found: {id}")))
     }
 
-    fn ensure_no_active_session(&self) -> Result<(), AppError> {
-        let has_active = self
-            .inner
+    fn reserve_session_slot(&self) -> Result<SessionSlotGuard, AppError> {
+        let mut reg = self.inner.registry.lock().unwrap();
+        let has_active = reg
             .active
-            .lock()
-            .unwrap()
             .values()
             .any(|sess| sess.meta.lock().unwrap().status.state == SessionState::Active);
-        if has_active {
+        if has_active || reg.creating {
             return Err(AppError::conflict(
                 "session_already_active",
-                "another live-weight session is already active on this GPU host",
+                "another live-weight session is already active or starting on this GPU host",
             ));
         }
-        Ok(())
+        reg.creating = true;
+        Ok(SessionSlotGuard {
+            state: self.clone(),
+            armed: true,
+        })
     }
 
     async fn cleanup_session(
@@ -260,8 +319,31 @@ impl DaemonState {
         id: &str,
         final_state: SessionState,
     ) -> Result<SessionStatus, AppError> {
-        let sess = self.inner.active.lock().unwrap().remove(id);
+        let (sess, _cleanup_guard) = {
+            let mut reg = self.inner.registry.lock().unwrap();
+            let sess = reg.active.remove(id);
+            let guard = if sess.is_some() {
+                *self.inner.inflight_cleanups.lock().unwrap() += 1;
+                Some(CleanupGuard {
+                    state: self.clone(),
+                })
+            } else {
+                None
+            };
+            (sess, guard)
+        };
         let Some(sess) = sess else {
+            // Wait if another caller (e.g., watchdog) is already cleaning up this session.
+            loop {
+                let notified = self.inner.cleanups_done.notified();
+                if *self.inner.inflight_cleanups.lock().unwrap() == 0 {
+                    break;
+                }
+                if self.inner.history.lock().unwrap().contains_key(id) {
+                    break;
+                }
+                notified.await;
+            }
             if let Some(rec) = self.inner.history.lock().unwrap().get(id) {
                 return Ok(rec.status.clone());
             }
@@ -300,7 +382,7 @@ impl DaemonState {
         drop(sess.gpu_lock.lock().unwrap().take());
 
         let patches = sess.active_patches();
-        let status = {
+        let (status, patches_stale) = {
             let mut meta = sess.meta.lock().unwrap();
             if cleanup_err.is_some() {
                 meta.status.last_error = cleanup_err;
@@ -314,13 +396,14 @@ impl DaemonState {
                 meta.status.modified_tensors.clear();
             }
             meta.status.lease_expires_at_ms = sess.lease.expires_at_ms();
-            meta.status.clone()
+            (meta.status.clone(), meta.patches_stale)
         };
         self.inner.history.lock().unwrap().insert(
             id.to_owned(),
             SessionRecord {
                 status: status.clone(),
                 patches,
+                patches_stale,
             },
         );
         Ok(status)
@@ -589,14 +672,19 @@ impl DaemonState {
         ))
     }
 
-    fn register_session(&self, sess: Arc<ActiveSession>) -> SessionStatus {
+    fn register_session(
+        &self,
+        sess: Arc<ActiveSession>,
+        mut slot_guard: SessionSlotGuard,
+    ) -> SessionStatus {
         let id = sess.id.clone();
         let status = sess.snapshot_status();
-        self.inner
-            .active
-            .lock()
-            .unwrap()
-            .insert(id.clone(), Arc::clone(&sess));
+        {
+            let mut reg = self.inner.registry.lock().unwrap();
+            reg.active.insert(id.clone(), Arc::clone(&sess));
+            reg.creating = false;
+            slot_guard.armed = false;
+        }
         let state = self.clone();
         let shutdown_rx = self.inner.shutdown_tx.subscribe();
         spawn_watchdog(sess.lease.clone(), shutdown_rx, move |reason| async move {
@@ -672,6 +760,7 @@ async fn handshake(State(state): State<DaemonState>) -> Json<HandshakeResponse> 
             registered_eval: true,
             export: true,
             probe_embedded: true,
+            gpu_lock_enabled: state.inner.runtime.gpu_lock_enabled(),
         },
     })
 }
@@ -690,16 +779,21 @@ async fn create_session(
     State(state): State<DaemonState>,
     Json(req): Json<CreateSessionRequest>,
 ) -> Result<Json<SessionStatus>, AppError> {
-    state.ensure_no_active_session()?;
+    let slot_guard = state.reserve_session_slot()?;
     match req {
-        CreateSessionRequest::Attach(attach) => create_attach_session(state, attach).await,
-        CreateSessionRequest::Isolated(iso) => create_isolated_session(state, iso).await,
+        CreateSessionRequest::Attach(attach) => {
+            create_attach_session(state, attach, slot_guard).await
+        }
+        CreateSessionRequest::Isolated(iso) => {
+            create_isolated_session(state, iso, slot_guard).await
+        }
     }
 }
 
 async fn create_attach_session(
     state: DaemonState,
     req: AttachRequest,
+    slot_guard: SessionSlotGuard,
 ) -> Result<Json<SessionStatus>, AppError> {
     let probe_image = req
         .probe_image_id
@@ -728,6 +822,8 @@ async fn create_attach_session(
         info.api_port = port;
     }
     let cp_path = state.validate_checkpoint_path(&info.checkpoint_path)?;
+    // Use canonicalized checkpoint path when bind-mounting into the probe sidecar.
+    info.checkpoint_path = cp_path.display().to_string();
     let (self_edit_allowed, cache_blocking_reason) =
         cache_policy(&info.prompt_cache_mode, info.cache_dir_set);
     let probe = state
@@ -795,20 +891,22 @@ async fn create_attach_session(
         self_edit_allowed,
         probe,
         lease,
-        write_lock: tokio::sync::Mutex::new(()),
+        write_lock: tokio::sync::RwLock::new(()),
         meta: Mutex::new(SessionMeta {
             status,
             undo_log: Vec::new(),
+            patches_stale: false,
         }),
         gpu_lock: Mutex::new(None),
         cleaned: AtomicBool::new(false),
     });
-    Ok(Json(state.register_session(sess)))
+    Ok(Json(state.register_session(sess, slot_guard)))
 }
 
 async fn create_isolated_session(
     state: DaemonState,
-    req: LaunchIsolatedRequest,
+    mut req: LaunchIsolatedRequest,
+    slot_guard: SessionSlotGuard,
 ) -> Result<Json<SessionStatus>, AppError> {
     if !state.inner.config.isolated_enabled {
         return Err(AppError::conflict(
@@ -826,7 +924,33 @@ async fn create_isolated_session(
                 "configure BREWERY_HALOGEN_IMAGE_ID or pass pinned image_id",
             )
         })?;
+    // Validate and canonicalize every host path mount against approved_checkpoint_roots.
     let cp_path = state.validate_checkpoint_path(&req.checkpoint_path)?;
+    req.checkpoint_path = cp_path.display().to_string();
+    if let Some(lookup) = req.lookup_path.clone() {
+        req.lookup_path = Some(
+            state
+                .validate_checkpoint_path(&lookup)?
+                .display()
+                .to_string(),
+        );
+    }
+    if let Some(vision) = req.vision_path.clone() {
+        req.vision_path = Some(
+            state
+                .validate_checkpoint_path(&vision)?
+                .display()
+                .to_string(),
+        );
+    }
+    if let Some(tok_dir) = req.tokenizer_dir.clone() {
+        req.tokenizer_dir = Some(
+            state
+                .validate_checkpoint_path(&tok_dir)?
+                .display()
+                .to_string(),
+        );
+    }
     // Strictly acquire exclusive GPU lock FIRST; never stop another container.
     let gpu_lock = state
         .inner
@@ -923,23 +1047,25 @@ async fn create_isolated_session(
         self_edit_allowed: true,
         probe,
         lease,
-        write_lock: tokio::sync::Mutex::new(()),
+        write_lock: tokio::sync::RwLock::new(()),
         meta: Mutex::new(SessionMeta {
             status,
             undo_log: Vec::new(),
+            patches_stale: false,
         }),
         gpu_lock: Mutex::new(Some(gpu_lock)),
         cleaned: AtomicBool::new(false),
     });
-    Ok(Json(state.register_session(sess)))
+    Ok(Json(state.register_session(sess, slot_guard)))
 }
 
 async fn list_sessions(State(state): State<DaemonState>) -> Json<Value> {
     let mut items: Vec<SessionStatus> = state
         .inner
-        .active
+        .registry
         .lock()
         .unwrap()
+        .active
         .values()
         .map(|s| s.snapshot_status())
         .collect();
@@ -959,7 +1085,15 @@ async fn get_session(
     State(state): State<DaemonState>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<SessionStatus>, AppError> {
-    if let Some(sess) = state.inner.active.lock().unwrap().get(&id).cloned() {
+    if let Some(sess) = state
+        .inner
+        .registry
+        .lock()
+        .unwrap()
+        .active
+        .get(&id)
+        .cloned()
+    {
         return Ok(Json(sess.snapshot_status()));
     }
     if let Some(rec) = state.inner.history.lock().unwrap().get(&id) {
@@ -1043,26 +1177,27 @@ async fn edit_tensor(
 ) -> Result<Json<EditResponse>, AppError> {
     let sess = state.get_active(&id)?;
     sess.require_active()?;
-    let _write_guard = sess.write_lock.lock().await;
+    let _write_guard = sess.write_lock.write().await;
     sess.require_active()?;
     state.verify_engine_identity(&sess).await?;
 
     let _attach_lock = if sess.mode == SessionMode::Attach {
-        let lock = state
-            .inner
-            .runtime
-            .acquire_gpu_lock("brewery-live-write")
-            .await
-            .map_err(|e| AppError::conflict("gpu_busy", e.to_string()))?;
-        let drain_timeout = req
-            .drain_timeout_secs
-            .map(Duration::from_secs)
-            .unwrap_or(state.inner.config.default_drain_timeout);
-        state.drain_slots(&sess, drain_timeout).await?;
-        Some(lock)
+        Some(
+            state
+                .inner
+                .runtime
+                .acquire_gpu_lock("brewery-live-write")
+                .await
+                .map_err(|e| AppError::conflict("gpu_busy", e.to_string()))?,
+        )
     } else {
         None
     };
+    let drain_timeout = req
+        .drain_timeout_secs
+        .map(Duration::from_secs)
+        .unwrap_or(state.inner.config.default_drain_timeout);
+    state.drain_slots(&sess, drain_timeout).await?;
 
     let edit_id = req
         .edit_id
@@ -1164,25 +1299,27 @@ async fn scaled_delta(
 ) -> Result<Json<Value>, AppError> {
     let sess = state.get_active(&id)?;
     sess.require_active()?;
-    let _write_guard = sess.write_lock.lock().await;
+    let _write_guard = sess.write_lock.write().await;
+    sess.require_active()?;
     state.verify_engine_identity(&sess).await?;
     let _attach_lock = if sess.mode == SessionMode::Attach {
-        let lock = state
-            .inner
-            .runtime
-            .acquire_gpu_lock("brewery-live-scaled-delta")
-            .await
-            .map_err(|e| AppError::conflict("gpu_busy", e.to_string()))?;
-        let drain_timeout = req
-            .drain_timeout_secs
-            .map(Duration::from_secs)
-            .unwrap_or(state.inner.config.default_drain_timeout);
-        state.drain_slots(&sess, drain_timeout).await?;
-        Some(lock)
+        Some(
+            state
+                .inner
+                .runtime
+                .acquire_gpu_lock("brewery-live-scaled-delta")
+                .await
+                .map_err(|e| AppError::conflict("gpu_busy", e.to_string()))?,
+        )
     } else {
         None
     };
-    let res = sess
+    let drain_timeout = req
+        .drain_timeout_secs
+        .map(Duration::from_secs)
+        .unwrap_or(state.inner.config.default_drain_timeout);
+    state.drain_slots(&sess, drain_timeout).await?;
+    let res = match sess
         .probe
         .call(
             "apply_scaled_net_delta",
@@ -1192,7 +1329,32 @@ async fn scaled_delta(
             }),
         )
         .await
-        .map_err(AppError::from_probe)?;
+    {
+        Ok(val) => val,
+        Err(err) => {
+            if matches!(err.code.as_str(), "spill_detected" | "spill_locked") {
+                let mut meta = sess.meta.lock().unwrap();
+                meta.status.state = SessionState::Failed;
+                meta.status.last_error = Some(err.message.clone());
+            }
+            return Err(AppError::from_probe(err));
+        }
+    };
+    {
+        let mut meta = sess.meta.lock().unwrap();
+        // `apply_scaled_net_delta` does not return byte patches, so mark history stale
+        // until a full restore or explicit patches are provided at export time.
+        meta.patches_stale = true;
+        if let Some(tensors) = res.get("tensors").and_then(Value::as_array) {
+            for t in tensors {
+                if let Some(name) = t.get("tensor").and_then(Value::as_str)
+                    && !meta.status.modified_tensors.contains(&name.to_owned())
+                {
+                    meta.status.modified_tensors.push(name.to_owned());
+                }
+            }
+        }
+    }
     Ok(Json(res))
 }
 
@@ -1203,7 +1365,23 @@ async fn undo_edit(
 ) -> Result<Json<Value>, AppError> {
     let sess = state.get_active(&id)?;
     sess.require_active()?;
-    let _write_guard = sess.write_lock.lock().await;
+    let _write_guard = sess.write_lock.write().await;
+    sess.require_active()?;
+    if let Some(ref requested) = req.edit_id {
+        let meta = sess.meta.lock().unwrap();
+        match meta.undo_log.last() {
+            Some(top) if &top.edit_id == requested => {}
+            Some(top) => {
+                return Err(AppError::conflict(
+                    "undo_mismatch",
+                    format!("top edit is {}, requested {requested}", top.edit_id),
+                ));
+            }
+            None => {
+                return Err(AppError::conflict("nothing_to_undo", "undo log is empty"));
+            }
+        }
+    }
     let res = sess
         .probe
         .call("undo", json!({ "edit_id": req.edit_id }))
@@ -1226,7 +1404,7 @@ async fn restore_tensors(
     Json(req): Json<RestoreRequest>,
 ) -> Result<Json<RestoreResponse>, AppError> {
     let sess = state.get_active(&id)?;
-    let _write_guard = sess.write_lock.lock().await;
+    let _write_guard = sess.write_lock.write().await;
     let raw = sess
         .probe
         .call("restore", json!({ "tensor": req.tensor }))
@@ -1242,6 +1420,7 @@ async fn restore_tensors(
         } else {
             meta.undo_log.clear();
             meta.status.modified_tensors.clear();
+            meta.patches_stale = false;
         }
     }
     Ok(Json(resp))
@@ -1278,11 +1457,30 @@ fn check_purpose_allowed(sess: &ActiveSession, purpose: Option<&str>) -> Result<
     Ok(())
 }
 
-fn extract_cache_n(val: &Value) -> u64 {
-    val.get("timings")
-        .and_then(|t| t.get("cache_n"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0)
+fn extract_cache_n(val: &Value) -> Option<u64> {
+    val.get("timings")?.get("cache_n")?.as_u64()
+}
+
+fn check_cache_metrics(raw: &Value, require_uncached: bool) -> Result<u64, AppError> {
+    let cache_n = extract_cache_n(raw);
+    if require_uncached {
+        match cache_n {
+            None => {
+                return Err(AppError::conflict(
+                    "missing_cache_metrics",
+                    "reply missing integer timings.cache_n; failing closed for uncached request",
+                ));
+            }
+            Some(0) => {}
+            Some(n) => {
+                return Err(AppError::conflict(
+                    "stale_kv_cache",
+                    format!("graded reply reported timings.cache_n={n}"),
+                ));
+            }
+        }
+    }
+    Ok(cache_n.unwrap_or(0))
 }
 
 async fn ask_model(
@@ -1315,13 +1513,7 @@ async fn ask_model(
         .await?;
     let raw: Value = serde_json::from_slice(&resp.body)
         .map_err(|e| AppError::bad_gateway("invalid_chat_reply", e.to_string()))?;
-    let cache_n = extract_cache_n(&raw);
-    if req.require_uncached.unwrap_or(true) && cache_n > 0 {
-        return Err(AppError::conflict(
-            "stale_kv_cache",
-            format!("graded reply reported timings.cache_n={cache_n}"),
-        ));
-    }
+    let cache_n = check_cache_metrics(&raw, req.require_uncached.unwrap_or(true))?;
     let choice = raw
         .get("choices")
         .and_then(Value::as_array)
@@ -1371,13 +1563,8 @@ async fn proxy_chat(
         .await?;
     let raw: Value = serde_json::from_slice(&resp.body)
         .map_err(|e| AppError::bad_gateway("invalid_chat_reply", e.to_string()))?;
-    let cache_n = extract_cache_n(&raw);
-    if req.require_uncached.unwrap_or(false) && cache_n > 0 {
-        return Err(AppError::conflict(
-            "stale_kv_cache",
-            format!("chat reply reported timings.cache_n={cache_n}"),
-        ));
-    }
+    let default_uncached = matches!(req.purpose.as_deref(), Some("self_edit" | "validate"));
+    check_cache_metrics(&raw, req.require_uncached.unwrap_or(default_uncached))?;
     Ok(Json(json!({ "status": resp.status, "body": raw })))
 }
 
@@ -1389,6 +1576,8 @@ async fn registered_eval(
     let sess = state.get_active(&id)?;
     sess.require_active()?;
     check_purpose_allowed(&sess, Some("validate"))?;
+    let _eval_guard = sess.write_lock.read().await;
+    sess.require_active()?;
     let cache_dir = state
         .inner
         .config
@@ -1449,6 +1638,8 @@ async fn registered_eval(
         let msg = e.to_string();
         if msg.contains("stale_kv_cache") {
             AppError::conflict("stale_kv_cache", msg)
+        } else if msg.contains("missing_cache_metrics") {
+            AppError::conflict("missing_cache_metrics", msg)
         } else {
             AppError::bad_request("registered_eval_failed", msg)
         }
@@ -1458,27 +1649,51 @@ async fn registered_eval(
     ))
 }
 
+fn self_history(
+    state: &DaemonState,
+    id: &str,
+) -> Option<(PathBuf, CheckpointFormat, Vec<PatchRecord>, bool)> {
+    state.inner.history.lock().unwrap().get(id).map(|rec| {
+        (
+            PathBuf::from(&rec.status.checkpoint_path),
+            rec.status.checkpoint_format,
+            rec.patches.clone(),
+            rec.patches_stale,
+        )
+    })
+}
+
 async fn export_session(
     State(state): State<DaemonState>,
     AxumPath(id): AxumPath<String>,
     Json(req): Json<ExportRequest>,
 ) -> Result<Json<ExportResponse>, AppError> {
-    let (cp_path, fmt, session_patches) =
-        if let Some(sess) = state.inner.active.lock().unwrap().get(&id).cloned() {
-            (
-                sess.checkpoint_path.clone(),
-                sess.checkpoint_format,
-                sess.active_patches(),
-            )
-        } else if let Some(rec) = state.inner.history.lock().unwrap().get(&id) {
-            (
-                PathBuf::from(&rec.status.checkpoint_path),
-                rec.status.checkpoint_format,
-                rec.patches.clone(),
-            )
-        } else {
-            return Err(AppError::not_found(format!("session not found: {id}")));
-        };
+    let (cp_path, fmt, session_patches, patches_stale) = if let Some(sess) = state
+        .inner
+        .registry
+        .lock()
+        .unwrap()
+        .active
+        .get(&id)
+        .cloned()
+    {
+        (
+            sess.checkpoint_path.clone(),
+            sess.checkpoint_format,
+            sess.active_patches(),
+            sess.meta.lock().unwrap().patches_stale,
+        )
+    } else if let Some(rec) = self_history(&state, &id) {
+        rec
+    } else {
+        return Err(AppError::not_found(format!("session not found: {id}")));
+    };
+    if req.patches.is_none() && patches_stale {
+        return Err(AppError::conflict(
+            "session_patches_stale",
+            "session patch history is stale after scaled-delta; supply explicit patches or restore and re-apply edits before exporting",
+        ));
+    }
     let output = PathBuf::from(&req.output_path);
     let root = state.inner.config.approved_export_root.clone();
     let resp = tokio::task::spawn_blocking(move || {

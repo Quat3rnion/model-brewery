@@ -64,6 +64,9 @@ pub trait ProbeTransport: Send + Sync {
 }
 
 pub trait DockerRuntime: Send + Sync {
+    fn gpu_lock_enabled(&self) -> bool {
+        true
+    }
     fn list_halogen_containers(
         &self,
         allowed_prefix: &str,
@@ -546,15 +549,29 @@ impl GpuLockHandle for ResourceQueueLock {}
 
 impl Drop for ResourceQueueLock {
     fn drop(&mut self) {
+        // Close stdin first so `cat` exits on EOF and resource-queue releases cleanly.
         drop(self.stdin.take());
-        if let Some(mut child) = self.child.take() {
-            let _ = child.start_kill();
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => return,
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        // Only escalate if EOF exit did not finish within the grace window, then reap.
+        let _ = child.start_kill();
+        let kill_deadline = std::time::Instant::now() + Duration::from_millis(500);
+        while std::time::Instant::now() < kill_deadline {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => return,
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            }
         }
     }
 }
-
-struct NoopGpuLock;
-impl GpuLockHandle for NoopGpuLock {}
 
 pub struct SystemDockerRuntime {
     resource_queue_bin: Option<std::path::PathBuf>,
@@ -625,6 +642,10 @@ fn dir_size(path: &Path) -> Result<u64> {
 }
 
 impl DockerRuntime for SystemDockerRuntime {
+    fn gpu_lock_enabled(&self) -> bool {
+        self.resource_queue_bin.is_some()
+    }
+
     fn list_halogen_containers(
         &self,
         allowed_prefix: &str,
@@ -758,7 +779,9 @@ impl DockerRuntime for SystemDockerRuntime {
         let purpose = purpose.to_owned();
         Box::pin(async move {
             let Some(bin) = rq else {
-                return Ok(Box::new(NoopGpuLock) as Box<dyn GpuLockHandle>);
+                bail!(
+                    "gpu_lock_unconfigured: configure BREWERY_RESOURCE_QUEUE_BIN before live writes or isolated launches"
+                );
             };
             let holder = format!("brewery-live-{}", Uuid::new_v4().simple());
             let mut cmd = Command::new(&bin);
@@ -784,7 +807,7 @@ impl DockerRuntime for SystemDockerRuntime {
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::null());
             let mut child = cmd.spawn().context("spawn resource-queue")?;
             let stdin = child.stdin.take().context("missing resource-queue stdin")?;
             let stdout = child
@@ -981,17 +1004,31 @@ mod tests {
         assert_eq!(dir_size(dir.path()).unwrap(), 64);
 
         let rt = SystemDockerRuntime::new(None).unwrap();
-        let _noop = rt.acquire_gpu_lock("test").await.unwrap();
+        assert!(!rt.gpu_lock_enabled());
+        assert!(rt.acquire_gpu_lock("test").await.is_err());
         let avail = rt.check_ram_headroom(&file).await.unwrap();
         assert!(avail > 0);
 
-        // Fake resource-queue script returning READY.
+        // Fake resource-queue script returning READY and writing a marker on clean EOF.
+        let marker = dir.path().join("rq-clean-eof");
         let ok_rq = dir.path().join("rq-ok.sh");
-        fs::write(&ok_rq, "#!/bin/sh\necho READY\ncat >/dev/null\n").unwrap();
+        fs::write(
+            &ok_rq,
+            format!(
+                "#!/bin/sh\necho READY\ncat >/dev/null\ntouch {}\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
         fs::set_permissions(&ok_rq, fs::Permissions::from_mode(0o755)).unwrap();
         let rt_ok = SystemDockerRuntime::new(Some(ok_rq)).unwrap();
+        assert!(rt_ok.gpu_lock_enabled());
         let lock = rt_ok.acquire_gpu_lock("unit-test").await.unwrap();
         drop(lock);
+        assert!(
+            marker.exists(),
+            "expected clean EOF exit before drop returned"
+        );
 
         // Fake resource-queue script failing to acquire.
         let fail_rq = dir.path().join("rq-fail.sh");

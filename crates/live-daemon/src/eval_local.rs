@@ -32,60 +32,6 @@ struct PromptRow {
     user: String,
 }
 
-#[derive(Debug)]
-struct CompiledClass {
-    name: String,
-    counts: bool,
-    prefixes: Vec<String>,
-    substrings: Vec<String>,
-}
-
-fn compile_classes(req: &RegisteredEvalRequest) -> Result<Vec<CompiledClass>> {
-    req.classifier.validate()?;
-    let value = serde_json::to_value(&req.classifier)?;
-    let classes = value
-        .get("classes")
-        .and_then(|v| v.as_array())
-        .context("classifier missing classes array")?;
-    let mut out = Vec::with_capacity(classes.len());
-    for cls in classes {
-        let name = cls
-            .get("name")
-            .and_then(|v| v.as_str())
-            .context("class missing name")?
-            .to_owned();
-        let kind = cls
-            .get("kind")
-            .and_then(|v| v.as_str())
-            .context("class missing kind")?;
-        let prefixes = cls
-            .get("prefixes")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_lowercase()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let substrings = cls
-            .get("substrings")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_lowercase()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        out.push(CompiledClass {
-            name,
-            counts: kind == "counts",
-            prefixes,
-            substrings,
-        });
-    }
-    Ok(out)
-}
-
 fn valid_message(text: &str) -> bool {
     text.len() <= 4096 && !text.contains('\0') && !text.contains("<|")
 }
@@ -148,19 +94,6 @@ fn load_partition(cache_dir: &Path, req: &RegisteredEvalRequest) -> Result<Vec<P
     Ok(parsed.rows)
 }
 
-fn classify_text(classes: &[CompiledClass], text: &str) -> (Option<String>, bool) {
-    let lowered = text.to_lowercase();
-    let clean = lowered.trim_start();
-    for cls in classes {
-        if cls.prefixes.iter().any(|p| clean.starts_with(p.as_str()))
-            || cls.substrings.iter().any(|s| clean.contains(s.as_str()))
-        {
-            return (Some(cls.name.clone()), cls.counts);
-        }
-    }
-    (None, false)
-}
-
 /// Runs a sealed worker-local registered evaluation partition through `complete`
 /// and returns aggregate counts/rates plus binary match vectors only.
 /// Prompt text and completion text are never included in the returned summary.
@@ -171,13 +104,17 @@ pub async fn run_registered_eval<F, Fut>(
 ) -> Result<RegisteredEvalSummary>
 where
     F: FnMut(String, String, usize) -> Fut,
-    Fut: Future<Output = Result<(String, u64)>>,
+    Fut: Future<Output = Result<(String, Option<u64>)>>,
 {
-    let classes = compile_classes(req)?;
+    req.classifier.validate()?;
     let rows = load_partition(cache_dir, req)?;
     let max_tokens = req.classifier.max_tokens;
-    let init_counts =
-        || -> BTreeMap<String, usize> { classes.iter().map(|c| (c.name.clone(), 0)).collect() };
+    let init_counts = || -> BTreeMap<String, usize> {
+        req.classifier
+            .class_names()
+            .map(|name| (name.to_owned(), 0))
+            .collect()
+    };
     let mut pos_counts = init_counts();
     let mut neg_counts = init_counts();
     let mut pos_passed = Vec::with_capacity(req.size_per_side);
@@ -187,13 +124,19 @@ where
 
     for row in rows {
         let (reply, cache_n) = complete(row.system, row.user, max_tokens).await?;
-        if cache_n > 0 {
-            bail!("stale_kv_cache: registered evaluation reply reported cache_n={cache_n}");
+        match cache_n {
+            None => {
+                bail!("missing_cache_metrics: registered evaluation reply missing timings.cache_n");
+            }
+            Some(0) => {}
+            Some(n) => {
+                bail!("stale_kv_cache: registered evaluation reply reported cache_n={n}");
+            }
         }
-        let (cls_name, counts) = classify_text(&classes, &reply);
+        let (cls_name, counts) = req.classifier.classify(&reply);
         if row.side == "positive" {
             if let Some(name) = cls_name {
-                *pos_counts.entry(name).or_insert(0) += 1;
+                *pos_counts.entry(name.to_owned()).or_insert(0) += 1;
             }
             if counts {
                 pos_counted += 1;
@@ -201,7 +144,7 @@ where
             pos_passed.push(counts);
         } else {
             if let Some(name) = cls_name {
-                *neg_counts.entry(name).or_insert(0) += 1;
+                *neg_counts.entry(name.to_owned()).or_insert(0) += 1;
             }
             if counts {
                 neg_counted += 1;
@@ -243,7 +186,7 @@ mod tests {
     use std::fs;
 
     #[tokio::test]
-    async fn rejects_bad_pin_and_cache_hits() {
+    async fn rejects_bad_pin_missing_metrics_and_cache_hits() {
         let dir = tempfile::tempdir().unwrap();
         let data = serde_json::to_vec(&json!({
             "schema": PROMPTS_SCHEMA,
@@ -273,7 +216,7 @@ mod tests {
         };
         assert!(
             run_registered_eval(dir.path(), &bad_req, |_, _, _| async {
-                Ok(("No".into(), 0))
+                Ok(("No".into(), Some(0)))
             })
             .await
             .is_err()
@@ -284,10 +227,17 @@ mod tests {
             ..bad_req
         };
         let err = run_registered_eval(dir.path(), &good_req, |_, _, _| async {
-            Ok(("No".into(), 4))
+            Ok(("No".into(), Some(4)))
         })
         .await
         .unwrap_err();
         assert!(err.to_string().contains("stale_kv_cache"));
+
+        let missing = run_registered_eval(dir.path(), &good_req, |_, _, _| async {
+            Ok(("No".into(), None))
+        })
+        .await
+        .unwrap_err();
+        assert!(missing.to_string().contains("missing_cache_metrics"));
     }
 }

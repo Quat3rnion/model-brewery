@@ -63,6 +63,7 @@ struct FakeProbeState {
     engine_start_ticks: u64,
     relay_handler: Option<RelayHandler>,
     edit_fail: Option<ProbeCallError>,
+    scaled_fail: Option<ProbeCallError>,
 }
 
 struct FakeProbe {
@@ -148,7 +149,7 @@ impl ProbeTransport for FakeProbe {
                         "spill_check_ok": true,
                         "patches": [{
                             "source_file": "model.hgn",
-                            "source_offset": 264,
+                            "source_offset": 320,
                             "bytes_b64": B64.encode([0x01u8, 0x02, 0x03, 0x04]),
                         }],
                     }))
@@ -158,13 +159,18 @@ impl ProbeTransport for FakeProbe {
                     "tensor_count": st.modified.len(),
                     "tensors": st.modified.clone(),
                 })),
-                "apply_scaled_net_delta" => Ok(json!({
-                    "snapshot_id": params.get("base_snapshot_id").cloned().unwrap_or(json!("snap-1")),
-                    "scale": params["scale"],
-                    "tensors": [],
-                    "bytes_modified": 4,
-                    "spill_check_ok": true,
-                })),
+                "apply_scaled_net_delta" => {
+                    if let Some(err) = st.scaled_fail.take() {
+                        return Err(err);
+                    }
+                    Ok(json!({
+                        "snapshot_id": params.get("base_snapshot_id").cloned().unwrap_or(json!("snap-1")),
+                        "scale": params["scale"],
+                        "tensors": [{"tensor": "layer0.weight"}],
+                        "bytes_modified": 4,
+                        "spill_check_ok": true,
+                    }))
+                }
                 "undo" => {
                     st.modified.pop();
                     Ok(json!({
@@ -189,6 +195,13 @@ impl ProbeTransport for FakeProbe {
                 "http_relay" => {
                     if let Some(handler) = st.relay_handler.as_ref() {
                         handler(&params)
+                    } else if params["path"] == "/slots" {
+                        let body = json!([{"id": 0, "is_processing": false}]);
+                        Ok(json!({
+                            "status": 200,
+                            "headers": {"content-type": "application/json"},
+                            "body_b64": B64.encode(serde_json::to_vec(&body).unwrap()),
+                        }))
                     } else {
                         let body = json!({
                             "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
@@ -225,9 +238,15 @@ struct FakeDocker {
     gpu_lock_acquires: Arc<AtomicUsize>,
     slots_processing: Arc<AtomicBool>,
     chat_cache_n: Arc<AtomicUsize>,
+    omit_cache_metrics: Arc<AtomicBool>,
     chat_reply_text: Mutex<Option<String>>,
     chat_replies: Mutex<Vec<String>>,
     received_prompts: Arc<Mutex<Vec<String>>>,
+    last_attach_target: Arc<Mutex<Option<ContainerInfo>>>,
+    last_isolated_req: Arc<Mutex<Option<LaunchIsolatedRequest>>>,
+    attach_delay_ms: u64,
+    remove_delay_ms: u64,
+    remove_finished: Arc<AtomicBool>,
 }
 
 impl FakeDocker {
@@ -260,11 +279,18 @@ impl DockerRuntime for FakeDocker {
 
     fn start_attach_probe(
         &self,
-        _target: &ContainerInfo,
+        target: &ContainerInfo,
         _probe_image: &str,
     ) -> BoxFuture<'_, Result<Arc<dyn ProbeTransport>>> {
+        *self.last_attach_target.lock().unwrap() = Some(target.clone());
         let probe = self.probe.lock().unwrap().clone();
-        Box::pin(async move { probe.ok_or_else(|| anyhow!("no fake probe configured")) })
+        let delay = self.attach_delay_ms;
+        Box::pin(async move {
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            probe.ok_or_else(|| anyhow!("no fake probe configured"))
+        })
     }
 
     fn create_and_start_isolated(
@@ -272,6 +298,7 @@ impl DockerRuntime for FakeDocker {
         req: &LaunchIsolatedRequest,
         _image_id: &str,
     ) -> BoxFuture<'_, Result<(ContainerInfo, Arc<dyn ProbeTransport>)>> {
+        *self.last_isolated_req.lock().unwrap() = Some(req.clone());
         let info = ContainerInfo {
             id: "isolated-cid-1".into(),
             name: "brewery-live-iso-1".into(),
@@ -296,7 +323,15 @@ impl DockerRuntime for FakeDocker {
 
     fn remove_container(&self, container_id: &str) -> BoxFuture<'_, Result<()>> {
         self.removed.lock().unwrap().push(container_id.to_owned());
-        Box::pin(async { Ok(()) })
+        let delay = self.remove_delay_ms;
+        let finished = Arc::clone(&self.remove_finished);
+        Box::pin(async move {
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            finished.store(true, Ordering::SeqCst);
+            Ok(())
+        })
     }
 
     fn acquire_gpu_lock(&self, _purpose: &str) -> BoxFuture<'_, Result<Box<dyn GpuLockHandle>>> {
@@ -329,6 +364,7 @@ impl DockerRuntime for FakeDocker {
         let path = path.to_owned();
         let processing = self.slots_processing.load(Ordering::SeqCst);
         let cache_n = self.chat_cache_n.load(Ordering::SeqCst);
+        let omit_metrics = self.omit_cache_metrics.load(Ordering::SeqCst);
         let body_str = String::from_utf8_lossy(body).into_owned();
         let reply_text = {
             let mut q = self.chat_replies.lock().unwrap();
@@ -350,6 +386,9 @@ impl DockerRuntime for FakeDocker {
                 "/slots" => json!([{"id": 0, "is_processing": processing}]),
                 "/health" => json!({"status": "ok"}),
                 "/v1/models" => json!({"data": [{"id": "mock"}]}),
+                "/v1/chat/completions" if omit_metrics => json!({
+                    "choices": [{"message": {"role": "assistant", "content": reply_text, "reasoning_content": "thought"}, "finish_reason": "stop"}],
+                }),
                 "/v1/chat/completions" => json!({
                     "choices": [{"message": {"role": "assistant", "content": reply_text, "reasoning_content": "thought"}, "finish_reason": "stop"}],
                     "timings": {"cache_n": cache_n},
@@ -522,6 +561,7 @@ async fn handshake_and_auth() {
     assert!(hs.capabilities.loom);
     assert!(hs.capabilities.registered_eval);
     assert!(hs.capabilities.export);
+    assert!(hs.capabilities.gpu_lock_enabled);
 }
 
 #[tokio::test]
@@ -1427,10 +1467,32 @@ async fn full_session_lifecycle_spill_restart_and_proxy() {
         assert_eq!(status, StatusCode::OK);
     }
 
-    // Edit -> snapshot-delta -> scaled-delta -> export via session patches -> undo -> restore.
+    // Edit -> export via session patches -> snapshot-delta -> scaled-delta -> stale export rejected -> undo -> restore.
     let (status, _) = send_json(&app, "POST", &format!("/v1/sessions/{sid}/edit"), Some(TEST_TOKEN), Some(json!({"edit_id": "e1", "tensor": "layer0.weight", "op": "scale", "params": {"factor": 1.1}}))).await;
     assert_eq!(status, StatusCode::OK);
 
+    // Export using session patch history (`patches: None`) works before scaled_delta.
+    let out_hgn = export_root.join("from-session.hgn");
+    let (status, exp) = send_json(
+        &app,
+        "POST",
+        &format!("/v1/sessions/{sid}/export"),
+        Some(TEST_TOKEN),
+        Some(json!({
+            "output_path": out_hgn.display().to_string(),
+            "label": "s1",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "export failed: {exp}");
+    assert_eq!(exp["release_qualified"], json!(false));
+    let exported = fs::read(&out_hgn).unwrap();
+    assert_eq!(
+        &exported[data_base..data_base + 4],
+        &[0x01, 0x02, 0x03, 0x04]
+    );
+
+    // After scaled_delta, `patches: None` export is refused as stale.
     let (status, _) = send_json(
         &app,
         "POST",
@@ -1440,7 +1502,6 @@ async fn full_session_lifecycle_spill_restart_and_proxy() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-
     let (status, _) = send_json(
         &app,
         "POST",
@@ -1450,23 +1511,29 @@ async fn full_session_lifecycle_spill_restart_and_proxy() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-
-    // Export using explicit valid patch inside data_base.
-    let out_hgn = export_root.join("from-session.hgn");
-    let (status, exp) = send_json(
+    let stale_out = export_root.join("stale.hgn");
+    let (status, stale_err) = send_json(
         &app,
         "POST",
         &format!("/v1/sessions/{sid}/export"),
         Some(TEST_TOKEN),
-        Some(json!({
-            "output_path": out_hgn.display().to_string(),
-            "patches": [{"source_file": "model.hgn", "source_offset": data_base, "bytes_b64": B64.encode([0u8, 0, 0, 0])}],
-            "label": "s1",
-        })),
+        Some(json!({"output_path": stale_out.display().to_string()})),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "export failed: {exp}");
-    assert_eq!(exp["release_qualified"], json!(false));
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(stale_err["code"], json!("session_patches_stale"));
+
+    // Undo mismatch is rejected before reaching probe.
+    let (status, undo_err) = send_json(
+        &app,
+        "POST",
+        &format!("/v1/sessions/{sid}/undo"),
+        Some(TEST_TOKEN),
+        Some(json!({"edit_id": "wrong-id"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(undo_err["code"], json!("undo_mismatch"));
 
     let (status, _) = send_json(
         &app,
@@ -1478,6 +1545,7 @@ async fn full_session_lifecycle_spill_restart_and_proxy() {
     .await;
     assert_eq!(status, StatusCode::OK);
 
+    // Full restore clears stale patch flag.
     let (status, _) = send_json(
         &app,
         "POST",
@@ -1487,16 +1555,67 @@ async fn full_session_lifecycle_spill_restart_and_proxy() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    let restored_out = export_root.join("after-restore.hgn");
+    let (status, _) = send_json(
+        &app,
+        "POST",
+        &format!("/v1/sessions/{sid}/export"),
+        Some(TEST_TOKEN),
+        Some(json!({"output_path": restored_out.display().to_string()})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
 
-    // Spill error marks session failed.
-    probe_state.lock().unwrap().edit_fail = Some(ProbeCallError {
+    // Spill error on scaled_delta also marks session failed.
+    probe_state.lock().unwrap().scaled_fail = Some(ProbeCallError {
+        code: "spill_detected".into(),
+        message: "scaled spill".into(),
+    });
+    let (status, _) = send_json(
+        &app,
+        "POST",
+        &format!("/v1/sessions/{sid}/scaled-delta"),
+        Some(TEST_TOKEN),
+        Some(json!({"scale": 1.1, "base_snapshot_id": "snap-1"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (_, after_scaled_spill) = send_json(
+        &app,
+        "GET",
+        &format!("/v1/sessions/{sid}"),
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(after_scaled_spill["state"], json!("failed"));
+
+    // Start a fresh session and check spill error on edit.
+    state.shutdown_all().await;
+    let (probe_e, probe_e_state) = FakeProbe::new(100, 200);
+    *docker.probe.lock().unwrap() = Some(Arc::new(probe_e));
+    let (status, body_e) = send_json(
+        &app,
+        "POST",
+        "/v1/sessions",
+        Some(TEST_TOKEN),
+        Some(json!({
+            "mode": "attach",
+            "container_id": "cid-1",
+            "probe_image_id": TEST_PROBE_IMAGE_ID,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let sid_e = body_e["session_id"].as_str().unwrap().to_owned();
+    probe_e_state.lock().unwrap().edit_fail = Some(ProbeCallError {
         code: "spill_detected".into(),
         message: "boundary spill".into(),
     });
     let (status, _) = send_json(
         &app,
         "POST",
-        &format!("/v1/sessions/{sid}/edit"),
+        &format!("/v1/sessions/{sid_e}/edit"),
         Some(TEST_TOKEN),
         Some(json!({"tensor": "layer0.weight", "op": "scale", "params": {"factor": 1.1}})),
     )
@@ -1505,7 +1624,7 @@ async fn full_session_lifecycle_spill_restart_and_proxy() {
     let (_, after_spill) = send_json(
         &app,
         "GET",
-        &format!("/v1/sessions/{sid}"),
+        &format!("/v1/sessions/{sid_e}"),
         Some(TEST_TOKEN),
         None,
     )
@@ -1601,4 +1720,250 @@ async fn isolated_session_proxies_chat_via_http_relay() {
         *docker.removed.lock().unwrap(),
         vec!["isolated-cid-1".to_owned()]
     );
+}
+
+#[tokio::test]
+async fn optional_isolated_mounts_confined_and_symlinks_canonicalized() {
+    let dir = tempfile::tempdir().unwrap();
+    let approved = dir.path().join("models");
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&approved).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    let real_cp = approved.join("real.hgn");
+    write_synthetic_hgn_v2(&real_cp);
+    let real_lookup = approved.join("lookup.hgn");
+    fs::write(&real_lookup, b"lk").unwrap();
+    let outside_secret = outside.join("secret.bin");
+    fs::write(&outside_secret, b"nope").unwrap();
+
+    let sym_cp = approved.join("sym.hgn");
+    std::os::unix::fs::symlink(&real_cp, &sym_cp).unwrap();
+    let sym_lookup = approved.join("sym-lookup.hgn");
+    std::os::unix::fs::symlink(&real_lookup, &sym_lookup).unwrap();
+
+    let (probe, _) = FakeProbe::new(130, 400);
+    let docker = Arc::new(FakeDocker::with_container(
+        sample_container("0", false, &sym_cp),
+        Arc::new(probe),
+    ));
+    let mut cfg = test_config(&approved, None);
+    cfg.approved_checkpoint_roots = vec![approved.clone()];
+    let state = DaemonState::new(cfg, Arc::clone(&docker) as _);
+    let app = router(state.clone());
+
+    // Attach canonicalizes checkpoint path before calling start_attach_probe.
+    let (status, body) = send_json(
+        &app,
+        "POST",
+        "/v1/sessions",
+        Some(TEST_TOKEN),
+        Some(json!({
+            "mode": "attach",
+            "container_id": "cid-1",
+            "probe_image_id": TEST_PROBE_IMAGE_ID,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "attach failed: {body}");
+    let attach_target = docker.last_attach_target.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        attach_target.checkpoint_path,
+        real_cp.canonicalize().unwrap().display().to_string()
+    );
+    state.shutdown_all().await;
+
+    // Isolated rejects optional mounts outside approved_checkpoint_roots.
+    for (field, val) in [
+        ("lookup_path", outside_secret.display().to_string()),
+        ("vision_path", outside_secret.display().to_string()),
+        ("tokenizer_dir", outside.display().to_string()),
+    ] {
+        let mut req = json!({
+            "mode": "isolated",
+            "checkpoint_path": real_cp.display().to_string(),
+            "checkpoint_format": "hgn",
+            "image_id": TEST_IMAGE_ID,
+        });
+        req[field] = json!(val);
+        let (status, err) =
+            send_json(&app, "POST", "/v1/sessions", Some(TEST_TOKEN), Some(req)).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "expected reject for {field}: {err}"
+        );
+        assert_eq!(err["code"], json!("path_traversal"));
+    }
+
+    // Isolated passes canonicalized paths for checkpoint and optional mounts.
+    let (probe2, _) = FakeProbe::new(131, 401);
+    *docker.probe.lock().unwrap() = Some(Arc::new(probe2));
+    let (status, body) = send_json(
+        &app,
+        "POST",
+        "/v1/sessions",
+        Some(TEST_TOKEN),
+        Some(json!({
+            "mode": "isolated",
+            "checkpoint_path": sym_cp.display().to_string(),
+            "checkpoint_format": "hgn",
+            "image_id": TEST_IMAGE_ID,
+            "lookup_path": sym_lookup.display().to_string(),
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "isolated failed: {body}");
+    let iso_req = docker.last_isolated_req.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        iso_req.checkpoint_path,
+        real_cp.canonicalize().unwrap().display().to_string()
+    );
+    assert_eq!(
+        iso_req.lookup_path.as_deref(),
+        Some(real_lookup.canonicalize().unwrap().to_str().unwrap())
+    );
+    state.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn concurrent_session_create_is_serialized_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    let cp = dir.path().join("model.hgn");
+    write_synthetic_hgn_v2(&cp);
+    let (probe, _) = FakeProbe::new(140, 500);
+    let docker = Arc::new(FakeDocker {
+        containers: Mutex::new(vec![sample_container("0", false, &cp)]),
+        probe: Mutex::new(Some(Arc::new(probe))),
+        attach_delay_ms: 120,
+        ..Default::default()
+    });
+    let state = DaemonState::new(test_config(dir.path(), None), Arc::clone(&docker) as _);
+    let app1 = router(state.clone());
+    let app2 = router(state.clone());
+    let payload = json!({
+        "mode": "attach",
+        "container_id": "cid-1",
+        "probe_image_id": TEST_PROBE_IMAGE_ID,
+    });
+    let p1 = payload.clone();
+    let p2 = payload;
+    let (r1, r2) = tokio::join!(
+        send_json(&app1, "POST", "/v1/sessions", Some(TEST_TOKEN), Some(p1)),
+        send_json(&app2, "POST", "/v1/sessions", Some(TEST_TOKEN), Some(p2)),
+    );
+    let mut statuses = [r1.0, r2.0];
+    statuses.sort_by_key(|s| s.as_u16());
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+    state.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn missing_cache_metrics_fails_closed_for_graded_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let cp = dir.path().join("model.hgn");
+    write_synthetic_hgn_v2(&cp);
+    let (probe, _) = FakeProbe::new(150, 600);
+    let docker = Arc::new(FakeDocker::with_container(
+        sample_container("0", false, &cp),
+        Arc::new(probe),
+    ));
+    docker.omit_cache_metrics.store(true, Ordering::SeqCst);
+    let state = DaemonState::new(test_config(dir.path(), None), Arc::clone(&docker) as _);
+    let app = router(state.clone());
+    let (status, body) = send_json(
+        &app,
+        "POST",
+        "/v1/sessions",
+        Some(TEST_TOKEN),
+        Some(json!({
+            "mode": "attach",
+            "container_id": "cid-1",
+            "probe_image_id": TEST_PROBE_IMAGE_ID,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let sid = body["session_id"].as_str().unwrap();
+
+    let (status, err) = send_json(
+        &app,
+        "POST",
+        &format!("/v1/sessions/{sid}/ask"),
+        Some(TEST_TOKEN),
+        Some(json!({"messages": [{"role": "user", "content": "hi"}]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(err["code"], json!("missing_cache_metrics"));
+
+    // proxy-chat defaults require_uncached=true when purpose is self_edit or validate.
+    for purpose in ["self_edit", "validate"] {
+        let (status, err) = send_json(
+            &app,
+            "POST",
+            &format!("/v1/sessions/{sid}/proxy-chat"),
+            Some(TEST_TOKEN),
+            Some(json!({
+                "purpose": purpose,
+                "payload": {"messages": [{"role": "user", "content": "hi"}]},
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(err["code"], json!("missing_cache_metrics"));
+    }
+    state.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn shutdown_all_awaits_in_flight_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let cp = dir.path().join("model.hgn");
+    write_synthetic_hgn_v2(&cp);
+    let (probe, _) = FakeProbe::new(160, 700);
+    let remove_finished = Arc::new(AtomicBool::new(false));
+    let docker = Arc::new(FakeDocker {
+        probe: Mutex::new(Some(Arc::new(probe))),
+        remove_delay_ms: 150,
+        remove_finished: Arc::clone(&remove_finished),
+        ..Default::default()
+    });
+    let state = DaemonState::new(test_config(dir.path(), None), Arc::clone(&docker) as _);
+    let app = router(state.clone());
+    let (status, body) = send_json(
+        &app,
+        "POST",
+        "/v1/sessions",
+        Some(TEST_TOKEN),
+        Some(json!({
+            "mode": "isolated",
+            "checkpoint_path": cp.display().to_string(),
+            "checkpoint_format": "hgn",
+            "image_id": TEST_IMAGE_ID,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let sid = body["session_id"].as_str().unwrap().to_owned();
+
+    // Start DELETE concurrently so cleanup is already in flight when shutdown_all runs.
+    let del_app = app.clone();
+    let del_task = tokio::spawn(async move {
+        send_json(
+            &del_app,
+            "DELETE",
+            &format!("/v1/sessions/{sid}"),
+            Some(TEST_TOKEN),
+            None,
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    state.shutdown_all().await;
+    assert!(
+        remove_finished.load(Ordering::SeqCst),
+        "shutdown_all returned before in-flight cleanup finished"
+    );
+    let (status, _) = del_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK);
 }
