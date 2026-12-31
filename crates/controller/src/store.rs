@@ -21,6 +21,7 @@ pub(crate) mod agent;
 mod answers;
 mod crosscoder;
 mod findings;
+mod flow;
 pub(crate) mod history;
 mod interventions;
 mod registered_evaluation;
@@ -224,6 +225,7 @@ impl Store {
         answers::install(&conn)?;
         rotation_search::install(&conn)?;
         history::install(&conn)?;
+        flow::install(&conn)?;
         crate::feed::install(&conn)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS hf_token_vault(

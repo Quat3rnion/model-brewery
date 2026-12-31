@@ -15,6 +15,7 @@ mod domain;
 mod eligibility;
 mod feed;
 mod findings;
+mod flow;
 mod gguf;
 mod hf_download;
 mod hf_publish;
