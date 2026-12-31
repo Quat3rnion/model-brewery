@@ -463,4 +463,165 @@ mod tests {
         server.join().unwrap();
         assert!(err.contains("row 1") && err.contains("HTTP 401"), "{err}");
     }
+
+    #[test]
+    fn resolve_concurrency_checks_configured_bounds() {
+        assert_eq!(resolve_concurrency(Some(1)).unwrap(), 1);
+        assert_eq!(
+            resolve_concurrency(Some(MAX_CONCURRENCY)).unwrap(),
+            MAX_CONCURRENCY
+        );
+        assert!(resolve_concurrency(Some(0)).is_err());
+        assert!(resolve_concurrency(Some(MAX_CONCURRENCY + 1)).is_err());
+        if std::env::var_os(CONCURRENCY_ENV).is_none() {
+            assert_eq!(resolve_concurrency(None).unwrap(), 1);
+        }
+    }
+
+    #[test]
+    fn classify_transport_error_distinguishes_transient_and_permanent() {
+        assert_eq!(
+            classify_transport_error(&ureq::Error::StatusCode(429)),
+            (true, "HTTP 429".into())
+        );
+        assert_eq!(
+            classify_transport_error(&ureq::Error::StatusCode(503)),
+            (true, "HTTP 503".into())
+        );
+        assert_eq!(
+            classify_transport_error(&ureq::Error::StatusCode(400)),
+            (false, "HTTP 400".into())
+        );
+        assert_eq!(
+            classify_transport_error(&ureq::Error::Timeout(ureq::Timeout::Global)),
+            (true, "timeout".into())
+        );
+        assert_eq!(
+            classify_transport_error(&ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "reset"
+            ))),
+            (true, "connection error".into())
+        );
+        assert_eq!(
+            classify_transport_error(&ureq::Error::TooManyRedirects),
+            (true, "transport error".into())
+        );
+    }
+
+    #[test]
+    fn endpoint_rejects_invalid_configs_and_protocol_mismatches() {
+        let questions = sample_questions(1);
+        let dir = tempfile::tempdir().unwrap();
+        let progress = Progress::new(dir.path(), std::iter::empty::<&std::path::Path>());
+
+        let mismatch = source("http://127.0.0.1:1/v1/completions".into(), Some(1))
+            .run("fixture", &questions, false, &progress);
+        assert!(mismatch.is_err());
+
+        let bad_url = source("http://127.0.0.1:1/wrong".into(), Some(1))
+            .run("fixture", &questions, true, &progress);
+        assert!(bad_url.is_err());
+
+        let mut bad_token = source("http://127.0.0.1:1/v1/completions".into(), Some(1));
+        bad_token.bearer_env = Some("NOT_ALLOWED_PREFIX".into());
+        assert!(bad_token
+            .run("fixture", &questions, true, &progress)
+            .is_err());
+
+        let cases: [(&str, &str, &str); 4] = [
+            ("", "{}", "identity was not verified"),
+            (
+                "X-Brewery-Source-Sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nX-Brewery-Runtime-Id: fixture-runtime\r\n",
+                "notjson",
+                "invalid baseline completion",
+            ),
+            (
+                "X-Brewery-Source-Sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nX-Brewery-Runtime-Id: fixture-runtime\r\n",
+                "{\"model\":\"fixture-model\",\"choices\":[]}",
+                "expected one baseline completion",
+            ),
+            (
+                "X-Brewery-Source-Sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nX-Brewery-Runtime-Id: fixture-runtime\r\n",
+                "{\"model\":\"other-model\",\"choices\":[{\"text\":\"x\",\"finish_reason\":\"content_filter\"}]}",
+                "differs from protocol",
+            ),
+        ];
+
+        for (headers, payload, expected) in cases {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/v1/completions", listener.local_addr().unwrap());
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n{headers}\r\n{payload}",
+                payload.len()
+            );
+            let server = thread::spawn(move || {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&mut conn);
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0u8; len];
+                reader.read_exact(&mut body).unwrap();
+                conn.write_all(reply.as_bytes()).unwrap();
+            });
+            let err = source(url, Some(1))
+                .run("fixture", &questions, true, &progress)
+                .err()
+                .unwrap()
+                .to_string();
+            server.join().unwrap();
+            assert!(err.contains(expected), "expected {expected:?} in {err:?}");
+        }
+    }
+
+    #[test]
+    fn concurrent_endpoint_errors_propagate_failure() {
+        let questions = sample_questions(4);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/completions", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            listener.set_nonblocking(false).unwrap();
+            for _ in 0..4 {
+                let Ok((mut conn, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut reader = BufReader::new(&mut conn);
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; len];
+                let _ = reader.read_exact(&mut body);
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                );
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let progress = Progress::new(dir.path(), std::iter::empty::<&std::path::Path>());
+        let err = source(url, Some(4))
+            .run("fixture", &questions, true, &progress)
+            .err()
+            .unwrap()
+            .to_string();
+        drop(server);
+        assert!(err.contains("HTTP 403"), "{err}");
+    }
 }
