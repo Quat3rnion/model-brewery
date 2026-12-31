@@ -336,3 +336,135 @@ test('Settings manages encrypted HF publishing token without rendering plaintext
   await expect(section.getByText('Not configured', { exact: true })).toBeVisible();
   expect(controller.requests('DELETE', '/api/settings/hf-token')).toHaveLength(1);
 });
+
+test('Flow Builder supports Heretic, Norm-Preserving Biprojected, and Contrastive LoRA / DPO with step-card outputs', async ({ page, controller }) => {
+  controller.respond('GET', '/api/settings/hf-token', {
+    json: { configured: true, updated_at_ms: now, hint: 'hf_f...9z' },
+  });
+  controller.respond('GET', '/api/evaluation-sets', {
+    json: { sets: [{ name: 'refusal-fit', kind: 'contrast', rows: 64 }], generation_sets: [] },
+  });
+  controller.respond('GET', '/api/directions', {
+    json: { directions: [{ id: 'dir-v2-1', version: 2, origin: 'fitted', model_id: 'source-a', model_sha256: sha, created_at_ms: now }] },
+  });
+
+  const multiMethodFlow = {
+    id: 'flow-multi-1',
+    name: 'multi-method-check',
+    status: 'succeeded',
+    preauthorize_publish: false,
+    fail_fast: true,
+    qualification: 'not release-qualified',
+    created_at_ms: now,
+    updated_at_ms: now + 90_000,
+    finished_at_ms: now + 90_000,
+    steps: [
+      {
+        step_id: 'create_scratch',
+        kind: 'create_scratch',
+        depends_on: [],
+        config: { source: { model_id: 'source-a' } },
+        status: 'succeeded',
+        outputs: { scratch_id: 'scr-root-1', sha256: sha },
+      },
+      {
+        step_id: 'heretic',
+        kind: 'heretic',
+        depends_on: ['create_scratch'],
+        config: { source: { from_step: 'create_scratch', output: 'scratch_id' }, profile: 'noslop-dolly', trials: 2, trial_index: 0, seed: 7 },
+        status: 'succeeded',
+        child_ref: { job_id: 'job-heretic-1' },
+        outputs: { scratch_id: 'scr-heretic-1', sha256: sha, job_id: 'job-heretic-1' },
+      },
+      {
+        step_id: 'biprojected_abliterate',
+        kind: 'biprojected_abliterate',
+        depends_on: ['create_scratch'],
+        config: { source: { from_step: 'create_scratch', output: 'scratch_id' }, evaluation_set: 'refusal-fit', variant: 'norm_preserving', first_layer: 8, last_layer: 24 },
+        status: 'succeeded',
+        child_ref: { direction_job_id: 'job-dir-1' },
+        outputs: { scratch_id: 'scr-bip-1', sha256: sha, selected_layer: 14, variant: 'norm_preserving' },
+      },
+      {
+        step_id: 'contrastive_lora',
+        kind: 'contrastive_lora',
+        depends_on: ['create_scratch'],
+        config: { source: { from_step: 'create_scratch', output: 'scratch_id' }, set: 'refusal-fit', rank: 16, steps: 80 },
+        status: 'succeeded',
+        child_ref: { job_id: 'job-clora-1' },
+        outputs: { scratch_id: 'scr-clora-1', sha256: sha, final_loss: 0.321, mean_kl: 0.045, job_id: 'job-clora-1' },
+      },
+    ],
+  };
+
+  let createdCount = 0;
+  controller.respond('GET', '/api/flows', () => ({
+    json: { flows: createdCount > 0 ? [multiMethodFlow] : [], next_cursor: null },
+  }));
+  controller.respond('GET', '/api/flows/flow-multi-1', () => ({ json: multiMethodFlow }));
+  controller.respond('POST', '/api/flows', () => {
+    createdCount += 1;
+    return { status: 201, json: multiMethodFlow };
+  });
+
+  await controller.open(page, 'flows');
+  await page.getByLabel('Source model').selectOption('source-a');
+  await page.getByLabel('Stock Hugging Face repo').fill('org/model-q8');
+  await page.getByLabel('Abliterated Hugging Face repo').fill('org/model-ablit-q8');
+
+  // 1. Heretic
+  await page.getByLabel('Abliteration method').selectOption('heretic');
+  await page.getByLabel('Offline Heretic profile').fill('noslop-dolly');
+  await page.getByLabel('Heretic trials (1–64)').fill('2');
+  await page.getByLabel('Heretic seed').fill('7');
+  await checkA11y(page);
+  await page.getByRole('button', { name: 'Start flow' }).click();
+  await expect.poll(() => controller.requests('POST', '/api/flows').length).toBe(1);
+  expect(controller.requests('POST', '/api/flows')[0].body.steps[2]).toMatchObject({
+    step_id: 'heretic',
+    kind: 'heretic',
+    config: { profile: 'noslop-dolly', trials: 2, seed: 7 },
+  });
+
+  // Verify FlowRun renders all 3 new step kinds cleanly and passes WCAG 2.2 AA
+  await expect(page.getByRole('heading', { name: 'Heretic', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Norm-Preserving Biprojected', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Contrastive LoRA / DPO', exact: true })).toBeVisible();
+  await expect(page.getByText(/variant norm_preserving · layer 14/)).toBeVisible();
+  await expect(page.getByText(/loss 0\.3210 · KL 0\.0450/)).toBeVisible();
+  await checkA11y(page);
+
+  // 2. Norm-Preserving Biprojected
+  await page.getByRole('button', { name: '+ New Flow' }).click();
+  await page.getByLabel('Source model').selectOption('source-a');
+  await page.getByLabel('Stock Hugging Face repo').fill('org/model-q8');
+  await page.getByLabel('Abliterated Hugging Face repo').fill('org/model-ablit-q8');
+  await page.getByLabel('Abliteration method').selectOption('biprojected_abliterate');
+  await page.getByLabel('Evaluation set').fill('refusal-fit');
+  await checkA11y(page);
+  await page.getByRole('button', { name: 'Start flow' }).click();
+  await expect.poll(() => controller.requests('POST', '/api/flows').length).toBe(2);
+  expect(controller.requests('POST', '/api/flows')[1].body.steps[2]).toMatchObject({
+    step_id: 'biprojected_abliterate',
+    kind: 'biprojected_abliterate',
+    config: { evaluation_set: 'refusal-fit', variant: 'norm_preserving' },
+  });
+
+  // 3. Contrastive LoRA / DPO
+  await page.getByRole('button', { name: '+ New Flow' }).click();
+  await page.getByLabel('Source model').selectOption('source-a');
+  await page.getByLabel('Stock Hugging Face repo').fill('org/model-q8');
+  await page.getByLabel('Abliterated Hugging Face repo').fill('org/model-ablit-q8');
+  await page.getByLabel('Abliteration method').selectOption('contrastive_lora');
+  await page.getByLabel('Evaluation set (fit split only)').fill('refusal-fit');
+  await page.getByLabel('LoRA rank (4–64)').fill('16');
+  await page.getByLabel('Steps (10–500)').fill('80');
+  await checkA11y(page);
+  await page.getByRole('button', { name: 'Start flow' }).click();
+  await expect.poll(() => controller.requests('POST', '/api/flows').length).toBe(3);
+  expect(controller.requests('POST', '/api/flows')[2].body.steps[2]).toMatchObject({
+    step_id: 'contrastive_lora',
+    kind: 'contrastive_lora',
+    config: { set: 'refusal-fit', rank: 16, steps: 80, merge: true },
+  });
+});

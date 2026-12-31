@@ -369,4 +369,174 @@ describe('flow templates and validation', () => {
       needsOverride: false,
     });
   });
+
+  it('builds and validates Heretic, Biprojected, and Contrastive LoRA / DPO flow templates', () => {
+    // Heretic
+    const hereticInput = baseInput({
+      abliterationMethod: 'heretic',
+      hereticProfile: 'noslop-dolly',
+      hereticTrials: '4',
+      hereticTrialIndex: '1',
+      hereticSeed: '42',
+    });
+    expect(flowBlockers(hereticInput, true)).toEqual([]);
+    const hereticFlow = buildTemplateFlow(hereticInput);
+    expect(hereticFlow.steps.map((s) => s.step_id)).toEqual([
+      'stock_convert',
+      'create_scratch',
+      'heretic',
+      'ablit_convert',
+      'approval_gate',
+      'upload_stock',
+      'upload_ablit',
+    ]);
+    const hById = Object.fromEntries(hereticFlow.steps.map((s) => [s.step_id, s]));
+    expect(hById.heretic.kind).toBe('heretic');
+    expect(hById.heretic.config).toMatchObject({
+      source: { from_step: 'create_scratch', output: 'scratch_id' },
+      profile: 'noslop-dolly',
+      trials: 4,
+      trial_index: 1,
+      seed: 42,
+    });
+    expect(hById.ablit_convert.depends_on).toEqual(['heretic']);
+    expect(hById.ablit_convert.config).toMatchObject({
+      source: { from_step: 'heretic', output: 'scratch_id' },
+    });
+    expect(flowBlockers(baseInput({ abliterationMethod: 'heretic', hereticProfile: 'BAD PROFILE' }), true)
+      .some((b) => b.field === 'hereticProfile')).toBe(true);
+    expect(flowBlockers(baseInput({ abliterationMethod: 'heretic', hereticProfile: 'ok', hereticTrials: '2', hereticTrialIndex: '2' }), true)
+      .some((b) => b.field === 'hereticTrialIndex')).toBe(true);
+
+    // Biprojected (evaluation_set & existing direction)
+    const bipEvalInput = baseInput({
+      abliterationMethod: 'biprojected_abliterate',
+      biprojectedMode: 'evaluation_set',
+      evaluationSet: 'refusal-fit',
+      biprojectedVariant: 'norm_preserving',
+      biprojectedFirstLayer: '8',
+      biprojectedLastLayer: '24',
+      biprojectedKernelShape: 'gaussian',
+      biprojectedKernelPeak: '16',
+      biprojectedKernelWidth: '4',
+      biprojectedKernelMinWeight: '0.1',
+      biprojectedAlpha: '1.25',
+    });
+    expect(flowBlockers(bipEvalInput, true)).toEqual([]);
+    const bipFlow = buildTemplateFlow(bipEvalInput);
+    const bById = Object.fromEntries(bipFlow.steps.map((s) => [s.step_id, s]));
+    expect(bById.biprojected_abliterate.kind).toBe('biprojected_abliterate');
+    expect(bById.biprojected_abliterate.config).toEqual({
+      source: { from_step: 'create_scratch', output: 'scratch_id' },
+      evaluation_set: 'refusal-fit',
+      variant: 'norm_preserving',
+      first_layer: 8,
+      last_layer: 24,
+      kernel: { shape: 'gaussian', peak: 16, width: 4, min_weight: 0.1 },
+      alpha: 1.25,
+    });
+    expect(bById.ablit_convert.config).toMatchObject({
+      source: { from_step: 'biprojected_abliterate', output: 'scratch_id' },
+    });
+
+    const bipDirInput = baseInput({
+      abliterationMethod: 'biprojected_abliterate',
+      biprojectedMode: 'direction',
+      biprojectedDirectionId: 'dir-v2-1',
+      biprojectedDirectionLayer: '12',
+      biprojectedFirstLayer: '10',
+      biprojectedLastLayer: '14',
+    });
+    expect(flowBlockers(bipDirInput, true)).toEqual([]);
+    const bipDirFlow = buildTemplateFlow(bipDirInput);
+    expect(bipDirFlow.steps[2].config).toMatchObject({
+      direction: { id: 'dir-v2-1', version: 2, layer: 12 },
+    });
+    expect(flowBlockers(baseInput({ abliterationMethod: 'biprojected_abliterate', biprojectedFirstLayer: '20', biprojectedLastLayer: '10' }), true)
+      .some((b) => b.field === 'biprojectedLastLayer')).toBe(true);
+    expect(flowBlockers(baseInput({ abliterationMethod: 'biprojected_abliterate', biprojectedAlpha: '5' }), true)
+      .some((b) => b.field === 'biprojectedAlpha')).toBe(true);
+
+    // Contrastive LoRA / DPO
+    const cloraInput = baseInput({
+      abliterationMethod: 'contrastive_lora',
+      evaluationSet: 'refusal-fit',
+      cloraRank: '16',
+      cloraAlpha: '32',
+      cloraSteps: '80',
+      cloraLearningRate: '0.0001',
+      cloraKlBeta: '0.1',
+      cloraMaxRowsPerSide: '64',
+      cloraMerge: true,
+    });
+    expect(flowBlockers(cloraInput, true)).toEqual([]);
+    const cloraFlow = buildTemplateFlow(cloraInput);
+    const cById = Object.fromEntries(cloraFlow.steps.map((s) => [s.step_id, s]));
+    expect(cById.contrastive_lora.kind).toBe('contrastive_lora');
+    expect(cById.contrastive_lora.config).toEqual({
+      source: { from_step: 'create_scratch', output: 'scratch_id' },
+      set: 'refusal-fit',
+      rank: 16,
+      alpha: 32,
+      steps: 80,
+      learning_rate: 0.0001,
+      kl_beta: 0.1,
+      max_rows_per_side: 64,
+      merge: true,
+    });
+    expect(cById.ablit_convert.config).toMatchObject({
+      source: { from_step: 'contrastive_lora', output: 'scratch_id' },
+    });
+    expect(flowBlockers(baseInput({ abliterationMethod: 'contrastive_lora', cloraRank: '2' }), true)
+      .some((b) => b.field === 'cloraRank')).toBe(true);
+    expect(flowBlockers(baseInput({ abliterationMethod: 'contrastive_lora', cloraSteps: '600' }), true)
+      .some((b) => b.field === 'cloraSteps')).toBe(true);
+    expect(flowBlockers(baseInput({ abliterationMethod: 'contrastive_lora', cloraKlBeta: '0.001' }), true)
+      .some((b) => b.field === 'cloraKlBeta')).toBe(true);
+  });
+
+  it('accepts all 4 abliteration step kinds in Custom DAGs and formats their step summaries and links', () => {
+    const customStepsJson = JSON.stringify([
+      { step_id: 'scr', kind: 'create_scratch', depends_on: [], config: { source: { model_id: 'source-a' } } },
+      { step_id: 'her', kind: 'heretic', depends_on: ['scr'], config: { source: { from_step: 'scr', output: 'scratch_id' }, profile: 'noslop' } },
+      { step_id: 'bip', kind: 'biprojected_abliterate', depends_on: ['scr'], config: { source: { from_step: 'scr', output: 'scratch_id' }, evaluation_set: 'fit-set', first_layer: 8, last_layer: 16, kernel: { shape: 'gaussian', width: 4, min_weight: 0 } } },
+      { step_id: 'lora', kind: 'contrastive_lora', depends_on: ['scr'], config: { source: { from_step: 'scr', output: 'scratch_id' }, set: 'fit-set' } },
+    ]);
+    expect(flowBlockers(baseInput({ template: 'custom', customStepsJson }), false)).toEqual([]);
+
+    const sha = 'd'.repeat(64);
+    const bipStep: FlowStep = {
+      step_id: 'biprojected_abliterate',
+      kind: 'biprojected_abliterate',
+      depends_on: ['create_scratch'],
+      config: {},
+      status: 'succeeded',
+      child_ref: { direction_job_id: 'dir-job-1' },
+      outputs: { scratch_id: 'scr-bip-1', sha256: sha, selected_layer: 14, variant: 'norm_preserving' },
+    };
+    expect(stepTitle(bipStep)).toBe('Norm-Preserving Biprojected');
+    expect(stepOutputSummary(bipStep)).toContain('scr-bip-1');
+    expect(stepOutputSummary(bipStep)).toContain('variant norm_preserving');
+    expect(stepOutputSummary(bipStep)).toContain('layer 14');
+    expect(flowLinks(bipStep)).toEqual([
+      { label: 'Revision scr-bip-1', href: '#/edits?rev=scr-bip-1' },
+      { label: 'Direction job dir-job-1', href: '#/abliteration?job=dir-job-1' },
+    ]);
+
+    const loraStep: FlowStep = {
+      step_id: 'contrastive_lora',
+      kind: 'contrastive_lora',
+      depends_on: ['create_scratch'],
+      config: {},
+      status: 'succeeded',
+      outputs: { scratch_id: 'scr-lora-1', sha256: sha, final_loss: 0.4125, mean_kl: 0.0234, job_id: 'lora-job-1' },
+    };
+    expect(stepTitle(loraStep)).toBe('Contrastive LoRA / DPO');
+    expect(stepOutputSummary(loraStep)).toContain('loss 0.4125');
+    expect(stepOutputSummary(loraStep)).toContain('KL 0.0234');
+    expect(flowLinks(loraStep)).toEqual([
+      { label: 'Revision scr-lora-1', href: '#/edits?rev=scr-lora-1' },
+      { label: 'Job lora-job-1', href: '#/jobs/lora-job-1' },
+    ]);
+  });
 });

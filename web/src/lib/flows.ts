@@ -19,8 +19,8 @@ export type FlowTemplateId = 'stock_ablit_publish' | 'quantize_publish' | 'custo
 export const FLOW_TEMPLATES: { id: FlowTemplateId; label: string; description: string }[] = [
   {
     id: 'stock_ablit_publish',
-    label: 'Stock + Rogue Abliterated → Quantize → HF Upload',
-    description: 'Runs stock GGUF conversion in parallel with scratch creation, Rogue rotation search, and abliterated GGUF export, then pauses for review before uploading both repos.',
+    label: 'Stock + Abliterated → Quantize → HF Upload',
+    description: 'Runs stock GGUF conversion in parallel with scratch creation, your chosen abliteration method (Rogue Rotation, Heretic, Norm-Preserving Biprojected, or Contrastive LoRA / DPO), and abliterated GGUF export, then pauses for review before uploading both repos.',
   },
   {
     id: 'quantize_publish',
@@ -34,19 +34,34 @@ export const FLOW_TEMPLATES: { id: FlowTemplateId; label: string; description: s
   },
 ];
 
+export type AbliterationMethod = 'rotation_search' | 'heretic' | 'biprojected_abliterate' | 'contrastive_lora';
+export const ABLITERATION_METHODS: { id: AbliterationMethod; label: string; hint: string }[] = [
+  { id: 'rotation_search', label: 'Rogue Rotation', hint: 'Iterative neuron-rotation search with local judge rounds.' },
+  { id: 'heretic', label: 'Heretic', hint: 'Pinned offline Heretic study on a GPU lane.' },
+  { id: 'biprojected_abliterate', label: 'Norm-Preserving Biprojected', hint: 'Directional projection across a layer band with kernel weighting.' },
+  { id: 'contrastive_lora', label: 'Contrastive LoRA / DPO', hint: 'Bounded KL-anchored LoRA fine-tuning on the fit split, merged into BF16.' },
+];
+
 export const ROTATION_WINDOWS = ['first', 'anchor', 'matched', 'reasoning', 'dual'] as const;
 export type RotationWindow = '' | (typeof ROTATION_WINDOWS)[number];
+
+export type BiprojectedVariant = 'norm_preserving' | 'projected' | 'plain';
+export type BiprojectedKernelShape = 'gaussian' | 'triangle' | 'flat';
 
 const FLOW_STEP_KINDS: ReadonlySet<string> = new Set([
   'convert',
   'create_scratch',
   'rotation_search',
+  'biprojected_abliterate',
+  'heretic',
+  'contrastive_lora',
   'approval_gate',
   'publish_hf',
 ]);
 
 export interface FlowTemplateInput {
   template: FlowTemplateId;
+  abliterationMethod: AbliterationMethod;
   name: string;
   sourceModelId: string;
   stockHost: string;
@@ -55,6 +70,7 @@ export interface FlowTemplateInput {
   ablitPreset: string;
   assetsId: string;
   evaluationSet: string;
+  // Rogue rotation options
   rounds: string;
   rowsPerSide: string;
   kFrac: string;
@@ -65,6 +81,34 @@ export interface FlowTemplateInput {
   dodges: boolean;
   maxDrift: string;
   autoContinueRound1: boolean;
+  // Heretic options
+  hereticProfile: string;
+  hereticTrials: string;
+  hereticTrialIndex: string;
+  hereticSeed: string;
+  hereticHost: string;
+  // Biprojected options
+  biprojectedMode: 'evaluation_set' | 'direction';
+  biprojectedDirectionId: string;
+  biprojectedDirectionLayer: string;
+  biprojectedVariant: BiprojectedVariant;
+  biprojectedFirstLayer: string;
+  biprojectedLastLayer: string;
+  biprojectedKernelShape: BiprojectedKernelShape;
+  biprojectedKernelPeak: string;
+  biprojectedKernelWidth: string;
+  biprojectedKernelMinWeight: string;
+  biprojectedAlpha: string;
+  biprojectedIncludeEmbeddings: boolean;
+  // Contrastive LoRA / DPO options
+  cloraRank: string;
+  cloraAlpha: string;
+  cloraSteps: string;
+  cloraLearningRate: string;
+  cloraKlBeta: string;
+  cloraMaxRowsPerSide: string;
+  cloraMerge: boolean;
+  // Publish & policy
   stockRepoId: string;
   ablitRepoId: string;
   preauthorizePublish: boolean;
@@ -91,6 +135,7 @@ export const DEFAULT_CUSTOM_STEPS_JSON = JSON.stringify(
 
 export const DEFAULT_FLOW_INPUT: FlowTemplateInput = {
   template: 'stock_ablit_publish',
+  abliterationMethod: 'rotation_search',
   name: '',
   sourceModelId: '',
   stockHost: '',
@@ -109,6 +154,30 @@ export const DEFAULT_FLOW_INPUT: FlowTemplateInput = {
   dodges: false,
   maxDrift: '',
   autoContinueRound1: false,
+  hereticProfile: '',
+  hereticTrials: '1',
+  hereticTrialIndex: '0',
+  hereticSeed: '0',
+  hereticHost: '',
+  biprojectedMode: 'evaluation_set',
+  biprojectedDirectionId: '',
+  biprojectedDirectionLayer: '16',
+  biprojectedVariant: 'norm_preserving',
+  biprojectedFirstLayer: '8',
+  biprojectedLastLayer: '24',
+  biprojectedKernelShape: 'gaussian',
+  biprojectedKernelPeak: '',
+  biprojectedKernelWidth: '4',
+  biprojectedKernelMinWeight: '0',
+  biprojectedAlpha: '1',
+  biprojectedIncludeEmbeddings: false,
+  cloraRank: '16',
+  cloraAlpha: '32',
+  cloraSteps: '80',
+  cloraLearningRate: '0.0001',
+  cloraKlBeta: '0.1',
+  cloraMaxRowsPerSide: '64',
+  cloraMerge: true,
   stockRepoId: '',
   ablitRepoId: '',
   preauthorizePublish: false,
@@ -119,6 +188,7 @@ export const DEFAULT_FLOW_INPUT: FlowTemplateInput = {
 const REPO_PART = /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/;
 const STEP_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const HF_TOKEN_LIKE = /\bhf_[A-Za-z0-9_-]{4,}\b/;
+const HERETIC_PROFILE_RE = /^[a-z][a-z0-9_-]{0,63}$/;
 
 export function validRepoId(value: string): boolean {
   const trimmed = value.trim();
@@ -208,6 +278,64 @@ function rotationConfig(input: FlowTemplateInput): Record<string, unknown> {
   if (maxDrift !== null && Number.isFinite(maxDrift) && maxDrift > 0 && maxDrift <= 100) config.max_drift = maxDrift;
   if (input.autoContinueRound1) config.auto_continue_round1 = true;
   return config;
+}
+
+function hereticConfig(input: FlowTemplateInput): Record<string, unknown> {
+  const config: Record<string, unknown> = {
+    source: { from_step: 'create_scratch', output: 'scratch_id' },
+    profile: input.hereticProfile.trim(),
+    trials: Number(input.hereticTrials.trim() || '1'),
+    trial_index: Number(input.hereticTrialIndex.trim() || '0'),
+    seed: Number(input.hereticSeed.trim() || '0'),
+  };
+  if (input.hereticHost.trim()) config.host = input.hereticHost.trim();
+  if (input.assetsId.trim()) config.assets_id = input.assetsId.trim();
+  return config;
+}
+
+function biprojectedConfig(input: FlowTemplateInput): Record<string, unknown> {
+  const peak = parseOptionalNumber(input.biprojectedKernelPeak);
+  const kernel: Record<string, unknown> = {
+    shape: input.biprojectedKernelShape,
+    width: Number(input.biprojectedKernelWidth.trim() || '4'),
+    min_weight: Number(input.biprojectedKernelMinWeight.trim() || '0'),
+  };
+  if (peak !== null && Number.isInteger(peak) && peak >= 0 && peak < 4096) {
+    kernel.peak = peak;
+  }
+  const config: Record<string, unknown> = {
+    source: { from_step: 'create_scratch', output: 'scratch_id' },
+    variant: input.biprojectedVariant,
+    first_layer: Number(input.biprojectedFirstLayer.trim()),
+    last_layer: Number(input.biprojectedLastLayer.trim()),
+    kernel,
+    alpha: Number(input.biprojectedAlpha.trim() || '1'),
+  };
+  if (input.biprojectedMode === 'direction') {
+    config.direction = {
+      id: input.biprojectedDirectionId.trim(),
+      version: 2,
+      layer: Number(input.biprojectedDirectionLayer.trim()),
+    };
+  } else {
+    config.evaluation_set = input.evaluationSet.trim();
+  }
+  if (input.biprojectedIncludeEmbeddings) config.include_embeddings = true;
+  return config;
+}
+
+function contrastiveLoraConfig(input: FlowTemplateInput): Record<string, unknown> {
+  return {
+    source: { from_step: 'create_scratch', output: 'scratch_id' },
+    set: input.evaluationSet.trim(),
+    rank: Number(input.cloraRank.trim() || '16'),
+    alpha: Number(input.cloraAlpha.trim() || '32'),
+    steps: Number(input.cloraSteps.trim() || '80'),
+    learning_rate: Number(input.cloraLearningRate.trim() || '0.0001'),
+    kl_beta: Number(input.cloraKlBeta.trim() || '0.1'),
+    max_rows_per_side: Number(input.cloraMaxRowsPerSide.trim() || '64'),
+    merge: input.cloraMerge,
+  };
 }
 
 function parseCustomSteps(raw: string): { steps: NewFlowStep[] | null; error: string | null } {
@@ -332,6 +460,36 @@ export function buildTemplateFlow(input: FlowTemplateInput): NewFlow {
       ],
     };
   }
+  const method = input.abliterationMethod;
+  const ablitStep: NewFlowStep =
+    method === 'heretic'
+      ? {
+          step_id: 'heretic',
+          kind: 'heretic',
+          depends_on: ['create_scratch'],
+          config: hereticConfig(input),
+        }
+      : method === 'biprojected_abliterate'
+        ? {
+            step_id: 'biprojected_abliterate',
+            kind: 'biprojected_abliterate',
+            depends_on: ['create_scratch'],
+            config: biprojectedConfig(input),
+          }
+        : method === 'contrastive_lora'
+          ? {
+              step_id: 'contrastive_lora',
+              kind: 'contrastive_lora',
+              depends_on: ['create_scratch'],
+              config: contrastiveLoraConfig(input),
+            }
+          : {
+              step_id: 'rotation_search',
+              kind: 'rotation_search',
+              depends_on: ['create_scratch'],
+              config: rotationConfig(input),
+            };
+  const ablitOutput = method === 'rotation_search' ? 'final_revision_id' : 'scratch_id';
   return {
     ...base,
     steps: [
@@ -347,18 +505,13 @@ export function buildTemplateFlow(input: FlowTemplateInput): NewFlow {
         depends_on: [],
         config: { source: { model_id: sourceModelId } },
       },
-      {
-        step_id: 'rotation_search',
-        kind: 'rotation_search',
-        depends_on: ['create_scratch'],
-        config: rotationConfig(input),
-      },
+      ablitStep,
       {
         step_id: 'ablit_convert',
         kind: 'convert',
-        depends_on: ['rotation_search'],
+        depends_on: [ablitStep.step_id],
         config: convertConfig(
-          { from_step: 'rotation_search', output: 'final_revision_id' },
+          { from_step: ablitStep.step_id, output: ablitOutput },
           input.ablitHost,
           input.ablitPreset,
           input.assetsId,
@@ -430,35 +583,127 @@ export function flowBlockers(
       blockers.push({ text: 'Enter a stock Hugging Face repo ID as owner/repo.', field: 'stockRepoId' });
     }
     if (input.template === 'stock_ablit_publish') {
-      if (!input.evaluationSet.trim()) {
-        blockers.push({ text: 'Enter an evaluation set for Rogue rotation search.', field: 'evaluationSet' });
-      }
       if (!validRepoId(input.ablitRepoId)) {
         blockers.push({ text: 'Enter an abliterated Hugging Face repo ID as owner/repo.', field: 'ablitRepoId' });
       }
-      const rounds = parseOptionalNumber(input.rounds);
-      if (rounds !== null && (!Number.isInteger(rounds) || rounds < 1 || rounds > 16)) {
-        blockers.push({ text: 'Rounds must be a whole number from 1 to 16.', field: 'rounds' });
-      }
-      const rows = parseOptionalNumber(input.rowsPerSide);
-      if (rows !== null && (!Number.isInteger(rows) || (rows !== 0 && rows < 4))) {
-        blockers.push({ text: 'Rows per side must be 0 (default) or a whole number at least 4.', field: 'rowsPerSide' });
-      }
-      const kFrac = parseOptionalNumber(input.kFrac);
-      if (kFrac !== null && (!Number.isFinite(kFrac) || kFrac <= 0 || kFrac > 0.5)) {
-        blockers.push({ text: 'k_frac must be greater than 0 and at most 0.5.', field: 'kFrac' });
-      }
-      const guardRatio = parseOptionalNumber(input.guardRatio);
-      if (guardRatio !== null && (!Number.isFinite(guardRatio) || guardRatio < 0 || guardRatio > 100)) {
-        blockers.push({ text: 'guard_ratio must be between 0 and 100.', field: 'guardRatio' });
-      }
-      const maxDrift = parseOptionalNumber(input.maxDrift);
-      if (maxDrift !== null && (!Number.isFinite(maxDrift) || maxDrift <= 0 || maxDrift > 100)) {
-        blockers.push({ text: 'max_drift must be greater than 0 and at most 100.', field: 'maxDrift' });
-      }
-      const band = parseBand(input.band);
-      if (band === 'invalid') {
-        blockers.push({ text: 'Band must be two fractional depths (low, high) with 0 <= low < high <= 1.', field: 'band' });
+      if (input.abliterationMethod === 'rotation_search') {
+        if (!input.evaluationSet.trim()) {
+          blockers.push({ text: 'Enter an evaluation set for Rogue rotation search.', field: 'evaluationSet' });
+        }
+        const rounds = parseOptionalNumber(input.rounds);
+        if (rounds !== null && (!Number.isInteger(rounds) || rounds < 1 || rounds > 16)) {
+          blockers.push({ text: 'Rounds must be a whole number from 1 to 16.', field: 'rounds' });
+        }
+        const rows = parseOptionalNumber(input.rowsPerSide);
+        if (rows !== null && (!Number.isInteger(rows) || (rows !== 0 && rows < 4))) {
+          blockers.push({ text: 'Rows per side must be 0 (default) or a whole number at least 4.', field: 'rowsPerSide' });
+        }
+        const kFrac = parseOptionalNumber(input.kFrac);
+        if (kFrac !== null && (!Number.isFinite(kFrac) || kFrac <= 0 || kFrac > 0.5)) {
+          blockers.push({ text: 'k_frac must be greater than 0 and at most 0.5.', field: 'kFrac' });
+        }
+        const guardRatio = parseOptionalNumber(input.guardRatio);
+        if (guardRatio !== null && (!Number.isFinite(guardRatio) || guardRatio < 0 || guardRatio > 100)) {
+          blockers.push({ text: 'guard_ratio must be between 0 and 100.', field: 'guardRatio' });
+        }
+        const maxDrift = parseOptionalNumber(input.maxDrift);
+        if (maxDrift !== null && (!Number.isFinite(maxDrift) || maxDrift <= 0 || maxDrift > 100)) {
+          blockers.push({ text: 'max_drift must be greater than 0 and at most 100.', field: 'maxDrift' });
+        }
+        const band = parseBand(input.band);
+        if (band === 'invalid') {
+          blockers.push({ text: 'Band must be two fractional depths (low, high) with 0 <= low < high <= 1.', field: 'band' });
+        }
+      } else if (input.abliterationMethod === 'heretic') {
+        if (!HERETIC_PROFILE_RE.test(input.hereticProfile.trim())) {
+          blockers.push({
+            text: 'Enter a valid offline Heretic profile name (lowercase letter, then a-z, 0-9, _ or -, up to 64 chars).',
+            field: 'hereticProfile',
+          });
+        }
+        const trials = parseOptionalNumber(input.hereticTrials);
+        if (trials === null || !Number.isInteger(trials) || trials < 1 || trials > 64) {
+          blockers.push({ text: 'Heretic trials must be a whole number from 1 to 64.', field: 'hereticTrials' });
+        }
+        const trialIndex = parseOptionalNumber(input.hereticTrialIndex);
+        if (trialIndex === null || !Number.isInteger(trialIndex) || trialIndex < 0 || (trials !== null && Number.isInteger(trials) && trialIndex >= trials)) {
+          blockers.push({ text: 'Heretic trial index must be a whole number from 0 to trials - 1.', field: 'hereticTrialIndex' });
+        }
+        const seed = parseOptionalNumber(input.hereticSeed);
+        if (seed === null || !Number.isInteger(seed) || seed < 0 || seed > 4294967295) {
+          blockers.push({ text: 'Heretic seed must be a whole number from 0 to 4294967295.', field: 'hereticSeed' });
+        }
+      } else if (input.abliterationMethod === 'biprojected_abliterate') {
+        if (input.biprojectedMode === 'direction') {
+          if (!input.biprojectedDirectionId.trim()) {
+            blockers.push({ text: 'Enter a version 2 direction ID for biprojected ablation.', field: 'biprojectedDirectionId' });
+          }
+          const dirLayer = parseOptionalNumber(input.biprojectedDirectionLayer);
+          if (dirLayer === null || !Number.isInteger(dirLayer) || dirLayer < 0 || dirLayer >= 4096) {
+            blockers.push({ text: 'Direction layer must be a whole number from 0 to 4095.', field: 'biprojectedDirectionLayer' });
+          }
+        } else if (!input.evaluationSet.trim()) {
+          blockers.push({ text: 'Enter an evaluation set to auto-fit the biprojected direction.', field: 'evaluationSet' });
+        }
+        const first = parseOptionalNumber(input.biprojectedFirstLayer);
+        const last = parseOptionalNumber(input.biprojectedLastLayer);
+        if (first === null || !Number.isInteger(first) || first < 0 || first >= 4096) {
+          blockers.push({ text: 'First layer must be a whole number from 0 to 4095.', field: 'biprojectedFirstLayer' });
+        }
+        if (last === null || !Number.isInteger(last) || last < 0 || last >= 4096) {
+          blockers.push({ text: 'Last layer must be a whole number from 0 to 4095.', field: 'biprojectedLastLayer' });
+        }
+        if (first !== null && last !== null && Number.isInteger(first) && Number.isInteger(last) && first >= 0 && last < 4096) {
+          if (first > last) {
+            blockers.push({ text: 'First layer must be less than or equal to last layer.', field: 'biprojectedLastLayer' });
+          } else if (last - first >= 64) {
+            blockers.push({ text: 'Layer band can span at most 64 layers (last_layer - first_layer < 64).', field: 'biprojectedLastLayer' });
+          }
+        }
+        const peak = parseOptionalNumber(input.biprojectedKernelPeak);
+        if (peak !== null && (!Number.isInteger(peak) || peak < 0 || peak >= 4096)) {
+          blockers.push({ text: 'Kernel peak must be a whole number from 0 to 4095.', field: 'biprojectedKernelPeak' });
+        }
+        const width = parseOptionalNumber(input.biprojectedKernelWidth);
+        if (width === null || !Number.isFinite(width) || width <= 0 || width > 4096) {
+          blockers.push({ text: 'Kernel width must be greater than 0 and at most 4096.', field: 'biprojectedKernelWidth' });
+        }
+        const minW = parseOptionalNumber(input.biprojectedKernelMinWeight);
+        if (minW === null || !Number.isFinite(minW) || minW < 0 || minW > 1) {
+          blockers.push({ text: 'Kernel min weight must be between 0 and 1.', field: 'biprojectedKernelMinWeight' });
+        }
+        const alpha = parseOptionalNumber(input.biprojectedAlpha);
+        if (alpha === null || !Number.isFinite(alpha) || alpha <= 0 || alpha > 4) {
+          blockers.push({ text: 'Alpha must be greater than 0 and at most 4.', field: 'biprojectedAlpha' });
+        }
+      } else if (input.abliterationMethod === 'contrastive_lora') {
+        if (!input.evaluationSet.trim()) {
+          blockers.push({ text: 'Enter an evaluation set (fit split) for Contrastive LoRA / DPO.', field: 'evaluationSet' });
+        }
+        const rank = parseOptionalNumber(input.cloraRank);
+        if (rank === null || !Number.isInteger(rank) || rank < 4 || rank > 64) {
+          blockers.push({ text: 'Rank must be a whole number from 4 to 64.', field: 'cloraRank' });
+        }
+        const alpha = parseOptionalNumber(input.cloraAlpha);
+        if (alpha === null || !Number.isFinite(alpha) || alpha < 1 || alpha > 128) {
+          blockers.push({ text: 'Alpha must be between 1 and 128.', field: 'cloraAlpha' });
+        }
+        const steps = parseOptionalNumber(input.cloraSteps);
+        if (steps === null || !Number.isInteger(steps) || steps < 10 || steps > 500) {
+          blockers.push({ text: 'Steps must be a whole number from 10 to 500.', field: 'cloraSteps' });
+        }
+        const lr = parseOptionalNumber(input.cloraLearningRate);
+        if (lr === null || !Number.isFinite(lr) || lr <= 0 || lr > 1e-2) {
+          blockers.push({ text: 'Learning rate must be greater than 0 and at most 0.01.', field: 'cloraLearningRate' });
+        }
+        const klBeta = parseOptionalNumber(input.cloraKlBeta);
+        if (klBeta === null || !Number.isFinite(klBeta) || klBeta < 0.01 || klBeta > 10) {
+          blockers.push({ text: 'KL beta must be between 0.01 and 10.0.', field: 'cloraKlBeta' });
+        }
+        const maxRows = parseOptionalNumber(input.cloraMaxRowsPerSide);
+        if (maxRows === null || !Number.isInteger(maxRows) || maxRows < 8 || maxRows > 256) {
+          blockers.push({ text: 'Max rows per side must be a whole number from 8 to 256.', field: 'cloraMaxRowsPerSide' });
+        }
       }
     }
   }
@@ -561,6 +806,12 @@ export function stepKindLabel(kind: FlowStepKind): string {
       return 'Create Scratch';
     case 'rotation_search':
       return 'Rogue Rotation Search';
+    case 'biprojected_abliterate':
+      return 'Norm-Preserving Biprojected';
+    case 'heretic':
+      return 'Heretic';
+    case 'contrastive_lora':
+      return 'Contrastive LoRA / DPO';
     case 'approval_gate':
       return 'Approval Gate';
     case 'publish_hf':
@@ -617,9 +868,14 @@ export function stepOutputSummary(step: FlowStep, childState?: FlowChildState): 
   if (typeof outputs.private_gguf === 'string') parts.push(`private GGUF ${outputs.private_gguf}`);
   else if (typeof outputs.final_revision_id === 'string') parts.push(`rev ${outputs.final_revision_id}`);
   else if (typeof outputs.scratch_id === 'string') parts.push(`scratch ${outputs.scratch_id}`);
+  if (typeof outputs.variant === 'string') parts.push(`variant ${outputs.variant}`);
+  if (typeof outputs.selected_layer === 'number') parts.push(`layer ${outputs.selected_layer}`);
+  if (typeof outputs.final_loss === 'number') parts.push(`loss ${outputs.final_loss.toFixed(4)}`);
+  if (typeof outputs.mean_kl === 'number') parts.push(`KL ${outputs.mean_kl.toFixed(4)}`);
   if (typeof outputs.accepted_rounds === 'number') parts.push(`accepted ${outputs.accepted_rounds} round${outputs.accepted_rounds === 1 ? '' : 's'}`);
   if (typeof outputs.quality_status === 'string') parts.push(`quality ${outputs.quality_status}`);
   if (typeof outputs.sha256 === 'string') parts.push(`sha256 ${shortHash(outputs.sha256)}`);
+  if (typeof outputs.job_id === 'string') parts.push(`job ${shortHash(outputs.job_id)}`);
   if (typeof outputs.repo_id === 'string') parts.push(outputs.repo_id);
   if (typeof outputs.commit === 'string') parts.push(`commit ${shortHash(outputs.commit)}`);
   if (outputs.auto_approved === true) parts.push('auto-approved (pre-authorized)');
@@ -650,8 +906,20 @@ export function flowLinks(step: FlowStep): { label: string; href: string }[] {
   if (revId) {
     out.push({ label: `Revision ${revId}`, href: `#/edits?rev=${encodeURIComponent(revId)}` });
   }
+  const linkedJobIds = new Set<string>();
   if (step.child_ref && 'job_id' in step.child_ref) {
+    linkedJobIds.add(step.child_ref.job_id);
     out.push({ label: `Job ${shortHash(step.child_ref.job_id)}`, href: `#/jobs/${encodeURIComponent(step.child_ref.job_id)}` });
+  }
+  if (step.child_ref && 'direction_job_id' in step.child_ref) {
+    linkedJobIds.add(step.child_ref.direction_job_id);
+    out.push({
+      label: `Direction job ${shortHash(step.child_ref.direction_job_id)}`,
+      href: `#/abliteration?job=${encodeURIComponent(step.child_ref.direction_job_id)}`,
+    });
+  }
+  if (typeof outputs.job_id === 'string' && !linkedJobIds.has(outputs.job_id)) {
+    out.push({ label: `Job ${shortHash(outputs.job_id)}`, href: `#/jobs/${encodeURIComponent(outputs.job_id)}` });
   }
   return out;
 }

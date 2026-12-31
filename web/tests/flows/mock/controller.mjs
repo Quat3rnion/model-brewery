@@ -132,6 +132,7 @@ export async function startController(assets) {
       case 'GET /api/interventions': return json([]);
       case 'GET /api/scratch': return json([]);
       case 'GET /api/rotation-lists': return json({ rotation_lists: [] });
+      case 'GET /api/directions': return json({ directions: [] });
       case 'GET /api/evaluation-sets': return json({ sets: [], generation_sets: [] });
       case 'GET /api/answer-labels': return json({ labelled: {}, remaining: 0 });
       case 'GET /api/admin/state': return json(admin());

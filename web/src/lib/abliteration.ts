@@ -1,7 +1,12 @@
 // Read models for verified direction, search and scratch check receipts.
 export const abliterationKinds: Record<string, string> = {
-  behavior_direction: 'Direction', search_ablation: 'Native search', heretic: 'Heretic', heretic_reproduce: 'Heretic reproduction',
-  screen_hgn_ablation: 'HGN forward screen', imported_direction: 'Imported direction',
+  behavior_direction: 'Direction',
+  search_ablation: 'Native search',
+  heretic: 'Heretic',
+  heretic_reproduce: 'Heretic reproduction',
+  screen_hgn_ablation: 'HGN forward screen',
+  imported_direction: 'Imported direction',
+  contrastive_lora: 'Contrastive LoRA / DPO',
 };
 
 interface DirectionBase {
