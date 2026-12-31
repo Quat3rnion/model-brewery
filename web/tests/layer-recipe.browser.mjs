@@ -141,8 +141,8 @@ try {
   async function outputFormat(format) {
     await page.getByLabel('Recipe output').selectOption(format);
     // The select updates the hash; wait for the recipe to use the new format.
-    await page.getByText(format === 'gguf' ? /^Supported architectures: GPT-2 and Qwen2/
-      : /^Supported architectures: dense Llama and Qwen2/).waitFor();
+    await page.getByText(format === 'gguf' ? /^Layer overrides apply to decoder layer matrices/
+      : /^Offline HGN exporter:/).waitFor();
   }
   async function choose(name) {
     await page.getByRole('combobox', { name: 'Source checkpoint' }).click();

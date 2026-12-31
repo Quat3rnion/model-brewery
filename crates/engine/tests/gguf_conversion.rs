@@ -171,14 +171,20 @@ printf '{"source_format":"%s","export_supported":true,"architecture":"%s","llama
         probe(qwen4.clone(), "Q4_K_M", false),
         json!({"eligible":true})
     );
-    let denied = probe(qwen4, "Q4_K_M", true);
-    assert_eq!(denied["eligible"], false, "{denied}");
+    // Qwen4 HF now allows imatrix and overrides; without BREWERY_QWEN4_QUANTIZER
+    // configured on the worker it reports the missing quantizer rather than
+    // rejecting overrides/imatrix outright.
+    let missing_qwen4_tool = probe(qwen4, "Q4_K_M", true);
+    assert_eq!(
+        missing_qwen4_tool["eligible"], false,
+        "{missing_qwen4_tool}"
+    );
     assert!(
-        denied["reason"]
+        missing_qwen4_tool["reason"]
             .as_str()
             .unwrap()
-            .contains("without overrides or imatrix"),
-        "{denied}"
+            .contains("BREWERY_QWEN4_QUANTIZER"),
+        "{missing_qwen4_tool}"
     );
     write_gguf(&matrix, true, 128);
     let denied = probe(
@@ -432,4 +438,139 @@ fn real_cpu_quantizer_plan_convert_and_verify_exact_tensor_types() {
     );
     assert!(!out.status.success() && out.stdout.is_empty());
     assert!(String::from_utf8_lossy(&out.stderr).contains("tensor type mismatch"));
+}
+
+#[test]
+fn generalized_gguf_layer_recipe_runs_end_to_end_on_any_family_and_quant() {
+    use sha2::{Digest, Sha256};
+
+    fn write_gguf_with_types(path: &Path, arch: &str, tensors: &[(&str, &[u64], u32, u64, u64)]) {
+        fn string(out: &mut Vec<u8>, value: &str) {
+            out.extend((value.len() as u64).to_le_bytes());
+            out.extend(value.as_bytes());
+        }
+        let mut out = b"GGUF".to_vec();
+        out.extend(3u32.to_le_bytes());
+        out.extend((tensors.len() as u64).to_le_bytes());
+        out.extend(1u64.to_le_bytes());
+        string(&mut out, "general.architecture");
+        out.extend(8u32.to_le_bytes());
+        string(&mut out, arch);
+        let mut payload = 0u64;
+        for &(name, shape, ty, block, block_bytes) in tensors {
+            string(&mut out, name);
+            out.extend((shape.len() as u32).to_le_bytes());
+            for dim in shape {
+                out.extend(dim.to_le_bytes());
+            }
+            out.extend(ty.to_le_bytes());
+            out.extend(payload.to_le_bytes());
+            let elems_rest: u64 = shape[1..].iter().product();
+            let bytes = (shape[0] / block) * block_bytes * elems_rest;
+            payload += bytes.next_multiple_of(32);
+        }
+        out.resize(out.len().next_multiple_of(32) + payload as usize, 0);
+        fs::write(path, out).unwrap();
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let source = root.join("gemma3-bf16.gguf");
+    let quantized_fixture = root.join("gemma3-mixed.gguf");
+    write_gguf_with_types(
+        &source,
+        "gemma3",
+        &[
+            ("token_embd.weight", &[256, 256], 30, 1, 2),
+            ("blk.0.attn_q.weight", &[256, 256], 30, 1, 2),
+            ("blk.0.ffn_down.weight", &[256, 256], 30, 1, 2),
+            ("blk.0.attn_norm.weight", &[256], 0, 1, 4),
+            ("blk.1.attn_q.weight", &[256, 256], 30, 1, 2),
+        ],
+    );
+    write_gguf_with_types(
+        &quantized_fixture,
+        "gemma3",
+        &[
+            ("token_embd.weight", &[256, 256], 14, 256, 210), // Q6_K
+            ("blk.0.attn_q.weight", &[256, 256], 12, 256, 144), // Q4_K
+            ("blk.0.ffn_down.weight", &[256, 256], 8, 32, 34), // Q8_0 tensor override
+            ("blk.0.attn_norm.weight", &[256], 0, 1, 4),      // F32 1D
+            ("blk.1.attn_q.weight", &[256, 256], 39, 32, 17), // MXFP4
+        ],
+    );
+    let source_sha = format!("{:x}", Sha256::digest(fs::read(&source).unwrap()));
+    let quantizer = root.join("quantizer");
+    fs::write(
+        &quantizer,
+        format!(
+            "#!/bin/sh\nset -eu\n# Last 4 positional args: <in> <out> <preset> <threads>\nwhile [ \"$#\" -gt 4 ]; do shift; done\ncp '{}' \"$2\"\n",
+            quantized_fixture.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&quantizer, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let recipe = json!({
+        "schema": "brewery.layer-quant.v1",
+        "source_sha256": source_sha,
+        "default_type": "Q6_K",
+        "layers": {"0": "Q4_K", "1": "MXFP4"},
+        "tensors": {"blk.0.ffn_down.weight": "Q8_0"}
+    });
+    let run_stage = |kind: &str, plan_sha: Option<&str>, inputs: Vec<Value>| -> Value {
+        let work = root.join(kind);
+        fs::create_dir(&work).unwrap();
+        let mut opts = json!({"output_format": "gguf", "layer_recipe": recipe});
+        if let Some(sha) = plan_sha {
+            opts["layer_plan_sha256"] = json!(sha);
+        }
+        let mut child = Command::new(env!("CARGO_BIN_EXE_brewery-engine"))
+            .env("BREWERY_GGUF_LAYER_RECIPE", "1")
+            .env("BREWERY_GGUF_QUANTIZER", &quantizer)
+            .env_remove("BREWERY_EXPECTED_SOURCE_SHA256")
+            .current_dir(&work)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        write!(
+            child.stdin.take().unwrap(),
+            "{}",
+            json!({"kind": kind, "inputs": inputs, "options": opts})
+        )
+        .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{kind}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    let src_input = json!({"kind": "gguf", "host": "fixture", "path": source});
+    let inspected = run_stage("inspect", None, vec![src_input.clone()]);
+    let plan_sha = inspected["layer_plan_sha256"].as_str().unwrap().to_owned();
+    assert_eq!(inspected["report"]["architecture"], "gemma3");
+    let planned = run_stage("plan", Some(&plan_sha), vec![src_input.clone()]);
+    assert_eq!(planned["layer_plan_sha256"], plan_sha);
+    let converted = run_stage("convert", Some(&plan_sha), vec![src_input.clone()]);
+    assert_eq!(converted["report"]["passed"], true);
+    let verified = run_stage(
+        "verify",
+        Some(&plan_sha),
+        vec![
+            src_input,
+            json!({
+                "kind": "gguf",
+                "host": "fixture",
+                "path": converted["artifact"]["path"],
+                "sha256": converted["artifact"]["sha256"]
+            }),
+        ],
+    );
+    assert_eq!(verified["report"]["passed"], true);
+    assert_eq!(verified["file_verification"]["status"], "passed");
 }

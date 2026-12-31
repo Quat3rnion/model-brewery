@@ -231,9 +231,11 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     );
     let model = Model::open(&input.path, Namespace::Stock)?;
     ensure!(
-        matches!(model.architecture.as_str(), "qwen2" | "llama")
-            && model.tensors.values().all(|t| matches!(t.ty, 0 | 30)),
-        "circuit requires a dense Qwen2 or Llama F32 or BF16 GGUF"
+        model
+            .tensors
+            .values()
+            .all(|t| matches!(t.ty, 0 | 1 | 24..=27 | 30)),
+        "circuit requires an F32, F16 or BF16 GGUF"
     );
     let Some([width, vocab]) = model
         .tensors
@@ -244,7 +246,7 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
     };
     ensure!(
         (1..=16384).contains(width)
-            && (1..=262144).contains(vocab)
+            && (1..=1_048_576).contains(vocab)
             && std::iter::once(req.target_id)
                 .chain(req.contrast_id)
                 .all(|id| (id as u64) < *vocab),

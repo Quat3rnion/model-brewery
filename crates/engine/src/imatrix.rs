@@ -43,11 +43,7 @@ pub fn run(job: &Job, cwd: &Path, progress: &Progress) -> Result<Value> {
         ids[1].sha256 == options.calibration_sha256,
         "imatrix calibration SHA-256 mismatch"
     );
-    let source = Model::open(weights, Namespace::Stock)?;
-    ensure!(
-        source.architecture == "qwen4exp",
-        "this pinned imatrix runtime supports qwen4exp"
-    );
+    let _source = Model::open(weights, Namespace::Stock)?;
     ensure!(
         converter::disk_preflight(cwd, MATRIX_LIMIT * 2)?["fits"] == true,
         "insufficient disk for imatrix"
