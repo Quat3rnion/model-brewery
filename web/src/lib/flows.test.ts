@@ -9,6 +9,7 @@ import {
   flowLinks,
   flowStatusLabel,
   flowStatusTone,
+  overrideReasonError,
   stepOutputSummary,
   stepStatusLabel,
   stepStatusTone,
@@ -179,6 +180,11 @@ describe('flow templates and validation', () => {
     expect(validOverrideReason('leaked hf_abc123token')).toBe(false);
     expect(validOverrideReason(' leading space')).toBe(false);
     expect(validOverrideReason('x'.repeat(513))).toBe(false);
+
+    expect(overrideReasonError('', false)).toBeUndefined();
+    expect(overrideReasonError('   ', true)).toMatch(/override reason/i);
+    expect(overrideReasonError('Reviewed manually.', true)).toBeUndefined();
+    expect(overrideReasonError('leaked hf_abc123token', true)).toMatch(/hf_/);
   });
 
   it('formats status labels, tones, links, and approval evidence', () => {

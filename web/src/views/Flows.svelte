@@ -27,6 +27,7 @@
 
   const activeFlow = $derived(flows.find((f) => f.id === selectedId) ?? (detail?.id === selectedId ? detail : null));
   const detailActive = $derived(activeFlow?.status === 'running' || activeFlow?.status === 'awaiting_approval');
+  let detailPoller: Poller<FlowDetail | null> | null = null;
 
   async function refreshToken() {
     try {
@@ -95,8 +96,12 @@
         if (selectedId === id) detailError = errorText(err);
       },
     });
+    detailPoller = poller;
     poller.start();
-    return () => poller.stop();
+    return () => {
+      if (detailPoller === poller) detailPoller = null;
+      poller.stop();
+    };
   });
 
   function handleCreated(created: Flow) {
@@ -109,12 +114,16 @@
     void listPoller.refresh();
   }
 
-  function handleUpdated(updated: Flow) {
+  function handleUpdated(updated: Flow | FlowDetail) {
     flows = flows.map((f) => (f.id === updated.id ? updated : f));
     if (detail?.id === updated.id) {
-      detail = { ...updated, child_state: detail.child_state };
+      detail = {
+        ...updated,
+        child_state: 'child_state' in updated ? updated.child_state : detail.child_state,
+      };
     }
     void listPoller.refresh();
+    void detailPoller?.refresh();
   }
 </script>
 

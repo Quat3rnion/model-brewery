@@ -135,6 +135,36 @@ test('template launches branching DAG, pauses at approval gate, approves, and sh
   });
   controller.respond('GET', '/api/flows/flow-fixture-1', () => {
     if (!activeFlow) return { status: 404, json: { error: 'flow not found', code: 'not_found' } };
+    if (activeFlow.status === 'succeeded') {
+      return {
+        json: {
+          ...activeFlow,
+          child_state: {
+            ...activeFlow.child_state,
+            upload_stock: {
+              kind: 'job',
+              id: 'job-pub-1',
+              state: 'succeeded',
+              progress: 'Uploading file 3/3',
+              error: null,
+              progress_detail: {
+                phase: 'hf_publish_upload',
+                unit: 'bytes',
+                completed: 1_000_000_000,
+                total: 1_000_000_000,
+                current_file: 'model-00003.gguf',
+                files_completed: 3,
+                files_total: 3,
+                input_index: null,
+                input_count: null,
+                updated_at_ms: now + 65_000,
+                estimated: false,
+              },
+            },
+          },
+        },
+      };
+    }
     if (activeFlow.status === 'running') {
       uploadSample += 1;
       const detail = uploadSample === 1
@@ -184,6 +214,7 @@ test('template launches branching DAG, pauses at approval gate, approves, and sh
     return { json: activeFlow };
   });
   controller.respond('POST', '/api/flows/flow-fixture-1/steps/approval_gate/approve', () => {
+    const { child_state: _omitted, ...bare } = activeFlow;
     activeFlow = {
       ...activeFlow,
       status: 'running',
@@ -195,7 +226,10 @@ test('template launches branching DAG, pauses at approval gate, approves, and sh
             : s,
       ),
     };
-    return { json: activeFlow };
+    const { child_state: _ignored, ...reply } = activeFlow;
+    void _omitted;
+    void _ignored;
+    return { json: { ...bare, ...reply } };
   });
 
   await controller.open(page, 'flows');
@@ -229,17 +263,49 @@ test('template launches branching DAG, pauses at approval gate, approves, and sh
   await expect(page.getByText('Waiting for approval', { exact: true }).first()).toBeVisible();
   await checkA11y(page);
 
+  // ablit_convert is not_checked, so Approve & Upload stays disabled until an override reason is entered.
+  const approveButton = page.getByRole('button', { name: 'Approve & Upload' });
+  await expect(approveButton).toBeDisabled();
+  await expect(page.getByText(/Enter an override reason above/i)).toBeVisible();
+  const detailReadsBeforeApprove = controller.requests('GET', '/api/flows/flow-fixture-1').length;
+
   await page.getByLabel(/Override reason/).fill('Checked manually.');
-  await page.getByRole('button', { name: 'Approve & Upload' }).click();
+  await expect(approveButton).toBeEnabled();
+  await approveButton.click();
   await expect.poll(() => controller.requests('POST', '/api/flows/flow-fixture-1/steps/approval_gate/approve').length).toBe(1);
   expect(controller.requests('POST', '/api/flows/flow-fixture-1/steps/approval_gate/approve')[0].body).toEqual({
     override_reason: 'Checked manually.',
   });
+  // Returning a bare Flow triggers an immediate detail refresh to pull live child_state.
+  await expect.poll(() => controller.requests('GET', '/api/flows/flow-fixture-1').length).toBeGreaterThan(detailReadsBeforeApprove);
 
   await expect(page.getByRole('progressbar', { name: /Upload Stock/ })).toBeVisible();
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
   await expect(page.getByText(/92\.0 MB\/s/)).toBeVisible();
   await checkA11y(page);
+
+  // Once publish_hf finishes, show stepOutputSummary (repo_id, commit, sha256) even if stale progress_detail remains.
+  const commitHash = 'b'.repeat(64);
+  activeFlow = {
+    ...activeFlow,
+    status: 'succeeded',
+    finished_at_ms: now + 66_000,
+    steps: activeFlow.steps.map((s) =>
+      s.step_id === 'upload_stock'
+        ? {
+            ...s,
+            status: 'succeeded',
+            finished_at_ms: now + 66_000,
+            outputs: { repo_id: 'org/model-q8', commit: commitHash, source_sha256: sha, sha256: sha },
+          }
+        : s.step_id === 'upload_ablit'
+          ? { ...s, status: 'succeeded', finished_at_ms: now + 66_000 }
+          : s,
+    ),
+  };
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect(page.getByRole('progressbar', { name: /Upload Stock/ })).toHaveCount(0);
+  await expect(page.getByText(`commit ${commitHash.slice(0, 12)}…`, { exact: false })).toBeVisible();
 });
 
 test('missing encrypted HF publishing token blocks launching a publishing flow', async ({ page, controller }) => {

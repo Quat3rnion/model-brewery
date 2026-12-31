@@ -9,12 +9,12 @@
     flowLinks,
     flowStatusLabel,
     flowStatusTone,
+    overrideReasonError,
     stepGatesPublish,
     stepOutputSummary,
     stepStatusLabel,
     stepStatusTone,
     stepTitle,
-    validOverrideReason,
   } from '../../lib/flows';
   import { formatUploadProgress, isHfPublishPhase, readDetail, type UploadProgressSample } from '../../lib/progress';
   import Badge from '../Badge.svelte';
@@ -26,7 +26,7 @@
     onUpdated,
   }: {
     flow: FlowDetail;
-    onUpdated: (next: Flow) => void;
+    onUpdated: (next: Flow | FlowDetail) => void;
   } = $props();
 
   const uid = $props.id();
@@ -46,7 +46,7 @@
 
     for (const step of flow.steps) {
       const child = childMap[step.step_id];
-      if (step.kind !== 'publish_hf' || child?.kind !== 'job' || !child.progress_detail) continue;
+      if (step.status !== 'running' || step.kind !== 'publish_hf' || child?.kind !== 'job' || child.state !== 'running' || !child.progress_detail) continue;
       const detail = readDetail(child.progress_detail);
       if (!detail || !isHfPublishPhase(detail.phase) || detail.unit !== 'bytes') continue;
       const key = `${flow.id}\u0000${step.step_id}\u0000${detail.phase}`;
@@ -79,7 +79,7 @@
   });
 
   function uploadView(step: FlowStep, child: FlowChildState | undefined) {
-    if (step.kind !== 'publish_hf' || child?.kind !== 'job' || !child.progress_detail) return null;
+    if (step.status !== 'running' || step.kind !== 'publish_hf' || child?.kind !== 'job' || child.state !== 'running' || !child.progress_detail) return null;
     const detail = readDetail(child.progress_detail);
     if (!detail || !isHfPublishPhase(detail.phase)) return null;
     const key = `${flow.id}\u0000${step.step_id}\u0000${detail.phase}`;
@@ -90,8 +90,11 @@
 
   async function approve(step: FlowStep) {
     const reason = (overrideReasons[step.step_id] ?? '').trim();
-    if (!validOverrideReason(reason)) {
-      actionError[step.step_id] = 'Override reason must be 1 to 512 printable characters with no embedded hf_ token.';
+    const gates = step.kind === 'approval_gate' && stepGatesPublish(flow, step.step_id);
+    const required = gates && approvalEvidence(flow, step).some((row) => row.needsOverride);
+    const err = overrideReasonError(reason, required);
+    if (err) {
+      actionError[step.step_id] = err;
       return;
     }
     actionBusy[step.step_id] = true;
@@ -183,8 +186,10 @@
         {@const elapsed = step.started_at_ms ? formatElapsed(step.started_at_ms, step.finished_at_ms ?? Date.now()) : ''}
         {@const gatesPublish = step.kind === 'approval_gate' && stepGatesPublish(flow, step.step_id)}
         {@const evidence = step.kind === 'approval_gate' && step.status === 'waiting_approval' ? approvalEvidence(flow, step) : []}
+        {@const requiresOverride = gatesPublish && evidence.some((row) => row.needsOverride)}
         {@const overrideVal = overrideReasons[step.step_id] ?? ''}
-        {@const overrideErr = overrideVal && !validOverrideReason(overrideVal.trim()) ? 'Use 1–512 printable characters without embedded hf_ tokens.' : undefined}
+        {@const overrideErr = overrideVal ? overrideReasonError(overrideVal, false) : undefined}
+        {@const approveBlocked = overrideReasonError(overrideVal, requiresOverride)}
 
         <li class="step" class:waiting={step.status === 'waiting_approval'}>
           <div class="step-top">
@@ -342,12 +347,17 @@
               {/if}
 
               <div class="field">
-                <label for="{uid}-override-{step.step_id}">Override reason (optional; required if quality check did not pass)</label>
+                <label for="{uid}-override-{step.step_id}">
+                  {requiresOverride
+                    ? 'Override reason (required because an upstream quality check did not pass)'
+                    : 'Override reason (optional; required if quality check did not pass)'}
+                </label>
                 <input
                   id="{uid}-override-{step.step_id}"
                   class="input"
                   value={overrideVal}
                   oninput={(e) => { overrideReasons[step.step_id] = e.currentTarget.value; }}
+                  aria-required={requiresOverride ? 'true' : undefined}
                   aria-invalid={overrideErr ? 'true' : undefined}
                   aria-describedby={overrideErr ? `${uid}-override-err-${step.step_id}` : `${uid}-override-hint-${step.step_id}`}
                 />
@@ -367,11 +377,17 @@
                 <button
                   type="button"
                   class="btn primary"
-                  disabled={actionBusy[step.step_id] || !!overrideErr}
+                  disabled={actionBusy[step.step_id] || !!approveBlocked}
+                  aria-describedby={approveBlocked && !overrideErr ? `${uid}-override-req-${step.step_id}` : undefined}
                   onclick={() => approve(step)}
                 >
                   {actionBusy[step.step_id] ? 'Approving…' : gatesPublish ? 'Approve & Upload' : 'Approve step'}
                 </button>
+                {#if approveBlocked && !overrideErr}
+                  <span class="xs muted" id="{uid}-override-req-{step.step_id}">
+                    Enter an override reason above to approve an unverified or not_checked artifact.
+                  </span>
+                {/if}
               </div>
             </div>
           {:else if step.kind === 'approval_gate' && step.approved_by}

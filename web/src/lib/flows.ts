@@ -139,6 +139,17 @@ export function validOverrideReason(value: string): boolean {
   return !HF_TOKEN_LIKE.test(value);
 }
 
+export function overrideReasonError(value: string, required: boolean): string | undefined {
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return required ? 'Enter an override reason before approving an artifact whose quality check did not pass.' : undefined;
+  }
+  if (!validOverrideReason(trimmed)) {
+    return 'Use 1–512 printable characters without embedded hf_ tokens.';
+  }
+  return undefined;
+}
+
 function parseOptionalNumber(raw: string): number | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
