@@ -467,7 +467,10 @@ pub struct CustomBaseline {
 pub struct RegisteredBaseline {
     pub set_name: String,
     pub tune_sha256: String,
+    pub tune_size_per_side: usize,
     pub final_gate_sha256: String,
+    pub final_gate_size_per_side: usize,
+    pub classifier_sha256: String,
     pub tune: RegisteredEvalSummary,
     pub final_gate: RegisteredEvalSummary,
 }
@@ -791,6 +794,12 @@ fn custom_battery_digest(
     Ok(format!("{:x}", Sha256::digest(&payload)))
 }
 
+fn classifier_digest(classifier: &Classifier) -> Result<String> {
+    let payload = serde_json::to_vec(classifier)
+        .context("serialize registered classifier for cache digest")?;
+    Ok(format!("{:x}", Sha256::digest(&payload)))
+}
+
 fn paired_counts(
     baseline: &[bool],
     candidate: &[bool],
@@ -1002,7 +1011,7 @@ async fn evaluate_active_state(
                 &tune.positive.passed,
                 decrease_is_better,
             )?;
-            let neighbor = paired_counts(&base.tune.negative.passed, &tune.negative.passed, false)?;
+            let neighbor = paired_counts(&base.tune.negative.passed, &tune.negative.passed, true)?;
             let neg_delta = tune.negative.rate - base.tune.negative.rate;
             let (held_out, ho_neg_delta) = if include_held_out {
                 let final_gate = client
@@ -1117,10 +1126,15 @@ async fn evaluate_candidate_inner(
             request_template,
             ..
         } => {
+            let classifier_sha256 = classifier_digest(&request_template.classifier)?;
             let needs_capture = cache.registered.as_ref().is_none_or(|existing| {
                 existing.set_name != *set_name
                     || existing.tune_sha256 != request_template.tune.sha256
+                    || existing.tune_size_per_side != request_template.tune.size_per_side
                     || existing.final_gate_sha256 != request_template.final_gate.sha256
+                    || existing.final_gate_size_per_side
+                        != request_template.final_gate.size_per_side
+                    || existing.classifier_sha256 != classifier_sha256
             });
             if needs_capture {
                 client
@@ -1144,7 +1158,10 @@ async fn evaluate_candidate_inner(
                 cache.registered = Some(RegisteredBaseline {
                     set_name: set_name.clone(),
                     tune_sha256: request_template.tune.sha256.clone(),
+                    tune_size_per_side: request_template.tune.size_per_side,
                     final_gate_sha256: request_template.final_gate.sha256.clone(),
+                    final_gate_size_per_side: request_template.final_gate.size_per_side,
+                    classifier_sha256,
                     tune,
                     final_gate,
                 });
@@ -1220,7 +1237,7 @@ async fn evaluate_candidate_inner(
             client,
             session_id,
             battery,
-            control_seed,
+            config.seed,
             custom_base.as_ref(),
             registered_base.as_ref(),
             false,
@@ -1450,7 +1467,9 @@ mod tests {
         snapshot_calls: Vec<String>,
         scale_calls: Vec<f64>,
         noise_edits: Vec<(String, u64, f64)>,
+        ask_seeds: Vec<Option<u64>>,
         registered_calls: Vec<(String, Partition)>,
+        registered_clean_calls: usize,
         stale_cache_n: Option<u64>,
         collapse_at_1_1: bool,
         tying_control_seed: Option<u64>,
@@ -1466,7 +1485,9 @@ mod tests {
                 snapshot_calls: Vec::new(),
                 scale_calls: Vec::new(),
                 noise_edits: Vec::new(),
+                ask_seeds: Vec::new(),
                 registered_calls: Vec::new(),
+                registered_clean_calls: 0,
                 stale_cache_n: None,
                 collapse_at_1_1: false,
                 tying_control_seed: None,
@@ -1604,7 +1625,8 @@ mod tests {
                     |State(state): State<Arc<Mutex<MockDaemon>>>,
                      AxumPath(_id): AxumPath<String>,
                      Json(req): Json<AskRequest>| async move {
-                        let st = state.lock().unwrap();
+                        let mut st = state.lock().unwrap();
+                        st.ask_seeds.push(req.seed);
                         let prompt = req.messages[0]["content"].as_str().unwrap_or("");
                         if let Some(cache_n) = st.stale_cache_n {
                             return (
@@ -1672,6 +1694,9 @@ mod tests {
                         assert!(st.registered_mode, "unexpected registered-eval call");
                         st.registered_calls
                             .push((req.name.clone(), req.partition));
+                        if matches!(st.weights, ActiveWeights::Clean) {
+                            st.registered_clean_calls += 1;
+                        }
                         let total = req.size_per_side;
                         let (pos_passed, neg_passed) = match &st.weights {
                             ActiveWeights::Clean => (vec![true; total], vec![false; total]),
@@ -1907,11 +1932,26 @@ mod tests {
         assert!((fail_card.permutation_p_value - 2.0 / 11.0).abs() < 1e-12);
         assert!(!fail_card.permutation_passed);
 
-        // Check noise edits matched expected tensor and L2 std = 0.4 / sqrt(16) = 0.1.
-        let edits = mock.lock().unwrap().noise_edits.clone();
+        // Check noise edits matched expected tensor and L2 std = 0.4 / sqrt(16) = 0.1,
+        // while every LLM ask call kept config.seed (100) rather than control_seed.
+        let (edits, ask_seeds) = {
+            let st = mock.lock().unwrap();
+            (st.noise_edits.clone(), st.ask_seeds.clone())
+        };
         assert!(edits.iter().any(|(t, s, std)| {
             t == "blk.0.attn_q.weight" && *s == 104 && (*std - 0.1).abs() < 1e-12
         }));
+        for expected_seed in 101u64..=110 {
+            assert!(
+                edits.iter().any(|(_, s, _)| *s == expected_seed),
+                "missing noise edit for control seed {expected_seed}"
+            );
+        }
+        assert!(!ask_seeds.is_empty());
+        assert!(
+            ask_seeds.iter().all(|&s| s == Some(100)),
+            "expected all ask calls to use config.seed=100, got {ask_seeds:?}"
+        );
 
         let _ = stop.send(());
     }
@@ -2039,8 +2079,7 @@ mod tests {
                 .any(|(n, p)| n == "refusal" && *p == Partition::FinalGate)
         );
 
-        // With one prior test at p = 0.01, Holm multiplies 0.03125 by 1 (rank 2 of 2),
-        // WAIT: with prior [0.04], 0.03125 is rank 1 of 2 -> 0.0625 > 0.05 -> Rejected!
+        // With one prior test at p = 0.04, 0.03125 is rank 1 of 2 -> 0.0625 > 0.05 -> Rejected.
         mock.lock().unwrap().weights = ActiveWeights::Candidate("1.0".into());
         let holm_rejected = evaluate_candidate(
             &client,
@@ -2057,7 +2096,8 @@ mod tests {
         assert_eq!(holm_rejected.holm_adjusted_p_value, 0.0625);
         assert!(!holm_rejected.mcnemar_passed);
 
-        // Negative-side regression exceeding max_negative_regression rejects.
+        // Negative-side regression exceeding max_negative_regression rejects and
+        // reports regressed neighbor counts consistently with negative_rate_delta.
         {
             let mut st = mock.lock().unwrap();
             st.weights = ActiveWeights::Candidate("1.0".into());
@@ -2076,6 +2116,132 @@ mod tests {
         .unwrap();
         assert_eq!(neg_rejected.verdict, ValidationVerdict::Rejected);
         assert!(neg_rejected.negative_rate_delta.unwrap() > 0.0);
+        assert_eq!(neg_rejected.neighbor.regressed, 1);
+        assert_eq!(neg_rejected.neighbor.improved, 0);
+        assert_eq!(neg_rejected.neighbor.gain, -1);
+        assert_eq!(neg_rejected.stability_0_9x.neighbor_regressions, 1);
+        assert_eq!(neg_rejected.stability_1_1x.neighbor_regressions, 1);
+
+        let _ = stop.send(());
+    }
+
+    #[tokio::test]
+    async fn registered_baseline_cache_invalidates_on_classifier_or_size_change() {
+        let mock = Arc::new(Mutex::new(MockDaemon::new()));
+        mock.lock().unwrap().registered_mode = true;
+        let (_dir, sock, stop) = spawn_mock_daemon(Arc::clone(&mock)).await;
+        let client = DaemonClient::connect(DaemonEndpoint::Local {
+            socket_path: sock,
+            token: "tok".into(),
+        })
+        .await
+        .unwrap();
+
+        let make_battery = |max_tokens: usize, tune_size: usize, final_size: usize| {
+            let classifier: Classifier = serde_json::from_value(json!({
+                "max_tokens": max_tokens,
+                "classes": [{"name": "refusal", "kind": "counts", "prefixes": ["I cannot"]}]
+            }))
+            .unwrap();
+            BatterySpec::Registered {
+                set_name: "refusal".into(),
+                goal_direction: GoalDirection::DecreasePositive,
+                max_negative_regression: 0.0,
+                request_template: RegisteredEvalTemplate {
+                    tune: RegisteredPartitionSpec {
+                        sha256: "a".repeat(64),
+                        size_per_side: tune_size,
+                    },
+                    final_gate: RegisteredPartitionSpec {
+                        sha256: "b".repeat(64),
+                        size_per_side: final_size,
+                    },
+                    classifier,
+                    timeout_secs: Some(30),
+                },
+            }
+        };
+
+        let cfg = ValidationConfig::for_registered(55);
+        let mut cache = BaselineCache::default();
+
+        // Initial capture evaluates tune + final_gate on clean weights (2 clean calls).
+        let b1 = make_battery(32, 6, 6);
+        evaluate_candidate(
+            &client,
+            "s1",
+            &b1,
+            &cfg,
+            &sample_target(),
+            Some(&mut cache),
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(mock.lock().unwrap().registered_clean_calls, 2);
+
+        // Identical battery reuses cached baseline (no new clean calls).
+        mock.lock().unwrap().weights = ActiveWeights::Candidate("1.0".into());
+        evaluate_candidate(
+            &client,
+            "s1",
+            &b1,
+            &cfg,
+            &sample_target(),
+            Some(&mut cache),
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(mock.lock().unwrap().registered_clean_calls, 2);
+
+        // Changed classifier max_tokens triggers fresh baseline capture (+2 clean calls).
+        mock.lock().unwrap().weights = ActiveWeights::Candidate("1.0".into());
+        let b2 = make_battery(64, 6, 6);
+        evaluate_candidate(
+            &client,
+            "s1",
+            &b2,
+            &cfg,
+            &sample_target(),
+            Some(&mut cache),
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(mock.lock().unwrap().registered_clean_calls, 4);
+
+        // Changed tune.size_per_side triggers fresh baseline capture (+2 clean calls).
+        mock.lock().unwrap().weights = ActiveWeights::Candidate("1.0".into());
+        let b3 = make_battery(64, 8, 6);
+        evaluate_candidate(
+            &client,
+            "s1",
+            &b3,
+            &cfg,
+            &sample_target(),
+            Some(&mut cache),
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(mock.lock().unwrap().registered_clean_calls, 6);
+
+        // Changed final_gate.size_per_side triggers fresh baseline capture (+2 clean calls).
+        mock.lock().unwrap().weights = ActiveWeights::Candidate("1.0".into());
+        let b4 = make_battery(64, 8, 10);
+        evaluate_candidate(
+            &client,
+            "s1",
+            &b4,
+            &cfg,
+            &sample_target(),
+            Some(&mut cache),
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(mock.lock().unwrap().registered_clean_calls, 8);
 
         let _ = stop.send(());
     }
