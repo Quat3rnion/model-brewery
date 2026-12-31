@@ -95,6 +95,10 @@ async fn shutdown_signal() {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if env::args().skip(1).eq(["--version"]) {
+        println!("{}", brewery_worker::version_line("brewery-live-daemon"));
+        return Ok(());
+    }
     // Ensure sockets and token files are never created with group/world permissions.
     unsafe {
         libc::umask(0o077);

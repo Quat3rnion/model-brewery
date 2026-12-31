@@ -39,6 +39,7 @@ HGN tracing, dataset preparation, and base-model fine-tuning are not in v1.
 - [Web settings](#web-settings)
 - [Offline usage and profile preview](#offline-usage-and-profile-preview)
 - [Trellis weight formats](#trellis-weight-formats)
+- [Live weights and self-editing](#live-weights-and-self-editing)
 - [Weight edit tools](#weight-edit-tools-fixtures-only)
 
 ## Trellis weight formats
@@ -154,6 +155,7 @@ cargo test --release --locked -p brewery-controller --test http strata:: -- --ig
 | `crates/controller` | `brewery` | HTTP API, job queue, SQLite state, and web page host. |
 | `crates/worker` | `brewery-worker`, `brewery-dispatch` | Worker RPC, file transfer, job lifecycle, and cancellation. |
 | `crates/engine` | `brewery-engine` | Trace comparison and converter inspect, plan, convert, and verify. |
+| `crates/live-daemon` | `brewery-live-daemon` | Host Unix-socket daemon for live Halogen weight edits and isolated launches. |
 | `crates/eval` | `brewery-eval` | Halogen generation and the pinned GSM8K run, scoring, and baseline. |
 | `crates/halogen-proof` | `halogen-proof` | Bundle qualification and an isolated check of which files the Halogen engine maps. |
 | `crates/trace-parity` | `trace-parity` | Fixed-token CPU/GPU trace comparison. |
@@ -6770,3 +6772,175 @@ means something else changed.
   it starts a job.
 
 Tests: `TMPDIR=/arboretum python3 -B -m unittest discover -s qualification -p 'test_weight_*.py'`.
+
+## Live weights and self-editing
+
+`brewery-live-daemon` lets the controller inspect, edit, test, and restore
+mapped weights of a running Halogen container over a private Unix socket.
+The controller uses this daemon for the `#/live` view, `/api/live/*` routes,
+and the 9 session-scoped live MCP tools.
+
+> **Release status: not release-qualified.** Live-weight edits, self-editing
+> runs, grader verdicts, random-control scorecards, and exported copies are
+> **not release-qualified**. Do not use them as release proof or production
+> weights.
+
+### Install `brewery-live-daemon`
+
+Release packages include `bin/brewery-live-daemon`,
+`deploy/live-daemon/model-brewery-live-daemon.service`,
+`deploy/live-daemon/install.py`, and `tools/live_probe.py`.
+
+1. Install the binary at `~/.local/bin/brewery-live-daemon` with mode `0755`.
+2. Copy the user unit file:
+
+   ```sh
+   python3 -B deploy/live-daemon/install.py install
+   systemctl --user daemon-reload
+   ```
+
+   Use `python3 -B deploy/live-daemon/install.py check` to compare the
+   installed unit, binary, and token permissions with this tree. Neither
+   command enables or starts the unit, and neither reads or writes the bearer
+   token. Use `--force` only after you inspect a differing unit file; the
+   script saves a timestamped backup.
+3. Optional: add daemon overrides to `~/.config/model-brewery/live-daemon.env`
+   with mode `0600`, then enable and start the unit:
+
+   ```sh
+   systemctl --user enable --now model-brewery-live-daemon.service
+   ```
+
+On first start, the daemon sets `umask 0077`, creates the bearer token file
+with mode `0600` if missing, and binds its Unix socket with mode `0600`.
+Every HTTP request on the Unix socket requires that bearer token.
+
+### Environment variables
+
+Daemon variables (in `live-daemon.env` or unit drop-in):
+
+| Variable | Purpose |
+| --- | --- |
+| `BREWERY_LIVE_DAEMON_SOCKET` | Unix socket path. Defaults to `$XDG_RUNTIME_DIR/model-brewery/live-daemon.sock`. |
+| `BREWERY_LIVE_DAEMON_TOKEN_PATH` | Bearer token file path (mode `0600`). Defaults to `$XDG_STATE_HOME/model-brewery/live-daemon.token`. |
+| `BREWERY_LIVE_CHECKPOINT_ROOTS` | Colon-separated absolute directories allowed for checkpoint mounts. |
+| `BREWERY_LIVE_EXPORT_ROOT` | Approved parent directory for exported copies. Defaults to `$XDG_STATE_HOME/model-brewery/live-exports`. |
+| `BREWERY_HALOGEN_IMAGE_ID` | Pinned `sha256:<64 lowercase hex>` Halogen image ID for isolated launches. |
+| `BREWERY_LIVE_PROBE_IMAGE_ID` | Pinned `sha256:<64 lowercase hex>` probe sidecar image ID (Python 3.12+ stdlib). |
+| `BREWERY_LIVE_ALLOWED_CONTAINER_PREFIX` | Optional container name prefix that restricts attach targets. |
+| `BREWERY_REGISTERED_EVALUATION_CACHE` | Optional registered evaluation cache path for local graded checks. |
+| `BREWERY_RESOURCE_QUEUE_BIN` | Optional path to `resource-queue` for isolated GPU launches. |
+| `BREWERY_LIVE_ISOLATED_ENABLED` | Set to `0`, `false`, `FALSE`, or `no` to disable isolated launches on the daemon. Defaults to enabled in the standalone daemon binary. |
+| `BREWERY_LIVE_LEASE_TTL_SECS` | Default session lease TTL in seconds (default `60`). |
+| `BREWERY_LIVE_DRAIN_TIMEOUT_SECS` | Default traffic drain wait in seconds (default `15`). |
+
+Controller variables:
+
+| Variable | Purpose |
+| --- | --- |
+| `BREWERY_LIVE_DAEMON_SOCKET` | Default local daemon Unix socket path. |
+| `BREWERY_LIVE_DAEMON_TOKEN_PATH` | Default local daemon bearer token file path. |
+| `BREWERY_LIVE_DAEMON_SOCKETS_JSON` | Optional inline JSON or private file path mapping host IDs to `socket_path`, `remote_socket`, `ssh_alias`, and `token_path` for SSH-tunneled remote daemons. |
+| `BREWERY_LIVE_EXPORT_OPERATOR_FILE` | Optional private JSON file holding the bearer token that authorizes `POST /api/live/sessions/{id}/export`. When set, export requires a matching `Authorization: Bearer <token>` header. |
+
+### Privilege model: attach mode and isolated mode
+
+Both modes run the pure-stdlib `tools/live_probe.py` payload through
+`python3 -I` with `CAP_SYS_PTRACE` and `--security-opt=seccomp=unconfined`
+after `--cap-drop=ALL`. No network access is granted to the probe sidecar or
+to an isolated Halogen container.
+
+- **Attach mode**: starts a temporary probe sidecar with `--rm`, `--init`,
+  `--network=none`, `--read-only`, `--pids-limit=64`,
+  `--pid=container:<target>`, `--cap-drop=ALL`, `--cap-add=SYS_PTRACE`,
+  `--security-opt=seccomp=unconfined`, and a read-only bind mount of the
+  checkpoint. The sidecar inspects and edits only mapped weight bytes in the
+  target PID namespace and exits when the session ends.
+- **Isolated mode**: creates a single-use container from pinned
+  `BREWERY_HALOGEN_IMAGE_ID` with `--pull=never`, `--network=none`, `--init`,
+  `--ipc=private`, `--restart=no`, `--oom-score-adj=500`, `--pids-limit=512`,
+  `--device=/dev/kfd`, `--device=/dev/dri`, `--group-add=video`,
+  `--cap-drop=ALL`, `--cap-add=SYS_PTRACE`,
+  `--security-opt=seccomp=unconfined`, and read-only checkpoint mounts. It
+  binds Halogen to `127.0.0.1` inside the container namespace, sets
+  `HF_HUB_OFFLINE=1`, clears `HALOGEN_CACHE_DIR` and `HALOGEN_DOWNLOAD`, and
+  sets `HALOGEN_PROMPT_CACHE=0`. It acquires an exclusive GPU hold through
+  `resource-queue` before launch and removes the container when the session
+  closes or its lease expires.
+
+### Checkpoint formats and export rules
+
+| Format | Engines | Notes |
+| --- | --- | --- |
+| Native HGN v2 | `flash_serve`, `flash_serve-dense27`, `flash_serve-qwen4a3` | Validates `HGN1` version 2 header, up to 4,096 tensors, and rotation companions (`HT4`, `HT3`, `I4R`). Editable dtypes: `F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `Q8G64`. Packed/rotated tensors stay read-only. |
+| Loom package | `flash_serve-loom` | Parses SafeTensors headers (16 MiB limit) and tracks per-file offsets for live edits and export patches. |
+
+Export (`POST /api/live/sessions/{id}/export`) is operator-only and excluded
+from MCP. It writes a new copy under `BREWERY_LIVE_EXPORT_ROOT`, refuses to
+overwrite an existing path, refuses to write onto or inside the source
+checkpoint, updates HGN v2 checksums or changed Loom shard files, and marks
+the output as `not release-qualified`.
+
+### Prefix-cache requirement
+
+Self-editing, validation, and registered evaluation fail closed unless the
+target container explicitly sets `HALOGEN_PROMPT_CACHE=0` and leaves
+`HALOGEN_CACHE_DIR` empty. Cached prompts can serve stale logits after a
+live weight change. If a container reports any other mode, restart it with
+`HALOGEN_PROMPT_CACHE=0` and an empty `HALOGEN_CACHE_DIR`, or launch an
+isolated session.
+
+### Operational worker settings
+
+These worker settings appear under Job limits in Settings (shown in human
+units in the web app):
+
+| Setting | Env key | Default | Bounds |
+| --- | --- | --- | --- |
+| `live_lease_ttl_secs` | `BREWERY_LIVE_LEASE_TTL_SECS` | `60` s | 15 s to 10 min |
+| `live_max_edit_bytes` | `BREWERY_LIVE_MAX_EDIT_BYTES` | `64` MiB | 4 KiB to 256 MiB |
+| `live_random_controls_default` | `BREWERY_LIVE_RANDOM_CONTROLS_DEFAULT` | `10` | 3 to 20 |
+| `live_drain_timeout_secs` | `BREWERY_LIVE_DRAIN_TIMEOUT_SECS` | `15` s | 1 s to 2 min |
+| `live_isolated_enabled` | `BREWERY_LIVE_ISOLATED_ENABLED` | `false` | boolean |
+
+Four installation-owned keys are listed as read-only in worker settings:
+`BREWERY_LIVE_DAEMON_SOCKET` (host-provisioned transport),
+`BREWERY_LIVE_DAEMON_TOKEN_PATH` (credential path),
+`BREWERY_LIVE_PROBE_IMAGE_ID` (mandated runtime pin), and
+`BREWERY_LIVE_ALLOWED_CONTAINER_PREFIX` (host operator policy).
+
+### `amdgpu` 4 KB page-boundary slicing and spill guard
+
+On Linux GPU drivers such as `amdgpu`, a single `/proc/<pid>/mem` read or
+write that crosses a 4,096-byte page boundary can fail or span distinct VMAs.
+`tools/live_probe.py` splits every `pread` and `pwrite` with
+`slice_4k_ranges` so no operation crosses a 4,096-byte boundary.
+
+Before each edit, the probe verifies the target process `start_ticks` and
+records 64-byte head/tail guards plus inter-tensor gap guards
+(`GUARD_BYTES = 64`). After each edit, it verifies those guards. Any
+unexpected byte change returns `spill_detected`, sets `spill_locked`, and
+blocks further edits until the session restores weights or restarts.
+
+### Troubleshooting
+
+- **Socket missing or token denied**: run
+  `python3 -B deploy/live-daemon/install.py check`, confirm the unit is
+  running (`journalctl --user -u model-brewery-live-daemon.service`), and
+  confirm the token file has mode `0600`.
+- **Self-edit blocked for prefix cache**: check container env for
+  `HALOGEN_PROMPT_CACHE=0` and empty `HALOGEN_CACHE_DIR`. Restart the
+  container or use isolated mode.
+- **Image pin rejected**: verify `BREWERY_HALOGEN_IMAGE_ID` and
+  `BREWERY_LIVE_PROBE_IMAGE_ID` use `sha256:<64 lowercase hex>` image IDs.
+- **`spill_detected`, `spill_locked`, `engine_restarted`, or
+  `undo_mismatch`**: stop editing, restore all weights, run `check_restore`
+  to confirm `weights_clean == true`, or close the session and inspect
+  container logs before starting a new session.
+- **Isolated launch waits or fails on GPU lock**: inspect
+  `resource-queue status` and remove any orphaned ticket you own before
+  retrying.
+- **Export refused**: verify the destination is absolute, does not exist,
+  sits inside `BREWERY_LIVE_EXPORT_ROOT`, is outside the source checkpoint,
+  and includes `Authorization: Bearer <token>` when
+  `BREWERY_LIVE_EXPORT_OPERATOR_FILE` is configured.

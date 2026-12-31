@@ -29,8 +29,19 @@ import tarfile
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-PACKAGES = ("brewery-controller", "brewery-worker", "brewery-engine")
-BINARIES = ("brewery", "brewery-dispatch", "brewery-worker", "brewery-engine")
+PACKAGES = (
+    "brewery-controller",
+    "brewery-worker",
+    "brewery-engine",
+    "brewery-live-daemon",
+)
+BINARIES = (
+    "brewery",
+    "brewery-dispatch",
+    "brewery-worker",
+    "brewery-engine",
+    "brewery-live-daemon",
+)
 PROVISION = ("brewery-provision", "brewery-editor-provision")
 RUNTIME = "bin/brewery-weight-runtime"
 UNLISTED = ("REVISION", "SHA256SUMS")
@@ -48,6 +59,8 @@ FILES = {
     "deploy/lan/release_plan.py": "deploy/lan/release_plan.py",
     # SHA256SUMS names cannot hold "@".
     "deploy/lan/model-brewery-failure@.service": "deploy/lan/model-brewery-failure.service.in",
+    "deploy/live-daemon/model-brewery-live-daemon.service": "deploy/live-daemon/model-brewery-live-daemon.service",
+    "deploy/live-daemon/install.py": "deploy/live-daemon/install.py",
 }
 
 
@@ -152,7 +165,7 @@ def copy(source, destination, executable=None):
 
 
 def build_binaries(source, revision, version):
-    """Build the four binaries from this source, with no local path in them."""
+    """Build the five binaries from this source, with no local path in them."""
     metadata = json.loads(output(["cargo", "metadata", "--format-version", "1", "--locked",
                                   "--filter-platform", "x86_64-unknown-linux-gnu"], cwd=source))
     target = Path(metadata["target_directory"])
