@@ -11,14 +11,14 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Run {
-    parent_id: String,
-    base_sha256: String,
-    profile: String,
-    trials: u8,
-    trial_index: u8,
-    seed: u32,
-    assets_id: Option<String>,
+pub(crate) struct Run {
+    pub(crate) parent_id: String,
+    pub(crate) base_sha256: String,
+    pub(crate) profile: String,
+    pub(crate) trials: u8,
+    pub(crate) trial_index: u8,
+    pub(crate) seed: u32,
+    pub(crate) assets_id: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -30,7 +30,7 @@ pub(super) struct Reproduce {
     assets_id: Option<String>,
 }
 
-pub(super) async fn run(
+pub(crate) async fn run(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
     payload: Payload<Run>,

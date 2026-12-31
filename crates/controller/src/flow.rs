@@ -40,6 +40,10 @@ pub fn step_idempotency_key(flow_id: &str, step_id: &str) -> String {
     format!("flow.{flow_id}.{step_id}")
 }
 
+pub fn step_sub_idempotency_key(flow_id: &str, step_id: &str, suffix: &str) -> String {
+    format!("flow.{flow_id}.{step_id}.{suffix}")
+}
+
 pub(crate) fn default_true() -> bool {
     true
 }
@@ -88,6 +92,8 @@ pub enum FlowStepKind {
     Convert,
     CreateScratch,
     RotationSearch,
+    BiprojectedAbliterate,
+    Heretic,
     ApprovalGate,
     PublishHf,
 }
@@ -98,6 +104,8 @@ impl FlowStepKind {
             Self::Convert => "convert",
             Self::CreateScratch => "create_scratch",
             Self::RotationSearch => "rotation_search",
+            Self::BiprojectedAbliterate => "biprojected_abliterate",
+            Self::Heretic => "heretic",
             Self::ApprovalGate => "approval_gate",
             Self::PublishHf => "publish_hf",
         }
@@ -152,6 +160,9 @@ pub enum ArtifactBinding {
     Model {
         model_id: String,
     },
+    Scratch {
+        scratch_id: String,
+    },
     FromStep {
         from_step: String,
         output: StepOutputKind,
@@ -169,6 +180,8 @@ pub enum ChildRef {
     Scratch(String),
     #[serde(rename = "job_id")]
     Job(String),
+    #[serde(rename = "direction_job_id")]
+    DirectionJob(String),
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -322,6 +335,11 @@ pub fn source_binding(step_id: &str, config: &Value) -> Result<ArtifactBinding, 
                 "step '{step_id}': source model_id must not be empty"
             ));
         }
+        ArtifactBinding::Scratch { scratch_id } if scratch_id.trim().is_empty() => {
+            return Err(format!(
+                "step '{step_id}': source scratch_id must not be empty"
+            ));
+        }
         ArtifactBinding::FromStep { from_step, .. } if from_step.trim().is_empty() => {
             return Err(format!(
                 "step '{step_id}': source from_step must not be empty"
@@ -380,6 +398,213 @@ fn validate_rotation_search_config(step_id: &str, config: &Value) -> Result<(), 
         .map_err(|error| format!("step '{step_id}': invalid rotation_search config: {error}"))
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BiprojectedDirectionRef {
+    id: String,
+    version: u32,
+    layer: usize,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BiprojectedKernelConfig {
+    shape: brewery_worker::weight_source::scratch::ablation::Shape,
+    #[serde(default)]
+    peak: Option<usize>,
+    width: f64,
+    min_weight: f64,
+}
+
+fn default_biprojected_variant() -> brewery_worker::weight_source::scratch::ablation::Variant {
+    brewery_worker::weight_source::scratch::ablation::Variant::NormPreserving
+}
+
+fn ablation_variant_name(
+    variant: brewery_worker::weight_source::scratch::ablation::Variant,
+) -> &'static str {
+    use brewery_worker::weight_source::scratch::ablation::Variant;
+    match variant {
+        Variant::Plain => "plain",
+        Variant::Projected => "projected",
+        Variant::NormPreserving => "norm_preserving",
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BiprojectedAbliterateConfig {
+    #[allow(dead_code)]
+    source: ArtifactBinding,
+    #[serde(default)]
+    direction: Option<BiprojectedDirectionRef>,
+    #[serde(default)]
+    evaluation_set: Option<String>,
+    #[serde(default)]
+    layers: Option<Vec<usize>>,
+    #[serde(default = "default_biprojected_variant")]
+    variant: brewery_worker::weight_source::scratch::ablation::Variant,
+    first_layer: usize,
+    last_layer: usize,
+    kernel: BiprojectedKernelConfig,
+    #[serde(default = "brewery_worker::weight_source::scratch::ablation::unit_scale")]
+    alpha: f64,
+    #[serde(default)]
+    include_embeddings: bool,
+    #[serde(default)]
+    sha256: Option<String>,
+}
+
+fn parse_biprojected_abliterate_config(
+    step_id: &str,
+    config: &Value,
+) -> Result<BiprojectedAbliterateConfig, String> {
+    let parsed: BiprojectedAbliterateConfig =
+        serde_json::from_value(config.clone()).map_err(|error| {
+            format!("step '{step_id}': invalid biprojected_abliterate config: {error}")
+        })?;
+    if parsed.direction.is_some() == parsed.evaluation_set.is_some() {
+        return Err(format!(
+            "step '{step_id}': provide exactly one of config.direction or config.evaluation_set"
+        ));
+    }
+    if let Some(dir) = &parsed.direction {
+        if dir.id.trim().is_empty() {
+            return Err(format!(
+                "step '{step_id}': config.direction.id must not be empty"
+            ));
+        }
+        if dir.version != brewery_worker::behavior_direction::VERSION {
+            return Err(format!(
+                "step '{step_id}': config.direction.version must be {}",
+                brewery_worker::behavior_direction::VERSION
+            ));
+        }
+        if dir.layer >= 4096 {
+            return Err(format!(
+                "step '{step_id}': config.direction.layer must be below 4096"
+            ));
+        }
+    }
+    if let Some(eval_set) = &parsed.evaluation_set
+        && (eval_set.trim().is_empty()
+            || !brewery_worker::scratch_eval::registered::name_valid(eval_set))
+    {
+        return Err(format!(
+            "step '{step_id}': invalid config.evaluation_set name"
+        ));
+    }
+    if let Some(layers) = &parsed.layers {
+        let valid = (1..=64).contains(&layers.len())
+            && layers.windows(2).all(|w| w[0] < w[1])
+            && layers.last().is_some_and(|&l| l < 4096);
+        if !valid {
+            return Err(format!(
+                "step '{step_id}': config.layers must be 1 to 64 strictly increasing layer indices below 4096"
+            ));
+        }
+    }
+    if parsed.first_layer > parsed.last_layer
+        || parsed.last_layer >= 4096
+        || parsed.last_layer - parsed.first_layer >= 64
+    {
+        return Err(format!(
+            "step '{step_id}': select an inclusive range of at most 64 layers from 0 to 4095"
+        ));
+    }
+    if parsed.kernel.peak.is_some_and(|p| p >= 4096)
+        || !parsed.kernel.width.is_finite()
+        || parsed.kernel.width <= 0.0
+        || parsed.kernel.width > 4096.0
+        || !parsed.kernel.min_weight.is_finite()
+        || !(0.0..=1.0).contains(&parsed.kernel.min_weight)
+    {
+        return Err(format!(
+            "step '{step_id}': invalid config.kernel peak, width, or min_weight"
+        ));
+    }
+    if !parsed.alpha.is_finite() || parsed.alpha <= 0.0 || parsed.alpha > 4.0 {
+        return Err(format!(
+            "step '{step_id}': config.alpha must be in (0.0, 4.0]"
+        ));
+    }
+    if let Some(sha) = &parsed.sha256
+        && !brewery_worker::is_digest(sha)
+    {
+        return Err(format!(
+            "step '{step_id}': config.sha256 must be a lowercase SHA-256 digest"
+        ));
+    }
+    Ok(parsed)
+}
+
+fn default_heretic_trials() -> u8 {
+    1
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HereticStepConfig {
+    #[allow(dead_code)]
+    source: ArtifactBinding,
+    profile: String,
+    #[serde(default = "default_heretic_trials")]
+    trials: u8,
+    #[serde(default)]
+    trial_index: u8,
+    #[serde(default)]
+    seed: u32,
+    #[serde(default)]
+    assets_id: Option<String>,
+    #[serde(default)]
+    base_sha256: Option<String>,
+    #[serde(default)]
+    sha256: Option<String>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    host: Option<String>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    host_id: Option<String>,
+}
+
+fn parse_heretic_config(step_id: &str, config: &Value) -> Result<HereticStepConfig, String> {
+    let parsed: HereticStepConfig = serde_json::from_value(config.clone())
+        .map_err(|error| format!("step '{step_id}': invalid heretic config: {error}"))?;
+    let invocation = brewery_worker::heretic::Invocation {
+        profile: parsed.profile.clone(),
+        trials: parsed.trials,
+        trial_index: parsed.trial_index,
+        seed: parsed.seed,
+    };
+    invocation
+        .validate()
+        .map_err(|error| format!("step '{step_id}': invalid heretic config: {error}"))?;
+    explicit_host_id(step_id, config)?;
+    if let Some(sha) = parsed.base_sha256.as_deref()
+        && !brewery_worker::is_digest(sha)
+    {
+        return Err(format!(
+            "step '{step_id}': config.base_sha256 must be a lowercase SHA-256 digest"
+        ));
+    }
+    if let Some(sha) = parsed.sha256.as_deref()
+        && !brewery_worker::is_digest(sha)
+    {
+        return Err(format!(
+            "step '{step_id}': config.sha256 must be a lowercase SHA-256 digest"
+        ));
+    }
+    if let Some(assets) = parsed.assets_id.as_deref()
+        && assets.trim().is_empty()
+    {
+        return Err(format!(
+            "step '{step_id}': config.assets_id must not be empty"
+        ));
+    }
+    Ok(parsed)
+}
+
 fn validate_publish_hf_config(step_id: &str, config: &Value) -> Result<(), String> {
     if config.get("override_reason").is_some() {
         return Err(format!(
@@ -423,6 +648,35 @@ fn validate_flow_hosts(app: &App, req: &NewFlow) -> Result<(), ApiError> {
                     if format == Format::Gguf && !host.capabilities["gguf_output"] {
                         return Err(ApiError::bad(format!(
                             "step '{}': host '{host_id}' does not support gguf_output",
+                            step.step_id
+                        )));
+                    }
+                }
+            }
+            FlowStepKind::Heretic => {
+                if let Some(host_id) =
+                    explicit_host_id(&step.step_id, &step.config).map_err(ApiError::bad)?
+                {
+                    let Some(host) = hosts.iter().find(|h| h.id == host_id) else {
+                        return Err(ApiError::bad(format!(
+                            "step '{}': unknown heretic host '{host_id}'",
+                            step.step_id
+                        )));
+                    };
+                    let has_cap = host.capabilities.get("heretic").copied().unwrap_or(false)
+                        || host
+                            .capabilities
+                            .get("exl3_gpu_queue")
+                            .copied()
+                            .unwrap_or(false);
+                    let has_local_lane = app
+                        .local_edit
+                        .get(host_id)
+                        .and_then(|lane| lane.heretic_runs().filter(|_| lane.scratch_gpu_allowed()))
+                        .is_some();
+                    if !has_cap && !has_local_lane {
+                        return Err(ApiError::bad(format!(
+                            "step '{}': host '{host_id}' does not support heretic or exl3_gpu_queue",
                             step.step_id
                         )));
                     }
@@ -556,6 +810,16 @@ pub fn validate_flow_dag(req: &NewFlow) -> Result<(), String> {
                     ArtifactBinding::Model { .. } => StepOutput::ArtifactModel {
                         format: Some(format),
                     },
+                    ArtifactBinding::Scratch { .. } => {
+                        if format != Format::Gguf {
+                            return Err(format!(
+                                "step '{}': scratch convert only supports 'gguf' format, not '{}'",
+                                step.step_id,
+                                format_name(format)
+                            ));
+                        }
+                        StepOutput::PrivateGguf
+                    }
                     ArtifactBinding::FromStep { from_step, output } => {
                         let src_idx =
                             require_ancestor(idx, &step.step_id, &from_step, &by_id, &ancestors)?;
@@ -589,6 +853,12 @@ pub fn validate_flow_dag(req: &NewFlow) -> Result<(), String> {
             FlowStepKind::CreateScratch => {
                 match source_binding(&step.step_id, &step.config)? {
                     ArtifactBinding::Model { .. } => {}
+                    ArtifactBinding::Scratch { .. } => {
+                        return Err(format!(
+                            "step '{}': create_scratch requires a Library model_id or artifact_model_id",
+                            step.step_id
+                        ));
+                    }
                     ArtifactBinding::FromStep { from_step, output } => {
                         let src_idx =
                             require_ancestor(idx, &step.step_id, &from_step, &by_id, &ancestors)?;
@@ -611,7 +881,7 @@ pub fn validate_flow_dag(req: &NewFlow) -> Result<(), String> {
             FlowStepKind::RotationSearch => {
                 check_optional_bool(&step.step_id, &step.config, "auto_continue_round1")?;
                 match source_binding(&step.step_id, &step.config)? {
-                    ArtifactBinding::Model { .. } => {
+                    ArtifactBinding::Model { .. } | ArtifactBinding::Scratch { .. } => {
                         return Err(format!(
                             "step '{}': rotation_search requires an upstream scratch_id or final_revision_id",
                             step.step_id
@@ -635,6 +905,56 @@ pub fn validate_flow_dag(req: &NewFlow) -> Result<(), String> {
                 validate_rotation_search_config(&step.step_id, &step.config)?;
                 StepOutput::FinalRevision
             }
+            FlowStepKind::BiprojectedAbliterate => {
+                match source_binding(&step.step_id, &step.config)? {
+                    ArtifactBinding::Model { .. } | ArtifactBinding::Scratch { .. } => {}
+                    ArtifactBinding::FromStep { from_step, output } => {
+                        let src_idx =
+                            require_ancestor(idx, &step.step_id, &from_step, &by_id, &ancestors)?;
+                        if !matches!(
+                            (output, resolved[src_idx]),
+                            (StepOutputKind::ScratchId, StepOutput::Scratch)
+                                | (StepOutputKind::FinalRevisionId, StepOutput::FinalRevision)
+                                | (
+                                    StepOutputKind::ArtifactModelId,
+                                    StepOutput::ArtifactModel { .. }
+                                )
+                        ) {
+                            return Err(format!(
+                                "step '{}': incompatible source output from step '{from_step}' for biprojected_abliterate",
+                                step.step_id
+                            ));
+                        }
+                    }
+                }
+                parse_biprojected_abliterate_config(&step.step_id, &step.config)?;
+                StepOutput::Scratch
+            }
+            FlowStepKind::Heretic => {
+                match source_binding(&step.step_id, &step.config)? {
+                    ArtifactBinding::Model { .. } | ArtifactBinding::Scratch { .. } => {}
+                    ArtifactBinding::FromStep { from_step, output } => {
+                        let src_idx =
+                            require_ancestor(idx, &step.step_id, &from_step, &by_id, &ancestors)?;
+                        if !matches!(
+                            (output, resolved[src_idx]),
+                            (StepOutputKind::ScratchId, StepOutput::Scratch)
+                                | (StepOutputKind::FinalRevisionId, StepOutput::FinalRevision)
+                                | (
+                                    StepOutputKind::ArtifactModelId,
+                                    StepOutput::ArtifactModel { .. }
+                                )
+                        ) {
+                            return Err(format!(
+                                "step '{}': incompatible source output from step '{from_step}' for heretic",
+                                step.step_id
+                            ));
+                        }
+                    }
+                }
+                parse_heretic_config(&step.step_id, &step.config)?;
+                StepOutput::Scratch
+            }
             FlowStepKind::ApprovalGate => {
                 check_optional_bool(&step.step_id, &step.config, "skippable_when_preauthorized")?;
                 if step.config.get("source").is_some() {
@@ -649,6 +969,12 @@ pub fn validate_flow_dag(req: &NewFlow) -> Result<(), String> {
                 validate_publish_hf_config(&step.step_id, &step.config)?;
                 match source_binding(&step.step_id, &step.config)? {
                     ArtifactBinding::Model { .. } => {}
+                    ArtifactBinding::Scratch { .. } => {
+                        return Err(format!(
+                            "step '{}': publish_hf cannot publish a raw scratch_id directly; convert to gguf first",
+                            step.step_id
+                        ));
+                    }
                     ArtifactBinding::FromStep { from_step, output } => {
                         let src_idx =
                             require_ancestor(idx, &step.step_id, &from_step, &by_id, &ancestors)?;
@@ -879,19 +1205,26 @@ fn flow_detail_json(store: &Store, flow_id: &str) -> Result<Value, ApiError> {
                     "sha256": s.sha256,
                 })
             }),
-            ChildRef::Job(jid) => store.job(jid).map_err(ApiError::storage)?.map(|j| {
-                let mut entry = json!({
-                    "kind": "job",
-                    "id": j.id,
-                    "state": j.state,
-                    "progress": j.progress,
-                    "error": j.error,
-                });
-                if let Some(detail) = j.progress_detail {
-                    entry["progress_detail"] = json!(detail);
-                }
-                entry
-            }),
+            ChildRef::Job(jid) | ChildRef::DirectionJob(jid) => {
+                let kind = if matches!(child, ChildRef::DirectionJob(_)) {
+                    "direction_job"
+                } else {
+                    "job"
+                };
+                store.job(jid).map_err(ApiError::storage)?.map(|j| {
+                    let mut entry = json!({
+                        "kind": kind,
+                        "id": j.id,
+                        "state": j.state,
+                        "progress": j.progress,
+                        "error": j.error,
+                    });
+                    if let Some(detail) = j.progress_detail {
+                        entry["progress_detail"] = json!(detail);
+                    }
+                    entry
+                })
+            }
         };
         if let Some(summary) = summary {
             child_state.insert(step.step_id.clone(), summary);
@@ -1051,7 +1384,7 @@ async fn cancel_child(app: &Arc<App>, child: &ChildRef) -> Result<(), ApiError> 
             app.with_store(|store| store.cancel_conversion(cid))
                 .map_err(ApiError::storage)?;
         }
-        ChildRef::Job(jid) => {
+        ChildRef::Job(jid) | ChildRef::DirectionJob(jid) => {
             app.with_store(|store| {
                 let _ = store.cancel(jid)?;
                 app.local_edit.forget_job(store, jid, false);
@@ -1142,12 +1475,21 @@ async fn reconcile_one(app: &Arc<App>, flow_id: &str) -> Result<(), Error> {
         if flow.steps[idx].status != StepStatus::Running {
             continue;
         }
-        let outcome = poll_step(app, &flow.steps[idx]).await?;
+        let outcome = poll_step(app, &flow, &flow.steps[idx]).await?;
         match outcome {
             PollOutcome::Running => {}
-            PollOutcome::Succeeded(outputs) => {
+            PollOutcome::Transition { child_ref, outputs } => {
+                let step = &mut flow.steps[idx];
+                step.child_ref = Some(child_ref);
+                step.outputs.extend(outputs);
+                dirty_steps.push(idx);
+            }
+            PollOutcome::Succeeded { child_ref, outputs } => {
                 let step = &mut flow.steps[idx];
                 step.status = StepStatus::Succeeded;
+                if let Some(child_ref) = child_ref {
+                    step.child_ref = Some(child_ref);
+                }
                 step.outputs.extend(outputs);
                 step.finished_at_ms = Some(now());
                 dirty_steps.push(idx);
@@ -1212,10 +1554,11 @@ async fn reconcile_one(app: &Arc<App>, flow_id: &str) -> Result<(), Error> {
             for idx in runnable {
                 let result = dispatch_step(app, &flow, idx, &ancestors).await?;
                 match result {
-                    DispatchOutcome::Started(child_ref) => {
+                    DispatchOutcome::Started { child_ref, outputs } => {
                         let step = &mut flow.steps[idx];
                         step.status = StepStatus::Running;
                         step.child_ref = Some(child_ref);
+                        step.outputs.extend(outputs);
                         step.started_at_ms = Some(now());
                         dirty_steps.push(idx);
                     }
@@ -1474,12 +1817,19 @@ fn ancestor_masks(steps: &[FlowStep]) -> Vec<u16> {
 
 enum PollOutcome {
     Running,
-    Succeeded(BTreeMap<String, Value>),
+    Transition {
+        child_ref: ChildRef,
+        outputs: BTreeMap<String, Value>,
+    },
+    Succeeded {
+        child_ref: Option<ChildRef>,
+        outputs: BTreeMap<String, Value>,
+    },
     Failed(String),
     Cancelled(String),
 }
 
-async fn poll_step(app: &Arc<App>, step: &FlowStep) -> Result<PollOutcome, Error> {
+async fn poll_step(app: &Arc<App>, flow: &Flow, step: &FlowStep) -> Result<PollOutcome, Error> {
     let Some(child) = &step.child_ref else {
         return Ok(PollOutcome::Failed(
             "running step is missing child_ref".into(),
@@ -1488,17 +1838,21 @@ async fn poll_step(app: &Arc<App>, step: &FlowStep) -> Result<PollOutcome, Error
     match child {
         ChildRef::Conversion(cid) => app.read_store(|store| poll_conversion(store, cid)),
         ChildRef::RotationSearch(rid) => poll_rotation_search(app, step, rid).await,
-        ChildRef::Job(jid) => app.read_store(|store| poll_job(store, step.kind, jid)),
+        ChildRef::Job(jid) => app.read_store(|store| poll_job(store, step, jid)),
+        ChildRef::DirectionJob(jid) => poll_direction_job(app, flow, step, jid).await,
         ChildRef::Scratch(sid) => app.read_store(|store| {
             let Some(rev) = store.scratch(sid)? else {
                 return Ok(PollOutcome::Failed(format!(
                     "scratch revision '{sid}' is missing"
                 )));
             };
-            Ok(PollOutcome::Succeeded(BTreeMap::from([
-                ("scratch_id".into(), Value::String(rev.id)),
-                ("sha256".into(), Value::String(rev.sha256)),
-            ])))
+            Ok(PollOutcome::Succeeded {
+                child_ref: None,
+                outputs: BTreeMap::from([
+                    ("scratch_id".into(), Value::String(rev.id)),
+                    ("sha256".into(), Value::String(rev.sha256)),
+                ]),
+            })
         }),
     }
 }
@@ -1588,7 +1942,10 @@ fn poll_conversion(store: &Store, cid: &str) -> Result<PollOutcome, Error> {
                     outputs.insert("quality_reason".into(), Value::String(reason));
                 }
             }
-            Ok(PollOutcome::Succeeded(outputs))
+            Ok(PollOutcome::Succeeded {
+                child_ref: None,
+                outputs,
+            })
         }
     }
 }
@@ -1662,12 +2019,15 @@ async fn poll_rotation_search(
             if let Some(reason) = campaign.reason() {
                 outputs.insert("reason".into(), Value::String(reason.to_owned()));
             }
-            Ok(PollOutcome::Succeeded(outputs))
+            Ok(PollOutcome::Succeeded {
+                child_ref: None,
+                outputs,
+            })
         }
     }
 }
 
-fn poll_job(store: &Store, kind: FlowStepKind, jid: &str) -> Result<PollOutcome, Error> {
+fn poll_job(store: &Store, step: &FlowStep, jid: &str) -> Result<PollOutcome, Error> {
     let Some(job) = store.job(jid)? else {
         return Ok(PollOutcome::Failed(format!("job '{jid}' is missing")));
     };
@@ -1681,7 +2041,7 @@ fn poll_job(store: &Store, kind: FlowStepKind, jid: &str) -> Result<PollOutcome,
         )),
         JobState::Succeeded => {
             let result = store.job_result(jid)?.unwrap_or(Value::Null);
-            match kind {
+            match step.kind {
                 FlowStepKind::CreateScratch => {
                     let Some(scratch_id) = result["scratch_id"].as_str() else {
                         return Ok(PollOutcome::Failed(
@@ -1691,10 +2051,65 @@ fn poll_job(store: &Store, kind: FlowStepKind, jid: &str) -> Result<PollOutcome,
                     let rev = store
                         .scratch(scratch_id)?
                         .ok_or("created scratch revision is missing")?;
-                    Ok(PollOutcome::Succeeded(BTreeMap::from([
+                    Ok(PollOutcome::Succeeded {
+                        child_ref: None,
+                        outputs: BTreeMap::from([
+                            ("scratch_id".into(), Value::String(rev.id)),
+                            ("sha256".into(), Value::String(rev.sha256)),
+                        ]),
+                    })
+                }
+                FlowStepKind::BiprojectedAbliterate => {
+                    let Some(scratch_id) = result["scratch_id"].as_str() else {
+                        return Ok(PollOutcome::Failed(
+                            "biprojected_abliterate job succeeded without scratch_id".into(),
+                        ));
+                    };
+                    let rev = store
+                        .scratch(scratch_id)?
+                        .ok_or("biprojected_abliterate scratch revision is missing")?;
+                    let mut outputs = BTreeMap::from([
                         ("scratch_id".into(), Value::String(rev.id)),
                         ("sha256".into(), Value::String(rev.sha256)),
-                    ])))
+                    ]);
+                    if let Ok(cfg) =
+                        parse_biprojected_abliterate_config(&step.step_id, &step.config)
+                    {
+                        outputs.insert(
+                            "variant".into(),
+                            Value::String(ablation_variant_name(cfg.variant).into()),
+                        );
+                        if let Some(dir) = cfg.direction {
+                            outputs
+                                .entry("direction_id".into())
+                                .or_insert_with(|| Value::String(dir.id));
+                            outputs
+                                .entry("selected_layer".into())
+                                .or_insert_with(|| json!(dir.layer));
+                        }
+                    }
+                    Ok(PollOutcome::Succeeded {
+                        child_ref: None,
+                        outputs,
+                    })
+                }
+                FlowStepKind::Heretic => {
+                    let Some(scratch_id) = result["scratch_id"].as_str() else {
+                        return Ok(PollOutcome::Failed(
+                            "heretic job succeeded without scratch_id".into(),
+                        ));
+                    };
+                    let rev = store
+                        .scratch(scratch_id)?
+                        .ok_or("heretic scratch revision is missing")?;
+                    Ok(PollOutcome::Succeeded {
+                        child_ref: None,
+                        outputs: BTreeMap::from([
+                            ("scratch_id".into(), Value::String(rev.id)),
+                            ("sha256".into(), Value::String(rev.sha256)),
+                            ("job_id".into(), Value::String(jid.into())),
+                        ]),
+                    })
                 }
                 FlowStepKind::Convert => {
                     let Some(scratch_id) = job.input_ids.first() else {
@@ -1707,13 +2122,16 @@ fn poll_job(store: &Store, kind: FlowStepKind, jid: &str) -> Result<PollOutcome,
                             "scratch convert job succeeded without gguf sha256".into(),
                         ));
                     };
-                    Ok(PollOutcome::Succeeded(BTreeMap::from([
-                        ("private_gguf".into(), Value::String(scratch_id.clone())),
-                        ("scratch_id".into(), Value::String(scratch_id.clone())),
-                        ("sha256".into(), Value::String(sha256.to_owned())),
-                        ("format".into(), Value::String("gguf".into())),
-                        ("quality_status".into(), Value::String("not_checked".into())),
-                    ])))
+                    Ok(PollOutcome::Succeeded {
+                        child_ref: None,
+                        outputs: BTreeMap::from([
+                            ("private_gguf".into(), Value::String(scratch_id.clone())),
+                            ("scratch_id".into(), Value::String(scratch_id.clone())),
+                            ("sha256".into(), Value::String(sha256.to_owned())),
+                            ("format".into(), Value::String("gguf".into())),
+                            ("quality_status".into(), Value::String("not_checked".into())),
+                        ]),
+                    })
                 }
                 FlowStepKind::PublishHf => {
                     let mut outputs =
@@ -1723,7 +2141,10 @@ fn poll_job(store: &Store, kind: FlowStepKind, jid: &str) -> Result<PollOutcome,
                             outputs.insert(key.into(), value.clone());
                         }
                     }
-                    Ok(PollOutcome::Succeeded(outputs))
+                    Ok(PollOutcome::Succeeded {
+                        child_ref: None,
+                        outputs,
+                    })
                 }
                 _ => Ok(PollOutcome::Failed(
                     "unexpected job child_ref for step".into(),
@@ -1733,8 +2154,122 @@ fn poll_job(store: &Store, kind: FlowStepKind, jid: &str) -> Result<PollOutcome,
     }
 }
 
+async fn poll_direction_job(
+    app: &Arc<App>,
+    flow: &Flow,
+    step: &FlowStep,
+    dir_job_id: &str,
+) -> Result<PollOutcome, Error> {
+    let dir_state = app.read_store(
+        |store| -> Result<Result<Option<usize>, PollOutcome>, Error> {
+            let Some(job) = store.job(dir_job_id)? else {
+                return Ok(Err(PollOutcome::Failed(format!(
+                    "direction job '{dir_job_id}' is missing"
+                ))));
+            };
+            match job.state {
+                JobState::Queued | JobState::Running => Ok(Err(PollOutcome::Running)),
+                JobState::Cancelled => Ok(Err(PollOutcome::Cancelled(
+                    job.error
+                        .unwrap_or_else(|| "behavior_direction job was cancelled".into()),
+                ))),
+                JobState::Failed => {
+                    Ok(Err(PollOutcome::Failed(job.error.unwrap_or_else(|| {
+                        "behavior_direction job failed".into()
+                    }))))
+                }
+                JobState::Succeeded => {
+                    let result = match crate::directions::load(
+                        store,
+                        dir_job_id,
+                        brewery_worker::behavior_direction::VERSION,
+                    ) {
+                        Ok(value) => value,
+                        Err(err) => {
+                            return Ok(Err(PollOutcome::Failed(format!(
+                                "failed loading fitted direction '{dir_job_id}': {}",
+                                err.1
+                            ))));
+                        }
+                    };
+                    let fit: brewery_worker::behavior_direction::Fit =
+                        match serde_json::from_value(result["fit"].clone()) {
+                            Ok(fit) => fit,
+                            Err(err) => {
+                                return Ok(Err(PollOutcome::Failed(format!(
+                                    "invalid behavior_direction fit payload: {err}"
+                                ))));
+                            }
+                        };
+                    let selected_layer = fit.selected_layer.or_else(|| {
+                        fit.layers
+                            .iter()
+                            .filter(|row| row.unit_vector.is_some())
+                            .filter_map(|row| {
+                                row.held_out_cohens_d
+                                    .filter(|d| d.is_finite())
+                                    .map(|d| (d, row.layer))
+                            })
+                            .max_by(|(a, _), (b, _)| a.total_cmp(b))
+                            .map(|(_, layer)| layer)
+                    });
+                    Ok(Ok(selected_layer))
+                }
+            }
+        },
+    )?;
+    let selected_layer = match dir_state {
+        Err(outcome) => return Ok(outcome),
+        Ok(Some(layer)) => layer,
+        Ok(None) => {
+            return Ok(PollOutcome::Failed(format!(
+                "behavior_direction '{dir_job_id}' produced no nonzero selected layer"
+            )));
+        }
+    };
+    let cfg = match parse_biprojected_abliterate_config(&step.step_id, &step.config) {
+        Ok(cfg) => cfg,
+        Err(err) => return Ok(PollOutcome::Failed(err)),
+    };
+    let (target_id, sha256) = match resolve_abliteration_source(app, flow, step, cfg.sha256.clone())
+    {
+        Ok(resolved) => resolved,
+        Err(DispatchError::Permanent(reason)) => return Ok(PollOutcome::Failed(reason)),
+        Err(DispatchError::Transient(err)) => return Err(err),
+    };
+    match dispatch_ablate_direction(
+        app,
+        flow,
+        step,
+        &cfg,
+        target_id,
+        sha256,
+        dir_job_id.to_owned(),
+        brewery_worker::behavior_direction::VERSION,
+        selected_layer,
+    )
+    .await
+    {
+        Ok(DispatchOutcome::Succeeded {
+            child_ref, outputs, ..
+        }) => Ok(PollOutcome::Succeeded { child_ref, outputs }),
+        Ok(DispatchOutcome::Started { child_ref, outputs }) => {
+            Ok(PollOutcome::Transition { child_ref, outputs })
+        }
+        Ok(DispatchOutcome::Failed(reason)) => Ok(PollOutcome::Failed(reason)),
+        Ok(DispatchOutcome::WaitingApproval(_)) => Ok(PollOutcome::Failed(
+            "unexpected approval state from ablate_direction".into(),
+        )),
+        Err(DispatchError::Permanent(reason)) => Ok(PollOutcome::Failed(reason)),
+        Err(DispatchError::Transient(err)) => Err(err),
+    }
+}
+
 enum DispatchOutcome {
-    Started(ChildRef),
+    Started {
+        child_ref: ChildRef,
+        outputs: BTreeMap<String, Value>,
+    },
     WaitingApproval(Option<String>),
     Succeeded {
         child_ref: Option<ChildRef>,
@@ -1745,19 +2280,21 @@ enum DispatchOutcome {
     Failed(String),
 }
 
-fn step_headers(flow_id: &str, step_id: &str) -> HeaderMap {
+fn step_headers_with_key(idem_key: String) -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert(
         "idempotency-key",
-        step_idempotency_key(flow_id, step_id)
-            .parse()
-            .expect("valid flow step idempotency key"),
+        idem_key.parse().expect("valid flow step idempotency key"),
     );
     headers.insert(
         "brewery-allow-duplicate",
         "1".parse().expect("valid header"),
     );
     headers
+}
+
+fn step_headers(flow_id: &str, step_id: &str) -> HeaderMap {
+    step_headers_with_key(step_idempotency_key(flow_id, step_id))
 }
 
 enum DispatchError {
@@ -1853,6 +2390,10 @@ fn resolve_publish_source(
                 quality_status,
             })
         }
+        ArtifactBinding::Scratch { .. } => Err(DispatchError::permanent(format!(
+            "step '{}': publish_hf cannot publish a raw scratch_id directly",
+            step.step_id
+        ))),
         ArtifactBinding::FromStep { from_step, output } => {
             let src = step_by_id(flow, &from_step)?;
             if src.status != StepStatus::Succeeded {
@@ -1984,25 +2525,39 @@ fn verify_runtime_check_exists(
 
 fn check_rotation_search_ancestors(flow: &Flow, mask: u16) -> Result<(), DispatchError> {
     for (idx, step) in flow.steps.iter().enumerate() {
-        if (mask & (1u16 << idx)) == 0 || step.kind != FlowStepKind::RotationSearch {
+        if (mask & (1u16 << idx)) == 0 {
             continue;
         }
-        if step.status != StepStatus::Succeeded {
-            return Err(DispatchError::permanent(format!(
-                "upstream rotation_search '{}' has not succeeded",
-                step.step_id
-            )));
-        }
-        let accepted = step
-            .outputs
-            .get("accepted_rounds")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        if accepted == 0 {
-            return Err(DispatchError::permanent(format!(
-                "upstream rotation_search '{}' accepted 0 rounds",
-                step.step_id
-            )));
+        match step.kind {
+            FlowStepKind::RotationSearch => {
+                if step.status != StepStatus::Succeeded {
+                    return Err(DispatchError::permanent(format!(
+                        "upstream rotation_search '{}' has not succeeded",
+                        step.step_id
+                    )));
+                }
+                let accepted = step
+                    .outputs
+                    .get("accepted_rounds")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if accepted == 0 {
+                    return Err(DispatchError::permanent(format!(
+                        "upstream rotation_search '{}' accepted 0 rounds",
+                        step.step_id
+                    )));
+                }
+            }
+            FlowStepKind::BiprojectedAbliterate | FlowStepKind::Heretic
+                if step.status != StepStatus::Succeeded =>
+            {
+                return Err(DispatchError::permanent(format!(
+                    "upstream {} '{}' has not succeeded",
+                    step.kind.key(),
+                    step.step_id
+                )));
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -2071,6 +2626,10 @@ async fn dispatch_step(
         FlowStepKind::Convert => dispatch_convert(app, flow, step).await,
         FlowStepKind::CreateScratch => dispatch_create_scratch(app, flow, step).await,
         FlowStepKind::RotationSearch => dispatch_rotation_search(app, flow, step).await,
+        FlowStepKind::BiprojectedAbliterate => {
+            dispatch_biprojected_abliterate(app, flow, step).await
+        }
+        FlowStepKind::Heretic => dispatch_heretic(app, flow, step).await,
         FlowStepKind::ApprovalGate => dispatch_approval_gate(app, flow, idx, ancestors),
         FlowStepKind::PublishHf => dispatch_publish_hf(app, flow, idx, ancestors).await,
     };
@@ -2097,6 +2656,9 @@ async fn dispatch_convert(
     match binding {
         ArtifactBinding::Model { model_id } => {
             dispatch_library_conversion(app, step, format, model_id, headers).await
+        }
+        ArtifactBinding::Scratch { scratch_id } => {
+            dispatch_scratch_conversion(app, step, scratch_id, headers).await
         }
         ArtifactBinding::FromStep { from_step, output } => {
             let src = step_by_id(flow, &from_step)?;
@@ -2130,84 +2692,7 @@ async fn dispatch_convert(
                             ))
                         })?
                         .to_owned();
-                    let (is_indexed, sha256) =
-                        app.read_store(|store| -> Result<(bool, String), DispatchError> {
-                            let rev = store
-                                .scratch(&scratch_id)
-                                .map_err(DispatchError::transient)?
-                                .ok_or_else(|| {
-                                    DispatchError::permanent(format!(
-                                        "scratch revision '{scratch_id}' not found"
-                                    ))
-                                })?;
-                            if rev.state != RevisionState::Scratch {
-                                return Err(DispatchError::permanent(format!(
-                                    "scratch revision '{scratch_id}' is not in scratch state"
-                                )));
-                            }
-                            Ok((rev.is_indexed_hf(), rev.sha256))
-                        })?;
-                    if is_indexed {
-                        let mut options = step
-                            .config
-                            .get("options")
-                            .and_then(Value::as_object)
-                            .cloned()
-                            .unwrap_or_default();
-                        options.insert("scratch_sha256".into(), Value::String(sha256));
-                        let req = NewConversion {
-                            format: Format::Gguf,
-                            host: step
-                                .config
-                                .get("host")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned),
-                            input_ids: vec![scratch_id],
-                            options,
-                            decode_backend: None,
-                            profile_revision: None,
-                        };
-                        let reply = read_json_response(
-                            add_conversion(State(app.clone()), headers, Ok(Json(req))).await,
-                        )
-                        .await?;
-                        let conv_id = reply["id"]
-                            .as_str()
-                            .ok_or_else(|| DispatchError::permanent("conversion reply missing id"))?
-                            .to_owned();
-                        Ok(DispatchOutcome::Started(ChildRef::Conversion(conv_id)))
-                    } else {
-                        let assets_id = step
-                            .config
-                            .get("assets_id")
-                            .or_else(|| step.config.get("options").and_then(|o| o.get("assets_id")))
-                            .and_then(Value::as_str)
-                            .ok_or_else(|| {
-                                DispatchError::permanent(format!(
-                                    "step '{}': standalone scratch GGUF convert requires assets_id",
-                                    step.step_id
-                                ))
-                            })?
-                            .to_owned();
-                        let req = scratch::jobs::Convert { sha256, assets_id };
-                        let reply = read_json_response(
-                            scratch::jobs::convert(
-                                State(app.clone()),
-                                Path(scratch_id),
-                                headers,
-                                Ok(Json(req)),
-                            )
-                            .await,
-                        )
-                        .await?;
-                        let job_id = reply["id"]
-                            .as_str()
-                            .ok_or_else(|| {
-                                DispatchError::permanent("scratch convert reply missing id")
-                            })?
-                            .to_owned();
-                        Ok(DispatchOutcome::Started(ChildRef::Job(job_id)))
-                    }
+                    dispatch_scratch_conversion(app, step, scratch_id, headers).await
                 }
                 StepOutputKind::PrivateGguf => Err(DispatchError::permanent(format!(
                     "step '{}': private_gguf cannot be used as convert input",
@@ -2215,6 +2700,88 @@ async fn dispatch_convert(
                 ))),
             }
         }
+    }
+}
+
+async fn dispatch_scratch_conversion(
+    app: &Arc<App>,
+    step: &FlowStep,
+    scratch_id: String,
+    headers: HeaderMap,
+) -> Result<DispatchOutcome, DispatchError> {
+    let (is_indexed, sha256) =
+        app.read_store(|store| -> Result<(bool, String), DispatchError> {
+            let rev = store
+                .scratch(&scratch_id)
+                .map_err(DispatchError::transient)?
+                .ok_or_else(|| {
+                    DispatchError::permanent(format!("scratch revision '{scratch_id}' not found"))
+                })?;
+            if rev.state != RevisionState::Scratch {
+                return Err(DispatchError::permanent(format!(
+                    "scratch revision '{scratch_id}' is not in scratch state"
+                )));
+            }
+            Ok((rev.is_indexed_hf(), rev.sha256))
+        })?;
+    if is_indexed {
+        let mut options = step
+            .config
+            .get("options")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        options.insert("scratch_sha256".into(), Value::String(sha256));
+        let req = NewConversion {
+            format: Format::Gguf,
+            host: step
+                .config
+                .get("host")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            input_ids: vec![scratch_id],
+            options,
+            decode_backend: None,
+            profile_revision: None,
+        };
+        let reply =
+            read_json_response(add_conversion(State(app.clone()), headers, Ok(Json(req))).await)
+                .await?;
+        let conv_id = reply["id"]
+            .as_str()
+            .ok_or_else(|| DispatchError::permanent("conversion reply missing id"))?
+            .to_owned();
+        Ok(DispatchOutcome::Started {
+            child_ref: ChildRef::Conversion(conv_id),
+            outputs: BTreeMap::new(),
+        })
+    } else {
+        let assets_id = step
+            .config
+            .get("assets_id")
+            .or_else(|| step.config.get("options").and_then(|o| o.get("assets_id")))
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                DispatchError::permanent(format!(
+                    "step '{}': standalone scratch GGUF convert requires assets_id",
+                    step.step_id
+                ))
+            })?
+            .to_owned();
+        let req = scratch::jobs::Convert { sha256, assets_id };
+        let reply = read_json_response(
+            scratch::jobs::convert(State(app.clone()), Path(scratch_id), headers, Ok(Json(req)))
+                .await,
+        )
+        .await?;
+        let job_id = reply["id"]
+            .as_str()
+            .ok_or_else(|| DispatchError::permanent("scratch convert reply missing id"))?
+            .to_owned();
+        Ok(DispatchOutcome::Started {
+            child_ref: ChildRef::Job(job_id),
+            outputs: BTreeMap::new(),
+        })
     }
 }
 
@@ -2258,7 +2825,10 @@ async fn dispatch_library_conversion(
         .as_str()
         .ok_or_else(|| DispatchError::permanent("conversion reply missing id"))?
         .to_owned();
-    Ok(DispatchOutcome::Started(ChildRef::Conversion(conv_id)))
+    Ok(DispatchOutcome::Started {
+        child_ref: ChildRef::Conversion(conv_id),
+        outputs: BTreeMap::new(),
+    })
 }
 
 async fn dispatch_create_scratch(
@@ -2269,6 +2839,12 @@ async fn dispatch_create_scratch(
     let binding = source_binding(&step.step_id, &step.config).map_err(DispatchError::permanent)?;
     let (parent_id, upstream_sha) = match binding {
         ArtifactBinding::Model { model_id } => (model_id, None),
+        ArtifactBinding::Scratch { .. } => {
+            return Err(DispatchError::permanent(format!(
+                "step '{}': create_scratch requires a Library model_id or artifact_model_id",
+                step.step_id
+            )));
+        }
         ArtifactBinding::FromStep { from_step, output } => {
             if output != StepOutputKind::ArtifactModelId {
                 return Err(DispatchError::permanent(format!(
@@ -2342,7 +2918,10 @@ async fn dispatch_create_scratch(
             approved_at_ms: None,
         })
     } else {
-        Ok(DispatchOutcome::Started(ChildRef::Job(resource_id)))
+        Ok(DispatchOutcome::Started {
+            child_ref: ChildRef::Job(resource_id),
+            outputs: BTreeMap::new(),
+        })
     }
 }
 
@@ -2380,7 +2959,7 @@ async fn dispatch_rotation_search(
                 .map(str::to_owned);
             (sid, sha)
         }
-        ArtifactBinding::Model { .. } => {
+        ArtifactBinding::Model { .. } | ArtifactBinding::Scratch { .. } => {
             return Err(DispatchError::permanent(format!(
                 "step '{}': rotation_search requires an upstream scratch revision",
                 step.step_id
@@ -2428,7 +3007,238 @@ async fn dispatch_rotation_search(
         .as_str()
         .ok_or_else(|| DispatchError::permanent("rotation_search reply missing id"))?
         .to_owned();
-    Ok(DispatchOutcome::Started(ChildRef::RotationSearch(rid)))
+    Ok(DispatchOutcome::Started {
+        child_ref: ChildRef::RotationSearch(rid),
+        outputs: BTreeMap::new(),
+    })
+}
+
+fn resolve_abliteration_source(
+    app: &Arc<App>,
+    flow: &Flow,
+    step: &FlowStep,
+    explicit_sha: Option<String>,
+) -> Result<(String, String), DispatchError> {
+    let binding = source_binding(&step.step_id, &step.config).map_err(DispatchError::permanent)?;
+    let (target_id, upstream_sha) = match binding {
+        ArtifactBinding::Model { model_id } => (model_id, None),
+        ArtifactBinding::Scratch { scratch_id } => (scratch_id, None),
+        ArtifactBinding::FromStep { from_step, output } => {
+            let key = match output {
+                StepOutputKind::ScratchId => "scratch_id",
+                StepOutputKind::FinalRevisionId => "final_revision_id",
+                StepOutputKind::ArtifactModelId => "artifact_model_id",
+                StepOutputKind::PrivateGguf => {
+                    return Err(DispatchError::permanent(format!(
+                        "step '{}': incompatible private_gguf source from step '{from_step}'",
+                        step.step_id
+                    )));
+                }
+            };
+            let src = step_by_id(flow, &from_step)?;
+            let id = src
+                .outputs
+                .get(key)
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    DispatchError::permanent(format!("upstream step '{from_step}' missing {key}"))
+                })?
+                .to_owned();
+            let sha = src
+                .outputs
+                .get("sha256")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            (id, sha)
+        }
+    };
+    let sha256 = match explicit_sha.or(upstream_sha) {
+        Some(sha) => sha,
+        None => app.read_store(|store| -> Result<String, DispatchError> {
+            if let Some(rev) = store
+                .scratch(&target_id)
+                .map_err(DispatchError::transient)?
+            {
+                if rev.state != RevisionState::Scratch {
+                    return Err(DispatchError::permanent(format!(
+                        "scratch revision '{target_id}' is not in scratch state"
+                    )));
+                }
+                return Ok(rev.sha256);
+            }
+            store
+                .model(&target_id)
+                .map_err(DispatchError::transient)?
+                .and_then(|m| m.sha256)
+                .ok_or_else(|| {
+                    DispatchError::permanent(format!(
+                        "source '{target_id}' not found or has no pinned SHA-256"
+                    ))
+                })
+        })?,
+    };
+    Ok((target_id, sha256))
+}
+
+async fn dispatch_biprojected_abliterate(
+    app: &Arc<App>,
+    flow: &Flow,
+    step: &FlowStep,
+) -> Result<DispatchOutcome, DispatchError> {
+    let cfg = parse_biprojected_abliterate_config(&step.step_id, &step.config)
+        .map_err(DispatchError::permanent)?;
+    let (target_id, sha256) = resolve_abliteration_source(app, flow, step, cfg.sha256.clone())?;
+    if let Some(dir) = &cfg.direction {
+        return dispatch_ablate_direction(
+            app,
+            flow,
+            step,
+            &cfg,
+            target_id,
+            sha256,
+            dir.id.clone(),
+            dir.version,
+            dir.layer,
+        )
+        .await;
+    }
+    let eval_set = cfg.evaluation_set.clone().ok_or_else(|| {
+        DispatchError::permanent(format!(
+            "step '{}': missing direction or evaluation_set",
+            step.step_id
+        ))
+    })?;
+    let layers = cfg.layers.clone().unwrap_or_else(|| (0..40).collect());
+    let mut options = Map::new();
+    options.insert("model_sha256".into(), Value::String(sha256));
+    options.insert("layers".into(), json!(layers));
+    options.insert("role".into(), Value::String("l_out".into()));
+    options.insert("registered".into(), json!({ "name": eval_set }));
+    let req = crate::domain::NewJob {
+        kind: brewery_worker::behavior_direction::JOB.into(),
+        host: None,
+        input_ids: vec![target_id],
+        options,
+        prompt_id: None,
+        prompt: None,
+    };
+    let headers = step_headers_with_key(step_sub_idempotency_key(&flow.id, &step.step_id, "dir"));
+    let reply =
+        read_json_response(crate::web::add_job(State(app.clone()), headers, Ok(Json(req))).await)
+            .await?;
+    let dir_job_id = reply["id"]
+        .as_str()
+        .ok_or_else(|| DispatchError::permanent("behavior_direction reply missing id"))?
+        .to_owned();
+    Ok(DispatchOutcome::Started {
+        child_ref: ChildRef::DirectionJob(dir_job_id),
+        outputs: BTreeMap::new(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_ablate_direction(
+    app: &Arc<App>,
+    flow: &Flow,
+    step: &FlowStep,
+    cfg: &BiprojectedAbliterateConfig,
+    target_id: String,
+    sha256: String,
+    direction_id: String,
+    direction_version: u32,
+    selected_layer: usize,
+) -> Result<DispatchOutcome, DispatchError> {
+    let req = scratch::ablation::Request {
+        sha256,
+        direction: scratch::ablation::Source {
+            id: direction_id.clone(),
+            version: direction_version,
+            layer: selected_layer,
+        },
+        first_layer: cfg.first_layer,
+        last_layer: cfg.last_layer,
+        kernel: brewery_worker::weight_source::scratch::ablation::Kernel {
+            shape: cfg.kernel.shape,
+            peak: cfg.kernel.peak.unwrap_or(selected_layer),
+            width: cfg.kernel.width,
+            min_weight: cfg.kernel.min_weight,
+        },
+        variant: cfg.variant,
+        alpha: cfg.alpha,
+        include_embeddings: cfg.include_embeddings,
+    };
+    let headers = step_headers(&flow.id, &step.step_id);
+    let reply = read_json_response(
+        scratch::ablation::model(State(app.clone()), Path(target_id), headers, Ok(Json(req))).await,
+    )
+    .await?;
+    let resource_id = reply["id"]
+        .as_str()
+        .ok_or_else(|| DispatchError::permanent("ablate_direction reply missing id"))?
+        .to_owned();
+    let variant_name = ablation_variant_name(cfg.variant).to_owned();
+    let scratch_row = app
+        .read_store(|store| store.scratch(&resource_id))
+        .map_err(DispatchError::transient)?;
+    if let Some(rev) = scratch_row {
+        let sha256 = reply["sha256"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or(rev.sha256);
+        Ok(DispatchOutcome::Succeeded {
+            child_ref: Some(ChildRef::Scratch(resource_id.clone())),
+            outputs: BTreeMap::from([
+                ("scratch_id".into(), Value::String(resource_id)),
+                ("sha256".into(), Value::String(sha256)),
+                ("direction_id".into(), Value::String(direction_id)),
+                ("selected_layer".into(), json!(selected_layer)),
+                ("variant".into(), Value::String(variant_name)),
+            ]),
+            approved_by: None,
+            approved_at_ms: None,
+        })
+    } else {
+        Ok(DispatchOutcome::Started {
+            child_ref: ChildRef::Job(resource_id),
+            outputs: BTreeMap::from([
+                ("direction_id".into(), Value::String(direction_id)),
+                ("selected_layer".into(), json!(selected_layer)),
+                ("variant".into(), Value::String(variant_name)),
+            ]),
+        })
+    }
+}
+
+async fn dispatch_heretic(
+    app: &Arc<App>,
+    flow: &Flow,
+    step: &FlowStep,
+) -> Result<DispatchOutcome, DispatchError> {
+    let cfg =
+        parse_heretic_config(&step.step_id, &step.config).map_err(DispatchError::permanent)?;
+    let explicit_sha = cfg.base_sha256.clone().or(cfg.sha256.clone());
+    let (parent_id, base_sha256) = resolve_abliteration_source(app, flow, step, explicit_sha)?;
+    let req = scratch::heretic::Run {
+        parent_id,
+        base_sha256,
+        profile: cfg.profile,
+        trials: cfg.trials,
+        trial_index: cfg.trial_index,
+        seed: cfg.seed,
+        assets_id: cfg.assets_id,
+    };
+    let headers = step_headers(&flow.id, &step.step_id);
+    let reply =
+        read_json_response(scratch::heretic::run(State(app.clone()), headers, Ok(Json(req))).await)
+            .await?;
+    let job_id = reply["id"]
+        .as_str()
+        .ok_or_else(|| DispatchError::permanent("heretic reply missing id"))?
+        .to_owned();
+    Ok(DispatchOutcome::Started {
+        child_ref: ChildRef::Job(job_id),
+        outputs: BTreeMap::new(),
+    })
 }
 
 fn dispatch_approval_gate(
@@ -2728,7 +3538,10 @@ async fn dispatch_publish_hf(
         .as_str()
         .ok_or_else(|| DispatchError::permanent("publish_hf enqueue reply missing id"))?
         .to_owned();
-    Ok(DispatchOutcome::Started(ChildRef::Job(job_id)))
+    Ok(DispatchOutcome::Started {
+        child_ref: ChildRef::Job(job_id),
+        outputs: BTreeMap::new(),
+    })
 }
 
 #[cfg(test)]
@@ -3413,6 +4226,291 @@ mod tests {
             Ok(()) => panic!("expected preauth_gate_check to reject 0 accepted rounds"),
         };
         assert!(err.contains("0 rounds"), "{err}");
+    }
+
+    #[test]
+    fn accepts_biprojected_abliterate_and_heretic_dags_and_preauth_check() {
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let store = Store::open(dir.path()).unwrap();
+
+        let biproj_dir_req = NewFlow {
+            name: Some("biproj-dir".into()),
+            preauthorize_publish: true,
+            fail_fast: true,
+            steps: vec![
+                step(
+                    "scratch",
+                    FlowStepKind::CreateScratch,
+                    &[],
+                    json!({ "source": { "model_id": "lib-1" } }),
+                ),
+                step(
+                    "ablit",
+                    FlowStepKind::BiprojectedAbliterate,
+                    &["scratch"],
+                    json!({
+                        "source": { "from_step": "scratch", "output": "scratch_id" },
+                        "direction": { "id": "dir-1", "version": 2, "layer": 12 },
+                        "variant": "norm_preserving",
+                        "first_layer": 8,
+                        "last_layer": 24,
+                        "kernel": { "shape": "gaussian", "width": 4.0, "min_weight": 0.1 },
+                        "alpha": 1.0
+                    }),
+                ),
+                step(
+                    "conv",
+                    FlowStepKind::Convert,
+                    &["ablit"],
+                    json!({
+                        "source": { "from_step": "ablit", "output": "scratch_id" },
+                        "format": "gguf"
+                    }),
+                ),
+                step(
+                    "gate",
+                    FlowStepKind::ApprovalGate,
+                    &["conv"],
+                    json!({ "skippable_when_preauthorized": true }),
+                ),
+                step(
+                    "pub",
+                    FlowStepKind::PublishHf,
+                    &["gate"],
+                    json!({
+                        "source": { "from_step": "conv", "output": "private_gguf" },
+                        "repo_id": "example-org/biproj-q8"
+                    }),
+                ),
+            ],
+        };
+        assert_eq!(validate_flow_dag(&biproj_dir_req), Ok(()));
+
+        // evaluation_set mode with default variant and custom layers
+        let biproj_eval_req = NewFlow {
+            name: Some("biproj-eval".into()),
+            preauthorize_publish: false,
+            fail_fast: true,
+            steps: vec![
+                step(
+                    "scratch",
+                    FlowStepKind::CreateScratch,
+                    &[],
+                    json!({ "source": { "model_id": "lib-1" } }),
+                ),
+                step(
+                    "ablit",
+                    FlowStepKind::BiprojectedAbliterate,
+                    &["scratch"],
+                    json!({
+                        "source": { "from_step": "scratch", "output": "scratch_id" },
+                        "evaluation_set": "refusal-screen",
+                        "layers": [8, 12, 16, 20],
+                        "first_layer": 8,
+                        "last_layer": 20,
+                        "kernel": { "shape": "triangle", "peak": 12, "width": 6.0, "min_weight": 0.0 },
+                        "alpha": 1.25,
+                        "include_embeddings": false
+                    }),
+                ),
+                step(
+                    "conv",
+                    FlowStepKind::Convert,
+                    &["ablit"],
+                    json!({
+                        "source": { "from_step": "ablit", "output": "scratch_id" },
+                        "format": "gguf"
+                    }),
+                ),
+            ],
+        };
+        assert_eq!(validate_flow_dag(&biproj_eval_req), Ok(()));
+
+        // Heretic DAG
+        let heretic_req = NewFlow {
+            name: Some("heretic-release".into()),
+            preauthorize_publish: true,
+            fail_fast: true,
+            steps: vec![
+                step(
+                    "scratch",
+                    FlowStepKind::CreateScratch,
+                    &[],
+                    json!({ "source": { "model_id": "lib-1" } }),
+                ),
+                step(
+                    "heretic_step",
+                    FlowStepKind::Heretic,
+                    &["scratch"],
+                    json!({
+                        "source": { "from_step": "scratch", "output": "scratch_id" },
+                        "profile": "default-profile",
+                        "trials": 4,
+                        "trial_index": 0,
+                        "seed": 42
+                    }),
+                ),
+                step(
+                    "conv",
+                    FlowStepKind::Convert,
+                    &["heretic_step"],
+                    json!({
+                        "source": { "from_step": "heretic_step", "output": "scratch_id" },
+                        "format": "gguf"
+                    }),
+                ),
+                step(
+                    "gate",
+                    FlowStepKind::ApprovalGate,
+                    &["conv"],
+                    json!({ "skippable_when_preauthorized": true }),
+                ),
+            ],
+        };
+        assert_eq!(validate_flow_dag(&heretic_req), Ok(()));
+
+        // Pre-auth gate check passes for both biprojected_abliterate and heretic when
+        // upstream steps succeeded and convert quality_status == "passed" (no accepted_rounds required).
+        let mut h_flow = Flow::from_new(&heretic_req, Some("vault-operator".into())).unwrap();
+        let h_anc = ancestor_masks(&h_flow.steps);
+        h_flow.steps[0].status = StepStatus::Succeeded;
+        h_flow.steps[1].status = StepStatus::Succeeded;
+        h_flow.steps[2].status = StepStatus::Succeeded;
+        h_flow.steps[2]
+            .outputs
+            .insert("quality_status".into(), json!("passed"));
+        assert!(preauth_gate_check(&store, &h_flow, 3, &h_anc).is_ok());
+
+        let mut b_req = biproj_dir_req.clone();
+        b_req.steps.pop(); // drop publish_hf so preauth checks gate ancestors directly
+        let mut b_flow = Flow::from_new(&b_req, Some("vault-operator".into())).unwrap();
+        let b_anc = ancestor_masks(&b_flow.steps);
+        b_flow.steps[0].status = StepStatus::Succeeded;
+        b_flow.steps[1].status = StepStatus::Succeeded;
+        b_flow.steps[2].status = StepStatus::Succeeded;
+        b_flow.steps[2]
+            .outputs
+            .insert("quality_status".into(), json!("passed"));
+        assert!(preauth_gate_check(&store, &b_flow, 3, &b_anc).is_ok());
+
+        // Serde names check for new step kinds and ChildRef::DirectionJob
+        assert_eq!(
+            serde_json::to_value(FlowStepKind::BiprojectedAbliterate).unwrap(),
+            json!("biprojected_abliterate")
+        );
+        assert_eq!(
+            serde_json::to_value(FlowStepKind::Heretic).unwrap(),
+            json!("heretic")
+        );
+        assert_eq!(
+            serde_json::to_value(ChildRef::DirectionJob("dir-job-1".into())).unwrap(),
+            json!({ "direction_job_id": "dir-job-1" })
+        );
+        let scratch_binding: ArtifactBinding =
+            serde_json::from_value(json!({ "scratch_id": "scr-1" })).unwrap();
+        assert_eq!(
+            scratch_binding,
+            ArtifactBinding::Scratch {
+                scratch_id: "scr-1".into()
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_biprojected_abliterate_and_heretic_configs() {
+        let wrap = |kind: FlowStepKind, config: Value| NewFlow {
+            name: None,
+            preauthorize_publish: false,
+            fail_fast: true,
+            steps: vec![step("s1", kind, &[], config)],
+        };
+
+        let base_biproj = || {
+            json!({
+                "source": { "scratch_id": "scr-1" },
+                "direction": { "id": "dir-1", "version": 2, "layer": 12 },
+                "variant": "norm_preserving",
+                "first_layer": 8,
+                "last_layer": 24,
+                "kernel": { "shape": "flat", "width": 4.0, "min_weight": 0.0 },
+                "alpha": 1.0
+            })
+        };
+
+        // Missing both direction and evaluation_set
+        let mut cfg = base_biproj();
+        cfg.as_object_mut().unwrap().remove("direction");
+        assert!(validate_flow_dag(&wrap(FlowStepKind::BiprojectedAbliterate, cfg)).is_err());
+
+        // Both direction and evaluation_set
+        let mut cfg = base_biproj();
+        cfg["evaluation_set"] = json!("refusal-screen");
+        assert!(validate_flow_dag(&wrap(FlowStepKind::BiprojectedAbliterate, cfg)).is_err());
+
+        // Wrong direction version
+        let mut cfg = base_biproj();
+        cfg["direction"]["version"] = json!(1);
+        assert!(validate_flow_dag(&wrap(FlowStepKind::BiprojectedAbliterate, cfg)).is_err());
+
+        // Invalid layer bounds: first > last, last >= 4096, span >= 64
+        for (first, last) in [(20, 10), (4095, 4096), (0, 64)] {
+            let mut cfg = base_biproj();
+            cfg["first_layer"] = json!(first);
+            cfg["last_layer"] = json!(last);
+            assert!(
+                validate_flow_dag(&wrap(FlowStepKind::BiprojectedAbliterate, cfg)).is_err(),
+                "expected ({first}, {last}) to fail"
+            );
+        }
+
+        // Invalid variant
+        let mut cfg = base_biproj();
+        cfg["variant"] = json!("bogus");
+        assert!(validate_flow_dag(&wrap(FlowStepKind::BiprojectedAbliterate, cfg)).is_err());
+
+        // Invalid kernel width and min_weight
+        for (width, min_w) in [
+            (0.0, 0.0),
+            (-1.0, 0.0),
+            (5000.0, 0.0),
+            (2.0, -0.1),
+            (2.0, 1.5),
+        ] {
+            let mut cfg = base_biproj();
+            cfg["kernel"]["width"] = json!(width);
+            cfg["kernel"]["min_weight"] = json!(min_w);
+            assert!(
+                validate_flow_dag(&wrap(FlowStepKind::BiprojectedAbliterate, cfg)).is_err(),
+                "expected kernel ({width}, {min_w}) to fail"
+            );
+        }
+
+        // Invalid alpha
+        for alpha in [0.0, -0.5, 4.1] {
+            let mut cfg = base_biproj();
+            cfg["alpha"] = json!(alpha);
+            assert!(
+                validate_flow_dag(&wrap(FlowStepKind::BiprojectedAbliterate, cfg)).is_err(),
+                "expected alpha {alpha} to fail"
+            );
+        }
+
+        // Heretic: empty profile, invalid profile, bad trials/trial_index
+        for bad_cfg in [
+            json!({ "source": { "model_id": "m-1" }, "profile": "" }),
+            json!({ "source": { "model_id": "m-1" }, "profile": "UPPERCASE" }),
+            json!({ "source": { "model_id": "m-1" }, "profile": "good-prof", "trials": 0 }),
+            json!({ "source": { "model_id": "m-1" }, "profile": "good-prof", "trials": 2, "trial_index": 2 }),
+            json!({ "source": { "model_id": "m-1" }, "profile": "good-prof", "host": "" }),
+        ] {
+            assert!(
+                validate_flow_dag(&wrap(FlowStepKind::Heretic, bad_cfg.clone())).is_err(),
+                "expected heretic config {bad_cfg} to fail"
+            );
+        }
     }
 
     #[test]

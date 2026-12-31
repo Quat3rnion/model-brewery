@@ -815,3 +815,310 @@ fn flow_publish_hf_provisions_local_worker_token_file_from_encrypted_vault() {
         }
     }
 }
+
+#[test]
+fn flow_rejects_invalid_biprojected_abliterate_and_heretic_configs_with_400() {
+    let mut app = Fixture::new();
+    fs::write(
+        app.path("dispatch.json"),
+        json!({"hosts":{
+            "alpha":{"local":true,"capabilities":{"gguf_output":true,"gguf_quality":true,"publish_hf":true,"heretic":true}},
+            "beta":{"local":true,"capabilities":{"gguf_output":true,"publish_hf":true}}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    app.launch();
+    let source = app.register("alpha", "gguf", "/models/source.gguf");
+
+    // 1. biprojected_abliterate: missing both direction and evaluation_set
+    raw_json(
+        &app,
+        "POST",
+        "/api/flows",
+        Some(json!({
+            "steps": [{
+                "step_id": "ablit",
+                "kind": "biprojected_abliterate",
+                "config": {
+                    "source": { "scratch_id": "scr-1" },
+                    "first_layer": 4,
+                    "last_layer": 12,
+                    "kernel": { "shape": "flat", "width": 2.0, "min_weight": 0.0 },
+                    "alpha": 1.0
+                }
+            }]
+        })),
+        "Idempotency-Key: biproj-missing-dir\r\n",
+        400,
+    );
+
+    // 2. biprojected_abliterate: both direction and evaluation_set
+    raw_json(
+        &app,
+        "POST",
+        "/api/flows",
+        Some(json!({
+            "steps": [{
+                "step_id": "ablit",
+                "kind": "biprojected_abliterate",
+                "config": {
+                    "source": { "scratch_id": "scr-1" },
+                    "direction": { "id": "dir-1", "version": 2, "layer": 8 },
+                    "evaluation_set": "refusal-screen",
+                    "first_layer": 4,
+                    "last_layer": 12,
+                    "kernel": { "shape": "gaussian", "width": 2.0, "min_weight": 0.0 },
+                    "alpha": 1.0
+                }
+            }]
+        })),
+        "Idempotency-Key: biproj-both-dir\r\n",
+        400,
+    );
+
+    // 3. biprojected_abliterate: invalid layer bounds and alpha
+    raw_json(
+        &app,
+        "POST",
+        "/api/flows",
+        Some(json!({
+            "steps": [{
+                "step_id": "ablit",
+                "kind": "biprojected_abliterate",
+                "config": {
+                    "source": { "scratch_id": "scr-1" },
+                    "direction": { "id": "dir-1", "version": 2, "layer": 8 },
+                    "first_layer": 20,
+                    "last_layer": 10,
+                    "kernel": { "shape": "flat", "width": 2.0, "min_weight": 0.0 },
+                    "alpha": 1.0
+                }
+            }]
+        })),
+        "Idempotency-Key: biproj-bad-layers\r\n",
+        400,
+    );
+
+    raw_json(
+        &app,
+        "POST",
+        "/api/flows",
+        Some(json!({
+            "steps": [{
+                "step_id": "ablit",
+                "kind": "biprojected_abliterate",
+                "config": {
+                    "source": { "scratch_id": "scr-1" },
+                    "direction": { "id": "dir-1", "version": 2, "layer": 8 },
+                    "first_layer": 4,
+                    "last_layer": 12,
+                    "kernel": { "shape": "flat", "width": 2.0, "min_weight": 0.0 },
+                    "alpha": 5.0
+                }
+            }]
+        })),
+        "Idempotency-Key: biproj-bad-alpha\r\n",
+        400,
+    );
+
+    // 4. heretic: empty profile
+    raw_json(
+        &app,
+        "POST",
+        "/api/flows",
+        Some(json!({
+            "steps": [{
+                "step_id": "h1",
+                "kind": "heretic",
+                "config": {
+                    "source": { "model_id": source },
+                    "profile": ""
+                }
+            }]
+        })),
+        "Idempotency-Key: heretic-empty-profile\r\n",
+        400,
+    );
+
+    // 5. heretic: unknown explicit host
+    raw_json(
+        &app,
+        "POST",
+        "/api/flows",
+        Some(json!({
+            "steps": [{
+                "step_id": "h1",
+                "kind": "heretic",
+                "config": {
+                    "source": { "model_id": source },
+                    "profile": "default-profile",
+                    "host_id": "nonexistent-host"
+                }
+            }]
+        })),
+        "Idempotency-Key: heretic-unknown-host\r\n",
+        400,
+    );
+
+    // 6. heretic: explicit host lacking heretic / exl3_gpu_queue capability
+    let rejected = raw_json(
+        &app,
+        "POST",
+        "/api/flows",
+        Some(json!({
+            "steps": [{
+                "step_id": "h1",
+                "kind": "heretic",
+                "config": {
+                    "source": { "model_id": source },
+                    "profile": "default-profile",
+                    "host_id": "beta"
+                }
+            }]
+        })),
+        "Idempotency-Key: heretic-incapable-host\r\n",
+        400,
+    );
+    assert!(
+        rejected["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("does not support heretic"),
+        "{rejected}"
+    );
+}
+
+#[test]
+fn flow_accepts_biprojected_abliterate_and_heretic_end_to_end_dags() {
+    let mut app = Fixture::new();
+    fs::write(
+        app.path("dispatch.json"),
+        json!({"hosts":{
+            "alpha":{"local":true,"capabilities":{"gguf_output":true,"gguf_quality":true,"publish_hf":true,"heretic":true}},
+            "beta":{"local":true,"capabilities":{"gguf_output":true,"publish_hf":true,"exl3_gpu_queue":true}}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    app.launch();
+    let source = app.register("alpha", "safetensors", "/models/base.safetensors");
+
+    // 1. create_scratch -> biprojected_abliterate -> convert -> approval_gate -> publish_hf
+    let biproj = raw_json(
+        &app,
+        "POST",
+        "/api/flows",
+        Some(json!({
+            "name": "biproj-dag",
+            "preauthorize_publish": false,
+            "steps": [
+                {
+                    "step_id": "scratch",
+                    "kind": "create_scratch",
+                    "config": { "source": { "model_id": source } }
+                },
+                {
+                    "step_id": "ablit",
+                    "kind": "biprojected_abliterate",
+                    "depends_on": ["scratch"],
+                    "config": {
+                        "source": { "from_step": "scratch", "output": "scratch_id" },
+                        "evaluation_set": "refusal-screen",
+                        "variant": "norm_preserving",
+                        "first_layer": 8,
+                        "last_layer": 24,
+                        "kernel": { "shape": "gaussian", "width": 4.0, "min_weight": 0.1 },
+                        "alpha": 1.0
+                    }
+                },
+                {
+                    "step_id": "conv",
+                    "kind": "convert",
+                    "depends_on": ["ablit"],
+                    "config": {
+                        "source": { "from_step": "ablit", "output": "scratch_id" },
+                        "format": "gguf"
+                    }
+                },
+                {
+                    "step_id": "gate",
+                    "kind": "approval_gate",
+                    "depends_on": ["conv"]
+                },
+                {
+                    "step_id": "pub",
+                    "kind": "publish_hf",
+                    "depends_on": ["gate"],
+                    "config": {
+                        "source": { "from_step": "conv", "output": "private_gguf" },
+                        "repo_id": "org/biproj-q8"
+                    }
+                }
+            ]
+        })),
+        "Idempotency-Key: valid-biproj-dag-1\r\n",
+        201,
+    );
+    assert_eq!(
+        flow_step(&biproj, "ablit")["kind"],
+        "biprojected_abliterate"
+    );
+
+    // 2. create_scratch -> heretic (on host with exl3_gpu_queue) -> convert -> approval_gate -> publish_hf
+    let heretic = raw_json(
+        &app,
+        "POST",
+        "/api/flows",
+        Some(json!({
+            "name": "heretic-dag",
+            "preauthorize_publish": false,
+            "steps": [
+                {
+                    "step_id": "scratch",
+                    "kind": "create_scratch",
+                    "config": { "source": { "model_id": source } }
+                },
+                {
+                    "step_id": "heretic_step",
+                    "kind": "heretic",
+                    "depends_on": ["scratch"],
+                    "config": {
+                        "source": { "from_step": "scratch", "output": "scratch_id" },
+                        "profile": "default-profile",
+                        "trials": 4,
+                        "trial_index": 0,
+                        "seed": 7,
+                        "host_id": "beta"
+                    }
+                },
+                {
+                    "step_id": "conv",
+                    "kind": "convert",
+                    "depends_on": ["heretic_step"],
+                    "config": {
+                        "source": { "from_step": "heretic_step", "output": "scratch_id" },
+                        "format": "gguf"
+                    }
+                },
+                {
+                    "step_id": "gate",
+                    "kind": "approval_gate",
+                    "depends_on": ["conv"]
+                },
+                {
+                    "step_id": "pub",
+                    "kind": "publish_hf",
+                    "depends_on": ["gate"],
+                    "config": {
+                        "source": { "from_step": "conv", "output": "private_gguf" },
+                        "repo_id": "org/heretic-q8"
+                    }
+                }
+            ]
+        })),
+        "Idempotency-Key: valid-heretic-dag-1\r\n",
+        201,
+    );
+    assert_eq!(flow_step(&heretic, "heretic_step")["kind"], "heretic");
+}

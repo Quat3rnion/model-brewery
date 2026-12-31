@@ -4,10 +4,10 @@ use brewery_worker::{behavior_direction, weight_source::scratch::ablation};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Source {
-    pub(super) id: String,
-    pub(super) version: u32,
-    pub(super) layer: usize,
+pub(crate) struct Source {
+    pub(crate) id: String,
+    pub(crate) version: u32,
+    pub(crate) layer: usize,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -27,23 +27,23 @@ pub(super) struct Evidence {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Request {
-    pub(super) sha256: String,
-    pub(super) direction: Source,
-    pub(super) first_layer: usize,
-    pub(super) last_layer: usize,
-    pub(super) kernel: ablation::Kernel,
-    pub(super) variant: ablation::Variant,
+pub(crate) struct Request {
+    pub(crate) sha256: String,
+    pub(crate) direction: Source,
+    pub(crate) first_layer: usize,
+    pub(crate) last_layer: usize,
+    pub(crate) kernel: ablation::Kernel,
+    pub(crate) variant: ablation::Variant,
     #[serde(
         default = "ablation::unit_scale",
         skip_serializing_if = "ablation::is_unit_scale"
     )]
-    pub(super) alpha: f64,
+    pub(crate) alpha: f64,
     #[serde(default)]
-    pub(super) include_embeddings: bool,
+    pub(crate) include_embeddings: bool,
 }
 
-pub(super) async fn model(
+pub(crate) async fn model(
     State(app): State<Arc<App>>,
     Path(id): Path<String>,
     headers: HeaderMap,

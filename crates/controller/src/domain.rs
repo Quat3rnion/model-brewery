@@ -981,6 +981,11 @@ impl Host {
                     "Hy4 metadata-only planning is not configured on this worker".into()
                 });
         }
+        for capability in [brewery_worker::heretic::RUN, "exl3_gpu_queue"] {
+            if let Some(enabled) = options.remove(capability) {
+                capabilities.insert(capability.into(), enabled);
+            }
+        }
         let name = config
             .get("name")
             .and_then(Value::as_str)

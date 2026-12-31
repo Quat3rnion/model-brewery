@@ -33,7 +33,7 @@ type Mutation = Result<(StatusCode, Json<Revision>)>;
 const LIMIT: u32 = 64;
 const PROVENANCE: &str = "provenance.json";
 #[path = "scratch_ablation.rs"]
-mod ablation;
+pub(crate) mod ablation;
 #[path = "scratch_ablation_search.rs"]
 pub(crate) mod ablation_search;
 #[path = "scratch_answers.rs"]

@@ -6454,13 +6454,14 @@
       "WeightPrepareResult": {"type": "object", "additionalProperties": false, "description": "The bytes that this worker read at that time. It does not claim Hub origin or release qualification.", "required": ["kind", "basis", "bundle_sha256", "index_sha256", "index_bytes", "bytes", "members", "completed_at_ms"], "properties": {"kind": {"const": "weight_prepare"}, "basis": {"const": "operator_local"}, "bundle_sha256": {"$ref": "#/components/schemas/Sha256"}, "index_sha256": {"$ref": "#/components/schemas/Sha256"}, "index_bytes": {"type": "integer", "minimum": 0}, "bytes": {"type": "integer", "minimum": 0}, "members": {"type": "integer", "minimum": 0}, "completed_at_ms": {"$ref": "#/components/schemas/UnixMillis"}}},
       "JobErrorCode": {"type": "string", "enum": ["weight_prepare_required", "weight_source_changed", "weight_proof_invalid", "setting_unavailable"]},
       "FlowStatus": {"type": "string", "enum": ["running", "awaiting_approval", "succeeded", "failed", "cancelled"]},
-      "FlowStepKind": {"type": "string", "enum": ["convert", "create_scratch", "rotation_search", "approval_gate", "publish_hf"]},
+      "FlowStepKind": {"type": "string", "enum": ["convert", "create_scratch", "rotation_search", "biprojected_abliterate", "heretic", "approval_gate", "publish_hf"]},
       "FlowStepStatus": {"type": "string", "enum": ["pending", "waiting_approval", "running", "succeeded", "failed", "cancelled", "skipped"]},
       "FlowStepOutputKind": {"type": "string", "enum": ["artifact_model_id", "scratch_id", "final_revision_id", "private_gguf"]},
       "FlowStepId": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_-]{1,64}$"},
       "FlowArtifactBinding": {
         "oneOf": [
           {"type": "object", "additionalProperties": false, "required": ["model_id"], "properties": {"model_id": {"$ref": "#/components/schemas/Id"}}},
+          {"type": "object", "additionalProperties": false, "required": ["scratch_id"], "properties": {"scratch_id": {"$ref": "#/components/schemas/Id"}}},
           {"type": "object", "additionalProperties": false, "required": ["from_step", "output"], "properties": {"from_step": {"$ref": "#/components/schemas/FlowStepId"}, "output": {"$ref": "#/components/schemas/FlowStepOutputKind"}}}
         ]
       },
@@ -6469,7 +6470,8 @@
           {"type": "object", "additionalProperties": false, "required": ["conversion_id"], "properties": {"conversion_id": {"$ref": "#/components/schemas/Id"}}},
           {"type": "object", "additionalProperties": false, "required": ["rotation_search_id"], "properties": {"rotation_search_id": {"$ref": "#/components/schemas/Id"}}},
           {"type": "object", "additionalProperties": false, "required": ["scratch_id"], "properties": {"scratch_id": {"$ref": "#/components/schemas/Id"}}},
-          {"type": "object", "additionalProperties": false, "required": ["job_id"], "properties": {"job_id": {"$ref": "#/components/schemas/Id"}}}
+          {"type": "object", "additionalProperties": false, "required": ["job_id"], "properties": {"job_id": {"$ref": "#/components/schemas/Id"}}},
+          {"type": "object", "additionalProperties": false, "required": ["direction_job_id"], "properties": {"direction_job_id": {"$ref": "#/components/schemas/Id"}}}
         ]
       },
       "NewFlowStep": {
