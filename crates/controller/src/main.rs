@@ -99,6 +99,8 @@ struct App {
     activation: release_activation::Activation,
     /// One rotation search changes at a time.
     campaigns: tokio::sync::Mutex<()>,
+    /// One automation flow transition runs at a time (acquire before `campaigns`).
+    flows: tokio::sync::Mutex<()>,
 }
 
 /// Run blocking store or file work without holding up the async worker: Tokio
@@ -334,6 +336,7 @@ async fn main() -> Result<(), Error> {
         diffs: diff::Service::default(),
         activation,
         campaigns: Default::default(),
+        flows: Default::default(),
     });
     // Report unusable saved policies now. They exclude a worker and do not stop startup.
     for host in app.effective_hosts()? {
@@ -367,6 +370,7 @@ async fn main() -> Result<(), Error> {
             app.clone(),
             dispatcher.poll,
         ));
+        tokio::spawn(flow::drive(app.clone(), dispatcher.poll));
         dispatch::run(app, dispatcher).await
     });
     // A persistence/queue failure must be visible, not an HTTP server that silently stops dispatching.

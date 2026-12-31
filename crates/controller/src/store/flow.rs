@@ -89,7 +89,6 @@ impl FlowHeader {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl Store {
     pub fn create_flow(&mut self, flow: &Flow, submission: Option<&Submission<'_>>) -> Result<()> {
         let header = FlowHeader::from_flow(flow);
@@ -152,6 +151,22 @@ impl Store {
              ORDER BY rowid DESC LIMIT ?2",
             params![cursor, i64::try_from(limit)?],
         )?;
+        self.load_steps_for_headers(headers)
+    }
+
+    /// Non-terminal flows in creation order for background reconciliation.
+    pub fn active_flows(&self) -> Result<Vec<Flow>> {
+        let headers: Vec<FlowHeader> = read_list(
+            &self.conn,
+            "SELECT body FROM flows
+             WHERE status IN ('running', 'awaiting_approval')
+             ORDER BY rowid ASC",
+            [],
+        )?;
+        self.load_steps_for_headers(headers)
+    }
+
+    fn load_steps_for_headers(&self, headers: Vec<FlowHeader>) -> Result<Vec<Flow>> {
         if headers.is_empty() {
             return Ok(Vec::new());
         }

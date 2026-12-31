@@ -38,6 +38,8 @@ mod circuit;
 
 #[path = "support/findings.rs"]
 mod findings;
+#[path = "support/flows.rs"]
+mod flows;
 
 #[path = "support/damage.rs"]
 mod damage;

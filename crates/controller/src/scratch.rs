@@ -324,9 +324,9 @@ impl Provenance {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Create {
-    parent_id: String,
-    parent_sha256: String,
+pub(crate) struct Create {
+    pub(crate) parent_id: String,
+    pub(crate) parent_sha256: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -420,7 +420,7 @@ async fn delta(State(app): State<Arc<App>>, Path(id): Path<String>) -> Result<Js
     Ok(Json(record(&store, &id)?.delta))
 }
 
-async fn create(
+pub(crate) async fn create(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
     payload: Payload<Create>,

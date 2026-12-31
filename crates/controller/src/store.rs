@@ -666,6 +666,7 @@ impl Store {
         self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM jobs WHERE state IN ('queued','running'))
                  OR EXISTS(SELECT 1 FROM conversions WHERE state IN ('queued','running'))
+                 OR EXISTS(SELECT 1 FROM flows WHERE status = 'running')
                  OR EXISTS(SELECT 1 FROM agent_sessions WHERE json_extract(body,'$.status')='running')
                  OR EXISTS(SELECT 1 FROM findings WHERE json_extract(body,'$.state')='running')",
             [],
