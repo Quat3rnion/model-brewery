@@ -1051,6 +1051,51 @@ class TestLiveProbe(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_hgn_ht4_0x1308_and_proc_scan_read(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hgn_path = root / "ht4_1308.hgn"
+            ht4_raw = bytes(((i * 11 + 3) & 0xFF) for i in range(128 * 128 // 2))
+            suh_raw = bytes(((i * 7 + 1) & 0xFF) for i in range(128 * 2))
+            svh_raw = bytes(((i * 5 + 1) & 0xFF) for i in range(128 * 2))
+            _build_hgn_v2(
+                hgn_path,
+                [
+                    ("layers.0.proj.weight", (128, 128), 16, 0x1308, ht4_raw),
+                    ("layers.0.proj.suh", (128,), 2, 0, suh_raw),
+                    ("layers.0.proj.svh", (128,), 2, 0, svh_raw),
+                ],
+            )
+            recs = live_probe.parse_hgn_v2(hgn_path)
+            by_name = {r.name: r for r in recs}
+            self.assertEqual(by_name["layers.0.proj.weight"].dtype, "HT4")
+            self.assertFalse(by_name["layers.0.proj.weight"].editable)
+
+            # ProcMemBackend.writable_ranges skips .so data segments and scan_read reads cleanly.
+            proc = root / "proc"
+            pid_dir = proc / "4322"
+            pid_dir.mkdir(parents=True)
+            stat_fields = ["S"] + ["0"] * 18 + ["88888"] + ["0"] * 10
+            (pid_dir / "stat").write_text(
+                f"4322 (flash_serve) {' '.join(stat_fields)}\n", encoding="ascii"
+            )
+            (pid_dir / "maps").write_text(
+                "\n".join(
+                    [
+                        "00001000-00003000 rw-s 00000000 00:00 0 /dev/dri/renderD128",
+                        "00004000-00006000 rw-p 00000000 00:00 0 /usr/lib/librocroller.so.1",
+                    ]
+                )
+                + "\n",
+                encoding="ascii",
+            )
+            mem_data = bytes((i & 0xFF) for i in range(0x4000))
+            (pid_dir / "mem").write_bytes(mem_data)
+            backend = live_probe.ProcMemBackend(4322, start_ticks=88888, proc_root=proc)
+            self.assertEqual(backend.writable_ranges(), [(0x1000, 0x3000)])
+            self.assertEqual(backend.scan_read(0x1000, 0x1000), mem_data[0x1000:0x2000])
+            self.assertIsNone(backend.scan_read(0x10000, 0x1000))
+
 
 if __name__ == "__main__":
     unittest.main()

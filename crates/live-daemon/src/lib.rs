@@ -75,6 +75,7 @@ struct DaemonInner {
     runtime: Arc<dyn DockerRuntime>,
     registry: Mutex<SessionRegistry>,
     history: Mutex<BTreeMap<String, SessionRecord>>,
+    inflight_isolated: Mutex<Vec<String>>,
     inflight_cleanups: Mutex<usize>,
     cleanups_done: tokio::sync::Notify,
     shutdown_tx: watch::Sender<bool>,
@@ -268,6 +269,7 @@ impl DaemonState {
                     creating: false,
                 }),
                 history: Mutex::new(BTreeMap::new()),
+                inflight_isolated: Mutex::new(Vec::new()),
                 inflight_cleanups: Mutex::new(0),
                 cleanups_done: tokio::sync::Notify::new(),
                 shutdown_tx,
@@ -288,6 +290,13 @@ impl DaemonState {
             .collect();
         for id in ids {
             let _ = self.cleanup_session(&id, SessionState::Closed).await;
+        }
+        let inflight: Vec<String> = {
+            let mut list = self.inner.inflight_isolated.lock().unwrap();
+            std::mem::take(&mut *list)
+        };
+        for cid in inflight {
+            let _ = self.inner.runtime.remove_container(&cid).await;
         }
         loop {
             let notified = self.inner.cleanups_done.notified();
@@ -624,8 +633,50 @@ impl DaemonState {
         probe_approved_roots: Vec<String>,
         checkpoint_format: CheckpointFormat,
         startup_timeout: Duration,
+        wait_ready_port: Option<u16>,
     ) -> Result<(u32, u64, String, usize, usize, usize, usize), AppError> {
         let deadline = tokio::time::Instant::now() + startup_timeout;
+        if let Some(port) = wait_ready_port {
+            loop {
+                match probe
+                    .call(
+                        "http_relay",
+                        json!({
+                            "method": "GET",
+                            "path": "/v1/models",
+                            "headers": {},
+                            "body_b64": "",
+                            "port": port,
+                            "timeout_s": 5.0,
+                        }),
+                    )
+                    .await
+                {
+                    Ok(val) if val.get("status").and_then(Value::as_u64) == Some(200) => break,
+                    Err(err) if err.code == "probe_exited" || err.code == "probe_io" => {
+                        return Err(AppError::from_probe(err));
+                    }
+                    Ok(_) | Err(_) if tokio::time::Instant::now() < deadline => {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                    Ok(val) => {
+                        let status = val.get("status").and_then(Value::as_u64).unwrap_or(0);
+                        return Err(AppError::bad_gateway(
+                            "engine_startup_timeout",
+                            format!(
+                                "isolated Halogen /v1/models returned HTTP {status} before startup timeout"
+                            ),
+                        ));
+                    }
+                    Err(err) => {
+                        return Err(AppError::bad_gateway(
+                            "engine_startup_timeout",
+                            format!("isolated Halogen /v1/models never became ready: {err}"),
+                        ));
+                    }
+                }
+            }
+        }
         let discovered = loop {
             match probe.call("discover", json!({})).await {
                 Ok(val) => break val,
@@ -883,6 +934,7 @@ async fn create_attach_session(
             state.approved_root_strings(&cp_path),
             info.checkpoint_format,
             Duration::from_secs(10),
+            None,
         )
         .await
     {
@@ -1042,6 +1094,12 @@ async fn create_isolated_session(
             ));
         }
     };
+    state
+        .inner
+        .inflight_isolated
+        .lock()
+        .unwrap()
+        .push(info.id.clone());
     let (container_cp, container_roots) = match req.checkpoint_format {
         CheckpointFormat::Hgn => (
             PathBuf::from("/brewery-checkpoint.hgn"),
@@ -1057,11 +1115,26 @@ async fn create_isolated_session(
             container_roots,
             req.checkpoint_format,
             startup_timeout,
+            Some(info.api_port),
         )
         .await
     {
-        Ok(res) => res,
+        Ok(res) => {
+            state
+                .inner
+                .inflight_isolated
+                .lock()
+                .unwrap()
+                .retain(|c| c != &info.id);
+            res
+        }
         Err(err) => {
+            state
+                .inner
+                .inflight_isolated
+                .lock()
+                .unwrap()
+                .retain(|c| c != &info.id);
             let _ = probe.close().await;
             let _ = state.inner.runtime.remove_container(&info.id).await;
             drop(gpu_lock);
@@ -1542,10 +1615,15 @@ fn extract_cache_n(val: &Value) -> Option<u64> {
     val.get("timings")?.get("cache_n")?.as_u64()
 }
 
-fn check_cache_metrics(raw: &Value, require_uncached: bool) -> Result<u64, AppError> {
+fn check_cache_metrics(
+    raw: &Value,
+    require_uncached: bool,
+    allow_missing_cache_n: bool,
+) -> Result<u64, AppError> {
     let cache_n = extract_cache_n(raw);
     if require_uncached {
         match cache_n {
+            None if allow_missing_cache_n => {}
             None => {
                 return Err(AppError::conflict(
                     "missing_cache_metrics",
@@ -1597,7 +1675,9 @@ async fn ask_model(
     drop(_read_guard);
     let raw: Value = serde_json::from_slice(&resp.body)
         .map_err(|e| AppError::bad_gateway("invalid_chat_reply", e.to_string()))?;
-    let cache_n = check_cache_metrics(&raw, req.require_uncached.unwrap_or(true))?;
+    let allow_missing =
+        sess.mode == SessionMode::Isolated && sess.checkpoint_format == CheckpointFormat::Loom;
+    let cache_n = check_cache_metrics(&raw, req.require_uncached.unwrap_or(true), allow_missing)?;
     let choice = raw
         .get("choices")
         .and_then(Value::as_array)
@@ -1651,7 +1731,13 @@ async fn proxy_chat(
     let raw: Value = serde_json::from_slice(&resp.body)
         .map_err(|e| AppError::bad_gateway("invalid_chat_reply", e.to_string()))?;
     let default_uncached = matches!(req.purpose.as_deref(), Some("self_edit" | "validate"));
-    check_cache_metrics(&raw, req.require_uncached.unwrap_or(default_uncached))?;
+    let allow_missing =
+        sess.mode == SessionMode::Isolated && sess.checkpoint_format == CheckpointFormat::Loom;
+    check_cache_metrics(
+        &raw,
+        req.require_uncached.unwrap_or(default_uncached),
+        allow_missing,
+    )?;
     Ok(Json(json!({ "status": resp.status, "body": raw })))
 }
 
@@ -1707,7 +1793,11 @@ async fn registered_eval(
                 resp.status
             );
             let raw: Value = serde_json::from_slice(&resp.body)?;
-            let cache_n = extract_cache_n(&raw);
+            let cache_n = extract_cache_n(&raw).or_else(|| {
+                (sess.mode == SessionMode::Isolated
+                    && sess.checkpoint_format == CheckpointFormat::Loom)
+                    .then_some(0)
+            });
             let text = raw
                 .get("choices")
                 .and_then(Value::as_array)

@@ -38,7 +38,9 @@ HGN_PACKED = {
     (24, 64): "Q6G64",
     (10, 0): "FP8G128",
     (16, 0x1208): "HT4",
+    (16, 0x1308): "HT4",
     (16, 0x1206): "HT3",
+    (16, 0x1306): "HT3",
     (23, 128): "I4R",
 }
 HGN_ROTATED = {"HT4", "HT3", "I4R"}
@@ -104,11 +106,21 @@ def _align(offset: int, alignment: int = 64) -> int:
 
 
 def _xor32_bytes(payload: bytes) -> int:
-    end = len(payload) & ~3
-    val = int.from_bytes(payload[end:], "little")
-    for (word,) in struct.iter_unpack("<I", payload[:end]):
-        val ^= word
-    return val
+    n = len(payload)
+    if n == 0:
+        return 0
+    rem = n & 3
+    if rem:
+        payload = payload + b"\x00" * (4 - rem)
+        n += 4 - rem
+    v = int.from_bytes(payload, "little")
+    bits = n * 8
+    while bits > 32:
+        half_words = ((bits // 32) + 1) // 2
+        shift = half_words * 32
+        v = (v & ((1 << shift) - 1)) ^ (v >> shift)
+        bits = shift
+    return v & 0xFFFFFFFF
 
 
 def _xor32_file(fd: int, offset: int, length: int) -> int:
@@ -135,7 +147,7 @@ def _is_all_zero_file(fd: int, offset: int, length: int) -> bool:
         raw = os.pread(fd, take, offset + pos)
         if len(raw) != take:
             raise ProbeError("invalid_checkpoint", "truncated tensor payload on disk")
-        if any(raw):
+        if raw.strip(b"\x00"):
             return False
         pos += take
     return True
@@ -270,6 +282,11 @@ class ProcMemBackend:
                     name = parts[5] if len(parts) >= 6 else ""
                     if name in SPECIAL_MAPPINGS:
                         continue
+                    # Skip shared library / kernel object data segments; they never hold model weights.
+                    if name.startswith(("/usr/", "/lib/", "/lib64/")) and (
+                        ".so" in name or name.endswith((".co", ".hsaco"))
+                    ):
+                        continue
                     if len(perms) >= 2 and perms[0] == "r" and perms[1] == "w":
                         start_s, end_s = addr_span.split("-", 1)
                         start, end = int(start_s, 16), int(end_s, 16)
@@ -278,6 +295,25 @@ class ProcMemBackend:
         except OSError as exc:
             raise ProbeError("io_error", f"cannot read {maps_path}: {exc}") from exc
         return ranges
+
+    def scan_read(self, addr: int, length: int) -> bytes | None:
+        """Fast read-only VMA scan helper; returns None if a device/MMIO VMA is unreadable."""
+        if length <= 0:
+            return b""
+        mem_path = self.proc_root / str(self.pid) / "mem"
+        try:
+            fd = os.open(mem_path, os.O_RDONLY)
+        except OSError:
+            return None
+        try:
+            data = os.pread(fd, length, addr)
+            if len(data) != length:
+                return None
+            return data
+        except OSError:
+            return None
+        finally:
+            os.close(fd)
 
     def read(self, addr: int, length: int) -> bytes:
         chunks = slice_4k_ranges(addr, length)
@@ -1271,25 +1307,38 @@ def _edit_metrics(before: list[float], requested: list[float], after: list[float
 # ---------------------------------------------------------------------------
 
 
-def _find_nonzero_anchor_offset(fd: int, base_offset: int, length: int, alen: int) -> int:
-    """Return an offset in [0, length - alen] whose alen-byte window is non-zero."""
-    if alen <= 0 or length <= alen:
-        return 0
+def _find_nonzero_anchor_offset(fd: int, base_offset: int, length: int, alen: int) -> int | None:
+    """Return an offset in [0, length - alen] whose alen-byte window is non-zero, or None if all-zero."""
+    if alen <= 0 or length <= 0:
+        return None
+    if length <= alen:
+        raw = os.pread(fd, length, base_offset)
+        if len(raw) != length:
+            raise ProbeError("invalid_checkpoint", "truncated tensor payload on disk")
+        return 0 if raw.strip(b"\x00") else None
     first = os.pread(fd, alen, base_offset)
-    if any(first):
+    if len(first) != alen:
+        raise ProbeError("invalid_checkpoint", "truncated tensor payload on disk")
+    if first.strip(b"\x00"):
         return 0
-    pos = 0
+    pos = alen
     chunk_size = 1 << 20
     while pos < length:
         take = min(chunk_size, length - pos)
         raw = os.pread(fd, take, base_offset + pos)
         if len(raw) != take:
             raise ProbeError("invalid_checkpoint", "truncated tensor payload on disk")
-        for idx, b in enumerate(raw):
-            if b:
-                return min(pos + idx, length - alen)
+        stripped = raw.lstrip(b"\x00")
+        if stripped:
+            idx = len(raw) - len(stripped)
+            off = min(pos + idx, length - alen)
+            # Prefer 16-byte alignment when the aligned window still contains the non-zero byte.
+            aligned = off & ~15
+            if aligned <= pos + idx < aligned + alen:
+                return aligned
+            return off
         pos += take
-    return 0
+    return None
 
 
 def _subtract_intervals(base: tuple[int, int], cuts: list[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -1531,30 +1580,35 @@ class LiveProbeSession:
             # Build 3-point anchors for candidate tensors (non-zero primary anchor).
             candidates: list[tuple[TensorRecord, int, int, int, int, bytes, bytes, bytes]] = []
             sig_counts: dict[tuple[int, int, bytes, int, bytes, int, bytes], int] = {}
-            for rec in records:
-                if rec.byte_length == 0:
-                    rec.editable = False
-                    rec.reason = "Empty tensor cannot be mapped"
-                    continue
-                assert rec.disk_path is not None
-                fd = os.open(rec.disk_path, os.O_RDONLY | os.O_NOFOLLOW)
-                try:
-                    if _is_all_zero_file(fd, rec.source_offset, rec.byte_length):
+            open_fds: dict[str, int] = {}
+            try:
+                for rec in records:
+                    if rec.byte_length == 0:
+                        rec.editable = False
+                        rec.reason = "Empty tensor cannot be mapped"
+                        continue
+                    assert rec.disk_path is not None
+                    fd = open_fds.get(rec.disk_path)
+                    if fd is None:
+                        fd = os.open(rec.disk_path, os.O_RDONLY | os.O_NOFOLLOW)
+                        open_fds[rec.disk_path] = fd
+                    alen = min(GUARD_BYTES, rec.byte_length)
+                    o0 = _find_nonzero_anchor_offset(fd, rec.source_offset, rec.byte_length, alen)
+                    if o0 is None:
                         rec.editable = False
                         rec.reason = "All-zero tensor is ambiguous"
                         continue
-                    alen = min(GUARD_BYTES, rec.byte_length)
-                    o0 = _find_nonzero_anchor_offset(fd, rec.source_offset, rec.byte_length, alen)
                     o1 = max(0, (rec.byte_length - alen) // 2)
                     o2 = max(0, rec.byte_length - alen)
                     a0 = os.pread(fd, alen, rec.source_offset + o0)
                     a1 = os.pread(fd, alen, rec.source_offset + o1)
                     a2 = os.pread(fd, alen, rec.source_offset + o2)
-                finally:
+                    sig = (rec.byte_length, o0, a0, o1, a1, o2, a2)
+                    sig_counts[sig] = sig_counts.get(sig, 0) + 1
+                    candidates.append((rec, o0, o1, o2, alen, a0, a1, a2))
+            finally:
+                for fd in open_fds.values():
                     os.close(fd)
-                sig = (rec.byte_length, o0, a0, o1, a1, o2, a2)
-                sig_counts[sig] = sig_counts.get(sig, 0) + 1
-                candidates.append((rec, o0, o1, o2, alen, a0, a1, a2))
 
             unique_candidates: list[tuple[TensorRecord, int, int, int, int, bytes, bytes, bytes]] = []
             for item in candidates:
@@ -1566,19 +1620,106 @@ class LiveProbeSession:
                     unique_candidates.append(item)
 
             hits: dict[str, list[int]] = {item[0].name: [] for item in unique_candidates}
-            # Stream each writable VMA in sliding windows via 4KB-sliced reads.
+            total_vma_bytes = sum(e - s for s, e in self._writable_ranges)
+            use_fast_scan = hasattr(self.backend, "scan_read") and total_vma_bytes > (32 << 20)
+
+            def _verify_hit(
+                rec: TensorRecord,
+                o0: int,
+                o1: int,
+                o2: int,
+                alen: int,
+                a1: bytes,
+                a2: bytes,
+                vma_start: int,
+                vma_end: int,
+                cand_addr: int,
+            ) -> None:
+                if cand_addr < vma_start or cand_addr + rec.byte_length > vma_end:
+                    return
+                if cand_addr in hits[rec.name]:
+                    return
+                try:
+                    if _backend_read(self.backend, cand_addr + o1, alen) != a1:
+                        return
+                    if _backend_read(self.backend, cand_addr + o2, alen) != a2:
+                        return
+                    if self._matches_disk_full(rec, cand_addr):
+                        hits[rec.name].append(cand_addr)
+                except ProbeError:
+                    return
+
+            # Stream each writable VMA in sliding windows.
             for vma_start, vma_end in self._writable_ranges:
                 vma_len = vma_end - vma_start
-                active = [item for item in unique_candidates if item[0].byte_length <= vma_len and len(hits[item[0].name]) < 2]
+                active = [
+                    item
+                    for item in unique_candidates
+                    if item[0].byte_length <= vma_len and len(hits[item[0].name]) < 2
+                ]
                 if not active:
                     continue
+                if use_fast_scan:
+                    # On large real GPU processes, only scan >=16-byte editable tensors in the fast
+                    # 16B-aligned pass so multi-GB read-only blobs and tiny scalars do not stall discovery.
+                    aligned_map: dict[int, list[tuple[TensorRecord, int, int, int, int, bytes, bytes, bytes]]] = {}
+                    fallback_items: list[tuple[TensorRecord, int, int, int, int, bytes, bytes, bytes]] = []
+                    for item in active:
+                        rec, o0, _, _, alen, a0, _, _ = item
+                        if not rec.editable:
+                            continue
+                        if rec.byte_length < 16 or alen < 16:
+                            rec.editable = False
+                            rec.reason = "Tensor smaller than 16 bytes is ambiguous in large process memory"
+                            continue
+                        if (o0 % 16) == 0:
+                            key = struct.unpack_from("<Q", a0, 0)[0]
+                            aligned_map.setdefault(key, []).append(item)
+                        else:
+                            fallback_items.append(item)
+                    if not aligned_map and not fallback_items:
+                        continue
+                    needle_keys = set(aligned_map.keys())
+                else:
+                    aligned_map = {}
+                    needle_keys = set()
+                    fallback_items = active
                 max_alen = max(item[4] for item in active)
                 overlap = max(0, max_alen - 1)
+                if use_fast_scan:
+                    overlap = (overlap + 15) & ~15
                 cursor = vma_start
                 while cursor < vma_end:
                     take = min(SCAN_CHUNK_BYTES, vma_end - cursor)
-                    buf = _backend_read(self.backend, cursor, take)
-                    for rec, o0, o1, o2, alen, a0, a1, a2 in active:
+                    if use_fast_scan:
+                        buf = self.backend.scan_read(cursor, take)  # type: ignore[attr-defined]
+                        if buf is None:
+                            break
+                    else:
+                        try:
+                            buf = _backend_read(self.backend, cursor, take)
+                        except ProbeError:
+                            break
+                    if use_fast_scan and needle_keys and len(buf) >= 16:
+                        aligned_len = (len(buf) // 16) * 16
+                        mv = memoryview(buf)[:aligned_len].cast("Q")
+                        matched_keys = set(mv[::2]).intersection(needle_keys)
+                        for key in matched_keys:
+                            for rec, o0, o1, o2, alen, a0, a1, a2 in aligned_map[key]:
+                                if len(hits[rec.name]) >= 2:
+                                    continue
+                                search_from = 0
+                                while True:
+                                    idx = buf.find(a0, search_from)
+                                    if idx < 0:
+                                        break
+                                    search_from = idx + 1
+                                    _verify_hit(
+                                        rec, o0, o1, o2, alen, a1, a2, vma_start, vma_end, cursor + idx - o0
+                                    )
+                                    if len(hits[rec.name]) >= 2:
+                                        break
+                    for rec, o0, o1, o2, alen, a0, a1, a2 in fallback_items:
                         if len(hits[rec.name]) >= 2:
                             continue
                         search_from = 0
@@ -1587,23 +1728,14 @@ class LiveProbeSession:
                             if idx < 0:
                                 break
                             search_from = idx + 1
-                            cand_addr = cursor + idx - o0
-                            if cand_addr < vma_start or cand_addr + rec.byte_length > vma_end:
-                                continue
-                            # Deduplicate candidates seen across sliding-window overlap.
-                            if cand_addr in hits[rec.name]:
-                                continue
-                            if _backend_read(self.backend, cand_addr + o1, alen) != a1:
-                                continue
-                            if _backend_read(self.backend, cand_addr + o2, alen) != a2:
-                                continue
-                            if self._matches_disk_full(rec, cand_addr):
-                                hits[rec.name].append(cand_addr)
-                                if len(hits[rec.name]) >= 2:
-                                    break
+                            _verify_hit(
+                                rec, o0, o1, o2, alen, a1, a2, vma_start, vma_end, cursor + idx - o0
+                            )
+                            if len(hits[rec.name]) >= 2:
+                                break
                     if cursor + take >= vma_end:
                         break
-                    cursor += max(1, take - overlap)
+                    cursor += max(16 if use_fast_scan else 1, take - overlap)
 
             mapped_count = 0
             editable_count = 0
@@ -1623,7 +1755,7 @@ class LiveProbeSession:
                 else:
                     rec.mapped = False
                     rec.editable = False
-                    rec.reason = "No unique match in writable VMAs (read-only or repacked)"
+                    rec.reason = "No unique match in writable VMAs (read-only, repacked, or device-local)"
 
             return {
                 "total_tensors": len(records),
@@ -1637,13 +1769,19 @@ class LiveProbeSession:
 
     def _matches_disk_full(self, rec: TensorRecord, addr: int) -> bool:
         assert rec.disk_path is not None
+        use_fast = hasattr(self.backend, "scan_read")
         fd = os.open(rec.disk_path, os.O_RDONLY | os.O_NOFOLLOW)
         try:
             pos = 0
             while pos < rec.byte_length:
                 take = min(1 << 20, rec.byte_length - pos)
                 disk = os.pread(fd, take, rec.source_offset + pos)
-                mem = _backend_read(self.backend, addr + pos, take)
+                if use_fast:
+                    mem = self.backend.scan_read(addr + pos, take)  # type: ignore[attr-defined]
+                    if mem is None:
+                        return False
+                else:
+                    mem = _backend_read(self.backend, addr + pos, take)
                 if disk != mem:
                     return False
                 pos += take

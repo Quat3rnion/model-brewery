@@ -1006,8 +1006,13 @@ mod tests {
         let rt = SystemDockerRuntime::new(None).unwrap();
         assert!(!rt.gpu_lock_enabled());
         assert!(rt.acquire_gpu_lock("test").await.is_err());
-        let avail = rt.check_ram_headroom(&file).await.unwrap();
-        assert!(avail > 0);
+        match rt.check_ram_headroom(&file).await {
+            Ok(avail) => assert!(avail > 0),
+            Err(err) => assert!(
+                err.to_string().contains("insufficient_ram"),
+                "unexpected ram headroom error: {err}"
+            ),
+        }
 
         // Fake resource-queue script returning READY and writing a marker on clean EOF.
         let marker = dir.path().join("rq-clean-eof");

@@ -2279,3 +2279,97 @@ async fn image_pins_reject_mismatched_caller_overrides() {
     assert_eq!(status, StatusCode::OK);
     unpinned_state.shutdown_all().await;
 }
+
+#[tokio::test]
+async fn isolated_loom_allows_missing_cache_n_but_rejects_nonzero_and_waits_for_models() {
+    let dir = tempfile::tempdir().unwrap();
+    let loom_dir = dir.path().join("loom-pkg");
+    fs::create_dir_all(&loom_dir).unwrap();
+    fs::write(loom_dir.join("model.json"), "{}").unwrap();
+    let (probe, probe_state) = FakeProbe::new(190, 950);
+    let chat_reply = Arc::new(Mutex::new(json!({
+        "choices": [{"message": {"content": "READY"}, "finish_reason": "stop"}]
+    })));
+    let reply_clone = Arc::clone(&chat_reply);
+    probe_state.lock().unwrap().relay_handler = Some(Box::new(move |params| {
+        let path = params["path"].as_str().unwrap_or("");
+        let body = if path == "/v1/models" {
+            json!({"data": [{"id": "loom-mock"}]})
+        } else {
+            reply_clone.lock().unwrap().clone()
+        };
+        Ok(json!({
+            "status": 200,
+            "headers": {"content-type": "application/json"},
+            "body_b64": B64.encode(serde_json::to_vec(&body).unwrap()),
+        }))
+    }));
+    let docker = Arc::new(FakeDocker {
+        probe: Mutex::new(Some(Arc::new(probe))),
+        ..Default::default()
+    });
+    let state = DaemonState::new(test_config(dir.path(), None), Arc::clone(&docker) as _);
+    let app = router(state.clone());
+
+    let (status, created) = send_json(
+        &app,
+        "POST",
+        "/v1/sessions",
+        Some(TEST_TOKEN),
+        Some(json!({
+            "mode": "isolated",
+            "checkpoint_path": loom_dir.display().to_string(),
+            "checkpoint_format": "loom",
+            "preset": "chat",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "created={created}");
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+    let calls = probe_state.lock().unwrap().calls.clone();
+    assert!(
+        calls
+            .iter()
+            .any(|(op, params)| op == "http_relay" && params["path"] == "/v1/models"),
+        "expected /v1/models readiness probe before discover"
+    );
+
+    // Ask succeeds with cache_n == 0 when timings.cache_n is omitted on isolated Loom.
+    let (status, ask_ok) = send_json(
+        &app,
+        "POST",
+        &format!("/v1/sessions/{sid}/ask"),
+        Some(TEST_TOKEN),
+        Some(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": 0.0,
+            "max_tokens": 16,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "ask_ok={ask_ok}");
+    assert_eq!(ask_ok["cache_n"], 0);
+    assert_eq!(ask_ok["content"], "READY");
+
+    // Non-zero timings.cache_n is still rejected with 409 stale_kv_cache.
+    *chat_reply.lock().unwrap() = json!({
+        "choices": [{"message": {"content": "READY"}, "finish_reason": "stop"}],
+        "timings": {"cache_n": 4}
+    });
+    let (status, ask_stale) = send_json(
+        &app,
+        "POST",
+        &format!("/v1/sessions/{sid}/ask"),
+        Some(TEST_TOKEN),
+        Some(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": 0.0,
+            "max_tokens": 16,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(ask_stale["code"], "stale_kv_cache");
+
+    state.shutdown_all().await;
+}
