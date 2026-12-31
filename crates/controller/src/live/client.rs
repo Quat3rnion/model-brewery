@@ -197,8 +197,67 @@ pub fn build_ssh_tunnel_args(
     ])
 }
 
+const MAX_SSH_STDERR_BYTES: usize = 4096;
+const SSH_STDERR_DRAIN_GRACE: Duration = Duration::from_millis(250);
+
+struct StderrDrain {
+    captured: Arc<Mutex<Vec<u8>>>,
+    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl StderrDrain {
+    fn spawn<R: tokio::io::AsyncRead + Unpin + Send + 'static>(mut reader: R) -> Self {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let captured_task = Arc::clone(&captured);
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let mut cap = captured_task.lock().unwrap();
+                        let remaining = MAX_SSH_STDERR_BYTES.saturating_sub(cap.len());
+                        if remaining > 0 {
+                            let take = n.min(remaining);
+                            cap.extend_from_slice(&buf[..take]);
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            captured,
+            task: Mutex::new(Some(task)),
+        }
+    }
+
+    async fn take_detail(self, grace: Duration) -> String {
+        let task = self.task.lock().unwrap().take();
+        if let Some(mut task) = task
+            && tokio::time::timeout(grace, &mut task).await.is_err()
+        {
+            task.abort();
+        }
+        let captured = self.captured.lock().unwrap();
+        String::from_utf8_lossy(&captured).trim().to_owned()
+    }
+
+    fn abort(&self) {
+        if let Some(task) = self.task.lock().unwrap().take() {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for StderrDrain {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
 struct TunnelGuard {
     child: Mutex<Option<Child>>,
+    stderr_drain: Mutex<Option<StderrDrain>>,
     local_socket: PathBuf,
 }
 
@@ -216,12 +275,14 @@ impl TunnelGuard {
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| DaemonError::Transport(format!("failed to spawn ssh tunnel: {e}")))?;
+        let mut stderr_drain = child.stderr.take().map(StderrDrain::spawn);
 
         let deadline = tokio::time::Instant::now() + SSH_READY_TIMEOUT;
         loop {
             if local_socket.exists() {
                 return Ok(Self {
                     child: Mutex::new(Some(child)),
+                    stderr_drain: Mutex::new(stderr_drain),
                     local_socket,
                 });
             }
@@ -229,11 +290,10 @@ impl TunnelGuard {
                 .try_wait()
                 .map_err(|e| DaemonError::Transport(format!("ssh tunnel wait failed: {e}")))?
             {
-                let mut stderr_buf = Vec::new();
-                if let Some(stderr) = child.stderr.take() {
-                    let _ = stderr.take(4096).read_to_end(&mut stderr_buf).await;
-                }
-                let detail = String::from_utf8_lossy(&stderr_buf).trim().to_owned();
+                let detail = match stderr_drain.take() {
+                    Some(drain) => drain.take_detail(SSH_STDERR_DRAIN_GRACE).await,
+                    None => String::new(),
+                };
                 let _ = std::fs::remove_file(&local_socket);
                 return Err(DaemonError::Transport(if detail.is_empty() {
                     format!("ssh tunnel exited early with {status}")
@@ -244,6 +304,9 @@ impl TunnelGuard {
             if tokio::time::Instant::now() >= deadline {
                 let _ = child.start_kill();
                 let _ = child.wait().await;
+                if let Some(drain) = stderr_drain.take() {
+                    drain.abort();
+                }
                 let _ = std::fs::remove_file(&local_socket);
                 return Err(DaemonError::Transport(
                     "timed out waiting for SSH forwarded live-daemon socket".into(),
@@ -259,6 +322,9 @@ impl TunnelGuard {
             let _ = child.start_kill();
             let _ = child.wait().await;
         }
+        if let Some(drain) = self.stderr_drain.lock().unwrap().take() {
+            drain.abort();
+        }
         let _ = std::fs::remove_file(&self.local_socket);
     }
 }
@@ -267,6 +333,9 @@ impl Drop for TunnelGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.lock().unwrap().take() {
             let _ = child.start_kill();
+        }
+        if let Some(drain) = self.stderr_drain.lock().unwrap().take() {
+            drain.abort();
         }
         let _ = std::fs::remove_file(&self.local_socket);
     }
@@ -297,12 +366,16 @@ fn ensure_private_dir(dir: &Path) -> Result<()> {
 
 pub struct HeartbeatHandle {
     stop_tx: watch::Sender<bool>,
+    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     last_error: Arc<Mutex<Option<String>>>,
 }
 
 impl HeartbeatHandle {
     pub fn stop(&self) {
         let _ = self.stop_tx.send(true);
+        if let Some(task) = self.task.lock().unwrap().take() {
+            task.abort();
+        }
     }
 
     pub fn last_error(&self) -> Option<String> {
@@ -312,7 +385,7 @@ impl HeartbeatHandle {
 
 impl Drop for HeartbeatHandle {
     fn drop(&mut self) {
-        let _ = self.stop_tx.send(true);
+        self.stop();
     }
 }
 
@@ -556,7 +629,7 @@ impl DaemonClient {
         let last_error = Arc::new(Mutex::new(None));
         let last_error_task = Arc::clone(&last_error);
         let client = self.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             loop {
                 tokio::select! {
                     changed = stop_rx.changed() => {
@@ -568,7 +641,16 @@ impl DaemonClient {
                         if *stop_rx.borrow() {
                             break;
                         }
-                        match client.heartbeat(&session_id).await {
+                        let outcome = tokio::select! {
+                            changed = stop_rx.changed() => {
+                                if changed.is_err() || *stop_rx.borrow() {
+                                    break;
+                                }
+                                continue;
+                            }
+                            res = client.heartbeat(&session_id) => res,
+                        };
+                        match outcome {
                             Ok(_) => {
                                 *last_error_task.lock().unwrap() = None;
                             }
@@ -592,6 +674,7 @@ impl DaemonClient {
         });
         HeartbeatHandle {
             stop_tx,
+            task: Mutex::new(Some(task)),
             last_error,
         }
     }
@@ -1516,5 +1599,96 @@ mod tests {
         assert!(build_ssh_tunnel_args("worker-1", "relative.sock", local).is_err());
         assert!(build_ssh_tunnel_args("worker-1", "/run/../a.sock", local).is_err());
         assert!(build_ssh_tunnel_args("worker-1", "/run/a:b.sock", local).is_err());
+    }
+
+    #[tokio::test]
+    async fn heartbeat_task_cancels_in_flight_request_and_releases_client_on_drop() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let started_route = Arc::clone(&started);
+        let app = Router::new()
+            .route(
+                "/v1/handshake",
+                get(|| async {
+                    Json(HandshakeResponse {
+                        protocol_version: PROTOCOL_VERSION,
+                        workspace_version: CONTROLLER_VERSION.into(),
+                        capabilities: DaemonCapabilities {
+                            attach_mode: true,
+                            isolated_mode: false,
+                            hgn_v2: true,
+                            loom: true,
+                            registered_eval: false,
+                            export: false,
+                            probe_embedded: true,
+                            gpu_lock_enabled: true,
+                        },
+                    })
+                }),
+            )
+            .route(
+                "/v1/sessions/s1/heartbeat",
+                axum::routing::post(move || {
+                    let started = Arc::clone(&started_route);
+                    async move {
+                        started.notify_one();
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        Json(HeartbeatResponse {
+                            session_id: "s1".into(),
+                            lease_expires_at_ms: 9999,
+                            state: brewery_live_daemon::protocol::SessionState::Active,
+                        })
+                    }
+                }),
+            );
+        let (_dir, sock, stop) = serve_router(app).await;
+        let client = DaemonClient::connect(DaemonEndpoint::Local {
+            socket_path: sock,
+            token: TEST_TOKEN.into(),
+        })
+        .await
+        .unwrap();
+        let weak = Arc::downgrade(&client.inner);
+        let handle = client.spawn_heartbeat("s1".into(), Duration::from_millis(10));
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("heartbeat request should be in flight");
+
+        let dropped_at = tokio::time::Instant::now();
+        drop(handle);
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while weak.strong_count() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("in-flight heartbeat must cancel and release DaemonClient promptly");
+        assert!(dropped_at.elapsed() < Duration::from_secs(1));
+        let _ = stop.send(());
+    }
+
+    #[tokio::test]
+    async fn ssh_stderr_drain_caps_capture_drains_over_64k_and_bounds_open_pipe() {
+        let (mut tx, rx) = tokio::net::unix::pipe::pipe().unwrap();
+        let drain = StderrDrain::spawn(rx);
+        let payload = vec![b'x'; 128 * 1024];
+        tokio::time::timeout(Duration::from_secs(2), tx.write_all(&payload))
+            .await
+            .expect("drain task must prevent >64 KiB pipe stall")
+            .unwrap();
+        drop(tx);
+        let detail = drain.take_detail(Duration::from_secs(2)).await;
+        assert_eq!(detail.len(), MAX_SSH_STDERR_BYTES);
+        assert!(detail.bytes().all(|b| b == b'x'));
+
+        // Simulate a grandchild keeping stderr open after ssh exits.
+        let (mut tx_open, rx_open) = tokio::net::unix::pipe::pipe().unwrap();
+        let open_drain = StderrDrain::spawn(rx_open);
+        tx_open.write_all(b"permission denied").await.unwrap();
+        let started = tokio::time::Instant::now();
+        let detail = open_drain.take_detail(Duration::from_millis(100)).await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(detail, "permission denied");
+        drop(tx_open);
     }
 }
