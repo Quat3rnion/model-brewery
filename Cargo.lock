@@ -323,6 +323,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "brewery-live-daemon"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "brewery-worker",
+ "libc",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tower",
+ "uuid",
+]
+
+[[package]]
 name = "brewery-worker"
 version = "0.1.0"
 dependencies = [
