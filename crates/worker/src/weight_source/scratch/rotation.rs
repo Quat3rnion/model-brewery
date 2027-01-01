@@ -26,7 +26,7 @@ const MAX_COLUMN: u64 = 1 << 31;
 pub type Pair = [u32; 3];
 
 /// The pairs that one edit job applies, with the digest of their list.
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rotation {
     pub list_sha256: String,

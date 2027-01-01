@@ -502,8 +502,23 @@ describe('flow templates and validation', () => {
       { step_id: 'her', kind: 'heretic', depends_on: ['scr'], config: { source: { from_step: 'scr', output: 'scratch_id' }, profile: 'noslop' } },
       { step_id: 'bip', kind: 'biprojected_abliterate', depends_on: ['scr'], config: { source: { from_step: 'scr', output: 'scratch_id' }, evaluation_set: 'fit-set', first_layer: 8, last_layer: 16, kernel: { shape: 'gaussian', width: 4, min_weight: 0 } } },
       { step_id: 'lora', kind: 'contrastive_lora', depends_on: ['scr'], config: { source: { from_step: 'scr', output: 'scratch_id' }, set: 'fit-set' } },
+      { step_id: 'exp', kind: 'export_lora', depends_on: ['lora'], config: { source: { from_step: 'lora', output: 'scratch_id' }, format: 'both', max_rank: 32 } },
     ]);
     expect(flowBlockers(baseInput({ template: 'custom', customStepsJson }), false)).toEqual([]);
+
+    const exportLoraStep: FlowStep = {
+      step_id: 'exp',
+      kind: 'export_lora',
+      depends_on: ['lora'],
+      config: {},
+      status: 'succeeded',
+      child_ref: { lora_export_id: 'lora-exp-1' },
+      outputs: { lora_export_id: 'lora-exp-1', max_rank_used: 4, all_exact: true },
+    };
+    expect(stepTitle(exportLoraStep)).toBe('Export LoRA');
+    expect(stepOutputSummary(exportLoraStep)).toContain('rank ≤ 4');
+    expect(stepOutputSummary(exportLoraStep)).toContain('exact');
+    expect(flowLinks(exportLoraStep)).toEqual([{ label: 'LoRA lora-exp-1', href: '#/edits' }]);
 
     const sha = 'd'.repeat(64);
     const bipStep: FlowStep = {

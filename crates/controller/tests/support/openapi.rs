@@ -155,6 +155,7 @@ fn contract_covers_the_controller_operations_and_resolves_local_refs() {
             "scratch_hgn_ablation",
             "scratch_hgn_checks",
             "scratch_indexed_hf",
+            "scratch_export_lora",
             "weight_spectra",
             "scratch_answer_check",
             "scratch_neuron_score",

@@ -55,6 +55,7 @@ const FLOW_STEP_KINDS: ReadonlySet<string> = new Set([
   'biprojected_abliterate',
   'heretic',
   'contrastive_lora',
+  'export_lora',
   'approval_gate',
   'publish_hf',
 ]);
@@ -812,6 +813,8 @@ export function stepKindLabel(kind: FlowStepKind): string {
       return 'Heretic';
     case 'contrastive_lora':
       return 'Contrastive LoRA / DPO';
+    case 'export_lora':
+      return 'Export LoRA';
     case 'approval_gate':
       return 'Approval Gate';
     case 'publish_hf':
@@ -865,6 +868,9 @@ export function stepOutputSummary(step: FlowStep, childState?: FlowChildState): 
   const outputs = step.outputs ?? {};
   const parts: string[] = [];
   if (typeof outputs.artifact_model_id === 'string') parts.push(`model ${outputs.artifact_model_id}`);
+  if (typeof outputs.lora_export_id === 'string') parts.push(`LoRA ${shortHash(outputs.lora_export_id)}`);
+  if (typeof outputs.max_rank_used === 'number') parts.push(`rank ≤ ${outputs.max_rank_used}`);
+  if (typeof outputs.all_exact === 'boolean') parts.push(outputs.all_exact ? 'exact' : 'low-rank fit');
   if (typeof outputs.private_gguf === 'string') parts.push(`private GGUF ${outputs.private_gguf}`);
   else if (typeof outputs.final_revision_id === 'string') parts.push(`rev ${outputs.final_revision_id}`);
   else if (typeof outputs.scratch_id === 'string') parts.push(`scratch ${outputs.scratch_id}`);
@@ -885,6 +891,8 @@ export function stepOutputSummary(step: FlowStep, childState?: FlowChildState): 
       if (childState.quality_status) parts.push(`quality ${childState.quality_status}`);
     } else if (childState.kind === 'rotation_search') {
       parts.push(`${childState.phase} · round ${childState.round} · accepted ${childState.accepted_rounds}`);
+    } else if (childState.kind === 'lora_export') {
+      parts.push(`LoRA ${shortHash(childState.id)} · rank ≤ ${childState.max_rank_used}`);
     } else if (childState.kind === 'job' && childState.progress) {
       parts.push(childState.progress);
     }
@@ -905,6 +913,9 @@ export function flowLinks(step: FlowStep): { label: string; href: string }[] {
       : undefined;
   if (revId) {
     out.push({ label: `Revision ${revId}`, href: `#/edits?rev=${encodeURIComponent(revId)}` });
+  }
+  if (typeof outputs.lora_export_id === 'string') {
+    out.push({ label: `LoRA ${shortHash(outputs.lora_export_id)}`, href: '#/edits' });
   }
   const linkedJobIds = new Set<string>();
   if (step.child_ref && 'job_id' in step.child_ref) {

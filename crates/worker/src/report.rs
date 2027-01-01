@@ -104,6 +104,7 @@ fn stage(kind: &str) -> &'static str {
         "hf_register" => "Verifying Hugging Face snapshot",
         "publish_hf" => "Preparing Hugging Face publication",
         brewery_worker::qsa::JOB => "Training QSA indexers",
+        brewery_worker::weight_source::scratch::lora::JOB => "Exporting LoRA adapter",
         _ => "Running engine",
     }
 }

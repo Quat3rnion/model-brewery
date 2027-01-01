@@ -542,6 +542,8 @@ pub fn supervise(w: &Worker, id: &str) -> Result<()> {
     }
     let private_work = if job.kind == weight_source::scratch::indexed::JOB {
         w.indexed_work(id)?
+    } else if job.kind == weight_source::scratch::lora::JOB {
+        w.lora_work(id)?
     } else {
         base.join("work")
     };
@@ -1048,6 +1050,52 @@ fn execute(w: &Worker, id: &str, base: &Path, job: &Job, created_work: &mut bool
         })?;
         File::open(work.parent().unwrap())?.sync_all()?;
         return Ok(json!({"kind":indexed::JOB,"report":report}));
+    }
+    if job.kind == weight_source::scratch::lora::JOB {
+        use weight_source::scratch::lora;
+        let req: lora::Request = serde_json::from_value(job.options.clone())?;
+        req.validate()?;
+        let (base_dir, rev_dir) = w.lora_sources(&job.inputs[0], &req)?;
+        let work = w.lora_work(id)?;
+        crate::resources::disk_check(work.parent().unwrap(), w.disk_floor(None))?;
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(&work)?;
+        *created_work = true;
+        let mut next_check = Instant::now();
+        let mut check = || {
+            if Instant::now() >= next_check {
+                ensure!(!w.require(id)?.cancel, "cancel requested");
+                next_check = Instant::now() + Duration::from_millis(100);
+            }
+            Ok(())
+        };
+        let report = if let Some(rot) = &req.rotation {
+            lora::export_rotation_indexed(
+                &base_dir,
+                &req.base_sha256,
+                rot,
+                &work,
+                &req.options,
+                &mut check,
+            )?
+        } else {
+            let rev = rev_dir.context("indexed LoRA revision directory is missing")?;
+            lora::export_indexed(
+                &base_dir,
+                &req.base_sha256,
+                &rev,
+                &req.revision_sha256,
+                &work,
+                &req.options,
+                &mut check,
+            )?
+        };
+        File::open(work.parent().unwrap())?.sync_all()?;
+        return Ok(json!({
+            "kind": lora::JOB,
+            "work_dir": work.to_string_lossy(),
+            "report": report,
+        }));
     }
     let hf_source = matches!(
         job.kind.as_str(),

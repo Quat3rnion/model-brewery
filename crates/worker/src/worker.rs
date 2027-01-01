@@ -1391,8 +1391,10 @@ impl Worker {
         };
         for other in self.active_records()? {
             let reads = other.job.is_some_and(|job| {
-                // An edit, copy or revert names its private parent here.
+                // An edit, copy, revert or LoRA export names its private parent here.
                 job.options.get("producer") == Some(&json!(id))
+                    || job.options.get("base_producer") == Some(&json!(id))
+                    || job.options.get("revision_producer") == Some(&json!(id))
                     || job.inputs.iter().any(|input| {
                         paths.iter().any(|path| input.path.starts_with(path))
                             || input.extra.get("id") == Some(&json!(id))
@@ -1403,6 +1405,45 @@ impl Worker {
         paths
             .iter()
             .try_fold(0, |sum, path| Ok(sum + remove_owned(&root, path)?))
+    }
+
+    fn lora_sources(
+        &self,
+        input: &Input,
+        req: &weight_source::scratch::lora::Request,
+    ) -> Result<(PathBuf, Option<PathBuf>)> {
+        use weight_source::scratch::indexed;
+        let resolve_side = |producer: Option<&str>, sha: &str| -> Result<PathBuf> {
+            let probe = indexed::Request {
+                parent_sha256: sha.to_owned(),
+                producer: producer.map(str::to_owned),
+                edit: None,
+                rotation: None,
+                revert: false,
+            };
+            Ok(self.indexed_parent(input, &probe)?.0)
+        };
+        let base = resolve_side(req.base_producer.as_deref(), &req.base_sha256)?;
+        let rev = if req.rotation.is_some() {
+            None
+        } else {
+            Some(resolve_side(
+                req.revision_producer.as_deref(),
+                &req.revision_sha256,
+            )?)
+        };
+        Ok((base, rev))
+    }
+
+    fn lora_work(&self, id: &str) -> Result<PathBuf> {
+        token(id)?;
+        let parent = self.cfg.root.join("lora-exports");
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&parent)?;
+        Ok(parent.join(id))
     }
 
     fn indexed_work(&self, id: &str) -> Result<PathBuf> {
@@ -2220,6 +2261,7 @@ impl Worker {
                                 | "weight_apply"
                                 | weight_source::PREPARE
                                 | weight_source::scratch::indexed::JOB
+                                | weight_source::scratch::lora::JOB
                         ))
                     && job.inputs.iter().all(|input| &input.host == host),
                 "Remote editor allows only direct weight jobs on its own host"
@@ -2253,6 +2295,21 @@ impl Worker {
             let req: indexed::Request = serde_json::from_value(job.options.clone())?;
             req.plan()?;
             self.indexed_parent(&job.inputs[0], &req)?;
+        } else if job.kind == weight_source::scratch::lora::JOB {
+            use weight_source::scratch::lora;
+            ensure!(
+                action == "start"
+                    && access.is_none()
+                    && job.prompt.is_none()
+                    && job.inputs.len() == 1
+                    && job.inputs[0].kind == "hf"
+                    && self.cfg.weight_editor_host.as_ref() == Some(&job.inputs[0].host)
+                    && job.resources.is_empty(),
+                "indexed LoRA export needs the configured same-host editor"
+            );
+            let req: lora::Request = serde_json::from_value(job.options.clone())?;
+            req.validate()?;
+            self.lora_sources(&job.inputs[0], &req)?;
         } else if job.kind == hgn_edit::JOB {
             ensure!(access.is_none(), "invalid HGN worker configuration");
             let req = self
@@ -3231,7 +3288,9 @@ impl Worker {
             // The dispatcher must not receive the private path.
             return Ok(to_value(original)?);
         }
-        if job.kind == weight_source::scratch::indexed::JOB {
+        if job.kind == weight_source::scratch::indexed::JOB
+            || job.kind == weight_source::scratch::lora::JOB
+        {
             ensure!(
                 index == 0 && provided.is_none() && to_value(&input)? == to_value(&original)?,
                 "indexed scratch requires an unchanged direct input"
@@ -4262,6 +4321,7 @@ impl Worker {
                         hgn_edit::JOB
                             | hgn_checks::JOB
                             | weight_source::scratch::indexed::JOB
+                            | weight_source::scratch::lora::JOB
                             | strata::INSPECT
                             | strata::VERIFY
                     )),

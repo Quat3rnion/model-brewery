@@ -17,10 +17,11 @@ use axum::{
     routing::{get, post},
 };
 use brewery_live_daemon::protocol::{
-    AskRequest, AttachRequest, CheckpointFormat, CreateSessionRequest, EditRequest, ExportRequest,
-    LaunchIsolatedRequest, NOT_RELEASE_QUALIFIED, PatchRecord, ReadRequest, RestoreRequest,
-    SessionState, SessionStatus, TensorQuery, UndoRequest, now_ms,
+    AskRequest, AttachRequest, CheckpointFormat, CreateSessionRequest, EditRequest,
+    ExportLoraRequest, ExportRequest, LaunchIsolatedRequest, NOT_RELEASE_QUALIFIED, PatchRecord,
+    ReadRequest, RestoreRequest, SessionState, SessionStatus, TensorQuery, UndoRequest, now_ms,
 };
+use brewery_worker::weight_source::scratch::lora as worker_lora;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -50,6 +51,7 @@ pub fn router() -> Router<Arc<App>> {
             post(validate_candidate).layer(DefaultBodyLimit::max(512 * 1024)),
         )
         .route("/live/sessions/{id}/export", post(export_checkpoint))
+        .route("/live/sessions/{id}/export-lora", post(export_lora))
         .route(
             "/live/sessions/{id}/self-edit",
             post(start_self_edit).layer(DefaultBodyLimit::max(512 * 1024)),
@@ -173,6 +175,42 @@ struct LiveExportBody {
     patches: Option<Vec<PatchRecord>>,
     #[serde(default)]
     label: Option<String>,
+}
+
+fn default_lora_rank() -> usize {
+    64
+}
+
+fn default_lora_energy() -> f64 {
+    1.0
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LiveLoraExportBody {
+    output_path: String,
+    #[serde(default)]
+    run_id: Option<String>,
+    #[serde(default)]
+    patches: Option<Vec<PatchRecord>>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    format: worker_lora::Format,
+    #[serde(default = "default_lora_rank")]
+    max_rank: usize,
+    #[serde(default)]
+    dtype: worker_lora::DType,
+    #[serde(default = "default_lora_energy")]
+    energy_threshold: f64,
+    #[serde(default)]
+    non_matrix_policy: worker_lora::NonMatrixPolicy,
+    #[serde(default)]
+    exact_only: bool,
+    #[serde(default)]
+    seed: u64,
+    #[serde(default)]
+    architecture: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1041,6 +1079,48 @@ async fn validate_candidate(
     }
 }
 
+fn resolve_export_patches(
+    app: &App,
+    session: &LiveSessionRecord,
+    run_id: Option<&str>,
+    explicit_patches: Option<Vec<PatchRecord>>,
+) -> Result<Option<Vec<PatchRecord>>, ApiError> {
+    if let Some(run_id) = run_id {
+        let run = app
+            .read_store(|store| store.live_self_edit_run(run_id))
+            .map_err(ApiError::storage)?
+            .ok_or_else(|| ApiError::not_found("live self-edit run"))?;
+        if run.session_id != session.id {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "self-edit run does not belong to this live session".into(),
+            ));
+        }
+        let Some(raw_patches) = run
+            .summary
+            .as_ref()
+            .and_then(|s| s.registered_eval.as_ref())
+            .and_then(|ev| ev.get("patches"))
+            .cloned()
+        else {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "self-edit run has no winning patches to export".into(),
+            ));
+        };
+        match serde_json::from_value::<Vec<PatchRecord>>(raw_patches) {
+            Ok(list) if !list.is_empty() => Ok(Some(list)),
+            Ok(_) => Err(ApiError(
+                StatusCode::CONFLICT,
+                "self-edit run has empty winning patch list".into(),
+            )),
+            Err(err) => Err(ApiError::storage(format!("decode winning patches: {err}"))),
+        }
+    } else {
+        Ok(explicit_patches)
+    }
+}
+
 async fn export_checkpoint(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
@@ -1061,47 +1141,10 @@ async fn export_checkpoint(
         Ok(pair) => pair,
         Err(err) => return err.into_response(),
     };
-    let patches = if let Some(ref run_id) = body.run_id {
-        let run = match app.read_store(|store| store.live_self_edit_run(run_id)) {
-            Ok(Some(r)) => r,
-            Ok(None) => return ApiError::not_found("live self-edit run").into_response(),
-            Err(err) => return ApiError::storage(err).into_response(),
-        };
-        if run.session_id != session.id {
-            return ApiError(
-                StatusCode::CONFLICT,
-                "self-edit run does not belong to this live session".into(),
-            )
-            .into_response();
-        }
-        let Some(raw_patches) = run
-            .summary
-            .as_ref()
-            .and_then(|s| s.registered_eval.as_ref())
-            .and_then(|ev| ev.get("patches"))
-            .cloned()
-        else {
-            return ApiError(
-                StatusCode::CONFLICT,
-                "self-edit run has no winning patches to export".into(),
-            )
-            .into_response();
-        };
-        match serde_json::from_value::<Vec<PatchRecord>>(raw_patches) {
-            Ok(list) if !list.is_empty() => Some(list),
-            Ok(_) => {
-                return ApiError(
-                    StatusCode::CONFLICT,
-                    "self-edit run has empty winning patch list".into(),
-                )
-                .into_response();
-            }
-            Err(err) => {
-                return ApiError::storage(format!("decode winning patches: {err}")).into_response();
-            }
-        }
-    } else {
-        body.patches
+    let patches = match resolve_export_patches(&app, &session, body.run_id.as_deref(), body.patches)
+    {
+        Ok(list) => list,
+        Err(err) => return err.into_response(),
     };
     let client = match daemon_client(&app, &session.host_id).await {
         Ok(c) => c,
@@ -1125,6 +1168,121 @@ async fn export_checkpoint(
         }
         Err(err) => daemon_error_response(&app, &session.host_id, err).await,
     }
+}
+
+async fn export_lora(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    payload: Result<Json<LiveLoraExportBody>, JsonRejection>,
+) -> Response {
+    if let Err(err) = check_export_auth(&app, &headers) {
+        return err.into_response();
+    }
+    let body = match read(payload) {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
+    if let Err(err) = validate_export_path(&body.output_path) {
+        return err.into_response();
+    }
+    let options = worker_lora::Options {
+        format: body.format,
+        baseline: worker_lora::Baseline::Root,
+        max_rank: body.max_rank,
+        dtype: body.dtype,
+        energy_threshold: body.energy_threshold,
+        non_matrix_policy: body.non_matrix_policy,
+        exact_only: body.exact_only,
+        seed: body.seed,
+        architecture: body.architecture,
+    };
+    if let Err(err) = options.validate() {
+        return ApiError::bad(err.to_string()).into_response();
+    }
+    let (session, daemon_sid) = match load_active_session(&app, &id) {
+        Ok(pair) => pair,
+        Err(err) => return err.into_response(),
+    };
+    let count = match app.read_store(|store| store.lora_export_count()) {
+        Ok(n) => n,
+        Err(err) => return ApiError::storage(err).into_response(),
+    };
+    if count >= crate::scratch::lora::MAX_EXPORTS {
+        return ApiError(StatusCode::CONFLICT, "LoRA export limit reached".into()).into_response();
+    }
+    let patches = match resolve_export_patches(&app, &session, body.run_id.as_deref(), body.patches)
+    {
+        Ok(list) => list,
+        Err(err) => return err.into_response(),
+    };
+    let client = match daemon_client(&app, &session.host_id).await {
+        Ok(c) => c,
+        Err(err) => return err.into_response(),
+    };
+    let resp = match client
+        .export_lora(
+            &daemon_sid,
+            &ExportLoraRequest {
+                output_path: body.output_path,
+                patches,
+                label: body.label,
+                options,
+            },
+        )
+        .await
+    {
+        Ok(resp) => resp,
+        Err(err) => return daemon_error_response(&app, &session.host_id, err).await,
+    };
+
+    let base_model_id = app
+        .read_store(|store| store.models())
+        .ok()
+        .and_then(|models| {
+            models
+                .into_iter()
+                .find(|m| m.host == session.host_id && m.path == session.checkpoint_path)
+                .map(|m| m.id)
+        })
+        .unwrap_or_else(|| session.id.clone());
+
+    let export = crate::scratch::lora::LoraExport {
+        id: crate::domain::id(),
+        schema: worker_lora::SCHEMA.into(),
+        qualification: NOT_RELEASE_QUALIFIED.into(),
+        source_kind: "live_session".into(),
+        scratch_id: None,
+        rotation_list_id: None,
+        live_session_id: Some(session.id.clone()),
+        live_run_id: body.run_id,
+        base_model_id,
+        host: session.host_id.clone(),
+        created_at_ms: now_ms(),
+        job_id: None,
+        library_model_ids: std::collections::BTreeMap::new(),
+        report: resp.report.clone(),
+    };
+
+    if let Err(err) = app.with_store(|store| {
+        let tx = store.submission_transaction()?;
+        crate::store::Store::insert_lora_export_tx(&tx, &export, &resp.output_path)?;
+        tx.commit()?;
+        Ok::<_, crate::Error>(())
+    }) {
+        return ApiError::storage(err).into_response();
+    }
+
+    Json(json!({
+        "output_path": resp.output_path,
+        "patches_applied": resp.patches_applied,
+        "provenance_path": resp.provenance_path,
+        "report": resp.report,
+        "lora_export": export,
+        "release_qualified": false,
+        "qualification_notice": NOT_RELEASE_QUALIFIED,
+    }))
+    .into_response()
 }
 
 async fn start_self_edit(

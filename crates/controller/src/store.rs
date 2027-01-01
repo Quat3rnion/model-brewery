@@ -29,6 +29,7 @@ mod flow;
 pub(crate) mod history;
 mod interventions;
 pub(crate) mod live;
+mod lora;
 mod registered_evaluation;
 mod rotation;
 mod rotation_search;
@@ -332,6 +333,7 @@ impl Store {
         interventions::install(&conn)?;
         sae::install(&conn)?;
         rotation::install(&conn)?;
+        lora::install(&conn)?;
         crosscoder::install(&conn)?;
         crate::dedupe::install(&conn)?;
         agent::install(&conn)?;
@@ -1932,6 +1934,7 @@ impl Store {
             crate::hf_publish::settle(job, &self.envelope(&job.id)?, &mut result);
         }
         let mut scratch = None;
+        let mut lora_export: Option<(crate::scratch::lora::LoraExport, String)> = None;
         let mut scratch_guard = None;
         let heretic_output = brewery_worker::heretic::job(&job.kind)
             .then(|| {
@@ -1975,6 +1978,19 @@ impl Store {
                     result.as_ref().unwrap_or(&Value::Null),
                 )
                 .map(Some)
+            } else if job.kind == brewery_worker::weight_source::scratch::lora::JOB {
+                match crate::scratch::lora::finish(
+                    self,
+                    job,
+                    result.as_ref().unwrap_or(&Value::Null),
+                ) {
+                    Ok((export, dir, safe_result)) => {
+                        lora_export = Some((export, dir));
+                        result = Some(safe_result);
+                        Ok(None)
+                    }
+                    Err(error) => Err(error),
+                }
             } else if job.kind == brewery_worker::locate_edit::JOB {
                 crate::scratch::locate::finish(
                     self,
@@ -2273,6 +2289,9 @@ impl Store {
                     params![encode(&row)?, row.id],
                 )?;
             }
+        }
+        if let Some((export, dir)) = lora_export {
+            Store::insert_lora_export_tx(&tx, &export, &dir)?;
         }
         if job.kind == brewery_worker::hf_download::REGISTER && job.state == State::Succeeded {
             let envelope: Envelope =

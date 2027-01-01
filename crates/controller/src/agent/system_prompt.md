@@ -87,6 +87,13 @@ Use `rotate_neurons` to apply an imported rotation list to a private scratch
 child. Find the list ID and digest with `list_rotation_lists` and read its
 pairs with `get_rotation_list`. No tool imports a list; ask the operator. The edit
 can weaken safeguards and reduce accuracy; check both before a publish request.
+Use `export_scratch_lora` to export float-weight modifications of a standalone
+SafeTensors or indexed HF scratch revision as standalone PEFT SafeTensors or
+GGUF LoRA adapters, or `export_rotation_lora` to export a stored rotation list
+directly against its pinned Library base model without copying shards. Read
+exports with `list_scratch_loras`, `list_lora_exports`, and `get_lora_export`.
+Exported adapters stay private until the operator registers them in the Library;
+no tool registers them.
 Use `ablate_direction` to test a fitted or imported version 2 direction in a private
 scratch child. For HGN, use the pinned Library or HGN scratch ID, a direction
 for its pinned Library root, `plain`, `flat`, and alpha 1. Poll `get_job`, then use

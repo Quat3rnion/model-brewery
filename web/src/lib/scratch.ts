@@ -77,20 +77,22 @@ export interface FormatSteps {
   compare: boolean;
   spectra: boolean;
   checks: boolean;
+  /** Export float-weight modifications as standalone PEFT or GGUF LoRA adapters. */
+  exportLora: boolean;
   /** Why this format has fewer steps. */
   note: string | null;
 }
 export function formatSteps(r: ScratchRevision): FormatSteps {
   const indexed = obj(r.provenance.indexed_hf);
   if (r.kind === 'scratch_indexed_hf' || indexed) {
-    return { compare: false, spectra: false, checks: false,
-      note: `This revision is an indexed Hugging Face snapshot. It stays private. You cannot check, convert, compare or publish it here.${indexed?.editor ? ' Use the API to restore its parent or to export it.' : ''}` };
+    return { compare: false, spectra: false, checks: false, exportLora: true,
+      note: `This revision is an indexed Hugging Face snapshot. It stays private. You cannot check, convert, compare or publish it here.${indexed?.editor ? ' You can export its edits as a LoRA adapter, or use the API to restore its parent.' : ''}` };
   }
   if (r.kind === 'scratch_hgn') {
-    return { compare: false, spectra: false, checks: true,
-      note: 'This HGN revision stays private on its worker. You can check its stored files. You cannot compare, convert or publish it here.' };
+    return { compare: false, spectra: false, checks: true, exportLora: false,
+      note: 'This HGN revision stays private on its worker. You can check its stored files. You cannot compare, convert, export as LoRA or publish it here.' };
   }
-  return { compare: !r.provenance.compiled_program, spectra: true, checks: true, note: null };
+  return { compare: !r.provenance.compiled_program, spectra: true, checks: true, exportLora: !r.provenance.compiled_program, note: null };
 }
 
 /** Why the controller would refuse to discard this revision, or null. */

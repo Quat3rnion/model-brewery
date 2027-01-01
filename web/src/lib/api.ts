@@ -198,6 +198,22 @@ export const api = {
   removeRotationList: (id: string) => request<void>('DELETE', `/api/rotation-lists/${encodeURIComponent(id)}`),
   rotateNeurons: (id: string, body: { sha256: string; rotation_list_id: string; rotation_list_sha256: string }, key: string) =>
     request<unknown>('POST', `/api/scratch/${encodeURIComponent(id)}/rotate_neurons`, body, undefined, { 'Idempotency-Key': key }),
+  scratchLoras: (id: string, signal?: AbortSignal) =>
+    request<{ lora_exports: import('./contract.gen').LoraExport[] }>('GET', `/api/scratch/${encodeURIComponent(id)}/lora`, undefined, signal),
+  exportScratchLora: (id: string, body: import('./contract.gen').ScratchLoraExportRequest, key: string) =>
+    request<import('./contract.gen').LoraExport | import('./contract.gen').Job>(
+      'POST', `/api/scratch/${encodeURIComponent(id)}/lora`, body, undefined, { 'Idempotency-Key': key },
+    ),
+  exportRotationListLora: (id: string, body: import('./contract.gen').RotationListLoraExportRequest, key: string) =>
+    request<import('./contract.gen').LoraExport | import('./contract.gen').Job>(
+      'POST', `/api/rotation-lists/${encodeURIComponent(id)}/lora`, body, undefined, { 'Idempotency-Key': key },
+    ),
+  loraExports: (signal?: AbortSignal) =>
+    request<{ lora_exports: import('./contract.gen').LoraExport[] }>('GET', '/api/lora-exports', undefined, signal),
+  registerLoraExport: (id: string, body: import('./contract.gen').RegisterLoraExportRequest) =>
+    request<{ lora_export: import('./contract.gen').LoraExport; models: import('./contract.gen').Model[] }>(
+      'POST', `/api/admin/lora-exports/${encodeURIComponent(id)}/register`, body,
+    ),
   // Findings (X10): read only.
   findings: (signal?: AbortSignal, at?: { cursor?: string; limit?: number }) => page('/api/findings', at, signal),
   finding: (id: string, signal?: AbortSignal) => request<unknown>('GET', `/api/findings/${encodeURIComponent(id)}`, undefined, signal),
@@ -373,6 +389,16 @@ export const api = {
     return request<wire.LiveExportResponse>(
       'POST',
       `/api/live/sessions/${encodeURIComponent(id)}/export`,
+      body,
+      undefined,
+      token ? { Authorization: `Bearer ${token}` } : undefined,
+    );
+  },
+  liveExportLora: (id: string, body: wire.LiveLoraExportRequest, bearerToken?: string) => {
+    const token = bearerToken?.trim();
+    return request<wire.LiveLoraExportResponse>(
+      'POST',
+      `/api/live/sessions/${encodeURIComponent(id)}/export-lora`,
       body,
       undefined,
       token ? { Authorization: `Bearer ${token}` } : undefined,

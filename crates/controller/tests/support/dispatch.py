@@ -430,6 +430,9 @@ else:
     if envelope["kind"] == "scratch_indexed_hf" and (root / "indexed-result.json").exists():
         (root / "indexed-envelope.json").write_text(json.dumps(envelope))
         result = json.loads((root / "indexed-result.json").read_text())
+    if envelope["kind"] == "scratch_export_lora" and (root / "lora-result.json").exists():
+        (root / "lora-envelope.json").write_text(json.dumps(envelope))
+        result = json.loads((root / "lora-result.json").read_text())
     if envelope["kind"] == "scratch_hgn_checks":
         import base64
         import hmac

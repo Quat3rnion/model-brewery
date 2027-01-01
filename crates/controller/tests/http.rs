@@ -51,6 +51,8 @@ mod worker_settings;
 
 #[path = "support/direction_import.rs"]
 mod direction_import;
+#[path = "support/lora.rs"]
+mod lora;
 #[path = "support/registered_evaluation.rs"]
 mod registered_evaluation;
 #[path = "support/rotation.rs"]

@@ -25,6 +25,7 @@ pub mod ablation;
 pub mod diff;
 pub mod hgn_ablation;
 pub mod indexed;
+pub mod lora;
 pub mod merge;
 pub mod prune;
 pub mod rotation;

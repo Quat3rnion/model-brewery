@@ -7,14 +7,15 @@ pub mod watchdog;
 use crate::{
     docker::{DockerRuntime, GpuLockHandle, HttpRawResponse, ProbeCallError, ProbeTransport},
     eval_local::run_registered_eval,
-    export::export_checkpoint,
+    export::{export_checkpoint, export_lora},
     protocol::{
         AskRequest, AskResponse, AttachRequest, CheckRestoreResponse, CheckpointFormat,
         CreateSessionRequest, DaemonCapabilities, EditRequest, EditResponse, ErrorBody,
-        ExportRequest, ExportResponse, HandshakeResponse, HeartbeatResponse, LaunchIsolatedRequest,
-        NOT_RELEASE_QUALIFIED, PROTOCOL_VERSION, PatchRecord, ProxyChatRequest, ReadRequest,
-        RegisteredEvalRequest, RestoreRequest, RestoreResponse, ScaledDeltaRequest, SessionMode,
-        SessionState, SessionStatus, SnapshotDeltaRequest, TensorQuery, UndoRequest, cache_policy,
+        ExportLoraRequest, ExportLoraResponse, ExportRequest, ExportResponse, HandshakeResponse,
+        HeartbeatResponse, LaunchIsolatedRequest, NOT_RELEASE_QUALIFIED, PROTOCOL_VERSION,
+        PatchRecord, ProxyChatRequest, ReadRequest, RegisteredEvalRequest, RestoreRequest,
+        RestoreResponse, ScaledDeltaRequest, SessionMode, SessionState, SessionStatus,
+        SnapshotDeltaRequest, TensorQuery, UndoRequest, cache_policy,
     },
     watchdog::{SessionLease, spawn_watchdog},
 };
@@ -810,6 +811,7 @@ pub fn router(state: DaemonState) -> Router {
         .route("/v1/sessions/{id}/proxy-chat", post(proxy_chat))
         .route("/v1/sessions/{id}/registered-eval", post(registered_eval))
         .route("/v1/sessions/{id}/export", post(export_session))
+        .route("/v1/sessions/{id}/export-lora", post(export_session_lora))
         .route("/v1/sessions/{id}/health", get(proxy_health))
         .route("/v1/sessions/{id}/slots", get(proxy_slots))
         .route("/v1/sessions/{id}/models", get(proxy_models))
@@ -1879,6 +1881,48 @@ async fn export_session(
     .await
     .map_err(|e| AppError::internal(e.to_string()))?
     .map_err(|e| AppError::bad_request("export_failed", e.to_string()))?;
+    Ok(Json(resp))
+}
+
+async fn export_session_lora(
+    State(state): State<DaemonState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<ExportLoraRequest>,
+) -> Result<Json<ExportLoraResponse>, AppError> {
+    let (cp_path, fmt, session_patches, patches_stale) = if let Some(sess) = state
+        .inner
+        .registry
+        .lock()
+        .unwrap()
+        .active
+        .get(&id)
+        .cloned()
+    {
+        (
+            sess.checkpoint_path.clone(),
+            sess.checkpoint_format,
+            sess.active_patches(),
+            sess.meta.lock().unwrap().patches_stale,
+        )
+    } else if let Some(rec) = self_history(&state, &id) {
+        rec
+    } else {
+        return Err(AppError::not_found(format!("session not found: {id}")));
+    };
+    if req.patches.is_none() && patches_stale {
+        return Err(AppError::conflict(
+            "session_patches_stale",
+            "session patch history is stale after scaled-delta; supply explicit patches or restore and re-apply edits before exporting",
+        ));
+    }
+    let output = PathBuf::from(&req.output_path);
+    let root = state.inner.config.approved_export_root.clone();
+    let resp = tokio::task::spawn_blocking(move || {
+        export_lora(&cp_path, fmt, &output, &root, &req, &session_patches)
+    })
+    .await
+    .map_err(|e| AppError::internal(e.to_string()))?
+    .map_err(|e| AppError::bad_request("export_lora_failed", e.to_string()))?;
     Ok(Json(resp))
 }
 

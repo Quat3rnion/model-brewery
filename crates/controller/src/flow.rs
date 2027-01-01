@@ -95,6 +95,7 @@ pub enum FlowStepKind {
     BiprojectedAbliterate,
     Heretic,
     ContrastiveLora,
+    ExportLora,
     ApprovalGate,
     PublishHf,
 }
@@ -108,6 +109,7 @@ impl FlowStepKind {
             Self::BiprojectedAbliterate => "biprojected_abliterate",
             Self::Heretic => "heretic",
             Self::ContrastiveLora => "contrastive_lora",
+            Self::ExportLora => "export_lora",
             Self::ApprovalGate => "approval_gate",
             Self::PublishHf => "publish_hf",
         }
@@ -154,6 +156,7 @@ pub enum StepOutputKind {
     ScratchId,
     FinalRevisionId,
     PrivateGguf,
+    LoraExportId,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -180,6 +183,8 @@ pub enum ChildRef {
     RotationSearch(String),
     #[serde(rename = "scratch_id")]
     Scratch(String),
+    #[serde(rename = "lora_export_id")]
+    LoraExport(String),
     #[serde(rename = "job_id")]
     Job(String),
     #[serde(rename = "direction_job_id")]
@@ -313,6 +318,7 @@ enum StepOutput {
     Scratch,
     FinalRevision,
     PrivateGguf,
+    LoraExport,
 }
 
 fn valid_step_id(step_id: &str) -> bool {
@@ -684,6 +690,68 @@ fn parse_contrastive_lora_config(
     };
     req.validate_params()
         .map_err(|error| format!("step '{step_id}': invalid contrastive_lora config: {error}"))?;
+    Ok(parsed)
+}
+
+fn default_export_lora_rank() -> usize {
+    64
+}
+
+fn default_export_lora_energy() -> f64 {
+    1.0
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExportLoraStepConfig {
+    #[allow(dead_code)]
+    source: ArtifactBinding,
+    #[serde(default)]
+    format: brewery_worker::weight_source::scratch::lora::Format,
+    #[serde(default)]
+    baseline: brewery_worker::weight_source::scratch::lora::Baseline,
+    #[serde(default = "default_export_lora_rank")]
+    max_rank: usize,
+    #[serde(default)]
+    dtype: brewery_worker::weight_source::scratch::lora::DType,
+    #[serde(default = "default_export_lora_energy")]
+    energy_threshold: f64,
+    #[serde(default)]
+    non_matrix_policy: brewery_worker::weight_source::scratch::lora::NonMatrixPolicy,
+    #[serde(default)]
+    exact_only: bool,
+    #[serde(default)]
+    seed: u64,
+    #[serde(default)]
+    architecture: Option<String>,
+    #[serde(default)]
+    sha256: Option<String>,
+}
+
+fn parse_export_lora_config(step_id: &str, config: &Value) -> Result<ExportLoraStepConfig, String> {
+    let parsed: ExportLoraStepConfig = serde_json::from_value(config.clone())
+        .map_err(|error| format!("step '{step_id}': invalid export_lora config: {error}"))?;
+    if let Some(sha) = parsed.sha256.as_deref()
+        && !brewery_worker::is_digest(sha)
+    {
+        return Err(format!(
+            "step '{step_id}': config.sha256 must be a lowercase SHA-256 digest"
+        ));
+    }
+    let options = brewery_worker::weight_source::scratch::lora::Options {
+        format: parsed.format,
+        baseline: parsed.baseline,
+        max_rank: parsed.max_rank,
+        dtype: parsed.dtype,
+        energy_threshold: parsed.energy_threshold,
+        non_matrix_policy: parsed.non_matrix_policy,
+        exact_only: parsed.exact_only,
+        seed: parsed.seed,
+        architecture: parsed.architecture.clone(),
+    };
+    options
+        .validate()
+        .map_err(|error| format!("step '{step_id}': invalid export_lora config: {error}"))?;
     Ok(parsed)
 }
 
@@ -1064,6 +1132,33 @@ pub fn validate_flow_dag(req: &NewFlow) -> Result<(), String> {
                 parse_contrastive_lora_config(&step.step_id, &step.config)?;
                 StepOutput::Scratch
             }
+            FlowStepKind::ExportLora => {
+                match source_binding(&step.step_id, &step.config)? {
+                    ArtifactBinding::Scratch { .. } => {}
+                    ArtifactBinding::Model { .. } => {
+                        return Err(format!(
+                            "step '{}': export_lora requires a scratch_id or upstream scratch revision",
+                            step.step_id
+                        ));
+                    }
+                    ArtifactBinding::FromStep { from_step, output } => {
+                        let src_idx =
+                            require_ancestor(idx, &step.step_id, &from_step, &by_id, &ancestors)?;
+                        if !matches!(
+                            (output, resolved[src_idx]),
+                            (StepOutputKind::ScratchId, StepOutput::Scratch)
+                                | (StepOutputKind::FinalRevisionId, StepOutput::FinalRevision)
+                        ) {
+                            return Err(format!(
+                                "step '{}': incompatible source output from step '{from_step}' for export_lora",
+                                step.step_id
+                            ));
+                        }
+                    }
+                }
+                parse_export_lora_config(&step.step_id, &step.config)?;
+                StepOutput::LoraExport
+            }
             FlowStepKind::ApprovalGate => {
                 check_optional_bool(&step.step_id, &step.config, "skippable_when_preauthorized")?;
                 if step.config.get("source").is_some() {
@@ -1314,6 +1409,18 @@ fn flow_detail_json(store: &Store, flow_id: &str) -> Result<Value, ApiError> {
                     "sha256": s.sha256,
                 })
             }),
+            ChildRef::LoraExport(eid) => {
+                store.lora_export(eid).map_err(ApiError::storage)?.map(|e| {
+                    json!({
+                        "kind": "lora_export",
+                        "id": e.id,
+                        "manifest_sha256": e.report.manifest_sha256,
+                        "all_exact": e.report.all_exact,
+                        "max_rank_used": e.report.max_rank_used,
+                        "tensors": e.report.tensors.len(),
+                    })
+                })
+            }
             ChildRef::Job(jid) | ChildRef::DirectionJob(jid) => {
                 let kind = if matches!(child, ChildRef::DirectionJob(_)) {
                     "direction_job"
@@ -1527,7 +1634,7 @@ async fn cancel_child(app: &Arc<App>, child: &ChildRef) -> Result<(), ApiError> 
                 }
             }
         }
-        ChildRef::Scratch(_) => {}
+        ChildRef::Scratch(_) | ChildRef::LoraExport(_) => {}
     }
     Ok(())
 }
@@ -1963,6 +2070,17 @@ async fn poll_step(app: &Arc<App>, flow: &Flow, step: &FlowStep) -> Result<PollO
                 ]),
             })
         }),
+        ChildRef::LoraExport(eid) => app.read_store(|store| {
+            let Some(export) = store.lora_export(eid)? else {
+                return Ok(PollOutcome::Failed(format!(
+                    "LoRA export '{eid}' is missing"
+                )));
+            };
+            Ok(PollOutcome::Succeeded {
+                child_ref: None,
+                outputs: lora_export_outputs(&export),
+            })
+        }),
     }
 }
 
@@ -2242,6 +2360,20 @@ fn poll_job(store: &Store, step: &FlowStep, jid: &str) -> Result<PollOutcome, Er
                     }
                     Ok(PollOutcome::Succeeded {
                         child_ref: None,
+                        outputs,
+                    })
+                }
+                FlowStepKind::ExportLora => {
+                    let export_id = result["export_id"].as_str().unwrap_or(jid);
+                    let Some(export) = store.lora_export(export_id)? else {
+                        return Ok(PollOutcome::Failed(format!(
+                            "export_lora job succeeded without LoRA export '{export_id}'"
+                        )));
+                    };
+                    let mut outputs = lora_export_outputs(&export);
+                    outputs.insert("job_id".into(), Value::String(jid.into()));
+                    Ok(PollOutcome::Succeeded {
+                        child_ref: Some(ChildRef::LoraExport(export.id)),
                         outputs,
                     })
                 }
@@ -2767,6 +2899,7 @@ async fn dispatch_step(
         }
         FlowStepKind::Heretic => dispatch_heretic(app, flow, step).await,
         FlowStepKind::ContrastiveLora => dispatch_contrastive_lora(app, flow, step).await,
+        FlowStepKind::ExportLora => dispatch_export_lora(app, flow, step).await,
         FlowStepKind::ApprovalGate => dispatch_approval_gate(app, flow, idx, ancestors),
         FlowStepKind::PublishHf => dispatch_publish_hf(app, flow, idx, ancestors).await,
     };
@@ -2831,10 +2964,12 @@ async fn dispatch_convert(
                         .to_owned();
                     dispatch_scratch_conversion(app, step, scratch_id, headers).await
                 }
-                StepOutputKind::PrivateGguf => Err(DispatchError::permanent(format!(
-                    "step '{}': private_gguf cannot be used as convert input",
-                    step.step_id
-                ))),
+                StepOutputKind::PrivateGguf | StepOutputKind::LoraExportId => {
+                    Err(DispatchError::permanent(format!(
+                        "step '{}': output cannot be used as convert input",
+                        step.step_id
+                    )))
+                }
             }
         }
     }
@@ -3165,9 +3300,9 @@ fn resolve_abliteration_source(
                 StepOutputKind::ScratchId => "scratch_id",
                 StepOutputKind::FinalRevisionId => "final_revision_id",
                 StepOutputKind::ArtifactModelId => "artifact_model_id",
-                StepOutputKind::PrivateGguf => {
+                StepOutputKind::PrivateGguf | StepOutputKind::LoraExportId => {
                     return Err(DispatchError::permanent(format!(
-                        "step '{}': incompatible private_gguf source from step '{from_step}'",
+                        "step '{}': incompatible output binding from step '{from_step}'",
                         step.step_id
                     )));
                 }
@@ -3417,6 +3552,76 @@ async fn dispatch_contrastive_lora(
         child_ref: ChildRef::Job(job_id),
         outputs: BTreeMap::new(),
     })
+}
+
+fn lora_export_outputs(export: &scratch::lora::LoraExport) -> BTreeMap<String, Value> {
+    BTreeMap::from([
+        ("lora_export_id".into(), Value::String(export.id.clone())),
+        (
+            "manifest_sha256".into(),
+            Value::String(export.report.manifest_sha256.clone()),
+        ),
+        ("all_exact".into(), Value::Bool(export.report.all_exact)),
+        ("max_rank_used".into(), json!(export.report.max_rank_used)),
+        ("tensors".into(), json!(export.report.tensors.len())),
+        (
+            "total_parameters".into(),
+            json!(export.report.total_parameters),
+        ),
+    ])
+}
+
+async fn dispatch_export_lora(
+    app: &Arc<App>,
+    flow: &Flow,
+    step: &FlowStep,
+) -> Result<DispatchOutcome, DispatchError> {
+    let cfg =
+        parse_export_lora_config(&step.step_id, &step.config).map_err(DispatchError::permanent)?;
+    let (scratch_id, sha256) = resolve_abliteration_source(app, flow, step, cfg.sha256.clone())?;
+    let req = scratch::lora::ScratchRequest {
+        sha256,
+        format: cfg.format,
+        baseline: cfg.baseline,
+        max_rank: cfg.max_rank,
+        dtype: cfg.dtype,
+        energy_threshold: cfg.energy_threshold,
+        non_matrix_policy: cfg.non_matrix_policy,
+        exact_only: cfg.exact_only,
+        seed: cfg.seed,
+        architecture: cfg.architecture,
+    };
+    let headers = step_headers(&flow.id, &step.step_id);
+    let reply = read_json_response(
+        scratch::lora::export_from_scratch(
+            State(app.clone()),
+            Path(scratch_id),
+            headers,
+            Ok(Json(req)),
+        )
+        .await,
+    )
+    .await?;
+    let resource_id = reply["id"]
+        .as_str()
+        .ok_or_else(|| DispatchError::permanent("export_lora reply missing id"))?
+        .to_owned();
+    let export_row = app
+        .read_store(|store| store.lora_export(&resource_id))
+        .map_err(DispatchError::transient)?;
+    if let Some(export) = export_row {
+        Ok(DispatchOutcome::Succeeded {
+            child_ref: Some(ChildRef::LoraExport(export.id.clone())),
+            outputs: lora_export_outputs(&export),
+            approved_by: None,
+            approved_at_ms: None,
+        })
+    } else {
+        Ok(DispatchOutcome::Started {
+            child_ref: ChildRef::Job(resource_id),
+            outputs: BTreeMap::new(),
+        })
+    }
 }
 
 fn dispatch_approval_gate(
@@ -4796,5 +5001,79 @@ mod tests {
             DispatchError::from_api(ApiError(StatusCode::FORBIDDEN, "denied".into())),
             DispatchError::Permanent(_)
         ));
+    }
+
+    #[test]
+    fn validates_and_rejects_export_lora_steps() {
+        let valid_from_rotation = NewFlow {
+            name: Some("ablit-to-lora".into()),
+            preauthorize_publish: false,
+            fail_fast: true,
+            steps: vec![
+                step(
+                    "scratch",
+                    FlowStepKind::CreateScratch,
+                    &[],
+                    json!({ "source": { "model_id": "lib-1" } }),
+                ),
+                step(
+                    "rot",
+                    FlowStepKind::RotationSearch,
+                    &["scratch"],
+                    json!({
+                        "source": { "from_step": "scratch", "output": "scratch_id" },
+                        "set": "refusal-tune"
+                    }),
+                ),
+                step(
+                    "lora",
+                    FlowStepKind::ExportLora,
+                    &["rot"],
+                    json!({
+                        "source": { "from_step": "rot", "output": "final_revision_id" },
+                        "format": "both",
+                        "max_rank": 32,
+                        "dtype": "bf16",
+                        "exact_only": true
+                    }),
+                ),
+            ],
+        };
+        assert_eq!(validate_flow_dag(&valid_from_rotation), Ok(()));
+
+        let valid_from_direct_scratch = NewFlow {
+            name: None,
+            preauthorize_publish: false,
+            fail_fast: true,
+            steps: vec![step(
+                "lora",
+                FlowStepKind::ExportLora,
+                &[],
+                json!({
+                    "source": { "scratch_id": "scr-1" },
+                    "format": "peft",
+                    "max_rank": 16
+                }),
+            )],
+        };
+        assert_eq!(validate_flow_dag(&valid_from_direct_scratch), Ok(()));
+
+        for bad_cfg in [
+            json!({ "source": { "model_id": "lib-1" } }),
+            json!({ "source": { "scratch_id": "scr-1" }, "max_rank": 0 }),
+            json!({ "source": { "scratch_id": "scr-1" }, "max_rank": 1024 }),
+            json!({ "source": { "scratch_id": "scr-1" }, "sha256": "not-a-digest" }),
+        ] {
+            let req = NewFlow {
+                name: None,
+                preauthorize_publish: false,
+                fail_fast: true,
+                steps: vec![step("lora", FlowStepKind::ExportLora, &[], bad_cfg.clone())],
+            };
+            assert!(
+                validate_flow_dag(&req).is_err(),
+                "expected export_lora config {bad_cfg} to fail"
+            );
+        }
     }
 }
