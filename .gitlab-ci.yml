@@ -67,9 +67,11 @@ stages:
 
 .prep_ubuntu: &prep_ubuntu |
   umask 0022
+  chmod go-w /builds "$(dirname "$CI_PROJECT_DIR")" || true
   chmod -R go-w "$CI_PROJECT_DIR"
   chown -R ubuntu:ubuntu "$CI_PROJECT_DIR"
   install -d -m 0700 -o ubuntu -g ubuntu /home/ubuntu/tmp
+  install -d -m 0755 -o ubuntu -g ubuntu /home/ubuntu/cargo-target
 
 web-checks:
   stage: check
@@ -144,6 +146,7 @@ rust:
         umask 0022
         export PATH="$HOME/.cargo/bin:$PATH"
         export TMPDIR=/home/ubuntu/tmp
+        export CARGO_TARGET_DIR=/home/ubuntu/cargo-target
         export BREWERY_TEST_PYTHON=/opt/strata-venv/bin/python
         cd "'"$CI_PROJECT_DIR"'"
         ./check rust
@@ -226,6 +229,7 @@ coverage:
         umask 0022
         export PATH="$HOME/.cargo/bin:$PATH"
         export TMPDIR=/home/ubuntu/tmp
+        export CARGO_TARGET_DIR=/home/ubuntu/cargo-target
         export BREWERY_TEST_PYTHON=/opt/strata-venv/bin/python
         cd "'"$CI_PROJECT_DIR"'"
         (cd web && npm ci)
