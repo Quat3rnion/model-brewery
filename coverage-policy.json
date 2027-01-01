@@ -1,6 +1,15 @@
 {
   "comment": "Floors are the measured values of 2026-12-25, rounded down. Raise a floor when coverage goes up. Never lower one to make a change pass.",
   "goal": { "lines": 90, "branches": 80 },
+  "unsupported_metrics": {
+    "rust.branches": "Stable rustc (1.99.1) does not support LLVM branch coverage; cargo-llvm-cov --branch requires nightly.",
+    "python": "Python scripts span optional GPU/torch/haiku host suites listed in ci/python-skips.txt and do not have a unified coverage floor."
+  },
+  "exclusions": {
+    "web/src/lib/contract.gen.ts": "Generated from api/openapi.json by npm run contract; checked by ./check contract.",
+    "web/src/**/*.test.ts": "Unit test files.",
+    "web/src/**/*.d.ts": "TypeScript declaration files."
+  },
   "floors": {
     "rust/controller": { "lines": 83 },
     "rust/engine": { "lines": 45 },

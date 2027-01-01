@@ -29,9 +29,11 @@ def version(root=ROOT, tag=None):
             wrong.append(f"{crate.relative_to(root)} does not use version.workspace")
     package = json.loads((root / "web/package.json").read_text())
     lock = json.loads((root / "web/package-lock.json").read_text())
-    for name, found in (("web/package.json", package["version"]),
-                        ("web/package-lock.json", lock["version"]),
-                        ("web/package-lock.json", lock["packages"][""]["version"])):
+    for name, found in (
+        ("web/package.json", package["version"]),
+        ("web/package-lock.json", lock["version"]),
+        ("web/package-lock.json", lock["packages"][""]["version"]),
+    ):
         if found != want:
             wrong.append(f"{name} has {found}")
     install = re.findall(r"(?m)^version=(\S+)$", (root / "INSTALL.md").read_text())
@@ -46,20 +48,19 @@ def version(root=ROOT, tag=None):
 
 def notes(root, wanted):
     text = (root / "CHANGELOG.md").read_text()
-    match = re.search(rf"(?m)^## \[{re.escape(wanted)}\][^\n]*\n(.*?)(?=^## |^\[[^\]\n]+\]: |\Z)",
-                      text, re.S)
+    match = re.search(rf"(?m)^## \[{re.escape(wanted)}\][^\n]*\n(.*?)(?=^## |^\[[^\]\n]+\]: |\Z)", text, re.S)
     if not match or not match[1].strip():
         sys.exit(f"CHANGELOG.md has no section for {wanted}.")
     body = match[1].strip()
     # Keep the reference links, such as [#13], that the section uses.
-    links = [line for line in re.findall(r"(?m)^\[#\d+\]: \S+$", text)
-             if line.split(":")[0] in body]
+    links = [line for line in re.findall(r"(?m)^\[#\d+\]: \S+$", text) if line.split(":")[0] in body]
     return "\n\n".join(filter(None, [WARNING.strip(), body, "\n".join(links)])) + "\n"
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__,
-                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("version").add_argument("--tag")
     commands.add_parser("notes").add_argument("version")

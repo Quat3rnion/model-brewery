@@ -1,0 +1,11 @@
+{
+  "comment": "Additional SPDX licenses accepted for resolved web/package-lock.json packages beyond deny.toml [licenses].allow.",
+  "allow": [
+    "0BSD",
+    "OFL-1.1"
+  ],
+  "dev_allow": {
+    "BlueOak-1.0.0": "Permissive license used by dev-only lint dependencies (minimatch, @isaacs/nonrecursive-glob-match).",
+    "MPL-2.0": "Dev/build/test tools only (lightningcss, axe-core); never bundled into runtime output."
+  }
+}

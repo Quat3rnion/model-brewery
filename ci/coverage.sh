@@ -24,6 +24,7 @@ mkdir -p "$out"
 cargo llvm-cov clean --workspace
 cargo test --workspace --locked
 cargo llvm-cov report --json --summary-only --output-path "$out/rust.json"
+cargo llvm-cov report --cobertura --output-path "$out/rust-cobertura.xml"
 (cd web && npm test -- --coverage)
 
 python3 ci/coverage.py --policy coverage-policy.json \

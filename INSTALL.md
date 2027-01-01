@@ -17,7 +17,7 @@ A release is a pre-release. Model Brewery is not release-qualified.
 
 ### Release requirements
 
-- Linux x86_64 with glibc 2.39 or later, for example Ubuntu 24.04 or later.
+- Linux x86_64 or aarch64 with glibc 2.39 or later, for example Ubuntu 24.04 or later.
   For an older system, [build from source](#get-the-source).
 - A working systemd user manager.
 - The shared libraries of SQLite, libstdc++ and libgomp.
@@ -33,10 +33,12 @@ Choose the version on the
 
 ```sh
 version=0.1.0
+arch="$(uname -m)"
 mkdir -p model-brewery-download && cd model-brewery-download
-gh release download "v$version" --repo Quat3rnion/model-brewery
-sha256sum -c SHA256SUMS
-gh attestation verify "model-brewery-$version-linux-x86_64.tar.gz" \
+gh release download "v$version" --repo Quat3rnion/model-brewery \
+  --pattern "model-brewery-$version-linux-$arch.*" --pattern SHA256SUMS
+grep -E "  model-brewery-$version-linux-$arch\.(tar\.gz|cdx\.json)$" SHA256SUMS | sha256sum -c
+gh attestation verify "model-brewery-$version-linux-$arch.tar.gz" \
   --repo Quat3rnion/model-brewery
 ```
 
@@ -54,6 +56,7 @@ directory, named after its Git revision.
 ```sh
 set -eu
 version=0.1.0
+arch="$(uname -m)"
 base="$HOME/.local/share/model-brewery"
 
 for path in "$base/state" "$base/current"; do
@@ -63,10 +66,10 @@ for path in "$base/state" "$base/current"; do
   fi
 done
 
-sha256sum -c SHA256SUMS
+grep -E "  model-brewery-$version-linux-$arch\.(tar\.gz|cdx\.json)$" SHA256SUMS | sha256sum -c
 mkdir -p "$base/releases"
 unpack="$(mktemp -d "$base/releases/.unpack-XXXXXX")"
-tar -xzf "model-brewery-$version-linux-x86_64.tar.gz" -C "$unpack"
+tar -xzf "model-brewery-$version-linux-$arch.tar.gz" -C "$unpack"
 release="$base/releases/$(cat "$unpack/model-brewery-$version/REVISION")"
 if [ -e "$release" ]; then
   printf 'Release path already exists; inspect it: %s\n' "$release" >&2

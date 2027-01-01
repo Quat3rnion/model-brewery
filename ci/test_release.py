@@ -54,10 +54,12 @@ class Release(unittest.TestCase):
                 release.version(self.root, tag=tag)
 
     def test_a_copy_that_differs_is_refused(self):
-        copies = {"crates/a/Cargo.toml": '[package]\nname = "a"\nversion = "0.2.0"\n',
-                  "web/package.json": '{"version": "0.1.9"}',
-                  "web/package-lock.json": '{"version": "0.2.0", "packages": {"": {"version": "0.1.9"}}}',
-                  "INSTALL.md": "version=0.1.9\n"}
+        copies = {
+            "crates/a/Cargo.toml": '[package]\nname = "a"\nversion = "0.2.0"\n',
+            "web/package.json": '{"version": "0.1.9"}',
+            "web/package-lock.json": '{"version": "0.2.0", "packages": {"": {"version": "0.1.9"}}}',
+            "INSTALL.md": "version=0.1.9\n",
+        }
         for name, text in copies.items():
             before = (self.root / name).read_text()
             self.put(name, text)

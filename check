@@ -16,12 +16,12 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 # One list for each CI job.
-web_checks=(contract types web-test web-build browser)
+web_checks=(contract web-fmt web-lint types web-test web-build browser)
 # The flow tests use a build of the web app.
 web_flows=(web-build flows)
 web=("${web_checks[@]}" flows)
 rust=(fmt clippy rust-test rust-hf)
-tools=(python native kernel-trace)
+tools=(py-fmt py-lint python native kernel-trace)
 security=(scans)
 coverage=(coverage)
 # The release build, its install and one job.
@@ -57,11 +57,22 @@ run_part() {
         scratch_discard_waits_for_a_running_hub_publication
       ;;
     contract) (cd web && npm run contract -- --check) ;;
+    web-fmt) (cd web && npm run format:check) ;;
+    web-lint) (cd web && npm run lint) ;;
     types) (cd web && npm run check) ;;
-    web-test) (cd web && npm test) ;;
+    web-test)
+      if [ -n "${BREWERY_JUNIT_DIR:-}" ]; then
+        mkdir -p "$BREWERY_JUNIT_DIR"
+        (cd web && npm test -- --reporter=default --reporter=junit --outputFile="$BREWERY_JUNIT_DIR/web-unit.xml")
+      else
+        (cd web && npm test)
+      fi
+      ;;
     web-build) (cd web && npm run build) ;;
     flows) (cd web && npm run test:flows -- ${FLOWS_SHARD:+"--shard=$FLOWS_SHARD"}) ;;
     browser) (cd web && npm run test:browser) ;;
+    py-fmt) "$(ci/tool.sh ruff)" format --check . ;;
+    py-lint) "$(ci/tool.sh ruff)" check . ;;
     python) python3 qualification/run_python_tests.py ;;
     native) bash native/test-cpu.sh ;;
     kernel-trace) bash qualification/conversion-kernel-trace-test.sh ;;

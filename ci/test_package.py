@@ -27,8 +27,11 @@ class Package(unittest.TestCase):
 
     def test_a_dirty_tree_is_refused(self):
         def git(*args):
-            subprocess.run(["git", "-C", self.root, "-c", "user.name=a", "-c", "user.email=a@b",
-                            *args], check=True, capture_output=True)
+            subprocess.run(
+                ["git", "-C", self.root, "-c", "user.name=a", "-c", "user.email=a@b", *args],
+                check=True,
+                capture_output=True,
+            )
 
         git("init", "-q")
         self.put("file")
@@ -64,8 +67,10 @@ class Package(unittest.TestCase):
         self.put("bin/a")
         self.put("b")
         package.write_checksums(self.root)
-        self.assertEqual([line.split("  ")[1] for line in
-                          (self.root / "SHA256SUMS").read_text().splitlines()], ["b", "bin/a"])
+        self.assertEqual(
+            [line.split("  ")[1] for line in (self.root / "SHA256SUMS").read_text().splitlines()],
+            ["b", "bin/a"],
+        )
         package.verify_checksums(self.root)
         self.put("extra")
         with self.assertRaisesRegex(SystemExit, "extra"):
@@ -87,18 +92,47 @@ class Package(unittest.TestCase):
         with tarfile.open(fileobj=io.BytesIO(data)) as tar:
             members = tar.getmembers()
         self.assertEqual([m.name for m in members], ["top", "top/a", "top/a/run", "top/z"])
-        self.assertEqual({(m.uid, m.gid, m.uname, m.gname, m.mtime) for m in members},
-                         {(0, 0, "", "", 1700000000)})
+        self.assertEqual(
+            {(m.uid, m.gid, m.uname, m.gname, m.mtime) for m in members}, {(0, 0, "", "", 1700000000)}
+        )
         self.assertEqual([m.mode for m in members], [0o755, 0o755, 0o755, 0o644])
 
     def test_a_bundled_npm_package_needs_its_license_text(self):
-        self.put("node_modules/@a/b/package.json",
-                 json.dumps({"version": "1.0.0", "license": "MIT"}).encode())
+        self.put(
+            "node_modules/@a/b/package.json", json.dumps({"version": "1.0.0", "license": "MIT"}).encode()
+        )
         with self.assertRaisesRegex(SystemExit, "@a/b"):
             package.npm_packages(self.root / "node_modules", ["@a/b"])
         self.put("node_modules/@a/b/license", b"MIT text")
-        self.assertEqual(package.npm_packages(self.root / "node_modules", ["@a/b"]),
-                         [("@a/b", "1.0.0", "MIT", "MIT text")])
+        self.assertEqual(
+            package.npm_packages(self.root / "node_modules", ["@a/b"]), [("@a/b", "1.0.0", "MIT", "MIT text")]
+        )
+
+    def test_resolve_target_supports_x86_64_and_aarch64(self):
+        self.assertEqual(
+            package.resolve_target(None, host_machine="x86_64"),
+            ("x86_64", "x86_64-unknown-linux-gnu", 62, False),
+        )
+        self.assertEqual(
+            package.resolve_target(None, host_machine="aarch64"),
+            ("aarch64", "aarch64-unknown-linux-gnu", 183, False),
+        )
+        self.assertEqual(
+            package.resolve_target("aarch64-unknown-linux-gnu", host_machine="x86_64"),
+            ("aarch64", "aarch64-unknown-linux-gnu", 183, True),
+        )
+        with self.assertRaisesRegex(SystemExit, "unsupported"):
+            package.resolve_target("riscv64gc-unknown-linux-gnu", host_machine="x86_64")
+
+    def test_check_elf_arch_verifies_machine_header(self):
+        header_x64 = b"\x7fELF\x02\x01\x01" + b"\x00" * 11 + (62).to_bytes(2, "little")
+        header_arm = b"\x7fELF\x02\x01\x01" + b"\x00" * 11 + (183).to_bytes(2, "little")
+        bin_x64 = self.put("bin/x64", header_x64, 0o755)
+        bin_arm = self.put("bin/arm", header_arm, 0o755)
+        package.check_elf_arch(bin_x64, 62)
+        package.check_elf_arch(bin_arm, 183)
+        with self.assertRaisesRegex(SystemExit, "ELF machine"):
+            package.check_elf_arch(bin_x64, 183)
 
 
 if __name__ == "__main__":

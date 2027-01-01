@@ -31,15 +31,22 @@ Run one command from the repository root before you open a pull request:
 ./check
 ```
 
-It runs clippy, the Rust tests, the web checks and browser tests, the Python and native tests, the security scans, the coverage measurement, and the package test. It is slow. It downloads pinned versions of gitleaks, cargo-deny and cargo-llvm-cov into your cache directory and checks their SHA-256. It adds the `llvm-tools-preview` component to the toolchain.
+It runs Rust formatting and clippy, the Rust tests, the web format, lint, type, unit, build, flow and browser tests, the Python format, lint and unit tests, the native tests, the security and dependency license scans, the coverage measurement, and the package test. It is slow. It downloads pinned versions of gitleaks, cargo-deny, cargo-llvm-cov and ruff into your cache directory and checks their SHA-256. It adds the `llvm-tools-preview` component to the toolchain.
 
 - `./check --fast` leaves out the flow and browser tests, the Hugging Face job tests, the native tests, coverage and the package test.
 - `./check package` builds the release package, installs it into a temporary `HOME` and runs one job. It needs a clean tree and prints SKIP otherwise.
-- `./check rust`, `./check web`, `./check tools` or `./check security` runs the checks of one CI job. A part name, such as `./check clippy` or `./check coverage`, runs that part only.
+- `./check rust`, `./check web`, `./check tools` or `./check security` runs the checks of one CI job. A part name, such as `./check clippy`, `./check web-lint`, `./check py-lint` or `./check coverage`, runs that part only.
+- Both [`.github/workflows/web.yml`](.github/workflows/web.yml) and [`.gitlab-ci.yml`](.gitlab-ci.yml) run the same `./check` jobs.
 
 The Python runner prints a SKIP line for each file whose packages your host does not have. In CI, a skipped file that [`ci/python-skips.txt`](ci/python-skips.txt) does not name fails the run. The Strata writer test uses `/usr/bin/python3`, or the interpreter in `BREWERY_TEST_PYTHON`, with `numpy` and `zstandard`.
 
-Format the Rust code with `cargo fmt --all`. The check refuses unformatted code.
+Format code before you commit:
+
+- Rust: `cargo fmt --all`
+- Web: `npm --prefix web run format` (lint with `npm --prefix web run lint`)
+- Python: `"$(ci/tool.sh ruff)" format .` (lint with `"$(ci/tool.sh ruff)" check .`)
+
+The check refuses unformatted code.
 
 ## Changes
 
@@ -49,7 +56,7 @@ Format the Rust code with `cargo fmt --all`. The check refuses unformatted code.
 
 Tests must not need paths that exist only on your host.
 
-[`coverage-policy.json`](coverage-policy.json) holds the coverage floors for each Rust crate and for the web app, and the goal of 90% lines and 80% branches. Do not lower a floor without approval.
+[`coverage-policy.json`](coverage-policy.json) holds the coverage floors for each Rust crate and for the web app, the goal of 90% lines and 80% branches, and the documented rationales for unsupported metrics (Rust branch coverage requires nightly; Python has host-dependent suites) and exclusions (`web/src/lib/contract.gen.ts`, tests, and `.d.ts` files). Do not lower a floor without approval.
 
 For web interface changes, follow [DESIGN.md](DESIGN.md).
 
@@ -99,9 +106,9 @@ The version has one source: `[workspace.package] version` in [`Cargo.toml`](Carg
 The [release workflow](.github/workflows/release.yml) then:
 
 - refuses a tag that differs from the version, is not on `main`, or has no passed CI run of `main`;
-- builds the package on Ubuntu 24.04 with the pinned toolchain ([`deploy/package.py`](deploy/package.py));
-- tests the package in a new job: it installs it as INSTALL.md says, as a normal user in a clean Ubuntu container, and runs one local job;
-- publishes a GitHub release, marked as a pre-release, with the tarball, `SHA256SUMS`, the SBOM, the CHANGELOG section and a build provenance attestation.
+- builds the Linux `x86_64` and `aarch64` packages on Ubuntu 24.04 with the pinned toolchain ([`deploy/package.py`](deploy/package.py));
+- tests each platform package natively in a clean Ubuntu 24.04 container: it installs it as INSTALL.md says, as a normal user, and runs one local job;
+- publishes a GitHub release, marked as a pre-release, with both platform tarballs, combined `SHA256SUMS`, CycloneDX SBOMs, the CHANGELOG section and build provenance attestations. GitLab CI (`.gitlab-ci.yml`) also builds and bundles both Linux `x86_64` and `aarch64` packages on version tags or manual `RELEASE_DRY_RUN=1` runs.
 
 A release is not release-qualified. Do not remove that statement from the notes.
 
