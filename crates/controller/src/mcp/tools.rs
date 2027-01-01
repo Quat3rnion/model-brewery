@@ -614,10 +614,10 @@ impl Server {
                     "Check that an intervention version can export as a llama.cpp control vector, and return its relative download URL."
                 }
                 "export_scratch_lora" => {
-                    "Export a scratch revision's weight modifications (Rogue rotations, Heretic, directional ablation, ROME/MEMIT/AlphaEdit, merges, pruning) as a standalone PEFT SafeTensors and/or GGUF LoRA adapter. baseline root (default) diffs against the Library root; parent diffs one step. Standalone SafeTensors returns the verified export immediately; remote-editor indexed HF queues a protocol 10 job (poll get_job for export_id). Registering the export into the Library is operator-only in the web app. Not release-qualified."
+                    "Export a scratch revision's float-weight delta (Rogue rotations, Heretic, biprojected/directional ablation, merged contrastive LoRA, ROME/MEMIT/AlphaEdit, merges, pruning) as a PEFT SafeTensors and/or GGUF LoRA adapter. baseline root diffs against the Library base; parent diffs one step. Remote-editor indexed HF queues a protocol 10 job (poll get_job for export_id). Library registration is operator-only. Not release-qualified."
                 }
                 "export_rotation_lora" => {
-                    "Export a stored Rogue rotation list directly as a lossless PEFT and/or GGUF LoRA adapter against a pinned Library safetensors or indexed HF Qwen4 MoE base model without copying shards. Poll get_job when queued on a remote editor. Not release-qualified."
+                    "Export a stored Rogue rotation list directly as a lossless PEFT and/or GGUF LoRA adapter against a pinned Library base model. Poll get_job when queued on a remote editor. Not release-qualified."
                 }
                 "list_scratch_loras" => {
                     "List verified LoRA exports created from one scratch revision, newest first."
@@ -1778,9 +1778,9 @@ mod catalog_tests {
         assert!(Arc::ptr_eq(&first, &second), "tools/list should cache Arc");
 
         let serialized = serde_json::to_vec(&*first).unwrap();
-        // Includes the 9 scoped live_* tools (~3.8 KiB).
+        // Includes the 9 scoped live_* tools (~3.8 KiB) and 5 LoRA export tools (~8 KiB).
         assert!(
-            serialized.len() < 170 * 1024,
+            serialized.len() < 180 * 1024,
             "tools/list catalog should be compact, got {} bytes",
             serialized.len()
         );

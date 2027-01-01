@@ -13,9 +13,12 @@
   import type {
     EvaluationSetSummary,
     LiveExportResponse,
+    LiveLoraExportResponse,
     LiveSelfEditRunRecord,
     LiveSessionDetail,
     LiveSessionRecord,
+    LoraDType,
+    LoraFormat,
   } from '../lib/contract.gen';
   import { feed } from '../lib/feed';
   import { formatTime, shortHash } from '../lib/format';
@@ -493,10 +496,28 @@
   let exportToken = $state('');
   let exportError = $state<string | null>(null);
   let exportResult = $state.raw<LiveExportResponse | null>(null);
+  let loraFormat = $state<LoraFormat>('both');
+  let loraMaxRank = $state('64');
+  let loraDtype = $state<LoraDType>('bf16');
+  let loraExactOnly = $state(false);
+  let loraExportError = $state<string | null>(null);
+  let loraExportResult = $state.raw<LiveLoraExportResponse | null>(null);
 
   const exportProblem = $derived(
     session ? exportPathProblem(exportPath, session.checkpoint_path) : 'Select an active session first.',
   );
+
+  const loraExportProblem = $derived.by(() => {
+    if (!session) return 'Select an active session first.';
+    if (session.checkpoint_format !== 'loom') {
+      return 'LoRA export requires a Loom SafeTensors session (HGN checkpoints use checkpoint export).';
+    }
+    const rank = Number(loraMaxRank);
+    if (!Number.isInteger(rank) || rank < 1 || rank > 512) {
+      return 'Max rank must be a whole number from 1 to 512.';
+    }
+    return exportProblem;
+  });
 
   async function runExport() {
     if (!session || exportProblem) return;
@@ -515,6 +536,31 @@
       announcement = `Exported checkpoint to ${exportResult.output_path}.`;
     } catch (err) {
       exportError = errorText(err);
+      throw err;
+    }
+  }
+
+  async function runLoraExport() {
+    if (!session || loraExportProblem) return;
+    loraExportError = null;
+    const token = exportToken;
+    exportToken = '';
+    try {
+      const payload = {
+        output_path: exportPath.trim(),
+        ...(sessionRun?.summary?.registered_eval && scorecard?.verdict === 'passed'
+          ? { run_id: sessionRun.id }
+          : {}),
+        ...(exportLabel.trim() ? { label: exportLabel.trim() } : {}),
+        format: loraFormat,
+        max_rank: Number(loraMaxRank),
+        dtype: loraDtype,
+        exact_only: loraExactOnly,
+      };
+      loraExportResult = await api.liveExportLora(session.id, payload, token);
+      announcement = `Exported LoRA adapter to ${loraExportResult.output_path}.`;
+    } catch (err) {
+      loraExportError = errorText(err);
       throw err;
     }
   }
@@ -1368,6 +1414,72 @@
               {/if}
             </p>
           {/if}
+
+          <details class="disclosure">
+            <summary class="small">Export as LoRA adapter (Loom SafeTensors)</summary>
+            <div class="stack inner">
+              <p class="xs muted">
+                Factorizes {scorecard?.verdict === 'passed' && sessionRun ? `the winning diff from run ${shortHash(sessionRun.id)}` : 'the active live patches'}
+                against the base Loom SafeTensors checkpoint into PEFT and/or GGUF LoRA adapters at the output path above.
+                Exported adapters are recorded in Model Brewery and are {NOT_RELEASE_QUALIFIED}.
+              </p>
+              <div class="grid-3">
+                <div class="field">
+                  <label for="lv-lora-format">Adapter format</label>
+                  <select id="lv-lora-format" class="input" bind:value={loraFormat}>
+                    <option value="both">PEFT + GGUF</option>
+                    <option value="peft">PEFT SafeTensors</option>
+                    <option value="gguf">llama.cpp GGUF</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="lv-lora-rank">Max rank</label>
+                  <input id="lv-lora-rank" class="input num" type="number" min="1" max="512" bind:value={loraMaxRank} />
+                </div>
+                <div class="field">
+                  <label for="lv-lora-dtype">Storage dtype</label>
+                  <select id="lv-lora-dtype" class="input" bind:value={loraDtype}>
+                    <option value="bf16">BF16</option>
+                    <option value="f16">FP16</option>
+                    <option value="f32">FP32</option>
+                  </select>
+                </div>
+              </div>
+              <label class="check small">
+                <input type="checkbox" bind:checked={loraExactOnly} />
+                Require exact low-rank reconstruction (fail if any tensor exceeds max rank)
+              </label>
+              <div class="row">
+                <Confirm
+                  trigger="Export LoRA"
+                  name="Confirm LoRA export"
+                  keep="Cancel LoRA export"
+                  confirm="Confirm LoRA export"
+                  busyLabel="Exporting LoRA…"
+                  disabled={!sessionActive || !!loraExportProblem}
+                  action={runLoraExport}
+                  next={() => heading}
+                >
+                  Writes a LoRA adapter ({loraFormat}, rank ≤ {loraMaxRank}, {loraDtype}) to <span class="mono break">{exportPath.trim()}</span>. Output is {NOT_RELEASE_QUALIFIED}.
+                </Confirm>
+                {#if loraExportProblem && sessionActive}
+                  <span class="xs muted">{loraExportProblem}</span>
+                {/if}
+              </div>
+              {#if loraExportError}
+                <p class="note bad small" role="alert">{loraExportError}</p>
+              {/if}
+              {#if loraExportResult}
+                <p class="note info small break">
+                  Exported LoRA <span class="mono">{shortHash(loraExportResult.lora_export.id)}</span> to
+                  <span class="mono">{loraExportResult.output_path}</span>
+                  ({loraExportResult.patches_applied} patch(es), rank ≤ {loraExportResult.report.max_rank_used},
+                  {loraExportResult.report.all_exact ? 'exact' : 'low-rank fit'},
+                  {loraExportResult.qualification_notice || NOT_RELEASE_QUALIFIED}).
+                </p>
+              {/if}
+            </div>
+          </details>
         </div>
       {/if}
     </div>

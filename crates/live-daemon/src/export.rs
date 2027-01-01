@@ -1,5 +1,6 @@
 use crate::protocol::{
-    CheckpointFormat, ExportRequest, ExportResponse, NOT_RELEASE_QUALIFIED, PatchRecord, now_ms,
+    CheckpointFormat, ExportLoraRequest, ExportLoraResponse, ExportRequest, ExportResponse,
+    NOT_RELEASE_QUALIFIED, PatchRecord, now_ms,
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -440,4 +441,69 @@ pub fn export_checkpoint(
         CheckpointFormat::Hgn => export_hgn_v2(source_path, &target, patches, req.label.as_deref()),
         CheckpointFormat::Loom => export_loom(source_path, &target, patches, req.label.as_deref()),
     }
+}
+
+/// Export live weight patches from a SafeTensors (Loom) checkpoint directly as PEFT and/or
+/// GGUF LoRA adapter(s) under `approved_export_root` without copying untouched shards.
+pub fn export_lora(
+    source_path: &Path,
+    checkpoint_format: CheckpointFormat,
+    output_path: &Path,
+    approved_export_root: &Path,
+    req: &ExportLoraRequest,
+    session_patches: &[PatchRecord],
+) -> Result<ExportLoraResponse> {
+    ensure!(
+        checkpoint_format == CheckpointFormat::Loom,
+        "LoRA export requires a SafeTensors (Loom) checkpoint; packed HGN v2 checkpoints are not supported"
+    );
+    req.options.validate()?;
+    let patches = req.patches.as_deref().unwrap_or(session_patches);
+    ensure!(
+        !patches.is_empty(),
+        "no live weight patches to export as LoRA"
+    );
+    let mut decoded = Vec::with_capacity(patches.len());
+    for patch in patches {
+        let bytes = decode_patch(patch)?;
+        decoded.push((patch.source_file.clone(), patch.source_offset, bytes));
+    }
+
+    let target = validate_output_path(output_path, approved_export_root, source_path)?;
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create(&target)?;
+
+    let result = (|| -> Result<ExportLoraResponse> {
+        let report = brewery_worker::weight_source::scratch::lora::export_patched_safetensors_dir(
+            source_path,
+            &decoded,
+            &target,
+            &req.options,
+            || Ok(()),
+        )?;
+        let prov_path = target.join("brewery-live-lora-export.json");
+        let provenance = json!({
+            "schema": "brewery.live-lora-export.v1",
+            "output_path": target.display().to_string(),
+            "patches_applied": patches.len(),
+            "label": req.label,
+            "manifest_sha256": report.manifest_sha256,
+            "created_at_ms": now_ms(),
+            "release_qualified": false,
+            "qualification_notice": NOT_RELEASE_QUALIFIED,
+        });
+        write_provenance(&prov_path, &provenance)?;
+        Ok(ExportLoraResponse {
+            output_path: target.display().to_string(),
+            patches_applied: patches.len(),
+            provenance_path: Some(prov_path.display().to_string()),
+            report,
+            release_qualified: false,
+            qualification_notice: NOT_RELEASE_QUALIFIED.into(),
+        })
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&target);
+    }
+    result
 }

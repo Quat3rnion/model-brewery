@@ -29,7 +29,7 @@
         <dt>Lock SHA-256</dt><dd class="mono break">{text(runtime.lock_sha256)}</dd>
       {/if}
       {#if childId}
-        <dt>Output</dt><dd><a href="#/edits?rev={encodeURIComponent(childId)}">Imported child</a></dd>
+        <dt>Output</dt><dd><a href="#/edits?rev={encodeURIComponent(childId)}">Imported child</a> · <a href="#/edits?rev={encodeURIComponent(childId)}">Export LoRA</a></dd>
         <dt>Output SHA-256</dt><dd class="mono break">{text(result?.sha256)}</dd>
       {/if}
     </dl>

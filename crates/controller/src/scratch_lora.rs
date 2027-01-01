@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-const MAX_EXPORTS: u32 = 256;
+pub(crate) const MAX_EXPORTS: u32 = 256;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct LoraExport {
@@ -22,6 +22,10 @@ pub struct LoraExport {
     pub scratch_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotation_list_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_run_id: Option<String>,
     pub base_model_id: String,
     pub host: String,
     pub created_at_ms: u64,
@@ -34,26 +38,26 @@ pub struct LoraExport {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ScratchRequest {
-    sha256: String,
+pub(crate) struct ScratchRequest {
+    pub(crate) sha256: String,
     #[serde(default)]
-    format: worker_lora::Format,
+    pub(crate) format: worker_lora::Format,
     #[serde(default)]
-    baseline: worker_lora::Baseline,
+    pub(crate) baseline: worker_lora::Baseline,
     #[serde(default = "default_rank")]
-    max_rank: usize,
+    pub(crate) max_rank: usize,
     #[serde(default)]
-    dtype: worker_lora::DType,
+    pub(crate) dtype: worker_lora::DType,
     #[serde(default = "default_energy")]
-    energy_threshold: f64,
+    pub(crate) energy_threshold: f64,
     #[serde(default)]
-    non_matrix_policy: worker_lora::NonMatrixPolicy,
+    pub(crate) non_matrix_policy: worker_lora::NonMatrixPolicy,
     #[serde(default)]
-    exact_only: bool,
+    pub(crate) exact_only: bool,
     #[serde(default)]
-    seed: u64,
+    pub(crate) seed: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    architecture: Option<String>,
+    pub(crate) architecture: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -166,7 +170,7 @@ pub(super) async fn list_for_scratch(
     Ok(Json(json!({"lora_exports": exports})))
 }
 
-pub(super) async fn export_from_scratch(
+pub(crate) async fn export_from_scratch(
     State(app): State<Arc<App>>,
     Path(id): Path<String>,
     headers: HeaderMap,
@@ -195,6 +199,18 @@ pub(super) async fn export_from_scratch(
         if row.is_hgn() || row.is_compiled_program() {
             return Err(conflict(
                 "LoRA export requires standalone SafeTensors or indexed Hugging Face weights",
+            ));
+        }
+        if row
+            .provenance
+            .contrastive_lora
+            .as_ref()
+            .and_then(|v| v.get("merge"))
+            .and_then(Value::as_bool)
+            == Some(false)
+        {
+            return Err(conflict(
+                "unmerged contrastive_lora revision has no merged scratch weights to factorize; re-run with merge=true or use its PEFT adapter directly",
             ));
         }
         if row.sha256 != body.sha256 {
@@ -720,6 +736,8 @@ where
         source_kind: source_kind.into(),
         scratch_id,
         rotation_list_id,
+        live_session_id: None,
+        live_run_id: None,
         base_model_id,
         host,
         created_at_ms: now(),
@@ -778,6 +796,8 @@ pub(crate) fn finish(
         source_kind: bound.source_kind,
         scratch_id: bound.scratch_id,
         rotation_list_id: bound.rotation_list_id,
+        live_session_id: None,
+        live_run_id: None,
         base_model_id: bound.base_model_id,
         host: job.host.clone(),
         created_at_ms: now(),

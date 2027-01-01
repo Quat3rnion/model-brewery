@@ -673,6 +673,276 @@ pub fn export_rotation_indexed(
     )
 }
 
+/// Export LoRA adapter(s) directly from a SafeTensors checkpoint directory (e.g. a Loom
+/// parameter directory from Halogen live self-editing) and in-memory byte patches
+/// `(relative_posix_file, byte_offset, patched_bytes)`.
+///
+/// Streams only the SafeTensors files and tensors overlapped by patches, requiring no
+/// full-checkpoint copy.
+pub fn export_patched_safetensors_dir(
+    source_dir: &Path,
+    patches: &[(String, u64, Vec<u8>)],
+    out_dir: &Path,
+    options: &Options,
+    mut check: impl FnMut() -> Result<()>,
+) -> Result<Report> {
+    options.validate()?;
+    ensure!(
+        !patches.is_empty(),
+        "live LoRA export requires at least one weight patch"
+    );
+
+    let mut by_file = std::collections::BTreeMap::<String, Vec<(u64, &[u8])>>::new();
+    for (rel, offset, bytes) in patches {
+        ensure!(
+            !rel.is_empty()
+                && !rel.starts_with('/')
+                && !rel.contains('\\')
+                && !rel.chars().any(char::is_control)
+                && rel.split('/').all(|part| !matches!(part, "" | "." | "..")),
+            "invalid relative patch file path: {rel}"
+        );
+        if !bytes.is_empty() {
+            by_file
+                .entry(rel.clone())
+                .or_default()
+                .push((*offset, bytes.as_slice()));
+        }
+    }
+    ensure!(
+        !by_file.is_empty(),
+        "live LoRA export patches contain no modified bytes"
+    );
+
+    let config_json = {
+        let cfg_path = source_dir.join("config.json");
+        std::fs::read(&cfg_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+    };
+    let arch = resolve_architecture(config_json.as_ref(), options)?;
+
+    let mut base_hash = Sha256::new();
+    let mut rev_hash = Sha256::new();
+    let mut factorized = Vec::new();
+    let mut skipped = Vec::new();
+
+    for (rel, shard_patches) in &by_file {
+        check()?;
+        let shard_path = source_dir.join(rel);
+        let mut file =
+            open_regular(&shard_path).with_context(|| format!("open SafeTensors shard {rel}"))?;
+        let file_size = file.metadata()?.len();
+        let header = Header::read(&mut file, file_size, super::super::LIMIT)
+            .with_context(|| format!("read SafeTensors header for {rel}"))?;
+
+        for (offset, bytes) in shard_patches {
+            let end = offset
+                .checked_add(bytes.len() as u64)
+                .context("patch offset overflow")?;
+            ensure!(
+                *offset >= header.payload_start && end <= file_size,
+                "patch range [{offset}, {end}) falls outside SafeTensors payload in {rel}"
+            );
+        }
+
+        // Fingerprint touched shard headers + touched tensor regions deterministically.
+        base_hash.update(rel.as_bytes());
+        base_hash.update(b"\0");
+        rev_hash.update(rel.as_bytes());
+        rev_hash.update(b"\0");
+
+        for (name, tensor) in &header.entries {
+            let t_start = header.payload_start + tensor.data_offsets[0];
+            let t_end = header.payload_start + tensor.data_offsets[1];
+            let overlapping: Vec<(u64, &[u8])> = shard_patches
+                .iter()
+                .copied()
+                .filter(|(off, bytes)| {
+                    let p_end = off.saturating_add(bytes.len() as u64);
+                    *off < t_end && p_end > t_start
+                })
+                .collect();
+            if overlapping.is_empty() {
+                continue;
+            }
+            check()?;
+            ensure!(
+                factorized.len() + skipped.len() < MAX_TENSORS,
+                "modified tensor count exceeds {MAX_TENSORS}"
+            );
+            let t_size = (t_end - t_start) as usize;
+            let width = editable_width(&tensor.dtype)?;
+            match tensor.shape.as_slice() {
+                [rows, cols] => {
+                    let elems = rows
+                        .checked_mul(*cols)
+                        .filter(|&n| n > 0 && n <= MAX_MATRIX_ELEMENTS)
+                        .with_context(|| format!("matrix {name} exceeds LoRA extraction limit"))?;
+                    ensure!(
+                        elems as usize * width == t_size,
+                        "tensor byte length mismatch for {name}"
+                    );
+                    let mut base_bytes = vec![0u8; t_size];
+                    file.seek(SeekFrom::Start(t_start))?;
+                    file.read_exact(&mut base_bytes)?;
+                    let mut rev_bytes = base_bytes.clone();
+                    apply_overlapping_patches(&mut rev_bytes, t_start, &overlapping);
+                    base_hash.update(&base_bytes);
+                    rev_hash.update(&rev_bytes);
+                    if base_bytes == rev_bytes {
+                        continue;
+                    }
+                    let delta = decode_delta_slices(&base_bytes, &rev_bytes, &tensor.dtype, width)?;
+                    if let Some(f) =
+                        factor::factorize_2d(&delta, *rows as usize, *cols as usize, options)?
+                    {
+                        push_2d_factor(
+                            name,
+                            &tensor.dtype,
+                            *rows,
+                            *cols,
+                            f,
+                            options,
+                            &mut factorized,
+                        )?;
+                    }
+                }
+                [experts, rows, cols] => {
+                    let slice_elems = rows
+                        .checked_mul(*cols)
+                        .filter(|&n| n > 0 && n <= MAX_MATRIX_ELEMENTS)
+                        .with_context(|| {
+                            format!("3D expert matrix {name} exceeds extraction limit")
+                        })?;
+                    let slice_bytes = slice_elems as usize * width;
+                    ensure!(
+                        (*experts as usize) * slice_bytes == t_size,
+                        "3D tensor byte length mismatch for {name}"
+                    );
+                    let mut per_expert: Vec<Option<factor::Factor2d>> =
+                        vec![None; *experts as usize];
+                    for (e, slot) in per_expert.iter_mut().enumerate() {
+                        let e_start = t_start + (e * slice_bytes) as u64;
+                        let e_end = e_start + slice_bytes as u64;
+                        let e_patches: Vec<(u64, &[u8])> = overlapping
+                            .iter()
+                            .copied()
+                            .filter(|(off, bytes)| {
+                                let p_end = off.saturating_add(bytes.len() as u64);
+                                *off < e_end && p_end > e_start
+                            })
+                            .collect();
+                        if e_patches.is_empty() {
+                            continue;
+                        }
+                        check()?;
+                        let mut base_bytes = vec![0u8; slice_bytes];
+                        file.seek(SeekFrom::Start(e_start))?;
+                        file.read_exact(&mut base_bytes)?;
+                        let mut rev_bytes = base_bytes.clone();
+                        apply_overlapping_patches(&mut rev_bytes, e_start, &e_patches);
+                        base_hash.update(&base_bytes);
+                        rev_hash.update(&rev_bytes);
+                        if base_bytes == rev_bytes {
+                            continue;
+                        }
+                        let delta =
+                            decode_delta_slices(&base_bytes, &rev_bytes, &tensor.dtype, width)?;
+                        *slot =
+                            factor::factorize_2d(&delta, *rows as usize, *cols as usize, options)?;
+                    }
+                    push_3d_factor(
+                        name,
+                        &tensor.dtype,
+                        *experts,
+                        *rows,
+                        *cols,
+                        per_expert,
+                        options,
+                        &mut factorized,
+                    )?;
+                }
+                _ => {
+                    let mut base_bytes = vec![0u8; t_size];
+                    file.seek(SeekFrom::Start(t_start))?;
+                    file.read_exact(&mut base_bytes)?;
+                    let mut rev_bytes = base_bytes.clone();
+                    apply_overlapping_patches(&mut rev_bytes, t_start, &overlapping);
+                    base_hash.update(&base_bytes);
+                    rev_hash.update(&rev_bytes);
+                    if base_bytes == rev_bytes {
+                        continue;
+                    }
+                    let delta = decode_delta_slices(&base_bytes, &rev_bytes, &tensor.dtype, width)?;
+                    let delta_l2 = delta.iter().map(|d| d * d).sum::<f64>().sqrt();
+                    match options.non_matrix_policy {
+                        NonMatrixPolicy::Error => {
+                            bail!(
+                                "modified non-matrix tensor {name} (shape {:?}, delta L2 {delta_l2:.6}) cannot be represented as a LoRA; set non_matrix_policy to \"skip\" to omit it",
+                                tensor.shape
+                            );
+                        }
+                        NonMatrixPolicy::Skip => {
+                            skipped.push(SkippedTensor {
+                                name: name.to_owned(),
+                                shape: tensor.shape.clone(),
+                                dtype: tensor.dtype.clone(),
+                                reason: "non-matrix tensor".into(),
+                                delta_l2,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let base_sha = format!("{:x}", base_hash.finalize());
+    let rev_sha = format!("{:x}", rev_hash.finalize());
+    finalize_export(
+        out_dir, &base_sha, &rev_sha, options, arch, factorized, skipped,
+    )
+}
+
+fn apply_overlapping_patches(buf: &mut [u8], region_start: u64, patches: &[(u64, &[u8])]) {
+    let region_end = region_start + buf.len() as u64;
+    for &(off, bytes) in patches {
+        let p_end = off + bytes.len() as u64;
+        let lo = off.max(region_start);
+        let hi = p_end.min(region_end);
+        if lo < hi {
+            let src_lo = (lo - off) as usize;
+            let dst_lo = (lo - region_start) as usize;
+            let len = (hi - lo) as usize;
+            buf[dst_lo..dst_lo + len].copy_from_slice(&bytes[src_lo..src_lo + len]);
+        }
+    }
+}
+
+fn decode_delta_slices(
+    base_bytes: &[u8],
+    rev_bytes: &[u8],
+    dtype: &str,
+    width: usize,
+) -> Result<Vec<f64>> {
+    let mut out = Vec::with_capacity(base_bytes.len() / width);
+    for (ca, cb) in base_bytes
+        .chunks_exact(width)
+        .zip(rev_bytes.chunks_exact(width))
+    {
+        if ca == cb {
+            out.push(0.0);
+        } else {
+            let va = decode(dtype, ca);
+            let vb = decode(dtype, cb);
+            ensure!(va.is_finite() && vb.is_finite(), "non-finite weight value");
+            out.push(vb - va);
+        }
+    }
+    Ok(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn extract_tensor_from_pair(
     name: &str,
@@ -1752,5 +2022,63 @@ mod tests {
         assert_eq!(f.rank, 3);
         assert!(f.exact);
         assert!(f.relative_frobenius_error < 1e-5);
+    }
+
+    #[test]
+    fn patched_safetensors_dir_exports_exact_lora_for_live_loom_patches() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let loom_dir = root.join("loom-model");
+        std::fs::create_dir_all(loom_dir.join("parameter")).unwrap();
+        std::fs::write(loom_dir.join("config.json"), r#"{"model_type":"llama"}"#).unwrap();
+
+        let vals: Vec<f64> = (0..48).map(|i| ((i as f64) - 24.0) * 0.25).collect();
+        let base_raw = bf16_bytes(&vals);
+        let shard_rel = "parameter/layer0.safetensors";
+        let shard_path = loom_dir.join(shard_rel);
+        write_fixture(
+            &shard_path,
+            &[(
+                "model.layers.0.mlp.down_proj.weight",
+                "BF16",
+                vec![6, 8],
+                base_raw.clone(),
+            )],
+        );
+
+        // Locate payload start and patch two elements in column 2.
+        let mut f = File::open(&shard_path).unwrap();
+        let f_len = f.metadata().unwrap().len();
+        let h = Header::read(&mut f, f_len, 1 << 20).unwrap();
+        let t = &h.entries["model.layers.0.mlp.down_proj.weight"];
+        let t_start = h.payload_start + t.data_offsets[0];
+        let patched_val = bf16_bytes(&[3.5]);
+        let patches = vec![
+            (shard_rel.to_owned(), t_start + 2 * 2, patched_val.clone()),
+            (shard_rel.to_owned(), t_start + (8 + 2) * 2, patched_val),
+        ];
+
+        let out = root.join("live-lora");
+        std::fs::create_dir(&out).unwrap();
+        let rep = export_patched_safetensors_dir(
+            &loom_dir,
+            &patches,
+            &out,
+            &Options {
+                format: Format::Both,
+                dtype: DType::F32,
+                exact_only: true,
+                ..Options::default()
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(rep.all_exact);
+        assert_eq!(rep.tensors.len(), 1);
+        assert_eq!(rep.tensors[0].rank, 1);
+        assert_eq!(rep.tensors[0].method, "exact_sparse_columns");
+        assert_eq!(rep.architecture.as_deref(), Some("llama"));
+        assert!(out.join("peft/adapter_model.safetensors").is_file());
+        assert!(out.join("adapter.gguf").is_file());
     }
 }

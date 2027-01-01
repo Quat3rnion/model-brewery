@@ -2283,6 +2283,7 @@ async fn image_pins_reject_mismatched_caller_overrides() {
 #[tokio::test]
 async fn isolated_loom_allows_missing_cache_n_but_rejects_nonzero_and_waits_for_models() {
     let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("exports")).unwrap();
     let loom_dir = dir.path().join("loom-pkg");
     fs::create_dir_all(&loom_dir).unwrap();
     fs::write(loom_dir.join("model.json"), "{}").unwrap();
@@ -2372,4 +2373,185 @@ async fn isolated_loom_allows_missing_cache_n_but_rejects_nonzero_and_waits_for_
     assert_eq!(ask_stale["code"], "stale_kv_cache");
 
     state.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn export_lora_writes_peft_and_gguf_for_loom_and_rejects_hgn() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("exports")).unwrap();
+    let loom_dir = dir.path().join("loom-pkg");
+    let param_dir = loom_dir.join("parameter");
+    fs::create_dir_all(&param_dir).unwrap();
+    fs::write(
+        loom_dir.join("config.json"),
+        serde_json::to_vec(&json!({
+            "model_type": "llama",
+            "architectures": ["LlamaForCausalLM"]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(loom_dir.join("model.json"), "{}").unwrap();
+
+    // 4x4 float32 matrix tensor in SafeTensors shard.
+    let base: Vec<f32> = (0..16).map(|i| (i as f32) * 0.25 - 1.0).collect();
+    let base_bytes: Vec<u8> = base.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let header = json!({
+        "model.layers.0.mlp.down_proj.weight": {
+            "dtype": "F32",
+            "shape": [4, 4],
+            "data_offsets": [0, base_bytes.len()],
+        }
+    });
+    let hdr_bytes = serde_json::to_vec(&header).unwrap();
+    let data_base = 8 + hdr_bytes.len();
+    let mut shard = Vec::with_capacity(data_base + base_bytes.len());
+    shard.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
+    shard.extend_from_slice(&hdr_bytes);
+    shard.extend_from_slice(&base_bytes);
+    fs::write(param_dir.join("shard-00001.safetensors"), &shard).unwrap();
+
+    // Apply a rank-1 delta to row 1 (4 floats at offset 4*4 = 16 bytes into payload).
+    let mut patched_row1 = [0.0f32; 4];
+    for c in 0..4 {
+        patched_row1[c] = base[4 + c] + 0.5 * ((c + 1) as f32);
+    }
+    let patch_bytes: Vec<u8> = patched_row1.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+    let (probe, probe_state) = FakeProbe::new(191, 951);
+    probe_state.lock().unwrap().relay_handler = Some(Box::new(|params| {
+        let path = params["path"].as_str().unwrap_or("");
+        let body = if path == "/v1/models" {
+            json!({"data": [{"id": "loom-mock"}]})
+        } else {
+            json!({"status": "ok"})
+        };
+        Ok(json!({
+            "status": 200,
+            "headers": {"content-type": "application/json"},
+            "body_b64": B64.encode(serde_json::to_vec(&body).unwrap()),
+        }))
+    }));
+    let docker = Arc::new(FakeDocker {
+        probe: Mutex::new(Some(Arc::new(probe))),
+        ..Default::default()
+    });
+    let state = DaemonState::new(test_config(dir.path(), None), Arc::clone(&docker) as _);
+    let app = router(state.clone());
+
+    let (status, created) = send_json(
+        &app,
+        "POST",
+        "/v1/sessions",
+        Some(TEST_TOKEN),
+        Some(json!({
+            "mode": "isolated",
+            "checkpoint_path": loom_dir.display().to_string(),
+            "checkpoint_format": "loom",
+            "preset": "chat",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "created={created}");
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+
+    let export_dir = dir.path().join("exports").join("live-lora-1");
+    let (status, body) = send_json(
+        &app,
+        "POST",
+        &format!("/v1/sessions/{sid}/export-lora"),
+        Some(TEST_TOKEN),
+        Some(json!({
+            "output_path": export_dir.display().to_string(),
+            "label": "live-rank1",
+            "patches": [{
+                "source_file": "parameter/shard-00001.safetensors",
+                "source_offset": (data_base + 16) as u64,
+                "bytes_b64": B64.encode(&patch_bytes),
+            }],
+            "options": {
+                "format": "both",
+                "max_rank": 4,
+                "dtype": "f32",
+                "exact_only": true,
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "export-lora failed: {body}");
+    assert_eq!(body["patches_applied"], 1);
+    assert_eq!(body["release_qualified"], false);
+    assert_eq!(body["report"]["all_exact"], true);
+    assert_eq!(body["report"]["max_rank_used"], 1);
+    assert!(export_dir.join("peft/adapter_config.json").is_file());
+    assert!(export_dir.join("peft/adapter_model.safetensors").is_file());
+    let gguf_rel = body["report"]["gguf_file"].as_str().unwrap();
+    assert!(export_dir.join(gguf_rel).is_file());
+    assert!(export_dir.join("brewery-live-lora-export.json").is_file());
+
+    // Reject path outside approved_export_root.
+    let outside = dir.path().join("outside-lora");
+    let (status, _) = send_json(
+        &app,
+        "POST",
+        &format!("/v1/sessions/{sid}/export-lora"),
+        Some(TEST_TOKEN),
+        Some(json!({
+            "output_path": outside.display().to_string(),
+            "patches": [{
+                "source_file": "parameter/shard-00001.safetensors",
+                "source_offset": (data_base + 16) as u64,
+                "bytes_b64": B64.encode(&patch_bytes),
+            }],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    state.shutdown_all().await;
+
+    // HGN sessions reject LoRA export cleanly with 400.
+    let hgn_cp = dir.path().join("model.hgn");
+    write_synthetic_hgn_v2(&hgn_cp);
+    let (probe_hgn, _) = FakeProbe::new(192, 952);
+    let docker_hgn = Arc::new(FakeDocker::with_container(
+        sample_container("0", false, &hgn_cp),
+        Arc::new(probe_hgn),
+    ));
+    let state_hgn = DaemonState::new(test_config(dir.path(), None), Arc::clone(&docker_hgn) as _);
+    let app_hgn = router(state_hgn.clone());
+    let (status, created_hgn) = send_json(
+        &app_hgn,
+        "POST",
+        "/v1/sessions",
+        Some(TEST_TOKEN),
+        Some(json!({
+            "mode": "attach",
+            "container_id": "cid-1",
+            "probe_image_id": TEST_PROBE_IMAGE_ID,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let hgn_sid = created_hgn["session_id"].as_str().unwrap().to_owned();
+    let hgn_out = dir.path().join("exports").join("hgn-lora");
+    let (status, err_body) = send_json(
+        &app_hgn,
+        "POST",
+        &format!("/v1/sessions/{hgn_sid}/export-lora"),
+        Some(TEST_TOKEN),
+        Some(json!({
+            "output_path": hgn_out.display().to_string(),
+            "patches": [],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        err_body["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("SafeTensors"),
+        "unexpected error: {err_body}"
+    );
+    state_hgn.shutdown_all().await;
 }

@@ -9,11 +9,11 @@ use axum::{
 };
 use brewery_live_daemon::protocol::{
     AskRequest, AskResponse, CheckRestoreResponse, CheckpointFormat, ContainerInfo,
-    CreateSessionRequest, DaemonCapabilities, EditRequest, EditResponse, ExportRequest,
-    ExportResponse, HandshakeResponse, HeartbeatResponse, NOT_RELEASE_QUALIFIED, PROTOCOL_VERSION,
-    PatchRecord, ProxyChatRequest, ReadRequest, RestoreRequest, RestoreResponse,
-    ScaledDeltaRequest, SessionMode, SessionState, SessionStatus, SnapshotDeltaRequest,
-    TensorQuery, UndoRequest,
+    CreateSessionRequest, DaemonCapabilities, EditRequest, EditResponse, ExportLoraRequest,
+    ExportLoraResponse, ExportRequest, ExportResponse, HandshakeResponse, HeartbeatResponse,
+    NOT_RELEASE_QUALIFIED, PROTOCOL_VERSION, PatchRecord, ProxyChatRequest, ReadRequest,
+    RestoreRequest, RestoreResponse, ScaledDeltaRequest, SessionMode, SessionState, SessionStatus,
+    SnapshotDeltaRequest, TensorQuery, UndoRequest,
 };
 use serde_json::{Value, json};
 use std::{
@@ -65,6 +65,7 @@ struct MockDaemonState {
     delete_calls: usize,
     heartbeat_calls: usize,
     export_requests: Vec<ExportRequest>,
+    export_lora_requests: Vec<ExportLoraRequest>,
     chat_turn: usize,
     last_query: Option<String>,
     sessions_created: usize,
@@ -86,6 +87,7 @@ impl MockDaemonState {
             delete_calls: 0,
             heartbeat_calls: 0,
             export_requests: Vec::new(),
+            export_lora_requests: Vec::new(),
             chat_turn: 0,
             last_query: None,
             sessions_created: 0,
@@ -672,6 +674,60 @@ async fn spawn_mock_daemon(
                 },
             ),
         )
+        .route(
+            "/v1/sessions/{id}/export-lora",
+            post(
+                |State(st): State<Arc<Mutex<MockDaemonState>>>,
+                 headers: HeaderMap,
+                 Json(req): Json<ExportLoraRequest>| async move {
+                    let mut guard = st.lock().unwrap();
+                    check_daemon_auth(&headers, &guard.expected_token)?;
+                    let patches_applied = req.patches.as_ref().map_or(0, Vec::len);
+                    let output_path = req.output_path.clone();
+                    let options = req.options.clone();
+                    guard.export_lora_requests.push(req);
+                    let digest = "a".repeat(64);
+                    let report = brewery_worker::weight_source::scratch::lora::Report {
+                        schema: brewery_worker::weight_source::scratch::lora::SCHEMA.into(),
+                        qualification: NOT_RELEASE_QUALIFIED.into(),
+                        base_sha256: digest.clone(),
+                        revision_sha256: digest.clone(),
+                        options,
+                        architecture: Some("llama".into()),
+                        peft_dir: Some("peft".into()),
+                        gguf_file: Some("adapter.gguf".into()),
+                        files: vec![
+                            brewery_worker::weight_source::scratch::lora::ArtifactFile {
+                                path: "peft/adapter_model.safetensors".into(),
+                                bytes: 64,
+                                sha256: digest.clone(),
+                            },
+                            brewery_worker::weight_source::scratch::lora::ArtifactFile {
+                                path: "adapter.gguf".into(),
+                                bytes: 128,
+                                sha256: digest.clone(),
+                            },
+                        ],
+                        tensors: Vec::new(),
+                        skipped: Vec::new(),
+                        max_rank_used: 1,
+                        all_exact: true,
+                        worst_relative_frobenius_error: 0.0,
+                        worst_max_abs_error: 0.0,
+                        total_parameters: 8,
+                        manifest_sha256: digest,
+                    };
+                    Ok::<_, StatusCode>(Json(ExportLoraResponse {
+                        output_path,
+                        patches_applied,
+                        provenance_path: Some("/exports/lora/brewery-live-lora-export.json".into()),
+                        report,
+                        release_qualified: false,
+                        qualification_notice: NOT_RELEASE_QUALIFIED.into(),
+                    }))
+                },
+            ),
+        )
         .with_state(state);
 
     let (tx, rx) = oneshot::channel();
@@ -1138,6 +1194,61 @@ async fn live_lifecycle_self_edit_export_auth_and_scoped_mcp() {
     assert_eq!(exported["qualification_notice"], NOT_RELEASE_QUALIFIED);
     assert_eq!(exported["patches_applied"], 1);
     assert_eq!(mock.lock().unwrap().export_requests.len(), 1);
+
+    // 5b. Live LoRA export auth, persistence into /api/lora-exports, and Library registration.
+    let lora_export_body = json!({
+        "output_path": fix.export_path("winner-lora"),
+        "run_id": run_id,
+        "label": "winning-lora",
+        "format": "both",
+        "max_rank": 16,
+        "dtype": "f32"
+    });
+    fix.request(
+        "POST",
+        &format!("/api/live/sessions/{sid}/export-lora"),
+        Some(lora_export_body.clone()),
+        "",
+        401,
+    );
+    fix.request(
+        "POST",
+        &format!("/api/live/sessions/{sid}/export-lora"),
+        Some(lora_export_body.clone()),
+        "Authorization: Bearer 0000000000000000000000000000000000000000000000000000000000000000\r\n",
+        403,
+    );
+    let exported_lora = fix.request(
+        "POST",
+        &format!("/api/live/sessions/{sid}/export-lora"),
+        Some(lora_export_body),
+        &format!("Authorization: Bearer {EXPORT_OPERATOR_TOKEN}\r\n"),
+        200,
+    );
+    assert_eq!(exported_lora["release_qualified"], false);
+    assert_eq!(exported_lora["qualification_notice"], NOT_RELEASE_QUALIFIED);
+    assert_eq!(exported_lora["patches_applied"], 1);
+    assert_eq!(exported_lora["lora_export"]["source_kind"], "live_session");
+    assert_eq!(exported_lora["lora_export"]["live_session_id"], sid);
+    assert_eq!(exported_lora["lora_export"]["live_run_id"], run_id);
+    assert_eq!(mock.lock().unwrap().export_lora_requests.len(), 1);
+    let lora_id = exported_lora["lora_export"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let lora_list = fix.request("GET", "/api/lora-exports", None, "", 200);
+    assert_eq!(lora_list["lora_exports"][0]["id"], lora_id);
+    let registered = fix.request(
+        "POST",
+        &format!("/api/admin/lora-exports/{lora_id}/register"),
+        Some(json!({
+            "manifest_sha256": exported_lora["report"]["manifest_sha256"],
+            "name": "Live Winning LoRA"
+        })),
+        "",
+        200,
+    );
+    assert_eq!(registered["models"].as_array().unwrap().len(), 2);
 
     // 6. Scoped /mcp tool surface: exact 9 live_* tools, no create/delete/export/self-edit.
     let list_reply = fix.mcp(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }));

@@ -3110,6 +3110,27 @@
         }
       }
     },
+    "/api/live/sessions/{id}/export-lora": {
+      "post": {
+        "operationId": "exportLiveLora",
+        "summary": "Export active live Loom edits or a saved self-edit diff as a standalone PEFT/GGUF LoRA adapter",
+        "parameters": [{"$ref": "#/components/parameters/ResourceId"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LiveLoraExportRequest"}}}},
+        "responses": {
+          "200": {"description": "Live LoRA export receipt and recorded LoraExport (not release-qualified).", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LiveLoraExportResponse"}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"description": "Missing or malformed operator bearer token when export auth is enabled.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "409": {"$ref": "#/components/responses/ScratchConflict"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "422": {"$ref": "#/components/responses/InvalidJsonData"},
+          "500": {"$ref": "#/components/responses/StorageError"},
+          "502": {"description": "Live daemon error.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"}
+        }
+      }
+    },
     "/api/live/sessions/{id}/self-edit": {
       "post": {
         "operationId": "startLiveSelfEdit",
@@ -6911,9 +6932,9 @@
           "merge": {"type": "boolean", "default": true}
         }
       },
-      "FlowStepKind": {"type": "string", "enum": ["convert", "create_scratch", "rotation_search", "biprojected_abliterate", "heretic", "contrastive_lora", "approval_gate", "publish_hf"]},
+      "FlowStepKind": {"type": "string", "enum": ["convert", "create_scratch", "rotation_search", "biprojected_abliterate", "heretic", "contrastive_lora", "export_lora", "approval_gate", "publish_hf"]},
       "FlowStepStatus": {"type": "string", "enum": ["pending", "waiting_approval", "running", "succeeded", "failed", "cancelled", "skipped"]},
-      "FlowStepOutputKind": {"type": "string", "enum": ["artifact_model_id", "scratch_id", "final_revision_id", "private_gguf"]},
+      "FlowStepOutputKind": {"type": "string", "enum": ["artifact_model_id", "scratch_id", "final_revision_id", "private_gguf", "lora_export_id"]},
       "FlowStepId": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_-]{1,64}$"},
       "FlowArtifactBinding": {
         "oneOf": [
@@ -6927,6 +6948,7 @@
           {"type": "object", "additionalProperties": false, "required": ["conversion_id"], "properties": {"conversion_id": {"$ref": "#/components/schemas/Id"}}},
           {"type": "object", "additionalProperties": false, "required": ["rotation_search_id"], "properties": {"rotation_search_id": {"$ref": "#/components/schemas/Id"}}},
           {"type": "object", "additionalProperties": false, "required": ["scratch_id"], "properties": {"scratch_id": {"$ref": "#/components/schemas/Id"}}},
+          {"type": "object", "additionalProperties": false, "required": ["lora_export_id"], "properties": {"lora_export_id": {"$ref": "#/components/schemas/Id"}}},
           {"type": "object", "additionalProperties": false, "required": ["job_id"], "properties": {"job_id": {"$ref": "#/components/schemas/Id"}}},
           {"type": "object", "additionalProperties": false, "required": ["direction_job_id"], "properties": {"direction_job_id": {"$ref": "#/components/schemas/Id"}}}
         ]
@@ -7034,6 +7056,19 @@
               "id": {"$ref": "#/components/schemas/Id"},
               "state": {"type": "string"},
               "sha256": {"type": ["string", "null"]}
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "id", "manifest_sha256", "all_exact", "max_rank_used", "tensors"],
+            "properties": {
+              "kind": {"const": "lora_export"},
+              "id": {"$ref": "#/components/schemas/Id"},
+              "manifest_sha256": {"$ref": "#/components/schemas/Sha256"},
+              "all_exact": {"type": "boolean"},
+              "max_rank_used": {"type": "integer", "minimum": 1},
+              "tensors": {"type": "integer", "minimum": 0}
             }
           },
           {
@@ -7237,6 +7272,38 @@
           "qualification_notice": {"type": "string"}
         }
       },
+      "LiveLoraExportRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["output_path"],
+        "properties": {
+          "output_path": {"type": "string", "minLength": 1},
+          "run_id": {"type": "string"},
+          "patches": {"type": "array", "items": {"type": "object"}},
+          "label": {"type": "string"},
+          "format": {"$ref": "#/components/schemas/LoraFormat", "default": "peft"},
+          "max_rank": {"type": "integer", "minimum": 1, "maximum": 512, "default": 64},
+          "dtype": {"$ref": "#/components/schemas/LoraDType", "default": "bf16"},
+          "energy_threshold": {"type": "number", "exclusiveMinimum": 0, "maximum": 1, "default": 1.0},
+          "non_matrix_policy": {"$ref": "#/components/schemas/LoraNonMatrixPolicy", "default": "error"},
+          "exact_only": {"type": "boolean", "default": false},
+          "seed": {"type": "integer", "minimum": 0, "default": 0},
+          "architecture": {"type": "string", "pattern": "^[a-z0-9_-]{1,64}$"}
+        }
+      },
+      "LiveLoraExportResponse": {
+        "type": "object",
+        "required": ["output_path", "patches_applied", "provenance_path", "report", "lora_export", "release_qualified", "qualification_notice"],
+        "properties": {
+          "output_path": {"type": "string"},
+          "patches_applied": {"type": "integer"},
+          "provenance_path": {"type": ["string", "null"]},
+          "report": {"$ref": "#/components/schemas/LoraExportReport"},
+          "lora_export": {"$ref": "#/components/schemas/LoraExport"},
+          "release_qualified": {"type": "boolean"},
+          "qualification_notice": {"type": "string"}
+        }
+      },
       "LoraFormat": {"type": "string", "enum": ["peft", "gguf", "both"]},
       "LoraBaseline": {"type": "string", "enum": ["root", "parent"]},
       "LoraDType": {"type": "string", "enum": ["bf16", "f16", "f32"]},
@@ -7361,9 +7428,11 @@
           "id": {"$ref": "#/components/schemas/Id"},
           "schema": {"const": "brewery.lora-export.v1"},
           "qualification": {"const": "not release-qualified"},
-          "source_kind": {"enum": ["scratch_standalone", "scratch_indexed_hf", "rotation_list_standalone", "rotation_list_indexed_hf"]},
+          "source_kind": {"enum": ["scratch_standalone", "scratch_indexed_hf", "rotation_list_standalone", "rotation_list_indexed_hf", "live_session"]},
           "scratch_id": {"$ref": "#/components/schemas/Id"},
           "rotation_list_id": {"$ref": "#/components/schemas/Id"},
+          "live_session_id": {"$ref": "#/components/schemas/Id"},
+          "live_run_id": {"$ref": "#/components/schemas/Id"},
           "base_model_id": {"$ref": "#/components/schemas/Id"},
           "host": {"$ref": "#/components/schemas/HostId"},
           "created_at_ms": {"$ref": "#/components/schemas/UnixMillis"},

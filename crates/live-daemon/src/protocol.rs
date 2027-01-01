@@ -367,6 +367,27 @@ pub struct ExportResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportLoraRequest {
+    pub output_path: String,
+    #[serde(default)]
+    pub patches: Option<Vec<PatchRecord>>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub options: brewery_worker::weight_source::scratch::lora::Options,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportLoraResponse {
+    pub output_path: String,
+    pub patches_applied: usize,
+    pub provenance_path: Option<String>,
+    pub report: brewery_worker::weight_source::scratch::lora::Report,
+    pub release_qualified: bool,
+    pub qualification_notice: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ErrorBody {
     pub code: String,
     pub message: String,

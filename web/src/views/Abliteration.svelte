@@ -341,7 +341,14 @@
               <dl class="kv">
                 {#if typeof loraResult.scratch_id === 'string'}
                   <dt>Scratch child</dt>
-                  <dd><a class="mono" href="#/edits?rev={encodeURIComponent(loraResult.scratch_id)}">{loraResult.scratch_id}</a></dd>
+                  <dd class="row">
+                    <a class="mono" href="#/edits?rev={encodeURIComponent(loraResult.scratch_id)}">{loraResult.scratch_id}</a>
+                    {#if detail.options?.merge !== false}
+                      <a class="small" href="#/edits?rev={encodeURIComponent(loraResult.scratch_id)}">Export LoRA</a>
+                    {:else}
+                      <span class="xs muted">(unmerged PEFT output)</span>
+                    {/if}
+                  </dd>
                 {/if}
                 {#if typeof loraResult.final_loss === 'number'}
                   <dt>Final loss</dt>

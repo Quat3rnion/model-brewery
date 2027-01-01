@@ -178,6 +178,7 @@
 | `askLiveModel` | `live_ask` |
 | `validateLiveCandidate` | `live_validate` |
 | `exportLiveCheckpoint` | Excluded: Operator exports checkpoints to disk with optional bearer auth. |
+| `exportLiveLora` | Excluded: Operator exports LoRA adapters from live sessions with optional bearer auth. |
 | `startLiveSelfEdit` | Excluded: Operator starts autonomous self-edit runs. |
 | `getLiveSelfEditRun` | Excluded: Operator polls autonomous self-edit runs. |
 | `cancelLiveSelfEditRun` | Excluded: Operator cancels autonomous self-edit runs. |

@@ -2,10 +2,10 @@
 use brewery_live_daemon::protocol::AttachRequest;
 use brewery_live_daemon::protocol::{
     AskRequest, AskResponse, CheckRestoreResponse, ContainerInfo, CreateSessionRequest,
-    EditRequest, EditResponse, ErrorBody, ExportRequest, ExportResponse, HandshakeResponse,
-    HeartbeatResponse, PROTOCOL_VERSION, ProxyChatRequest, ReadRequest, RegisteredEvalRequest,
-    RegisteredEvalSummary, RestoreRequest, RestoreResponse, ScaledDeltaRequest, SessionStatus,
-    SnapshotDeltaRequest, TensorQuery, UndoRequest,
+    EditRequest, EditResponse, ErrorBody, ExportLoraRequest, ExportLoraResponse, ExportRequest,
+    ExportResponse, HandshakeResponse, HeartbeatResponse, PROTOCOL_VERSION, ProxyChatRequest,
+    ReadRequest, RegisteredEvalRequest, RegisteredEvalSummary, RestoreRequest, RestoreResponse,
+    ScaledDeltaRequest, SessionStatus, SnapshotDeltaRequest, TensorQuery, UndoRequest,
 };
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -614,6 +614,15 @@ impl DaemonClient {
 
     pub async fn export(&self, id: &str, req: &ExportRequest) -> Result<ExportResponse> {
         let path = format!("/v1/sessions/{}/export", encode_segment(id));
+        self.post_json(&path, req, DEFAULT_EXPORT_TIMEOUT).await
+    }
+
+    pub async fn export_lora(
+        &self,
+        id: &str,
+        req: &ExportLoraRequest,
+    ) -> Result<ExportLoraResponse> {
+        let path = format!("/v1/sessions/{}/export-lora", encode_segment(id));
         self.post_json(&path, req, DEFAULT_EXPORT_TIMEOUT).await
     }
 

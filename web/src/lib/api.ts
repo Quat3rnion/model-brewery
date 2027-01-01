@@ -394,6 +394,16 @@ export const api = {
       token ? { Authorization: `Bearer ${token}` } : undefined,
     );
   },
+  liveExportLora: (id: string, body: wire.LiveLoraExportRequest, bearerToken?: string) => {
+    const token = bearerToken?.trim();
+    return request<wire.LiveLoraExportResponse>(
+      'POST',
+      `/api/live/sessions/${encodeURIComponent(id)}/export-lora`,
+      body,
+      undefined,
+      token ? { Authorization: `Bearer ${token}` } : undefined,
+    );
+  },
   startLiveSelfEdit: (id: string, body: Record<string, unknown>) =>
     request<wire.LiveSelfEditRunRecord>(
       'POST',

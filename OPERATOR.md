@@ -2968,23 +2968,39 @@ experts by HTTP range. It is opt-in and is not a release qualification.
 
 Model Brewery can export float-weight modifications from standalone SafeTensors
 or indexed Hugging Face scratch revisions (including Rogue neuron rotations,
-Heretic runs, directional ablation, ROME, MEMIT, AlphaEdit, pruning, merges,
-and multi-step scratch chains) as standalone PEFT SafeTensors (`peft`),
-llama.cpp GGUF v3 LoRA (`gguf`), or both (`both`). You can also export a stored
-Rogue rotation list directly against its Library base model without copying
-shards into scratch. Native HGN scratch revisions do not support LoRA export.
+Heretic runs, biprojected/directional ablation, merged Contrastive LoRA / DPO,
+ROME, MEMIT, AlphaEdit, pruning, merges, and multi-step scratch chains) as
+standalone PEFT SafeTensors (`peft`), llama.cpp GGUF v3 LoRA (`gguf`), or both
+(`both`). You can also export a stored Rogue rotation list directly against its
+Library base model without copying shards into scratch, chain an `export_lora`
+step inside Automation Flows, or export active/winning diffs from a live Loom
+SafeTensors session. Native HGN checkpoints and unmerged (`merge: false`)
+Contrastive LoRA revisions do not support LoRA factorization.
 
 - **From a scratch revision:** send `POST /api/scratch/{id}/lora` (or use
-  **Export as LoRA** in **Edits**, or the `export_scratch_lora` MCP tool) with
-  the pinned revision `sha256`, `format` (`peft`, `gguf`, or `both`), `baseline`
-  (`root` to collapse a chain against the Library base, or `parent` for one
-  step), `max_rank` (`1` to `512`, default `64`), `dtype` (`bf16`, `f16`, or
-  `f32`), and optional `energy_threshold`, `non_matrix_policy` (`error` or
-  `skip`), `exact_only`, and `architecture`.
+  **Export as LoRA** in **Edits**, **Export LoRA** links in **Abliteration**, or
+  the `export_scratch_lora` MCP tool) with the pinned revision `sha256`,
+  `format` (`peft`, `gguf`, or `both`), `baseline` (`root` to collapse a chain
+  against the Library base, or `parent` for one step), `max_rank` (`1` to `512`,
+  default `64`), `dtype` (`bf16`, `f16`, or `f32`), and optional
+  `energy_threshold`, `non_matrix_policy` (`error` or `skip`), `exact_only`,
+  and `architecture`.
 - **Directly from a Rogue rotation list:** send
   `POST /api/rotation-lists/{id}/lora` (or use **Export a Rogue list directly as
   LoRA** under **Rotation lists** in **Edits**, or `export_rotation_lora` over
   MCP) with `rotation_list_sha256`, `base_model_id`, and `base_sha256`.
+- **From a live Loom session:** send `POST /api/live/sessions/{id}/export-lora`
+  (or use **Operator export -> Export as LoRA adapter** in **Live**) with
+  `output_path` under the daemon's `approved_export_root`, optional `run_id`
+  (to export a self-edit run's winning patches) or explicit `patches`, and LoRA
+  options. Operator bearer auth matches checkpoint export (`BREWERY_LIVE_EXPORT_OPERATOR_FILE`),
+  and the exported adapter is recorded in `GET /api/lora-exports` for Library
+  registration.
+- **In Automation Flows:** add an `export_lora` step targeting a `scratch_id`
+  or an upstream `scratch_id` / `final_revision_id` output (from
+  `create_scratch`, `rotation_search`, `biprojected_abliterate`, `heretic`, or
+  `contrastive_lora`). It emits `lora_export_id`, `manifest_sha256`,
+  `all_exact`, `max_rank_used`, and tensor counts.
 - **Factorization:** sparse column or row edits (such as Rogue 90 degree column
   rotations) export with exact sparse factors when touched columns fit within
   `max_rank`. Dense or low-rank deltas use exact thin SVD or deterministic

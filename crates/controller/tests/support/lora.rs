@@ -242,6 +242,55 @@ fn standalone_rogue_scratch_and_rotation_list_export_lora_and_register_in_librar
     assert_eq!(kinds, vec!["lora", "lora-gguf"]);
     assert!(reg["lora_export"]["library_model_ids"]["peft"].is_string());
     assert!(reg["lora_export"]["library_model_ids"]["gguf"].is_string());
+
+    // 7. Automation Flow export_lora step targeting the Rogue scratch revision.
+    let (status, flow_body) = t.request(
+        "POST",
+        "/api/flows",
+        Some(json!({
+            "name": "rogue-lora-flow",
+            "steps": [{
+                "step_id": "export_lora",
+                "kind": "export_lora",
+                "depends_on": [],
+                "config": {
+                    "source": { "scratch_id": rev_id },
+                    "format": "both",
+                    "max_rank": 16,
+                    "dtype": "f32",
+                    "exact_only": true
+                }
+            }]
+        })),
+        "Idempotency-Key: flow-lora-1\r\n",
+    );
+    assert_eq!(status, 201, "{flow_body}");
+    let created_flow: Value = serde_json::from_str(&flow_body).unwrap();
+    let flow_id = created_flow["id"].as_str().unwrap();
+    let flow_done = {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let (st, body) = t.request("GET", &format!("/api/flows/{flow_id}"), None, "");
+            assert_eq!(st, 200, "{body}");
+            let cur: Value = serde_json::from_str(&body).unwrap();
+            if matches!(
+                cur["status"].as_str(),
+                Some("succeeded" | "failed" | "cancelled")
+            ) {
+                break cur;
+            }
+            assert!(Instant::now() < deadline, "flow did not finish: {cur}");
+            sleep(Duration::from_millis(30));
+        }
+    };
+    assert_eq!(flow_done["status"], "succeeded", "{flow_done}");
+    assert!(flow_done["steps"][0]["outputs"]["lora_export_id"].is_string());
+    assert_eq!(flow_done["steps"][0]["outputs"]["all_exact"], true);
+    assert_eq!(flow_done["steps"][0]["outputs"]["max_rank_used"], 4);
+    assert_eq!(
+        flow_done["child_state"]["export_lora"]["kind"],
+        "lora_export"
+    );
 }
 
 #[test]
