@@ -52,7 +52,7 @@ case $name:$arch in
     ;;
   cargo-about:aarch64)
     version=0.9.3
-    sha=eb4d9ff6ebd2518152a8308729431a04b3836e71d2bd5ead7aea69f91a11162e
+    sha=eb4d9ff6ebd2518152a8308729431a04b3836e71d2bd5ead7aea69f91a71162e
     url=https://github.com/EmbarkStudios/cargo-about/releases/download/$version/cargo-about-$version-aarch64-unknown-linux-musl.tar.gz
     ;;
   ruff:x86_64)
