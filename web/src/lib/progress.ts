@@ -57,8 +57,16 @@ export function readThreads(v: unknown): ThreadActivity[] | null {
   for (const e of v) {
     const o = obj(e);
     const slot = o?.slot;
-    const task = typeof o?.task === 'string' ? o.task.replace(/[\u0000-\u001f\u007f]/g, ' ').trim() : '';
-    if (!Number.isInteger(slot) || (slot as number) < 1 || (slot as number) > 64 || !task || seen.has(slot as number)) return null;
+    const task =
+      typeof o?.task === 'string' ? o.task.replace(/[\u0000-\u001f\u007f]/g, ' ').trim() : '';
+    if (
+      !Number.isInteger(slot) ||
+      (slot as number) < 1 ||
+      (slot as number) > 64 ||
+      !task ||
+      seen.has(slot as number)
+    )
+      return null;
     seen.add(slot as number);
     out.push({ slot: slot as number, task: task.slice(0, 120) });
   }
@@ -86,7 +94,8 @@ export class Received {
       const d = job.state === 'running' ? readDetail(job.progress_detail) : null;
       if (!d) continue;
       seen.add(job.id);
-      const stamp = d.updated_at_ms === null ? JSON.stringify(job.progress_detail) : String(d.updated_at_ms);
+      const stamp =
+        d.updated_at_ms === null ? JSON.stringify(job.progress_detail) : String(d.updated_at_ms);
       if (this.#jobs.get(job.id)?.stamp === stamp) continue;
       this.#jobs.set(job.id, { stamp, at: now });
       changed = true;
@@ -95,7 +104,9 @@ export class Received {
     return changed;
   }
 
-  at(jobId: string): number | undefined { return this.#jobs.get(jobId)?.at; }
+  at(jobId: string): number | undefined {
+    return this.#jobs.get(jobId)?.at;
+  }
 }
 
 /**
@@ -103,14 +114,20 @@ export class Received {
  * cancel request and the detail is fresh; a stale snapshot is not current
  * activity.
  */
-export function threadsFor(job: JobSummary, d: ProgressDetail, now: number): ThreadActivity[] | null {
+export function threadsFor(
+  job: JobSummary,
+  d: ProgressDetail,
+  now: number,
+): ThreadActivity[] | null {
   if (!d.threads || job.state !== 'running' || job.cancel_requested) return null;
   if (d.updated_at_ms === null || isStale(d, now)) return null;
   return d.threads;
 }
 
-const nn = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null);
-const int = (v: unknown): number | null => (Number.isInteger(v) && (v as number) >= 0 ? (v as number) : null);
+const nn = (v: unknown): number | null =>
+  typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null;
+const int = (v: unknown): number | null =>
+  Number.isInteger(v) && (v as number) >= 0 ? (v as number) : null;
 
 export function readDetail(v: unknown): ProgressDetail | null {
   const o = obj(v);
@@ -125,7 +142,8 @@ export function readDetail(v: unknown): ProgressDetail | null {
   const ic = int(o.input_count);
   const iiRaw = int(o.input_index);
   const ii = iiRaw !== null && iiRaw >= 1 && (ic === null || iiRaw <= ic) ? iiRaw : null;
-  const file = typeof o.current_file === 'string' && o.current_file ? basename(o.current_file) : null;
+  const file =
+    typeof o.current_file === 'string' && o.current_file ? basename(o.current_file) : null;
   return {
     phase: o.phase.slice(0, 80),
     unit: o.unit.slice(0, 24),
@@ -222,29 +240,59 @@ function fileVerb(phase: string): string {
 
 export function ageText(ms: number): string {
   const s = Math.max(0, Math.round(ms / 1000));
-  return s < 60 ? `${s} s ago` : s < 3600 ? `${Math.floor(s / 60)} min ago` : `${Math.floor(s / 3600)} h ago`;
+  return s < 60
+    ? `${s} s ago`
+    : s < 3600
+      ? `${Math.floor(s / 60)} min ago`
+      : `${Math.floor(s / 3600)} h ago`;
 }
 
 /** Text lines for a detail. The percent is phase-local: it covers this phase only. */
-export function detailLines(d: ProgressDetail, now: number): { main: string; extra: string[]; age: string | null } {
+export function detailLines(
+  d: ProgressDetail,
+  now: number,
+): { main: string; extra: string[]; age: string | null } {
   const f = detailFraction(d);
   const u = unitLabel(d);
   const unit = d.unit === 'bytes' ? '' : ` ${u}`;
-  const amt = d.total !== null ? `${amount(d, d.completed)} of ${amount(d, d.total)}${unit}` : `${amount(d, d.completed)}${unit}`;
+  const amt =
+    d.total !== null
+      ? `${amount(d, d.completed)} of ${amount(d, d.total)}${unit}`
+      : `${amount(d, d.completed)}${unit}`;
   const pct = f !== null ? ` (${Math.floor(f * 100)}%${d.estimated ? ', estimated' : ''})` : '';
   const extra: string[] = [];
-  if (d.input_index !== null) extra.push(d.input_count !== null ? `Input ${d.input_index} of ${d.input_count}` : `Input ${d.input_index}`);
+  if (d.input_index !== null)
+    extra.push(
+      d.input_count !== null
+        ? `Input ${d.input_index} of ${d.input_count}`
+        : `Input ${d.input_index}`,
+    );
   // Files finish in parallel: the count of finished files and the file being
   // read are separate facts. The current file has no position in the list.
-  if (d.files_total !== null && d.files_completed !== null) extra.push(`${d.files_completed.toLocaleString('en-US')} of ${counted(d.files_total, 'files')} complete`);
+  if (d.files_total !== null && d.files_completed !== null)
+    extra.push(
+      `${d.files_completed.toLocaleString('en-US')} of ${counted(d.files_total, 'files')} complete`,
+    );
   else if (d.files_total !== null) extra.push(`${counted(d.files_total, 'files')} in this phase`);
-  else if (d.files_completed !== null) extra.push(`${counted(d.files_completed, 'files')} complete`);
+  else if (d.files_completed !== null)
+    extra.push(`${counted(d.files_completed, 'files')} complete`);
   if (d.current_file) extra.push(`${fileVerb(d.phase)}: ${d.current_file}`);
-  return { main: `${phaseLabel(d.phase)}: ${amt}${pct}`, extra, age: d.updated_at_ms === null ? null
-    : d.received_at_ms !== undefined ? `Measurement received ${ageText(now - d.received_at_ms)}` : `Updated ${ageText(now - d.updated_at_ms)}` };
+  return {
+    main: `${phaseLabel(d.phase)}: ${amt}${pct}`,
+    extra,
+    age:
+      d.updated_at_ms === null
+        ? null
+        : d.received_at_ms !== undefined
+          ? `Measurement received ${ageText(now - d.received_at_ms)}`
+          : `Updated ${ageText(now - d.updated_at_ms)}`,
+  };
 }
 
-export type UploadProgressSample = Pick<ProgressDetail, 'phase' | 'unit' | 'completed' | 'updated_at_ms'>;
+export type UploadProgressSample = Pick<
+  ProgressDetail,
+  'phase' | 'unit' | 'completed' | 'updated_at_ms'
+>;
 
 export interface UploadProgressView {
   phase: string;
@@ -259,11 +307,18 @@ export interface UploadProgressView {
 }
 
 export function isHfPublishPhase(phase: string): boolean {
-  return phase === 'hf_publish_stage' || phase === 'hf_publish_upload' || phase === 'hf_publish_verify';
+  return (
+    phase === 'hf_publish_stage' || phase === 'hf_publish_upload' || phase === 'hf_publish_verify'
+  );
 }
 
 function formatMbPerSec(mbPerSec: number): string {
-  const formatted = mbPerSec >= 100 ? Math.round(mbPerSec).toLocaleString('en-US') : mbPerSec >= 10 ? mbPerSec.toFixed(1) : mbPerSec.toFixed(2);
+  const formatted =
+    mbPerSec >= 100
+      ? Math.round(mbPerSec).toLocaleString('en-US')
+      : mbPerSec >= 10
+        ? mbPerSec.toFixed(1)
+        : mbPerSec.toFixed(2);
   return `${formatted} MB/s`;
 }
 
@@ -273,7 +328,10 @@ function formatMbPerSec(mbPerSec: number): string {
  * when `prevSample` is missing, from another phase/unit, has `dt <= 0`, or when
  * the byte counter moved backwards.
  */
-export function formatUploadProgress(detail: ProgressDetail, prevSample?: UploadProgressSample | null): UploadProgressView {
+export function formatUploadProgress(
+  detail: ProgressDetail,
+  prevSample?: UploadProgressSample | null,
+): UploadProgressView {
   const frac = detailFraction(detail);
   const percent = frac !== null ? Math.floor(frac * 100) : null;
   const transferred =
@@ -339,7 +397,12 @@ export function legacyDetail(p: Progress): ProgressDetail | null {
   const done = nn(p.done);
   if (done === null) return null;
   const totalRaw = nn(p.total);
-  const unit = p.unit === 'B' || p.unit === 'bytes' ? 'bytes' : typeof p.unit === 'string' && p.unit ? p.unit.slice(0, 24) : 'items';
+  const unit =
+    p.unit === 'B' || p.unit === 'bytes'
+      ? 'bytes'
+      : typeof p.unit === 'string' && p.unit
+        ? p.unit.slice(0, 24)
+        : 'items';
   return {
     phase: typeof p.phase === 'string' && p.phase ? p.phase.slice(0, 80) : 'progress',
     unit,
@@ -374,7 +437,12 @@ export function parseLive(v: unknown): LiveSample | null {
   const at = nn(o.observed_at_ms);
   const detail = readDetail(o.progress_detail);
   if (at === null || !detail) return null;
-  return { jobId: o.job_id, observedAt: at, source: typeof o.source === 'string' ? o.source : null, detail };
+  return {
+    jobId: o.job_id,
+    observedAt: at,
+    source: typeof o.source === 'string' ? o.source : null,
+    detail,
+  };
 }
 
 /**
@@ -383,7 +451,14 @@ export function parseLive(v: unknown): LiveSample | null {
  * the sample is fresh. It never changes or implies the job state.
  */
 export function liveFor(job: JobSummary, live: LiveSample | null, now: number): LiveSample | null {
-  if (!live || job.state !== 'running' || isTerminal(job.state) || job.cancel_requested || live.jobId !== job.id) return null;
+  if (
+    !live ||
+    job.state !== 'running' ||
+    isTerminal(job.state) ||
+    job.cancel_requested ||
+    live.jobId !== job.id
+  )
+    return null;
   if (readDetail(job.progress_detail)) return null;
   // Freshness is the arrival of the observation only; a later detail timestamp inside the sample does not refresh it.
   const age = now - (live.receivedAt ?? live.observedAt);
@@ -409,18 +484,36 @@ export function pollPlan(jobs: JobSummary[]): { tick: boolean; fetch: boolean } 
  * others are dropped, so a terminal, cancelled or removed job never shows an
  * old rate. Returns true when the tracker changed.
  */
-export function feedRates(tracker: RateTracker, jobs: JobSummary[], sample: LiveSample | null, receivedAt: number, steps?: StepTracker): boolean {
+export function feedRates(
+  tracker: RateTracker,
+  jobs: JobSummary[],
+  sample: LiveSample | null,
+  receivedAt: number,
+  steps?: StepTracker,
+): boolean {
   const keep = new Set<string>();
   let changed = false;
   for (const j of jobs) {
     if (j.state !== 'running' || j.cancel_requested) continue;
     keep.add(j.id);
     const own = readDetail(j.progress_detail);
-    if (own) changed = tracker.observe(j.id, 'controller', own, own.updated_at_ms, receivedAt) || changed;
+    if (own)
+      changed = tracker.observe(j.id, 'controller', own, own.updated_at_ms, receivedAt) || changed;
     const legacy = legacyDetail(j.progress);
     const at = toMillis(j.updated_at);
-    if (legacy) changed = tracker.observe(j.id, 'legacy', legacy, Number.isFinite(at) ? at : null, receivedAt) || changed;
-    if (sample && sample.jobId === j.id) changed = tracker.observe(j.id, 'live', sample.detail, sample.detail.updated_at_ms ?? sample.observedAt, receivedAt) || changed;
+    if (legacy)
+      changed =
+        tracker.observe(j.id, 'legacy', legacy, Number.isFinite(at) ? at : null, receivedAt) ||
+        changed;
+    if (sample && sample.jobId === j.id)
+      changed =
+        tracker.observe(
+          j.id,
+          'live',
+          sample.detail,
+          sample.detail.updated_at_ms ?? sample.observedAt,
+          receivedAt,
+        ) || changed;
     // Step history follows the controller detail only: it is the detail with a producer timestamp per job.
     if (own && steps) changed = steps.observe(j.id, own) || changed;
   }
@@ -433,18 +526,38 @@ export function feedRates(tracker: RateTracker, jobs: JobSummary[], sample: Live
  * without a cancel request and a detail that is not stale; see phaseEta for
  * the rate conditions.
  */
-export function phaseEtaFor(job: JobSummary, view: RateView | null, d: ProgressDetail, now: number): number | null {
+export function phaseEtaFor(
+  job: JobSummary,
+  view: RateView | null,
+  d: ProgressDetail,
+  now: number,
+): number | null {
   if (job.state !== 'running' || job.cancel_requested) return null;
   if (isStale(d, now)) return null;
   return phaseEta(view, d);
 }
 
 /** The detail a job shows and the rate source that measures it, in display order. */
-export function shownDetail(job: JobSummary, sample: LiveSample | null, now: number, receivedAt?: number): { detail: ProgressDetail; source: RateSource; observed: boolean } | null {
+export function shownDetail(
+  job: JobSummary,
+  sample: LiveSample | null,
+  now: number,
+  receivedAt?: number,
+): { detail: ProgressDetail; source: RateSource; observed: boolean } | null {
   const own = readDetail(job.progress_detail);
-  if (own) return { detail: receivedAt === undefined ? own : { ...own, received_at_ms: receivedAt }, source: 'controller', observed: false };
+  if (own)
+    return {
+      detail: receivedAt === undefined ? own : { ...own, received_at_ms: receivedAt },
+      source: 'controller',
+      observed: false,
+    };
   const l = liveFor(job, sample, now);
-  if (l) return { detail: l.receivedAt === undefined ? l.detail : { ...l.detail, received_at_ms: l.receivedAt }, source: 'live', observed: true };
+  if (l)
+    return {
+      detail: l.receivedAt === undefined ? l.detail : { ...l.detail, received_at_ms: l.receivedAt },
+      source: 'live',
+      observed: true,
+    };
   return null;
 }
 
@@ -454,7 +567,8 @@ function phaseOf(e: JobEvent): string | null {
   const d = readDetail((e as { progress_detail?: unknown }).progress_detail);
   if (d) return d.phase;
   const p = e.progress;
-  if (p && typeof p === 'object' && typeof (p as { phase?: unknown }).phase === 'string') return (p as { phase: string }).phase;
+  if (p && typeof p === 'object' && typeof (p as { phase?: unknown }).phase === 'string')
+    return (p as { phase: string }).phase;
   // The controller sends plain text here. Different text is a different step.
   return typeof p === 'string' ? p : null;
 }
@@ -470,7 +584,14 @@ export function summarizeHistory(events: JobEvent[]): { event: JobEvent; collaps
   for (const e of events) {
     const prev = out[out.length - 1];
     const ph = phaseOf(e);
-    if (prev && !prev.event.error && !e.error && prev.event.state === e.state && ph !== null && phaseOf(prev.event) === ph) {
+    if (
+      prev &&
+      !prev.event.error &&
+      !e.error &&
+      prev.event.state === e.state &&
+      ph !== null &&
+      phaseOf(prev.event) === ph
+    ) {
       out[out.length - 1] = { event: e, collapsed: prev.collapsed + 1 };
       continue;
     }

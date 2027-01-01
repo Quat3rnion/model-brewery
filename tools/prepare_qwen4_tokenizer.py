@@ -31,6 +31,7 @@ pad/unk references, parity mismatch) exits nonzero without publishing.
 Usage: prepare_qwen4_tokenizer.py SOURCE_DIR OUTPUT_DIR [--skip-parity]
 Prints a JSON receipt on stdout. Exit 0 on success, 1 on any failure.
 """
+
 import argparse
 import base64
 import hashlib
@@ -99,7 +100,8 @@ def parse_tiktoken_model(path):
         if rank_to_bytes[rank] != bytes([byte_order[rank]]):
             raise PrepareError(
                 f"tiktoken.model rank {rank} is not the byte {byte_order[rank]} of the "
-                "bytes_to_unicode order; unsupported base vocabulary")
+                "bytes_to_unicode order; unsupported base vocabulary"
+            )
     return rank_to_bytes
 
 
@@ -116,7 +118,8 @@ def load_native_config(path, base_count):
     if config.get("tokenizer_class") != "Qwen4Tokenizer":
         raise PrepareError(
             f"unsupported tokenizer variant: tokenizer_class {config.get('tokenizer_class')!r} "
-            "is not the reviewed native Qwen4Tokenizer")
+            "is not the reviewed native Qwen4Tokenizer"
+        )
     pattern = config.get("pretokenize_regex")
     if not isinstance(pattern, str) or not pattern:
         raise PrepareError("tokenizer_config.json pretokenize_regex must be a non-empty string")
@@ -142,7 +145,8 @@ def load_native_config(path, base_count):
     if sorted(ids) != list(range(base_count, base_count + len(ids))):
         raise PrepareError(
             f"added token IDs must be contiguous starting at the base vocabulary size "
-            f"{base_count}; got {sorted(ids)}")
+            f"{base_count}; got {sorted(ids)}"
+        )
     for name in ("bos_token", "eos_token", "pad_token", "unk_token"):
         token = config.get(name)
         if token is not None and (not isinstance(token, str) or token not in contents):
@@ -164,29 +168,64 @@ def build_tokenizer_doc(rank_to_bytes, config):
             left, right = raw[:cut], raw[cut:]
             left_rank = bytes_to_rank.get(left)
             right_rank = bytes_to_rank.get(right)
-            if left_rank is not None and right_rank is not None \
-                    and left_rank < rank and right_rank < rank:
+            if left_rank is not None and right_rank is not None and left_rank < rank and right_rank < rank:
                 pairs.add((rank, left_rank, right_rank))
-    merges = [escape(rank_to_bytes[left]) + " " + escape(rank_to_bytes[right])
-              for _, left, right in sorted(pairs)]
-    added = [{"id": int(key), "content": entry["content"], "single_word": entry["single_word"],
-              "lstrip": entry["lstrip"], "rstrip": entry["rstrip"], "normalized": entry["normalized"],
-              "special": entry["special"]}
-             for key, entry in sorted(config["added_tokens_decoder"].items(), key=lambda kv: int(kv[0]))]
+    merges = [
+        escape(rank_to_bytes[left]) + " " + escape(rank_to_bytes[right]) for _, left, right in sorted(pairs)
+    ]
+    added = [
+        {
+            "id": int(key),
+            "content": entry["content"],
+            "single_word": entry["single_word"],
+            "lstrip": entry["lstrip"],
+            "rstrip": entry["rstrip"],
+            "normalized": entry["normalized"],
+            "special": entry["special"],
+        }
+        for key, entry in sorted(config["added_tokens_decoder"].items(), key=lambda kv: int(kv[0]))
+    ]
     return {
-        "version": "1.0", "truncation": None, "padding": None, "added_tokens": added,
+        "version": "1.0",
+        "truncation": None,
+        "padding": None,
+        "added_tokens": added,
         "normalizer": None,
-        "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
-            {"type": "Split", "pattern": {"Regex": config["pretokenize_regex"]},
-             "behavior": "Isolated", "invert": False},
-            {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False, "use_regex": False}]},
-        "post_processor": {"type": "ByteLevel", "add_prefix_space": False,
-                           "trim_offsets": False, "use_regex": False},
-        "decoder": {"type": "ByteLevel", "add_prefix_space": False,
-                    "trim_offsets": False, "use_regex": False},
-        "model": {"type": "BPE", "dropout": None, "unk_token": None,
-                  "continuing_subword_prefix": None, "end_of_word_suffix": None,
-                  "fuse_unk": False, "byte_fallback": False, "vocab": vocab, "merges": merges},
+        "pre_tokenizer": {
+            "type": "Sequence",
+            "pretokenizers": [
+                {
+                    "type": "Split",
+                    "pattern": {"Regex": config["pretokenize_regex"]},
+                    "behavior": "Isolated",
+                    "invert": False,
+                },
+                {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False, "use_regex": False},
+            ],
+        },
+        "post_processor": {
+            "type": "ByteLevel",
+            "add_prefix_space": False,
+            "trim_offsets": False,
+            "use_regex": False,
+        },
+        "decoder": {
+            "type": "ByteLevel",
+            "add_prefix_space": False,
+            "trim_offsets": False,
+            "use_regex": False,
+        },
+        "model": {
+            "type": "BPE",
+            "dropout": None,
+            "unk_token": None,
+            "continuing_subword_prefix": None,
+            "end_of_word_suffix": None,
+            "fuse_unk": False,
+            "byte_fallback": False,
+            "vocab": vocab,
+            "merges": merges,
+        },
     }
 
 
@@ -201,29 +240,55 @@ def compat_config(native):
 def parity_cases():
     """Fixed representative cases; deterministic, no RNG library dependence."""
     cases = [
-        "", " ", "a", "the", "Hello, world!", "The quick brown fox jumps over the lazy dog.",
-        "def merge(a, b):\n    return sorted(a + b)\n", "中文测试，tokenization parity。",
-        "emoji: 🎉🚀💡 café naïve résumé", "tab\tand newline\nand cr\r",
+        "",
+        " ",
+        "a",
+        "the",
+        "Hello, world!",
+        "The quick brown fox jumps over the lazy dog.",
+        "def merge(a, b):\n    return sorted(a + b)\n",
+        "中文测试，tokenization parity。",
+        "emoji: 🎉🚀💡 café naïve résumé",
+        "tab\tand newline\nand cr\r",
         "<|im_start|>system\nYou are helpful.<|im_end|>\n<|im_start|>user\nHi<|im_end|>",
         "<think>reasoning</think><tool_call>\n<function=f>\n</function>\n</tool_call>",
-        "text _middle  text", "Ġ", "ĠĠ", "        ", "aaaaaaaa", "the the the the",
-        "abcdabcdabcd" * 10, "\x00\x01\x1f\x7f", "0123456789" * 50,
-        "'s 't 're 've 'm 'll 'd contractions", "line1\nline2\r\nline3\n\n\nline4",
-        "¡¢£¤¥¦§¨©ª«¬®¯°±²³´µ¶·¸¹º»¼½¾¿", "Ā-ÿ Latin-1 supplement: ĸĹĺĽĿŁŊŌ",
-        "mixed 中文 emoji 🎉 end", "<|reserved_token_248077|>", "<|fim_prefix|>code<|fim_suffix|>",
-        "trailing spaces   ", "  leading spaces", "a b c d e f g h i j k l m n o p",
-        "x" * 1000, " " * 1000, "\n" * 100, "é́", "ｆｕｌｌｗｉｄｔｈ",
+        "text _middle  text",
+        "Ġ",
+        "ĠĠ",
+        "        ",
+        "aaaaaaaa",
+        "the the the the",
+        "abcdabcdabcd" * 10,
+        "\x00\x01\x1f\x7f",
+        "0123456789" * 50,
+        "'s 't 're 've 'm 'll 'd contractions",
+        "line1\nline2\r\nline3\n\n\nline4",
+        "¡¢£¤¥¦§¨©ª«¬®¯°±²³´µ¶·¸¹º»¼½¾¿",
+        "Ā-ÿ Latin-1 supplement: ĸĹĺĽĿŁŊŌ",
+        "mixed 中文 emoji 🎉 end",
+        "<|reserved_token_248077|>",
+        "<|fim_prefix|>code<|fim_suffix|>",
+        "trailing spaces   ",
+        "  leading spaces",
+        "a b c d e f g h i j k l m n o p",
+        "x" * 1000,
+        " " * 1000,
+        "\n" * 100,
+        "é́",
+        "ｆｕｌｌｗｉｄｔｈ",
     ]
-    alphabet = list("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-                    " .,;:!?-+*/()[]{}<>@#$%&=_|~`^\"中文🎉\t\n\x00")
+    alphabet = list(
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+        ' .,;:!?-+*/()[]{}<>@#$%&=_|~`^"中文🎉\t\n\x00'
+    )
     state = 20261214
     for _ in range(12):
         for _ in range(50 + state % 3951):
-            state = (state * 1103515245 + 12345) % 2 ** 31
+            state = (state * 1103515245 + 12345) % 2**31
         length = 50 + state % 3951
         piece = []
         for _ in range(length):
-            state = (state * 1103515245 + 12345) % 2 ** 31
+            state = (state * 1103515245 + 12345) % 2**31
             piece.append(alphabet[state % len(alphabet)])
         cases.append("".join(piece))
     return cases
@@ -236,12 +301,13 @@ def run_parity(tokenizer_path, rank_to_bytes, config):
         from tokenizers import Tokenizer
     except ImportError as exc:
         return {"status": "skipped", "reason": f"parity dependencies unavailable: {exc}"}
-    specials = {entry["content"]: int(key)
-                for key, entry in config["added_tokens_decoder"].items()}
-    reference = tiktoken.Encoding(name="prepare-qwen4-parity-reference",
-                                  pat_str=config["pretokenize_regex"],
-                                  mergeable_ranks={raw: rank for rank, raw in rank_to_bytes.items()},
-                                  special_tokens=specials)
+    specials = {entry["content"]: int(key) for key, entry in config["added_tokens_decoder"].items()}
+    reference = tiktoken.Encoding(
+        name="prepare-qwen4-parity-reference",
+        pat_str=config["pretokenize_regex"],
+        mergeable_ranks={raw: rank for rank, raw in rank_to_bytes.items()},
+        special_tokens=specials,
+    )
     tokenizer = Tokenizer.from_file(str(tokenizer_path))
     cases = parity_cases()
     failures = []
@@ -275,12 +341,14 @@ def write_synced(path, text):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="prepare_qwen4_tokenizer.py",
-                                     description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(prog="prepare_qwen4_tokenizer.py", description=__doc__.splitlines()[0])
     parser.add_argument("source", type=Path, help="native Qwen4 tokenizer directory")
     parser.add_argument("output", type=Path, help="NEW tokenizer-compat directory to create")
-    parser.add_argument("--skip-parity", action="store_true",
-                        help="do not run the tiktoken parity check even when dependencies exist")
+    parser.add_argument(
+        "--skip-parity",
+        action="store_true",
+        help="do not run the tiktoken parity check even when dependencies exist",
+    )
     args = parser.parse_args(argv)
     source, output = args.source, args.output
     if not source.is_dir():
@@ -299,10 +367,14 @@ def main(argv=None):
         config_path = staging / "tokenizer_config.json"
         write_synced(tokenizer_path, json.dumps(doc, ensure_ascii=False, separators=(",", ":")))
         write_synced(config_path, json.dumps(adapted, ensure_ascii=False, indent=2) + "\n")
-        parity = ({"status": "skipped", "reason": "--skip-parity"} if args.skip_parity
-                  else run_parity(tokenizer_path, rank_to_bytes, config))
+        parity = (
+            {"status": "skipped", "reason": "--skip-parity"}
+            if args.skip_parity
+            else run_parity(tokenizer_path, rank_to_bytes, config)
+        )
         if parity["status"] == "failed":
             raise PrepareError(f"tokenizer parity check failed: {json.dumps(parity['failures'])}")
+
         def fsync_dir():
             dir_fd = os.open(parent, os.O_DIRECTORY)
             try:
@@ -318,14 +390,21 @@ def main(argv=None):
         raise
     receipt = {
         "kind": "prepare-qwen4-tokenizer",
-        "source": {"path": str(source),
-                   "tiktoken.model": file_stamp(source / "tiktoken.model"),
-                   "tokenizer_config.json": file_stamp(source / "tokenizer_config.json")},
-        "output": {"path": str(output),
-                   "tokenizer.json": file_stamp(output / "tokenizer.json"),
-                   "tokenizer_config.json": file_stamp(output / "tokenizer_config.json")},
-        "counts": {"vocab": len(doc["model"]["vocab"]), "merges": len(doc["model"]["merges"]),
-                   "added_tokens": len(doc["added_tokens"])},
+        "source": {
+            "path": str(source),
+            "tiktoken.model": file_stamp(source / "tiktoken.model"),
+            "tokenizer_config.json": file_stamp(source / "tokenizer_config.json"),
+        },
+        "output": {
+            "path": str(output),
+            "tokenizer.json": file_stamp(output / "tokenizer.json"),
+            "tokenizer_config.json": file_stamp(output / "tokenizer_config.json"),
+        },
+        "counts": {
+            "vocab": len(doc["model"]["vocab"]),
+            "merges": len(doc["model"]["merges"]),
+            "added_tokens": len(doc["added_tokens"]),
+        },
         "parity": parity,
     }
     print(json.dumps(receipt, ensure_ascii=False))

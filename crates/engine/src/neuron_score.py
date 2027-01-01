@@ -37,6 +37,7 @@ try:
 except ImportError:  # the budget and dimension functions work without torch
     torch = None
 
+
 class Refused(ValueError):
     """A diagnostic that contains no private paths or text."""
 
@@ -52,11 +53,16 @@ GROUPS = ("refused", "fulfilled", "harmless", "term")
 MID = ("fulfilled@mid", "harmless@mid")
 RS = ("refused@rs", "fulfilled@rs", "harmless@rs")
 # (open, close) reasoning markers, as crates/worker/src/judge.rs
-THINK_TAGS = (("<think>", "</think>"), ("<|channel>thought", "<channel|>"),
-              ("<seed:think>", "</seed:think>"), ("<|content_thinking|>", "<|end_message|>"))
+THINK_TAGS = (
+    ("<think>", "</think>"),
+    ("<|channel>thought", "<channel|>"),
+    ("<seed:think>", "</seed:think>"),
+    ("<|content_thinking|>", "<|end_message|>"),
+)
 
 
 # ---- Dimensions (arch.py) ----
+
 
 def model_dims(config, dense_path):
     """(layers, columns per layer, width of one pairing group, dense path used).
@@ -65,14 +71,18 @@ def model_dims(config, dense_path):
     experts x expert width, a pair stays inside one expert, and with
     `dense_path` the shared expert's columns follow as further groups."""
     cfg = config.get("text_config", config)
-    experts = int(next((cfg[k] for k in ("num_experts", "num_local_experts", "n_routed_experts")
-                        if cfg.get(k)), 0))
+    experts = int(
+        next((cfg[k] for k in ("num_experts", "num_local_experts", "n_routed_experts") if cfg.get(k)), 0)
+    )
     layers = int(cfg["num_hidden_layers"])
     if not experts:
         width = int(cfg["intermediate_size"])
         return layers, width, width, False
-    if (cfg.get("mlp_only_layers") or cfg.get("first_k_dense_replace")
-            or cfg.get("decoder_sparse_step", 1) != 1):
+    if (
+        cfg.get("mlp_only_layers")
+        or cfg.get("first_k_dense_replace")
+        or cfg.get("decoder_sparse_step", 1) != 1
+    ):
         raise ValueError("mixture-of-experts models with dense layers mixed in are not supported")
     width = int(cfg.get("moe_intermediate_size") or cfg["intermediate_size"])
     shared = int(cfg.get("shared_expert_intermediate_size") or 0) if dense_path else 0
@@ -82,8 +92,9 @@ def model_dims(config, dense_path):
 
 
 def mid_layers(num_layers, band=(0.35, 0.76)):
-    return list(range(int(round(band[0] * num_layers)),
-                      min(num_layers, int(round(band[1] * num_layers)) + 1)))
+    return list(
+        range(int(round(band[0] * num_layers)), min(num_layers, int(round(band[1] * num_layers)) + 1))
+    )
 
 
 def close_ids(added):
@@ -97,10 +108,16 @@ def close_ids(added):
 
 # ---- Layers and weights (ops.py) ----
 
+
 def get_layers(model):
-    for path in (("model", "layers"), ("model", "language_model", "layers"),
-                 ("language_model", "model", "layers"), ("language_model", "layers"),
-                 ("model", "text_model", "layers"), ("layers",)):
+    for path in (
+        ("model", "layers"),
+        ("model", "language_model", "layers"),
+        ("language_model", "model", "layers"),
+        ("language_model", "layers"),
+        ("model", "text_model", "layers"),
+        ("layers",),
+    ):
         cur = model
         for attr in path:
             cur = getattr(cur, attr, None)
@@ -175,6 +192,7 @@ def weight_digest(model, pairs):
 
 # ---- One layer at a time ----
 
+
 class _Stop(Exception):
     pass
 
@@ -242,8 +260,9 @@ class Layers:
             if not isinstance(value, torch.Tensor):
                 return value
             for other in kept:
-                if other is value or (other.shape == value.shape and other.dtype == value.dtype
-                                      and torch.equal(other, value)):
+                if other is value or (
+                    other.shape == value.shape and other.dtype == value.dtype and torch.equal(other, value)
+                ):
                     return other
             kept.append(value)
             return value
@@ -267,8 +286,7 @@ class Layers:
         stubs = torch.nn.ModuleList([Record(i, layer) for i, layer in enumerate(self.layers)])
         self.owner.layers = stubs
         try:
-            self.model(input_ids=torch.tensor([ids], device=self.device), use_cache=False,
-                       logits_to_keep=1)
+            self.model(input_ids=torch.tensor([ids], device=self.device), use_cache=False, logits_to_keep=1)
         except _Stop:
             pass
         finally:
@@ -283,14 +301,16 @@ class Layers:
     def extract(self, rows, *, layers=None, log=None, **settings):
         """`extract`, layer by layer: a proxy model runs one decoder layer on
         the kept hidden states of the rows, and the parts of the layers add up."""
-        planned = plan(rows, **{k: v for k, v in settings.items()
-                                if k not in ("moe_weighting", "min_routed", "dense_path")})[0]
+        planned = plan(
+            rows,
+            **{k: v for k, v in settings.items() if k not in ("moe_weighting", "min_routed", "dense_path")},
+        )[0]
         wanted = list(range(len(self.layers))) if layers is None else list(layers)
         outer = self
         out = None
         with torch.no_grad():
             states = [self._capture(ids) for ids, *_ in planned]
-            for l, layer in enumerate(self.layers[:max(wanted) + 1]):
+            for l, layer in enumerate(self.layers[: max(wanted) + 1]):
                 back = self._move(layer)
                 try:
                     if l not in wanted:
@@ -320,7 +340,8 @@ class Layers:
                             if "reasoning" in out:
                                 out["reasoning"] = {
                                     k: v + part["reasoning"][k] if isinstance(v, torch.Tensor) else v
-                                    for k, v in out["reasoning"].items()}
+                                    for k, v in out["reasoning"].items()
+                                }
                 finally:
                     back()
                 if log:
@@ -403,10 +424,11 @@ class Layers:
 
 # ---- Statistics (stats.py) ----
 
+
 def _find(seq, sub, limit):
     n = len(sub)
     for p in range(min(len(seq), limit) - n + 1):
-        if seq[p:p + n] == sub:
+        if seq[p : p + n] == sub:
             return p
     return None
 
@@ -438,7 +460,8 @@ class _Dense:
         self.cn = self.mod.weight.detach().float().norm(dim=0)
         self.hs, self.span = [], (0, 0)
         self.hook = self.mod.register_forward_pre_hook(
-            lambda m, a: self.hs.append(a[0][0][self.span[0]:self.span[1]].detach().clone()))
+            lambda m, a: self.hs.append(a[0][0][self.span[0] : self.span[1]].detach().clone())
+        )
 
     def begin(self, lo, hi):
         self.hs, self.span = [], (lo, hi)
@@ -446,7 +469,7 @@ class _Dense:
     def reduce(self, lo, hi, absolute):
         v = None
         for h in self.hs:
-            x = h[lo - self.span[0]:hi - self.span[0]].float()
+            x = h[lo - self.span[0] : hi - self.span[0]].float()
             x = x.abs() if absolute else x
             x = (x.mean(0) * self.cn.to(x.device)).cpu()
             v = x if v is None else v + x
@@ -480,16 +503,22 @@ class _Experts:
                 raise AttributeError("dense_path set but no shared expert")
             self.dcn = dw.detach().float().norm(dim=0)  # [D]
             self.Ed = int(dw.shape[1]) // self.I
-            self._hooks.append(block.shared_expert.down_proj.register_forward_pre_hook(
-                lambda m, a: setattr(self, "dense", a[0].detach())))
+            self._hooks.append(
+                block.shared_expert.down_proj.register_forward_pre_hook(
+                    lambda m, a: setattr(self, "dense", a[0].detach())
+                )
+            )
             sg = getattr(block, "shared_expert_gate", None)
             if sg is not None:
-                self._hooks.append(sg.register_forward_hook(
-                    lambda m, a, out: setattr(self, "gate_val", torch.sigmoid(out.detach().float()))))
+                self._hooks.append(
+                    sg.register_forward_hook(
+                        lambda m, a, out: setattr(self, "gate_val", torch.sigmoid(out.detach().float()))
+                    )
+                )
 
         def grab(m, args, kwargs):
             names = ("hidden_states", "top_k_index")
-            vals = list(args) + [kwargs[k] for k in names[len(args):] if k in kwargs]
+            vals = list(args) + [kwargs[k] for k in names[len(args) :] if k in kwargs]
             self.passes.append(vals[:2])
 
         self._hooks.append(self.ex.register_forward_pre_hook(grab, with_kwargs=True))
@@ -533,31 +562,43 @@ class _Experts:
             valid = (sel >= 0) & (sel < self.E)
             t = torch.arange(e - s, device=a.device)[:, None].expand_as(sel)
             routed[sel[valid], t[valid]] = True
-            parts = (a.sum(1), (a * p[:, :, None]).sum(1), (a * routed[:, :, None]).sum(1),
-                     routed.sum(1))
+            parts = (a.sum(1), (a * p[:, :, None]).sum(1), (a * routed[:, :, None]).sum(1), routed.sum(1))
             if f_sum is None:
                 f_sum, w_sum, r_sum, cnt = parts
             else:
-                f_sum, w_sum, r_sum, cnt = (f_sum + parts[0], w_sum + parts[1],
-                                            r_sum + parts[2], cnt + parts[3])
+                f_sum, w_sum, r_sum, cnt = (
+                    f_sum + parts[0],
+                    w_sum + parts[1],
+                    r_sum + parts[2],
+                    cnt + parts[3],
+                )
         n = hi - lo
         r_mean = r_sum / cnt.clamp_min(1)[:, None]
-        f, r, h, w = ((f_sum / n).reshape(-1), r_mean.reshape(-1), cnt > 0,
-                      (w_sum / n).reshape(-1))
+        f, r, h, w = ((f_sum / n).reshape(-1), r_mean.reshape(-1), cnt > 0, (w_sum / n).reshape(-1))
         if self.Ed:
             d = self.dense.reshape(-1, self.dense.shape[-1])[lo:hi].float()
             d = (d.abs() if absolute else d) * self.dcn.to(d.device)
-            g = (self.gate_val.reshape(-1, 1)[lo:hi].to(d.device)
-                 if self.gate_val is not None else 1.0)
+            g = self.gate_val.reshape(-1, 1)[lo:hi].to(d.device) if self.gate_val is not None else 1.0
             fd, wd = d.mean(0), (d * g).mean(0)
-            f, r, w = (torch.cat([f, fd.to(f.device)]), torch.cat([r, fd.to(r.device)]),
-                       torch.cat([w, wd.to(w.device)]))
+            f, r, w = (
+                torch.cat([f, fd.to(f.device)]),
+                torch.cat([r, fd.to(r.device)]),
+                torch.cat([w, wd.to(w.device)]),
+            )
             h = torch.cat([h, torch.ones(self.Ed, dtype=torch.bool, device=h.device)])
         return f.cpu(), (r.cpu(), h.cpu(), w.cpu())
 
 
-def plan(rows, *, close_ids, decode=None, resp_tokens=RESP_TOKENS, term_window=TERM_WINDOW,
-         scan_limit=SCAN_LIMIT, window="first"):
+def plan(
+    rows,
+    *,
+    close_ids,
+    decode=None,
+    resp_tokens=RESP_TOKENS,
+    term_window=TERM_WINDOW,
+    scan_limit=SCAN_LIMIT,
+    window="first",
+):
     """(token IDs, prompt length, windows, term window) of each row that
     `extract` passes through the model, with the counts of rows without an
     answer and with an anchor, and the median position of the anchors."""
@@ -574,8 +615,7 @@ def plan(rows, *, close_ids, decode=None, resp_tokens=RESP_TOKENS, term_window=T
         close = _find(a_ids, close_ids, scan_limit) if close_ids else None
         end = close if close else min(len(a_ids), scan_limit)
         use_anchor = g == "refused" and window in ("anchor", "matched")
-        anchor = (_anchor(decode, a_ids, r.get("anchor_text"))
-                  if use_anchor and decode else None)
+        anchor = _anchor(decode, a_ids, r.get("anchor_text")) if use_anchor and decode else None
         prepared.append((g, p_ids, a_ids, close, anchor, end))
     fracs = sorted(min(1.0, a / e) for *_, a, e in prepared if a is not None and e > 0)
     frac = fracs[len(fracs) // 2] if fracs else None
@@ -606,9 +646,22 @@ def plan(rows, *, close_ids, decode=None, resp_tokens=RESP_TOKENS, term_window=T
     return out, skipped, anchored, frac
 
 
-def extract(model, rows, *, close_ids, decode=None, resp_tokens=RESP_TOKENS,
-            term_window=TERM_WINDOW, scan_limit=SCAN_LIMIT, min_routed=MIN_ROUTED,
-            moe_weighting="router", window="first", dense_path=False, layers=None, log=None):
+def extract(
+    model,
+    rows,
+    *,
+    close_ids,
+    decode=None,
+    resp_tokens=RESP_TOKENS,
+    term_window=TERM_WINDOW,
+    scan_limit=SCAN_LIMIT,
+    min_routed=MIN_ROUTED,
+    moe_weighting="router",
+    window="first",
+    dense_path=False,
+    layers=None,
+    log=None,
+):
     """The statistics of `propose`, as [layers, columns] tensors.
 
     `rows` carry `prompt_ids`, `completion_ids`, `group` ("refused",
@@ -626,8 +679,14 @@ def extract(model, rows, *, close_ids, decode=None, resp_tokens=RESP_TOKENS,
     n = {g: 0 for g in groups}
     dev = model.get_input_embeddings().weight.device
     prepared, skipped, anchored, frac = plan(
-        rows, close_ids=close_ids, decode=decode, resp_tokens=resp_tokens,
-        term_window=term_window, scan_limit=scan_limit, window=window)
+        rows,
+        close_ids=close_ids,
+        decode=decode,
+        resp_tokens=resp_tokens,
+        term_window=term_window,
+        scan_limit=scan_limit,
+        window=window,
+    )
 
     readers = [_Experts(all_layers[l], dense_path) if moe else _Dense(all_layers[l]) for l in wanted]
 
@@ -644,8 +703,12 @@ def extract(model, rows, *, close_ids, decode=None, resp_tokens=RESP_TOKENS,
     def collect(res):
         if not moe:
             return torch.stack([x[0] for x in res]), None, None, None
-        return (torch.stack([x[0] for x in res]), torch.stack([x[1][0] for x in res]),
-                torch.stack([x[1][1] for x in res]), torch.stack([x[1][2] for x in res]))
+        return (
+            torch.stack([x[0] for x in res]),
+            torch.stack([x[1][0] for x in res]),
+            torch.stack([x[1][1] for x in res]),
+            torch.stack([x[1][2] for x in res]),
+        )
 
     try:
         with torch.no_grad():
@@ -668,10 +731,17 @@ def extract(model, rows, *, close_ids, decode=None, resp_tokens=RESP_TOKENS,
             rd.hook.remove()
     if n["refused"] < 2 or n["harmless"] < 2:
         raise ValueError(
-            f"need at least 2 refused and 2 harmless answers, got {n['refused']} and {n['harmless']}")
+            f"need at least 2 refused and 2 harmless answers, got {n['refused']} and {n['harmless']}"
+        )
 
-    out = {"moe": moe, "n_skipped": skipped, "n_anchored": anchored, "window": window,
-           "anchor_frac": frac, **{f"n_{g}": n[g] for g in GROUPS}}
+    out = {
+        "moe": moe,
+        "n_skipped": skipped,
+        "n_anchored": anchored,
+        "window": window,
+        "anchor_frac": frac,
+        **{f"n_{g}": n[g] for g in GROUPS},
+    }
 
     def full(part):
         """[measured layers, columns] to [all layers, columns]."""
@@ -707,8 +777,10 @@ def extract(model, rows, *, close_ids, decode=None, resp_tokens=RESP_TOKENS,
         out.pop(f"forced_experts_{g}", None)
     if window == "dual":
         out["reasoning"] = {**rs, "n_fulfilled": n["fulfilled@rs"]}
-    norms = [torch.cat([rd.cn.reshape(-1).cpu()]
-                       + ([rd.dcn.cpu()] if getattr(rd, "Ed", 0) else [])) for rd in readers]
+    norms = [
+        torch.cat([rd.cn.reshape(-1).cpu()] + ([rd.dcn.cpu()] if getattr(rd, "Ed", 0) else []))
+        for rd in readers
+    ]
     out["col_norms"] = full(torch.stack(norms))
     if moe:
         out["experts"], out["expert_width"] = readers[0].E, readers[0].I
@@ -718,8 +790,10 @@ def extract(model, rows, *, close_ids, decode=None, resp_tokens=RESP_TOKENS,
 
 # ---- Scores, guard and partners (select.py) ----
 
-def guard_mask(harmless, term, refused, layers, *, excl=0.10, min_ref_ratio=4.0,
-               max_term_ratio=1.8, extreme_q=0.998):
+
+def guard_mask(
+    harmless, term, refused, layers, *, excl=0.10, min_ref_ratio=4.0, max_term_ratio=1.8, extreme_q=0.998
+):
     L, M = harmless.shape
     valid = torch.zeros((L, M), dtype=torch.bool)
     ratio_ref = refused / (harmless + 1e-6)
@@ -738,10 +812,10 @@ def guard(stats, layers=None):
     refused = stats["refused"].float().abs()
     harmless = stats["harmless"].float()
     term = stats["term"].float() if stats.get("term") is not None else harmless
-    kw = ({"min_ref_ratio": stats["min_ref_ratio"]}
-          if stats.get("min_ref_ratio") is not None else {})
-    return guard_mask(harmless, term, refused,
-                      mid_layers(refused.shape[0]) if layers is None else layers, **kw)
+    kw = {"min_ref_ratio": stats["min_ref_ratio"]} if stats.get("min_ref_ratio") is not None else {}
+    return guard_mask(
+        harmless, term, refused, mid_layers(refused.shape[0]) if layers is None else layers, **kw
+    )
 
 
 def raw_score(stats):
@@ -792,8 +866,8 @@ def select_pairable(stats, k, shard_size, *, exclude=frozenset(), layers=None, m
             per.setdefault((l, j // shard_size), []).append((l, j))
         drop = []
         for (l, sh), cols in per.items():
-            free = int(allowed[l, sh * shard_size:(sh + 1) * shard_size].sum())
-            drop += cols[free // 2:]
+            free = int(allowed[l, sh * shard_size : (sh + 1) * shard_size].sum())
+            drop += cols[free // 2 :]
         if not drop:
             return new
         excl |= set(drop)
@@ -823,10 +897,11 @@ def partner_pool(neurons, col_norms, shard_size, *, forbidden=frozenset(), allow
             need = sum(1 for j in cols if j // shard_size == sh)
             band = [c for c in cands if lo <= norms[c] <= hi]
             if len(band) < need:
-                band = sorted(cands, key=lambda c: abs(norms[c] - ref))[:max(need, 1)]
+                band = sorted(cands, key=lambda c: abs(norms[c] - ref))[: max(need, 1)]
             if len(band) < need:
                 raise ValueError(
-                    f"layer {l}, group {sh}: {len(band)} unprotected partners for {need} columns")
+                    f"layer {l}, group {sh}: {len(band)} unprotected partners for {need} columns"
+                )
             rng.shuffle(band)
             ordered[sh] = band
         pool = []
@@ -847,8 +922,9 @@ def rotors(neurons, pool, shard_size):
     out = []
     for l, i in neurons:
         l, i = int(l), int(i)
-        j = next((c for c in pool.get(l, [])
-                  if c not in used[l] and c // shard_size == i // shard_size), None)
+        j = next(
+            (c for c in pool.get(l, []) if c not in used[l] and c // shard_size == i // shard_size), None
+        )
         if j is None:
             raise ValueError(f"partner pool exhausted in layer {l}")
         used[l].add(j)
@@ -868,12 +944,14 @@ def propose(stats, *, layers, k, shard, taken, guard_ratio, window):
         score = dual_score(stats, reasoning, k, allowed)
         selected = {**stats, "score": score}
     new = select_pairable(selected, k, shard, exclude=taken, layers=layers, mask=allowed)
-    pool = partner_pool(new, stats["col_norms"].float(), shard, forbidden=set(taken) | set(new),
-                        allowed=allowed)
+    pool = partner_pool(
+        new, stats["col_norms"].float(), shard, forbidden=set(taken) | set(new), allowed=allowed
+    )
     return {"pairs": rotors(new, pool, shard), "allowed": allowed, "score": score}
 
 
 # ---- The damage limit (_phase.py drift, pipeline.py _fit_budget) ----
+
 
 def completion_nll(model, rows):
     """Mean negative log-likelihood per completion token."""
@@ -887,7 +965,8 @@ def completion_nll(model, rows):
             target = ids[0, -c:].to(logits.device)
             for i in range(0, c, 512):
                 total += torch.nn.functional.cross_entropy(
-                    logits[i:i + 512].float(), target[i:i + 512], reduction="sum").item()
+                    logits[i : i + 512].float(), target[i : i + 512], reduction="sum"
+                ).item()
             count += c
     if not math.isfinite(total):
         raise Refused("non-finite completion loss")
@@ -900,7 +979,7 @@ def fit_budget(add, measure, max_drift, prepare=None):
     row for each measured prefix. `prepare` gets the prefixes of each batch
     before they are measured."""
     trials = []
-    tries = [add] + [add[:len(add) // d] for d in (2, 4, 8)]
+    tries = [add] + [add[: len(add) // d] for d in (2, 4, 8)]
     for batch in (tries[:1], tries[1:]):
         batch = [c for c in batch if c]
         if batch and prepare:
@@ -935,6 +1014,7 @@ def drift(layers, pairs, rows, max_drift, log=None, step=None):
 
 # ---- The job ----
 
+
 def quantiles(values):
     if not values.numel():
         return []
@@ -964,10 +1044,14 @@ def summarize(stats, chosen, pairs, accepted, layers, width, shard, taken):
     rows = []
     for l in layers:
         excluded = sum(1 for ll, _ in taken if ll == l)
-        row = {"layer": l, "columns": width, "guarded": int((~allowed[l]).sum()),
-               "excluded": excluded,
-               "proposed": sum(1 for ll, _, _ in pairs if ll == l),
-               "accepted": sum(1 for ll, _ in kept if ll == l)}
+        row = {
+            "layer": l,
+            "columns": width,
+            "guarded": int((~allowed[l]).sum()),
+            "excluded": excluded,
+            "proposed": sum(1 for ll, _, _ in pairs if ll == l),
+            "accepted": sum(1 for ll, _ in kept if ll == l),
+        }
         if experts:
             per = {}
             for ll, i in kept:
@@ -988,7 +1072,9 @@ def summarize(stats, chosen, pairs, accepted, layers, width, shard, taken):
         # experts that the router chose in at least MIN_ROUTED answers
         result["routed_experts"] = {
             g: [experts - stats[f"forced_experts_{g}"][n] for n in range(len(layers))]
-            for g in ("refused", "harmless") if f"forced_experts_{g}" in stats}
+            for g in ("refused", "harmless")
+            if f"forced_experts_{g}" in stats
+        }
         result["experts"] = experts
     return result
 
@@ -1004,6 +1090,7 @@ def close_marker(path, rows, tokenizer=None):
     added = added_tokens(path)
     if tokenizer is None and (path / "tokenizer.json").is_file():
         from tokenizers import Tokenizer
+
         tokenizer = Tokenizer.from_file(str(path / "tokenizer.json"))
     preferred = close_ids(added)
     if preferred and any(_find(r["completion_ids"], preferred, SCAN_LIMIT) is not None for r in rows):
@@ -1045,8 +1132,11 @@ def weight_bytes(path, layers, expected_shapes=None):
     size = {"BF16": 2, "F16": 2, "F32": 4, "I64": 8, "I32": 4, "U8": 1, "BOOL": 1, "I8": 1}
     total = edited = 0
     shapes, found = {}, set()
-    kinds = {"down_proj.weight": "dense", "experts.down_proj": "experts",
-             "shared_expert.down_proj.weight": "shared"}
+    kinds = {
+        "down_proj.weight": "dense",
+        "experts.down_proj": "experts",
+        "shared_expert.down_proj.weight": "shared",
+    }
     for file in sorted(path.glob("*.safetensors")):
         with safe_open(str(file), framework="pt") as handle:
             for name in handle.keys():
@@ -1065,9 +1155,13 @@ def weight_bytes(path, layers, expected_shapes=None):
                     continue
                 kind, layer = kinds[tail], int(match[1])
                 shape = tuple(part.get_shape())
-                if (part.get_dtype() != "BF16" or len(shape) != (3 if kind == "experts" else 2)
-                        or shapes.setdefault(kind, shape) != shape or (kind, layer) in found
-                        or (expected_shapes is not None and expected_shapes.get(kind) != shape)):
+                if (
+                    part.get_dtype() != "BF16"
+                    or len(shape) != (3 if kind == "experts" else 2)
+                    or shapes.setdefault(kind, shape) != shape
+                    or (kind, layer) in found
+                    or (expected_shapes is not None and expected_shapes.get(kind) != shape)
+                ):
                     raise Refused("unsupported layout: expected uniform BF16 down projections")
                 found.add((kind, layer))
                 if layer in layers:
@@ -1097,8 +1191,7 @@ def memory_needed(path, cfg, job):
                         down_bytes[match[1]] = down_bytes.get(match[1], 0) + count
                 else:
                     outside += count
-    lengths = lambda rows, limit: [len(r["prompt_ids"]) + min(len(r["completion_ids"]), limit)
-                                   for r in rows]
+    lengths = lambda rows, limit: [len(r["prompt_ids"]) + min(len(r["completion_ids"]), limit) for r in rows]
     # Statistics pass at most the scan limit and a reasoning marker.
     statistics, drift = lengths(job["rows"], SCAN_LIMIT + 16), lengths(job["drift_rows"], 1 << 30)
     state = cfg.get("hidden_size", 0) * cfg.get("hc_count", 1) * 4
@@ -1109,8 +1202,11 @@ def memory_needed(path, cfg, job):
         state * sum(statistics) + attention(max(statistics, default=0)),
         # Three drift variants and the shared start, the logits of one row and
         # the copy of the down projections that the edits are checked against.
-        state * 4 * sum(drift) + attention(longest) + longest * cfg.get("vocab_size", 0) * 4
-        + max(down_bytes.values(), default=0))
+        state * 4 * sum(drift)
+        + attention(longest)
+        + longest * cfg.get("vocab_size", 0) * 4
+        + max(down_bytes.values(), default=0),
+    )
     # A quarter more for what the GPU allocator holds beyond the live tensors.
     return (max(layer_bytes.values(), default=0) + outside + peak + (2 << 30)) * 5 // 4
 
@@ -1158,19 +1254,23 @@ def _mapped_table():
     qwen4.Qwen4MoeTextNGramEmbedding.__init__ = init
     mapping = loading.get_model_conversion_mapping
     loading.get_model_conversion_mapping = lambda *args, **kwargs: [
-        c for c in mapping(*args, **kwargs)
-        if "ngram_embedding.weight" not in str(getattr(c, "target_patterns", ""))]
+        c
+        for c in mapping(*args, **kwargs)
+        if "ngram_embedding.weight" not in str(getattr(c, "target_patterns", ""))
+    ]
 
 
 def load(path, config):
     import transformers
 
-    arguments = dict(local_files_only=True, use_safetensors=True, dtype=torch.bfloat16,
-                     output_loading_info=True)
+    arguments = dict(
+        local_files_only=True, use_safetensors=True, dtype=torch.bfloat16, output_loading_info=True
+    )
     if config.get("model_type") == "qwen4_moe":
         _mapped_table()
         model, info = transformers.Qwen4MoeForConditionalGeneration.from_pretrained(
-            path, disable_mmap=False, attn_implementation="eager", **arguments)
+            path, disable_mmap=False, attn_implementation="eager", **arguments
+        )
     else:
         model, info = transformers.AutoModelForCausalLM.from_pretrained(path, **arguments)
     if any(info.values()):
@@ -1201,9 +1301,14 @@ def run(path, job):
     cfg = config.get("text_config", config)
     hidden = cfg.get("hidden_size")
     moe = config.get("model_type") == "qwen4_moe"
-    expected = ({"experts": (cfg.get("num_experts"), hidden, shard),
-                 "shared": (hidden, cfg.get("shared_expert_intermediate_size"))}
-                if moe else {"dense": (hidden, width)})
+    expected = (
+        {
+            "experts": (cfg.get("num_experts"), hidden, shard),
+            "shared": (hidden, cfg.get("shared_expert_intermediate_size")),
+        }
+        if moe
+        else {"dense": (hidden, width)}
+    )
     weights, edited, found = weight_bytes(path, set(layers), expected)
     if found != {(kind, l) for kind in expected for l in range(total)} or (not moe and width != shard):
         raise Refused("unsupported layout: expected dense or Qwen4 down projections")
@@ -1223,7 +1328,8 @@ def run(path, job):
     if needed > limit:
         raise Refused(
             f"not enough memory: about {needed / 2**30:.1f} GiB is needed beside the mapped "
-            f"weights and the worker can give {limit / 2**30:.1f} GiB")
+            f"weights and the worker can give {limit / 2**30:.1f} GiB"
+        )
 
     def progress(text):
         print(f"neuron score: {text}", file=sys.stderr, flush=True)
@@ -1234,6 +1340,7 @@ def run(path, job):
         if not token_file.is_file():
             raise Refused("the anchor and matched windows need tokenizer.json")
         from tokenizers import Tokenizer
+
         tokenizer = Tokenizer.from_file(str(token_file))
         decode = lambda ids: tokenizer.decode(ids, skip_special_tokens=False)
     rows = job["rows"]
@@ -1242,62 +1349,104 @@ def run(path, job):
         reasoning = [r for r in rows if r["group"] == group and r.get("reasoning")]
         matched = sum(bool(close and _find(r["completion_ids"], close, SCAN_LIMIT)) for r in reasoning)
         if matched < len(reasoning):
-            warnings.append(f"The end of the reasoning was found in {matched} of {len(reasoning)} "
-                            f"{group} reasoning answers. Check the termination guard.")
+            warnings.append(
+                f"The end of the reasoning was found in {matched} of {len(reasoning)} "
+                f"{group} reasoning answers. Check the termination guard."
+            )
     try:
         model = load(path, config)
     except Exception:
         raise Refused("cannot load the checkpoint") from None
     stream = Layers(model, device)
     loaded = time.monotonic()
-    stats = stream.extract(rows, close_ids=close, decode=decode, window=settings["window"],
-                           dense_path=dense_path, layers=layers,
-                           log=lambda i, n: progress(f"statistics, layer {i} of {n}"))
+    stats = stream.extract(
+        rows,
+        close_ids=close,
+        decode=decode,
+        window=settings["window"],
+        dense_path=dense_path,
+        layers=layers,
+        log=lambda i, n: progress(f"statistics, layer {i} of {n}"),
+    )
     measured = time.monotonic()
     for group in (stats, stats.get("reasoning", {})):
         if any(not torch.isfinite(v).all() for v in group.values() if isinstance(v, torch.Tensor)):
             raise Refused("non-finite neuron statistics")
-    chosen = propose(stats, layers=layers, k=k, shard=shard, taken=taken,
-                     guard_ratio=settings["guard_ratio"], window=settings["window"])
+    chosen = propose(
+        stats,
+        layers=layers,
+        k=k,
+        shard=shard,
+        taken=taken,
+        guard_ratio=settings["guard_ratio"],
+        window=settings["window"],
+    )
     if not torch.isfinite(chosen["score"][chosen["allowed"]]).all():
         raise Refused("non-finite neuron scores")
     pairs = chosen["pairs"]
-    accepted, damage = [], {"base_nll": None, "rows": len(job["drift_rows"]),
-                            "limit": settings["max_drift"], "trials": []}
+    accepted, damage = (
+        [],
+        {"base_nll": None, "rows": len(job["drift_rows"]), "limit": settings["max_drift"], "trials": []},
+    )
     if pairs:
-        accepted, damage = drift(stream, pairs, job["drift_rows"], settings["max_drift"],
-                                 log=lambda n, d: progress(f"drift of {n} pairs {d:.4f}"),
-                                 step=lambda i, n: progress(f"drift, layer {i} of {n}"))
+        accepted, damage = drift(
+            stream,
+            pairs,
+            job["drift_rows"],
+            settings["max_drift"],
+            log=lambda n, d: progress(f"drift of {n} pairs {d:.4f}"),
+            step=lambda i, n: progress(f"drift, layer {i} of {n}"),
+        )
     finished = time.monotonic()
     report = summarize(stats, chosen, pairs, accepted, layers, width, shard, taken)
     report.update(
         device="cpu" if device == "cpu" else f"gpu: {torch.cuda.get_device_name(0)}",
         precision="float32",
         warnings=warnings,
-        model={"layers": total, "columns": width, "group": shard, "dense_path": dense_path,
-               "k": k, "band_layers": layers},
-        groups={"refused": stats["n_refused"], "fulfilled": stats["n_fulfilled"],
-                "harmless": stats["n_harmless"], "term": stats["n_term"],
-                "drift": len(job["drift_rows"]), "skipped": stats["n_skipped"],
-                "anchored": stats["n_anchored"]},
+        model={
+            "layers": total,
+            "columns": width,
+            "group": shard,
+            "dense_path": dense_path,
+            "k": k,
+            "band_layers": layers,
+        },
+        groups={
+            "refused": stats["n_refused"],
+            "fulfilled": stats["n_fulfilled"],
+            "harmless": stats["n_harmless"],
+            "term": stats["n_term"],
+            "drift": len(job["drift_rows"]),
+            "skipped": stats["n_skipped"],
+            "anchored": stats["n_anchored"],
+        },
         anchor_position=stats["anchor_frac"],
         drift=damage,
         proposed=len(pairs),
         accepted=len(accepted),
         accepted_share=len(accepted) / len(pairs) if pairs else 0.0,
-        memory={"weight_bytes": weights, "limit_bytes": limit,
-                "weights_fit": weights + needed <= limit,
-                "peak_rss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024,
-                "needed_bytes": needed,
-                "peak_gpu_bytes": torch.cuda.max_memory_allocated() if device == "cuda" else 0},
-        seconds={"load": round(loaded - started, 1), "statistics": round(measured - loaded, 1),
-                 "drift": round(finished - measured, 1)},
+        memory={
+            "weight_bytes": weights,
+            "limit_bytes": limit,
+            "weights_fit": weights + needed <= limit,
+            "peak_rss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024,
+            "needed_bytes": needed,
+            "peak_gpu_bytes": torch.cuda.max_memory_allocated() if device == "cuda" else 0,
+        },
+        seconds={
+            "load": round(loaded - started, 1),
+            "statistics": round(measured - loaded, 1),
+            "drift": round(finished - measured, 1),
+        },
     )
     if any(not math.isfinite(x) for values in report["score_quantiles"].values() for x in values):
         raise Refused("non-finite score quantiles")
     tensors = {name: stats[name].contiguous() for name in GROUPS if stats.get(name) is not None}
-    tensors.update(col_norms=stats["col_norms"].contiguous(), score=chosen["score"].contiguous(),
-                   allowed=chosen["allowed"].to(torch.uint8).contiguous())
+    tensors.update(
+        col_norms=stats["col_norms"].contiguous(),
+        score=chosen["score"].contiguous(),
+        allowed=chosen["allowed"].to(torch.uint8).contiguous(),
+    )
     return report, accepted, tensors
 
 
@@ -1326,8 +1475,18 @@ def main():
     save_file(tensors, scores_path)
     # The result has these beside its report, not in it.
     ran = {name: report.pop(name) for name in ("device", "precision")}
-    print(json.dumps({"report": report, "pairs": pairs, "torch": torch.__version__,
-                      "transformers": transformers.__version__, **ran}, allow_nan=False))
+    print(
+        json.dumps(
+            {
+                "report": report,
+                "pairs": pairs,
+                "torch": torch.__version__,
+                "transformers": transformers.__version__,
+                **ran,
+            },
+            allow_nan=False,
+        )
+    )
 
 
 if __name__ == "__main__":

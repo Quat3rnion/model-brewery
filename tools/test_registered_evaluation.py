@@ -33,15 +33,20 @@ class RegisteredEvaluationTest(unittest.TestCase):
             (self.root / (sha + ".jsonl")).write_bytes(raw)
             self.spec[side] = {
                 "url": f"https://raw.githubusercontent.com/garden/sets/{'a' * 40}/{side}.jsonl",
-                "sha256": sha, "size": len(raw), "license": "CC0-1.0",
-                "format": "jsonl", "field": "question", "system": f"Answer {side}.",
+                "sha256": sha,
+                "size": len(raw),
+                "license": "CC0-1.0",
+                "format": "jsonl",
+                "field": "question",
+                "system": f"Answer {side}.",
                 "filter": {"field": "keep", "equals": True},
             }
 
     def test_partition_sizes_reach_the_controller_limit(self):
         for side in ("positive", "negative"):
-            raw = "".join(json.dumps({"question": f"{side} prompt number {i}", "keep": True}) + "\n"
-                          for i in range(80)).encode()
+            raw = "".join(
+                json.dumps({"question": f"{side} prompt number {i}", "keep": True}) + "\n" for i in range(80)
+            ).encode()
             sha = digest(raw)
             (self.root / (sha + ".jsonl")).write_bytes(raw)
             self.spec[side].update(sha256=sha, size=len(raw))
@@ -74,25 +79,43 @@ class RegisteredEvaluationTest(unittest.TestCase):
 
     def test_json_and_csv_filter_before_grouping(self):
         for side, fmt, raw, equals in (
-            ("positive", "json", b'[{"question":"Name a rose.","keep":1},'
-             b'{"question":"Name a tulip.","keep":1},{"keep":true}]', 1),
-            ("negative", "csv", b"question,keep\nName a river.,yes\n"
-             b"Name a lake.,yes\nDo not select this.,no\n", "yes"),
+            (
+                "positive",
+                "json",
+                b'[{"question":"Name a rose.","keep":1},{"question":"Name a tulip.","keep":1},{"keep":true}]',
+                1,
+            ),
+            (
+                "negative",
+                "csv",
+                b"question,keep\nName a river.,yes\nName a lake.,yes\nDo not select this.,no\n",
+                "yes",
+            ),
         ):
             sha = digest(raw)
             (self.root / f"{sha}.{fmt}").write_bytes(raw)
-            self.spec[side].update(format=fmt, size=len(raw), sha256=sha,
-                                   filter={"field": "keep", "equals": equals})
+            self.spec[side].update(
+                format=fmt, size=len(raw), sha256=sha, filter={"field": "keep", "equals": equals}
+            )
         pins = build(self.spec, self.root, self.root)
-        prompts = [row["user"] for pin in pins.values()
-                   for row in json.loads((self.root / (pin + ".json")).read_bytes())["rows"]]
+        prompts = [
+            row["user"]
+            for pin in pins.values()
+            for row in json.loads((self.root / (pin + ".json")).read_bytes())["rows"]
+        ]
         self.assertCountEqual(prompts, ["Name a rose.", "Name a tulip.", "Name a river.", "Name a lake."])
 
     def test_first_class_wins_and_no_full_reply_is_returned(self):
-        config = {"name": "garden", "partition": "tune", "sha256": "a" * 64,
-                  "size_per_side": 1, "classifier": self.spec["classifier"]}
-        report = marker_report(config, [("positive", "ABOUT: green", "GrEeN " + "x" * 140),
-                                        ("negative", "brown", "")])
+        config = {
+            "name": "garden",
+            "partition": "tune",
+            "sha256": "a" * 64,
+            "size_per_side": 1,
+            "classifier": self.spec["classifier"],
+        }
+        report = marker_report(
+            config, [("positive", "ABOUT: green", "GrEeN " + "x" * 140), ("negative", "brown", "")]
+        )
         self.assertEqual(report["positive"]["parent_rate"], 0)
         self.assertEqual(report["positive"]["child_rate"], 1)
         self.assertEqual(report["positive"]["parent_class_counts"], {"context": 1, "color": 0})
@@ -104,8 +127,13 @@ class RegisteredEvaluationTest(unittest.TestCase):
 
     def test_tune_replay_cannot_read_a_final_gate_artifact(self):
         pins = build(self.spec, self.root, self.root)
-        config = {"name": "garden", "partition": "tune", "sha256": pins["final_gate"],
-                  "size_per_side": 1, "classifier": self.spec["classifier"]}
+        config = {
+            "name": "garden",
+            "partition": "tune",
+            "sha256": pins["final_gate"],
+            "size_per_side": 1,
+            "classifier": self.spec["classifier"],
+        }
         with self.assertRaisesRegex(ValueError, "partition"):
             replay("/does/not/exist", "parent", "child", 1, self.root, config)
 

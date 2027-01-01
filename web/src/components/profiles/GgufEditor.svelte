@@ -176,7 +176,7 @@
   let manualType = $state('');
   const manualProblem = $derived(nativeNames.has(manualName.trim())
     ? 'This is a native source name, not a GGUF override.'
-    : manualName && !/^[A-Za-z0-9_.\-]{1,200}$/.test(manualName.trim()) ? 'Use the exact GGUF tensor name, for example blk.12.ffn_down.weight.' : null);
+    : manualName && !/^[A-Za-z0-9_.-]{1,200}$/.test(manualName.trim()) ? 'Use the exact GGUF tensor name, for example blk.12.ffn_down.weight.' : null);
   const discovering = $derived(!!source && (!lookup || readPending || (!!inv?.job && !blocked && !invError && !detailError)));
   function addManual() {
     const n = manualName.trim();

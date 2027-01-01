@@ -70,7 +70,12 @@ export function choiceLabel(list: Choice[], id: string): string {
 }
 
 /** One 'benchmark' job: no inputs, options { benchmark_target, benchmarks }. */
-export function buildBenchmarkJob(host: Host | undefined, target: string, suites: string[], decision?: EligibilityEntry): { job: NewJob | null; blockers: Blocker[] } {
+export function buildBenchmarkJob(
+  host: Host | undefined,
+  target: string,
+  suites: string[],
+  decision?: EligibilityEntry,
+): { job: NewJob | null; blockers: Blocker[] } {
   const blockers: Blocker[] = [];
   const picked = [...new Set(suites)];
   if (!host) blockers.push({ field: 'host', text: 'Select a host.' });
@@ -79,19 +84,49 @@ export function buildBenchmarkJob(host: Host | undefined, target: string, suites
     if (decision?.eligible === false || legacy?.allowed === false) {
       const reason = host.capability_reasons?.benchmark;
       const reasons = decision?.reasons ?? (reason ? [reason] : []);
-      if (reasons.length) blockers.push(...reasons.map((r) => ({ text: r.text, fixAnchor: r.fix_anchor })));
-      else blockers.push({ host: host.name ?? host.id, text: legacy?.reason ?? 'This host cannot run benchmarks.', fixAnchor: `#/settings/evaluation?host=${encodeURIComponent(host.id)}` });
+      if (reasons.length)
+        blockers.push(...reasons.map((r) => ({ text: r.text, fixAnchor: r.fix_anchor })));
+      else
+        blockers.push({
+          host: host.name ?? host.id,
+          text: legacy?.reason ?? 'This host cannot run benchmarks.',
+          fixAnchor: `#/settings/evaluation?host=${encodeURIComponent(host.id)}`,
+        });
     }
     const { targets, suites: offered } = benchmarkChoices(host);
-    if (!target) blockers.push({ field: 'target', text: targets.length ? 'Select an endpoint target.' : 'This host advertises no endpoint target.' });
-    else if (!targets.some((t) => t.id === target)) blockers.push({ field: 'target', text: 'The selected endpoint target is not advertised by this host.' });
+    if (!target)
+      blockers.push({
+        field: 'target',
+        text: targets.length
+          ? 'Select an endpoint target.'
+          : 'This host advertises no endpoint target.',
+      });
+    else if (!targets.some((t) => t.id === target))
+      blockers.push({
+        field: 'target',
+        text: 'The selected endpoint target is not advertised by this host.',
+      });
     const unknown = picked.filter((id) => !offered.some((s) => s.id === id));
-    if (unknown.length) blockers.push({ field: 'suites', text: `Suites not advertised by this host: ${unknown.join(', ')}.` });
+    if (unknown.length)
+      blockers.push({
+        field: 'suites',
+        text: `Suites not advertised by this host: ${unknown.join(', ')}.`,
+      });
   }
-  if (picked.length === 0) blockers.push({ field: 'suites', text: 'Select at least one benchmark suite.' });
-  if (picked.length > MAX_SUITES) blockers.push({ field: 'suites', text: `Select at most ${MAX_SUITES} benchmark suites.` });
+  if (picked.length === 0)
+    blockers.push({ field: 'suites', text: 'Select at least one benchmark suite.' });
+  if (picked.length > MAX_SUITES)
+    blockers.push({ field: 'suites', text: `Select at most ${MAX_SUITES} benchmark suites.` });
   if (blockers.length || !host) return { job: null, blockers };
-  return { job: { kind: 'benchmark', host: host.id, input_ids: [], options: { benchmark_target: target, benchmarks: picked } }, blockers };
+  return {
+    job: {
+      kind: 'benchmark',
+      host: host.id,
+      input_ids: [],
+      options: { benchmark_target: target, benchmarks: picked },
+    },
+    blockers,
+  };
 }
 
 /** Preserve report values as text beside their field paths, not as a JSON blob. */
@@ -128,18 +163,38 @@ export function readBenchmarkReport(result: unknown): BenchmarkReport | null {
         unit: str(m.unit),
         direction: m.direction === 'higher' || m.direction === 'lower' ? m.direction : 'neutral',
       }));
-    const run: Run = { benchmark: str(o.benchmark, '?'), version: str(o.version, '?'), protocol: str(o.protocol, '?'), status: str(o.status, 'unknown'), metrics };
+    const run: Run = {
+      benchmark: str(o.benchmark, '?'),
+      version: str(o.version, '?'),
+      protocol: str(o.protocol, '?'),
+      status: str(o.status, 'unknown'),
+      metrics,
+    };
     if (typeof o.samples === 'number' && Number.isInteger(o.samples)) run.samples = o.samples;
     if (typeof o.error === 'string') run.error = o.error;
     runs.push(run);
   }
-  return { target: str(r.target, '?'), model: str(r.model, '?'), status: str(r.status, 'unknown'), runs, release_qualified: false };
+  return {
+    target: str(r.target, '?'),
+    model: str(r.model, '?'),
+    status: str(r.status, 'unknown'),
+    runs,
+    release_qualified: false,
+  };
 }
 
-export function requestedOf(job: JobSummary): { benchmark_target: string | null; benchmarks: string[] } {
+export function requestedOf(job: JobSummary): {
+  benchmark_target: string | null;
+  benchmarks: string[];
+} {
   const o = obj(job.options);
-  const list = Array.isArray(o?.benchmarks) ? (o!.benchmarks as unknown[]).filter((x): x is string => typeof x === 'string') : [];
-  return { benchmark_target: typeof o?.benchmark_target === 'string' ? o.benchmark_target : null, benchmarks: list };
+  const list = Array.isArray(o?.benchmarks)
+    ? (o!.benchmarks as unknown[]).filter((x): x is string => typeof x === 'string')
+    : [];
+  return {
+    benchmark_target: typeof o?.benchmark_target === 'string' ? o.benchmark_target : null,
+    benchmarks: list,
+  };
 }
 
 /** Requested suites that have no run in the report (or all of them when there is no report). */
@@ -165,7 +220,11 @@ export function formatValue(v: number | null): string {
 }
 
 export function directionText(d: Direction): string {
-  return d === 'higher' ? 'higher is better' : d === 'lower' ? 'lower is better' : 'no preferred direction';
+  return d === 'higher'
+    ? 'higher is better'
+    : d === 'lower'
+      ? 'lower is better'
+      : 'no preferred direction';
 }
 
 // ---- Combined scorecard export ----
@@ -175,19 +234,32 @@ export function directionText(d: Direction): string {
  * summary. A detail fetched while the job ran is stale once the summary is
  * terminal, and must be fetched again.
  */
-export function freshDetail(summary: JobSummary, detail: JobDetail | undefined): JobDetail | undefined {
+export function freshDetail(
+  summary: JobSummary,
+  detail: JobDetail | undefined,
+): JobDetail | undefined {
   return detail && detail.state === summary.state ? detail : undefined;
 }
 
 /** Reasons that block export. A terminal job must have its fresh detail loaded. */
-export function exportBlockers(selected: JobSummary[], details: Record<string, JobDetail | undefined>, errors: Record<string, string | undefined>): string[] {
+export function exportBlockers(
+  selected: JobSummary[],
+  details: Record<string, JobDetail | undefined>,
+  errors: Record<string, string | undefined>,
+): string[] {
   if (selected.length === 0) return ['Select at least one job.'];
   const out: string[] = [];
   const terminal = selected.filter((j) => isTerminal(j.state));
   const failed = terminal.filter((j) => errors[j.id]);
   const loading = terminal.filter((j) => !errors[j.id] && !freshDetail(j, details[j.id]));
-  if (failed.length) out.push(`${failed.length} selected result${failed.length === 1 ? '' : 's'} could not be loaded: ${failed.map((j) => j.id).join(', ')}. Retry or deselect.`);
-  if (loading.length) out.push(`${loading.length} selected result${loading.length === 1 ? ' is' : 's are'} still loading.`);
+  if (failed.length)
+    out.push(
+      `${failed.length} selected result${failed.length === 1 ? '' : 's'} could not be loaded: ${failed.map((j) => j.id).join(', ')}. Retry or deselect.`,
+    );
+  if (loading.length)
+    out.push(
+      `${loading.length} selected result${loading.length === 1 ? ' is' : 's are'} still loading.`,
+    );
   return out;
 }
 
@@ -259,12 +331,16 @@ const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFi
 const time = (v: unknown): number | null => num(toMillis(v));
 const verbatim = (v: unknown): unknown => (v === undefined ? null : v);
 
-export function buildScorecard(benchJobs: ScorecardPair[], gsmJobs: ScorecardPair[], hosts: Host[], generatedAt: string): Scorecard {
+export function buildScorecard(
+  benchJobs: ScorecardPair[],
+  gsmJobs: ScorecardPair[],
+  hosts: Host[],
+  generatedAt: string,
+): Scorecard {
   return {
     schema: SCORECARD_SCHEMA,
     generated_at: generatedAt,
-    note:
-      'Each entry is a separate job with its own provenance. No cross-benchmark or cross-job aggregate is computed. Entries are not asserted to share a model, endpoint or protocol. GSM8K entries are separate evaluations and are not matched to benchmark jobs. When result_loaded is false, the outcome is unknown, not missing.',
+    note: 'Each entry is a separate job with its own provenance. No cross-benchmark or cross-job aggregate is computed. Entries are not asserted to share a model, endpoint or protocol. GSM8K entries are separate evaluations and are not matched to benchmark jobs. When result_loaded is false, the outcome is unknown, not missing.',
     release_qualified: false,
     benchmark_jobs: benchJobs.map(({ summary: j, detail: d }) => {
       const loaded = d !== undefined;
@@ -276,29 +352,33 @@ export function buildScorecard(benchJobs: ScorecardPair[], gsmJobs: ScorecardPai
         requested_host: j.requested_host ?? null,
         host_name: hosts.find((h) => h.id === j.host)?.name ?? null,
         job_state: String(j.state),
-        job_error: (d?.error ?? j.error) ?? null,
+        job_error: d?.error ?? j.error ?? null,
         created_at: num(j.created_at),
         finished_at: time(d?.finished_at ?? j.finished_at),
         requested: req,
         result_loaded: loaded,
         report: parsed ? (obj(d!.result) as Record<string, unknown>) : null,
-        target_matches_request: parsed && req.benchmark_target ? parsed.target === req.benchmark_target : null,
+        target_matches_request:
+          parsed && req.benchmark_target ? parsed.target === req.benchmark_target : null,
         failed_benchmarks: loaded ? failedSuites(parsed) : null,
         missing_benchmarks: loaded ? missingSuites(j, parsed) : null,
       };
-      if (loaded && !parsed && d.result !== undefined && d.result !== null) entry.unrecognized_result = d.result;
+      if (loaded && !parsed && d.result !== undefined && d.result !== null)
+        entry.unrecognized_result = d.result;
       return entry;
     }),
     gsm8k_jobs: gsmJobs.map(({ summary: j, detail: d }) => {
       const r = obj(d?.result);
       const id = obj(r?.identity);
-      const hasBaseline = !!r && (r.baseline_identity != null || r.baseline_score != null || r.baseline_artifact != null);
+      const hasBaseline =
+        !!r &&
+        (r.baseline_identity != null || r.baseline_score != null || r.baseline_artifact != null);
       return {
         job_id: j.id,
         kind: String(j.kind),
         host: j.host ?? null,
         job_state: String(j.state),
-        job_error: (d?.error ?? j.error) ?? null,
+        job_error: d?.error ?? j.error ?? null,
         created_at: num(j.created_at),
         finished_at: time(d?.finished_at ?? j.finished_at),
         input_ids: j.input_ids,
@@ -311,10 +391,17 @@ export function buildScorecard(benchJobs: ScorecardPair[], gsmJobs: ScorecardPai
         score: r ? (readScore(r) ? r.score : null) : null,
         comparison: verbatim(r?.comparison),
         reference: referenceInfo(r),
-        baseline: hasBaseline ? { identity: verbatim(r!.baseline_identity), score: verbatim(r!.baseline_score), artifact: verbatim(r!.baseline_artifact) } : null,
+        baseline: hasBaseline
+          ? {
+              identity: verbatim(r!.baseline_identity),
+              score: verbatim(r!.baseline_score),
+              artifact: verbatim(r!.baseline_artifact),
+            }
+          : null,
         artifact: verbatim(r?.artifact),
         quality: d ? benchmarkLine(j, d).status : 'not-loaded',
-        provenance_note: 'Separate GSM8K job. Its model, endpoint and protocol are not matched to any benchmark job in this export.',
+        provenance_note:
+          'Separate GSM8K job. Its model, endpoint and protocol are not matched to any benchmark job in this export.',
       };
     }),
   };
@@ -347,10 +434,27 @@ export function compareRows(columns: { jobId: string; report: BenchmarkReport }[
     for (const run of report.runs) {
       const entries = run.metrics.length ? run.metrics : [null];
       for (const m of entries) {
-        const key = JSON.stringify([run.benchmark, run.version, run.protocol, m?.name ?? null, m?.unit ?? '', m?.direction ?? null]);
+        const key = JSON.stringify([
+          run.benchmark,
+          run.version,
+          run.protocol,
+          m?.name ?? null,
+          m?.unit ?? '',
+          m?.direction ?? null,
+        ]);
         let row = rows.get(key);
         if (!row) {
-          row = { key, benchmark: run.benchmark, version: run.version, protocol: run.protocol, metric: m?.name ?? null, unit: m?.unit ?? '', direction: m?.direction ?? 'neutral', cells: blank(), statuses: blank() };
+          row = {
+            key,
+            benchmark: run.benchmark,
+            version: run.version,
+            protocol: run.protocol,
+            metric: m?.name ?? null,
+            unit: m?.unit ?? '',
+            direction: m?.direction ?? 'neutral',
+            cells: blank(),
+            statuses: blank(),
+          };
           rows.set(key, row);
         }
         if (m) row.cells[col] = m.value;

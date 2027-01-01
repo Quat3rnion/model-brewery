@@ -1,4 +1,5 @@
 """Drive packed review/apply through a fresh controller and real CPU worker."""
+
 import argparse
 import json
 import os
@@ -31,8 +32,9 @@ def fixture(codec, codes):
         for (word,) in struct.iter_unpack("<I", raw):
             check ^= word
         header = struct.pack("<4sI4Q64s", b"HGN1", 2, 1, 104, 320, 320 + len(raw), b"packed-fixture")
-        table = struct.pack("<96sII4QQQII", TENSOR.encode(), type_id, 2, 1, width, 0, 0,
-                            320, len(raw), check, 0)
+        table = struct.pack(
+            "<96sII4QQQII", TENSOR.encode(), type_id, 2, 1, width, 0, 0, 320, len(raw), check, 0
+        )
         return (header + table).ljust(320, b"\0") + raw
     name = TENSOR.encode()
     header = struct.pack("<4sIQQQ", b"GGUF", 3, 1, 0, len(name)) + name
@@ -63,8 +65,9 @@ def run(root, args, codec):
         cfg = root / location
         data = json.loads(cfg.read_bytes())
         if location == "worker.json":
-            data["engine_env"].update(BREWERY_WEIGHT_PACKED="0" if args.no_runtime else "1",
-                                      BREWERY_WEIGHT_HGN="1")
+            data["engine_env"].update(
+                BREWERY_WEIGHT_PACKED="0" if args.no_runtime else "1", BREWERY_WEIGHT_HGN="1"
+            )
         else:
             data["hosts"][HOST]["capabilities"].update(weight_packed=not args.no_cap, weight_hgn=True)
         save(cfg, data)
@@ -94,7 +97,10 @@ def run(root, args, codec):
                 job_id = http("jobs", req)["id"]
             except HTTPError as error:
                 save(root / f"{label}.json", {"status": error.code, "error": error.read().decode()})
-                require(error.code == expected or (expected == "legacy-refusal" and error.code in (400, 409)), label)
+                require(
+                    error.code == expected or (expected == "legacy-refusal" and error.code in (400, 409)),
+                    label,
+                )
                 return error.code
             require(not isinstance(expected, int), (label, "unexpectedly accepted", job_id))
             deadline = time.monotonic() + 20
@@ -113,8 +119,9 @@ def run(root, args, codec):
         cap = state["hosts"][0]["capabilities"].get("weight_packed", False)
         require(cap == (not (args.expect_old or args.no_cap)), state["hosts"])
         sid = register(source, fmt)
-        inventory_req = payload("weight_inspect", [sid],
-                                {"mode": "inventory", "offset": 0, "limit": 4, "packed": True})
+        inventory_req = payload(
+            "weight_inspect", [sid], {"mode": "inventory", "offset": 0, "limit": 4, "packed": True}
+        )
         if args.expect_old or args.no_cap:
             denied = submit("packed-refused", inventory_req, 409 if args.no_cap else "legacy-refusal")
             require(len(http("state")["models"]) == 1 and source.read_bytes() == original)
@@ -129,32 +136,68 @@ def run(root, args, codec):
 
         inventory = submit("inventory", inventory_req)["result"]
         require(inventory["packed"] is True)
-        row, = inventory["report"]["tensors"]
-        require((row["name"], row["dtype"], row["shape"], row["editable"]) == (TENSOR, codec, [1, width], True))
+        (row,) = inventory["report"]["tensors"]
+        require(
+            (row["name"], row["dtype"], row["shape"], row["editable"]) == (TENSOR, codec, [1, width], True)
+        )
         require(inventory["report"]["source_sha256"] == pin)
-        tile = submit("tile", payload("weight_inspect", [sid], {
-            "mode": "tile", "tensor": TENSOR, "origin": [0, 0], "shape": [1, 17],
-            "source_sha256": pin, "packed": True,
-        }))["result"]
+        tile = submit(
+            "tile",
+            payload(
+                "weight_inspect",
+                [sid],
+                {
+                    "mode": "tile",
+                    "tensor": TENSOR,
+                    "origin": [0, 0],
+                    "shape": [1, 17],
+                    "source_sha256": pin,
+                    "packed": True,
+                },
+            ),
+        )["result"]
         require(tile["packed"] is True and tile["report"]["values"] == [[0] * 17])
         for idx in (0, 16):
             require(tile["report"]["packed_steps"][0][idx]["upper"] == 0.5)
-        manual = submit("manual-review", payload("weight_propose", [sid], {
-            "packed": True, "source_sha256": pin, "edits": [
-                {"tensor": TENSOR, "index": [0, c], "op": "set", "value": value}
-                for c, value in ((0, 0.74), (16, 1.24))],
-        }))
+        manual = submit(
+            "manual-review",
+            payload(
+                "weight_propose",
+                [sid],
+                {
+                    "packed": True,
+                    "source_sha256": pin,
+                    "edits": [
+                        {"tensor": TENSOR, "index": [0, c], "op": "set", "value": value}
+                        for c, value in ((0, 0.74), (16, 1.24))
+                    ],
+                },
+            ),
+        )
         ids = [register(inputs / f"{name}.json", "weight-calibration") for name in ("cal", "held")]
-        automatic = submit("tune-review", payload("weight_tune", [sid, *ids], {
-            "packed": True, "source_sha256": pin, "tensor": TENSOR, "indices": [[0, 0], [0, 16]],
-            "max_update": 1.5,
-        }))
+        automatic = submit(
+            "tune-review",
+            payload(
+                "weight_tune",
+                [sid, *ids],
+                {
+                    "packed": True,
+                    "source_sha256": pin,
+                    "tensor": TENSOR,
+                    "indices": [[0, 0], [0, 16]],
+                    "max_update": 1.5,
+                },
+            ),
+        )
         tune = automatic["result"]["report"]["tune"]
         require(tune["calibration"] == {"before_mse": 1.625, "after_mse": 0})
         require(tune["held_out"] == {"before_mse": 0, "after_mse": 6.25, "regression": True})
         require(len(http("state")["models"]) == 3 and source.read_bytes() == original)
-        submit("unreviewed", payload("weight_apply", [sid],
-               {"proposal_job_id": manual["id"], "reviewed": False}), 400)
+        submit(
+            "unreviewed",
+            payload("weight_apply", [sid], {"proposal_job_id": manual["id"], "reviewed": False}),
+            400,
+        )
         old_values = decode(args.oracle, codec, source)
         artifacts = {}
         for label, review, codes in (("manual", manual, (1, 2)), ("tune", automatic, (2, 3))):
@@ -162,13 +205,20 @@ def run(root, args, codec):
             require(result["packed"] is True)
             proposal = result["report"]["proposal"]
             require(proposal["source_sha256"] == pin)
-            require([(e["dtype"], e["index"], e["before"], e["after"]) for e in proposal["edits"]] == [
-                (codec, [0, 0], 0, codes[0] / 2), (codec, [0, 16], 0, codes[1] / 2)])
-            final = submit(label + "-apply", payload("weight_apply", [sid],
-                           {"proposal_job_id": review["id"], "reviewed": True}))
+            require(
+                [(e["dtype"], e["index"], e["before"], e["after"]) for e in proposal["edits"]]
+                == [(codec, [0, 0], 0, codes[0] / 2), (codec, [0, 16], 0, codes[1] / 2)]
+            )
+            final = submit(
+                label + "-apply",
+                payload("weight_apply", [sid], {"proposal_job_id": review["id"], "reviewed": True}),
+            )
             result = final["result"]
             require(result["verified"] is True and result["packed"] is True)
-            require(result["source_sha256"] == pin and result["report"]["output_sha256"] == result["artifact"]["sha256"])
+            require(
+                result["source_sha256"] == pin
+                and result["report"]["output_sha256"] == result["artifact"]["sha256"]
+            )
             model = next(m for m in http("state")["models"] if m["id"] == result["library_model_id"])
             require((model["kind"], model["host"]) == (fmt, HOST))
             path = Path(model["path"])

@@ -1,7 +1,10 @@
 import { test, expect } from './fixtures.mjs';
 import { adminState } from './mock/settings.mjs';
 
-test('a saved denial for an uninstalled job can be kept or removed', async ({ page, controller }) => {
+test('a saved denial for an uninstalled job can be kept or removed', async ({
+  page,
+  controller,
+}) => {
   const state = adminState();
   const host = state.hosts[0];
   host.disabled_jobs = ['generate'];
@@ -30,6 +33,7 @@ test('a saved denial for an uninstalled job can be kept or removed', async ({ pa
   await review.click();
   await confirm.click();
   await expect(generation).toHaveCount(0);
-  expect(controller.requests('POST', '/api/admin/actions').map(({ body }) => body.disabled_jobs))
-    .toEqual([['generate'], []]);
+  expect(
+    controller.requests('POST', '/api/admin/actions').map(({ body }) => body.disabled_jobs),
+  ).toEqual([['generate'], []]);
 });

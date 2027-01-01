@@ -172,7 +172,6 @@
   {#if flat.length === 0}
     <p class="empty">No tensor matches the filter.</p>
   {:else}
-    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
     <div
       class="clusters"
       role="listbox"

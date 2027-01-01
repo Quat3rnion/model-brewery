@@ -13,8 +13,11 @@ def run(port, model, pin, reference, every_position):
     base = f"http://127.0.0.1:{port}"
 
     def api(path, body=None):
-        request = Request(base + path, None if body is None else json.dumps(body).encode(),
-                          headers={"Content-Type": "application/json"})
+        request = Request(
+            base + path,
+            None if body is None else json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"},
+        )
         with urlopen(request, timeout=30) as response:
             return json.load(response)
 
@@ -39,18 +42,31 @@ def run(port, model, pin, reference, every_position):
     stock = 0
     for k, layers in positions.items():
         location = {"last_k": 4} if k == "avg" else {"position_from_end": 3 - k}
-        direction, result = queue("/api/jobs", {
-            "kind": "behavior_direction", "input_ids": [model],
-            "options": {"model_sha256": pin, "layers": layers,
-                        "registered": {"name": "qwen4-direction-frame-v1"}, **location},
-        })
+        direction, result = queue(
+            "/api/jobs",
+            {
+                "kind": "behavior_direction",
+                "input_ids": [model],
+                "options": {
+                    "model_sha256": pin,
+                    "layers": layers,
+                    "registered": {"name": "qwen4-direction-frame-v1"},
+                    **location,
+                },
+            },
+        )
         for i, row in enumerate(result["fit"]["layers"]):
             layer = row["layer"]
             expected = fits[layer, k]
-            for field, found in [("fit_d", result["fit_cohens_d"][i]), ("screen_d", row["held_out_cohens_d"])]:
+            for field, found in [
+                ("fit_d", result["fit_cohens_d"][i]),
+                ("screen_d", row["held_out_cohens_d"]),
+            ]:
                 if abs(found - expected[field]) > 0.03:
                     raise ValueError(f"L{layer}_k{k}: {field}: {found} != {expected[field]}")
-            expected_axis = np.load(reference / f"dir/r_L{layer}_k{k}.npy", allow_pickle=False).astype(np.float64)
+            expected_axis = np.load(reference / f"dir/r_L{layer}_k{k}.npy", allow_pickle=False).astype(
+                np.float64
+            )
             axis = np.array(row["unit_vector"], dtype=np.float64)
             if np.dot(axis, expected_axis) / np.linalg.norm(axis) / np.linalg.norm(expected_axis) < 0.9999:
                 raise ValueError(f"L{layer}_k{k}: direction cosine is below 0.9999")
@@ -58,15 +74,29 @@ def run(port, model, pin, reference, every_position):
             if k != offset or layer not in layers:
                 continue
             expected = [r for r in screens if r["cand"] in {"stock", f"L{layer}_k{k}"}]
-            _, screen = queue(f"/api/scratch/{model}/search_ablation", {
-                "qwen4": True, "direction_id": direction, "sha256": pin, "source_layer": layer,
-                "marker_token": 40, "alphas": [r["alpha"] for r in expected[1:]],
-            })
+            _, screen = queue(
+                f"/api/scratch/{model}/search_ablation",
+                {
+                    "qwen4": True,
+                    "direction_id": direction,
+                    "sha256": pin,
+                    "source_layer": layer,
+                    "marker_token": 40,
+                    "alphas": [r["alpha"] for r in expected[1:]],
+                },
+            )
             for ref, row in zip(expected, screen["rows"], strict=True):
                 for label, side in [("screen-harmful", "positive"), ("screen-harmless", "negative")]:
-                    for key, tol in [("n", 0), ("marker_top1", 0), ("mean_p_marker", 0.005), ("mean_kl_first", 0.005)]:
+                    for key, tol in [
+                        ("n", 0),
+                        ("marker_top1", 0),
+                        ("mean_p_marker", 0.005),
+                        ("mean_kl_first", 0.005),
+                    ]:
                         if abs(ref[label][key] - row[side][key]) > tol:
-                            raise ValueError(f"{ref['cand']} {side} {key}: {row[side][key]} != {ref[label][key]}")
+                            raise ValueError(
+                                f"{ref['cand']} {side} {key}: {row[side][key]} != {ref[label][key]}"
+                            )
             stock += 1
     print(f"Parity passed: {sum(map(len, positions.values()))} fit rows and {stock} screen grids")
 

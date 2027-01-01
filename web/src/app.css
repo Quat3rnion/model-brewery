@@ -176,7 +176,9 @@ textarea {
   font-size: var(--fs-sm);
   font-weight: 500;
   cursor: pointer;
-  transition: background-color 120ms var(--ease), border-color 120ms var(--ease);
+  transition:
+    background-color 120ms var(--ease),
+    border-color 120ms var(--ease);
   touch-action: manipulation;
   white-space: nowrap;
 }

@@ -13,7 +13,10 @@ export interface ComboOption {
 }
 
 export function normalize(s: string): string {
-  return s.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+  return s
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
 }
 
 /**
@@ -39,14 +42,18 @@ export function filterOptions(options: ComboOption[], query: string): ComboOptio
 export function disambiguate(options: ComboOption[]): ComboOption[] {
   const counts = new Map<string, number>();
   for (const o of options) counts.set(o.label, (counts.get(o.label) ?? 0) + 1);
-  return options.map((o) => ((counts.get(o.label) ?? 0) > 1 ? { ...o, label: `${o.label} (${o.value})` } : o));
+  return options.map((o) =>
+    (counts.get(o.label) ?? 0) > 1 ? { ...o, label: `${o.label} (${o.value})` } : o,
+  );
 }
 
 /** The single enabled option whose label or value equals the text (case-insensitive), or null. */
 export function exactMatch(options: ComboOption[], text: string): ComboOption | null {
   const t = normalize(text.trim());
   if (!t) return null;
-  const hits = options.filter((o) => !o.disabled && (normalize(o.label) === t || normalize(o.value) === t));
+  const hits = options.filter(
+    (o) => !o.disabled && (normalize(o.label) === t || normalize(o.value) === t),
+  );
   return hits.length === 1 ? hits[0] : null;
 }
 
@@ -55,7 +62,8 @@ export function stepIndex(options: ComboOption[], from: number, dir: 1 | -1): nu
   let i = from;
   for (let n = 0; n < options.length; n += 1) {
     i += dir;
-    if (i < 0 || i >= options.length) return from >= 0 && from < options.length && !options[from].disabled ? from : -1;
+    if (i < 0 || i >= options.length)
+      return from >= 0 && from < options.length && !options[from].disabled ? from : -1;
     if (!options[i].disabled) return i;
   }
   return -1;

@@ -32,7 +32,8 @@ NEEDS = {
     "qualification/test_hgn_in_gguf.py": ("env:BREWERY_HGN_IN_GGUF_BIN",),
     "qualification/test_hgn_trace_parity.py": ("torch",),
     "qualification/test_hy4_gate.py": (
-        "manual:a script, not a unittest; run it with built controller, worker and codec binaries",),
+        "manual:a script, not a unittest; run it with built controller, worker and codec binaries",
+    ),
     "qualification/test_inspect_arrays.py": ("numpy",),
     "qualification/test_inspect_native.py": ("numpy",),
     "qualification/test_portable_inspect.py": ("numpy",),
@@ -96,17 +97,25 @@ def main():
             continue
         path = ROOT / name
         pytest = "pytest" in NEEDS.get(name, ())
-        command = (["pytest", "-q", "-rs", "-p", "no:cacheprovider", path.name]
-                   if pytest else ["unittest", "-v", path.stem])
+        command = (
+            ["pytest", "-q", "-rs", "-p", "no:cacheprovider", path.name]
+            if pytest
+            else ["unittest", "-v", path.stem]
+        )
         done = subprocess.run(
             [sys.executable, "-B", "-m", *command],
             cwd=path.parent,
-            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1",
-                 "PYTHONPATH": os.pathsep.join((str(path.parent), str(ROOT)))},
-            capture_output=True, text=True, timeout=900)
+            env={
+                **os.environ,
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "PYTHONPATH": os.pathsep.join((str(path.parent), str(ROOT))),
+            },
+            capture_output=True,
+            text=True,
+            timeout=900,
+        )
         if pytest:
-            count = sum(int(n) for n in re.findall(r"(\d+) (?:passed|failed|skipped)",
-                                                   done.stdout))
+            count = sum(int(n) for n in re.findall(r"(\d+) (?:passed|failed|skipped)", done.stdout))
             reasons = re.findall(r"^SKIPPED \[\d+\] \S+ (.*)$", done.stdout, re.MULTILINE)
         else:
             ran = re.search(r"^Ran (\d+) tests?", done.stderr, re.MULTILINE)
@@ -121,8 +130,10 @@ def main():
         if not ok:
             failed.append(name)
             print(done.stdout[-4000:], done.stderr[-12000:], sep="\n")
-    print(f"\n{total} tests in {len(files) - len(skipped)} files; "
-          f"{len(skipped)} files skipped; {len(failed)} files failed")
+    print(
+        f"\n{total} tests in {len(files) - len(skipped)} files; "
+        f"{len(skipped)} files skipped; {len(failed)} files failed"
+    )
     unexpected = unexpected_skips(skipped, os.environ)
     for name in unexpected:
         print(f"unexpected skip in CI: {name} (see ci/python-skips.txt)")

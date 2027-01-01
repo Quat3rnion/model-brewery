@@ -14,8 +14,12 @@ export class Outcomes {
 
 /** One sentence for a live region. Many jobs give counts, not a list. */
 export function outcomeText(ended: readonly JobSummary[]): string {
-  if (ended.length <= 2) return ended.map((job) => `${kindTitle(job.kind)} ${shortHash(job.id)}: ${stateLabel(job.state)}.`).join(' ');
+  if (ended.length <= 2)
+    return ended
+      .map((job) => `${kindTitle(job.kind)} ${shortHash(job.id)}: ${stateLabel(job.state)}.`)
+      .join(' ');
   const counts = new Map<string, number>();
-  for (const job of ended) counts.set(stateLabel(job.state), (counts.get(stateLabel(job.state)) ?? 0) + 1);
+  for (const job of ended)
+    counts.set(stateLabel(job.state), (counts.get(stateLabel(job.state)) ?? 0) + 1);
   return `${ended.length} jobs ended: ${[...counts].map(([label, n]) => `${n} ${label.toLowerCase()}`).join(', ')}.`;
 }

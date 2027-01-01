@@ -1,4 +1,5 @@
 """CLI contracts for bounded GPT-2 SafeTensors admission."""
+
 import json
 import math
 from pathlib import Path
@@ -19,22 +20,42 @@ class Gpt2Gguf(unittest.TestCase):
         self.source = self.root / "weights.safetensors"
         self.assets = self.root / "assets"
         self.assets.mkdir()
-        self.config = dict(architectures=["GPT2LMHeadModel"], model_type="gpt2",
-                           n_embd=8, n_head=2, n_layer=1, n_ctx=16, n_positions=16, vocab_size=2,
-                           activation_function="gelu_new", layer_norm_epsilon=1e-5, tie_word_embeddings=False)
+        self.config = dict(
+            architectures=["GPT2LMHeadModel"],
+            model_type="gpt2",
+            n_embd=8,
+            n_head=2,
+            n_layer=1,
+            n_ctx=16,
+            n_positions=16,
+            vocab_size=2,
+            activation_function="gelu_new",
+            layer_norm_epsilon=1e-5,
+            tie_word_embeddings=False,
+        )
         self.shapes = {
-            "transformer.wte.weight": [2, 8], "transformer.wpe.weight": [16, 8],
-            "transformer.ln_f.weight": [8], "transformer.ln_f.bias": [8], "lm_head.weight": [2, 8],
+            "transformer.wte.weight": [2, 8],
+            "transformer.wpe.weight": [16, 8],
+            "transformer.ln_f.weight": [8],
+            "transformer.ln_f.bias": [8],
+            "lm_head.weight": [2, 8],
         }
         self.dtypes = {}
         for part, shape in (
-            ("ln_1", [8]), ("ln_2", [8]), ("attn.c_attn", [8, 24]), ("attn.c_proj", [8, 8]),
-            ("mlp.c_fc", [8, 32]), ("mlp.c_proj", [32, 8]),
+            ("ln_1", [8]),
+            ("ln_2", [8]),
+            ("attn.c_attn", [8, 24]),
+            ("attn.c_proj", [8, 8]),
+            ("mlp.c_fc", [8, 32]),
+            ("mlp.c_proj", [32, 8]),
         ):
             prefix = f"transformer.h.0.{part}."
             self.shapes[prefix + "weight"] = shape
             self.shapes[prefix + "bias"] = shape[-1:]
-        tokenizer = {"model": {"type": "BPE", "vocab": {"x": 0, "y": 1}}, "pre_tokenizer": {"type": "ByteLevel"}}
+        tokenizer = {
+            "model": {"type": "BPE", "vocab": {"x": 0, "y": 1}},
+            "pre_tokenizer": {"type": "ByteLevel"},
+        }
         (self.assets / "tokenizer.json").write_text(json.dumps(tokenizer))
         (self.assets / "tokenizer_config.json").write_text('{"tokenizer_class":"GPT2Tokenizer"}')
 
@@ -73,11 +94,13 @@ class Gpt2Gguf(unittest.TestCase):
         self.assertEqual(dims["blk.0.ffn_down.weight"], [32, 8])
 
     def test_standalone_receipt_reports_dtypes_before_conversion(self):
-        self.dtypes.update({
-            "transformer.wpe.weight": "BF16",
-            "transformer.h.0.attn.c_attn.weight": "F16",
-            "transformer.h.0.attn.c_attn.bias": "BF16",
-        })
+        self.dtypes.update(
+            {
+                "transformer.wpe.weight": "BF16",
+                "transformer.h.0.attn.c_attn.weight": "F16",
+                "transformer.h.0.attn.c_attn.bias": "BF16",
+            }
+        )
         report = self.inspect()
         self.assertFalse(report["tensor_payloads_read"])
         dtypes = report["source_dtypes"]

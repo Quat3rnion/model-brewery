@@ -1,4 +1,5 @@
 """Extract and verify the native Qwen4 IQ4_NL PLE companion offline."""
+
 import argparse
 import hashlib
 import io
@@ -34,16 +35,23 @@ def text(s):
 
 def make_header(spec):
     source, rows = spec["source"], spec["coverage"]["emitted_rows"]
-    strings = {"general.architecture": "strata-ple",
-               "brewery.source_repo": source["repo"], "brewery.source_revision": source["revision"],
-               "brewery.source_tree_sha256": source["tree_sha256"]}
+    strings = {
+        "general.architecture": "strata-ple",
+        "brewery.source_repo": source["repo"],
+        "brewery.source_revision": source["revision"],
+        "brewery.source_tree_sha256": source["tree_sha256"],
+    }
     entries = [text(k) + struct.pack("<I", 8) + text(v) for k, v in strings.items()]
     entries.append(text("general.alignment") + struct.pack("<II", 4, ALIGN))
     for k in ARRAYS:
         v = spec["hash_arrays"][k]
         entries.append(text("qwen4exp.ple." + k) + struct.pack(f"<IIQ{len(v)}Q", 9, 10, len(v), *v))
-    h = (struct.pack("<4sIQQ", b"GGUF", 3, 1, len(entries)) + b"".join(entries)
-         + text(TENSOR) + struct.pack("<IQQIQ", 2, 128, rows, 20, 0))
+    h = (
+        struct.pack("<4sIQQ", b"GGUF", 3, 1, len(entries))
+        + b"".join(entries)
+        + text(TENSOR)
+        + struct.pack("<IQQIQ", 2, 128, rows, 20, 0)
+    )
     check(len(h) <= ALIGN, "companion header exceeds one page")
     return h.ljust(ALIGN, b"\0")
 
@@ -94,9 +102,15 @@ def read_header(f, limit):
     sig, ver, nt, nk = take("4sIQQ")
     check((sig, ver) == (b"GGUF", 3) and 0 < nt <= 2048 and nk <= 256, "invalid GGUF v3 header")
     meta, seen = {}, set()
-    wanted = {"general.alignment", "general.architecture", "brewery.source_tree_sha256",
-              "brewery.source_repo", "brewery.source_revision", "brewery.llama_cpp_revision",
-              *("qwen4exp.ple." + k for k in ARRAYS)}
+    wanted = {
+        "general.alignment",
+        "general.architecture",
+        "brewery.source_tree_sha256",
+        "brewery.source_repo",
+        "brewery.source_revision",
+        "brewery.llama_cpp_revision",
+        *("qwen4exp.ple." + k for k in ARRAYS),
+    }
     for _ in range(nk):
         k, ty = string(True), number("I")
         check(k not in seen, f"duplicate metadata {k}")
@@ -127,17 +141,39 @@ def get_spec(fixture):
     spec = json.loads(raw)
     c, h, d = (spec[k] for k in ("coverage", "hash_arrays", "donor"))
     full, emitted, pad, align, per, count = (
-        c[k] for k in ("source_rows", "emitted_rows", "padding_rows", "alignment_rows", "shard_rows", "shard_count")
+        c[k]
+        for k in (
+            "source_rows",
+            "emitted_rows",
+            "padding_rows",
+            "alignment_rows",
+            "shard_rows",
+            "shard_count",
+        )
     )
-    check(0 < emitted <= full == per * count and align > 0 and full - emitted == pad
-          and full == (emitted + align - 1) // align * align and d["shape"] == [128, full],
-          "invalid terminal padding or shard coverage")
+    check(
+        0 < emitted <= full == per * count
+        and align > 0
+        and full - emitted == pad
+        and full == (emitted + align - 1) // align * align
+        and d["shape"] == [128, full],
+        "invalid terminal padding or shard coverage",
+    )
     vocab, offsets = h["head_vocab_sizes"], h["head_offsets"]
-    check(all(v > 0 for v in vocab) and sum(vocab) == emitted and
-          offsets == [sum(vocab[:i]) for i in range(len(vocab))], "invalid head offsets or row coverage")
+    check(
+        all(v > 0 for v in vocab)
+        and sum(vocab) == emitted
+        and offsets == [sum(vocab[:i]) for i in range(len(vocab))],
+        "invalid head offsets or row coverage",
+    )
     rows = spec["witnesses"]
-    check(all(str(int(i)) == i and 0 <= int(i) < emitted and re.fullmatch(r"[0-9a-f]{64}", sha)
-              for i, sha in rows.items()), "invalid row witness")
+    check(
+        all(
+            str(int(i)) == i and 0 <= int(i) < emitted and re.fullmatch(r"[0-9a-f]{64}", sha)
+            for i, sha in rows.items()
+        ),
+        "invalid row witness",
+    )
     boundaries = [0, emitted, *offsets, *(i * per for i in range(1, count))]
     required = {str(r) for b in boundaries for r in (b - 1, b) if 0 <= r < emitted}
     check(required <= rows.keys(), "missing required row witnesses")
@@ -148,13 +184,20 @@ def check_witnesses(f, start, spec):
     for key, expected in spec["witnesses"].items():
         f.seek(start + int(key) * ROW_BYTES)
         raw = f.read(ROW_BYTES)
-        check(len(raw) == ROW_BYTES and hashlib.sha256(raw).hexdigest() == expected,
-              f"IQ4_NL row witness mismatch at {key}")
+        check(
+            len(raw) == ROW_BYTES and hashlib.sha256(raw).hexdigest() == expected,
+            f"IQ4_NL row witness mismatch at {key}",
+        )
         for i in range(0, ROW_BYTES, 18):
             scale = struct.unpack_from("<e", raw, i)[0]
-            for pair in raw[i + 2:i + 18]:
-                check(all(math.isfinite(scale * LEVELS[v]) and abs(scale * LEVELS[v]) <= 1e5
-                          for v in (pair & 15, pair >> 4)), f"invalid decoded IQ4_NL row at {key}")
+            for pair in raw[i + 2 : i + 18]:
+                check(
+                    all(
+                        math.isfinite(scale * LEVELS[v]) and abs(scale * LEVELS[v]) <= 1e5
+                        for v in (pair & 15, pair >> 4)
+                    ),
+                    f"invalid decoded IQ4_NL row at {key}",
+                )
     f.seek(0)
 
 
@@ -163,17 +206,26 @@ def check_donor(f, spec):
     meta, table, start = read_header(f, 16 << 20)
     check(os.fstat(f.fileno()).st_size == d["size_bytes"], "donor length mismatch")
     check(meta.get("general.architecture") == "qwen4exp", "wrong donor architecture")
-    check(meta.get("brewery.source_tree_sha256") == spec["source"]["tree_sha256"], "donor source tree mismatch")
+    check(
+        meta.get("brewery.source_tree_sha256") == spec["source"]["tree_sha256"], "donor source tree mismatch"
+    )
     if "llama_cpp_revision" in d:
         check(meta.get("brewery.llama_cpp_revision") == d["llama_cpp_revision"], "donor converter mismatch")
-    check(all(meta.get("qwen4exp.ple." + k) == spec["hash_arrays"][k] for k in ARRAYS),
-          "donor PLE hash constants mismatch")
+    check(
+        all(meta.get("qwen4exp.ple." + k) == spec["hash_arrays"][k] for k in ARRAYS),
+        "donor PLE hash constants mismatch",
+    )
     off = d["tensor_offset"]
-    check(start == d["data_start"] and table.get(TENSOR) == (d["shape"], 20, off),
-          "wrong donor PLE tensor shape, type, offset or data start")
+    check(
+        start == d["data_start"] and table.get(TENSOR) == (d["shape"], 20, off),
+        "wrong donor PLE tensor shape, type, offset or data start",
+    )
     stop = off + d["shape"][1] * ROW_BYTES
-    check(stop + start <= d["size_bytes"] and all(not off <= t[2] < stop
-          for name, t in table.items() if name != TENSOR), "truncated or overlapping donor PLE payload")
+    check(
+        stop + start <= d["size_bytes"]
+        and all(not off <= t[2] < stop for name, t in table.items() if name != TENSOR),
+        "truncated or overlapping donor PLE payload",
+    )
     check_witnesses(f, start + off, spec)
     return start + off
 
@@ -195,29 +247,49 @@ def scan_donor(f, spec, start, header, out=None):
             if out is not None:
                 out.write(part)
         at += len(buf)
-    check(at == spec["donor"]["size_bytes"] and whole.hexdigest() == spec["donor"]["sha256"],
-          "whole donor SHA-256 or size mismatch")
+    check(
+        at == spec["donor"]["size_bytes"] and whole.hexdigest() == spec["donor"]["sha256"],
+        "whole donor SHA-256 or size mismatch",
+    )
     return companion.hexdigest()
 
 
 def make_receipt(spec, fixture, digest):
     rows = spec["coverage"]["emitted_rows"]
-    return {"schema_version": 1, "mode": "fixture" if fixture else "native",
-            "source": spec["source"], "donor": spec["donor"], "coverage": spec["coverage"],
-            "format": {"gguf_version": 3, "tensor_name": TENSOR, "shape": [128, rows],
-                       "ggml_type": 20, "tensor_offset": 0, "data_start": ALIGN, "row_bytes": ROW_BYTES},
-            "evidence": spec.get("evidence", {}),
-            "output": {"sha256": digest, "size_bytes": ALIGN + rows * ROW_BYTES}}
+    return {
+        "schema_version": 1,
+        "mode": "fixture" if fixture else "native",
+        "source": spec["source"],
+        "donor": spec["donor"],
+        "coverage": spec["coverage"],
+        "format": {
+            "gguf_version": 3,
+            "tensor_name": TENSOR,
+            "shape": [128, rows],
+            "ggml_type": 20,
+            "tensor_offset": 0,
+            "data_start": ALIGN,
+            "row_bytes": ROW_BYTES,
+        },
+        "evidence": spec.get("evidence", {}),
+        "output": {"sha256": digest, "size_bytes": ALIGN + rows * ROW_BYTES},
+    }
 
 
 def extract(args, spec):
-    check(not args.output.exists() and not args.receipt.exists()
-          and args.output.resolve() != args.receipt.resolve(), "output or receipt already exists or collides")
+    check(
+        not args.output.exists()
+        and not args.receipt.exists()
+        and args.output.resolve() != args.receipt.resolve(),
+        "output or receipt already exists or collides",
+    )
     hdr = make_header(spec)
     with args.donor.open("rb") as donor:
         start = check_donor(donor, spec)
-        with tempfile.NamedTemporaryFile(dir=args.output.parent) as out, \
-                tempfile.NamedTemporaryFile(dir=args.receipt.parent) as rec:
+        with (
+            tempfile.NamedTemporaryFile(dir=args.output.parent) as out,
+            tempfile.NamedTemporaryFile(dir=args.receipt.parent) as rec,
+        ):
             digest = scan_donor(donor, spec, start, hdr, out)
             receipt = make_receipt(spec, args.fixture, digest)
             check(out.tell() == receipt["output"]["size_bytes"], "companion coverage mismatch")
@@ -240,9 +312,12 @@ def verify(args, spec):
     size = ALIGN + spec["coverage"]["emitted_rows"] * ROW_BYTES
     with args.output.open("rb") as out:
         meta, table, start = read_header(out, ALIGN)
-        check(meta.get("general.architecture") == "strata-ple" and start == ALIGN
-              and table == {TENSOR: ([128, spec["coverage"]["emitted_rows"]], 20, 0)},
-              "not an exact v3 native IQ4_NL companion")
+        check(
+            meta.get("general.architecture") == "strata-ple"
+            and start == ALIGN
+            and table == {TENSOR: ([128, spec["coverage"]["emitted_rows"]], 20, 0)},
+            "not an exact v3 native IQ4_NL companion",
+        )
         check(os.fstat(out.fileno()).st_size == size, "companion coverage mismatch (truncated or padded)")
         check(out.read(ALIGN) == hdr, "companion header differs from pinned metadata")
         check_witnesses(out, start, spec)

@@ -26,8 +26,10 @@ def plan(smoke, revision, action, path, *, previous=None):
     if previous is not None:
         request["previous_path"] = str(previous)
     response = smoke.call("admin/model-directories/plan", request)
-    need(all(response[k] == v for k, v in request.items()) and response["confirmation"],
-         "review did not describe the requested directory change")
+    need(
+        all(response[k] == v for k, v in request.items()) and response["confirmation"],
+        "review did not describe the requested directory change",
+    )
     return {"worker": HOST, "revision": revision, "confirmation": response["confirmation"]}
 
 
@@ -36,22 +38,32 @@ def confirm(smoke, request, status=200):
 
 
 def register(smoke, path):
-    return smoke.call("models", {"name": str(path.relative_to(smoke.root)), "host": HOST,
-                                "path": str(path), "kind": "gguf"}, status=201)["id"]
+    return smoke.call(
+        "models",
+        {"name": str(path.relative_to(smoke.root)), "host": HOST, "path": str(path), "kind": "gguf"},
+        status=201,
+    )["id"]
 
 
 def inspect(smoke, label, model, raw, expected, status=201):
-    request = {"host": HOST, "kind": "weight_inspect", "input_ids": [model],
-               "options": {"tensor": TENSOR, "index": [0, 1]}}
+    request = {
+        "host": HOST,
+        "kind": "weight_inspect",
+        "input_ids": [model],
+        "options": {"tensor": TENSOR, "index": [0, 1]},
+    }
     response = smoke.call("jobs", request, status=status, key=f"directory-smoke.{label}")
     if status != 201:
         save(smoke.root / f"{label}.json", response)
         return response
     job = smoke.wait(label, response["id"], "succeeded")
     report = job["result"]["report"]
-    need(job["host"] == HOST and report["value"] == expected
-         and report["source_sha256"] == sha256(raw).hexdigest(),
-         f"{label}: wrong value or source fingerprint")
+    need(
+        job["host"] == HOST
+        and report["value"] == expected
+        and report["source_sha256"] == sha256(raw).hexdigest(),
+        f"{label}: wrong value or source fingerprint",
+    )
     return job["id"]
 
 
@@ -71,14 +83,29 @@ def run(root, args):
     worker = root / "worker.json"
     dispatch = root / "dispatch.json"
     bins = args.bin_dir
-    save(worker, {"root": str(root / "worker"), "source_roots": [],
-                  "engine": str(bins / "brewery-engine")})
-    save(dispatch, {"hosts": {HOST: {"local": True, "worker": str(bins / "brewery-worker"),
-                                     "config": str(worker), "capabilities": {}}}})
+    save(worker, {"root": str(root / "worker"), "source_roots": [], "engine": str(bins / "brewery-engine")})
+    save(
+        dispatch,
+        {
+            "hosts": {
+                HOST: {
+                    "local": True,
+                    "worker": str(bins / "brewery-worker"),
+                    "config": str(worker),
+                    "capabilities": {},
+                }
+            }
+        },
+    )
     unchanged = {p: fingerprint(p) for p in (old, new, worker, dispatch)}
-    env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": str(root / "home"),
-           "TMPDIR": str(root / "tmp"), "BREWERY_WEB_DIST": str(args.web_dist or root / "web"),
-           "BREWERY_HF_HFR": str(root / "no-hfr")}
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "LANG": "C.UTF-8",
+        "HOME": str(root / "home"),
+        "TMPDIR": str(root / "tmp"),
+        "BREWERY_WEB_DIST": str(args.web_dist or root / "web"),
+        "BREWERY_HF_HFR": str(root / "no-hfr"),
+    }
     for key, name in (("HELPER", "brewery-weight-edit"), ("TUNER", "brewery-weight-tune")):
         env[f"BREWERY_LOCAL_EDIT_{key}"] = str(args.helper_dir / name)
 
@@ -86,20 +113,31 @@ def run(root, args):
         smoke = Smoke(root, url, None)
         before = admin(smoke)
         save(root / "initial-admin.json", before)
-        need(before["model_directories"] == {"available": True, "configured": [], "granted": []},
-             "rootless local-eval cannot plan directory access")
-        need(not before["weight_editor"]["enabled"] and smoke.call("state")["jobs"] == [],
-             "editor must start disabled with no jobs")
+        need(
+            before["model_directories"] == {"available": True, "configured": [], "granted": []},
+            "rootless local-eval cannot plan directory access",
+        )
+        need(
+            not before["weight_editor"]["enabled"] and smoke.call("state")["jobs"] == [],
+            "editor must start disabled with no jobs",
+        )
         original = register(smoke, old)
         inspect(smoke, "rootless", original, old_bytes, 2, status=409)
         if args.browser_driver:
             with (root / "browser.log").open("w") as log:
-                subprocess.run(["node", args.browser_driver, url, HOST, old_dir],
-                               env={**env, "CHROMIUM_BIN": str(args.chromium)},
-                               stdout=log, stderr=log, timeout=60, check=True)
+                subprocess.run(
+                    ["node", args.browser_driver, url, HOST, old_dir],
+                    env={**env, "CHROMIUM_BIN": str(args.chromium)},
+                    stdout=log,
+                    stderr=log,
+                    timeout=60,
+                    check=True,
+                )
             before = admin(smoke)
-            need(before["model_directories"]["granted"] == [] and not before["weight_editor"]["enabled"],
-                 "browser round trip did not restore rootless, disabled state")
+            need(
+                before["model_directories"]["granted"] == [] and not before["weight_editor"]["enabled"],
+                "browser round trip did not restore rootless, disabled state",
+            )
         add = plan(smoke, before["revision"], "add", old_dir)
         save(root / "add-plan.json", add)
         need(admin(smoke) == before, "planning changed active directory access")
@@ -107,13 +145,18 @@ def run(root, args):
         granted = admin(smoke)
         confirm(smoke, add, status=409)
         save(root / "granted-admin.json", granted)
-        need(granted["model_directories"]["granted"] == [str(old_dir)]
-             and granted["model_directories"]["configured"] == []
-             and granted["revision"] != before["revision"] and not granted["weight_editor"]["enabled"],
-             "confirmation did not grant only the model directory")
+        need(
+            granted["model_directories"]["granted"] == [str(old_dir)]
+            and granted["model_directories"]["configured"] == []
+            and granted["revision"] != before["revision"]
+            and not granted["weight_editor"]["enabled"],
+            "confirmation did not grant only the model directory",
+        )
         inspect(smoke, "grant-not-enable", original, old_bytes, 2, status=409)
-        smoke.call("admin/actions", {"action": "set_weight_editor", "worker": HOST,
-                                      "revision": granted["revision"], "enabled": True})
+        smoke.call(
+            "admin/actions",
+            {"action": "set_weight_editor", "worker": HOST, "revision": granted["revision"], "enabled": True},
+        )
         enabled = admin(smoke)
         first = inspect(smoke, "after-enable", original, old_bytes, 2)
         audit = smoke.call("admin/state")["audit"]
@@ -122,8 +165,10 @@ def run(root, args):
         smoke = Smoke(root, url, None)
         restarted = admin(smoke)
         save(root / "restart-admin.json", restarted)
-        need(restarted == enabled and smoke.call("admin/state")["audit"] == audit,
-             "grant, editor enablement or audit did not persist")
+        need(
+            restarted == enabled and smoke.call("admin/state")["audit"] == audit,
+            "grant, editor enablement or audit did not persist",
+        )
         second = inspect(smoke, "after-restart", original, old_bytes, 2)
         replacement = register(smoke, new)
         inspect(smoke, "before-replace", replacement, new_bytes, 6, status=409)
@@ -137,23 +182,39 @@ def run(root, args):
         remove = plan(smoke, replaced["revision"], "remove", new_dir)
         confirm(smoke, remove)
         final = admin(smoke)
-        need(final["model_directories"]["granted"] == final["model_directories"]["configured"] == [],
-             "directory removal did not leave the worker rootless")
+        need(
+            final["model_directories"]["granted"] == final["model_directories"]["configured"] == [],
+            "directory removal did not leave the worker rootless",
+        )
         inspect(smoke, "after-remove", replacement, new_bytes, 6, status=409)
         state = smoke.call("state")
-        need({row["id"] for row in state["jobs"]} == {first, second, third}
-             and set(smoke.models()) == {original, replacement}, "rejected request changed jobs or Library")
+        need(
+            {row["id"] for row in state["jobs"]} == {first, second, third}
+            and set(smoke.models()) == {original, replacement},
+            "rejected request changed jobs or Library",
+        )
         final_audit = smoke.call("admin/state")["audit"]
         changes = ["remove", "replace", "add"] + (["remove", "add"] if args.browser_driver else [])
-        need([r["change"] for r in final_audit
-              if r["worker"] == HOST and r["action"] == "set_model_directories"] == changes,
-             "directory actions did not leave the expected audit trail")
+        need(
+            [
+                r["change"]
+                for r in final_audit
+                if r["worker"] == HOST and r["action"] == "set_model_directories"
+            ]
+            == changes,
+            "directory actions did not leave the expected audit trail",
+        )
         save(root / "final-admin.json", final)
         save(root / "audit.json", final_audit)
-    need(all(fingerprint(p) == pin for p, pin in unchanged.items()),
-         "directory policy changed original source bytes, inodes, or static worker config")
-    return {"inspected": {"enabled": first, "restart": second, "replacement": third},
-            "source_sha256": sha256(old_bytes).hexdigest(), "browser_grant": bool(args.browser_driver)}
+    need(
+        all(fingerprint(p) == pin for p, pin in unchanged.items()),
+        "directory policy changed original source bytes, inodes, or static worker config",
+    )
+    return {
+        "inspected": {"enabled": first, "restart": second, "replacement": third},
+        "source_sha256": sha256(old_bytes).hexdigest(),
+        "browser_grant": bool(args.browser_driver),
+    }
 
 
 def main():
@@ -166,11 +227,28 @@ def main():
     parser.add_argument("--isolated", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not args.isolated:
-        raise SystemExit(subprocess.run([
-            "/usr/bin/unshare", "--user", "--map-root-user", "--net", "--pid", "--fork",
-            "--kill-child", "--mount-proc", sys.executable, "-E", "-s", "-B",
-            str(Path(__file__).resolve()), *sys.argv[1:], "--isolated",
-        ], env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}).returncode)
+        raise SystemExit(
+            subprocess.run(
+                [
+                    "/usr/bin/unshare",
+                    "--user",
+                    "--map-root-user",
+                    "--net",
+                    "--pid",
+                    "--fork",
+                    "--kill-child",
+                    "--mount-proc",
+                    sys.executable,
+                    "-E",
+                    "-s",
+                    "-B",
+                    str(Path(__file__).resolve()),
+                    *sys.argv[1:],
+                    "--isolated",
+                ],
+                env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+            ).returncode
+        )
     need(os.getpid() == 1 and socket.if_nameindex() == [(1, "lo")], "private loopback namespace required")
     subprocess.run(["/usr/bin/ip", "link", "set", "lo", "up"], check=True, timeout=3)
     args.helper_dir = args.helper_dir or args.bin_dir

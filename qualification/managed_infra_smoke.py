@@ -58,8 +58,12 @@ def setup(root, bins):
         engine.chmod(0o700)
         cfg = worker / "worker.json"
         save(cfg, {"root": str(worker), "source_roots": [str(sources)], "engine": str(engine)})
-        hosts[host] = {"local": True, "worker": str(bins / "brewery-worker"), "config": str(cfg),
-                       "capabilities": {JOB: True}}
+        hosts[host] = {
+            "local": True,
+            "worker": str(bins / "brewery-worker"),
+            "config": str(cfg),
+            "capabilities": {JOB: True},
+        }
     save(root / "dispatch.json", {"hosts": hosts})
     return inputs
 
@@ -75,9 +79,17 @@ def poll(predicate, label):
 
 
 def policy(smoke, host, *, revision, paused, disabled_jobs, status=200):
-    return smoke.call("admin/actions", {"action": "set_host_policy", "worker": host,
-                                      "revision": revision, "paused": paused,
-                                      "disabled_jobs": disabled_jobs}, status=status)
+    return smoke.call(
+        "admin/actions",
+        {
+            "action": "set_host_policy",
+            "worker": host,
+            "revision": revision,
+            "paused": paused,
+            "disabled_jobs": disabled_jobs,
+        },
+        status=status,
+    )
 
 
 def hosts(admin):
@@ -97,10 +109,15 @@ def run(root, args):
     inputs = setup(root, args.bin_dir)
     cfgs = (root / "dispatch.json", root / A / "worker.json", root / B / "worker.json")
     before = {str(p): sha256(p.read_bytes()).hexdigest() for p in cfgs}
-    env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": str(root / "home"),
-           "TMPDIR": str(root / "tmp"), "BREWERY_WEB_DIST": str(root / "web"),
-           # Don't discover an unrequested sibling hfr.
-           "BREWERY_HF_HFR": str(args.hfr or (root / "no-hfr"))}
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "LANG": "C.UTF-8",
+        "HOME": str(root / "home"),
+        "TMPDIR": str(root / "tmp"),
+        "BREWERY_WEB_DIST": str(root / "web"),
+        # Don't discover an unrequested sibling hfr.
+        "BREWERY_HF_HFR": str(args.hfr or (root / "no-hfr")),
+    }
     with controller(root, args.bin_dir, env) as url:
         smoke = Smoke(root, url, None)
         state = smoke.call("state")
@@ -108,20 +125,27 @@ def run(root, args):
         initial = smoke.call("admin/state")
         save(root / "admin-before.json", initial)
         rows = hosts(initial)
-        need(rows.keys() == ({A, B, BACKEND} if args.hfr else {A, B})
-             and not initial.get("workers"), "Infra does not expose expected workers without a catalog")
+        need(
+            rows.keys() == ({A, B, BACKEND} if args.hfr else {A, B}) and not initial.get("workers"),
+            "Infra does not expose expected workers without a catalog",
+        )
         for host in (A, B):
-            need(JOB in rows[host]["allowed_jobs"] and not rows[host]["paused"],
-                 f"{host} cannot accept the fixture job")
+            need(
+                JOB in rows[host]["allowed_jobs"] and not rows[host]["paused"],
+                f"{host} cannot accept the fixture job",
+            )
         caps = capabilities(smoke)
         if args.hfr:
-            need("hf_download" in rows[BACKEND]["allowed_jobs"] and caps[BACKEND].get("hf_download") is True,
-                 "reserved backend service not visible")
+            need(
+                "hf_download" in rows[BACKEND]["allowed_jobs"] and caps[BACKEND].get("hf_download") is True,
+                "reserved backend service not visible",
+            )
 
         models = {}
         for host, path in inputs.items():
-            models[host] = smoke.call("models", {"name": host, "host": host, "kind": "gguf",
-                                                "path": str(path)}, status=201)["id"]
+            models[host] = smoke.call(
+                "models", {"name": host, "host": host, "kind": "gguf", "path": str(path)}, status=201
+            )["id"]
         running = submit(smoke, "running", A, models[A])["id"]
         try:
             poll(lambda: (root / A / "started").exists(), "fixture engine start")
@@ -132,15 +156,23 @@ def run(root, args):
             now = smoke.call("admin/state")
             save(root / "admin-draining.json", now)
             updated = hosts(now)[A]
-            need(updated["paused"] and updated["draining"] and updated["disabled_jobs"] == [JOB]
-                 and updated["revision"] != rows[A]["revision"], "paused policy or draining status not applied")
+            need(
+                updated["paused"]
+                and updated["draining"]
+                and updated["disabled_jobs"] == [JOB]
+                and updated["revision"] != rows[A]["revision"],
+                "paused policy or draining status not applied",
+            )
             need(hosts(now)[B] == rows[B], "other worker policy changed")
-            need(capabilities(smoke)[A][JOB] is False and capabilities(smoke)[B][JOB] is True,
-                 "effective capabilities did not reflect policy")
+            need(
+                capabilities(smoke)[A][JOB] is False and capabilities(smoke)[B][JOB] is True,
+                "effective capabilities did not reflect policy",
+            )
             need(smoke.call(f"jobs/{running}")["state"] == "running", "running job did not drain")
             rejected = {
-                "stale": policy(smoke, A, revision=rows[A]["revision"], paused=False,
-                                disabled_jobs=[], status=409),
+                "stale": policy(
+                    smoke, A, revision=rows[A]["revision"], paused=False, disabled_jobs=[], status=409
+                ),
                 "new-job": submit(smoke, "paused", A, models[A], status=409),
             }
             save(root / "refusals.json", rejected)
@@ -150,36 +182,60 @@ def run(root, args):
         second = smoke.wait("queued", queued, "failed")
         third = submit(smoke, "other-host", B, models[B])["id"]
         other = smoke.wait("other-host", third, "succeeded")
-        need(first["host"] == second["host"] == A and other["host"] == B,
-             "bound job was reassigned")
-        need(not (root / A / "jobs" / queued).exists() and not (root / B / "jobs" / queued).exists(),
-             "paused queued job reached a worker")
+        need(first["host"] == second["host"] == A and other["host"] == B, "bound job was reassigned")
+        need(
+            not (root / A / "jobs" / queued).exists() and not (root / B / "jobs" / queued).exists(),
+            "paused queued job reached a worker",
+        )
         durable = smoke.call("admin/state")
         save(root / "admin-after.json", durable)
         want = hosts(durable)[A]
-        need(want["paused"] and not want["draining"] and want["revision"] == updated["revision"]
-             and want["disabled_jobs"] == [JOB], "drain did not end or stale write applied")
+        need(
+            want["paused"]
+            and not want["draining"]
+            and want["revision"] == updated["revision"]
+            and want["disabled_jobs"] == [JOB],
+            "drain did not end or stale write applied",
+        )
         audit = durable["audit"]
-        need(audit[1:] == initial["audit"] and audit[0]["action"] == "set_host_policy"
-             and audit[0]["worker"] == A and audit[0]["outcome"] == "applied",
-             "audit did not record exactly the accepted policy write")
+        need(
+            audit[1:] == initial["audit"]
+            and audit[0]["action"] == "set_host_policy"
+            and audit[0]["worker"] == A
+            and audit[0]["outcome"] == "applied",
+            "audit did not record exactly the accepted policy write",
+        )
         if args.hfr:
-            need(hosts(durable)[BACKEND] == rows[BACKEND] and capabilities(smoke)[BACKEND] == caps[BACKEND],
-                 "policy leaked onto reserved backend service")
+            need(
+                hosts(durable)[BACKEND] == rows[BACKEND] and capabilities(smoke)[BACKEND] == caps[BACKEND],
+                "policy leaked onto reserved backend service",
+            )
 
     # Restart the same test controller DB with byte-identical static worker configs.
     with controller(root, args.bin_dir, env) as url:
         smoke = Smoke(root, url, None)
         state = smoke.call("admin/state")
         save(root / "admin-restarted.json", state)
-        need(hosts(state)[A] == want and state["audit"] == durable["audit"],
-             "controller restart lost policy or audit")
-        need(capabilities(smoke)[A][JOB] is False and capabilities(smoke)[B][JOB] is True,
-             "controller restart lost effective capabilities")
-        need({str(p): sha256(p.read_bytes()).hexdigest() for p in cfgs} == before,
-             "restart changed static worker configs")
-    return {"running": running, "rejected_queued": queued, "other_worker": third,
-            "revision": want["revision"], "audit": durable["audit"], "backend": bool(args.hfr)}
+        need(
+            hosts(state)[A] == want and state["audit"] == durable["audit"],
+            "controller restart lost policy or audit",
+        )
+        need(
+            capabilities(smoke)[A][JOB] is False and capabilities(smoke)[B][JOB] is True,
+            "controller restart lost effective capabilities",
+        )
+        need(
+            {str(p): sha256(p.read_bytes()).hexdigest() for p in cfgs} == before,
+            "restart changed static worker configs",
+        )
+    return {
+        "running": running,
+        "rejected_queued": queued,
+        "other_worker": third,
+        "revision": want["revision"],
+        "audit": durable["audit"],
+        "backend": bool(args.hfr),
+    }
 
 
 def main():
@@ -187,18 +243,41 @@ def main():
         fixture_engine(Path(sys.argv[2]) if len(sys.argv) == 3 else None)
         return
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bin-dir", required=True, type=Path, help="built controller/dispatcher/worker directory")
-    parser.add_argument("--hfr", type=Path, help="optional trusted hfr to expose the reserved backend service")
+    parser.add_argument(
+        "--bin-dir", required=True, type=Path, help="built controller/dispatcher/worker directory"
+    )
+    parser.add_argument(
+        "--hfr", type=Path, help="optional trusted hfr to expose the reserved backend service"
+    )
     parser.add_argument("--isolated", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not args.isolated:
-        raise SystemExit(subprocess.run([
-            "/usr/bin/unshare", "--user", "--map-root-user", "--net", "--pid", "--fork",
-            "--kill-child", "--mount-proc", sys.executable, "-E", "-s", "-B",
-            str(Path(__file__).resolve()), *sys.argv[1:], "--isolated",
-        ], env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}).returncode)
-    need(os.getpid() == 1 and socket.if_nameindex() == [(1, "lo")],
-         "requires a fresh private PID/network namespace with only loopback")
+        raise SystemExit(
+            subprocess.run(
+                [
+                    "/usr/bin/unshare",
+                    "--user",
+                    "--map-root-user",
+                    "--net",
+                    "--pid",
+                    "--fork",
+                    "--kill-child",
+                    "--mount-proc",
+                    sys.executable,
+                    "-E",
+                    "-s",
+                    "-B",
+                    str(Path(__file__).resolve()),
+                    *sys.argv[1:],
+                    "--isolated",
+                ],
+                env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+            ).returncode
+        )
+    need(
+        os.getpid() == 1 and socket.if_nameindex() == [(1, "lo")],
+        "requires a fresh private PID/network namespace with only loopback",
+    )
     subprocess.run(["/usr/bin/ip", "link", "set", "lo", "up"], check=True, timeout=3)
     args.bin_dir = args.bin_dir.resolve(strict=True)
     required = ["brewery", "brewery-dispatch", "brewery-worker"]

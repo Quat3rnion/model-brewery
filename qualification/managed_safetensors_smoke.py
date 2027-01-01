@@ -1,4 +1,5 @@
 """Bounded real HTTP smoke for standalone SafeTensors and indexed HF edits."""
+
 import argparse
 from hashlib import sha256
 import json
@@ -49,9 +50,18 @@ def fixture(kind, values=ORIGINAL):
     return {
         SHARD: safetensors(weight),
         SECOND: safetensors(integer, floating),
-        INDEX: json.dumps({"metadata": {"total_size": 32}, "weight_map": {
-            INTEGER: SECOND, TENSOR: SHARD, FLOAT: SECOND,
-        }}, indent=2).encode() + b"\n",
+        INDEX: json.dumps(
+            {
+                "metadata": {"total_size": 32},
+                "weight_map": {
+                    INTEGER: SECOND,
+                    TENSOR: SHARD,
+                    FLOAT: SECOND,
+                },
+            },
+            indent=2,
+        ).encode()
+        + b"\n",
         "config.json": b'{ "architectures": ["Fixture"], "hidden_size": 2 }\n',
         "tokenizer.json": b'{ "version": "1.0" }\n',
         "extra.txt": b"Keep exact bytes in flat sidecars.\n",
@@ -82,8 +92,11 @@ def describe(path):
 def digest(files):
     if "" in files:
         return sha256(files[""]).hexdigest()
-    return sha256("".join(f"{name}\0{len(data)}\0{sha256(data).hexdigest()}\n"
-                          for name, data in sorted(files.items())).encode()).hexdigest()
+    return sha256(
+        "".join(
+            f"{name}\0{len(data)}\0{sha256(data).hexdigest()}\n" for name, data in sorted(files.items())
+        ).encode()
+    ).hexdigest()
 
 
 def standard_read(path, kind):
@@ -112,8 +125,9 @@ def run(root, args, kind):
         if name == "dispatch.json":
             data["hosts"][HOST]["capabilities"]["weight_safetensors"] = not args.no_cap
         else:
-            data["engine_env"].update(BREWERY_WEIGHT_SAFETENSORS="1",
-                                      BREWERY_WEIGHT_SAFETENSORS_VERIFY_BYTES="67108864")
+            data["engine_env"].update(
+                BREWERY_WEIGHT_SAFETENSORS="1", BREWERY_WEIGHT_SAFETENSORS_VERIFY_BYTES="67108864"
+            )
         save(config, data)
     source = inputs / ("source.safetensors" if kind == "safetensors" else "source-hf")
     other = inputs / ("wrong.safetensors" if kind == "safetensors" else "wrong-hf")
@@ -133,17 +147,27 @@ def run(root, args, kind):
     index_pin = None
     if args.packaged_proof:
         receipt, chunk_index = root / "fixture-publication.json", root / "fixture-chunk-index.json"
-        save(receipt, {"schema": "model-brewery.source-publication.v1", "model_dir": str(source),
-                       "files": {n: {"size": len(data), "sha256": sha256(data).hexdigest()}
-                                 for n, data in sorted(original.items())}})
-        built = subprocess.check_output([bins / "brewery-worker", "build-weight-chunk-index",
-                                         receipt, pin, chunk_index], timeout=20)
+        save(
+            receipt,
+            {
+                "schema": "model-brewery.source-publication.v1",
+                "model_dir": str(source),
+                "files": {
+                    n: {"size": len(data), "sha256": sha256(data).hexdigest()}
+                    for n, data in sorted(original.items())
+                },
+            },
+        )
+        built = subprocess.check_output(
+            [bins / "brewery-worker", "build-weight-chunk-index", receipt, pin, chunk_index], timeout=20
+        )
         index_pin = json.loads(built)["ok"]["sha256"]
         require(index_pin == sha256(chunk_index.read_bytes()).hexdigest())
         worker = root / "worker.json"
         config = json.loads(worker.read_bytes())
-        config["engine_env"].update(BREWERY_WEIGHT_CHUNK_INDEX=str(chunk_index),
-                                    BREWERY_WEIGHT_CHUNK_INDEX_SHA256=index_pin)
+        config["engine_env"].update(
+            BREWERY_WEIGHT_CHUNK_INDEX=str(chunk_index), BREWERY_WEIGHT_CHUNK_INDEX_SHA256=index_pin
+        )
         save(worker, config)
     save(inputs / "cal.json", {"activations": [[1, 0], [0, 1]], "targets": [[2, 3], [2, 3]]})
     save(inputs / "held.json", {"activations": [[1, 1], [2, -1]], "targets": [[3, 7], [0, 2]]})
@@ -195,14 +219,20 @@ def run(root, args, kind):
         source_id = register(source, kind)
         inventory_opts = {"mode": "inventory", "offset": 0, "limit": 16}
         if args.expect_old or args.no_cap:
-            status = refuse("unsupported-worker", lambda: post("weight_inspect", [source_id], inventory_opts),
-                            (400, 409) if args.expect_old else (409,))
+            status = refuse(
+                "unsupported-worker",
+                lambda: post("weight_inspect", [source_id], inventory_opts),
+                (400, 409) if args.expect_old else (409,),
+            )
             return {"format": kind, "refusal": status}
         other_id = register(other, kind)
         cal, held = [register(inputs / f"{name}.json", "weight-calibration") for name in ("cal", "held")]
         initial_models = http("state")["models"]
-        refuse("packed-rejected", lambda: post("weight_inspect", [source_id], {**inventory_opts, "packed": True}),
-               (400,))
+        refuse(
+            "packed-rejected",
+            lambda: post("weight_inspect", [source_id], {**inventory_opts, "packed": True}),
+            (400,),
+        )
 
         def inspect(label, ident, opts, expected_sha):
             result = job(label, "weight_inspect", [ident], opts)["result"]
@@ -212,33 +242,69 @@ def run(root, args, kind):
         inventory = inspect("inventory", source_id, inventory_opts, pin)
         tensors = {row["name"]: row for row in inventory["tensors"]}
         require(inventory["total"] == 3 and set(tensors) == {TENSOR, FLOAT, INTEGER})
-        require([(tensors[n]["dtype"], tensors[n]["shape"]) for n in (TENSOR, FLOAT, INTEGER)] == [
-            ("BF16", [2, 2]), ("F32", [1, 2]), ("I64", [2])])
+        require(
+            [(tensors[n]["dtype"], tensors[n]["shape"]) for n in (TENSOR, FLOAT, INTEGER)]
+            == [("BF16", [2, 2]), ("F32", [1, 2]), ("I64", [2])]
+        )
         require(tensors[TENSOR]["editable"] is True and tensors[INTEGER]["editable"] is False)
 
-        for label, invalid_name in (("over-limit", "x" * 96), ("metadata", "__metadata__"),
-                                    ("control", "tensor\n"), ("non-ascii", "ténsor")):
-            refuse(f"native-name-{label}", lambda: post(
-                "weight_inspect", [source_id], {"tensor": invalid_name, "index": [0, 0]}), (400,))
+        for label, invalid_name in (
+            ("over-limit", "x" * 96),
+            ("metadata", "__metadata__"),
+            ("control", "tensor\n"),
+            ("non-ascii", "ténsor"),
+        ):
+            refuse(
+                f"native-name-{label}",
+                lambda: post("weight_inspect", [source_id], {"tensor": invalid_name, "index": [0, 0]}),
+                (400,),
+            )
         legacy = inputs / "legacy.gguf"
         legacy.write_bytes(matrix(ORIGINAL))
         legacy_id = register(legacy, "gguf")
-        refuse("gguf-still-rejects-long-name", lambda: post(
-            "weight_inspect", [legacy_id], {"tensor": "x" * 64, "index": [0, 0]}), (400,))
+        refuse(
+            "gguf-still-rejects-long-name",
+            lambda: post("weight_inspect", [legacy_id], {"tensor": "x" * 64, "index": [0, 0]}),
+            (400,),
+        )
         initial_models = http("state")["models"]
 
         def tile(label, ident, expected_sha, values):
-            result = inspect(label, ident, {"mode": "tile", "tensor": TENSOR, "origin": [0, 0],
-                                           "shape": [2, 2], "source_sha256": expected_sha}, expected_sha)
-            require(result["tensor"] == TENSOR and result["values"] == [list(values[:2]), list(values[2:])], result)
+            result = inspect(
+                label,
+                ident,
+                {
+                    "mode": "tile",
+                    "tensor": TENSOR,
+                    "origin": [0, 0],
+                    "shape": [2, 2],
+                    "source_sha256": expected_sha,
+                },
+                expected_sha,
+            )
+            require(
+                result["tensor"] == TENSOR and result["values"] == [list(values[:2]), list(values[2:])],
+                result,
+            )
 
         tile("source-tile", source_id, pin, ORIGINAL)
         scalar = inspect("source-scalar", source_id, {"tensor": TENSOR, "index": [0, 1]}, pin)
         require(scalar["tensor"] == TENSOR and scalar["value"] == 2)
-        manual = job("manual-proposal", "weight_propose", [source_id], {"source_sha256": pin, "edits": [
-            {"tensor": TENSOR, "index": [0, 1], "op": "delta", "value": 0.5}]})
-        auto = job("tune-proposal", "weight_tune", [source_id, cal, held], {
-            "source_sha256": pin, "tensor": TENSOR, "indices": [[0, 0], [1, 1]], "max_update": 1})
+        manual = job(
+            "manual-proposal",
+            "weight_propose",
+            [source_id],
+            {
+                "source_sha256": pin,
+                "edits": [{"tensor": TENSOR, "index": [0, 1], "op": "delta", "value": 0.5}],
+            },
+        )
+        auto = job(
+            "tune-proposal",
+            "weight_tune",
+            [source_id, cal, held],
+            {"source_sha256": pin, "tensor": TENSOR, "indices": [[0, 0], [1, 1]], "max_update": 1},
+        )
         metrics = auto["result"]["report"]["tune"]
         require(metrics["calibration"] == {"before_mse": 0.5, "after_mse": 0})
         require(metrics["held_out"] == {"before_mse": 0, "after_mse": 1.75, "regression": True})
@@ -246,7 +312,9 @@ def run(root, args, kind):
         require(not list((root / "worker").glob("jobs/*/work/edited.*")))
         approve = {"proposal_job_id": manual["id"], "reviewed": True}
         refuse("wrong-source", lambda: post("weight_apply", [other_id], approve), (400,))
-        refuse("unreviewed", lambda: post("weight_apply", [source_id], {**approve, "reviewed": False}), (400,))
+        refuse(
+            "unreviewed", lambda: post("weight_apply", [source_id], {**approve, "reviewed": False}), (400,)
+        )
 
         if args.packaged_proof:
             asset = source / PROOF_ASSET
@@ -268,11 +336,17 @@ def run(root, args, kind):
         ):
             proposal = review["result"]["report"]["proposal"]
             require(review["result"]["source_format"] == kind)
-            require(proposal["schema"] == "brewery.weight-edit-proposal.v1" and proposal["source_sha256"] == pin)
+            require(
+                proposal["schema"] == "brewery.weight-edit-proposal.v1" and proposal["source_sha256"] == pin
+            )
             require([(e["index"], e["before"], e["after"]) for e in proposal["edits"]] == edits)
             require(all(e["dtype"] == "BF16" and e["tensor"] == TENSOR for e in proposal["edits"]))
-            final = job(f"{label}-apply", "weight_apply", [source_id],
-                        {"proposal_job_id": review["id"], "reviewed": True})
+            final = job(
+                f"{label}-apply",
+                "weight_apply",
+                [source_id],
+                {"proposal_job_id": review["id"], "reviewed": True},
+            )
             result = final["result"]
             require(result["verified"] is True and result["source_format"] == kind)
             require(result["source_sha256"] == pin)
@@ -286,29 +360,50 @@ def run(root, args, kind):
             if args.packaged_proof:
                 expected[PROOF_ASSET] = original[PROOF_ASSET]
             require({name: data for name, (data, _) in actual.items()} == expected)
-            require(not {inode for _, inode in actual.values()} & {inode for _, inode in source_before.values()})
+            require(
+                not {inode for _, inode in actual.values()} & {inode for _, inode in source_before.values()}
+            )
             output_pin = digest(expected)
             artifact = result["artifact"]
             require(result["report"]["output_sha256"] == output_pin == artifact["sha256"])
             if kind == "hf":
                 require(artifact["bundle_sha256"] == output_pin)
-                require(artifact["files"] == [
-                    {"path": name, "bytes": len(data), "sha256": sha256(data).hexdigest()}
-                    for name, data in sorted(expected.items())])
+                require(
+                    artifact["files"]
+                    == [
+                        {"path": name, "bytes": len(data), "sha256": sha256(data).hexdigest()}
+                        for name, data in sorted(expected.items())
+                    ]
+                )
             require(describe(source) == source_before)
             if not args.packaged_proof:
                 # Scaled outputs need their own independent proof before sparse reopening.
                 tile(f"{label}-reuse-tile", model["id"], output_pin, values)
-            outputs[label] = {"path": str(output), "sha256": output_pin,
-                              "standard_reader": standard_read(output, kind), "job_id": final["id"]}
+            outputs[label] = {
+                "path": str(output),
+                "sha256": output_pin,
+                "standard_reader": standard_read(output, kind),
+                "job_id": final["id"],
+            }
         require(len(http("state")["models"]) == len(initial_models) + 2)
         summary = {"format": kind, "source": str(source), "source_sha256": pin, "outputs": outputs}
         if args.packaged_proof:
-            summary.update(chunk_index_sha256=index_pin, source_bytes=sum(map(len, original.values())),
-                           untouched_corruption_rejected=True,
-                           launch_sha256={n: sha256((bins / n).read_bytes()).hexdigest() for n in (
-                               "brewery", "brewery-dispatch", "brewery-worker", "brewery-engine",
-                               "brewery-weight-edit", "brewery-weight-tune")})
+            summary.update(
+                chunk_index_sha256=index_pin,
+                source_bytes=sum(map(len, original.values())),
+                untouched_corruption_rejected=True,
+                launch_sha256={
+                    n: sha256((bins / n).read_bytes()).hexdigest()
+                    for n in (
+                        "brewery",
+                        "brewery-dispatch",
+                        "brewery-worker",
+                        "brewery-engine",
+                        "brewery-weight-edit",
+                        "brewery-weight-tune",
+                    )
+                },
+            )
         return summary
 
 
@@ -323,8 +418,11 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--expect-old", action="store_true")
     mode.add_argument("--no-cap", action="store_true")
-    mode.add_argument("--packaged-proof", action="store_true",
-                      help="Run scaled indexed HF with the real offline package and worker chunk proof")
+    mode.add_argument(
+        "--packaged-proof",
+        action="store_true",
+        help="Run scaled indexed HF with the real offline package and worker chunk proof",
+    )
     args = parser.parse_args()
     if args.packaged_proof and args.format not in (None, ["hf"]):
         parser.error("--packaged-proof requires indexed HF")

@@ -8,6 +8,7 @@ or an indexed HF directory.
 Apply consumes an explicit proposal and publishes a new file or directory
 without clobber.
 """
+
 import argparse
 from contextlib import contextmanager
 import hashlib
@@ -35,9 +36,14 @@ import weight_safetensors
 SCHEMA = "brewery.weight-edit-proposal.v1"
 MAX_JSON = 128 * 1024
 MAX_EDITS = 256
-DTYPES = {int(kind): (kind, width) for kind, width in
-          [(gguf.GGMLQuantizationType.F32, 4), (gguf.GGMLQuantizationType.F16, 2),
-           (gguf.GGMLQuantizationType.BF16, 2)]}
+DTYPES = {
+    int(kind): (kind, width)
+    for kind, width in [
+        (gguf.GGMLQuantizationType.F32, 4),
+        (gguf.GGMLQuantizationType.F16, 2),
+        (gguf.GGMLQuantizationType.BF16, 2),
+    ]
+}
 GGUF_LAYOUTS = {int(kind): layout for kind, layout in gguf.GGML_QUANT_SIZES.items()}
 PACKED = {"Q4_0", "Q8_0", "Q8G64"}
 PACKED_DISABLED = "Packed weight editing is disabled for this worker"
@@ -115,32 +121,41 @@ class Source:
             return
         if dtype in PACKED and not self.packed_enabled:
             return
-        buf = self._data[tensor.offset:tensor.offset + tensor.size]
+        buf = self._data[tensor.offset : tensor.offset + tensor.size]
         if dtype == "Q8G64":
             cols = tensor.shape[-1]
             stride = cols + cols // 16
             raw = np.frombuffer(buf, dtype=np.uint8).reshape(-1, stride)
             meta = raw[:, cols:].copy().view("<f2").reshape(-1, cols // 64, 2)
-            require(bool(np.isfinite(meta).all() and (meta[:, :, 0] >= 0).all()),
-                    "Q8G64 needs finite nonnegative scales and finite bias")
+            require(
+                bool(np.isfinite(meta).all() and (meta[:, :, 0] >= 0).all()),
+                "Q8G64 needs finite nonnegative scales and finite bias",
+            )
         elif dtype in PACKED:
             width = weight_ggml_codes.block_size(dtype)
             scales = np.frombuffer(buf, dtype=np.uint8).reshape(-1, width)[:, :2].copy().view("<f2")
-            require(bool(np.isfinite(scales).all()),
-                    f"source contains non-finite values in {tensor.name}")
+            require(bool(np.isfinite(scales).all()), f"source contains non-finite values in {tensor.name}")
         elif dtype == "F32":
-            require(bool(np.isfinite(np.frombuffer(buf, dtype="<f4")).all()),
-                    f"source contains non-finite values in {tensor.name}")
+            require(
+                bool(np.isfinite(np.frombuffer(buf, dtype="<f4")).all()),
+                f"source contains non-finite values in {tensor.name}",
+            )
         elif dtype == "F16":
-            require(bool(np.isfinite(np.frombuffer(buf, dtype="<f2")).all()),
-                    f"source contains non-finite values in {tensor.name}")
+            require(
+                bool(np.isfinite(np.frombuffer(buf, dtype="<f2")).all()),
+                f"source contains non-finite values in {tensor.name}",
+            )
         elif dtype == "BF16":
             words = np.frombuffer(buf, dtype="<u2")
-            require(bool(((words & 0x7F80) != 0x7F80).all()),
-                    f"source contains non-finite values in {tensor.name}")
+            require(
+                bool(((words & 0x7F80) != 0x7F80).all()),
+                f"source contains non-finite values in {tensor.name}",
+            )
         else:
-            require(bool(np.isfinite(self._values(tensor)).all()),
-                    f"source contains non-finite values in {tensor.name}")
+            require(
+                bool(np.isfinite(self._values(tensor)).all()),
+                f"source contains non-finite values in {tensor.name}",
+            )
         self._validated.add(tensor.name)
 
     def tensor(self, name):
@@ -166,12 +181,12 @@ class Source:
         if dtype == "Q8G64":
             cols = tensor.shape[-1]
             row, col = divmod(flat, cols)
-            raw = self._data[tensor.offset:tensor.offset + tensor.size]
+            raw = self._data[tensor.offset : tensor.offset + tensor.size]
             return (raw, math.prod(tensor.shape[:-1]), cols, row, col)
         block, cell = divmod(flat, weight_ggml_codes.BLOCK_CELLS)
         size = weight_ggml_codes.block_size(dtype)
         offset = tensor.offset + block * size
-        return offset, bytes(self._data[offset:offset + size]), dtype, cell
+        return offset, bytes(self._data[offset : offset + size]), dtype, cell
 
     def candidates(self, name, index):
         tensor, flat = self._position(name, index)
@@ -198,21 +213,25 @@ class Source:
             # Fixed-scale native affine rows: code bytes then F16 scale/bias pairs.
             cols = tensor.shape[-1]
             stride = cols + cols // 16
-            raw = np.frombuffer(self._data[tensor.offset:tensor.offset + tensor.size],
-                                dtype=np.uint8).reshape(-1, stride)
+            raw = np.frombuffer(
+                self._data[tensor.offset : tensor.offset + tensor.size], dtype=np.uint8
+            ).reshape(-1, stride)
             values = raw[:, :cols].reshape(-1, cols // 64, 64).astype(np.float64)
             meta = raw[:, cols:].copy().view("<f2").reshape(-1, cols // 64, 2).astype(np.float64)
-            require(bool(np.isfinite(meta).all() and (meta[:, :, 0] >= 0).all()),
-                    "Q8G64 needs finite nonnegative scales and finite bias")
-            return (values * meta[:, :, 0, None] + meta[:, :, 1, None]).astype(
-                np.float32).reshape(tensor.shape)
+            require(
+                bool(np.isfinite(meta).all() and (meta[:, :, 0] >= 0).all()),
+                "Q8G64 needs finite nonnegative scales and finite bias",
+            )
+            return (
+                (values * meta[:, :, 0, None] + meta[:, :, 1, None]).astype(np.float32).reshape(tensor.shape)
+            )
         if dtype in PACKED:
             kind = gguf.GGMLQuantizationType(tensor.ggml_type)
             width = weight_ggml_codes.block_size(dtype)
-            raw = np.frombuffer(self._data[tensor.offset:tensor.offset + tensor.size], dtype=np.uint8)
+            raw = np.frombuffer(self._data[tensor.offset : tensor.offset + tensor.size], dtype=np.uint8)
             return gguf.dequantize(raw.reshape(-1, width), kind).reshape(tensor.shape)
         kind, width = DTYPES[tensor.ggml_type]
-        raw = np.frombuffer(self._data[tensor.offset:tensor.offset + tensor.size], dtype=np.uint8)
+        raw = np.frombuffer(self._data[tensor.offset : tensor.offset + tensor.size], dtype=np.uint8)
         return gguf.dequantize(raw.reshape(-1, width), kind).reshape(tensor.shape)
 
     def matrix(self, name):
@@ -229,12 +248,12 @@ class Source:
         tensor = self.tensor(name)
         self._check_editable(tensor)
         self._validate_tensor(tensor)
-        require(type(index) is list and len(index) == len(tensor.shape),
-                "index rank does not match tensor shape")
+        require(
+            type(index) is list and len(index) == len(tensor.shape), "index rank does not match tensor shape"
+        )
         flat = 0
         for coordinate, dimension in zip(index, tensor.shape):
-            require(type(coordinate) is int and 0 <= coordinate < dimension,
-                    "tensor index out of bounds")
+            require(type(coordinate) is int and 0 <= coordinate < dimension, "tensor index out of bounds")
             flat = flat * dimension + coordinate
         return tensor, flat
 
@@ -252,7 +271,7 @@ class Source:
             return dtype, offset, value
         kind, width = DTYPES[tensor.ggml_type]
         offset = tensor.offset + flat * width
-        old = self._data[offset:offset + width]
+        old = self._data[offset : offset + width]
         value = decode_value(kind.name, old)
         require(math.isfinite(value), f"source contains non-finite values in {name}")
         return kind.name, offset, value
@@ -267,11 +286,15 @@ class Source:
             _, block, _, cell = self._packed_cell(tensor, flat)
             # Two Q4_0 cells may share a byte. Compose with the prior nibble
             # patch without changing the other nibble or the scale.
-            composed = b"".join(patches.get(offset + i, bytes([byte]))
-                                for i, byte in enumerate(block))
+            composed = b"".join(patches.get(offset + i, bytes([byte])) for i, byte in enumerate(block))
             edit = weight_ggml_codes.edit_cell(composed, dtype, cell, operation=op, value=value)
-            return (dtype, offset + edit.byte_index, before, edit.cell_after.value,
-                    bytes([edit.block[edit.byte_index]]))
+            return (
+                dtype,
+                offset + edit.byte_index,
+                before,
+                edit.cell_after.value,
+                bytes([edit.block[edit.byte_index]]),
+            )
         encoded = encode_value(dtype, value if op == "set" else before + value)
         return dtype, offset, before, decode_value(dtype, encoded), encoded
 
@@ -279,8 +302,12 @@ class Source:
         require(0 <= offset <= len(self.tensors) and 1 <= limit <= 128, "invalid inventory page")
         tensors = []
         for t in islice(self.tensors.values(), offset, offset + limit):
-            row = {"name": t.name, "shape": t.shape, "dtype": self.dtype(t.name),
-                   "elements": math.prod(t.shape)}
+            row = {
+                "name": t.name,
+                "shape": t.shape,
+                "dtype": self.dtype(t.name),
+                "elements": math.prod(t.shape),
+            }
             reason = self.reason(t)
             if self.source_format != "gguf" or reason or row["dtype"] in PACKED:
                 row["editable"] = reason is None
@@ -288,9 +315,15 @@ class Source:
                 row["reason"] = reason
             tensors.append(row)
         end = offset + len(tensors)
-        return {"mode": "inventory", "source_sha256": self.source_sha256, "offset": offset,
-                "total": len(self.tensors), "next_offset": end if end < len(self.tensors) else None,
-                "tensors": tensors, **self.format_fields()}
+        return {
+            "mode": "inventory",
+            "source_sha256": self.source_sha256,
+            "offset": offset,
+            "total": len(self.tensors),
+            "next_offset": end if end < len(self.tensors) else None,
+            "tensors": tensors,
+            **self.format_fields(),
+        }
 
     @contextmanager
     def _tile_reader(self, tensor):
@@ -309,20 +342,32 @@ class Source:
             row.append(value)
             if packed:
                 levels = self.candidates(tensor.name, index)
-                step_row.append({"lower": max((v for v in levels if v < value), default=None),
-                                 "upper": min((v for v in levels if v > value), default=None)})
+                step_row.append(
+                    {
+                        "lower": max((v for v in levels if v < value), default=None),
+                        "upper": min((v for v in levels if v > value), default=None),
+                    }
+                )
         return row, step_row
 
     def tile(self, name, origin, shape):
         tensor = self.tensor(name)
         self._check_editable(tensor)
         rank = len(tensor.shape)
-        require(isinstance(origin, list) and isinstance(shape, list)
-                and len(origin) == len(shape) == rank
-                and all(type(i) is int and type(n) is int and i >= 0 and 1 <= n <= dim - i
-                        for i, n, dim in zip(origin, shape, tensor.shape)), "invalid tile bounds or rank")
-        require((shape[0] <= 1024 if rank == 1 else
-                 all(n == 1 for n in shape[:-2]) and max(shape[-2:]) <= 32), "tile exceeds size limit")
+        require(
+            isinstance(origin, list)
+            and isinstance(shape, list)
+            and len(origin) == len(shape) == rank
+            and all(
+                type(i) is int and type(n) is int and i >= 0 and 1 <= n <= dim - i
+                for i, n, dim in zip(origin, shape, tensor.shape)
+            ),
+            "invalid tile bounds or rank",
+        )
+        require(
+            (shape[0] <= 1024 if rank == 1 else all(n == 1 for n in shape[:-2]) and max(shape[-2:]) <= 32),
+            "tile exceeds size limit",
+        )
         rows, cols = (1, shape[0]) if rank == 1 else shape[-2:]
         values, steps = [], []
         packed = self.dtype(name) in PACKED
@@ -331,10 +376,18 @@ class Source:
                 row, step_row = self._tile_row(tensor, reader, origin, r, cols, packed)
                 values.append(row)
                 steps.append(step_row)
-        return {"mode": "tile", "source_sha256": self.source_sha256, "tensor": name,
-                "dtype": self.dtype(name), "shape": tensor.shape, "origin": origin,
-                "tile_shape": shape, "values": values,
-                **({"packed_steps": steps} if packed else {}), **self.format_fields()}
+        return {
+            "mode": "tile",
+            "source_sha256": self.source_sha256,
+            "tensor": name,
+            "dtype": self.dtype(name),
+            "shape": tensor.shape,
+            "origin": origin,
+            "tile_shape": shape,
+            "values": values,
+            **({"packed_steps": steps} if packed else {}),
+            **self.format_fields(),
+        }
 
 
 class NativeHgn(Source):
@@ -357,8 +410,9 @@ class NativeHgn(Source):
         return weight_hgn.repair(self._data, self.tensors.values(), patches)
 
     def validate_written(self, path):
-        require(list(self.tensors.values()) == weight_hgn.inventory(read_file(path)),
-                "edited HGN layout changed")
+        require(
+            list(self.tensors.values()) == weight_hgn.inventory(read_file(path)), "edited HGN layout changed"
+        )
 
 
 class SafeTensors(Source):
@@ -382,11 +436,10 @@ class SafeTensors(Source):
             index[-2] += row_offset
         _, flat_start = self._position(tensor.name, index)
         width = weight_safetensors.WIDTHS[tensor.dtype]
-        raw = self.files._read_member(reader, tensor.member,
-                                      tensor.start + flat_start * width, cols * width)
+        raw = self.files._read_member(reader, tensor.member, tensor.start + flat_start * width, cols * width)
         row = []
         for i in range(0, len(raw), width):
-            value = decode_value(tensor.dtype, raw[i:i + width])
+            value = decode_value(tensor.dtype, raw[i : i + width])
             require(math.isfinite(value), "tile contains non-finite stored values")
             row.append(value)
         return row, []
@@ -415,8 +468,10 @@ class SafeTensors(Source):
     def matrix(self, name):
         tensor = self.tensor(name)
         self._check_editable(tensor)
-        require(len(tensor.shape) == 2 and math.prod(tensor.shape) <= 1 << 20,
-                "expected one rank-2 matrix with at most 1,048,576 values")
+        require(
+            len(tensor.shape) == 2 and math.prod(tensor.shape) <= 1 << 20,
+            "expected one rank-2 matrix with at most 1,048,576 values",
+        )
         width = weight_safetensors.WIDTHS[tensor.dtype]
         raw = self.files.range(tensor.member, tensor.start, math.prod(tensor.shape) * width)
         kind = gguf.GGMLQuantizationType[tensor.dtype]
@@ -429,8 +484,10 @@ class SafeTensors(Source):
 def load_source(path, source_sha256, *, validate_values=True, manifest=None):
     """Load an immutable bounded source snapshot after its full hash matches."""
     require(sys.byteorder == "little", "weight editing requires a little-endian CPU")
-    require(isinstance(source_sha256, str) and re.fullmatch(r"[0-9a-f]{64}", source_sha256),
-            "expected lowercase source SHA-256")
+    require(
+        isinstance(source_sha256, str) and re.fullmatch(r"[0-9a-f]{64}", source_sha256),
+        "expected lowercase source SHA-256",
+    )
     if Path(path).suffix == ".safetensors" or Path(path).is_dir():
         return SafeTensors(path, source_sha256, manifest)
     require(manifest is None, "source manifest requires SafeTensors or indexed HF")
@@ -441,13 +498,14 @@ def load_source(path, source_sha256, *, validate_values=True, manifest=None):
 
 
 def _prepare(source, edits):
-    require(type(edits) is list and 1 <= len(edits) <= MAX_EDITS,
-            f"expected 1 to {MAX_EDITS} scalar edits")
+    require(type(edits) is list and 1 <= len(edits) <= MAX_EDITS, f"expected 1 to {MAX_EDITS} scalar edits")
     results = []
     patches, visited = {}, set()
     for edit in edits:
-        require(type(edit) is dict and set(edit) == {"tensor", "index", "op", "value"},
-                "unexpected scalar edit fields")
+        require(
+            type(edit) is dict and set(edit) == {"tensor", "index", "op", "value"},
+            "unexpected scalar edit fields",
+        )
         tensor, index, op = edit["tensor"], edit["index"], edit["op"]
         require(op in ("set", "delta"), "expected set or delta")
         value = number(edit["value"])
@@ -459,8 +517,17 @@ def _prepare(source, edits):
         require(math.isfinite(after), f"value is outside finite {dtype} range")
         require(after != before, "edit is a no-op after dtype rounding")
         patches[offset] = after_bytes
-        results.append({"tensor": tensor, "index": index.copy(), "op": op, "value": value,
-                        "dtype": dtype, "before": before, "after": after})
+        results.append(
+            {
+                "tensor": tensor,
+                "index": index.copy(),
+                "op": op,
+                "value": value,
+                "dtype": dtype,
+                "before": before,
+                "after": after,
+            }
+        )
     return {"schema": SCHEMA, "source_sha256": source.source_sha256, "edits": results}, patches
 
 
@@ -477,33 +544,51 @@ def read_json(path):
     raw_fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(raw_fd, "rb") as f:
         meta = os.fstat(f.fileno())
-        require(stat.S_ISREG(meta.st_mode) and 0 < meta.st_size <= MAX_JSON,
-                "expected a bounded regular JSON file")
+        require(
+            stat.S_ISREG(meta.st_mode) and 0 < meta.st_size <= MAX_JSON,
+            "expected a bounded regular JSON file",
+        )
         raw = f.read(MAX_JSON + 1)
         require(0 < len(raw) == meta.st_size, "JSON changed during read")
     return json.loads(raw, object_pairs_hook=unique)
 
 
 def apply(source_path, proposal, destination, *, manifest=None):
-    require(type(proposal) is dict and set(proposal) == {"schema", "source_sha256", "edits"}
-            and proposal["schema"] == SCHEMA, "invalid proposal schema")
+    require(
+        type(proposal) is dict
+        and set(proposal) == {"schema", "source_sha256", "edits"}
+        and proposal["schema"] == SCHEMA,
+        "invalid proposal schema",
+    )
     source = load_source(source_path, proposal["source_sha256"], manifest=manifest)
     edits = proposal["edits"]
     identity = {"tensor", "index", "op", "value"}
-    require(type(edits) is list and all(type(e) is dict and
-            set(e) == identity | {"dtype", "before", "after"} for e in edits),
-            "invalid proposal edit fields")
+    require(
+        type(edits) is list
+        and all(type(e) is dict and set(e) == identity | {"dtype", "before", "after"} for e in edits),
+        "invalid proposal edit fields",
+    )
     recalculated, patches = _prepare(source, [{k: e[k] for k in identity} for e in edits])
     for actual, expected in zip(edits, recalculated["edits"]):
-        require(actual["dtype"] == expected["dtype"] and all(
-            struct.pack("<d", number(actual[k])) == struct.pack("<d", expected[k])
-            for k in ("before", "after")), "proposal before/after or dtype does not match")
+        require(
+            actual["dtype"] == expected["dtype"]
+            and all(
+                struct.pack("<d", number(actual[k])) == struct.pack("<d", expected[k])
+                for k in ("before", "after")
+            ),
+            "proposal before/after or dtype does not match",
+        )
 
     edit_count = len(edits)
     if isinstance(source, SafeTensors):
         digest = source.files.publish(destination, patches)
-        return {"schema": "brewery.weight-edit-result.v1", "source_sha256": source.source_sha256,
-                "output_sha256": digest, "edit_count": edit_count, **source.format_fields()}
+        return {
+            "schema": "brewery.weight-edit-result.v1",
+            "source_sha256": source.source_sha256,
+            "output_sha256": digest,
+            "edit_count": edit_count,
+            **source.format_fields(),
+        }
     patches.update(source.patch_checksums(patches))
     destination = Path(destination)
     fd, temp = tempfile.mkstemp(prefix=".weight-edit-", dir=destination.parent)
@@ -526,7 +611,7 @@ def apply(source_path, proposal, destination, *, manifest=None):
                 # Compare all bytes, including the header, padding and every
                 # untouched region, before publishing the edited copy.
                 for i in range(0, len(region), 1 << 20):
-                    expected = region[i:i + (1 << 20)]
+                    expected = region[i : i + (1 << 20)]
                     actual = stream.read(len(expected))
                     require(actual == expected, "edited file failed byte verification")
                     result_sha.update(actual)
@@ -535,8 +620,13 @@ def apply(source_path, proposal, destination, *, manifest=None):
         os.link(temp, destination)
     finally:
         os.unlink(temp)
-    return {"schema": "brewery.weight-edit-result.v1", "source_sha256": source.source_sha256,
-            "output_sha256": result_sha.hexdigest(), "edit_count": edit_count, **source.format_fields()}
+    return {
+        "schema": "brewery.weight-edit-result.v1",
+        "source_sha256": source.source_sha256,
+        "output_sha256": result_sha.hexdigest(),
+        "edit_count": edit_count,
+        **source.format_fields(),
+    }
 
 
 def main():
@@ -549,8 +639,9 @@ def main():
     write = commands.add_parser("apply")
     for subcommand in (inspect, inventory, tile, make, write):
         subcommand.add_argument("source", type=Path)
-        subcommand.add_argument("--source-manifest", type=Path,
-                                help="operator-verified SafeTensors source manifest")
+        subcommand.add_argument(
+            "--source-manifest", type=Path, help="operator-verified SafeTensors source manifest"
+        )
     for subcommand in (inspect, inventory, tile, make):
         subcommand.add_argument("--source-sha256", required=True)
     inspect.add_argument("--tensor", required=True)
@@ -566,19 +657,29 @@ def main():
     args = cli.parse_args()
     try:
         if args.command == "apply":
-            result = apply(args.source, read_json(args.proposal), args.destination,
-                           manifest=args.source_manifest)
+            result = apply(
+                args.source, read_json(args.proposal), args.destination, manifest=args.source_manifest
+            )
         else:
-            source = load_source(args.source, args.source_sha256,
-                                 validate_values=args.command not in ("inventory", "tile"),
-                                 manifest=args.source_manifest)
+            source = load_source(
+                args.source,
+                args.source_sha256,
+                validate_values=args.command not in ("inventory", "tile"),
+                manifest=args.source_manifest,
+            )
             if args.command == "inspect":
                 require(len(args.index) <= 256, "index is too large")
                 index = json.loads(args.index)
                 dtype, _, value = source.scalar(args.tensor, index)
-                result = {"source_sha256": source.source_sha256, "tensor": args.tensor,
-                          "index": index, "dtype": dtype, "value": value,
-                          "shape": source.tensor(args.tensor).shape, **source.format_fields()}
+                result = {
+                    "source_sha256": source.source_sha256,
+                    "tensor": args.tensor,
+                    "index": index,
+                    "dtype": dtype,
+                    "value": value,
+                    "shape": source.tensor(args.tensor).shape,
+                    **source.format_fields(),
+                }
             elif args.command == "inventory":
                 result = source.inventory(args.offset, args.limit)
             elif args.command == "tile":

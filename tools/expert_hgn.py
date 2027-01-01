@@ -7,6 +7,7 @@ changes. Source limit: 32 MiB, 4096 tensors, 8 Mi elements per tensor. This is
 not a loader for published model bundles or proof of runtime compatibility.
 Pruning needs a reviewed top-level top_k.
 """
+
 import argparse
 import hashlib
 import json
@@ -15,7 +16,6 @@ import os
 from pathlib import Path
 import re
 import struct
-import sys
 import tempfile
 
 from cross_container.ggml_in_hgn import ENTRY, HEADER, align, read_file, xor32
@@ -56,28 +56,31 @@ def reviewed_map(path, reviewed):
     raw = read_file(path)
     require(len(raw) <= 1 << 20, "expert map exceeds 1 MiB")
     require(hashlib.sha256(raw).hexdigest() == reviewed, "reviewed map SHA-256 mismatch")
-    mapping = json.loads(raw.tobytes().decode("utf-8"), object_pairs_hook=unique_object,
-                         parse_constant=bad_constant)
-    require(isinstance(mapping, dict) and mapping.get("schema") == SCHEMA,
-            f"expected {SCHEMA}")
+    mapping = json.loads(
+        raw.tobytes().decode("utf-8"), object_pairs_hook=unique_object, parse_constant=bad_constant
+    )
+    require(isinstance(mapping, dict) and mapping.get("schema") == SCHEMA, f"expected {SCHEMA}")
     digest, layers = mapping.get("source_sha256"), mapping.get("layers")
     require(isinstance(digest, str) and SHA256.fullmatch(digest), "invalid map source_sha256")
     require(isinstance(layers, dict) and 0 < len(layers) <= 4096, "invalid or empty expert layer map")
     for key, order in layers.items():
         require(LAYER.fullmatch(key), f"invalid expert layer: {key!r}")
-        require(isinstance(order, list) and order
-                and all(type(i) is int and i >= 0 for i in order)
-                and len(set(order)) == len(order), f"layer {key}: invalid or duplicate expert IDs")
+        require(
+            isinstance(order, list)
+            and order
+            and all(type(i) is int and i >= 0 for i in order)
+            and len(set(order)) == len(order),
+            f"layer {key}: invalid or duplicate expert IDs",
+        )
     review = mapping.get("review")
-    top_ks = [item["top_k"] for item in (mapping, review)
-              if isinstance(item, dict) and "top_k" in item]
+    top_ks = [item["top_k"] for item in (mapping, review) if isinstance(item, dict) and "top_k" in item]
     require(all(type(k) is int and k > 0 for k in top_ks), "invalid map top_k")
     require(len(set(top_ks)) <= 1, "conflicting map top_k values")
     return digest, layers, mapping.get("top_k")
 
 
 def take_experts(raw, start, stride, order):
-    return b"".join(raw[start + i * stride:start + (i + 1) * stride] for i in order)
+    return b"".join(raw[start + i * stride : start + (i + 1) * stride] for i in order)
 
 
 def expert_payload(raw, t, order):
@@ -88,46 +91,57 @@ def expert_payload(raw, t, order):
     if t.dtype == "I4R":
         codes = rows * cols // 2
         scales = rows * cols // 64
-        return (take_experts(raw, 0, codes, order)
-                + take_experts(raw, experts * codes, scales, order))
+        return take_experts(raw, 0, codes, order) + take_experts(raw, experts * codes, scales, order)
     if t.dtype == "Q4CP":
         # Native Q4CP has one global codebook, two explicit planes, and
         # alignment between the planes that depends on the expert count.
         codes = rows * cols // 2
         stride = align(cols // 16, 16)
         scale_start = 64 + align(experts * codes)
-        require(not any(raw[64 + experts * codes:scale_start]), f"nonzero Q4CP plane padding: {t.name}")
-        require(all(math.isfinite(v) for (v,) in struct.iter_unpack("<f", raw[:64])),
-                f"non-finite Q4CP codebook: {t.name}")
+        require(not any(raw[64 + experts * codes : scale_start]), f"nonzero Q4CP plane padding: {t.name}")
+        require(
+            all(math.isfinite(v) for (v,) in struct.iter_unpack("<f", raw[:64])),
+            f"non-finite Q4CP codebook: {t.name}",
+        )
         meaningful_scale = cols // 16
         if stride != meaningful_scale:
             for start in range(scale_start, len(raw), stride):
-                require(not any(raw[start + meaningful_scale:start + stride]),
-                        f"nonzero Q4CP scale-row padding: {t.name}")
-        return (bytes(raw[:64]) + take_experts(raw, 64, codes, order)
-                + bytes(align(len(order) * codes) - len(order) * codes)
-                + take_experts(raw, scale_start, rows * stride, order))
+                require(
+                    not any(raw[start + meaningful_scale : start + stride]),
+                    f"nonzero Q4CP scale-row padding: {t.name}",
+                )
+        return (
+            bytes(raw[:64])
+            + take_experts(raw, 64, codes, order)
+            + bytes(align(len(order) * codes) - len(order) * codes)
+            + take_experts(raw, scale_start, rows * stride, order)
+        )
     raise ValueError(f"unsupported routed expert packing {t.dtype}: {t.name}")
 
 
 def layer_changes(data, tensors, layer, order, top_k):
     prefix = f"layers.{layer}."
     mlp = prefix + "mlp."
-    local = {name[len(mlp):]: t for name, t in tensors.items() if name.startswith(mlp)}
-    require({ROUTER, UP, DOWN} <= local.keys(),
-            f"layer {layer}: expected fused native router, gate/up, and down tensors")
+    local = {name[len(mlp) :]: t for name, t in tensors.items() if name.startswith(mlp)}
+    require(
+        {ROUTER, UP, DOWN} <= local.keys(),
+        f"layer {layer}: expected fused native router, gate/up, and down tensors",
+    )
     gate, up, down = (local[role] for role in (ROUTER, UP, DOWN))
-    require(len(gate.shape) == 2 and gate.dtype in FLOAT_WIDTH
-            and len(up.shape) == len(down.shape) == 3,
-            f"layer {layer}: unsupported router or fused expert layout")
+    require(
+        len(gate.shape) == 2 and gate.dtype in FLOAT_WIDTH and len(up.shape) == len(down.shape) == 3,
+        f"layer {layer}: unsupported router or fused expert layout",
+    )
     experts, width = gate.shape
     intermediate = down.shape[-1]
-    require(up.shape == (experts, 2 * intermediate, width)
-            and down.shape == (experts, width, intermediate),
-            f"layer {layer}: inconsistent router and expert shapes")
-    require(max(width, intermediate) <= 16384
-            and (up.dtype != "I4R" or intermediate % 128 == 0),
-            f"layer {layer}: unsupported native expert row width or I4R gate/up halves")
+    require(
+        up.shape == (experts, 2 * intermediate, width) and down.shape == (experts, width, intermediate),
+        f"layer {layer}: inconsistent router and expert shapes",
+    )
+    require(
+        max(width, intermediate) <= 16384 and (up.dtype != "I4R" or intermediate % 128 == 0),
+        f"layer {layer}: unsupported native expert row width or I4R gate/up halves",
+    )
     require(max(order) < experts, f"layer {layer}: expert ID out of range (count {experts})")
     if len(order) < experts:
         require(top_k is not None, f"layer {layer}: pruning requires a reviewed top_k")
@@ -145,30 +159,41 @@ def layer_changes(data, tensors, layer, order, top_k):
     # HGN HT instead has per-expert planes and, with pruning, unsupported ranks/shapes.
     for name, count in rotations.items():
         v = local.get(name)
-        require(v is not None and v.dtype == "F16" and v.shape == (count,),
-                f"unproven I4R companion layout: {mlp}{name}")
-        raw = data[v.offset:v.offset + v.size]
-        require(all(word in (0x3C00, 0xBC00) for (word,) in struct.iter_unpack("<H", raw)),
-                f"unproven I4R companion (expected shared +/-1 signs): {mlp}{name}")
+        require(
+            v is not None and v.dtype == "F16" and v.shape == (count,),
+            f"unproven I4R companion layout: {mlp}{name}",
+        )
+        raw = data[v.offset : v.offset + v.size]
+        require(
+            all(word in (0x3C00, 0xBC00) for (word,) in struct.iter_unpack("<H", raw)),
+            f"unproven I4R companion (expected shared +/-1 signs): {mlp}{name}",
+        )
     for t in (up, down):
         require(t.dtype not in {"HT3", "HT4"}, f"unsupported routed expert packing {t.dtype}: {t.name}")
     unknown = local.keys() - {ROUTER, UP, DOWN} - SHARED - rotations.keys()
     require(not unknown, f"layer {layer}: unproven MoE sidecar/layout {mlp}{min(unknown, default='')}")
     for name in tensors:
         if name.startswith(prefix) and not name.startswith(mlp):
-            suffix = name[len(prefix):]
-            require(suffix.startswith(("self_attn.", "linear_attn.", "attn_hyper_connection.",
-                                       "mlp_hyper_connection.", "ple."))
-                    or suffix in {"input_layernorm.weight", "post_attention_layernorm.weight"},
-                    f"layer {layer}: unproven layer sidecar/layout {name}")
+            suffix = name[len(prefix) :]
+            require(
+                suffix.startswith(
+                    ("self_attn.", "linear_attn.", "attn_hyper_connection.", "mlp_hyper_connection.", "ple.")
+                )
+                or suffix in {"input_layernorm.weight", "post_attention_layernorm.weight"},
+                f"layer {layer}: unproven layer sidecar/layout {name}",
+            )
     changes = {}
     for t in (gate, up, down):
-        raw = data[t.offset:t.offset + t.size]
+        raw = data[t.offset : t.offset + t.size]
         shape = (len(order), *t.shape[1:])
-        payload = (take_experts(raw, 0, t.size // experts, order)
-                   if t is gate else expert_payload(raw, t, order))
-        expected = (math.prod(shape) * FLOAT_WIDTH[t.dtype] if t.dtype in FLOAT_WIDTH
-                    else packed_size(t.dtype, shape, t.name))
+        payload = (
+            take_experts(raw, 0, t.size // experts, order) if t is gate else expert_payload(raw, t, order)
+        )
+        expected = (
+            math.prod(shape) * FLOAT_WIDTH[t.dtype]
+            if t.dtype in FLOAT_WIDTH
+            else packed_size(t.dtype, shape, t.name)
+        )
         require(len(payload) == expected, f"rewritten HGN tensor size mismatch: {t.name}")
         changes[t.name] = (shape, payload)
     return changes
@@ -176,17 +201,25 @@ def layer_changes(data, tensors, layer, order, top_k):
 
 def check_prune(layers, tensors):
     """A prune changes the expert count, so every router takes one new count."""
-    routers = {match[1]: tensors[match[0]] for name in tensors
-               if (match := re.fullmatch(r"layers\.([0-9]+)\.mlp\.gate\.weight", name))}
+    routers = {
+        match[1]: tensors[match[0]]
+        for name in tensors
+        if (match := re.fullmatch(r"layers\.([0-9]+)\.mlp\.gate\.weight", name))
+    }
     if all(layer in routers and len(order) >= routers[layer].shape[0] for layer, order in layers.items()):
         return
-    require(not any(name.startswith("mtp.") and ".mlp.experts." in name for name in tensors),
-            "cannot prune: the MTP expert block is not a supported prune target")
-    routed = set(routers) | {match[1] for name in tensors
-                             if (match := re.match(r"layers\.([0-9]+)\.mlp\.experts\.", name))}
+    require(
+        not any(name.startswith("mtp.") and ".mlp.experts." in name for name in tensors),
+        "cannot prune: the MTP expert block is not a supported prune target",
+    )
+    routed = set(routers) | {
+        match[1] for name in tensors if (match := re.match(r"layers\.([0-9]+)\.mlp\.experts\.", name))
+    }
     require(set(layers) >= routed, "pruning requires a map for every routed layer")
-    require(len({len(order) for order in layers.values()}) == 1,
-            "pruning requires one retained expert count across layers")
+    require(
+        len({len(order) for order in layers.values()}) == 1,
+        "pruning requires one retained expert count across layers",
+    )
 
 
 def read_back(path, data, tensors, changes):
@@ -195,11 +228,14 @@ def read_back(path, data, tensors, changes):
     actual = {t.name: t for t in inventory(written)}
     require(actual.keys() == {t.name for t in tensors}, "written HGN tensor inventory differs")
     for t in tensors:
-        shape, payload = changes.get(t.name) or (t.shape, data[t.offset:t.offset + t.size])
+        shape, payload = changes.get(t.name) or (t.shape, data[t.offset : t.offset + t.size])
         out = actual[t.name]
-        require(out.shape == shape and out.dtype == t.dtype
-                and written[out.offset:out.offset + out.size] == payload,
-                f"written HGN tensor differs: {t.name}")
+        require(
+            out.shape == shape
+            and out.dtype == t.dtype
+            and written[out.offset : out.offset + out.size] == payload,
+            f"written HGN tensor differs: {t.name}",
+        )
     return hashlib.sha256(written).hexdigest()
 
 
@@ -214,10 +250,21 @@ def write_new(destination, data, header, tensors, changes):
             shape, payload = changes[t.name]
             checksum = xor32(payload)
         else:
-            shape, payload = t.shape, data[t.offset:t.offset + t.size]
+            shape, payload = t.shape, data[t.offset : t.offset + t.size]
         offset = align(end)
-        entries.append(ENTRY.pack(raw_name, store, len(shape), *shape, *([0] * (4 - len(shape))),
-                                  offset, len(payload), checksum, variant))
+        entries.append(
+            ENTRY.pack(
+                raw_name,
+                store,
+                len(shape),
+                *shape,
+                *([0] * (4 - len(shape))),
+                offset,
+                len(payload),
+                checksum,
+                variant,
+            )
+        )
         payloads.append(payload)
         end = offset + len(payload)
     require(end <= len(data), "new HGN exceeds source size")

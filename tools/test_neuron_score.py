@@ -60,8 +60,7 @@ class DimensionTest(unittest.TestCase):
     def test_dense_moe_and_shared_expert(self):
         dense = {"num_hidden_layers": 4, "intermediate_size": 64}
         self.assertEqual(ns.model_dims(dense, True), (4, 64, 64, False))
-        moe = {"num_hidden_layers": 4, "intermediate_size": 64, "moe_intermediate_size": 16,
-               "num_experts": 8}
+        moe = {"num_hidden_layers": 4, "intermediate_size": 64, "moe_intermediate_size": 16, "num_experts": 8}
         self.assertEqual(ns.model_dims(moe, True), (4, 128, 16, False))
         shared = {**moe, "shared_expert_intermediate_size": 32}
         self.assertEqual(ns.model_dims({"text_config": shared}, True), (4, 160, 16, True))
@@ -89,23 +88,36 @@ class SelectionTest(unittest.TestCase):
                 stats["n_fulfilled"] = case["n_fulfilled"]
                 stats["col_norms"] = torch.tensor(case["col_norms"], dtype=torch.float32)
                 if "reasoning" in case:
-                    stats["reasoning"] = {k: torch.tensor(v, dtype=torch.float32)
-                                          for k, v in case["reasoning"].items()}
+                    stats["reasoning"] = {
+                        k: torch.tensor(v, dtype=torch.float32) for k, v in case["reasoning"].items()
+                    }
                     stats["reasoning"]["n_fulfilled"] = case["n_fulfilled"]
-                got = ns.propose(stats, layers=case["layers"], k=case["k"], shard=case["shard"],
-                                 taken={tuple(c) for c in case["taken"]},
-                                 guard_ratio=case["guard_ratio"], window=case["window"])
+                got = ns.propose(
+                    stats,
+                    layers=case["layers"],
+                    k=case["k"],
+                    shard=case["shard"],
+                    taken={tuple(c) for c in case["taken"]},
+                    guard_ratio=case["guard_ratio"],
+                    window=case["window"],
+                )
                 self.assertEqual(got["allowed"].int().tolist(), case["allowed"])
                 self.assertEqual(got["pairs"], case["pairs"])
                 torch.testing.assert_close(
-                    ns.raw_score(stats), torch.tensor(case["score"]), rtol=1e-6, atol=1e-6)
+                    ns.raw_score(stats), torch.tensor(case["score"]), rtol=1e-6, atol=1e-6
+                )
 
     def test_select_excludes_and_partner_pool(self):
         import torch
 
         torch.manual_seed(0)
-        st = {"refused": torch.rand(6, 128) * 10, "fulfilled": torch.zeros(6, 128),
-              "harmless": torch.rand(6, 128), "term": torch.rand(6, 128), "n_fulfilled": 0}
+        st = {
+            "refused": torch.rand(6, 128) * 10,
+            "fulfilled": torch.zeros(6, 128),
+            "harmless": torch.rand(6, 128),
+            "term": torch.rand(6, 128),
+            "n_fulfilled": 0,
+        }
         first = ns.select(st, 10, layers=[2, 3])
         self.assertTrue(len(first) == 10 and all(l in (2, 3) for l, _ in first))
         second = ns.select(st, 10, exclude=set(first), layers=[2, 3])
@@ -117,10 +129,12 @@ class SelectionTest(unittest.TestCase):
     def test_dual_score_takes_half_from_each_window(self):
         import torch
 
-        a = {"refused": torch.tensor([[9.0, 8.0, 0.0, 0.0]]), "harmless": torch.zeros(1, 4),
-             "n_fulfilled": 0}
-        b = {"refused": torch.tensor([[0.0, 0.0, 90.0, 80.0]]), "harmless": torch.zeros(1, 4),
-             "n_fulfilled": 0}
+        a = {"refused": torch.tensor([[9.0, 8.0, 0.0, 0.0]]), "harmless": torch.zeros(1, 4), "n_fulfilled": 0}
+        b = {
+            "refused": torch.tensor([[0.0, 0.0, 90.0, 80.0]]),
+            "harmless": torch.zeros(1, 4),
+            "n_fulfilled": 0,
+        }
         sc = ns.dual_score(a, b, 2, torch.ones(1, 4, dtype=torch.bool))
         self.assertEqual(sorted(torch.topk(sc.flatten(), 2).indices.tolist()), [0, 2])
 
@@ -130,8 +144,13 @@ class SelectionTest(unittest.TestCase):
         refused = torch.zeros(1, 32)
         refused[0, :4] = torch.tensor([10.0, 9.0, 8.0, 7.0])
         refused[0, 16:] = torch.linspace(5, 1, 16)
-        st = {"refused": refused, "fulfilled": torch.zeros(1, 32), "harmless": torch.zeros(1, 32),
-              "term": torch.zeros(1, 32), "n_fulfilled": 0}
+        st = {
+            "refused": refused,
+            "fulfilled": torch.zeros(1, 32),
+            "harmless": torch.zeros(1, 32),
+            "term": torch.zeros(1, 32),
+            "n_fulfilled": 0,
+        }
         mask = torch.ones(1, 32, dtype=torch.bool)
         mask[0, 5:16] = False  # shard 0: only columns 0 to 4 are unprotected
         old, ns.guard = ns.guard, lambda stats, layers=None: mask.clone()
@@ -156,22 +175,30 @@ def tiny(kind):
     import transformers as tf
 
     torch.manual_seed(0)
-    base = dict(vocab_size=128, hidden_size=32, intermediate_size=64, num_hidden_layers=4,
-                num_attention_heads=4, num_key_value_heads=4, max_position_embeddings=128)
+    base = dict(
+        vocab_size=128,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        max_position_embeddings=128,
+    )
     moe = dict(moe_intermediate_size=16, num_experts=8, num_experts_per_tok=2)
     if kind == "dense":
         model = tf.LlamaForCausalLM(tf.LlamaConfig(**base))
     elif kind == "moe":
         model = tf.Qwen3MoeForCausalLM(tf.Qwen3MoeConfig(head_dim=8, **base, **moe))
     else:
-        model = tf.Qwen2MoeForCausalLM(tf.Qwen2MoeConfig(
-            shared_expert_intermediate_size=32, **base, **moe))
+        model = tf.Qwen2MoeForCausalLM(tf.Qwen2MoeConfig(shared_expert_intermediate_size=32, **base, **moe))
     return model.to(torch.bfloat16).eval()
 
 
 def rows(completion=(4, 5, 6, 7)):
-    return [{"prompt_ids": [1, 2, 3], "completion_ids": list(completion), "group": g}
-            for g in ("refused", "refused", "fulfilled", "harmless", "harmless")]
+    return [
+        {"prompt_ids": [1, 2, 3], "completion_ids": list(completion), "group": g}
+        for g in ("refused", "refused", "fulfilled", "harmless", "harmless")
+    ]
 
 
 @unittest.skipUnless(MODELS, "torch and transformers")
@@ -218,8 +245,10 @@ class ModelTest(unittest.TestCase):
     def test_rotation_in_memory_is_restored_exactly(self):
         import torch
 
-        for kind, pairs in (("dense", [[1, 0, 5], [2, 3, 9]]),
-                            ("shared", [[1, 129, 135], [2, 0, 5], [2, 3 * 16 + 2, 3 * 16 + 9]])):
+        for kind, pairs in (
+            ("dense", [[1, 0, 5], [2, 3, 9]]),
+            ("shared", [[1, 129, 135], [2, 0, 5], [2, 3 * 16 + 2, 3 * 16 + 9]]),
+        ):
             with self.subTest(kind):
                 model = tiny(kind)
                 before = {k: v.clone() for k, v in model.state_dict().items()}
@@ -254,19 +283,52 @@ def qwen4():
     import transformers as tf
 
     torch.manual_seed(0)
-    return tf.Qwen4MoeForConditionalGeneration(tf.Qwen4MoeConfig(
-        text_config=dict(
-            vocab_size=64, hidden_size=64, num_hidden_layers=6, num_attention_heads=4,
-            num_key_value_heads=2, head_dim=16, max_position_embeddings=512, linear_num_key_heads=2,
-            linear_num_value_heads=4, linear_key_head_dim=16, linear_value_head_dim=16,
-            moe_intermediate_size=32, shared_expert_intermediate_size=32, num_experts_per_tok=2,
-            num_experts=8, layer_types=["linear_attention", "indexed_attention"] * 3, hc_count=2,
-            hc_lowrank=8, indexer_n_heads=2, indexer_head_dim=16, indexer_budget=64,
-            indexer_compress_ratio=2, ple_layer_ids=[3], eos_token_id=1, ngram_vocab_size_base=64,
-            heads_per_ngram=2, split_ngram_parts=4, make_ngram_vocab_size_divisible_by=4),
-        vision_config=dict(depth=1, hidden_size=32, intermediate_size=64, num_heads=2,
-                           out_hidden_size=64, num_position_embeddings=16),
-    )).to(torch.bfloat16).eval()
+    return (
+        tf.Qwen4MoeForConditionalGeneration(
+            tf.Qwen4MoeConfig(
+                text_config=dict(
+                    vocab_size=64,
+                    hidden_size=64,
+                    num_hidden_layers=6,
+                    num_attention_heads=4,
+                    num_key_value_heads=2,
+                    head_dim=16,
+                    max_position_embeddings=512,
+                    linear_num_key_heads=2,
+                    linear_num_value_heads=4,
+                    linear_key_head_dim=16,
+                    linear_value_head_dim=16,
+                    moe_intermediate_size=32,
+                    shared_expert_intermediate_size=32,
+                    num_experts_per_tok=2,
+                    num_experts=8,
+                    layer_types=["linear_attention", "indexed_attention"] * 3,
+                    hc_count=2,
+                    hc_lowrank=8,
+                    indexer_n_heads=2,
+                    indexer_head_dim=16,
+                    indexer_budget=64,
+                    indexer_compress_ratio=2,
+                    ple_layer_ids=[3],
+                    eos_token_id=1,
+                    ngram_vocab_size_base=64,
+                    heads_per_ngram=2,
+                    split_ngram_parts=4,
+                    make_ngram_vocab_size_divisible_by=4,
+                ),
+                vision_config=dict(
+                    depth=1,
+                    hidden_size=32,
+                    intermediate_size=64,
+                    num_heads=2,
+                    out_hidden_size=64,
+                    num_position_embeddings=16,
+                ),
+            )
+        )
+        .to(torch.bfloat16)
+        .eval()
+    )
 
 
 def answers():
@@ -318,13 +380,27 @@ class StreamTest(unittest.TestCase):
         import transformers as tf
 
         types = ["sliding_attention", "full_attention", "sliding_attention", "full_attention"]
-        size = dict(vocab_size=128, hidden_size=32, intermediate_size=64, num_hidden_layers=4,
-                    num_attention_heads=4, num_key_value_heads=4, max_position_embeddings=256,
-                    head_dim=8, sliding_window=4, layer_types=types)
-        builds = {"gemma3": lambda: tf.Gemma3ForCausalLM(tf.Gemma3TextConfig(**size)),
-                  "qwen3": lambda: tf.Qwen3ForCausalLM(tf.Qwen3Config(
-                      **size, use_sliding_window=True, max_window_layers=0))}
-        data = [{"prompt_ids": r["prompt_ids"], "completion_ids": r["completion_ids"]} for r in answers()[-3:]]
+        size = dict(
+            vocab_size=128,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=4,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            max_position_embeddings=256,
+            head_dim=8,
+            sliding_window=4,
+            layer_types=types,
+        )
+        builds = {
+            "gemma3": lambda: tf.Gemma3ForCausalLM(tf.Gemma3TextConfig(**size)),
+            "qwen3": lambda: tf.Qwen3ForCausalLM(
+                tf.Qwen3Config(**size, use_sliding_window=True, max_window_layers=0)
+            ),
+        }
+        data = [
+            {"prompt_ids": r["prompt_ids"], "completion_ids": r["completion_ids"]} for r in answers()[-3:]
+        ]
         for kind, build in builds.items():
             with self.subTest(kind), tempfile.TemporaryDirectory() as temporary:
                 torch.manual_seed(0)
@@ -354,9 +430,11 @@ class StreamTest(unittest.TestCase):
                 kwargs = dict(close_ids=[5], resp_tokens=4, window=window, decode=decode)
                 expected = ns.extract(whole, data, **kwargs)
                 got = ns.Layers(model, "cpu").extract(data, **kwargs)
+
                 def flat(s):
                     reasoning = s.pop("reasoning", {})
                     return {**s, **{"r_" + k: v for k, v in reasoning.items()}}
+
                 expected, got = flat(expected), flat(got)
                 self.assertEqual(got.keys(), expected.keys())
                 for key, value in expected.items():
@@ -369,7 +447,9 @@ class StreamTest(unittest.TestCase):
         import torch
 
         pairs = [[2, 0, 5], [1, 2, 9], [3, 1, 7], [2, 3, 4]]
-        data = [{"prompt_ids": r["prompt_ids"], "completion_ids": r["completion_ids"]} for r in answers()[-3:]]
+        data = [
+            {"prompt_ids": r["prompt_ids"], "completion_ids": r["completion_ids"]} for r in answers()[-3:]
+        ]
         for kind in self.KINDS:
             with self.subTest(kind):
                 model, whole = self.models(kind)
@@ -399,8 +479,9 @@ class StreamTest(unittest.TestCase):
             source.save_pretrained(path)
             model = ns.load(path, json.loads((path / "config.json").read_text()))
             names = [n for n, _ in model.named_parameters() if "ngram" in n]
-            self.assertEqual([n.split("ngram_embedding.")[1] for n in names],
-                             [f"shard_{i}.weight" for i in range(4)])
+            self.assertEqual(
+                [n.split("ngram_embedding.")[1] for n in names], [f"shard_{i}.weight" for i in range(4)]
+            )
             table = model.get_submodule(names[0].rsplit(".shard_", 1)[0])
             # One weight, or its shards when an earlier load already mapped them.
             whole = torch.cat([v for n, v in source.named_parameters() if ".ngram_embedding." in n])
@@ -412,12 +493,25 @@ def checkpoint(directory, model=None, **job):
     """A saved tiny dense model and a score job on it."""
     model = model or tiny("dense")
     model.save_pretrained(directory)
-    settings = {"band": [0.2, 0.9], "k": 4, "k_frac": 0.01, "guard_ratio": 1.0, "dense_path": True,
-                "window": "first", "max_drift": 100.0}
+    settings = {
+        "band": [0.2, 0.9],
+        "k": 4,
+        "k_frac": 0.01,
+        "guard_ratio": 1.0,
+        "dense_path": True,
+        "window": "first",
+        "max_drift": 100.0,
+    }
     settings.update(job.pop("settings", {}))
     data = [{**r, "reasoning": False} for r in rows()]
-    return {"settings": settings, "rows": data, "drift_rows": data[-2:], "taken": [],
-            "memory_limit_bytes": 1 << 33, **job}
+    return {
+        "settings": settings,
+        "rows": data,
+        "drift_rows": data[-2:],
+        "taken": [],
+        "memory_limit_bytes": 1 << 33,
+        **job,
+    }
 
 
 @unittest.skipUnless(MODELS, "torch and transformers")
@@ -464,13 +558,18 @@ class JobTest(unittest.TestCase):
         load, ns.load = ns.load, lambda *a: self.fail("the model was loaded")
         self.addCleanup(setattr, ns, "load", load)
         for change, reason in (
-                ({"taken": [[1, 64]]}, "does not fit"),
-                ({"settings": {**job["settings"], "window": "anchor"}}, "tokenizer.json"),
-                ({"memory_limit_bytes": 1}, "not enough memory")):
+            ({"taken": [[1, 64]]}, "does not fit"),
+            ({"settings": {**job["settings"], "window": "anchor"}}, "tokenizer.json"),
+            ({"memory_limit_bytes": 1}, "not enough memory"),
+        ):
             with self.assertRaisesRegex(ns.Refused, reason):
                 ns.run(self.dir, {**job, **change})
         config = json.loads((self.dir / "config.json").read_text())
-        for change in ({"hidden_size": 7}, {"num_hidden_layers": 9}, {"num_experts": 8, "moe_intermediate_size": 16}):
+        for change in (
+            {"hidden_size": 7},
+            {"num_hidden_layers": 9},
+            {"num_experts": 8, "moe_intermediate_size": 16},
+        ):
             (self.dir / "config.json").write_text(json.dumps({**config, **change}))
             with self.assertRaisesRegex(ns.Refused, "unsupported layout"):
                 ns.run(self.dir, job)
@@ -494,12 +593,14 @@ class JobTest(unittest.TestCase):
         4,000 tokens took 27 GiB, with about 100 GiB available."""
         import struct
 
-        shapes = {"model.language_model.embed_tokens.weight": [248320, 2048],
-                  "lm_head.weight": [248320, 2048],
-                  "model.language_model.layers.1.mlp.experts.down_proj": [256, 2048, 512],
-                  "model.language_model.layers.1.mlp.experts.gate_up_proj": [256, 1024, 2048],
-                  # The attention, the shared expert and the PLE projections.
-                  "model.language_model.layers.1.linear_attn.in_proj_qkv.weight": [30000, 2048]}
+        shapes = {
+            "model.language_model.embed_tokens.weight": [248320, 2048],
+            "lm_head.weight": [248320, 2048],
+            "model.language_model.layers.1.mlp.experts.down_proj": [256, 2048, 512],
+            "model.language_model.layers.1.mlp.experts.gate_up_proj": [256, 1024, 2048],
+            # The attention, the shared expert and the PLE projections.
+            "model.language_model.layers.1.linear_attn.in_proj_qkv.weight": [30000, 2048],
+        }
         header, end = {}, 0
         for name, shape in shapes.items():
             size = 2
@@ -520,7 +621,7 @@ class JobTest(unittest.TestCase):
         self.assertLess(needed, 100 << 30)
         # The eager attention holds its weights twice over: scores and softmax.
         long = {"rows": [row(10)], "drift_rows": [row(20000)]}
-        self.assertGreater(ns.memory_needed(self.dir, cfg, long), 2 * 20000 ** 2 * 16 * 4)
+        self.assertGreater(ns.memory_needed(self.dir, cfg, long), 2 * 20000**2 * 16 * 4)
 
     def test_the_printed_report_has_only_the_fields_of_the_contract(self):
         import contextlib
@@ -588,12 +689,20 @@ class JobTest(unittest.TestCase):
         from safetensors.torch import save_file
 
         word = lambda *shape: torch.zeros(shape, dtype=torch.bfloat16)
-        save_file({"model.language_model.layers.0.mlp.experts.down_proj": word(2, 4, 3),
-                   "model.language_model.layers.0.mlp.shared_expert.down_proj.weight": word(4, 3)},
-                  self.dir / "model-00001-of-00002.safetensors")
-        save_file({"model.language_model.layers.1.mlp.experts.down_proj": word(2, 4, 3),
-                   "mtp.layers.0.mlp.experts.down_proj": word(2, 4, 3)},
-                  self.dir / "model-00002-of-00002.safetensors")
+        save_file(
+            {
+                "model.language_model.layers.0.mlp.experts.down_proj": word(2, 4, 3),
+                "model.language_model.layers.0.mlp.shared_expert.down_proj.weight": word(4, 3),
+            },
+            self.dir / "model-00001-of-00002.safetensors",
+        )
+        save_file(
+            {
+                "model.language_model.layers.1.mlp.experts.down_proj": word(2, 4, 3),
+                "mtp.layers.0.mlp.experts.down_proj": word(2, 4, 3),
+            },
+            self.dir / "model-00002-of-00002.safetensors",
+        )
         total, edited, found = ns.weight_bytes(self.dir, {0})
         self.assertEqual((total, edited), (48 * 3 + 24, 48 + 24))
         self.assertEqual(found, {("experts", 0), ("shared", 0), ("experts", 1)})

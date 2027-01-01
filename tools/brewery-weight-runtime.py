@@ -22,8 +22,15 @@ ASSETS = "brewery-weight-runtime"
 STOCK_LAUNCHERS = ("brewery-weight-edit", "brewery-weight-tune")
 CONFINED_EDITOR = "brewery-weight-edit-confined.py"
 LAUNCHERS = (*STOCK_LAUNCHERS, CONFINED_EDITOR)
-MODULES = ("weight_edit.py", "weight_tune.py", "weight_safetensors.py", "weight_hgn.py",
-           "weight_q8g64.py", "weight_ggml_codes.py", "cross_container/ggml_in_hgn.py")
+MODULES = (
+    "weight_edit.py",
+    "weight_tune.py",
+    "weight_safetensors.py",
+    "weight_hgn.py",
+    "weight_q8g64.py",
+    "weight_ggml_codes.py",
+    "cross_container/ggml_in_hgn.py",
+)
 
 # Embedded in both entrypoints; not imported through an unverified Python path.
 # The stock shell launcher embeds this in a single-quoted shell string.
@@ -189,8 +196,9 @@ print(json.dumps([sys.implementation.cache_tag,
         libraries = packages[name].with_name(name + ".libs")
         if libraries.exists():
             packages[libraries.name] = libraries
-    return abi, {str(Path(name) / rel): src for name, root in packages.items()
-                 for rel, src in tree(root).items()}
+    return abi, {
+        str(Path(name) / rel): src for name, root in packages.items() for rel, src in tree(root).items()
+    }
 
 
 def install(bin_dir, abi, dependencies, expected, supplied):
@@ -215,7 +223,10 @@ def install(bin_dir, abi, dependencies, expected, supplied):
             shutil.copyfile(src, dest)
             dest.chmod(0o400)
         copied = {name: digest(payload / name) for name in files}
-        if hashlib.sha256(encode({"abi": abi, "files": {k: copied[k] for k in dependencies}})).hexdigest() != supplied:
+        if (
+            hashlib.sha256(encode({"abi": abi, "files": {k: copied[k] for k in dependencies}})).hexdigest()
+            != supplied
+        ):
             raise ValueError("weight runtime dependencies changed during packaging")
         manifest = payload / "manifest.json"
         manifest.write_bytes(encode({"abi": abi, "dependency_sha256": supplied, "files": copied}))
@@ -225,13 +236,20 @@ def install(bin_dir, abi, dependencies, expected, supplied):
         for name in LAUNCHERS:
             entry = scratch / name
             script = CONFINED_SCRIPT if name == CONFINED_EDITOR else launcher
-            entry.write_text(script.replace("@MANIFEST_SHA256@", pin)
-                             .replace("@VERIFY_RUNTIME@", VERIFY_RUNTIME))
+            entry.write_text(
+                script.replace("@MANIFEST_SHA256@", pin).replace("@VERIFY_RUNTIME@", VERIFY_RUNTIME)
+            )
             entry.chmod(0o500)
         for name in STOCK_LAUNCHERS:
             # Verify the actual confined runtime before publishing either launcher.
-            subprocess.run([scratch / name, "--capabilities"], cwd=scratch, env=ENV,
-                           stdout=subprocess.DEVNULL, check=True, timeout=15)
+            subprocess.run(
+                [scratch / name, "--capabilities"],
+                cwd=scratch,
+                env=ENV,
+                stdout=subprocess.DEVNULL,
+                check=True,
+                timeout=15,
+            )
         try:
             # Reserve the directory without clobbering an existing release.
             paths[0].mkdir(mode=0o700)
@@ -260,7 +278,9 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("fingerprint", "install"):
         cmd = commands.add_parser(name)
-        cmd.add_argument("--gguf-python", type=Path, required=True, help="trusted llama.cpp gguf-py directory")
+        cmd.add_argument(
+            "--gguf-python", type=Path, required=True, help="trusted llama.cpp gguf-py directory"
+        )
         if name == "install":
             cmd.add_argument("--bin-dir", type=Path, required=True)
             cmd.add_argument("--dependency-sha256", required=True)
@@ -277,9 +297,9 @@ def main():
             editor_archive(args)
             return
         abi, dependencies = dependency_files(args.gguf_python.resolve(strict=True))
-        fingerprint = hashlib.sha256(encode(
-            {"abi": abi, "files": {name: digest(path) for name, path in dependencies.items()}}
-        )).hexdigest()
+        fingerprint = hashlib.sha256(
+            encode({"abi": abi, "files": {name: digest(path) for name, path in dependencies.items()}})
+        ).hexdigest()
         if args.command == "fingerprint":
             print(fingerprint)
         else:
@@ -315,15 +335,22 @@ def editor_archive(args):
     if not isinstance(manifest, dict) or manifest.get("abi") != sys.implementation.cache_tag:
         raise ValueError("editor runtime ABI differs from the build host")
     files = manifest.get("files")
-    if not isinstance(files, dict) or not all(isinstance(value, str) and
-            re.fullmatch(r"[0-9a-f]{64}", value) for value in files.values()):
+    if not isinstance(files, dict) or not all(
+        isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) for value in files.values()
+    ):
         raise ValueError("invalid editor runtime file digests")
     if set(files) | {"manifest.json"} != {str(rel) for rel in payload} or "manifest.json" in files:
         raise ValueError("editor runtime file set does not match manifest")
-    stock = (TOOLS / "brewery-weight-runtime-launch.sh").read_text().replace(
-        "@MANIFEST_SHA256@", pin).replace("@VERIFY_RUNTIME@", VERIFY_RUNTIME).encode()
-    names = sorted([*binary_pins, *STOCK_LAUNCHERS, f"{ASSETS}/manifest.json",
-                    *(f"{ASSETS}/{name}" for name in files)])
+    stock = (
+        (TOOLS / "brewery-weight-runtime-launch.sh")
+        .read_text()
+        .replace("@MANIFEST_SHA256@", pin)
+        .replace("@VERIFY_RUNTIME@", VERIFY_RUNTIME)
+        .encode()
+    )
+    names = sorted(
+        [*binary_pins, *STOCK_LAUNCHERS, f"{ASSETS}/manifest.json", *(f"{ASSETS}/{name}" for name in files)]
+    )
     if len(names) > 8192:
         raise ValueError("too many editor archive members")
     machine = {"x86_64": 62, "aarch64": 183}.get(os.uname().machine)
@@ -341,9 +368,12 @@ def editor_archive(args):
                     raise ValueError("unsupported editor archive member")
                 data = receipt if name == f"{ASSETS}/manifest.json" else read(base / name)
                 if name in binary_pins:
-                    if (len(data) < 20 or data[:6] != b"\x7fELF\x02\x01"
-                            or int.from_bytes(data[18:20], "little") != machine
-                            or hashlib.sha256(data).hexdigest() != binary_pins[name]):
+                    if (
+                        len(data) < 20
+                        or data[:6] != b"\x7fELF\x02\x01"
+                        or int.from_bytes(data[18:20], "little") != machine
+                        or hashlib.sha256(data).hexdigest() != binary_pins[name]
+                    ):
                         raise ValueError("editor binary architecture or digest mismatch: " + name)
                 elif name in STOCK_LAUNCHERS:
                     if data != stock:

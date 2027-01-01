@@ -69,7 +69,16 @@ describe('trace capture size', () => {
   });
 
   it('estimates F32 rows, attention rows and logits per prompt', () => {
-    const e = estimateTraceBytes({ prompts: 2, layers: 2, positions: 4, roles: ['l_out', 'ffn_out'], topK: 0, hidden: 8, heads: null, keys: 4 });
+    const e = estimateTraceBytes({
+      prompts: 2,
+      layers: 2,
+      positions: 4,
+      roles: ['l_out', 'ffn_out'],
+      topK: 0,
+      hidden: 8,
+      heads: null,
+      keys: 4,
+    });
     // 2 prompts * 2 layers * 4 positions * 2 roles * 8 * 4 bytes = 1024 plus manifest overhead.
     expect(e.payload).toBe(1024);
     expect(e.bytes).toBeGreaterThan(1024);
@@ -77,15 +86,55 @@ describe('trace capture size', () => {
   });
 
   it('marks the estimate incomplete when the hidden size or head count is unknown', () => {
-    expect(estimateTraceBytes({ prompts: 1, layers: 1, positions: 1, roles: ['l_out'], topK: 0, hidden: null, heads: null, keys: 1 }).complete).toBe(false);
-    expect(estimateTraceBytes({ prompts: 1, layers: 1, positions: 1, roles: ['kq_soft_max'], topK: 0, hidden: 8, heads: null, keys: 1 }).complete).toBe(false);
-    const attn = estimateTraceBytes({ prompts: 1, layers: 1, positions: 2, roles: ['kq_soft_max'], topK: 0, hidden: null, heads: 2, keys: 3 });
+    expect(
+      estimateTraceBytes({
+        prompts: 1,
+        layers: 1,
+        positions: 1,
+        roles: ['l_out'],
+        topK: 0,
+        hidden: null,
+        heads: null,
+        keys: 1,
+      }).complete,
+    ).toBe(false);
+    expect(
+      estimateTraceBytes({
+        prompts: 1,
+        layers: 1,
+        positions: 1,
+        roles: ['kq_soft_max'],
+        topK: 0,
+        hidden: 8,
+        heads: null,
+        keys: 1,
+      }).complete,
+    ).toBe(false);
+    const attn = estimateTraceBytes({
+      prompts: 1,
+      layers: 1,
+      positions: 2,
+      roles: ['kq_soft_max'],
+      topK: 0,
+      hidden: null,
+      heads: 2,
+      keys: 3,
+    });
     expect(attn.payload).toBe(2 * 2 * 3 * 4);
     expect(attn.complete).toBe(true);
   });
 
   it('counts logit lens rows per layer and model logits per position', () => {
-    const e = estimateTraceBytes({ prompts: 1, layers: 2, positions: 3, roles: [], topK: 4, hidden: null, heads: null, keys: 3 });
+    const e = estimateTraceBytes({
+      prompts: 1,
+      layers: 2,
+      positions: 3,
+      roles: [],
+      topK: 4,
+      hidden: null,
+      heads: null,
+      keys: 3,
+    });
     expect(e.payload).toBe((2 * 3 + 3) * 4 * 16);
     expect(e.complete).toBe(true);
   });
@@ -95,10 +144,16 @@ describe('buildTraceJob', () => {
   it('queues a selected MoE expert ablation only for captured positions', () => {
     const roles = ['l_out', 'ffn_moe_logits', 'ffn_moe_topk', 'ffn_moe_route_weights'] as const;
     const ablation = { layer: 0, expert: 3, positions: '1' };
-    const result = buildTraceJob(form({ roles: [...roles], layers: '0', positions: '0-2', ablation }));
+    const result = buildTraceJob(
+      form({ roles: [...roles], layers: '0', positions: '0-2', ablation }),
+    );
     expect(result.blockers).toEqual([]);
-    expect(result.job?.options?.interventions).toEqual([{ layer: 0, role: 'ffn_out', positions: [1], op: 'zero_expert', expert: 3 }]);
-    expect(buildTraceJob(form({ roles: [...roles], layers: '0', positions: '0', ablation })).job).toBeNull();
+    expect(result.job?.options?.interventions).toEqual([
+      { layer: 0, role: 'ffn_out', positions: [1], op: 'zero_expert', expert: 3 },
+    ]);
+    expect(
+      buildTraceJob(form({ roles: [...roles], layers: '0', positions: '0', ablation })).job,
+    ).toBeNull();
   });
   it('builds a trace job with one prompt as the prompt field', () => {
     const r = buildTraceJob(form({ byteCapMiB: 4 }));
@@ -107,7 +162,13 @@ describe('buildTraceJob', () => {
       kind: 'trace',
       input_ids: ['m1'],
       prompt: 'The capital of France is',
-      options: { layers: [0, 1], roles: ['l_out'], positions: [0, 1, 2, 3], top_k: 5, byte_cap: 4 << 20 },
+      options: {
+        layers: [0, 1],
+        roles: ['l_out'],
+        positions: [0, 1, 2, 3],
+        top_k: 5,
+        byte_cap: 4 << 20,
+      },
     });
   });
 
@@ -128,11 +189,15 @@ describe('buildTraceJob', () => {
     expect(r.blockers).toEqual([]);
     const o = r.job?.options as Record<string, unknown>;
     expect(o.intervention_artifact).toEqual({ id: 'iv1', version: 2 });
-    expect(o.activation_patches).toEqual([{ source_job_id: 'job-1', source_prompt: 0, layer: 3, role: 'l_out', positions: [1, 2] }]);
+    expect(o.activation_patches).toEqual([
+      { source_job_id: 'job-1', source_prompt: 0, layer: 3, role: 'l_out', positions: [1, 2] },
+    ]);
   });
 
   it('lists the reasons that block the request', () => {
-    const r = buildTraceJob(form({ model: '', prompts: [' '], layers: 'x', roles: [], topK: 0, byteCapMiB: 32 }));
+    const r = buildTraceJob(
+      form({ model: '', prompts: [' '], layers: 'x', roles: [], topK: 0, byteCapMiB: 32 }),
+    );
     expect(r.job).toBeNull();
     expect(r.blockers).toContain('Select a GGUF model.');
     expect(r.blockers).toContain('Enter each prompt.');
@@ -141,20 +206,28 @@ describe('buildTraceJob', () => {
   });
 
   it('requires roles or logits, and layers for roles', () => {
-    expect(buildTraceJob(form({ roles: [], topK: 0 })).blockers).toContain('Select at least one role, or set top-k above 0.');
+    expect(buildTraceJob(form({ roles: [], topK: 0 })).blockers).toContain(
+      'Select at least one role, or set top-k above 0.',
+    );
     expect(buildTraceJob(form({ layers: '' })).blockers).toContain('Select layers for the roles.');
     expect(buildTraceJob(form({ layers: '', roles: [], topK: 3 })).blockers).toEqual([]);
   });
 
   it('requires full dump for a large selection', () => {
-    expect(buildTraceJob(form({ layers: '0-64' })).blockers).toContain('This selection is large. Select "Full dump" to send it.');
+    expect(buildTraceJob(form({ layers: '0-64' })).blockers).toContain(
+      'This selection is large. Select "Full dump" to send it.',
+    );
     const ok = buildTraceJob(form({ layers: '0-64', fullDump: true }));
     expect(ok.blockers).toEqual([]);
     expect((ok.job?.options as Record<string, unknown>).full_dump).toBe(true);
   });
 
   it('rejects patches that are not complete or that target attention', () => {
-    const r = buildTraceJob(form({ patches: [{ source: '', prompt: 1, layer: '1', role: 'kq_soft_max', positions: '0' }] }));
+    const r = buildTraceJob(
+      form({
+        patches: [{ source: '', prompt: 1, layer: '1', role: 'kq_soft_max', positions: '0' }],
+      }),
+    );
     expect(r.blockers).toContain('Patch 1: select a source trace.');
     expect(r.blockers).toContain('Patch 1: attention probabilities are read-only.');
   });
@@ -194,7 +267,12 @@ describe('decodeF32 and matrices', () => {
     expect(h1?.rows).toEqual([0, 1]);
     expect(h1?.cols).toEqual([0, 1, 2]);
     expect(h1?.values[1].map((v) => Number(v?.toFixed(2)))).toEqual([0.1, 0.1, 0.8]);
-    expect(attentionMatrix({ rows: [{ position: 0, shape: [6], data_base64: f32([1, 2, 3, 4, 5, 6]) }] }, 0)).toBeNull();
+    expect(
+      attentionMatrix(
+        { rows: [{ position: 0, shape: [6], data_base64: f32([1, 2, 3, 4, 5, 6]) }] },
+        0,
+      ),
+    ).toBeNull();
   });
 
   it('indexes logit lens rows by layer and position', () => {
@@ -235,10 +313,21 @@ const rev = (id: string, parent: string, over: Partial<ScratchRevision> = {}): S
 });
 
 describe('lineageRuns', () => {
-  const rev = (id: string, parent_id: string, created_at_ms: number) => ({ id, provenance: { parent_id, created_at_ms } }) as unknown as ScratchRevision;
-  const shape = (runs: ReturnType<typeof lineageRuns>): unknown => runs.map((r) => [r.nodes.map((n) => n.rev.id).join('>'), ...(r.branches.length ? [shape(r.branches)] : [])]);
+  const rev = (id: string, parent_id: string, created_at_ms: number) =>
+    ({ id, provenance: { parent_id, created_at_ms } }) as unknown as ScratchRevision;
+  const shape = (runs: ReturnType<typeof lineageRuns>): unknown =>
+    runs.map((r) => [
+      r.nodes.map((n) => n.rev.id).join('>'),
+      ...(r.branches.length ? [shape(r.branches)] : []),
+    ]);
   it('keeps a chain on one level and starts a level only at a fork', () => {
-    const list = [rev('a', 'lib', 1), rev('b', 'a', 2), rev('c', 'b', 3), rev('d', 'b', 4), rev('e', 'd', 5)];
+    const list = [
+      rev('a', 'lib', 1),
+      rev('b', 'a', 2),
+      rev('c', 'b', 3),
+      rev('d', 'b', 4),
+      rev('e', 'd', 5),
+    ];
     expect(shape(lineageRuns(lineage(list)[0].nodes))).toEqual([['a>b', [['c'], ['d>e']]]]);
   });
   it('shows a chain of 200 revisions as one run', () => {
@@ -252,7 +341,9 @@ describe('lineageRuns', () => {
 
 describe('lineage', () => {
   it('groups scratch revisions under their Library source, oldest first', () => {
-    const a = rev('a', 'lib', { provenance: { ...rev('a', 'lib').provenance, method: 'copy', created_at_ms: 1 } });
+    const a = rev('a', 'lib', {
+      provenance: { ...rev('a', 'lib').provenance, method: 'copy', created_at_ms: 1 },
+    });
     const c = rev('c', 'a', { provenance: { ...rev('c', 'a').provenance, created_at_ms: 3 } });
     const b = rev('b', 'a', { provenance: { ...rev('b', 'a').provenance, created_at_ms: 2 } });
     const d = rev('d', 'b');
@@ -282,17 +373,34 @@ describe('checks and approval', () => {
   it('lists each check with a tone and reason', () => {
     expect(checkRows(bundle)).toEqual([
       { name: 'Integrity', status: 'passed', label: 'Passed', tone: 'ok', reason: '' },
-      { name: 'Load and generate', status: 'failed', label: 'Failed', tone: 'bad', reason: 'no output' },
+      {
+        name: 'Load and generate',
+        status: 'failed',
+        label: 'Failed',
+        tone: 'bad',
+        reason: 'no output',
+      },
       { name: 'Behavior', status: 'not_run', label: 'Not run', tone: 'muted', reason: 'no report' },
     ]);
     expect(checkRows(undefined)).toEqual([]);
   });
 
   it('allows approval only for a publish request with a bundle for the same hash', () => {
-    expect(approvalState(rev('x', 'p', { state: 'publish_requested', check_bundle: bundle })).can).toBe(true);
-    expect(approvalState(rev('x', 'p', { state: 'scratch', check_bundle: bundle })).can).toBe(false);
-    expect(approvalState(rev('x', 'p', { state: 'publish_requested' })).reason).toBe('The revision has no check bundle.');
-    const other = approvalState(rev('x', 'p', { state: 'publish_requested', check_bundle: { ...bundle, revision_sha256: SHA_B } }));
+    expect(
+      approvalState(rev('x', 'p', { state: 'publish_requested', check_bundle: bundle })).can,
+    ).toBe(true);
+    expect(approvalState(rev('x', 'p', { state: 'scratch', check_bundle: bundle })).can).toBe(
+      false,
+    );
+    expect(approvalState(rev('x', 'p', { state: 'publish_requested' })).reason).toBe(
+      'The revision has no check bundle.',
+    );
+    const other = approvalState(
+      rev('x', 'p', {
+        state: 'publish_requested',
+        check_bundle: { ...bundle, revision_sha256: SHA_B },
+      }),
+    );
     expect(other.can).toBe(false);
     expect(other.reason).toBe('The check bundle is for a different hash.');
   });
@@ -300,7 +408,9 @@ describe('checks and approval', () => {
   it('labels HGN stored-file checks without implying generation', () => {
     const hgn = { ...bundle, hgn_stored: { seed: 26842, tensors: {}, prompts: [] } };
     expect(checkRows(hgn).map(({ name }) => name)).toEqual([
-      'Decoded-store audit', 'CPU forward', 'Behavior',
+      'Decoded-store audit',
+      'CPU forward',
+      'Behavior',
     ]);
   });
 

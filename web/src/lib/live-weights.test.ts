@@ -108,14 +108,18 @@ describe('validateCustomBattery', () => {
     ).toBe(true);
     expect(
       validateCustomBattery(
-        JSON.stringify([{ id: 'e1', prompt: 'hi', matcher: { kind: 'contains_any', values: [''] } }]),
+        JSON.stringify([
+          { id: 'e1', prompt: 'hi', matcher: { kind: 'contains_any', values: [''] } },
+        ]),
         '',
         '',
       ).errors.length,
     ).toBeGreaterThan(0);
     expect(
       validateCustomBattery(
-        JSON.stringify([{ id: 'x1', prompt: 'hi', max_tokens: 0, matcher: { kind: 'exact', value: 'a' } }]),
+        JSON.stringify([
+          { id: 'x1', prompt: 'hi', max_tokens: 0, matcher: { kind: 'exact', value: 'a' } },
+        ]),
         '',
         '',
       ).errors.length,
@@ -211,7 +215,14 @@ describe('formatters', () => {
     expect(
       formatStabilityScale(0.9, {
         scale: 0.9,
-        target: { total: 4, baseline_passed: 1, candidate_passed: 3, improved: 2, regressed: 0, gain: 2 },
+        target: {
+          total: 4,
+          baseline_passed: 1,
+          candidate_passed: 3,
+          improved: 2,
+          regressed: 0,
+          gain: 2,
+        },
         neighbor_regressions: 0,
         min_required_gain: 1,
         passed: true,
@@ -220,7 +231,14 @@ describe('formatters', () => {
     expect(
       formatStabilityScale(1.1, {
         scale: 1.1,
-        target: { total: 4, baseline_passed: 2, candidate_passed: 2, improved: 0, regressed: 0, gain: 0 },
+        target: {
+          total: 4,
+          baseline_passed: 2,
+          candidate_passed: 2,
+          improved: 0,
+          regressed: 0,
+          gain: 0,
+        },
         neighbor_regressions: 1,
         min_required_gain: 1,
         passed: false,
@@ -229,11 +247,15 @@ describe('formatters', () => {
   });
 
   it('formats auto_rollback and undone badges', () => {
-    expect(formatRollbackBadge({ op: 'auto_rollback', undone: true, spill_check_ok: true })).toEqual({
+    expect(
+      formatRollbackBadge({ op: 'auto_rollback', undone: true, spill_check_ok: true }),
+    ).toEqual({
       label: 'auto_rollback (restored)',
       tone: 'warn',
     });
-    expect(formatRollbackBadge({ op: 'auto_rollback', undone: false, spill_check_ok: false })).toEqual({
+    expect(
+      formatRollbackBadge({ op: 'auto_rollback', undone: false, spill_check_ok: false }),
+    ).toEqual({
       label: 'auto_rollback (failed)',
       tone: 'bad',
     });
@@ -241,7 +263,9 @@ describe('formatters', () => {
       label: 'Undone',
       tone: 'muted',
     });
-    expect(formatRollbackBadge({ op: 'add_scaled', undone: false, spill_check_ok: true })).toBeNull();
+    expect(
+      formatRollbackBadge({ op: 'add_scaled', undone: false, spill_check_ok: true }),
+    ).toBeNull();
   });
 
   it('formats lease remaining in human units', () => {
@@ -331,11 +355,58 @@ describe('timeline and scorecard extraction', () => {
           snapshot_id: 'snap-1',
           verdict: 'passed',
           battery_kind: 'custom',
-          target: { total: 4, baseline_passed: 1, candidate_passed: 4, improved: 3, regressed: 0, gain: 3 },
-          neighbor: { total: 2, baseline_passed: 2, candidate_passed: 2, improved: 0, regressed: 0, gain: 0 },
-          held_out: { total: 2, baseline_passed: 0, candidate_passed: 2, improved: 2, regressed: 0, gain: 2 },
-          stability_0_9x: { scale: 0.9, target: { total: 4, baseline_passed: 1, candidate_passed: 4, improved: 3, regressed: 0, gain: 3 }, neighbor_regressions: 0, min_required_gain: 1, passed: true },
-          stability_1_1x: { scale: 1.1, target: { total: 4, baseline_passed: 1, candidate_passed: 3, improved: 2, regressed: 0, gain: 2 }, neighbor_regressions: 0, min_required_gain: 1, passed: true },
+          target: {
+            total: 4,
+            baseline_passed: 1,
+            candidate_passed: 4,
+            improved: 3,
+            regressed: 0,
+            gain: 3,
+          },
+          neighbor: {
+            total: 2,
+            baseline_passed: 2,
+            candidate_passed: 2,
+            improved: 0,
+            regressed: 0,
+            gain: 0,
+          },
+          held_out: {
+            total: 2,
+            baseline_passed: 0,
+            candidate_passed: 2,
+            improved: 2,
+            regressed: 0,
+            gain: 2,
+          },
+          stability_0_9x: {
+            scale: 0.9,
+            target: {
+              total: 4,
+              baseline_passed: 1,
+              candidate_passed: 4,
+              improved: 3,
+              regressed: 0,
+              gain: 3,
+            },
+            neighbor_regressions: 0,
+            min_required_gain: 1,
+            passed: true,
+          },
+          stability_1_1x: {
+            scale: 1.1,
+            target: {
+              total: 4,
+              baseline_passed: 1,
+              candidate_passed: 3,
+              improved: 2,
+              regressed: 0,
+              gain: 2,
+            },
+            neighbor_regressions: 0,
+            min_required_gain: 1,
+            passed: true,
+          },
           reasons: ['all gates passed'],
           negative_rate_delta: -0.02,
           held_out_negative_rate_delta: 0.01,

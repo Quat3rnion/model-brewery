@@ -20,32 +20,49 @@ class Admission(unittest.TestCase):
             policy = {"imports": str(imports), "state": str(state)}
             local, standalone = root / "local-roots.json", root / "standalone.json"
             local.write_text(json.dumps(policy))
-            standalone.write_text(json.dumps(policy | {
-                "runtime": str(root / "removed-runtime"), "llama": str(root / "removed-llama"),
-            }))
+            standalone.write_text(
+                json.dumps(
+                    policy
+                    | {
+                        "runtime": str(root / "removed-runtime"),
+                        "llama": str(root / "removed-llama"),
+                    }
+                )
+            )
             for p in (local, standalone):
                 p.chmod(0o600)
             work = state / "jobs/test/work"
             work.mkdir(parents=True)
-            with patch.multiple(ops, LOCAL_ROOTS=local, STANDALONE=standalone), \
-                    patch.object(ops, "headroom") as gate, \
-                    patch.object(ops, "pinned_native"), \
-                    patch.object(ops.sys, "argv", ["local_gguf.py", "--wait", "--", str(ops.ENGINE)]), \
-                    patch.object(ops.Path, "cwd", return_value=work), \
-                    patch.object(ops.os, "pread") as stdin, patch.object(ops.os, "execve") as launch, \
-                    patch.object(ops, "catalog", return_value={"presets": [{"id": "Q4_0"}], "tensor_types": []}):
-                for kind, options in (("convert", {"output_format": "gguf", "gguf_type": "Q4_0"}),
-                                      ("weight_inspect", {"mode": "inventory", "offset": 0, "limit": 4})):
-                    job = {"kind": kind, "options": options,
-                           "inputs": [{"host": "local-gguf", "kind": "gguf", "path": str(source)}]}
+            with (
+                patch.multiple(ops, LOCAL_ROOTS=local, STANDALONE=standalone),
+                patch.object(ops, "headroom") as gate,
+                patch.object(ops, "pinned_native"),
+                patch.object(ops.sys, "argv", ["local_gguf.py", "--wait", "--", str(ops.ENGINE)]),
+                patch.object(ops.Path, "cwd", return_value=work),
+                patch.object(ops.os, "pread") as stdin,
+                patch.object(ops.os, "execve") as launch,
+                patch.object(ops, "catalog", return_value={"presets": [{"id": "Q4_0"}], "tensor_types": []}),
+            ):
+                for kind, options in (
+                    ("convert", {"output_format": "gguf", "gguf_type": "Q4_0"}),
+                    ("weight_inspect", {"mode": "inventory", "offset": 0, "limit": 4}),
+                ):
+                    job = {
+                        "kind": kind,
+                        "options": options,
+                        "inputs": [{"host": "local-gguf", "kind": "gguf", "path": str(source)}],
+                    }
                     ops.precheck({"op": "prepare", "action": "start", "job": job})
                     self.assertEqual(gate.call_args.args[-1], state)
                     stdin.return_value = json.dumps(job).encode()
                     ops.admit()
                     _, argv, env = launch.call_args.args
                     self.assertFalse(any("removed-runtime" in arg or "removed-llama" in arg for arg in argv))
-                    self.assertTrue({"BREWERY_GGUF_HF_EXPORTER", "BREWERY_GGUF_PYTHON", "BREWERY_LLAMA_CPP"}
-                                    .isdisjoint(env))
+                    self.assertTrue(
+                        {"BREWERY_GGUF_HF_EXPORTER", "BREWERY_GGUF_PYTHON", "BREWERY_LLAMA_CPP"}.isdisjoint(
+                            env
+                        )
+                    )
 
     def test_standalone_execution_refuses_changed_runtime_before_engine(self):
         with tempfile.TemporaryDirectory() as name:
@@ -65,22 +82,37 @@ class Admission(unittest.TestCase):
             python = runtime / "bin/python"
             python.write_text("#!/bin/sh\nexit 1\n")
             python.chmod(0o700)
-            job = {"kind": "convert", "options": {"output_format": "gguf", "gguf_type": "BF16"},
-                   "inputs": [{"host": "local-gguf", "kind": kind, "path": str(path)}
-                              for kind, path in (("safetensors", source), ("assets", assets))]}
+            job = {
+                "kind": "convert",
+                "options": {"output_format": "gguf", "gguf_type": "BF16"},
+                "inputs": [
+                    {"host": "local-gguf", "kind": kind, "path": str(path)}
+                    for kind, path in (("safetensors", source), ("assets", assets))
+                ],
+            }
             standalone = root / "standalone.json"
-            standalone.write_text(json.dumps({
-                        "imports": str(imports), "state": str(state), "runtime": str(runtime), "llama": str(llama),
-            }))
+            standalone.write_text(
+                json.dumps(
+                    {
+                        "imports": str(imports),
+                        "state": str(state),
+                        "runtime": str(runtime),
+                        "llama": str(llama),
+                    }
+                )
+            )
             standalone.chmod(0o600)
-            with patch.multiple(ops, IMPORTS=imports, STATE=state, STANDALONE=standalone), \
-                    patch.object(ops, "headroom"), patch.object(ops, "pinned_native"), \
-                    patch.object(ops, "catalog", return_value={"presets": [{"id": "BF16"}], "tensor_types": []}), \
-                    patch.object(ops.sys, "argv", ["local_gguf.py", "--wait", "--", str(ops.ENGINE)]), \
-                    patch.object(ops.os, "pread", return_value=json.dumps(job).encode()), \
-                    patch.object(ops.Path, "cwd", return_value=work), \
-                    patch.object(ops, "sandbox", side_effect=lambda work, paths, cmd, *a, **k: (cmd, {})), \
-                    patch.object(ops.os, "execve") as launch:
+            with (
+                patch.multiple(ops, IMPORTS=imports, STATE=state, STANDALONE=standalone),
+                patch.object(ops, "headroom"),
+                patch.object(ops, "pinned_native"),
+                patch.object(ops, "catalog", return_value={"presets": [{"id": "BF16"}], "tensor_types": []}),
+                patch.object(ops.sys, "argv", ["local_gguf.py", "--wait", "--", str(ops.ENGINE)]),
+                patch.object(ops.os, "pread", return_value=json.dumps(job).encode()),
+                patch.object(ops.Path, "cwd", return_value=work),
+                patch.object(ops, "sandbox", side_effect=lambda work, paths, cmd, *a, **k: (cmd, {})),
+                patch.object(ops.os, "execve") as launch,
+            ):
                 with self.assertRaisesRegex(ValueError, "runtime"):
                     ops.admit()
                 launch.assert_not_called()
@@ -94,9 +126,14 @@ class Admission(unittest.TestCase):
             assets.mkdir()
             (assets / "config.json").write_text("{}")
             (assets / "tokenizer.json").write_text("{}")
-            job = {"kind": "convert", "options": {"output_format": "gguf", "gguf_type": "Q4_0"},
-                   "inputs": [{"host": "local-gguf", "kind": kind, "path": str(path)}
-                              for kind, path in (("safetensors", source), ("assets", assets))]}
+            job = {
+                "kind": "convert",
+                "options": {"output_format": "gguf", "gguf_type": "Q4_0"},
+                "inputs": [
+                    {"host": "local-gguf", "kind": kind, "path": str(path)}
+                    for kind, path in (("safetensors", source), ("assets", assets))
+                ],
+            }
             catalog = {"presets": [{"id": "Q4_0"}], "tensor_types": []}
             with patch.object(ops, "IMPORTS", root), patch.object(ops, "catalog", return_value=catalog):
                 with self.assertRaisesRegex(ValueError, "not staged"):
@@ -127,12 +164,22 @@ class Admission(unittest.TestCase):
             dispatch = root / "dispatch.json"
             dispatch.write_text('{"hosts":{"other":{"local":true}}}')
             original = dispatch.read_bytes()
-            with patch.object(stages, "QUANT_SHA", stages.file_sha(quantizer)), \
-                    patch.object(stages, "probe_export", side_effect=ValueError("failed probe")):
+            with (
+                patch.object(stages, "QUANT_SHA", stages.file_sha(quantizer)),
+                patch.object(stages, "probe_export", side_effect=ValueError("failed probe")),
+            ):
                 with self.assertRaisesRegex(ValueError, "failed probe"):
-                    stages.stage(root / "staged", release, quantizer, catalog, dispatch,
-                                 runtime=runtime, llama=llama, probe_source=root / "model.safetensors",
-                                 probe_assets=root / "assets")
+                    stages.stage(
+                        root / "staged",
+                        release,
+                        quantizer,
+                        catalog,
+                        dispatch,
+                        runtime=runtime,
+                        llama=llama,
+                        probe_source=root / "model.safetensors",
+                        probe_assets=root / "assets",
+                    )
             self.assertFalse((root / "staged").exists())
             self.assertEqual(dispatch.read_bytes(), original)
 
@@ -143,8 +190,9 @@ class Admission(unittest.TestCase):
             release.mkdir()
             for leaf in ("brewery-worker", "brewery-engine"):
                 (release / leaf).touch()
-            stock, fork, probe, catalog, dispatch = (root / n for n in (
-                "quantizer", "fork", "tiny.gguf", "catalog.json", "dispatch.json"))
+            stock, fork, probe, catalog, dispatch = (
+                root / n for n in ("quantizer", "fork", "tiny.gguf", "catalog.json", "dispatch.json")
+            )
             stock.write_bytes(b"stock")
             fork.write_bytes(b"fork")
             fork.chmod(0o700)
@@ -158,8 +206,10 @@ class Admission(unittest.TestCase):
             pin = stages.file_sha(fork)
             args = (staged, release, stock, catalog, dispatch)
             options = dict(rocmfpx_quantizer=fork, rocmfpx_sha256=pin, rocmfpx_probe_source=probe)
-            with patch.multiple(stages, QUANT_SHA=stages.file_sha(stock), ROCMFPX_QUANT_SHA=pin), \
-                    patch.object(stages, "probe_rocmfpx", side_effect=ValueError("verify failed")) as smoke:
+            with (
+                patch.multiple(stages, QUANT_SHA=stages.file_sha(stock), ROCMFPX_QUANT_SHA=pin),
+                patch.object(stages, "probe_rocmfpx", side_effect=ValueError("verify failed")) as smoke,
+            ):
                 with self.assertRaisesRegex(ValueError, "together"):
                     stages.stage(*args, rocmfpx_quantizer=fork)
                 with self.assertRaisesRegex(ValueError, "approved CPU build"):
@@ -179,13 +229,17 @@ class Admission(unittest.TestCase):
             fork_staged = staged / "bin/llama-quantize-rocmfpx"
             self.assertEqual(fork_staged.read_bytes(), b"fork")
             self.assertEqual((staged / "rocmfpx.sha256").read_text().strip(), pin)
-            caps = json.loads((staged / "dispatch.proposed.json").read_text())["hosts"]["local-gguf"]["capabilities"]
+            caps = json.loads((staged / "dispatch.proposed.json").read_text())["hosts"]["local-gguf"][
+                "capabilities"
+            ]
             self.assertIs(caps["gguf_output"], True)
             self.assertIs(caps["gguf_rocmfpx_output"], True)
             self.assertNotIn("gguf_safetensors_output", caps)
             cfg = json.loads((staged / "worker.json").read_text())
-            self.assertEqual(cfg["engine_env"], {"BREWERY_GGUF_ROCMFPX_QUANTIZER": str(fork_staged),
-                                               "BREWERY_GGUF_ROCMFPX_SHA256": pin})
+            self.assertEqual(
+                cfg["engine_env"],
+                {"BREWERY_GGUF_ROCMFPX_QUANTIZER": str(fork_staged), "BREWERY_GGUF_ROCMFPX_SHA256": pin},
+            )
 
     def test_upgrade_keeps_existing_roots_and_workers_but_drops_stale_fork(self):
         with tempfile.TemporaryDirectory() as name:
@@ -200,44 +254,79 @@ class Admission(unittest.TestCase):
             wrapper = old / "bin/local_gguf.py"
             wrapper.touch()
             worker = old / "worker.json"
-            worker.write_text(json.dumps({
-                "root": str(old / "worker"), "source_roots": [str(old / "imports")],
-                "admission": str(wrapper), "disk_reserve_bytes": 20 << 30,
-                "engine_env": {
-                    "KEEP": "untouched",
-                    "BREWERY_GGUF_ROCMFPX_QUANTIZER": str(old / "bin/llama-quantize-rocmfpx"),
-                    "BREWERY_GGUF_ROCMFPX_SHA256": "f" * 64,
-                },
-            }))
+            worker.write_text(
+                json.dumps(
+                    {
+                        "root": str(old / "worker"),
+                        "source_roots": [str(old / "imports")],
+                        "admission": str(wrapper),
+                        "disk_reserve_bytes": 20 << 30,
+                        "engine_env": {
+                            "KEEP": "untouched",
+                            "BREWERY_GGUF_ROCMFPX_QUANTIZER": str(old / "bin/llama-quantize-rocmfpx"),
+                            "BREWERY_GGUF_ROCMFPX_SHA256": "f" * 64,
+                        },
+                    }
+                )
+            )
             quantizer, catalog, dispatch = (root / n for n in ("quantizer", "catalog.json", "dispatch.json"))
             quantizer.touch()
             catalog.write_text(json.dumps({"encoder_revision": stages.REVISION}))
-            hosts = {"another": {"ssh": "fixture-unchanged"}, "local-gguf": {
-                "name": "Existing", "local": True, "worker": str(wrapper), "config": str(worker),
-                "capabilities": {"gguf_output": True, "gguf_hf_output": False, "gguf_rocmfpx_output": True},
-            }}
+            hosts = {
+                "another": {"ssh": "fixture-unchanged"},
+                "local-gguf": {
+                    "name": "Existing",
+                    "local": True,
+                    "worker": str(wrapper),
+                    "config": str(worker),
+                    "capabilities": {
+                        "gguf_output": True,
+                        "gguf_hf_output": False,
+                        "gguf_rocmfpx_output": True,
+                    },
+                },
+            }
             dispatch.write_text(json.dumps({"hosts": hosts}))
             original = (worker.read_bytes(), dispatch.read_bytes())
-            with patch.object(stages, "QUANT_SHA", stages.file_sha(quantizer)), \
-                    patch.object(stages, "probe_export"):
+            with (
+                patch.object(stages, "QUANT_SHA", stages.file_sha(quantizer)),
+                patch.object(stages, "probe_export"),
+            ):
                 staged = root / "staged"
-                stages.stage(staged, release, quantizer, catalog, dispatch,
-                             runtime=runtime, llama=llama, probe_source=root / "fixture.safetensors",
-                             probe_assets=root / "assets")
+                stages.stage(
+                    staged,
+                    release,
+                    quantizer,
+                    catalog,
+                    dispatch,
+                    runtime=runtime,
+                    llama=llama,
+                    probe_source=root / "fixture.safetensors",
+                    probe_assets=root / "assets",
+                )
             self.assertEqual((worker.read_bytes(), dispatch.read_bytes()), original)
             proposed = json.loads((staged / "dispatch.proposed.json").read_text())["hosts"]
             self.assertEqual(proposed["another"], hosts["another"])
             self.assertEqual(proposed["local-gguf"]["name"], "Existing")
-            self.assertEqual(proposed["local-gguf"]["capabilities"], {
-                "gguf_output": True, "gguf_hf_output": False, "gguf_safetensors_output": True,
-            })
+            self.assertEqual(
+                proposed["local-gguf"]["capabilities"],
+                {
+                    "gguf_output": True,
+                    "gguf_hf_output": False,
+                    "gguf_safetensors_output": True,
+                },
+            )
             cfg = json.loads((staged / "worker.json").read_text())
             self.assertEqual(cfg["source_roots"], [str(old / "imports")])
             self.assertEqual(cfg["root"], str(old / "worker"))
             self.assertEqual(cfg["disk_reserve_bytes"], 20 << 30)
-            self.assertEqual(json.loads((staged / "local-roots.json").read_text()), {
-                "imports": str(old / "imports"), "state": str(old / "worker"),
-            })
+            self.assertEqual(
+                json.loads((staged / "local-roots.json").read_text()),
+                {
+                    "imports": str(old / "imports"),
+                    "state": str(old / "worker"),
+                },
+            )
             self.assertEqual(cfg["engine_env"]["KEEP"], "untouched")
             self.assertNotIn("BREWERY_GGUF_ROCMFPX_QUANTIZER", cfg["engine_env"])
             self.assertNotIn("BREWERY_GGUF_ROCMFPX_SHA256", cfg["engine_env"])
@@ -247,9 +336,11 @@ class Admission(unittest.TestCase):
             imports = Path(name)
             source = imports / "native.hgn"
             source.write_bytes(b"HGN1")
-            job = {"kind": "weight_inspect",
-                   "inputs": [{"path": str(source), "kind": "hgn", "host": "local-gguf"}],
-                   "options": {"mode": "inventory", "offset": 0, "limit": 4, "packed": True}}
+            job = {
+                "kind": "weight_inspect",
+                "inputs": [{"path": str(source), "kind": "hgn", "host": "local-gguf"}],
+                "options": {"mode": "inventory", "offset": 0, "limit": 4, "packed": True},
+            }
             req = {"op": "prepare", "action": "start", "job": job}
             with patch.object(ops, "IMPORTS", imports), patch.object(ops, "ram_available", return_value=1):
                 with self.assertRaisesRegex(ValueError, "16 GiB"):
@@ -270,16 +361,37 @@ class Admission(unittest.TestCase):
             wrapper.touch()
             (old / "bin/weight-runtime-packed/edit").write_text("bound runtime")
             cfg = old / "worker.json"
-            cfg.write_text(json.dumps({"root": str(old / "worker"), "admission": str(wrapper),
-                                       "source_roots": [str(old / "imports")]}))
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "root": str(old / "worker"),
+                        "admission": str(wrapper),
+                        "source_roots": [str(old / "imports")],
+                    }
+                )
+            )
             stock, catalog, dispatch = (root / n for n in ("quantizer", "catalog.json", "dispatch.json"))
             stock.touch()
-            catalog.write_text(json.dumps({"encoder_revision": stages.REVISION, "presets": [{"id": "Q4_0"}],
-                                           "tensor_types": []}))
+            catalog.write_text(
+                json.dumps(
+                    {"encoder_revision": stages.REVISION, "presets": [{"id": "Q4_0"}], "tensor_types": []}
+                )
+            )
             caps = {"gguf_output": True, "gguf_safetensors_output": False, "weight_inspect": True}
-            dispatch.write_text(json.dumps({"hosts": {"local-gguf": {
-                "local": True, "worker": str(wrapper), "config": str(cfg), "capabilities": caps,
-            }}}))
+            dispatch.write_text(
+                json.dumps(
+                    {
+                        "hosts": {
+                            "local-gguf": {
+                                "local": True,
+                                "worker": str(wrapper),
+                                "config": str(cfg),
+                                "capabilities": caps,
+                            }
+                        }
+                    }
+                )
+            )
             staged = root / "staged"
             with patch.object(stages, "QUANT_SHA", stages.file_sha(stock)):
                 stages.stage(staged, release, stock, catalog, dispatch)
@@ -289,10 +401,15 @@ class Admission(unittest.TestCase):
             self.assertEqual(proposed["capabilities"], caps)
             source = old / "imports/fixture.gguf"
             source.write_bytes(b"GGUF")
-            job = {"kind": "convert", "options": {"output_format": "gguf", "gguf_type": "Q4_0"},
-                   "inputs": [{"host": "local-gguf", "kind": "gguf", "path": str(source)}]}
-            with patch.multiple(ops, ROOT=staged, LOCAL_ROOTS=staged / "local-roots.json"), \
-                    patch.object(ops, "headroom", side_effect=ValueError("RAM gate reached")):
+            job = {
+                "kind": "convert",
+                "options": {"output_format": "gguf", "gguf_type": "Q4_0"},
+                "inputs": [{"host": "local-gguf", "kind": "gguf", "path": str(source)}],
+            }
+            with (
+                patch.multiple(ops, ROOT=staged, LOCAL_ROOTS=staged / "local-roots.json"),
+                patch.object(ops, "headroom", side_effect=ValueError("RAM gate reached")),
+            ):
                 with self.assertRaisesRegex(ValueError, "RAM gate reached"):
                     ops.precheck({"op": "prepare", "action": "start", "job": job})
 
@@ -308,15 +425,23 @@ class Admission(unittest.TestCase):
             proposal.write_bytes(b"{}")
             external = root / "foreign.gguf"
             external.write_bytes(b"GGUF")
+
             def inp(path, kind):
                 return {"path": str(path), "kind": kind, "host": "local-gguf"}
+
             with patch.multiple(ops, IMPORTS=imports, STATE=root / "state"), patch.object(ops, "headroom"):
-                job = {"kind": "weight_inspect", "inputs": [inp(source, "gguf")],
-                       "options": {"mode": "inventory", "offset": 0, "limit": 4}}
+                job = {
+                    "kind": "weight_inspect",
+                    "inputs": [inp(source, "gguf")],
+                    "options": {"mode": "inventory", "offset": 0, "limit": 4},
+                }
                 req = {"op": "prepare", "action": "start", "job": job}
                 ops.precheck(req)
-                job.update(kind="weight_apply", options={"source_sha256": "1" * 64, "proposal_sha256": "2" * 64},
-                           inputs=[inp(source, "gguf"), inp(proposal, "weight-edit-proposal")])
+                job.update(
+                    kind="weight_apply",
+                    options={"source_sha256": "1" * 64, "proposal_sha256": "2" * 64},
+                    inputs=[inp(source, "gguf"), inp(proposal, "weight-edit-proposal")],
+                )
                 ops.precheck(req)
                 job["inputs"][0] = inp(external, "gguf")
                 with self.assertRaisesRegex(ValueError, "source"):
@@ -337,17 +462,29 @@ class Admission(unittest.TestCase):
             published = state / "jobs/fake-producer/work/converted.gguf"
             published.parent.mkdir(parents=True)
             published.write_bytes(b"GGUF")
-            catalog = {"presets": [{"id": "Q4_K_M"}, {"id": "IQ1_S", "requires_imatrix": True}],
-                       "tensor_types": [{"id": "Q8_0"}]}
+            catalog = {
+                "presets": [{"id": "Q4_K_M"}, {"id": "IQ1_S", "requires_imatrix": True}],
+                "tensor_types": [{"id": "Q8_0"}],
+            }
+
             def inp(path, kind, host="local-gguf"):
                 return {"path": str(path), "kind": kind, "host": host}
 
-            job = {"kind": "convert", "inputs": [inp(source, "gguf")],
-                   "options": {"output_format": "gguf", "gguf_type": "IQ1_S",
-                               "tensor_types": {"blk.0.attn_q.weight": "Q8_0"}}}
+            job = {
+                "kind": "convert",
+                "inputs": [inp(source, "gguf")],
+                "options": {
+                    "output_format": "gguf",
+                    "gguf_type": "IQ1_S",
+                    "tensor_types": {"blk.0.attn_q.weight": "Q8_0"},
+                },
+            }
             req = {"op": "prepare", "action": "start", "job": job}
-            with patch.multiple(ops, IMPORTS=root, STATE=state), patch.object(ops, "catalog", return_value=catalog), \
-                    patch.object(ops, "headroom"):
+            with (
+                patch.multiple(ops, IMPORTS=root, STATE=state),
+                patch.object(ops, "catalog", return_value=catalog),
+                patch.object(ops, "headroom"),
+            ):
                 with self.assertRaisesRegex(ValueError, "imatrix required"):
                     ops.precheck(req)
                 job["options"]["imatrix"] = 1
@@ -383,8 +520,10 @@ class Admission(unittest.TestCase):
         with patch.object(ops, "ram_available", return_value=10 << 30):
             with self.assertRaisesRegex(ValueError, "16 GiB"):
                 ops.headroom("convert", 1024)
-        with patch.object(ops, "ram_available", return_value=22 << 30), \
-                patch.object(ops.shutil, "disk_usage") as disk:
+        with (
+            patch.object(ops, "ram_available", return_value=22 << 30),
+            patch.object(ops.shutil, "disk_usage") as disk,
+        ):
             disk.return_value.free = (16 << 30) + 1
             with self.assertRaisesRegex(ValueError, "free disk"):
                 ops.headroom("convert", 1024)
@@ -399,13 +538,22 @@ class Admission(unittest.TestCase):
                 "presets": [{"id": "Q8_0"}, {"id": "Q2_0", "rocmfpx_supported": False}],
                 "tensor_types": [{"id": "Q3_0_ROCMFPX", "encoder_family": "rocmfpx"}],
             }
-            options = {"output_format": "gguf", "gguf_type": "Q8_0",
-                       "tensor_types": {"blk.0.attn_q.weight": "Q3_0_ROCMFPX"}}
-            job = {"kind": "convert", "inputs": [{"host": "local-gguf", "kind": "gguf", "path": str(inp)}],
-                   "options": options}
+            options = {
+                "output_format": "gguf",
+                "gguf_type": "Q8_0",
+                "tensor_types": {"blk.0.attn_q.weight": "Q3_0_ROCMFPX"},
+            }
+            job = {
+                "kind": "convert",
+                "inputs": [{"host": "local-gguf", "kind": "gguf", "path": str(inp)}],
+                "options": options,
+            }
             req = {"op": "prepare", "action": "start", "job": job}
-            with patch.multiple(ops, IMPORTS=root, ROCMFPX_PIN=pin, ROCMFPX_QUANTIZER=fork), \
-                    patch.object(ops, "catalog", return_value=catalog), patch.object(ops, "headroom"):
+            with (
+                patch.multiple(ops, IMPORTS=root, ROCMFPX_PIN=pin, ROCMFPX_QUANTIZER=fork),
+                patch.object(ops, "catalog", return_value=catalog),
+                patch.object(ops, "headroom"),
+            ):
                 with self.assertRaisesRegex(ValueError, "encoder family"):
                     ops.precheck(req)
                 options.update(encoder_family="rocmfpx", encoder_revision="0" * 40)

@@ -21,18 +21,31 @@ export class Feed {
   constructor() {
     if (typeof document === 'undefined') return;
     // A browser allows six connections to one HTTP/1.1 server for all tabs. A hidden tab must not hold one.
-    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') this.close(); });
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') this.close();
+    });
   }
 
   /** Follow the changes after the cursor of a snapshot. Does nothing while a connection is open. */
   open(after: unknown) {
-    if (typeof after !== 'number' || this.#request || Date.now() < this.#retryAt || document.visibilityState === 'hidden') return;
-    const request = this.#request = new AbortController();
-    void this.#read(after, request).then(() => 0, () => RETRY_MS).then((wait) => {
-      if (this.#request !== request) return;
-      this.#retryAt = Date.now() + wait;
-      this.close();
-    });
+    if (
+      typeof after !== 'number' ||
+      this.#request ||
+      Date.now() < this.#retryAt ||
+      document.visibilityState === 'hidden'
+    )
+      return;
+    const request = (this.#request = new AbortController());
+    void this.#read(after, request)
+      .then(
+        () => 0,
+        () => RETRY_MS,
+      )
+      .then((wait) => {
+        if (this.#request !== request) return;
+        this.#retryAt = Date.now() + wait;
+        this.close();
+      });
   }
 
   close() {
@@ -45,7 +58,7 @@ export class Feed {
   mark(subject?: string): string | null {
     if (this.#live && Date.now() - this.#heardAt > SILENT_MS) this.close();
     if (!this.#live) return null;
-    return `${this.#connection}:${subject ? this.#last.get(subject) ?? '' : this.#any}`;
+    return `${this.#connection}:${subject ? (this.#last.get(subject) ?? '') : this.#any}`;
   }
 
   /**
@@ -59,7 +72,14 @@ export class Feed {
     let read: { mark: string | null; at: number; settled: boolean } | null = null;
     return async (signal: AbortSignal, asked: boolean): Promise<T | null> => {
       const mark = this.mark(subject);
-      if (!asked && mark !== null && read?.mark === mark && read.settled && Date.now() - read.at < UNCOVERED_MS) return null;
+      if (
+        !asked &&
+        mark !== null &&
+        read?.mark === mark &&
+        read.settled &&
+        Date.now() - read.at < UNCOVERED_MS
+      )
+        return null;
       const value = await load(signal);
       if (!signal.aborted) read = { mark, at: Date.now(), settled: !asked };
       return value;
@@ -69,9 +89,16 @@ export class Feed {
   /** Resolves when the controller ends the stream or asks for a new snapshot. */
   async #read(after: number, request: AbortController) {
     const response = await fetch(`/api/events?after=${after}`, {
-      signal: request.signal, cache: 'no-store', credentials: 'same-origin', headers: { Accept: 'text/event-stream' },
+      signal: request.signal,
+      cache: 'no-store',
+      credentials: 'same-origin',
+      headers: { Accept: 'text/event-stream' },
     });
-    if (!response.ok || !response.body || !response.headers.get('content-type')?.startsWith('text/event-stream')) {
+    if (
+      !response.ok ||
+      !response.body ||
+      !response.headers.get('content-type')?.startsWith('text/event-stream')
+    ) {
       request.abort();
       throw new Error('The change feed is not available.');
     }

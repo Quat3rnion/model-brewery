@@ -1,4 +1,5 @@
 """Run inside the one qualification container, never against a supplied URL."""
+
 import json
 import os
 import socket
@@ -121,8 +122,16 @@ def main(executable, ancestor, port, seconds, expected_json):
             if listener(pid, port) != inode:
                 raise ValueError("listener changed during PING")
             mapped_files(pid, expected)
-            print(json.dumps({"engine_pid": pid, "start_ticks": int(engine[1]),
-                              "listener_inode": int(inode), "mapped": expected}))
+            print(
+                json.dumps(
+                    {
+                        "engine_pid": pid,
+                        "start_ticks": int(engine[1]),
+                        "listener_inode": int(inode),
+                        "mapped": expected,
+                    }
+                )
+            )
             return
         except (OSError, ValueError) as e:
             last = str(e)

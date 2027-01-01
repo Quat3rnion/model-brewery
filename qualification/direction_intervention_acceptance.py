@@ -1,4 +1,5 @@
 """Verify a Qwen2.5-0.5B CPU projection, trace diff, and subtraction export."""
+
 import argparse
 import base64
 import hashlib
@@ -23,8 +24,10 @@ def exercise(evidence, base, build, pin):
             return response.read() if binary else json.load(response)
 
     def mcp(tool, **args):
-        reply = request("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                                "params": {"name": tool, "arguments": args}})
+        reply = request(
+            "/mcp",
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}},
+        )
         require(not reply.get("error") and reply["result"]["isError"] is False, reply)
         return reply["result"]["structuredContent"]
 
@@ -42,9 +45,14 @@ def exercise(evidence, base, build, pin):
 
     require(sha(MODEL) == MODEL_SHA)
     model = request("/api/models", {"host": "local", "kind": "gguf", "path": str(MODEL)})["id"]
-    job = await_job(submit("compute_direction", "fit-slop", input_ids=[model],
-                           options={"behavior": "slop", "model_sha256": MODEL_SHA,
-                                    "layers": list(range(24))}))
+    job = await_job(
+        submit(
+            "compute_direction",
+            "fit-slop",
+            input_ids=[model],
+            options={"behavior": "slop", "model_sha256": MODEL_SHA, "layers": list(range(24))},
+        )
+    )
     fit = job["result"]["fit"]
     layer = fit["selected_layer"]
     require(layer is not None and layer > 0, fit)
@@ -54,19 +62,35 @@ def exercise(evidence, base, build, pin):
     save(evidence / "selected-direction.json", source)
     prompt = "The capital of France is"
     capture = {"layers": [layer], "roles": ["l_out"], "positions": [4], "top_k": 20}
-    target = {"layer": layer, "role": "l_out", "positions": [4], "source_layer": layer,
-              "direction_id": job["id"], "direction_version": 2}
+    target = {
+        "layer": layer,
+        "role": "l_out",
+        "positions": [4],
+        "source_layer": layer,
+        "direction_id": job["id"],
+        "direction_version": 2,
+    }
     binding = {"model_id": model, "model_sha256": MODEL_SHA}
-    projected = submit("create_direction_intervention", "project", name="Project out slop",
-                       direction_rules=[dict(target, op="project_out")], **binding)
-    subtracted = submit("create_direction_intervention", "subtract", name="Subtract slop",
-                        direction_rules=[dict(target, op="subtract", scale=0.5)], **binding)
+    projected = submit(
+        "create_direction_intervention",
+        "project",
+        name="Project out slop",
+        direction_rules=[dict(target, op="project_out")],
+        **binding,
+    )
+    subtracted = submit(
+        "create_direction_intervention",
+        "subtract",
+        name="Subtract slop",
+        direction_rules=[dict(target, op="subtract", scale=0.5)],
+        **binding,
+    )
 
     url = mcp("export_control_vector", id=subtracted["id"], version=1)["url"]
     gguf = request(url, binary=True)
     require(gguf.startswith(b"GGUF\x03\x00\x00\x00"))
     require(f"direction.{layer}".encode() in gguf)
-    require(gguf[-4 * len(vector):] == struct.pack("<896f", *(-0.5 * x for x in vector)))
+    require(gguf[-4 * len(vector) :] == struct.pack("<896f", *(-0.5 * x for x in vector)))
     try:
         request(f"/api/interventions/{projected['id']}/versions/1/gguf", binary=True)
         raise AssertionError("projection exported as a control vector")
@@ -74,9 +98,14 @@ def exercise(evidence, base, build, pin):
         require(error.code == 400 and "cannot express a projection" in json.load(error)["error"])
 
     def trace(key, saved=None):
-        options = capture if saved is None else {
-            **capture, "intervention_artifact": {"id": saved["id"], "version": 1},
-        }
+        options = (
+            capture
+            if saved is None
+            else {
+                **capture,
+                "intervention_artifact": {"id": saved["id"], "version": 1},
+            }
+        )
         trace_job = await_job(submit("start_trace", key, input_ids=[model], prompt=prompt, options=options))
         require(trace_job["result"]["model_sha256"] == MODEL_SHA)
         require(trace_job["result"]["executable_sha256"] == sha(pin if saved else W0_PIN))
@@ -88,7 +117,7 @@ def exercise(evidence, base, build, pin):
         manifest = mcp("read_trace", id=trace_id, view="manifest")
         require(manifest["intervention_count"] == edits)
         view = mcp("read_trace", id=trace_id, view="tensor", layer=layer, role="l_out", start=4, end=5)
-        row, = view["rows"]
+        (row,) = view["rows"]
         data = base64.b64decode(row["data_base64"], validate=True)
         require(row["position"] == 4 and hashlib.sha256(data).hexdigest() == row["sha256"])
         activation = struct.unpack("<896f", data)
@@ -101,13 +130,24 @@ def exercise(evidence, base, build, pin):
     require(logit_shift > 1e-3, diff["model_logits"])
     save(evidence / "trace-diff.json", diff)
     report = {
-        "release_qualified": False, "binary_sha256": build,
-        "model": MODEL.name, "model_sha256": MODEL_SHA, "lanternfish_sha256": sha(pin),
+        "release_qualified": False,
+        "binary_sha256": build,
+        "model": MODEL.name,
+        "model_sha256": MODEL_SHA,
+        "lanternfish_sha256": sha(pin),
         "baseline_lanternfish_sha256": sha(W0_PIN),
-        "behavior": "slop", "direction_id": job["id"], "direction_version": 2,
-        "layer": layer, "role": "l_out", "position": 4, "prompt": prompt,
-        "baseline_trace": a, "projected_trace": b, "component_before": before,
-        "component_after": after, "max_abs_shared_top20_logit_shift": logit_shift,
+        "behavior": "slop",
+        "direction_id": job["id"],
+        "direction_version": 2,
+        "layer": layer,
+        "role": "l_out",
+        "position": 4,
+        "prompt": prompt,
+        "baseline_trace": a,
+        "projected_trace": b,
+        "component_before": before,
+        "component_after": after,
+        "max_abs_shared_top20_logit_shift": logit_shift,
         "subtraction_gguf_sha256": hashlib.sha256(gguf).hexdigest(),
     }
     save(evidence / "report.json", report)

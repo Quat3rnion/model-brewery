@@ -2,7 +2,6 @@
   // One campaign of score, rotate, convert and judge rounds from a revision:
   // start it, follow it, review round 1, and read the result. Counts only.
   import { api } from '../../lib/api';
-  import type { EvaluationSetSummary, RotationSearch } from '../../lib/contract.gen';
   import { formatTime } from '../../lib/format';
   import { RotationPanel } from '../../lib/rotation-panel.svelte';
   import {

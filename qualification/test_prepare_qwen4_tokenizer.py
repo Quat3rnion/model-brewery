@@ -4,6 +4,7 @@ Structural tests use a synthetic mini vocabulary and run on a plain interpreter.
 The real-fixture parity tests need tiktoken + tokenizers (the pinned runtime
 libraries) and the reviewed Qwen4 tokenizer fixture; they skip otherwise.
 """
+
 import base64
 import hashlib
 import importlib.util
@@ -17,8 +18,9 @@ import unittest
 from pathlib import Path
 
 TOOL = Path(__file__).resolve().parents[1] / "tools/prepare_qwen4_tokenizer.py"
-FIXTURE = Path(os.environ.get("BREWERY_QWEN4_REVIEWED_TOKENIZER",
-                                "/arboretum/qwen4-35b-a3b/runtime/reviewed-tokenizer"))
+FIXTURE = Path(
+    os.environ.get("BREWERY_QWEN4_REVIEWED_TOKENIZER", "/arboretum/qwen4-35b-a3b/runtime/reviewed-tokenizer")
+)
 ALLOWED_CLASSES = ("Qwen2Tokenizer", "Qwen2TokenizerFast", "PreTrainedTokenizerFast", "TokenizersBackend")
 MAX_HEADER = 16 * (1 << 20)
 HAS_PARITY_DEPS = all(importlib.util.find_spec(m) for m in ("tiktoken", "tokenizers"))
@@ -52,8 +54,12 @@ def sha256(path):
 
 
 def run_tool(source, output, *extra):
-    return subprocess.run([sys.executable, str(TOOL), str(source), str(output), *extra],
-                          capture_output=True, text=True, timeout=600)
+    return subprocess.run(
+        [sys.executable, str(TOOL), str(source), str(output), *extra],
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
 
 
 def mini_fixture(root):
@@ -70,10 +76,22 @@ def mini_fixture(root):
     config = {
         "add_prefix_space": False,
         "added_tokens_decoder": {
-            "258": {"content": "<|endoftext|>", "lstrip": False, "normalized": False,
-                    "rstrip": False, "single_word": False, "special": True},
-            "259": {"content": "<|im_end|>", "lstrip": False, "normalized": False,
-                    "rstrip": False, "single_word": False, "special": True},
+            "258": {
+                "content": "<|endoftext|>",
+                "lstrip": False,
+                "normalized": False,
+                "rstrip": False,
+                "single_word": False,
+                "special": True,
+            },
+            "259": {
+                "content": "<|im_end|>",
+                "lstrip": False,
+                "normalized": False,
+                "rstrip": False,
+                "single_word": False,
+                "special": True,
+            },
         },
         "additional_special_tokens": ["<|endoftext|>", "<|im_end|>"],
         "bos_token": None,
@@ -85,8 +103,10 @@ def mini_fixture(root):
         "split_special_tokens": False,
         "tokenizer_class": "Qwen4Tokenizer",
         "unk_token": None,
-        "pretokenize_regex": ("(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|"
-                              r"\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"),
+        "pretokenize_regex": (
+            "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|"
+            r"\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+        ),
         "auto_map": {"AutoTokenizer": ["tokenization_qwen4.Qwen4Tokenizer", None]},
     }
     (root / "tokenizer_config.json").write_text(json.dumps(config, indent=2))
@@ -111,15 +131,17 @@ class PrepareStructural(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         receipt = json.loads(run.stdout)
         out = self.tmp / "out"
-        self.assertEqual(sorted(p.name for p in out.iterdir()),
-                         ["tokenizer.json", "tokenizer_config.json"])
+        self.assertEqual(sorted(p.name for p in out.iterdir()), ["tokenizer.json", "tokenizer_config.json"])
         doc = json.loads((out / "tokenizer.json").read_text())
         self.assertEqual(doc["model"]["type"], "BPE")
-        self.assertEqual(doc["model"]["vocab"], {esc(bytes([BS_ORDER[r]])): r for r in range(256)}
-                         | {esc(b"  "): 256, esc(b"   "): 257})
-        self.assertEqual(doc["model"]["merges"], [f"{esc(b' ')} {esc(b' ')}",
-                                                  f"{esc(b' ')} {esc(b'  ')}",
-                                                  f"{esc(b'  ')} {esc(b' ')}"])
+        self.assertEqual(
+            doc["model"]["vocab"],
+            {esc(bytes([BS_ORDER[r]])): r for r in range(256)} | {esc(b"  "): 256, esc(b"   "): 257},
+        )
+        self.assertEqual(
+            doc["model"]["merges"],
+            [f"{esc(b' ')} {esc(b' ')}", f"{esc(b' ')} {esc(b'  ')}", f"{esc(b'  ')} {esc(b' ')}"],
+        )
         self.assertEqual([t["id"] for t in doc["added_tokens"]], [258, 259])
         self.assertEqual([t["content"] for t in doc["added_tokens"]], ["<|endoftext|>", "<|im_end|>"])
         cfg = json.loads((out / "tokenizer_config.json").read_text())
@@ -129,8 +151,9 @@ class PrepareStructural(unittest.TestCase):
         self.assertEqual(cfg["pad_token"], "<|endoftext|>")
         # receipt digests match the published bytes
         self.assertEqual(receipt["output"]["tokenizer.json"]["sha256"], sha256(out / "tokenizer.json"))
-        self.assertEqual(receipt["output"]["tokenizer_config.json"]["sha256"],
-                         sha256(out / "tokenizer_config.json"))
+        self.assertEqual(
+            receipt["output"]["tokenizer_config.json"]["sha256"], sha256(out / "tokenizer_config.json")
+        )
         self.assertEqual(receipt["counts"]["vocab"], 258)
         self.assertEqual(receipt["counts"]["merges"], 3)
         self.assertIn(receipt["parity"]["status"], ("passed", "skipped"))
@@ -143,10 +166,12 @@ class PrepareStructural(unittest.TestCase):
         self.assertEqual(run_tool(source, self.tmp / "a").returncode, 0)
         self.assertEqual(run_tool(source, self.tmp / "b").returncode, 0)
         for name in ("tokenizer.json", "tokenizer_config.json"):
-            self.assertEqual(sha256(self.tmp / "a" / name), sha256(self.tmp / "b" / name),
-                             f"{name} is not deterministic")
-        self.assertEqual({p.name: sha256(p) for p in source.iterdir()}, before,
-                         "the source directory was modified")
+            self.assertEqual(
+                sha256(self.tmp / "a" / name), sha256(self.tmp / "b" / name), f"{name} is not deterministic"
+            )
+        self.assertEqual(
+            {p.name: sha256(p) for p in source.iterdir()}, before, "the source directory was modified"
+        )
 
     def test_refuses_to_clobber_existing_output(self):
         self.assertEqual(self.build("dup").returncode, 0)
@@ -158,44 +183,69 @@ class PrepareStructural(unittest.TestCase):
 
     def test_fail_closed_unsupported_variants(self):
         cases = {}
-        src = mini_fixture(self.tmp / "base")
+        mini_fixture(self.tmp / "base")
         cases["missing model"] = lambda r: (r / "tiktoken.model").unlink()
         cases["missing config"] = lambda r: (r / "tokenizer_config.json").unlink()
         cases["non-contiguous ranks"] = lambda r: (r / "tiktoken.model").write_bytes(
-            (r / "tiktoken.model").read_bytes().replace(b" 256\r\n", b" 999\r\n"))
+            (r / "tiktoken.model").read_bytes().replace(b" 256\r\n", b" 999\r\n")
+        )
         cases["duplicate rank"] = lambda r: (r / "tiktoken.model").write_bytes(
-            (r / "tiktoken.model").read_bytes() + b"IQ== 300\r\n")
+            (r / "tiktoken.model").read_bytes() + b"IQ== 300\r\n"
+        )
         cases["bad base64"] = lambda r: (r / "tiktoken.model").write_bytes(
-            (r / "tiktoken.model").read_bytes().replace(b"IQ== 0", b"!!! 0", 1))
+            (r / "tiktoken.model").read_bytes().replace(b"IQ== 0", b"!!! 0", 1)
+        )
         cases["byte prefix out of order"] = lambda r: (r / "tiktoken.model").write_bytes(
-            (r / "tiktoken.model").read_bytes().replace(b"IQ== 0\r\nIg== 1", b"Ig== 0\r\nIQ== 1", 1))
+            (r / "tiktoken.model").read_bytes().replace(b"IQ== 0\r\nIg== 1", b"Ig== 0\r\nIQ== 1", 1)
+        )
         cases["foreign tokenizer class"] = lambda r: (r / "tokenizer_config.json").write_text(
-            json.dumps(json.loads((r / "tokenizer_config.json").read_text())
-                       | {"tokenizer_class": "LlamaTokenizer"}))
+            json.dumps(
+                json.loads((r / "tokenizer_config.json").read_text()) | {"tokenizer_class": "LlamaTokenizer"}
+            )
+        )
         cases["special ids not contiguous"] = lambda r: (r / "tokenizer_config.json").write_text(
-            json.dumps(json.loads((r / "tokenizer_config.json").read_text())
-                       | {"added_tokens_decoder": {
-                           "258": {"content": "<|a|>", "lstrip": False, "normalized": False,
-                                   "rstrip": False, "single_word": False, "special": True},
-                           "260": {"content": "<|b|>", "lstrip": False, "normalized": False,
-                                   "rstrip": False, "single_word": False, "special": True}}}))
+            json.dumps(
+                json.loads((r / "tokenizer_config.json").read_text())
+                | {
+                    "added_tokens_decoder": {
+                        "258": {
+                            "content": "<|a|>",
+                            "lstrip": False,
+                            "normalized": False,
+                            "rstrip": False,
+                            "single_word": False,
+                            "special": True,
+                        },
+                        "260": {
+                            "content": "<|b|>",
+                            "lstrip": False,
+                            "normalized": False,
+                            "rstrip": False,
+                            "single_word": False,
+                            "special": True,
+                        },
+                    }
+                }
+            )
+        )
         cases["empty added tokens"] = lambda r: (r / "tokenizer_config.json").write_text(
-            json.dumps(json.loads((r / "tokenizer_config.json").read_text())
-                       | {"added_tokens_decoder": {}}))
+            json.dumps(json.loads((r / "tokenizer_config.json").read_text()) | {"added_tokens_decoder": {}})
+        )
         cases["missing pretokenize regex"] = lambda r: (r / "tokenizer_config.json").write_text(
-            json.dumps(json.loads((r / "tokenizer_config.json").read_text())
-                       | {"pretokenize_regex": ""}))
+            json.dumps(json.loads((r / "tokenizer_config.json").read_text()) | {"pretokenize_regex": ""})
+        )
         cases["unknown eos reference"] = lambda r: (r / "tokenizer_config.json").write_text(
-            json.dumps(json.loads((r / "tokenizer_config.json").read_text())
-                       | {"eos_token": "<|nope|>"}))
+            json.dumps(json.loads((r / "tokenizer_config.json").read_text()) | {"eos_token": "<|nope|>"})
+        )
         for i, (name, mutate) in enumerate(cases.items()):
             with self.subTest(name):
                 root = mini_fixture(self.tmp / f"bad{i}")
                 mutate(root)
                 run = run_tool(root, self.tmp / f"badout{i}")
                 self.assert_tool_fails(run)
-                self.assertFalse((self.tmp / f"badout{i}").exists(),
-                                 "a failed run must not publish an output directory")
+                self.assertFalse(
+                    (self.tmp / f"badout{i}").exists(), "a failed run must not publish an output directory"
+                )
 
     def test_parity_passed_when_dependencies_available(self):
         if not HAS_PARITY_DEPS:
@@ -212,8 +262,10 @@ class PrepareStructural(unittest.TestCase):
         self.assertEqual(json.loads(run.stdout)["parity"]["status"], "skipped")
 
 
-@unittest.skipUnless(HAS_PARITY_DEPS and FIXTURE.is_dir(),
-                     "requires tiktoken/tokenizers and the reviewed Qwen4 tokenizer fixture")
+@unittest.skipUnless(
+    HAS_PARITY_DEPS and FIXTURE.is_dir(),
+    "requires tiktoken/tokenizers and the reviewed Qwen4 tokenizer fixture",
+)
 class PrepareReviewedFixture(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -235,11 +287,15 @@ class PrepareReviewedFixture(unittest.TestCase):
         self.assertEqual(self.receipt["counts"]["vocab"], 248044)
         self.assertEqual(self.receipt["counts"]["merges"], 421346)
         self.assertEqual(self.receipt["counts"]["added_tokens"], 33)
-        self.assertEqual(self.receipt["output"]["tokenizer.json"]["sha256"],
-                         sha256(self.out / "tokenizer.json"))
+        self.assertEqual(
+            self.receipt["output"]["tokenizer.json"]["sha256"], sha256(self.out / "tokenizer.json")
+        )
         self.assertLessEqual((self.out / "tokenizer.json").stat().st_size, MAX_HEADER)
-        self.assertEqual({p.name: sha256(p) for p in FIXTURE.iterdir() if p.is_file()}, self.before,
-                         "the fixture was modified")
+        self.assertEqual(
+            {p.name: sha256(p) for p in FIXTURE.iterdir() if p.is_file()},
+            self.before,
+            "the fixture was modified",
+        )
 
     def test_consumer_contract(self):
         # mirrors tools/gguf-export-hf inventory checks for tokenizer-compat
@@ -275,21 +331,43 @@ class PrepareReviewedFixture(unittest.TestCase):
                 tok, rank = line.split()
                 ranks[base64.b64decode(tok)] = int(rank)
         special = {int(k): v["content"] for k, v in native_cfg["added_tokens_decoder"].items()}
-        ref = tiktoken.Encoding(name="independent-reference", pat_str=native_cfg["pretokenize_regex"],
-                                mergeable_ranks=ranks,
-                                special_tokens={c: i for i, c in special.items()})
+        ref = tiktoken.Encoding(
+            name="independent-reference",
+            pat_str=native_cfg["pretokenize_regex"],
+            mergeable_ranks=ranks,
+            special_tokens={c: i for i, c in special.items()},
+        )
         tok = Tokenizer.from_file(str(self.out / "tokenizer.json"))
-        cases = ["", " ", "the", "Hello, world!", "def f(x):\n    return x + 1\n",
-                 "中文测试。", "emoji 🎉🚀", "tab\there", "<|im_start|>user\nhi<|im_end|>",
-                 "<think>x</think>", "<|fim_prefix|>code<|fim_suffix|>", "a" * 500, "  " * 100,
-                 "the the the", "\x00\x1f\x7f", "0123456789" * 30, "Ā-ÿ ½¾",
-                 "line\r\nline\n\nline", "'s 't 're contractions don't"]
+        cases = [
+            "",
+            " ",
+            "the",
+            "Hello, world!",
+            "def f(x):\n    return x + 1\n",
+            "中文测试。",
+            "emoji 🎉🚀",
+            "tab\there",
+            "<|im_start|>user\nhi<|im_end|>",
+            "<think>x</think>",
+            "<|fim_prefix|>code<|fim_suffix|>",
+            "a" * 500,
+            "  " * 100,
+            "the the the",
+            "\x00\x1f\x7f",
+            "0123456789" * 30,
+            "Ā-ÿ ½¾",
+            "line\r\nline\n\nline",
+            "'s 't 're contractions don't",
+        ]
         for i, text in enumerate(cases):
             with self.subTest(case=i):
-                self.assertEqual(ref.encode(text, allowed_special="all"),
-                                 tok.encode(text, add_special_tokens=False).ids)
-                self.assertEqual(tok.decode(tok.encode(text, add_special_tokens=False).ids,
-                                            skip_special_tokens=False), text)
+                self.assertEqual(
+                    ref.encode(text, allowed_special="all"), tok.encode(text, add_special_tokens=False).ids
+                )
+                self.assertEqual(
+                    tok.decode(tok.encode(text, add_special_tokens=False).ids, skip_special_tokens=False),
+                    text,
+                )
 
 
 if __name__ == "__main__":

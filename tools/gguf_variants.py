@@ -28,8 +28,11 @@ def read_variants(path):
     for name, options in variants.items():
         if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", name):
             raise ValueError(f"invalid variant name: {name!r}")
-        if (not isinstance(options, dict) or "gguf_type" not in options
-                or options.keys() - {"gguf_type", "tensor_types", "threads"}):
+        if (
+            not isinstance(options, dict)
+            or "gguf_type" not in options
+            or options.keys() - {"gguf_type", "tensor_types", "threads"}
+        ):
             raise ValueError(f"{name}: expected gguf_type and optional tensor_types and threads")
     return variants
 
@@ -82,8 +85,9 @@ def run(args):
             if args.imatrix:
                 options["imatrix"] = 1
             job = {"kind": "convert", "inputs": inputs, "options": options}
-            process = subprocess.run([engine], cwd=cwd, env=env, input=json.dumps(job),
-                                     stdout=subprocess.PIPE, encoding="utf-8")
+            process = subprocess.run(
+                [engine], cwd=cwd, env=env, input=json.dumps(job), stdout=subprocess.PIPE, encoding="utf-8"
+            )
             if process.returncode:
                 raise ValueError(f"{name}: brewery-engine exited with {process.returncode}")
             receipt = json.loads(process.stdout)
@@ -91,12 +95,15 @@ def run(args):
             report = receipt["report"]
             verification = receipt["file_verification"]
             backend = receipt["backend_receipt"]
-            if (verification["status"] != "passed" or report["passed"] is not True
-                    or receipt["release_qualified"] is not False
-                    or backend["executable_sha256"] != args.quantizer_sha256
-                    or backend["requested_options"] != options
-                    or artifact["kind"] != "gguf"
-                    or artifact["path"] != str(cwd / "converted.gguf")):
+            if (
+                verification["status"] != "passed"
+                or report["passed"] is not True
+                or receipt["release_qualified"] is not False
+                or backend["executable_sha256"] != args.quantizer_sha256
+                or backend["requested_options"] != options
+                or artifact["kind"] != "gguf"
+                or artifact["path"] != str(cwd / "converted.gguf")
+            ):
                 raise ValueError(f"{name}: invalid GGUF conversion receipt")
             # Pin the physical bytes of all inputs across variants.
             for item, verified in zip(inputs, receipt["inputs"], strict=True):

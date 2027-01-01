@@ -62,7 +62,7 @@ def read_hgn(raw, identity=IDENTITY):
         shape = tuple(dims[:rank])
         assert store == 0 and variant == 0 and rank <= 2, "bad entry kind"
         assert offset == cursor and offset + length <= size, "bad extent"
-        payload = raw[offset:offset + length]
+        payload = raw[offset : offset + length]
         assert xor32(payload) == checksum, f"checksum mismatch: {name}"
         out[name] = (shape, payload)
         cursor = align(offset + length)
@@ -84,7 +84,9 @@ class Fixture:
         "model.visual.blocks.0.attn.proj.bias": ((4,), bytes(range(8))),
         # Spans several HttpSource chunks: exercises chunk-boundary reads.
         "model.visual.blocks.1.attn.proj.weight": (
-            (2, 263168), bytes((i * 7 + 13) % 251 for i in range(1052672))),
+            (2, 263168),
+            bytes((i * 7 + 13) % 251 for i in range(1052672)),
+        ),
     }
     MEMBER = "model-00001-of-00001.safetensors"
 
@@ -94,39 +96,66 @@ class Fixture:
         self.source.mkdir(parents=True)
         header, payload = {}, bytearray()
         for name, (shape, raw) in self.TENSORS.items():
-            header[name] = {"dtype": "BF16", "shape": list(shape),
-                            "data_offsets": [len(payload), len(payload) + len(raw)]}
+            header[name] = {
+                "dtype": "BF16",
+                "shape": list(shape),
+                "data_offsets": [len(payload), len(payload) + len(raw)],
+            }
             payload.extend(raw)
         blob = json.dumps(header, sort_keys=True).encode()
         (self.source / self.MEMBER).write_bytes(struct.pack("<Q", len(blob)) + blob + payload)
         (self.source / (self.MEMBER + ".header.json")).write_bytes(blob)
-        (self.source / hgn.EVIDENCE_INDEX).write_bytes(json.dumps(
-            {"weight_map": {n: self.MEMBER for n in self.TENSORS},
-             "metadata": {"total_size": len(payload)}}).encode())
-        (self.source / "edited.hub.json").write_bytes(json.dumps(
-            {"id": hgn.SOURCE_REPO, "sha": hgn.SOURCE_REV}).encode())
-        (self.source / "edited.config.json").write_bytes(json.dumps({
-            "model_type": "qwen4_moe", "architectures": ["Qwen4MoeForConditionalGeneration"],
-            "vision_config": {"model_type": "qwen4_moe_vision"}}).encode())
+        (self.source / hgn.EVIDENCE_INDEX).write_bytes(
+            json.dumps(
+                {
+                    "weight_map": {n: self.MEMBER for n in self.TENSORS},
+                    "metadata": {"total_size": len(payload)},
+                }
+            ).encode()
+        )
+        (self.source / "edited.hub.json").write_bytes(
+            json.dumps({"id": hgn.SOURCE_REPO, "sha": hgn.SOURCE_REV}).encode()
+        )
+        (self.source / "edited.config.json").write_bytes(
+            json.dumps(
+                {
+                    "model_type": "qwen4_moe",
+                    "architectures": ["Qwen4MoeForConditionalGeneration"],
+                    "vision_config": {"model_type": "qwen4_moe_vision"},
+                }
+            ).encode()
+        )
         self.reference = self.root / "reference.hgn"
         self.write_reference(self.reference, self.TENSORS)
 
     def write_reference(self, path, tensors, identity=IDENTITY, count=None):
         """Build the reference HGN header+table bytes independently of the tool."""
-        names = sorted(n[len("model."):] for n in tensors)
+        names = sorted(n[len("model.") :] for n in tensors)
         if count is not None:
             names = names[:count]
-        by_hgn = {n[len("model."):]: v for n, v in tensors.items()}
+        by_hgn = {n[len("model.") :]: v for n, v in tensors.items()}
         base = align(HEADER.size + len(names) * ENTRY.size)
         cursor, entries = base, []
         for name in names:
             shape, raw = by_hgn[name]
             flat = flatten(shape)
-            entries.append(ENTRY.pack(name.encode(), 0, len(flat), *flat, *([0] * (4 - len(flat))),
-                                      cursor, len(raw), xor32(raw), 0))
+            entries.append(
+                ENTRY.pack(
+                    name.encode(),
+                    0,
+                    len(flat),
+                    *flat,
+                    *([0] * (4 - len(flat))),
+                    cursor,
+                    len(raw),
+                    xor32(raw),
+                    0,
+                )
+            )
             cursor = align(cursor + len(raw))
-        raw = HEADER.pack(b"HGN1", 2, len(names), HEADER.size, base, cursor,
-                          identity.ljust(64, b"\0")) + b"".join(entries)
+        raw = HEADER.pack(
+            b"HGN1", 2, len(names), HEADER.size, base, cursor, identity.ljust(64, b"\0")
+        ) + b"".join(entries)
         path.write_bytes(raw)
         return raw
 
@@ -139,8 +168,9 @@ class StaticInventoryTests(unittest.TestCase):
         self.assertEqual(hgn.SOURCE_REPO, "Quat3rnion/Qwen4-35B-A3B-BF16-abliterated")
         self.assertEqual(hgn.SOURCE_REV, "ef7fef290f00f6ee7677fd324508a32acf41d4d1")
         # Recorded SHA-256 of reference bytes 0-53439, fetched once from the pin URL.
-        self.assertEqual(hgn.REFERENCE_SHA256,
-                         "0cb826f8dccdca9d2429ff7c316741211fd9526fee3bb0704f9b6621a774e232")
+        self.assertEqual(
+            hgn.REFERENCE_SHA256, "0cb826f8dccdca9d2429ff7c316741211fd9526fee3bb0704f9b6621a774e232"
+        )
 
     def test_tracked_evidence_inventory(self):
         inv = hgn.read_evidence(hgn.EVIDENCE)
@@ -165,17 +195,23 @@ class StaticInventoryTests(unittest.TestCase):
             shards[t.member] = shards.get(t.member, 0) + 1
         self.assertEqual(total, 893142496)
         self.assertEqual(inv.payload_bytes, total)
-        self.assertEqual(shards, {"model-00011-of-00033.safetensors": 7,
-                                  "model-00031-of-00033.safetensors": 56,
-                                  "model-00032-of-00033.safetensors": 143,
-                                  "model-00033-of-00033.safetensors": 127})
+        self.assertEqual(
+            shards,
+            {
+                "model-00011-of-00033.safetensors": 7,
+                "model-00031-of-00033.safetensors": 56,
+                "model-00032-of-00033.safetensors": 143,
+                "model-00033-of-00033.safetensors": 127,
+            },
+        )
         patch = next(t for t in inv.tensors if t.name.endswith("patch_embed.proj.weight"))
         self.assertEqual(patch.shape, (1152, 3, 2, 16, 16))
         self.assertEqual(hgn.hgn_shape(patch.shape), (1152, 1536))
 
     def test_inventory_cli(self):
-        out = subprocess.run([sys.executable, str(TOOL), "inventory"],
-                             capture_output=True, text=True, timeout=300)
+        out = subprocess.run(
+            [sys.executable, str(TOOL), "inventory"], capture_output=True, text=True, timeout=300
+        )
         self.assertEqual(out.returncode, 0, out.stderr)
         receipt = json.loads(out.stdout)
         self.assertEqual(receipt["tensors"], 333)
@@ -193,25 +229,42 @@ class FixtureBuildTests(unittest.TestCase):
     def test_build_matches_independently_expected_bytes(self):
         inv = hgn.read_evidence(self.fixture.source)
         dest = self.root / "out.hgn"
-        receipt = hgn.build(inv, hgn.LocalSource(self.fixture.source),
-                            self.fixture.reference.read_bytes(), dest, count=len(Fixture.TENSORS))
+        receipt = hgn.build(
+            inv,
+            hgn.LocalSource(self.fixture.source),
+            self.fixture.reference.read_bytes(),
+            dest,
+            count=len(Fixture.TENSORS),
+        )
         actual = dest.read_bytes()
         # Expected layout, built independently: sorted names, 64-aligned extents,
         # verbatim row-major BF16 payloads with the patch weight flattened in shape.
-        names = sorted(n[len("model."):] for n in self.fixture.TENSORS)
+        names = sorted(n[len("model.") :] for n in self.fixture.TENSORS)
         base = align(HEADER.size + len(names) * ENTRY.size)
         cursor = base
         for name in names:
             cursor = align(cursor + len(self.fixture.TENSORS["model." + name][1]))
-        want = bytearray(HEADER.pack(b"HGN1", 2, len(names), HEADER.size, base, cursor,
-                                     IDENTITY.ljust(64, b"\0")))
+        want = bytearray(
+            HEADER.pack(b"HGN1", 2, len(names), HEADER.size, base, cursor, IDENTITY.ljust(64, b"\0"))
+        )
         entries = []
         cursor = base
         for name in names:
             shape, raw = self.fixture.TENSORS["model." + name]
             flat = flatten(shape)
-            entries.append(ENTRY.pack(name.encode(), 0, len(flat), *flat, *([0] * (4 - len(flat))),
-                                      cursor, len(raw), xor32(raw), 0))
+            entries.append(
+                ENTRY.pack(
+                    name.encode(),
+                    0,
+                    len(flat),
+                    *flat,
+                    *([0] * (4 - len(flat))),
+                    cursor,
+                    len(raw),
+                    xor32(raw),
+                    0,
+                )
+            )
             cursor = align(cursor + len(raw))
         table = b"".join(entries)
         want += table
@@ -242,21 +295,40 @@ class FixtureBuildTests(unittest.TestCase):
         raw[payload_at + 5] ^= 0x01
         shard.write_bytes(bytes(raw))
         with self.assertRaises(ValueError):
-            hgn.build(inv, hgn.LocalSource(self.fixture.source),
-                      self.fixture.reference.read_bytes(), self.root / "bad.hgn", count=len(Fixture.TENSORS))
+            hgn.build(
+                inv,
+                hgn.LocalSource(self.fixture.source),
+                self.fixture.reference.read_bytes(),
+                self.root / "bad.hgn",
+                count=len(Fixture.TENSORS),
+            )
 
     def test_clobber_rejected(self):
         inv = hgn.read_evidence(self.fixture.source)
         dest = self.root / "twice.hgn"
-        hgn.build(inv, hgn.LocalSource(self.fixture.source),
-                  self.fixture.reference.read_bytes(), dest, count=len(Fixture.TENSORS))
+        hgn.build(
+            inv,
+            hgn.LocalSource(self.fixture.source),
+            self.fixture.reference.read_bytes(),
+            dest,
+            count=len(Fixture.TENSORS),
+        )
         with self.assertRaises(ValueError):
-            hgn.build(inv, hgn.LocalSource(self.fixture.source),
-                      self.fixture.reference.read_bytes(), dest, count=len(Fixture.TENSORS))
+            hgn.build(
+                inv,
+                hgn.LocalSource(self.fixture.source),
+                self.fixture.reference.read_bytes(),
+                dest,
+                count=len(Fixture.TENSORS),
+            )
 
     def test_unsafe_members_rejected(self):
-        for member in ("../evil.safetensors", "a/b.safetensors", "bad\\name.safetensors",
-                       "./model-00001-of-00001.safetensors"):
+        for member in (
+            "../evil.safetensors",
+            "a/b.safetensors",
+            "bad\\name.safetensors",
+            "./model-00001-of-00001.safetensors",
+        ):
             index_path = self.fixture.source / hgn.EVIDENCE_INDEX
             index = json.loads(index_path.read_bytes())
             index["weight_map"] = {k: member for k in index["weight_map"]}
@@ -270,12 +342,22 @@ class FixtureBuildTests(unittest.TestCase):
         wrong = self.root / "wrong.hgn"
         self.fixture.write_reference(wrong, self.fixture.TENSORS, identity=b"other-vision")
         with self.assertRaises(ValueError):
-            hgn.build(inv, hgn.LocalSource(self.fixture.source), wrong.read_bytes(),
-                      self.root / "a.hgn", count=len(Fixture.TENSORS))
+            hgn.build(
+                inv,
+                hgn.LocalSource(self.fixture.source),
+                wrong.read_bytes(),
+                self.root / "a.hgn",
+                count=len(Fixture.TENSORS),
+            )
         self.fixture.write_reference(wrong, self.fixture.TENSORS, count=2)
         with self.assertRaises(ValueError):
-            hgn.build(inv, hgn.LocalSource(self.fixture.source), wrong.read_bytes(),
-                      self.root / "b.hgn", count=len(Fixture.TENSORS))
+            hgn.build(
+                inv,
+                hgn.LocalSource(self.fixture.source),
+                wrong.read_bytes(),
+                self.root / "b.hgn",
+                count=len(Fixture.TENSORS),
+            )
 
     def test_unflattened_shape_rejected(self):
         inv = hgn.read_evidence(self.fixture.source)
@@ -286,13 +368,18 @@ class FixtureBuildTests(unittest.TestCase):
             if name.rstrip(b"\0").decode().endswith("patch_embed.proj.weight"):
                 fixed = ENTRY.pack(name, 0, 4, 2, 3, 2, 2, *fields[4:])
                 broken = bytearray(raw)
-                broken[at:at + ENTRY.size] = fixed
+                broken[at : at + ENTRY.size] = fixed
                 break
         else:
             self.fail("patch entry not found")
         with self.assertRaises(ValueError):
-            hgn.build(inv, hgn.LocalSource(self.fixture.source), bytes(broken),
-                      self.root / "c.hgn", count=len(Fixture.TENSORS))
+            hgn.build(
+                inv,
+                hgn.LocalSource(self.fixture.source),
+                bytes(broken),
+                self.root / "c.hgn",
+                count=len(Fixture.TENSORS),
+            )
 
 
 class ReshardedSourceTests(unittest.TestCase):
@@ -308,25 +395,31 @@ class ReshardedSourceTests(unittest.TestCase):
         split = {
             "model-00001-of-00002.safetensors": [
                 "model.visual.patch_embed.proj.weight",
-                "model.visual.blocks.0.attn.proj.bias"],
+                "model.visual.blocks.0.attn.proj.bias",
+            ],
             "model-00002-of-00002.safetensors": [
                 "model.visual.blocks.0.attn.proj.weight",
-                "model.visual.blocks.1.attn.proj.weight"],
+                "model.visual.blocks.1.attn.proj.weight",
+            ],
         }
         mapping, total = {}, 0
         for member, names in split.items():
             header, payload = {}, bytearray()
             for name in names:
                 shape, raw = Fixture.TENSORS[name]
-                header[name] = {"dtype": "BF16", "shape": list(shape),
-                                "data_offsets": [len(payload), len(payload) + len(raw)]}
+                header[name] = {
+                    "dtype": "BF16",
+                    "shape": list(shape),
+                    "data_offsets": [len(payload), len(payload) + len(raw)],
+                }
                 payload.extend(raw)
             blob = json.dumps(header, sort_keys=True).encode()
             (self.source / member).write_bytes(struct.pack("<Q", len(blob)) + blob + payload)
             mapping.update({name: member for name in names})
             total += len(payload)
-        (self.source / hgn.SOURCE_INDEX).write_bytes(json.dumps(
-            {"weight_map": mapping, "metadata": {"total_size": total}}).encode())
+        (self.source / hgn.SOURCE_INDEX).write_bytes(
+            json.dumps({"weight_map": mapping, "metadata": {"total_size": total}}).encode()
+        )
 
     def test_local_source_builds_identical_output(self):
         inv = hgn.read_source(self.source)
@@ -335,21 +428,30 @@ class ReshardedSourceTests(unittest.TestCase):
         self.assertEqual({t.name for t in inv.tensors}, set(Fixture.TENSORS))
         fixture = Fixture(self.root / "fx")
         single = hgn.read_evidence(fixture.source)
-        self.assertEqual([(t.name, t.shape) for t in inv.tensors],
-                         [(t.name, t.shape) for t in single.tensors])
-        first = hgn.build(inv, hgn.LocalSource(self.source), fixture.reference.read_bytes(),
-                          self.root / "resharded.hgn", count=len(Fixture.TENSORS))
-        second = hgn.build(single, hgn.LocalSource(fixture.source), fixture.reference.read_bytes(),
-                           self.root / "single.hgn", count=len(Fixture.TENSORS))
-        self.assertEqual((self.root / "resharded.hgn").read_bytes(),
-                         (self.root / "single.hgn").read_bytes())
+        self.assertEqual(
+            [(t.name, t.shape) for t in inv.tensors], [(t.name, t.shape) for t in single.tensors]
+        )
+        first = hgn.build(
+            inv,
+            hgn.LocalSource(self.source),
+            fixture.reference.read_bytes(),
+            self.root / "resharded.hgn",
+            count=len(Fixture.TENSORS),
+        )
+        second = hgn.build(
+            single,
+            hgn.LocalSource(fixture.source),
+            fixture.reference.read_bytes(),
+            self.root / "single.hgn",
+            count=len(Fixture.TENSORS),
+        )
+        self.assertEqual((self.root / "resharded.hgn").read_bytes(), (self.root / "single.hgn").read_bytes())
         self.assertEqual(first["sha256"], second["sha256"])
 
     def test_index_header_disagreement_rejected(self):
         index_path = self.source / hgn.SOURCE_INDEX
         index = json.loads(index_path.read_bytes())
-        index["weight_map"]["model.visual.blocks.0.attn.proj.weight"] = \
-            "model-00001-of-00002.safetensors"
+        index["weight_map"]["model.visual.blocks.0.attn.proj.weight"] = "model-00001-of-00002.safetensors"
         index_path.write_bytes(json.dumps(index).encode())
         with self.assertRaises(ValueError):
             hgn.read_source(self.source)
@@ -375,7 +477,7 @@ class HttpSourceChunkingTests(unittest.TestCase):
             self.assertIsNotNone(match, "missing Range header")
             lo, hi = int(match[1]), int(match[2])
             calls.append((lo, hi))
-            body = payload[lo:hi + 1]
+            body = payload[lo : hi + 1]
 
             class Response:
                 status = 206
@@ -396,7 +498,8 @@ class HttpSourceChunkingTests(unittest.TestCase):
         hgn.urllib.request.urlopen = fake_urlopen
         try:
             got = hgn.HttpSource("https://example.invalid/repo/resolve/rev").read(
-                "model-00001-of-00001.safetensors", 0, len(payload))
+                "model-00001-of-00001.safetensors", 0, len(payload)
+            )
         finally:
             hgn.urllib.request.urlopen = original
         self.assertEqual(got, payload)
@@ -410,8 +513,10 @@ class PlanPin(unittest.TestCase):
     def test_a_fetched_reference_header_must_match_the_pin(self):
         size = hgn.HEADER_RANGE[1] - hgn.HEADER_RANGE[0] + 1
         errors = io.StringIO()
-        with mock.patch.object(hgn, "fetch_reference_header", lambda: bytes(size)), \
-                contextlib.redirect_stderr(errors):
+        with (
+            mock.patch.object(hgn, "fetch_reference_header", lambda: bytes(size)),
+            contextlib.redirect_stderr(errors),
+        ):
             self.assertEqual(hgn.main(["plan"]), 1)
         self.assertIn("pinned header", errors.getvalue())
 

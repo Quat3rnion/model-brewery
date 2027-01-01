@@ -73,7 +73,17 @@ export type RateView =
  * per-file counter resets because its value goes down (see observe).
  */
 export function counterKey(jobId: string, source: RateSource, d: ProgressDetail): string {
-  return JSON.stringify([jobId, source, d.phase, d.unit, d.total, d.input_index, d.input_count, d.files_total, d.estimated]);
+  return JSON.stringify([
+    jobId,
+    source,
+    d.phase,
+    d.unit,
+    d.total,
+    d.input_index,
+    d.input_count,
+    d.files_total,
+    d.estimated,
+  ]);
 }
 
 export class RateTracker {
@@ -85,13 +95,25 @@ export class RateTracker {
    * timestamp) are ignored, so several views or polls can feed the same
    * sample safely.
    */
-  observe(jobId: string, source: RateSource, d: ProgressDetail, t: number | null, receivedAt: number): boolean {
+  observe(
+    jobId: string,
+    source: RateSource,
+    d: ProgressDetail,
+    t: number | null,
+    receivedAt: number,
+  ): boolean {
     if (t === null || !Number.isFinite(t) || !Number.isFinite(d.completed)) return false;
     const id = `${jobId}\u0000${source}`;
     const key = counterKey(jobId, source, d);
     const s = this.#series.get(id);
     const fresh = (): true => {
-      this.#series.set(id, { key, samples: [{ t, v: d.completed }], filesCompleted: d.files_completed, receivedAt, seenAt: receivedAt });
+      this.#series.set(id, {
+        key,
+        samples: [{ t, v: d.completed }],
+        filesCompleted: d.files_completed,
+        receivedAt,
+        seenAt: receivedAt,
+      });
       return true;
     };
     if (!s || s.key !== key) return fresh();
@@ -100,13 +122,25 @@ export class RateTracker {
     const last = s.samples[s.samples.length - 1];
     if (t <= last.t) return false; // duplicate or out of order
     if (suspended) return fresh(); // do not average across a suspended tab
-    const filesBack = d.files_completed !== null && s.filesCompleted !== null && d.files_completed < s.filesCompleted;
-    if (d.completed < last.v || filesBack || (s.filesCompleted !== null && d.files_completed === null)) return fresh(); // counter reset
+    const filesBack =
+      d.files_completed !== null &&
+      s.filesCompleted !== null &&
+      d.files_completed < s.filesCompleted;
+    if (
+      d.completed < last.v ||
+      filesBack ||
+      (s.filesCompleted !== null && d.files_completed === null)
+    )
+      return fresh(); // counter reset
     s.samples.push({ t, v: d.completed });
     s.filesCompleted = d.files_completed;
     s.receivedAt = receivedAt;
     // Keep the newest two samples always; drop the rest once outside the window.
-    while (s.samples.length > 2 && (s.samples.length > MAX_SAMPLES || s.samples[0].t < t - RATE_WINDOW_MS)) s.samples.shift();
+    while (
+      s.samples.length > 2 &&
+      (s.samples.length > MAX_SAMPLES || s.samples[0].t < t - RATE_WINDOW_MS)
+    )
+      s.samples.shift();
     return true;
   }
 
@@ -119,9 +153,11 @@ export class RateTracker {
     const first = s.samples[0];
     const last = s.samples[s.samples.length - 1];
     const span = last.t - first.t;
-    if (s.samples.length < 2 || span < RATE_MIN_SPAN_MS) return { kind: 'warming', samples: s.samples.length };
+    if (s.samples.length < 2 || span < RATE_MIN_SPAN_MS)
+      return { kind: 'warming', samples: s.samples.length };
     let maxGapMs = 0;
-    for (let i = 1; i < s.samples.length; i++) maxGapMs = Math.max(maxGapMs, s.samples[i].t - s.samples[i - 1].t);
+    for (let i = 1; i < s.samples.length; i++)
+      maxGapMs = Math.max(maxGapMs, s.samples[i].t - s.samples[i - 1].t);
     return {
       kind: 'rate',
       perSecond: ((last.v - first.v) * 1000) / span,
@@ -188,7 +224,8 @@ export function rateText(view: RateView | null, unit: string): string {
     case 'idle':
       return `Rate: no new measurement for ${seconds(view.idleMs)}`;
     case 'rate': {
-      const r = unit === 'bytes' ? formatByteRate(view.perSecond) : formatCountRate(view.perSecond, unit);
+      const r =
+        unit === 'bytes' ? formatByteRate(view.perSecond) : formatCountRate(view.perSecond, unit);
       return `Rate: ${r}${view.estimated ? ' (estimated counter)' : ''}, measured over ${seconds(view.spanMs)}`;
     }
   }
@@ -204,9 +241,20 @@ export function rateText(view: RateView | null, unit: string): string {
  * freshness are checked by the caller (progress.ts phaseEtaFor).
  */
 export function phaseEta(view: RateView | null, d: ProgressDetail): number | null {
-  if (!view || view.kind !== 'rate' || d.total === null || d.estimated || view.estimated) return null;
-  if (!(view.perSecond > 0) || view.samples < ETA_MIN_SAMPLES || view.spanMs < ETA_MIN_SPAN_MS || view.maxGapMs > ETA_MAX_GAP_MS) return null;
-  if (view.latest !== d.completed || (d.updated_at_ms !== null && view.latestAt !== d.updated_at_ms)) return null;
+  if (!view || view.kind !== 'rate' || d.total === null || d.estimated || view.estimated)
+    return null;
+  if (
+    !(view.perSecond > 0) ||
+    view.samples < ETA_MIN_SAMPLES ||
+    view.spanMs < ETA_MIN_SPAN_MS ||
+    view.maxGapMs > ETA_MAX_GAP_MS
+  )
+    return null;
+  if (
+    view.latest !== d.completed ||
+    (d.updated_at_ms !== null && view.latestAt !== d.updated_at_ms)
+  )
+    return null;
   const left = d.total - d.completed;
   if (!(left > 0)) return null;
   const ms = (left / view.perSecond) * 1000;
@@ -234,5 +282,7 @@ export function formatDuration(ms: number): string {
 /** Phase time-left text. It names the phase so it is not read as the whole job. */
 export function etaText(ms: number | null, compact: boolean): string | null {
   if (ms === null) return null;
-  return compact ? `${formatDuration(ms)} left in this phase` : `Phase time left: ${formatDuration(ms)} (this phase only, at the measured rate)`;
+  return compact
+    ? `${formatDuration(ms)} left in this phase`
+    : `Phase time left: ${formatDuration(ms)} (this phase only, at the measured rate)`;
 }

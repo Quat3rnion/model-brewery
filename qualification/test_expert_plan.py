@@ -39,21 +39,32 @@ def observed_moe():
             total = sum(strengths[j] for j in ids)
             gates = [strengths[j] / total for j in ids]
             hidden = [max(0, sum(w * a for w, a in zip(row, x))) for row in model["up"]]
-            outputs = [[sum(a * w for a, w in zip(hidden, col))
-                        for col in zip(*model["down"][j])] for j in ids]
-            yield {"0": [{"expert": j, "applied_gate": g, "output_l2": math.hypot(*output)}
-                         for j, g, output in zip(ids, gates, outputs)]}
+            outputs = [
+                [sum(a * w for a, w in zip(hidden, col)) for col in zip(*model["down"][j])] for j in ids
+            ]
+            yield {
+                "0": [
+                    {"expert": j, "applied_gate": g, "output_l2": math.hypot(*output)}
+                    for j, g, output in zip(ids, gates, outputs)
+                ]
+            }
 
     common = {
-        "schema": "brewery.expert-activations.v1", "source_sha256": source,
+        "schema": "brewery.expert-activations.v1",
+        "source_sha256": source,
         "observer_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-        "n_layers": 1, "routed_layers": [0], "n_experts": 3, "top_k": 2,
+        "n_layers": 1,
+        "routed_layers": [0],
+        "n_experts": 3,
+        "top_k": 2,
     }
     return (
-        common | {"split": "calibration",
-                  "samples": [{"tokens": [0, 1, 2, 3], "positions": list(positions([0, 1, 2, 3]))}]},
-        common | {"split": "held-out",
-                  "samples": [{"tokens": [4, 5], "positions": list(positions([4, 5]))}]},
+        common
+        | {
+            "split": "calibration",
+            "samples": [{"tokens": [0, 1, 2, 3], "positions": list(positions([0, 1, 2, 3]))}],
+        },
+        common | {"split": "held-out", "samples": [{"tokens": [4, 5], "positions": list(positions([4, 5]))}]},
     )
 
 
@@ -71,7 +82,9 @@ class ExpertPlanTest(unittest.TestCase):
     def cli(self, mode, *options, source=SHA):
         return subprocess.run(
             [sys.executable, CLI, mode, "--source-sha256", source, *map(str, options)],
-            capture_output=True, text=True, timeout=20,
+            capture_output=True,
+            text=True,
+            timeout=20,
         )
 
     def result(self, *args, **kwargs):
@@ -93,7 +106,11 @@ class ExpertPlanTest(unittest.TestCase):
     def usage(self, trace):
         path = self.write("trace.json", trace)
         run = subprocess.run(
-            [sys.executable, USAGE, path], capture_output=True, text=True, check=True, timeout=20,
+            [sys.executable, USAGE, path],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=20,
         )
         return self.write("usage.json", json.loads(run.stdout))
 
@@ -102,9 +119,14 @@ class ExpertPlanTest(unittest.TestCase):
         trace["model"].update(n_experts=4, n_layers=2)
         trace["positions"][1]["layers"][0].update(expert_ids=[1, 2], expert_weights=[0, 0.25])
         for pos in trace["positions"]:
-            pos["layers"].append(pos["layers"][0] | {
-                "layer": 1, "expert_ids": [3, 0], "expert_weights": [0, 1],
-            })
+            pos["layers"].append(
+                pos["layers"][0]
+                | {
+                    "layer": 1,
+                    "expert_ids": [3, 0],
+                    "expert_weights": [0, 1],
+                }
+            )
         report = self.usage(trace)
         plan, review = self.result("frequency", "--usage", report)
         self.assertEqual(plan["schema"], "brewery.expert-map.v1")
@@ -146,9 +168,15 @@ class ExpertPlanTest(unittest.TestCase):
 
     def test_reap_refuses_incomplete_or_wrong_observations_and_conflicting_splits(self):
         def fail(cal, held, message):
-            self.assert_invalid("reap", "--calibration", self.write("cal.json", cal),
-                                "--held-out", self.write("held.json", held),
-                                source=cal["source_sha256"], message=message)
+            self.assert_invalid(
+                "reap",
+                "--calibration",
+                self.write("cal.json", cal),
+                "--held-out",
+                self.write("held.json", held),
+                source=cal["source_sha256"],
+                message=message,
+            )
 
         cal, held = observed_moe()
         fail(cal, cal | {"split": "held-out"}, "overlapping token sequence")
@@ -175,8 +203,13 @@ class ExpertPlanTest(unittest.TestCase):
                 if entry["expert"] == 2:
                     entry["output_l2"] = 0.0
         held["samples"][0]["positions"][1]["0"][1]["expert"] = 0
-        args = ("reap", "--calibration", self.write("cal.json", cal),
-                "--held-out", self.write("held.json", held))
+        args = (
+            "reap",
+            "--calibration",
+            self.write("cal.json", cal),
+            "--held-out",
+            self.write("held.json", held),
+        )
         plan, review = self.result(*args, source=cal["source_sha256"])
         coverage = review["calibration"]["coverage"]["0"]
         self.assertEqual(coverage["scores"][0], 0)
@@ -190,17 +223,26 @@ class ExpertPlanTest(unittest.TestCase):
         from test_expert_gguf import TOOL as gguf_cli, fixture, fixture_bytes
         from test_expert_hgn import CLI as hgn_cli, DOWN, ROUTER, UP, native_fixture, read_native
         from test_expert_safetensors import (
-            CLI as st_cli, MTP, TRUNK, config, entries, read_weights, write_weights,
+            CLI as st_cli,
+            MTP,
+            TRUNK,
+            config,
+            entries,
+            read_weights,
+            write_weights,
         )
 
         gguf = self.root / "model.gguf"
         gguf.write_bytes(fixture_bytes(*fixture()))
         hgn = self.root / "model.hgn"
-        native_fixture(hgn, {
-            ROUTER: (2, 0, (3, 1), struct.pack("<3e", 1, 2, 3)),
-            UP: (2, 0, (3, 2, 1), struct.pack("<6e", 1, 2, 3, 4, 5, 6)),
-            DOWN: (2, 0, (3, 1, 1), struct.pack("<3e", 1, 2, 3)),
-        })
+        native_fixture(
+            hgn,
+            {
+                ROUTER: (2, 0, (3, 1), struct.pack("<3e", 1, 2, 3)),
+                UP: (2, 0, (3, 2, 1), struct.pack("<6e", 1, 2, 3, 4, 5, 6)),
+                DOWN: (2, 0, (3, 1, 1), struct.pack("<3e", 1, 2, 3)),
+            },
+        )
         st = self.root / "model.safetensors"
         write_weights(st, entries(TRUNK) | entries(MTP))
         cfg = self.write("config.json", config())
@@ -212,8 +254,7 @@ class ExpertPlanTest(unittest.TestCase):
                 before = source.read_bytes()
                 sha = hashlib.sha256(before).hexdigest()
                 trace = replay()
-                trace["model"].update(n_layers=n_layers, n_experts=n_experts, sha256=sha,
-                                      bytes=len(before))
+                trace["model"].update(n_layers=n_layers, n_experts=n_experts, sha256=sha, bytes=len(before))
                 for pos in trace["positions"]:
                     row = pos["layers"][0] | {"expert_ids": [2, 0], "expert_weights": [0.75, 0.25]}
                     pos["layers"] = [row | {"layer": layer} for layer in range(n_layers)]
@@ -231,9 +272,22 @@ class ExpertPlanTest(unittest.TestCase):
                 elif source == hgn:
                     command = [hgn_cli, source, plan, dest, "--reviewed-sha256", plan_hash]
                 else:
-                    command = [st_cli, "apply", "--source", source, *plan_args, "--output", dest,
-                               "--config", cfg, "--config-sha256", hashlib.sha256(cfg.read_bytes()).hexdigest()]
-                applied = subprocess.run([sys.executable, *command], capture_output=True, text=True, timeout=20)
+                    command = [
+                        st_cli,
+                        "apply",
+                        "--source",
+                        source,
+                        *plan_args,
+                        "--output",
+                        dest,
+                        "--config",
+                        cfg,
+                        "--config-sha256",
+                        hashlib.sha256(cfg.read_bytes()).hexdigest(),
+                    ]
+                applied = subprocess.run(
+                    [sys.executable, *command], capture_output=True, text=True, timeout=20
+                )
                 self.assertEqual(applied.returncode, 0, applied.stderr)
                 self.assertEqual(plan.read_bytes(), raw)
                 self.assertEqual(source.read_bytes(), before)

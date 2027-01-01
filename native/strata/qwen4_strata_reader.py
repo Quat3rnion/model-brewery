@@ -11,6 +11,7 @@ Codec decoders follow the Ling hand-off golden (ling32_squant_codecs_v11.py): su
   fp16 D (2 B), 4 x u8 sub-scales u (eff = D*u/255 per 64 weights), payload.
 S2_E8P uses the file's own sq.e8p_tables (U8 [256,8]).
 """
+
 from __future__ import annotations
 
 import json
@@ -19,16 +20,36 @@ import struct
 from typing import Dict, List, Tuple
 
 import numpy as np
+
 try:
     import zstandard
 except ImportError:
     zstandard = None
 
 QK_S = 256
-CODE_IDS = {"S1.25": 0, "S1.5": 1, "S2_K": 2, "S3_K": 3, "S4_K": 4, "S5_K": 5, "S6_K": 6, "S2_E8P": 7, "S8_K": 8}
+CODE_IDS = {
+    "S1.25": 0,
+    "S1.5": 1,
+    "S2_K": 2,
+    "S3_K": 3,
+    "S4_K": 4,
+    "S5_K": 5,
+    "S6_K": 6,
+    "S2_E8P": 7,
+    "S8_K": 8,
+}
 ID_TO_NAME = {v: k for k, v in CODE_IDS.items()}
-SB_BYTES = {"S1.25": 48, "S1.5": 58, "S2_K": 70, "S2_E8P": 70, "S3_K": 102, "S4_K": 134, "S5_K": 166, "S6_K": 198,
-            "S8_K": 262}
+SB_BYTES = {
+    "S1.25": 48,
+    "S1.5": 58,
+    "S2_K": 70,
+    "S2_E8P": 70,
+    "S3_K": 102,
+    "S4_K": 134,
+    "S5_K": 166,
+    "S6_K": 198,
+    "S8_K": 262,
+}
 
 _T5 = np.zeros((256, 5), dtype=np.int8)
 for _v in range(243):
@@ -100,7 +121,7 @@ def decode_sk_parts(raw, code: str):
     n = b.shape[0]
     D = np.ascontiguousarray(b[:, :2]).view(np.float16).reshape(n).astype(np.float32)
     u = b[:, 2:6].astype(np.float32)
-    eff = D[:, None] * (u / 255.0)   # [n, 4]
+    eff = D[:, None] * (u / 255.0)  # [n, 4]
     pl = b[:, 6:]
     if code == "S1.5":
         tr = _T5[pl.astype(np.int64)].reshape(n, 260)[:, :256]
@@ -109,7 +130,6 @@ def decode_sk_parts(raw, code: str):
         return pl.view(np.int8).reshape(n, 256).copy(), eff.astype(np.float32)
     if code == "S2_E8P":
         raise ValueError(code)
-    bits = int(code[1])
     full = decode_sk(raw, code, None).reshape(n, 4, 64)
     # recover the integer codes from the float weights' own scale: q2 = 2 (q - half) = round(2 w / eff)
     with np.errstate(divide="ignore", invalid="ignore"):
@@ -154,10 +174,15 @@ class Strata:
             self.sec.append((fo, bl))
         fo, bl = self.sec[0]
         import os
+
         mp = os.environ.get("Q4S_MANIFEST")
-        self.manifest = json.load(open(mp)) if mp else json.loads(zstandard.ZstdDecompressor().decompressobj().decompress(self.mm[fo:fo + bl]))
+        self.manifest = (
+            json.load(open(mp))
+            if mp
+            else json.loads(zstandard.ZstdDecompressor().decompressobj().decompress(self.mm[fo : fo + bl]))
+        )
         self.tensors: Dict[str, dict] = {t["name"]: t for t in self.manifest["trunk_tensors"]}
-        d = self.mm[self.sec[3][0]:self.sec[3][0] + self.sec[3][1]]
+        d = self.mm[self.sec[3][0] : self.sec[3][0] + self.sec[3][1]]
         n = len(d) // 32
         ents = []
         for i in range(n):

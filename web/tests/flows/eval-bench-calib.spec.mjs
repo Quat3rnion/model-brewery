@@ -4,11 +4,18 @@ import { test, expect } from './fixtures.mjs';
 import { referenceEvaluation, usageReport, useEvaluationWorker } from './mock/eval-bench-calib.mjs';
 
 const noViewViolations = async (page) => {
-  const { violations } = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22a', 'wcag22aa']).analyze();
-  expect(violations.map(({ id, nodes }) => ({ id, targets: nodes.map(({ target }) => target) }))).toEqual([]);
+  const { violations } = await new AxeBuilder({ page })
+    .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22a', 'wcag22aa'])
+    .analyze();
+  expect(
+    violations.map(({ id, nodes }) => ({ id, targets: nodes.map(({ target }) => target) })),
+  ).toEqual([]);
 };
 
-test('evaluation, generation and reference explain what is missing before selection', async ({ page, controller }) => {
+test('evaluation, generation and reference explain what is missing before selection', async ({
+  page,
+  controller,
+}) => {
   useEvaluationWorker(controller, false);
   await controller.open(page, 'evaluate');
   for (const [section, reason] of [
@@ -17,32 +24,50 @@ test('evaluation, generation and reference explain what is missing before select
     ['Prepare reference results', 'reference runtime'],
   ]) {
     const panel = page.getByRole('region', { name: section, exact: true });
-    await expect(panel.getByRole('link', { name: new RegExp(reason) })).toHaveAttribute('href', '#/settings/evaluation?host=worker-a');
+    await expect(panel.getByRole('link', { name: new RegExp(reason) })).toHaveAttribute(
+      'href',
+      '#/settings/evaluation?host=worker-a',
+    );
     await expect(panel.getByRole('combobox')).toHaveCount(0);
   }
   await controller.open(page, 'benchmarks');
-  await expect(page.getByRole('link', { name: /needs a benchmark target/ })).toHaveAttribute('href', '#/settings/evaluation?host=worker-a');
+  await expect(page.getByRole('link', { name: /needs a benchmark target/ })).toHaveAttribute(
+    'href',
+    '#/settings/evaluation?host=worker-a',
+  );
   expect(controller.requests('POST', '/api/jobs')).toHaveLength(0);
 });
 
-test('evaluation and generation block an ineligible default host even if another host is eligible', async ({ page, controller }) => {
+test('evaluation and generation block an ineligible default host even if another host is eligible', async ({
+  page,
+  controller,
+}) => {
   useEvaluationWorker(controller, true);
   await controller.open(page, 'evaluate');
   const evaluation = page.getByRole('region', { name: 'GSM8K evaluation', exact: true });
   await evaluation.getByRole('combobox', { name: 'Bundle' }).click();
   await page.getByRole('option', { name: /Fixture bundle/ }).click();
-  await expect(evaluation.getByRole('link', { name: /pinned GSM8K dataset/ })).toHaveAttribute('href', '#/settings/evaluation?host=worker-a');
+  await expect(evaluation.getByRole('link', { name: /pinned GSM8K dataset/ })).toHaveAttribute(
+    'href',
+    '#/settings/evaluation?host=worker-a',
+  );
   const queue = evaluation.getByRole('button', { name: 'Queue full GSM8K evaluation' });
   await expect(queue).toBeDisabled();
   await evaluation.getByRole('combobox', { name: 'Run on' }).click();
-  await expect(page.getByRole('option', { name: /Worker A/ })).toHaveAttribute('aria-disabled', 'true');
+  await expect(page.getByRole('option', { name: /Worker A/ })).toHaveAttribute(
+    'aria-disabled',
+    'true',
+  );
   await page.getByRole('option', { name: /Worker B/ }).click();
   await expect(queue).toBeEnabled();
 
   const generation = page.getByRole('region', { name: 'Generate', exact: true });
   await generation.getByRole('combobox', { name: 'Bundle' }).click();
   await page.getByRole('option', { name: /Fixture bundle/ }).click();
-  await expect(generation.getByRole('link', { name: /approved Halogen runtime/ })).toHaveAttribute('href', '#/settings/evaluation?host=worker-a');
+  await expect(generation.getByRole('link', { name: /approved Halogen runtime/ })).toHaveAttribute(
+    'href',
+    '#/settings/evaluation?host=worker-a',
+  );
   await generation.getByRole('radio', { name: 'Saved prompt' }).focus();
   await page.keyboard.press('ArrowRight');
   await expect(generation.getByRole('radio', { name: 'Type a prompt' })).toBeChecked();
@@ -51,12 +76,18 @@ test('evaluation and generation block an ineligible default host even if another
   expect(controller.requests('POST', '/api/jobs')).toHaveLength(0);
 });
 
-test('queues reference results only after choosing an eligible host and endpoint', async ({ page, controller }) => {
+test('queues reference results only after choosing an eligible host and endpoint', async ({
+  page,
+  controller,
+}) => {
   await controller.open(page, 'evaluate');
   const panel = page.getByRole('region', { name: 'Prepare reference results', exact: true });
   await panel.getByRole('radio', { name: 'Use a reference endpoint' }).check();
   await panel.getByRole('combobox', { name: 'Host' }).click();
-  await expect(page.getByRole('option', { name: /Worker B/ })).toHaveAttribute('aria-disabled', 'true');
+  await expect(page.getByRole('option', { name: /Worker B/ })).toHaveAttribute(
+    'aria-disabled',
+    'true',
+  );
   await page.getByRole('option', { name: /Worker A/ }).click();
   const queue = panel.getByRole('button', { name: 'Queue reference results' });
   await expect(queue).toBeDisabled();
@@ -64,15 +95,25 @@ test('queues reference results only after choosing an eligible host and endpoint
   await page.getByRole('option', { name: /fixture-baseline/ }).click();
   expect(controller.requests('POST', '/api/jobs')).toHaveLength(0);
   const [response] = await Promise.all([
-    page.waitForResponse((res) => new URL(res.url()).pathname === '/api/jobs' && res.request().method() === 'POST'),
+    page.waitForResponse(
+      (res) => new URL(res.url()).pathname === '/api/jobs' && res.request().method() === 'POST',
+    ),
     queue.click(),
   ]);
   expect(response.status()).toBe(201);
   const [request] = controller.requests('POST', '/api/jobs');
-  expect(request?.body).toEqual({ kind: 'baseline', host: 'worker-a', input_ids: [], options: { baseline_source: 'fixture-baseline' } });
+  expect(request?.body).toEqual({
+    kind: 'baseline',
+    host: 'worker-a',
+    input_ids: [],
+    options: { baseline_source: 'fixture-baseline' },
+  });
 });
 
-test('scorecard shows named provenance and exports benchmark and GSM8K results separately', async ({ page, controller }) => {
+test('scorecard shows named provenance and exports benchmark and GSM8K results separately', async ({
+  page,
+  controller,
+}) => {
   controller.load('results');
   controller.respond('GET', '/api/jobs/evaluation-result', { json: referenceEvaluation });
   await controller.open(page, 'benchmarks');
@@ -102,12 +143,17 @@ test('scorecard shows named provenance and exports benchmark and GSM8K results s
   await expect(page.getByRole('button', { name: 'Export JSON' })).toHaveCount(0);
 });
 
-test('calibration keeps a report on navigation and restores focus when it closes', async ({ page, controller }) => {
+test('calibration keeps a report on navigation and restores focus when it closes', async ({
+  page,
+  controller,
+}) => {
   controller.load('empty');
   await controller.open(page, 'calibration');
   const input = page.getByLabel('Report files (JSON)');
   await input.setInputFiles({
-    name: 'usage.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(usageReport)),
+    name: 'usage.json',
+    mimeType: 'application/json',
+    buffer: Buffer.from(JSON.stringify(usageReport)),
   });
   const report = page.getByRole('region', { name: 'Expert usage usage.json' });
   await expect(report).toBeVisible();

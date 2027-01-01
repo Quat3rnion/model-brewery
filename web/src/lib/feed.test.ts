@@ -4,23 +4,37 @@ import { Feed, UNCOVERED_MS } from './feed';
 let send!: (text: string) => void;
 let end!: () => void;
 const fetched = vi.fn();
-const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); await vi.advanceTimersByTimeAsync(0); };
+const flush = async () => {
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+  await vi.advanceTimersByTimeAsync(0);
+};
 
 beforeEach(() => {
   vi.useFakeTimers();
   vi.stubGlobal('document', { visibilityState: 'visible', addEventListener: () => {} });
-  fetched.mockImplementation(async () => new Response(new ReadableStream({
-    start(c) {
-      const encoder = new TextEncoder();
-      send = (text) => c.enqueue(encoder.encode(text));
-      end = () => c.close();
-    },
-  }), { headers: { 'content-type': 'text/event-stream' } }));
+  fetched.mockImplementation(
+    async () =>
+      new Response(
+        new ReadableStream({
+          start(c) {
+            const encoder = new TextEncoder();
+            send = (text) => c.enqueue(encoder.encode(text));
+            end = () => c.close();
+          },
+        }),
+        { headers: { 'content-type': 'text/event-stream' } },
+      ),
+  );
   vi.stubGlobal('fetch', fetched);
 });
-afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); fetched.mockReset(); });
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  fetched.mockReset();
+});
 
-const change = (id: number, kind: string) => `event: change\nid: ${id}\ndata: ${JSON.stringify({ id, kind, entity_id: 'x' })}\n\n`;
+const change = (id: number, kind: string) =>
+  `event: change\nid: ${id}\ndata: ${JSON.stringify({ id, kind, entity_id: 'x' })}\n\n`;
 const signal = new AbortController().signal;
 
 describe('the change feed', () => {
@@ -53,7 +67,12 @@ describe('the change feed', () => {
     feed.open(1);
     await flush();
     let resolveLoad!: (v: string) => void;
-    const load = vi.fn(() => new Promise<string>((r) => { resolveLoad = r; }));
+    const load = vi.fn(
+      () =>
+        new Promise<string>((r) => {
+          resolveLoad = r;
+        }),
+    );
     const read = feed.follow('scratch', load);
     const first = read(signal, false);
     send(change(2, 'scratch.updated'));
@@ -99,7 +118,9 @@ describe('the change feed', () => {
     expect(feed.mark()).toBeNull();
   });
   it('waits before it asks again when the controller has no free place', async () => {
-    fetched.mockImplementation(async () => new Response('{"error":"event stream capacity reached"}', { status: 503 }));
+    fetched.mockImplementation(
+      async () => new Response('{"error":"event stream capacity reached"}', { status: 503 }),
+    );
     const feed = new Feed();
     feed.open(1);
     await flush();

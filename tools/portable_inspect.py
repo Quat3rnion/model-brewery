@@ -1,4 +1,5 @@
 """Inspect a registered weight file or dedicated model directory without loading model code."""
+
 import json
 import math
 import os
@@ -48,10 +49,21 @@ def safe_values(fd, item, start, count):
     if item.dtype == "BF16":
         if np is not None:
             return (np.frombuffer(raw, dtype="<u2").astype("<u4") << 16).view("<f4").tolist()
-        return [struct.unpack("<f", b"\0\0" + raw[i:i+2])[0] for i in range(0, len(raw), 2)]
-    codes = {"BOOL": "?", "I8": "b", "U8": "B", "I16": "h", "U16": "H",
-             "I32": "i", "U32": "I", "I64": "q", "U64": "Q",
-             "F16": "e", "F32": "f", "F64": "d"}
+        return [struct.unpack("<f", b"\0\0" + raw[i : i + 2])[0] for i in range(0, len(raw), 2)]
+    codes = {
+        "BOOL": "?",
+        "I8": "b",
+        "U8": "B",
+        "I16": "h",
+        "U16": "H",
+        "I32": "i",
+        "U32": "I",
+        "I64": "q",
+        "U64": "Q",
+        "F16": "e",
+        "F32": "f",
+        "F64": "d",
+    }
     need(item.dtype in codes, f"no value decoder for {item.dtype}")
     return list(struct.unpack(f"<{count}{codes[item.dtype]}", raw))
 
@@ -65,10 +77,11 @@ def safetensors(path, *, members=None, tensor=None, start=0, count=0, return_tot
             size = os.fstat(fd).st_size
             need(0 < size <= 16 << 20, "oversized index")
             mapping = safe.parse_json(safe.read_at(fd, 0, size))["weight_map"]
-        need(isinstance(mapping, dict) and 0 < len(mapping) <= safe.MAX_TENSORS,
-             "invalid weight map")
-        need(all(safe.pathsafe(name) and name.endswith(".safetensors")
-                 for name in mapping.values()), "invalid shard name")
+        need(isinstance(mapping, dict) and 0 < len(mapping) <= safe.MAX_TENSORS, "invalid weight map")
+        need(
+            all(safe.pathsafe(name) and name.endswith(".safetensors") for name in mapping.values()),
+            "invalid shard name",
+        )
         all_members = sorted(set(mapping.values()))
         need(len(all_members) <= safe.MAX_MEMBERS, "too many shards")
         if tensor is not None:
@@ -86,13 +99,17 @@ def safetensors(path, *, members=None, tensor=None, start=0, count=0, return_tot
             meta = os.fstat(fd)
             need(stat.S_ISREG(meta.st_mode), "expected regular shard")
             entries, length, _ = safe.parse_header(
-                lambda pos, n: safe.read_at(fd, pos, n), member, meta.st_size, budget,
-                inspection=True)
+                lambda pos, n: safe.read_at(fd, pos, n), member, meta.st_size, budget, inspection=True
+            )
             budget -= length
             for name, item in entries.items():
                 need(mapping is None or mapping.get(name) == member, "shard does not match index")
-                row = dict(name=name, dtype=item.dtype, shape=list(item.shape),
-                           bytes=math.prod(item.shape) * safe.WIDTHS[item.dtype])
+                row = dict(
+                    name=name,
+                    dtype=item.dtype,
+                    shape=list(item.shape),
+                    bytes=math.prod(item.shape) * safe.WIDTHS[item.dtype],
+                )
                 if name == tensor:
                     row["values"] = safe_values(fd, item, start, count)
                 result.append(row)
@@ -108,6 +125,7 @@ def safetensors(path, *, members=None, tensor=None, start=0, count=0, return_tot
 
 def native_bundle(path, *, members, tensor=None, start=0, count=0):
     from inspect_native import inspect_weights
+
     rows = []
     for member in members:
         file = path.parent / member
@@ -116,7 +134,7 @@ def native_bundle(path, *, members, tensor=None, start=0, count=0):
         prefix = member + "/"
         args = {}
         if tensor and tensor.startswith(prefix):
-            args = dict(tensor=tensor[len(prefix):], start=start, count=count)
+            args = dict(tensor=tensor[len(prefix) :], start=start, count=count)
         for row in inspect_weights(file, **args):
             rows.append(dict(row, name=prefix + row["name"]))
         need(len(rows) <= 100000, "too many bundle tensors")
@@ -141,8 +159,9 @@ def inspect(path, options):
                 need(i < safe.MAX_MEMBERS, "too many directory entries")
                 if item.suffix.lower() in {".onnx", ".index", ".safetensors", ".hgn", ".gguf"}:
                     files.append(item)
-            if files and (all(p.suffix == ".hgn" for p in files)
-                          or all(p.suffix == ".safetensors" for p in files)):
+            if files and (
+                all(p.suffix == ".hgn" for p in files) or all(p.suffix == ".safetensors" for p in files)
+            ):
                 members = sorted(p.name for p in files)
             else:
                 need(len(files) == 1, "expected one model or a SafeTensors index")
@@ -152,12 +171,20 @@ def inspect(path, options):
     need(isinstance(options, dict), "expected options object")
     args = {}
     if set(options) == {"tensor", "start", "count"}:
-        need(valid_name(options["tensor"]) and bounded_int(options["start"], 0, 2**53-1)
-             and bounded_int(options["count"], 1, 1024), "invalid tensor slice")
+        need(
+            valid_name(options["tensor"])
+            and bounded_int(options["start"], 0, 2**53 - 1)
+            and bounded_int(options["count"], 1, 1024),
+            "invalid tensor slice",
+        )
         args = options
     else:
-        need(set(options) == {"offset", "limit"} and bounded_int(options["offset"], 0, 100000)
-             and bounded_int(options["limit"], 1, 128), "invalid inventory page")
+        need(
+            set(options) == {"offset", "limit"}
+            and bounded_int(options["offset"], 0, 100000)
+            and bounded_int(options["limit"], 1, 128),
+            "invalid inventory page",
+        )
     ext = path.suffix.lower()
     if ext == ".safetensors" or (directory and path.name == safe.INDEX):
         fmt, reader = "safetensors", safetensors
@@ -167,16 +194,20 @@ def inspect(path, options):
         args = dict(args, members=members)
     elif ext in (".gguf", ".hgn"):
         from inspect_native import inspect_weights as reader
+
         fmt = ext[1:]
     elif ext in (".onnx", ".index"):
         from inspect_graphs import inspect_weights as reader
+
         fmt = "onnx" if ext == ".onnx" else "tensorflow"
         args = dict(args, allow_external=directory)
     elif ext in (".npy", ".npz", ".pt", ".pth", ".bin"):
         from inspect_arrays import inspect_weights as reader
+
         fmt = "numpy" if ext in (".npy", ".npz") else "pytorch"
     elif ext in (".h5", ".hdf5", ".keras"):
         from inspect_hdf5 import inspect_weights as reader
+
         fmt = "keras" if ext == ".keras" else "hdf5"
     else:
         raise ValueError("unsupported weight container")
@@ -189,10 +220,16 @@ def inspect(path, options):
     need(0 < len(rows) <= 100000 and 0 < total <= 100000, "invalid tensor count")
     seen = set()
     for row in rows:
-        need(valid_name(row["name"]) and row["name"] not in seen and valid_name(row["dtype"])
-             and len(row["dtype"]) <= 128 and bounded_int(row["bytes"], 0, 2**63-1)
-             and len(row["shape"]) <= 32
-             and all(bounded_int(n, 0, 2**63-1) for n in row["shape"]), "invalid tensor metadata")
+        need(
+            valid_name(row["name"])
+            and row["name"] not in seen
+            and valid_name(row["dtype"])
+            and len(row["dtype"]) <= 128
+            and bounded_int(row["bytes"], 0, 2**63 - 1)
+            and len(row["shape"]) <= 32
+            and all(bounded_int(n, 0, 2**63 - 1) for n in row["shape"]),
+            "invalid tensor metadata",
+        )
         seen.add(row["name"])
     offset = options.get("offset", 0)
     if "tensor" in options:
@@ -202,7 +239,7 @@ def inspect(path, options):
         next_offset = None
     else:
         need(offset <= len(rows), "page beyond inventory")
-        page = rows[offset:offset + options["limit"]]
+        page = rows[offset : offset + options["limit"]]
         end = offset + len(page)
         next_offset = end if end < len(rows) else None
     return dict(format=fmt, total=total, offset=offset, next_offset=next_offset, tensors=page)

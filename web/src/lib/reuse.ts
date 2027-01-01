@@ -10,14 +10,21 @@ const plain = (v: unknown): v is Row => !!v && typeof v === 'object' && !Array.i
 export function reuse<T>(previous: unknown, next: T): T {
   if (Object.is(previous, next)) return next;
   if (Array.isArray(next) && Array.isArray(previous)) {
-    const byId = new Map(previous.flatMap((row) => plain(row) && typeof row.id === 'string' ? [[row.id, row] as const] : []));
+    const byId = new Map(
+      previous.flatMap((row) =>
+        plain(row) && typeof row.id === 'string' ? [[row.id, row] as const] : [],
+      ),
+    );
     let same = previous.length === next.length;
     for (let i = 0; i < next.length; i++) {
       const row: unknown = next[i];
-      next[i] = reuse(plain(row) && typeof row.id === 'string' ? byId.get(row.id) : previous[i], row);
+      next[i] = reuse(
+        plain(row) && typeof row.id === 'string' ? byId.get(row.id) : previous[i],
+        row,
+      );
       if (!Object.is(next[i], previous[i])) same = false;
     }
-    return same ? previous as T : next;
+    return same ? (previous as T) : next;
   }
   if (plain(next) && plain(previous)) {
     const keys = Object.keys(next);
@@ -26,7 +33,7 @@ export function reuse<T>(previous: unknown, next: T): T {
       (next as Row)[key] = reuse(previous[key], next[key]);
       if (!Object.hasOwn(previous, key) || !Object.is(next[key], previous[key])) same = false;
     }
-    return same ? previous as T : next;
+    return same ? (previous as T) : next;
   }
   return next;
 }

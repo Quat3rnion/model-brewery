@@ -10,13 +10,25 @@ SCRIPT = Path(__file__).with_name("halogen_speculation.py")
 
 def response(idx, rounds, drafted, accepted):
     empty = {"rounds": 0, "drafted": 0, "accepted": 0}
-    return {"object": "chat.completion", "model": "local", "id": f"x-{idx}",
-            "choices": [{"message": {"content": "DO NOT EXPORT"}}],
-            "timings": {"prompt_n": 3, "predicted_n": 8, "speculation": {
-                "drafter": "mtp", "rounds": rounds,
+    return {
+        "object": "chat.completion",
+        "model": "local",
+        "id": f"x-{idx}",
+        "choices": [{"message": {"content": "DO NOT EXPORT"}}],
+        "timings": {
+            "prompt_n": 3,
+            "predicted_n": 8,
+            "speculation": {
+                "drafter": "mtp",
+                "rounds": rounds,
                 "head": dict(rounds=rounds, drafted=drafted, accepted=accepted),
-                "lookup": empty, "grammar": empty}, "draft_n": drafted,
-                "draft_n_accepted": accepted}}
+                "lookup": empty,
+                "grammar": empty,
+            },
+            "draft_n": drafted,
+            "draft_n_accepted": accepted,
+        },
+    }
 
 
 class HalogenSpeculation(unittest.TestCase):
@@ -24,18 +36,24 @@ class HalogenSpeculation(unittest.TestCase):
         # Numeric fields of response #9 from the 112-request MTP benchmark.
         # Only the synthetic request ID and non-text fields remain.
         fixture = SCRIPT.parent / "fixtures/halogen-0.18.22-timing.jsonl"
-        proc = subprocess.run([sys.executable, SCRIPT, "--producer-version", "0.18.22", fixture],
-                              check=True, capture_output=True)
+        proc = subprocess.run(
+            [sys.executable, SCRIPT, "--producer-version", "0.18.22", fixture],
+            check=True,
+            capture_output=True,
+        )
         report = json.loads(proc.stdout)
         self.assertEqual(report["methods"]["head"]["accepted_per_round"], 2.75)
-        self.assertEqual(report["methods"]["lookup"]["acceptance_fraction"], 5/6)
+        self.assertEqual(report["methods"]["lookup"]["acceptance_fraction"], 5 / 6)
 
     def invoke(self, rows, *opts):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "capture.jsonl"
             path.write_text("".join(json.dumps(row) + "\n" for row in rows))
-            return subprocess.run([sys.executable, SCRIPT, "--producer-version", "0.18.22",
-                                   *opts, path], text=True, capture_output=True)
+            return subprocess.run(
+                [sys.executable, SCRIPT, "--producer-version", "0.18.22", *opts, path],
+                text=True,
+                capture_output=True,
+            )
 
     def test_partial_coverage_weighted_totals_and_no_text(self):
         missing = response(3, 0, 0, 0)
@@ -52,9 +70,13 @@ class HalogenSpeculation(unittest.TestCase):
 
     def test_invalid_reports_are_not_partially_published(self):
         item = response(1, 1, 2, 1)
-        for rows in ([item, item], [item, dict(response(2, 0, 0, 0), model="other")],
-                     [response(1, 1, 2, 3)], [dict(item, timings={"draft_n": 1})],
-                     [dict(item, timings=dict(item["timings"], draft_n_accepted=0))]):
+        for rows in (
+            [item, item],
+            [item, dict(response(2, 0, 0, 0), model="other")],
+            [response(1, 1, 2, 3)],
+            [dict(item, timings={"draft_n": 1})],
+            [dict(item, timings=dict(item["timings"], draft_n_accepted=0))],
+        ):
             with self.subTest(), self.assertRaises(subprocess.CalledProcessError):
                 proc = self.invoke(rows)
                 self.assertEqual(proc.stdout, "")

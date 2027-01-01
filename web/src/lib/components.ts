@@ -12,10 +12,26 @@ export type RoleKind = 'assets' | 'vision' | 'ngram' | 'mtp';
 export type RoleSelection = Record<RoleKind, string>;
 
 export const COMPONENT_ROLES: { kind: RoleKind; label: string; formats: string }[] = [
-  { kind: 'assets', label: 'Tokenizer and config files', formats: 'Directory with tokenizer and config files.' },
-  { kind: 'vision', label: 'Vision tower', formats: 'Role-only safetensors file, indexed safetensors directory, or HGN sidecar.' },
-  { kind: 'ngram', label: 'Engram (n-gram lookup)', formats: 'Role-only safetensors file, indexed safetensors directory, or HGN sidecar.' },
-  { kind: 'mtp', label: 'MTP draft head', formats: 'Role-only safetensors file, indexed safetensors directory, or HGN sidecar.' },
+  {
+    kind: 'assets',
+    label: 'Tokenizer and config files',
+    formats: 'Directory with tokenizer and config files.',
+  },
+  {
+    kind: 'vision',
+    label: 'Vision tower',
+    formats: 'Role-only safetensors file, indexed safetensors directory, or HGN sidecar.',
+  },
+  {
+    kind: 'ngram',
+    label: 'Engram (n-gram lookup)',
+    formats: 'Role-only safetensors file, indexed safetensors directory, or HGN sidecar.',
+  },
+  {
+    kind: 'mtp',
+    label: 'MTP draft head',
+    formats: 'Role-only safetensors file, indexed safetensors directory, or HGN sidecar.',
+  },
 ];
 
 export function roleLabel(kind: string): string {
@@ -30,7 +46,13 @@ export function roleLabel(kind: string): string {
 export function defaultText(source: Model | undefined, kind: RoleKind): string {
   if (!source) return 'Select a source first';
   if (source.kind === 'hf') return 'From the checkpoint, if it has one';
-  if (source.kind === 'hgn' || source.kind === 'hgn-v2' || source.kind === 'ht43' || source.kind === 'brewery-bundle') return 'From the bundle, if it has one';
+  if (
+    source.kind === 'hgn' ||
+    source.kind === 'hgn-v2' ||
+    source.kind === 'ht43' ||
+    source.kind === 'brewery-bundle'
+  )
+    return 'From the bundle, if it has one';
   if (source.kind === 'gguf') {
     if (kind === 'assets') return 'Required for GGUF: add matching tokenizer and config files';
     if (kind === 'ngram') return 'From the GGUF, if it has one';
@@ -40,13 +62,19 @@ export function defaultText(source: Model | undefined, kind: RoleKind): string {
 }
 
 /** Replacements on an HF source need a host that accepts component inputs. */
-export function componentBlockers(source: Model | undefined, sel: RoleSelection, host: Host | undefined): string[] {
+export function componentBlockers(
+  source: Model | undefined,
+  sel: RoleSelection,
+  host: Host | undefined,
+): string[] {
   if (!source || source.kind !== 'hf') return [];
   if (!COMPONENT_ROLES.some((r) => sel[r.kind])) return [];
   const c = capability(host, 'convert_components');
   if (c.allowed) return [];
   if (host?.reasons?.convert_components) return [host.reasons.convert_components];
-  return [`${host?.name ?? host?.id ?? 'The host'} does not accept component replacements for a Hugging Face checkpoint. Remove them or choose another host.`];
+  return [
+    `${host?.name ?? host?.id ?? 'The host'} does not accept component replacements for a Hugging Face checkpoint. Remove them or choose another host.`,
+  ];
 }
 
 export interface RoleEvidence {
@@ -86,7 +114,10 @@ export interface RoleRow {
   match: boolean | null;
 }
 
-export function roleRows(requested: RoleSelection, evidence: Partial<Record<RoleKind, RoleEvidence>> | null): RoleRow[] {
+export function roleRows(
+  requested: RoleSelection,
+  evidence: Partial<Record<RoleKind, RoleEvidence>> | null,
+): RoleRow[] {
   return COMPONENT_ROLES.map(({ kind, label }) => {
     const ev = evidence?.[kind] ?? null;
     const req = requested[kind] || null;
@@ -96,7 +127,12 @@ export function roleRows(requested: RoleSelection, evidence: Partial<Record<Role
       requested: req,
       reported: ev?.source ?? null,
       evidence: ev,
-      match: req && ev?.source === 'input' && ev.inputId ? ev.inputId === req : req && ev && ev.source !== 'input' ? false : null,
+      match:
+        req && ev?.source === 'input' && ev.inputId
+          ? ev.inputId === req
+          : req && ev && ev.source !== 'input'
+            ? false
+            : null,
     };
   });
 }
@@ -116,11 +152,15 @@ export function evidenceText(ev: RoleEvidence | null): string {
 }
 
 /** Requested replacements from an input list and its options.<kind> 0-based indexes. */
-export function selectionFrom(inputIds: string[], options: Record<string, unknown> | undefined): RoleSelection {
+export function selectionFrom(
+  inputIds: string[],
+  options: Record<string, unknown> | undefined,
+): RoleSelection {
   const sel: RoleSelection = { assets: '', vision: '', ngram: '', mtp: '' };
   for (const { kind } of COMPONENT_ROLES) {
     const i = options?.[kind];
-    if (Number.isInteger(i) && (i as number) >= 0 && (i as number) < inputIds.length) sel[kind] = inputIds[i as number];
+    if (Number.isInteger(i) && (i as number) >= 0 && (i as number) < inputIds.length)
+      sel[kind] = inputIds[i as number];
   }
   return sel;
 }

@@ -7,12 +7,22 @@ import type { JobSummary } from './types';
 const T0 = 1_800_000_000_000;
 const TOTAL = 10_000_000_000;
 const d = (completed: number, ms: number, over: Record<string, unknown> = {}): ProgressDetail =>
-  readDetail({ phase: 'hash_input', unit: 'bytes', completed, total: TOTAL, files_completed: 0, files_total: 4, updated_at_ms: T0 + ms, ...over })!;
+  readDetail({
+    phase: 'hash_input',
+    unit: 'bytes',
+    completed,
+    total: TOTAL,
+    files_completed: 0,
+    files_total: 4,
+    updated_at_ms: T0 + ms,
+    ...over,
+  })!;
 const run: JobSummary = { id: 'j1', kind: 'plan', state: 'running', input_ids: [] };
 
 /** Feed samples at 1 GB/s every second; producer time equals browser time. */
 function steady(t: RateTracker, seconds: number, over: Record<string, unknown> = {}) {
-  for (let s = 0; s <= seconds; s++) t.observe('j1', 'controller', d(s * 1e9, s * 1000, over), T0 + s * 1000, T0 + s * 1000);
+  for (let s = 0; s <= seconds; s++)
+    t.observe('j1', 'controller', d(s * 1e9, s * 1000, over), T0 + s * 1000, T0 + s * 1000);
 }
 const eta = (t: RateTracker, detail: ProgressDetail, now: number, job: JobSummary = run) =>
   phaseEtaFor(job, t.view('j1', 'controller', detail, now), detail, now);
@@ -38,7 +48,8 @@ describe('phase ETA', () => {
     steady(t, 6, { total: null });
     expect(eta(t, d(6e9, 6000, { total: null }), T0 + 6000)).toBeNull();
     const z = new RateTracker();
-    for (let s = 0; s <= 6; s++) z.observe('j1', 'controller', d(5e9, s * 1000), T0 + s * 1000, T0 + s * 1000);
+    for (let s = 0; s <= 6; s++)
+      z.observe('j1', 'controller', d(5e9, s * 1000), T0 + s * 1000, T0 + s * 1000);
     expect(eta(z, d(5e9, 6000), T0 + 6000)).toBeNull();
   });
 
@@ -98,7 +109,8 @@ describe('phase ETA', () => {
     const t = new RateTracker();
     steady(t, 6);
     // the same sample seen again by later polls does not count as suspension
-    for (let s = 7; s < 40; s += 5) t.observe('j1', 'controller', d(6e9, 6000), T0 + 6000, T0 + s * 1000);
+    for (let s = 7; s < 40; s += 5)
+      t.observe('j1', 'controller', d(6e9, 6000), T0 + 6000, T0 + s * 1000);
     t.observe('j1', 'controller', d(7e9, 41_000), T0 + 41_000, T0 + 41_000);
     expect(t.view('j1', 'controller', d(7e9, 41_000), T0 + 41_000)?.kind).toBe('rate');
   });
@@ -107,7 +119,8 @@ describe('phase ETA', () => {
     const t = new RateTracker();
     // samples 0..6 s, then nothing for 30 s producer time, then one more (browser kept polling duplicates)
     steady(t, 6);
-    for (let s = 10; s <= 36; s += 5) t.observe('j1', 'controller', d(6e9, 6000), T0 + 6000, T0 + s * 1000);
+    for (let s = 10; s <= 36; s += 5)
+      t.observe('j1', 'controller', d(6e9, 6000), T0 + 6000, T0 + s * 1000);
     const late = d(7e9, 37_000);
     t.observe('j1', 'controller', late, T0 + 37_000, T0 + 37_000);
     expect(t.view('j1', 'controller', late, T0 + 37_000)?.kind).toBe('rate'); // rate may still show, honestly labelled
@@ -116,10 +129,24 @@ describe('phase ETA', () => {
 
   it('feedRates path: legacy counter with job.updated_at gets an ETA from comparable samples', () => {
     const t = new RateTracker();
-    for (let s = 0; s <= 8; s += 2) feedRates(t, [{ ...run, progress: { done: s, total: 100, unit: 'questions' }, updated_at: T0 + s * 1000 }], null, T0 + s * 1000);
+    for (let s = 0; s <= 8; s += 2)
+      feedRates(
+        t,
+        [
+          {
+            ...run,
+            progress: { done: s, total: 100, unit: 'questions' },
+            updated_at: T0 + s * 1000,
+          },
+        ],
+        null,
+        T0 + s * 1000,
+      );
     const legacy = readDetail({ phase: 'progress', unit: 'questions', completed: 8, total: 100 })!;
     // 1 question/s, 92 left
-    expect(phaseEtaFor(run, t.view('j1', 'legacy', legacy, T0 + 8000), legacy, T0 + 8000)).toBe(92_000);
+    expect(phaseEtaFor(run, t.view('j1', 'legacy', legacy, T0 + 8000), legacy, T0 + 8000)).toBe(
+      92_000,
+    );
   });
 });
 
@@ -136,7 +163,9 @@ describe('ETA text', () => {
     expect(formatDuration(9 * 86_400_000)).toBe('more than 7 days');
   });
   it('names the phase, not the whole job', () => {
-    expect(etaText(23 * 60_000, false)).toBe('Phase time left: about 25 min (this phase only, at the measured rate)');
+    expect(etaText(23 * 60_000, false)).toBe(
+      'Phase time left: about 25 min (this phase only, at the measured rate)',
+    );
     expect(etaText(23 * 60_000, true)).toBe('about 25 min left in this phase');
     expect(etaText(null, false)).toBeNull();
   });

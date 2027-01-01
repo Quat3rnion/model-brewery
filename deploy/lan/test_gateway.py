@@ -66,9 +66,13 @@ class GatewayTest(unittest.TestCase):
     def setUpClass(cls):
         resources = contextlib.ExitStack()
         cls.addClassCleanup(resources.close)
-        state = Path(resources.enter_context(tempfile.TemporaryDirectory(
-            prefix="brewery-gateway-",
-        )))
+        state = Path(
+            resources.enter_context(
+                tempfile.TemporaryDirectory(
+                    prefix="brewery-gateway-",
+                )
+            )
+        )
         (state / "tls").mkdir(mode=0o700)
         proxy_socket = state / "upstream.sock"
         backend = resources.enter_context(UnixBackend(str(proxy_socket), Backend))
@@ -86,11 +90,29 @@ class GatewayTest(unittest.TestCase):
         template = Path(__file__).with_name("Caddyfile").read_text()
         (state / "Caddyfile").write_text(template.replace(":8443", f":{cls.port}"))
         subprocess.run(
-            ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
-             "ec_paramgen_curve:prime256v1", "-nodes", "-days", "1",
-             "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
-             "-keyout", "tls/server.key", "-out", "tls/server.crt"],
-            cwd=state, check=True, capture_output=True,
+            [
+                "openssl",
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-days",
+                "1",
+                "-subj",
+                "/CN=127.0.0.1",
+                "-addext",
+                "subjectAltName=IP:127.0.0.1",
+                "-keyout",
+                "tls/server.key",
+                "-out",
+                "tls/server.crt",
+            ],
+            cwd=state,
+            check=True,
+            capture_output=True,
         )
         cls.tls = ssl.create_default_context(cafile=state / "tls/server.crt")
         caddy = os.environ.get("CADDY", "caddy")
@@ -99,9 +121,15 @@ class GatewayTest(unittest.TestCase):
         env = {key: value for key, value in os.environ.items() if not key.startswith("BREWERY_")}
         proc = subprocess.Popen(
             [caddy, "run", "--config", "Caddyfile", "--adapter", "caddyfile"],
-            cwd=state, stdout=log, stderr=log,
-            env=dict(env, BREWERY_UPSTREAM_SOCKET=str(proxy_socket),
-                     XDG_CONFIG_HOME=str(state), XDG_DATA_HOME=str(state)),
+            cwd=state,
+            stdout=log,
+            stderr=log,
+            env=dict(
+                env,
+                BREWERY_UPSTREAM_SOCKET=str(proxy_socket),
+                XDG_CONFIG_HOME=str(state),
+                XDG_DATA_HOME=str(state),
+            ),
         )
 
         def stop():
@@ -127,12 +155,16 @@ class GatewayTest(unittest.TestCase):
             raise RuntimeError("Caddy did not start")
 
     @contextlib.contextmanager
-    def request(self, method="GET", path="/", headers=(), body=b"", *,
-                host=None, source_ip="127.0.0.1"):
-        with contextlib.closing(http.client.HTTPSConnection(
-            "127.0.0.1", self.port, context=self.tls, timeout=3,
-            source_address=(source_ip, 0),
-        )) as conn:
+    def request(self, method="GET", path="/", headers=(), body=b"", *, host=None, source_ip="127.0.0.1"):
+        with contextlib.closing(
+            http.client.HTTPSConnection(
+                "127.0.0.1",
+                self.port,
+                context=self.tls,
+                timeout=3,
+                source_address=(source_ip, 0),
+            )
+        ) as conn:
             conn.putrequest(method, path, skip_host=True)
             conn.putheader("Host", self.host if host is None else host)
             for name, value in headers:
@@ -150,10 +182,13 @@ class GatewayTest(unittest.TestCase):
                 self.assertIsNone(response.headers.get("WWW-Authenticate"))
 
     def test_direct_peer_and_exact_host(self):
-        with self.request(source_ip="127.0.0.2", headers=[
-            ("Forwarded", "for=127.0.0.1"),
-            ("X-Forwarded-For", "127.0.0.1"),
-        ]) as response:
+        with self.request(
+            source_ip="127.0.0.2",
+            headers=[
+                ("Forwarded", "for=127.0.0.1"),
+                ("X-Forwarded-For", "127.0.0.1"),
+            ],
+        ) as response:
             self.assertEqual(response.status, 403)
         for host in ("127.0.0.1", "localhost", f"127.0.0.1:0{self.port}"):
             with self.subTest(host=host), self.request(host=host) as response:
@@ -180,9 +215,13 @@ class GatewayTest(unittest.TestCase):
             ("Connection", ("sec-fetch-site",)),
             ("Connection", ("content-type",)),
         ]:
-            with self.subTest(name=name, values=values), self.request(
-                path="/api/events", headers=[(name, value) for value in values],
-            ) as response:
+            with (
+                self.subTest(name=name, values=values),
+                self.request(
+                    path="/api/events",
+                    headers=[(name, value) for value in values],
+                ) as response,
+            ):
                 self.assertEqual(response.status, 403)
 
     def test_a_link_on_another_page_opens_only_the_start_page(self):
@@ -210,9 +249,14 @@ class GatewayTest(unittest.TestCase):
             ("GET", "/", [*visit(), ("Sec-Fetch-Dest", "iframe")]),
             ("GET", "/", [*visit(), origin]),
         ]:
-            with self.subTest(method=method, path=path, headers=headers), self.request(
-                method, path, headers=headers,
-            ) as response:
+            with (
+                self.subTest(method=method, path=path, headers=headers),
+                self.request(
+                    method,
+                    path,
+                    headers=headers,
+                ) as response,
+            ):
                 self.assertEqual(response.status, 403)
 
     def test_browser_and_cli_post(self):
@@ -223,30 +267,35 @@ class GatewayTest(unittest.TestCase):
             ([("Content-Type", "application/json")], 204),
             ([("Origin", f"https://{self.host}")], 204),
             ([("Sec-Fetch-Site", "same-origin")], 204),
-            ([("Origin", "https://elsewhere.invalid"),
-              ("Content-Type", "application/json")], 403),
-            ([("Sec-Fetch-Site", "cross-site"),
-              ("Content-Type", "application/json")], 403),
+            ([("Origin", "https://elsewhere.invalid"), ("Content-Type", "application/json")], 403),
+            ([("Sec-Fetch-Site", "cross-site"), ("Content-Type", "application/json")], 403),
         ]:
-            with self.subTest(headers=headers), self.request(
-                "POST", "/api/jobs/test/cancel", headers=headers,
-            ) as response:
+            with (
+                self.subTest(headers=headers),
+                self.request(
+                    "POST",
+                    "/api/jobs/test/cancel",
+                    headers=headers,
+                ) as response,
+            ):
                 self.assertEqual(response.status, status)
 
     def test_upstream_headers(self):
-        with self.request(headers=[
-            ("Origin", f"https://{self.host}"),
-            ("Sec-Fetch-Site", "same-origin"),
-            ("Content-Type", "application/json; charset=utf-8"),
-            ("Authorization", "Bearer client-supplied"),
-            ("Proxy-Authorization", "Basic x"),
-            ("Cookie", "credential=x"),
-            ("Cookie2", "credential=x"),
-            ("Forwarded", "for=192.0.2.1"),
-            ("X-Forwarded-For", "192.0.2.1"),
-            ("X-Forwarded-Extra", "client-supplied"),
-            ("X-Real-IP", "192.0.2.1"),
-        ]) as response:
+        with self.request(
+            headers=[
+                ("Origin", f"https://{self.host}"),
+                ("Sec-Fetch-Site", "same-origin"),
+                ("Content-Type", "application/json; charset=utf-8"),
+                ("Authorization", "Bearer client-supplied"),
+                ("Proxy-Authorization", "Basic x"),
+                ("Cookie", "credential=x"),
+                ("Cookie2", "credential=x"),
+                ("Forwarded", "for=192.0.2.1"),
+                ("X-Forwarded-For", "192.0.2.1"),
+                ("X-Forwarded-Extra", "client-supplied"),
+                ("X-Real-IP", "192.0.2.1"),
+            ]
+        ) as response:
             self.assertEqual(response.status, 200)
             headers = {key.lower(): value for key, value in json.loads(response.read()).items()}
             self.assertEqual(headers["host"], "127.0.0.1:38175")
@@ -254,9 +303,18 @@ class GatewayTest(unittest.TestCase):
 
             self.assertEqual(headers["sec-fetch-site"], "same-origin")
             self.assertEqual(headers["content-type"], "application/json; charset=utf-8")
-            for name in ("authorization", "proxy-authorization", "cookie", "cookie2", "forwarded",
-                         "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto",
-                         "x-forwarded-extra", "x-real-ip"):
+            for name in (
+                "authorization",
+                "proxy-authorization",
+                "cookie",
+                "cookie2",
+                "forwarded",
+                "x-forwarded-for",
+                "x-forwarded-host",
+                "x-forwarded-proto",
+                "x-forwarded-extra",
+                "x-real-ip",
+            ):
                 self.assertNotIn(name, headers)
         with self.request() as response:
             self.assertEqual(response.status, 200)
@@ -275,9 +333,14 @@ class GatewayTest(unittest.TestCase):
                     self.assertEqual(reply.status, 200)
                     upstream = {k.lower() for k in json.loads(reply.read())}
                     self.assertNotIn("authorization", upstream)
-                with self.request(method, path, headers=headers + [
-                    ("Origin", "https://other.invalid"),
-                ]) as reply:
+                with self.request(
+                    method,
+                    path,
+                    headers=headers
+                    + [
+                        ("Origin", "https://other.invalid"),
+                    ],
+                ) as reply:
                     self.assertEqual(reply.status, 403)
 
     def test_controller_port_update(self):

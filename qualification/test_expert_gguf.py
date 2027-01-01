@@ -117,8 +117,13 @@ def fixture(arch=ARCH):
         fields.append((name, kind, scalar(kind, value)))
 
     def array(name, kind, values):
-        fields.append((name, 9, struct.pack("<IQ", kind, len(values))
-                       + b"".join(scalar(kind, value) for value in values)))
+        fields.append(
+            (
+                name,
+                9,
+                struct.pack("<IQ", kind, len(values)) + b"".join(scalar(kind, value) for value in values),
+            )
+        )
 
     def floats(name, dims, *, norm=False):
         n = 1
@@ -131,10 +136,16 @@ def fixture(arch=ARCH):
     key("general.alignment", 4, ALIGNMENT)
     key("general.name", 8, "Offline tiny MoE expert fixture")
     for name, value in {
-            "block_count": 2, "context_length": 32, "embedding_length": 32,
-            "feed_forward_length": 64, "expert_count": 4, "expert_used_count": 2,
-            "expert_feed_forward_length": expert_ff, "attention.head_count": 4,
-            "attention.head_count_kv": 2, "rope.dimension_count": 8,
+        "block_count": 2,
+        "context_length": 32,
+        "embedding_length": 32,
+        "feed_forward_length": 64,
+        "expert_count": 4,
+        "expert_used_count": 2,
+        "expert_feed_forward_length": expert_ff,
+        "attention.head_count": 4,
+        "attention.head_count_kv": 2,
+        "rope.dimension_count": 8,
     }.items():
         key(f"{arch}.{name}", 4, value)
     if arch == "qwen2moe":
@@ -191,27 +202,48 @@ class ExpertGGUFTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(dir=tempfile.gettempdir())
         self.addCleanup(self.temp.cleanup)
         root = Path(self.temp.name)
-        self.source, self.plan, self.output = [root / name for name in ("source.gguf", "plan.json", "result.gguf")]
+        self.source, self.plan, self.output = [
+            root / name for name in ("source.gguf", "plan.json", "result.gguf")
+        ]
         self.fields, self.tensors = fixture()
 
     def write_plan(self, layers, *, fields=None, tensors=None, **plan_fields):
-        self.source.write_bytes(fixture_bytes(fields if fields is not None else self.fields,
-                                              tensors if tensors is not None else self.tensors))
-        self.plan.write_text(json.dumps({
-            "schema": "brewery.expert-map.v1",
-            "source_sha256": hashlib.sha256(self.source.read_bytes()).hexdigest(),
-            "layers": layers,
-            **plan_fields,
-        }), encoding="utf-8")
+        self.source.write_bytes(
+            fixture_bytes(
+                fields if fields is not None else self.fields,
+                tensors if tensors is not None else self.tensors,
+            )
+        )
+        self.plan.write_text(
+            json.dumps(
+                {
+                    "schema": "brewery.expert-map.v1",
+                    "source_sha256": hashlib.sha256(self.source.read_bytes()).hexdigest(),
+                    "layers": layers,
+                    **plan_fields,
+                }
+            ),
+            encoding="utf-8",
+        )
 
     def run_cli(self, digest=None, *, command="apply"):
         output = [] if command == "preview" else ["--output", str(self.output)]
         return subprocess.run(
-            [sys.executable, str(TOOL), command, "--source", str(self.source),
-             "--plan", str(self.plan), "--plan-sha256",
-             digest if digest is not None else hashlib.sha256(self.plan.read_bytes()).hexdigest(),
-             *output],
-            text=True, capture_output=True, timeout=10,
+            [
+                sys.executable,
+                str(TOOL),
+                command,
+                "--source",
+                str(self.source),
+                "--plan",
+                str(self.plan),
+                "--plan-sha256",
+                digest if digest is not None else hashlib.sha256(self.plan.read_bytes()).hexdigest(),
+                *output,
+            ],
+            text=True,
+            capture_output=True,
+            timeout=10,
         )
 
     def test_reorders_packed_slices_and_router_together(self):
@@ -221,11 +253,15 @@ class ExpertGGUFTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         expected = self.tensors.copy()
         for layer, permutation in enumerate(((2, 0, 3, 1), (1, 3, 0, 2))):
-            for name, width in (("ffn_gate_inp", 128), ("ffn_gate_exps", 576),
-                                ("ffn_up_exps", 576), ("ffn_down_exps", 576)):
+            for name, width in (
+                ("ffn_gate_inp", 128),
+                ("ffn_gate_exps", 576),
+                ("ffn_up_exps", 576),
+                ("ffn_down_exps", 576),
+            ):
                 key = f"blk.{layer}.{name}.weight"
                 shape, kind, packed = self.tensors[key]
-                old = [packed[i:i + width] for i in range(0, len(packed), width)]
+                old = [packed[i : i + width] for i in range(0, len(packed), width)]
                 expected[key] = (shape, kind, b"".join(old[i] for i in permutation))
         self.assertEqual(self.output.read_bytes(), fixture_bytes(self.fields, expected))
         self.assertEqual(self.source.read_bytes(), source)
@@ -249,14 +285,22 @@ class ExpertGGUFTests(unittest.TestCase):
         self.assertLess(receipt["output_bytes"], receipt["source_bytes"])
         expected = self.tensors.copy()
         for layer, selection in enumerate(((3, 1), (0, 2))):
-            for name, width in (("ffn_gate_inp", 128), ("ffn_gate_exps", 576),
-                                ("ffn_up_exps", 576), ("ffn_down_exps", 576)):
+            for name, width in (
+                ("ffn_gate_inp", 128),
+                ("ffn_gate_exps", 576),
+                ("ffn_up_exps", 576),
+                ("ffn_down_exps", 576),
+            ):
                 key = f"blk.{layer}.{name}.weight"
                 shape, kind, packed = self.tensors[key]
-                expected[key] = ((*shape[:-1], 2), kind,
-                                 b"".join(packed[i * width:(i + 1) * width] for i in selection))
-        expected_fields = [(key, kind, scalar(kind, 2) if key == EXPERT_COUNT else value)
-                           for key, kind, value in self.fields]
+                expected[key] = (
+                    (*shape[:-1], 2),
+                    kind,
+                    b"".join(packed[i * width : (i + 1) * width] for i in selection),
+                )
+        expected_fields = [
+            (key, kind, scalar(kind, 2) if key == EXPERT_COUNT else value) for key, kind, value in self.fields
+        ]
         self.assertEqual(self.output.read_bytes(), fixture_bytes(expected_fields, expected))
         tampered = bytearray(self.output.read_bytes())
         tampered[-ALIGNMENT] ^= 1
@@ -300,23 +344,53 @@ class ExpertGGUFTests(unittest.TestCase):
         digest = hashlib.sha256(self.source.read_bytes()).hexdigest()
         calibration, holdout = (self.source.with_name(name) for name in ("calibration.json", "holdout.json"))
         common = {
-            "schema": "brewery.expert-activations.v1", "source_sha256": digest, "observer_sha256": "a" * 64,
-            "n_layers": 2, "routed_layers": [0, 1], "n_experts": 4, "top_k": 2,
+            "schema": "brewery.expert-activations.v1",
+            "source_sha256": digest,
+            "observer_sha256": "a" * 64,
+            "n_layers": 2,
+            "routed_layers": [0, 1],
+            "n_experts": 4,
+            "top_k": 2,
         }
-        positions = [{
-            str(layer): [{"expert": expert, "applied_gate": 0.5, "output_l2": float(expert + layer + 1)}
-                         for expert in pair]
-            for layer in range(2)
-        } for pair in ((0, 1), (2, 3))]
+        positions = [
+            {
+                str(layer): [
+                    {"expert": expert, "applied_gate": 0.5, "output_l2": float(expert + layer + 1)}
+                    for expert in pair
+                ]
+                for layer in range(2)
+            }
+            for pair in ((0, 1), (2, 3))
+        ]
         for path, label, tokens in (
-            (calibration, "calibration", [0, 1]), (holdout, "held-out", [2, 3]),
+            (calibration, "calibration", [0, 1]),
+            (holdout, "held-out", [2, 3]),
         ):
-            path.write_text(json.dumps(common | {
-                "split": label, "samples": [{"tokens": tokens, "positions": positions}],
-            }))
+            path.write_text(
+                json.dumps(
+                    common
+                    | {
+                        "split": label,
+                        "samples": [{"tokens": tokens, "positions": positions}],
+                    }
+                )
+            )
         result = subprocess.run(
-            [sys.executable, str(PLANNER), "reap", "--source-sha256", digest, "--calibration", str(calibration),
-             "--held-out", str(holdout), "--keep", "3"], capture_output=True, timeout=10,
+            [
+                sys.executable,
+                str(PLANNER),
+                "reap",
+                "--source-sha256",
+                digest,
+                "--calibration",
+                str(calibration),
+                "--held-out",
+                str(holdout),
+                "--keep",
+                "3",
+            ],
+            capture_output=True,
+            timeout=10,
         )
         self.assertEqual(result.returncode, 0, result.stderr.decode())
         self.plan.write_bytes(result.stdout)
@@ -366,14 +440,34 @@ class ExpertGGUFTests(unittest.TestCase):
         tensors = self.tensors.copy()
         good = tensors["blk.0.ffn_gate_exps.weight"]
         for case, fields, edits, reason in (
-            ("grouped", self.fields + [(f"{ARCH}.expert_group_count", 4, scalar(4, 2))], {},
-             "expert_group_count"),
+            (
+                "grouped",
+                self.fields + [(f"{ARCH}.expert_group_count", 4, scalar(4, 2))],
+                {},
+                "expert_group_count",
+            ),
             ("sharded", self.fields + [("split.count", 4, scalar(4, 2))], {}, "sharded GGUF"),
-            ("unknown", [(key, kind, scalar(8, "gpt-oss") if key == "general.architecture" else value)
-                         for key, kind, value in self.fields], {}, "unsupported GGUF MoE architecture"),
-            ("extra", self.fields, {"blk.1.ffn_gate_exps.scale": ((4,), 0, bytes(16))}, "unsupported GGUF tensor"),
-            ("wrong-rank", self.fields,
-             {"blk.0.ffn_gate_exps.weight": ((32, 32, 1, 4), good[1], good[2])}, "unexpected GGUF shape"),
+            (
+                "unknown",
+                [
+                    (key, kind, scalar(8, "gpt-oss") if key == "general.architecture" else value)
+                    for key, kind, value in self.fields
+                ],
+                {},
+                "unsupported GGUF MoE architecture",
+            ),
+            (
+                "extra",
+                self.fields,
+                {"blk.1.ffn_gate_exps.scale": ((4,), 0, bytes(16))},
+                "unsupported GGUF tensor",
+            ),
+            (
+                "wrong-rank",
+                self.fields,
+                {"blk.0.ffn_gate_exps.weight": ((32, 32, 1, 4), good[1], good[2])},
+                "unexpected GGUF shape",
+            ),
         ):
             with self.subTest(case=case):
                 self.write_plan(perm, fields=fields, tensors=tensors | edits)
@@ -394,17 +488,35 @@ class ExpertGGUFTests(unittest.TestCase):
         self.assertIn("GGML_CUDA:BOOL=OFF", cache)
         for backend in ("HIP", "VULKAN", "SYCL", "METAL", "OPENCL"):
             self.assertNotIn(f"GGML_{backend}:BOOL=ON", cache)
-        llama = Path(next(line.split("=", 1)[1] for line in cache if line.startswith("CMAKE_HOME_DIRECTORY:")))
+        llama = Path(
+            next(line.split("=", 1)[1] for line in cache if line.startswith("CMAKE_HOME_DIRECTORY:"))
+        )
         cpp = self.source.with_name("decode.cpp")
         probe = cpp.with_suffix("")
         cpp.write_text(LLAMA_PROBE)
         compiled = subprocess.run(
-            [os.environ.get("CXX", "c++"), "-std=c++17", "-I", str(llama / "include"),
-             "-I", str(llama / "ggml/include"), str(cpp), "-Wl,--start-group",
-             str(build / "src/libllama.a"), *(str(build / f"ggml/src/lib{name}.a")
-                                            for name in ("ggml", "ggml-cpu", "ggml-base")),
-             "-Wl,--end-group", "-fopenmp", "-ldl", "-pthread", "-o", str(probe)],
-            env={**os.environ, "TMPDIR": str(cpp.parent)}, text=True, capture_output=True, timeout=60,
+            [
+                os.environ.get("CXX", "c++"),
+                "-std=c++17",
+                "-I",
+                str(llama / "include"),
+                "-I",
+                str(llama / "ggml/include"),
+                str(cpp),
+                "-Wl,--start-group",
+                str(build / "src/libllama.a"),
+                *(str(build / f"ggml/src/lib{name}.a") for name in ("ggml", "ggml-cpu", "ggml-base")),
+                "-Wl,--end-group",
+                "-fopenmp",
+                "-ldl",
+                "-pthread",
+                "-o",
+                str(probe),
+            ],
+            env={**os.environ, "TMPDIR": str(cpp.parent)},
+            text=True,
+            capture_output=True,
+            timeout=60,
         )
         self.assertEqual(compiled.returncode, 0, compiled.stderr)
         for arch in ("qwen2moe", "qwen3moe"):
@@ -419,8 +531,12 @@ class ExpertGGUFTests(unittest.TestCase):
                 self.write_plan({"0": [3, 1], "1": [0, 2]}, fields=fields, tensors=tensors)
                 result = self.run_cli()
                 self.assertEqual(result.returncode, 0, result.stderr)
-                decoded = subprocess.run([str(probe), str(self.source), str(reordered), str(self.output)],
-                                         capture_output=True, text=True, timeout=30)
+                decoded = subprocess.run(
+                    [str(probe), str(self.source), str(reordered), str(self.output)],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
                 self.assertEqual(decoded.returncode, 0, decoded.stdout + decoded.stderr[-3000:])
                 print(f"{arch}: {decoded.stdout.strip()}")
 

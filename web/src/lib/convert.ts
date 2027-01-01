@@ -38,12 +38,19 @@ function intIn(v: number | null, min: number, max: number): boolean {
  * Inputs: [source, ...extras] for inspect/plan/convert, where options.{assets,
  * ngram,vision,mtp} hold zero-based input indexes; [source, bundle] for verify.
  */
-export function buildConvertJob(step: ConvertStep, f: ConvertForm, models: Model[], hosts: Host[] = []): { job: NewJob | null; problems: string[] } {
+export function buildConvertJob(
+  step: ConvertStep,
+  f: ConvertForm,
+  models: Model[],
+  hosts: Host[] = [],
+): { job: NewJob | null; problems: string[] } {
   const problems: string[] = [];
   const src = models.find((m) => m.id === f.source);
   if (!src) problems.push('Select a source checkpoint.');
-  else if (src.available === false) problems.push(src.reason ?? 'Select an available source checkpoint.');
-  else if (!CONVERT_SOURCE_KINDS.has(src.kind)) problems.push('The source must be a checkpoint, GGUF or HGN entry.');
+  else if (src.available === false)
+    problems.push(src.reason ?? 'Select an available source checkpoint.');
+  else if (!CONVERT_SOURCE_KINDS.has(src.kind))
+    problems.push('The source must be a checkpoint, GGUF or HGN entry.');
 
   const input_ids = f.source ? [f.source] : [];
   const options: Record<string, unknown> = {};
@@ -52,7 +59,8 @@ export function buildConvertJob(step: ConvertStep, f: ConvertForm, models: Model
     const bundle = models.find((m) => m.id === f.bundle);
     if (!bundle) problems.push('Select the bundle to verify.');
     else if (bundle.available === false) problems.push('Select an available bundle to verify.');
-    else if (!VERIFY_OUTPUT_KINDS.has(bundle.kind)) problems.push('The output must be registered as kind hgn.');
+    else if (!VERIFY_OUTPUT_KINDS.has(bundle.kind))
+      problems.push('The output must be registered as kind hgn.');
     else if (bundle.id === f.source) problems.push('Select a bundle that is not the source.');
     if (f.bundle) input_ids.push(f.bundle);
     if (f.decode_backend) options.decode_backend = f.decode_backend;
@@ -61,7 +69,9 @@ export function buildConvertJob(step: ConvertStep, f: ConvertForm, models: Model
     for (const k of EXTRA_INPUT_KINDS) {
       const id = f.extras[k];
       if (!id) continue;
-      if (!models.some(model => model.id === id && model.kind === k && model.available !== false)) {
+      if (
+        !models.some((model) => model.id === id && model.kind === k && model.available !== false)
+      ) {
         problems.push(`The ${k} input ${id} is not available. Select another entry.`);
         continue;
       }
@@ -75,9 +85,13 @@ export function buildConvertJob(step: ConvertStep, f: ConvertForm, models: Model
   }
   if (step !== 'verify') {
     if (f.profile) options.profile = f.profile;
-    for (const key of ['ht_backend', 'i4r_backend', 'q4cp_backend'] as const) if (f[key]) options[key] = f[key];
+    for (const key of ['ht_backend', 'i4r_backend', 'q4cp_backend'] as const)
+      if (f[key]) options[key] = f[key];
     if (step !== 'inspect') {
-      if (!intIn(f.seed, 0, Number.MAX_SAFE_INTEGER)) problems.push(`Seed: enter a whole number from 0 to ${Number.MAX_SAFE_INTEGER.toLocaleString('en-US')}.`);
+      if (!intIn(f.seed, 0, Number.MAX_SAFE_INTEGER))
+        problems.push(
+          `Seed: enter a whole number from 0 to ${Number.MAX_SAFE_INTEGER.toLocaleString('en-US')}.`,
+        );
       if (!intIn(f.threads, 1, 64)) problems.push('Threads must be 1 to 64.');
       if (!intIn(f.ht_beam, 1, 256)) problems.push('HT beam must be 1 to 256.');
       if (f.seed !== null) options.seed = f.seed;
@@ -96,14 +110,22 @@ export function buildConvertJob(step: ConvertStep, f: ConvertForm, models: Model
 const BACKEND_KEYS = { ht_backend: 'ht', i4r_backend: 'i4r', q4cp_backend: 'q4cp' } as const;
 
 /** Backends a host allows for one encoder; null when unrestricted. */
-export function allowedBackends(host: Host | undefined, key: keyof typeof BACKEND_KEYS): string[] | null {
+export function allowedBackends(
+  host: Host | undefined,
+  key: keyof typeof BACKEND_KEYS,
+): string[] | null {
   const lists = host?.quantization_backends;
   if (!lists || typeof lists !== 'object') return null;
   const list = (lists as Record<string, unknown>)[BACKEND_KEYS[key]];
   return Array.isArray(list) ? list.filter((x): x is string => typeof x === 'string') : null;
 }
 
-function backendProblems(step: ConvertStep, f: ConvertForm, hostId: string | undefined, hosts: Host[]): string[] {
+function backendProblems(
+  step: ConvertStep,
+  f: ConvertForm,
+  hostId: string | undefined,
+  hosts: Host[],
+): string[] {
   if (step === 'verify' || !hostId) return [];
   const host = hosts.find((h) => h.id === hostId);
   const out: string[] = [];
@@ -111,7 +133,9 @@ function backendProblems(step: ConvertStep, f: ConvertForm, hostId: string | und
     const value = f[key];
     const allowed = allowedBackends(host, key);
     if (value && allowed && !allowed.includes(value))
-      out.push(`${host?.name ?? hostId} does not allow ${value} for ${BACKEND_KEYS[key].toUpperCase()}; allowed: ${allowed.join(', ') || 'none'}.`);
+      out.push(
+        `${host?.name ?? hostId} does not allow ${value} for ${BACKEND_KEYS[key].toUpperCase()}; allowed: ${allowed.join(', ') || 'none'}.`,
+      );
   }
   return out;
 }

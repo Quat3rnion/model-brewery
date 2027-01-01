@@ -26,8 +26,11 @@ def files(home, config, units):
 
 
 def required_units(args):
-    names = ["model-brewery-lan-bridge.service", "model-brewery-lan.service",
-             "model-brewery-failure@.service"]
+    names = [
+        "model-brewery-lan-bridge.service",
+        "model-brewery-lan.service",
+        "model-brewery-failure@.service",
+    ]
     if args.standby:
         names.append("model-brewery-lan-standby.service")
     if args.tailnet:
@@ -38,9 +41,11 @@ def required_units(args):
 def bridge_problems(bridge, controller):
     """Compare the settings of the two units. The bridge refuses a controller
     with another data directory or an executable that it does not trust."""
+
     def data(unit):
-        return dict(entry.split("=", 1) for entry in shlex.split(unit["Environment"])
-                    if "=" in entry).get("BREWERY_DATA")
+        return dict(entry.split("=", 1) for entry in shlex.split(unit["Environment"]) if "=" in entry).get(
+            "BREWERY_DATA"
+        )
 
     def argv(unit):
         return shlex.split(unit["ExecStart"].partition("argv[]=")[2].partition(" ; ")[0])
@@ -57,9 +62,24 @@ def bridge_problems(bridge, controller):
 def show(config, name):
     """The loaded settings of a unit of this configuration, or None."""
     try:
-        out = subprocess.run(["systemctl", "--user", "show", name, "-p", "FragmentPath",
-                              "-p", "Environment", "-p", "ExecStart"],
-                             capture_output=True, text=True, timeout=10, check=True).stdout
+        out = subprocess.run(
+            [
+                "systemctl",
+                "--user",
+                "show",
+                name,
+                "-p",
+                "FragmentPath",
+                "-p",
+                "Environment",
+                "-p",
+                "ExecStart",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        ).stdout
     except (OSError, subprocess.SubprocessError):
         return None
     unit = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
@@ -72,8 +92,9 @@ def check(home, config, args):
     problems = 0
     required = required_units(args)
     optional = ["model-brewery-lan-standby.service", "model-brewery-tailnet.service"]
-    units = required + [name for name in optional
-                        if name not in required and (config / "systemd/user" / name).exists()]
+    units = required + [
+        name for name in optional if name not in required and (config / "systemd/user" / name).exists()
+    ]
     for source, target in files(home, config, units):
         try:
             state = "same" if target.read_bytes() == source.read_bytes() else "DIFFERS"
@@ -115,8 +136,11 @@ def install(home, config, args):
         pending.append((source, target))
     differs = [target for _, target in pending if target.exists()]
     if differs and not args.force:
-        print("These files differ from the tree. Nothing was changed. "
-              "Read them, then use --force to replace them and keep a copy:", file=sys.stderr)
+        print(
+            "These files differ from the tree. Nothing was changed. "
+            "Read them, then use --force to replace them and keep a copy:",
+            file=sys.stderr,
+        )
         for target in differs:
             print(f"  {target}", file=sys.stderr)
         return 1
@@ -132,8 +156,10 @@ def install(home, config, args):
         temporary.chmod(0o600)
         temporary.replace(target)
         print(f"wrote    {target}")
-    print("If the bridge has no activation drop-in yet, activate a release with --bridge-unit "
-          "before you restart it.")
+    print(
+        "If the bridge has no activation drop-in yet, activate a release with --bridge-unit "
+        "before you restart it."
+    )
     print("Run `systemctl --user daemon-reload`. Enable and restart the units yourself.")
     return 0
 
@@ -143,8 +169,11 @@ def main():
     parser.add_argument("command", choices=["check", "install"])
     parser.add_argument("--standby", action="store_true", help="Include the standby controller unit")
     parser.add_argument("--tailnet", action="store_true", help="Include the Tailscale gateway unit")
-    parser.add_argument("--controller", default="model-brewery-lan-standby.service",
-                        help="check: the controller unit behind the bridge")
+    parser.add_argument(
+        "--controller",
+        default="model-brewery-lan-standby.service",
+        help="check: the controller unit behind the bridge",
+    )
     parser.add_argument("--force", action="store_true", help="install: replace files that differ")
     args = parser.parse_args()
     home = Path.home()

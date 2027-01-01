@@ -378,9 +378,7 @@ class MemoryFileBackend:
     def _record_access(self, addr: int, length: int) -> None:
         if length > self.max_chunk_seen:
             self.max_chunk_seen = length
-        if length > PAGE_SIZE or (
-            length > 0 and (addr // PAGE_SIZE) != ((addr + length - 1) // PAGE_SIZE)
-        ):
+        if length > PAGE_SIZE or (length > 0 and (addr // PAGE_SIZE) != ((addr + length - 1) // PAGE_SIZE)):
             self.crossed_page = True
 
     def _find_region(self, addr: int, length: int, writable: bool) -> tuple[int, bytearray]:
@@ -746,8 +744,10 @@ def _verify_u8_packed_dtype(
         return "U8", raw_shape, False, f"Unsupported packed U8 dtype {declared or 'unknown'}"
     logical_raw = hint.get("shape")
     if logical_raw is not None:
-        if not isinstance(logical_raw, list) or not logical_raw or not all(
-            type(d) is int and d > 0 for d in logical_raw
+        if (
+            not isinstance(logical_raw, list)
+            or not logical_raw
+            or not all(type(d) is int and d > 0 for d in logical_raw)
         ):
             return "U8", raw_shape, False, "Invalid logical shape metadata for packed U8 tensor"
         logical = tuple(logical_raw)
@@ -1236,7 +1236,9 @@ def _normalize(vals: list[float]) -> list[float]:
     return [v / norm for v in vals]
 
 
-def _derive_top_svd(values: list[float], rows: int, cols: int, iterations: int = 25) -> tuple[list[float], float, list[float]]:
+def _derive_top_svd(
+    values: list[float], rows: int, cols: int, iterations: int = 25
+) -> tuple[list[float], float, list[float]]:
     if rows <= 0 or cols <= 0 or len(values) != rows * cols:
         raise ProbeError("shape_mismatch", "invalid matrix dimensions for top_svd")
     # Deterministic non-uniform start vector avoids canceling symmetric rows.
@@ -1287,7 +1289,9 @@ def _diff_patches(old_raw: bytes, new_raw: bytes) -> list[tuple[int, bytes]]:
     return patches
 
 
-def _edit_metrics(before: list[float], requested: list[float], after: list[float]) -> tuple[float, float, float]:
+def _edit_metrics(
+    before: list[float], requested: list[float], after: list[float]
+) -> tuple[float, float, float]:
     req_sq = 0.0
     sto_sq = 0.0
     max_err = 0.0
@@ -1494,9 +1498,7 @@ class LiveProbeSession:
         for win in windows:
             segments.extend(_subtract_intervals(win, cuts))
         return [
-            (rec.vaddr + s, _backend_read(self.backend, rec.vaddr + s, e - s))
-            for s, e in segments
-            if e > s
+            (rec.vaddr + s, _backend_read(self.backend, rec.vaddr + s, e - s)) for s, e in segments if e > s
         ]
 
     def _check_guards_and_recover(
@@ -1662,7 +1664,9 @@ class LiveProbeSession:
                 if use_fast_scan:
                     # On large real GPU processes, only scan >=16-byte editable tensors in the fast
                     # 16B-aligned pass so multi-GB read-only blobs and tiny scalars do not stall discovery.
-                    aligned_map: dict[int, list[tuple[TensorRecord, int, int, int, int, bytes, bytes, bytes]]] = {}
+                    aligned_map: dict[
+                        int, list[tuple[TensorRecord, int, int, int, int, bytes, bytes, bytes]]
+                    ] = {}
                     fallback_items: list[tuple[TensorRecord, int, int, int, int, bytes, bytes, bytes]] = []
                     for item in active:
                         rec, o0, _, _, alen, a0, _, _ = item
@@ -1728,9 +1732,7 @@ class LiveProbeSession:
                             if idx < 0:
                                 break
                             search_from = idx + 1
-                            _verify_hit(
-                                rec, o0, o1, o2, alen, a1, a2, vma_start, vma_end, cursor + idx - o0
-                            )
+                            _verify_hit(rec, o0, o1, o2, alen, a1, a2, vma_start, vma_end, cursor + idx - o0)
                             if len(hits[rec.name]) >= 2:
                                 break
                     if cursor + take >= vma_end:
@@ -2074,7 +2076,9 @@ class LiveProbeSession:
                     req_vals[off + c] = before_vals[off + c] + rng.gauss(0.0, std)
         elif op in {"add_vector", "project_out"}:
             spec_vec = params.get("vector", params.get("direction"))
-            coeff = _finite_float(params.get("scale", params.get("alpha", params.get("strength", 1.0))), "scale")
+            coeff = _finite_float(
+                params.get("scale", params.get("alpha", params.get("strength", 1.0))), "scale"
+            )
             if spec_vec == "top_svd":
                 u, _, v = _derive_top_svd(before_vals, rows, cols)
                 if op == "add_vector":
@@ -2222,7 +2226,9 @@ class LiveProbeSession:
                 old_raw, new_raw, before_vals, req_vals, after_vals = self._apply_bulk_edit(rec, op, params)
                 diff = _diff_patches(old_raw, new_raw)
                 old_patches = [(rel, old_raw[rel : rel + len(chunk)]) for rel, chunk in diff]
-                _, patches, bytes_modified = self._commit_diff_update(rec, edit_id, diff, old_patches, max_edit_bytes)
+                _, patches, bytes_modified = self._commit_diff_update(
+                    rec, edit_id, diff, old_patches, max_edit_bytes
+                )
             requested_norm, stored_norm, max_quant_error = _edit_metrics(before_vals, req_vals, after_vals)
             return {
                 "edit_id": edit_id,
@@ -2371,7 +2377,9 @@ class LiveProbeSession:
                 disk = self._disk_bytes(rec)
                 _backend_write(self.backend, rec.vaddr, disk)
                 if _backend_read(self.backend, rec.vaddr, rec.byte_length) != disk:
-                    raise ProbeError("restore_failed", f"live memory differs from disk after restore: {rec.name}")
+                    raise ProbeError(
+                        "restore_failed", f"live memory differs from disk after restore: {rec.name}"
+                    )
                 self._capture_tensor_guards(rec, disk)
                 self._modified.discard(rec.name)
                 restored_names.append(rec.name)
@@ -2489,7 +2497,11 @@ class StdioServer:
             raise ProbeError("invalid_params", "request 'params' must be an object")
 
         if op == "ping":
-            return {"id": req_id, "ok": True, "result": {"status": "ok", "protocol_version": PROTOCOL_VERSION}}
+            return {
+                "id": req_id,
+                "ok": True,
+                "result": {"status": "ok", "protocol_version": PROTOCOL_VERSION},
+            }
         if op == "discover":
             proc_root = Path(params.get("proc_root", "/proc"))
             return {"id": req_id, "ok": True, "result": discover_engine(proc_root).to_dict()}
@@ -2506,7 +2518,9 @@ class StdioServer:
                 or not isinstance(approved_roots, list)
                 or not all(isinstance(r, str) for r in approved_roots)
             ):
-                raise ProbeError("invalid_params", "map requires checkpoint_path, checkpoint_format, and approved_roots")
+                raise ProbeError(
+                    "invalid_params", "map requires checkpoint_path, checkpoint_format, and approved_roots"
+                )
             backend = ProcMemBackend(pid, start_ticks, proc_root=proc_root)
             self.session = LiveProbeSession(
                 checkpoint_path=Path(checkpoint_path),
@@ -2542,7 +2556,11 @@ class StdioServer:
             return {"id": req_id, "ok": True, "result": sess.apply_edit(params)}
         if op == "snapshot_net_delta":
             sess = self._require_session()
-            return {"id": req_id, "ok": True, "result": sess.snapshot_net_delta(params.get("snapshot_id", ""))}
+            return {
+                "id": req_id,
+                "ok": True,
+                "result": sess.snapshot_net_delta(params.get("snapshot_id", "")),
+            }
         if op == "apply_scaled_net_delta":
             sess = self._require_session()
             snap_id = params.get("snapshot_id", params.get("base_snapshot_id"))

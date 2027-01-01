@@ -43,8 +43,7 @@ def identify_with_reason(proc, exes, data):
         if exe.resolve(strict=True) != exe:
             return None, "exe_not_canonical"
         installed = exe.stat()
-        if (installed.st_uid != UID or not stat.S_ISREG(installed.st_mode)
-                or installed.st_mode & 0o022):
+        if installed.st_uid != UID or not stat.S_ISREG(installed.st_mode) or installed.st_mode & 0o022:
             return None, "exe_permissions_invalid"
         if not link.samefile(exe):
             return None, "exe_inode_mismatch"
@@ -101,8 +100,11 @@ def proc_address(addr):
 
 def _log_candidate_rejected(pid, reason):
     # Only bounded categories and numbers; never log environment values or paths.
-    print(json.dumps({"event": "brewery_candidate_rejected", "pid": pid, "reason": reason}),
-          file=sys.stderr, flush=True)
+    print(
+        json.dumps({"event": "brewery_candidate_rejected", "pid": pid, "reason": reason}),
+        file=sys.stderr,
+        flush=True,
+    )
 
 
 def discover(exes, data, seen_rejected=None):
@@ -132,8 +134,11 @@ def discover(exes, data, seen_rejected=None):
         return None
     proc, configured, owned = targets[0]
     address = proc_address((LOOPBACK, 0)).split(":")[0]
-    ports = [int(local.split(":")[1], 16) for local, _, state, inode in tcp4()
-             if state == "0A" and inode in owned and local.startswith(address + ":")]
+    ports = [
+        int(local.split(":")[1], 16)
+        for local, _, state, inode in tcp4()
+        if state == "0A" and inode in owned and local.startswith(address + ":")
+    ]
     if len(ports) == 1 and configured in (0, ports[0]):
         return proc, ports[0]
     return None
@@ -141,8 +146,11 @@ def discover(exes, data, seen_rejected=None):
 
 def _peer_check(local, remote, client_inode, proc, exes, data):
     """Check the accepted fd, not merely the process that owned the listener."""
-    rows = {(src, dst, inode) for src, dst, state, inode in tcp4()
-            if state == "01" and (src, dst) in ((local, remote), (remote, local))}
+    rows = {
+        (src, dst, inode)
+        for src, dst, state, inode in tcp4()
+        if state == "01" and (src, dst) in ((local, remote), (remote, local))
+    }
     if (local, remote, client_inode) not in rows:
         return "client_socket_not_visible"
     peers = {inode for src, dst, inode in rows if (src, dst) == (remote, local)}
@@ -186,7 +194,8 @@ async def dial(target, exes, data, trace):
                 while not select.select([pinned], [], [], 0)[0]:
                     trace["peer_checks"] += 1
                     trace["peer_check"] = await asyncio.to_thread(
-                        _peer_check, local, remote, client_inode, proc, exes, data)
+                        _peer_check, local, remote, client_inode, proc, exes, data
+                    )
                     if trace["peer_check"] == "verified":
                         if not select.select([pinned], [], [], 0)[0]:
                             trace["phase"] = "open_stream"
@@ -232,16 +241,31 @@ async def serve(path, exes, data, idle=IDLE_SECONDS):
         nonlocal active, sequence
         sequence += 1
         started = time.monotonic()
-        trace = dict(event="brewery_bridge_failure", connection=sequence, active=active,
-                     phase="admission", upstream_pid=int(target[0].name) if target else None,
-                     upstream_port=target[1] if target else None, to_upstream_bytes=0,
-                     from_upstream_bytes=0)
+        trace = dict(
+            event="brewery_bridge_failure",
+            connection=sequence,
+            active=active,
+            phase="admission",
+            upstream_pid=int(target[0].name) if target else None,
+            upstream_port=target[1] if target else None,
+            to_upstream_bytes=0,
+            from_upstream_bytes=0,
+        )
 
         def failure(reason, errno=None):
             # Only bounded categories and numbers. Do not inspect HTTP or log exception text.
-            print(json.dumps(dict(trace, reason=reason, errno=errno,
-                                  elapsed_ms=round((time.monotonic() - started) * 1000))),
-                  file=sys.stderr, flush=True)
+            print(
+                json.dumps(
+                    dict(
+                        trace,
+                        reason=reason,
+                        errno=errno,
+                        elapsed_ms=round((time.monotonic() - started) * 1000),
+                    )
+                ),
+                file=sys.stderr,
+                flush=True,
+            )
 
         if target is None or active >= 64:
             failure("no_verified_listener" if target is None else "connection_limit")
@@ -255,13 +279,19 @@ async def serve(path, exes, data, idle=IDLE_SECONDS):
             trace["phase"] = "relay"
             # A connection with no bytes in either direction gives its slot back.
             async with asyncio.timeout(idle) as quiet:
+
                 def touch():
                     quiet.reschedule(asyncio.get_running_loop().time() + idle)
 
-                tasks = [asyncio.create_task(copy(reader, upstream, trace, "to_upstream_bytes", touch),
-                                             name="relay_to_upstream"),
-                         asyncio.create_task(copy(incoming, writer, trace, "from_upstream_bytes", touch),
-                                             name="relay_from_upstream")]
+                tasks = [
+                    asyncio.create_task(
+                        copy(reader, upstream, trace, "to_upstream_bytes", touch), name="relay_to_upstream"
+                    ),
+                    asyncio.create_task(
+                        copy(incoming, writer, trace, "from_upstream_bytes", touch),
+                        name="relay_from_upstream",
+                    ),
+                ]
                 await asyncio.gather(*tasks)
             if trace["to_upstream_bytes"] and not trace["from_upstream_bytes"]:
                 failure("upstream_eof_without_response")
@@ -318,21 +348,36 @@ def serve_locked(path, exes, data, idle=IDLE_SECONDS):
 
 def private_dir(path):
     meta = path.stat()
-    return (path.resolve(strict=True) == path and meta.st_uid == UID
-            and stat.S_ISDIR(meta.st_mode) and stat.S_IMODE(meta.st_mode) == 0o700)
+    return (
+        path.resolve(strict=True) == path
+        and meta.st_uid == UID
+        and stat.S_ISDIR(meta.st_mode)
+        and stat.S_IMODE(meta.st_mode) == 0o700
+    )
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["serve", "status"])
-    parser.add_argument("--exe", type=Path, action="append", required=True,
-                        help="Trust this exact canonical controller executable (repeatable).")
-    parser.add_argument("--data-dir", type=Path,
-                        default=os.environ.get("BREWERY_DATA")
-                        or Path.home() / ".local/share/model-brewery/state",
-                        help="Controller data directory. Default: BREWERY_DATA.")
-    parser.add_argument("--idle-timeout", type=float, default=IDLE_SECONDS,
-                        help="Seconds without traffic before the relay closes a connection.")
+    parser.add_argument(
+        "--exe",
+        type=Path,
+        action="append",
+        required=True,
+        help="Trust this exact canonical controller executable (repeatable).",
+    )
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=os.environ.get("BREWERY_DATA") or Path.home() / ".local/share/model-brewery/state",
+        help="Controller data directory. Default: BREWERY_DATA.",
+    )
+    parser.add_argument(
+        "--idle-timeout",
+        type=float,
+        default=IDLE_SECONDS,
+        help="Seconds without traffic before the relay closes a connection.",
+    )
     parser.add_argument("--socket", type=Path, help="Private Unix socket path for the Caddy upstream.")
     args = parser.parse_args()
     if any(not exe.is_absolute() for exe in args.exe):

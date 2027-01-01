@@ -1,6 +1,9 @@
 import { test, expect } from './fixtures.mjs';
 
-test('conversion eligibility checks the destination without starting work', async ({ request, controller }) => {
+test('conversion eligibility checks the destination without starting work', async ({
+  request,
+  controller,
+}) => {
   controller.load('gguf');
   const origin = controller.origin;
   const endpoint = `${origin}/api/conversions/eligibility`;
@@ -12,9 +15,13 @@ test('conversion eligibility checks the destination without starting work', asyn
   expect(blocked.ok()).toBe(true);
   const result = await blocked.json();
   expect(result.eligible).toBe(false);
-  expect(result.reasons[0].fix_anchor).toBe('#/settings/infrastructure?host=worker-b&section=policy');
+  expect(result.reasons[0].fix_anchor).toBe(
+    '#/settings/infrastructure?host=worker-b&section=policy',
+  );
   const state = await (await request.get(`${origin}/api/state`)).json();
-  expect(state.eligibility.hosts['worker-b'].gguf_output_by_kind.gguf.reasons).toContainEqual(result.reasons[0]);
+  expect(state.eligibility.hosts['worker-b'].gguf_output_by_kind.gguf.reasons).toContainEqual(
+    result.reasons[0],
+  );
   expect(state.jobs).toEqual([]);
   expect(await (await request.get(`${origin}/api/conversions`)).json()).toEqual([]);
 });
@@ -66,8 +73,14 @@ test('keeps the last Library during an outage and recovers', async ({ page, cont
   await expect(page.getByRole('alert')).toHaveCount(0);
 });
 
-test('retries Settings after an endpoint error without disconnecting the shell', async ({ page, controller }) => {
-  controller.respond('GET', '/api/settings', { status: 503, json: { error: 'Fixture settings outage' } });
+test('retries Settings after an endpoint error without disconnecting the shell', async ({
+  page,
+  controller,
+}) => {
+  controller.respond('GET', '/api/settings', {
+    status: 503,
+    json: { error: 'Fixture settings outage' },
+  });
   await controller.open(page, 'settings');
   await expect(page.getByRole('alert')).toContainText('Fixture settings outage');
   await expect(page.getByText('Connected', { exact: true })).toBeVisible();
@@ -77,11 +90,27 @@ test('retries Settings after an endpoint error without disconnecting the shell',
   expect(controller.requests('GET', '/api/settings')).toHaveLength(2);
 });
 
-test('mock controller matches canonically identical submissions and rejects conflicting keys', async ({ request, controller: c }) => {
-  const post = data => request.post(`${c.origin}/api/jobs`, { data, headers: { 'Idempotency-Key': 'mock-check' } });
-  const a = await post({ kind: 'inspect', input_ids: ['source-a'], options: { seed: 1, threads: 2 } });
-  const b = await post({ options: { threads: 2, seed: 1 }, input_ids: ['source-a'], kind: 'inspect' });
-  const d = await post({ kind: 'inspect', input_ids: ['source-a'], options: { seed: 2, threads: 2 } });
+test('mock controller matches canonically identical submissions and rejects conflicting keys', async ({
+  request,
+  controller: c,
+}) => {
+  const post = (data) =>
+    request.post(`${c.origin}/api/jobs`, { data, headers: { 'Idempotency-Key': 'mock-check' } });
+  const a = await post({
+    kind: 'inspect',
+    input_ids: ['source-a'],
+    options: { seed: 1, threads: 2 },
+  });
+  const b = await post({
+    options: { threads: 2, seed: 1 },
+    input_ids: ['source-a'],
+    kind: 'inspect',
+  });
+  const d = await post({
+    kind: 'inspect',
+    input_ids: ['source-a'],
+    options: { seed: 2, threads: 2 },
+  });
   expect(a.status()).toBe(201);
   expect(b.status()).toBe(200);
   expect(await b.json()).toEqual({ id: (await a.json()).id });

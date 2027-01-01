@@ -16,13 +16,16 @@ const union = (types) => {
 };
 const group = (type) => (/[|&]/.test(type) ? `(${type})` : type);
 // A branch that only adds constraints gives a type nothing.
-const shapes = (schema) => ['$ref', 'type', 'const', 'enum', 'properties', 'oneOf', 'anyOf', 'allOf']
-  .some((word) => word in schema);
+const shapes = (schema) =>
+  ['$ref', 'type', 'const', 'enum', 'properties', 'oneOf', 'anyOf', 'allOf'].some(
+    (word) => word in schema,
+  );
 
 function object(schema) {
   const required = new Set(schema.required);
-  const fields = Object.entries(schema.properties ?? {})
-    .map(([name, value]) => `${key(name)}${required.has(name) ? '' : '?'}: ${type(value)}`);
+  const fields = Object.entries(schema.properties ?? {}).map(
+    ([name, value]) => `${key(name)}${required.has(name) ? '' : '?'}: ${type(value)}`,
+  );
   const extra = schema.additionalProperties;
   if (!fields.length) {
     return `Record<string, ${typeof extra === 'object' ? type(extra) : extra === false ? 'never' : 'unknown'}>`;
@@ -42,7 +45,11 @@ function type(schema) {
     const own = (name) => {
       if (name === 'object') return object(schema);
       if (name === 'array') return `${group(type(schema.items ?? true))}[]`;
-      return { string: 'string', integer: 'number', number: 'number', boolean: 'boolean', null: 'null' }[name] ?? 'unknown';
+      return (
+        { string: 'string', integer: 'number', number: 'number', boolean: 'boolean', null: 'null' }[
+          name
+        ] ?? 'unknown'
+      );
     };
     parts.push(union((names.length ? names : ['object']).map(own)));
   }
@@ -58,19 +65,24 @@ function type(schema) {
 }
 
 export function types() {
-  const lines = Object.entries(schemas).map(([name, schema]) => `export type ${name} = ${type(schema)};`);
+  const lines = Object.entries(schemas).map(
+    ([name, schema]) => `export type ${name} = ${type(schema)};`,
+  );
   return `// Generated from api/openapi.json by web/scripts/contract.mjs. Do not edit.\n${lines.join('\n')}\n`;
 }
 
 const code = (values) => values.map((value) => `\`${value}\``).join(', ');
-const table = (head, rows) => [head, head.map(() => '---'), ...rows]
-  .map((row) => `| ${row.join(' | ')} |`).join('\n');
+const table = (head, rows) =>
+  [head, head.map(() => '---'), ...rows].map((row) => `| ${row.join(' | ')} |`).join('\n');
 const resolve = (schema) => (schema.$ref ? schemas[schema.$ref.split('/').at(-1)] : schema);
-const property = (schema, name) => resolve(schema).properties?.[name]
-  ?? (resolve(schema).allOf ?? []).map((part) => property(part, name)).find(Boolean);
+const property = (schema, name) =>
+  resolve(schema).properties?.[name] ??
+  (resolve(schema).allOf ?? []).map((part) => property(part, name)).find(Boolean);
 
 export function tables() {
-  const variants = new Map(schemas.NewJob.oneOf.map((variant) => [property(variant, 'kind').const, variant]));
+  const variants = new Map(
+    schemas.NewJob.oneOf.map((variant) => [property(variant, 'kind').const, variant]),
+  );
   const internal = schemas.Job.properties.kind.anyOf.find((branch) => branch.enum).enum;
   const jobs = schemas.JobKind.enum.map((kind) => {
     const variant = variants.get(kind);
@@ -115,7 +127,8 @@ export function outputs() {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const stale = outputs().filter((file) => file.present !== file.wanted);
   if (process.argv.includes('--check')) {
-    for (const file of stale) console.error(`${file.path} is not current. Run: npm run contract (in web/)`);
+    for (const file of stale)
+      console.error(`${file.path} is not current. Run: npm run contract (in web/)`);
     process.exit(stale.length ? 1 : 0);
   }
   for (const file of stale) writeFileSync(fileURLToPath(new URL(file.path, root)), file.wanted);

@@ -5,6 +5,7 @@ payload, excluding container padding. Row codes precede their F16 scale/bias
 pairs. Container validation, checksums and publication are not part of this
 helper.
 """
+
 from dataclasses import dataclass
 import math
 import struct
@@ -66,8 +67,9 @@ def candidates(payload, rows, cols, row, col):
         value = _decode(code, cell.scale, cell.bias)
         if value != cell.value and (value not in codes or code % 2 < codes[value] % 2):
             codes[value] = code
-    return tuple(Patch(cell.offset, cell.code, code, cell.value, value, value)
-                 for value, code in codes.items())
+    return tuple(
+        Patch(cell.offset, cell.code, code, cell.value, value, value) for value, code in codes.items()
+    )
 
 
 def plan_patch(payload, rows, cols, row, col, op, value):

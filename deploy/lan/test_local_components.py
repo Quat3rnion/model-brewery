@@ -27,22 +27,39 @@ class Admission(unittest.TestCase):
             vision = components / "vision.safetensors"
             vision.touch()
             name = "model.layers.0.fixture.weight"
-            body = {"schema": 1, "name": "fixture é", "architecture": "qwen4_exp",
-                    "catalog_sha256": "a" * 64, "base": "v2", "overrides": {name: "ht43"}}
-            revision = hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False,
-                                                 separators=(",", ":")).encode()).hexdigest()
+            body = {
+                "schema": 1,
+                "name": "fixture é",
+                "architecture": "qwen4_exp",
+                "catalog_sha256": "a" * 64,
+                "base": "v2",
+                "overrides": {name: "ht43"},
+            }
+            revision = hashlib.sha256(
+                json.dumps(body, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+            ).hexdigest()
+
             def inp(path, kind):
                 return {"host": "local-components", "path": str(path), "kind": kind}
-            catalog = {"catalog_sha256": "a" * 64, "architecture": "qwen4_exp",
-                       "tensors": [{"name": name, "editable": True}]}
-            with patch.multiple(ops, COMPONENTS=components, STATE=state, HOME=root), \
-                    patch.object(ops, "source_path", return_value=source), \
-                    patch.object(ops, "read_catalog", return_value=catalog, create=True), \
-                    patch.object(ops, "ram_available", return_value=20 << 30), \
-                    patch.object(ops, "disk_available", return_value=300_000_000_000):
+
+            catalog = {
+                "catalog_sha256": "a" * 64,
+                "architecture": "qwen4_exp",
+                "tensors": [{"name": name, "editable": True}],
+            }
+            with (
+                patch.multiple(ops, COMPONENTS=components, STATE=state, HOME=root),
+                patch.object(ops, "source_path", return_value=source),
+                patch.object(ops, "read_catalog", return_value=catalog, create=True),
+                patch.object(ops, "ram_available", return_value=20 << 30),
+                patch.object(ops, "disk_available", return_value=300_000_000_000),
+            ):
                 for kind in ("inspect", "plan", "convert", "verify"):
-                    job = {"kind": kind, "inputs": [inp(source, "hf")],
-                           "options": {"profile_recipe": {**body, "revision": revision}}}
+                    job = {
+                        "kind": kind,
+                        "inputs": [inp(source, "hf")],
+                        "options": {"profile_recipe": {**body, "revision": revision}},
+                    }
                     if kind == "verify":
                         job["inputs"].append(inp(output, "hgn"))
                         job["options"]["decode_backend"] = "cpu"
@@ -75,18 +92,26 @@ class Admission(unittest.TestCase):
             components.mkdir()
             vision = components / "vision.safetensors"
             vision.touch()
-            job = {"kind": "convert", "inputs": [
-                {"host": "local-components", "kind": "hf", "path": str(source)},
-                {"host": "local-components", "kind": "vision", "path": str(vision)},
-            ], "options": {"vision": 1}}
+            job = {
+                "kind": "convert",
+                "inputs": [
+                    {"host": "local-components", "kind": "hf", "path": str(source)},
+                    {"host": "local-components", "kind": "vision", "path": str(vision)},
+                ],
+                "options": {"vision": 1},
+            }
             req = {"op": "prepare", "action": "start", "job": job}
-            with patch.multiple(ops, COMPONENTS=components, HOME=root), \
-                    patch.object(ops, "source_path", return_value=source):
+            with (
+                patch.multiple(ops, COMPONENTS=components, HOME=root),
+                patch.object(ops, "source_path", return_value=source),
+            ):
                 with patch.object(ops, "ram_available", return_value=1):
                     with self.assertRaisesRegex(ValueError, "16 GiB"):
                         ops.precheck(req)
-                with patch.object(ops, "ram_available", return_value=20 << 30), \
-                        patch.object(ops, "disk_available", return_value=300_000_000_000):
+                with (
+                    patch.object(ops, "ram_available", return_value=20 << 30),
+                    patch.object(ops, "disk_available", return_value=300_000_000_000),
+                ):
                     ops.precheck(req)
                     job["inputs"][0]["host"] = "local-sm120"
                     with self.assertRaisesRegex(ValueError, "Library alias"):
@@ -110,11 +135,14 @@ class Admission(unittest.TestCase):
         self.assertEqual(config["pinned_publication"]["source"], source)
         self.assertEqual(config["source_roots"], [source, str(ops.COMPONENTS)])
         self.assertEqual(config["engine_env"]["BREWERY_COMPONENT_CPU_ONLY"], "1")
-        self.assertNotEqual(config["engine_env"]["BREWERY_CUSTOM_CONVERTER"],
-                            config["engine_env"]["BREWERY_CONVERTER"])
+        self.assertNotEqual(
+            config["engine_env"]["BREWERY_CUSTOM_CONVERTER"], config["engine_env"]["BREWERY_CONVERTER"]
+        )
         self.assertNotIn("BREWERY_EXPECTED_SOURCE_SHA256", config["engine_env"])
         allowed = {k for k, v in dispatch["hosts"]["local-components"]["capabilities"].items() if v}
-        self.assertEqual(allowed, {"inspect", "plan", "convert", "verify", "convert_components", "custom_profiles"})
+        self.assertEqual(
+            allowed, {"inspect", "plan", "convert", "verify", "convert_components", "custom_profiles"}
+        )
 
 
 if __name__ == "__main__":

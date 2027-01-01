@@ -13,7 +13,16 @@ import tempfile
 import time
 
 from weight_space_acceptance import (
-    ARB, REPO, FIXTURES, PINS, RUNNER, SAFE, require, save, setup, sha,
+    ARB,
+    REPO,
+    FIXTURES,
+    PINS,
+    RUNNER,
+    SAFE,
+    require,
+    save,
+    setup,
+    sha,
 )
 from acceptance_effects import require_efficacy
 from acceptance_common import binary_hashes
@@ -37,8 +46,9 @@ def facts():
     require(sha(source) == PINS[source], "CounterFact source hash mismatch")
     rows = {x["case_id"]: x for x in json.loads(source.read_text())}
     subset = [rows[i]["requested_rewrite"] for i in CASE_IDS]
-    return [{"subject": r["subject"], "prompt": r["prompt"],
-             "target": r["target_new"]["str"]} for r in subset]
+    return [
+        {"subject": r["subject"], "prompt": r["prompt"], "target": r["target_new"]["str"]} for r in subset
+    ]
 
 
 def targeted_rows(ids):
@@ -56,8 +66,10 @@ def exact_scores(parent, child, ids):
     rows = targeted_rows(ids)
     _, before = checks.score(RUNNER, parent, 4, rows)
     _, after = checks.score(RUNNER, child, 4, rows)
-    require(all(a.tokens == b.tokens for k in before for a, b in zip(before[k], after[k], strict=True)),
-            "paired edit prompt token mismatch")
+    require(
+        all(a.tokens == b.tokens for k in before for a, b in zip(before[k], after[k], strict=True)),
+        "paired edit prompt token mismatch",
+    )
     a, b = checks.aggregate(before), checks.aggregate(after)
     return {k: {"before": a[k][0], "after": b[k][0], "delta": b[k][0] - a[k][0]} for k in a}
 
@@ -68,9 +80,14 @@ def runtime_paths(args):
     if args.backend == "rocm":
         root = args.rocm_runtime
         manifest = ROCM_MANIFEST.read_text().splitlines()
-        libraries = [line.split(maxsplit=1)[1].lstrip("*").removeprefix("./")
-                     for line in manifest if line.strip()]
-        return root, root / "lib", tuple(path.removeprefix("lib/") for path in libraries if path.startswith("lib/"))
+        libraries = [
+            line.split(maxsplit=1)[1].lstrip("*").removeprefix("./") for line in manifest if line.strip()
+        ]
+        return (
+            root,
+            root / "lib",
+            tuple(path.removeprefix("lib/") for path in libraries if path.startswith("lib/")),
+        )
     return RUNTIME, LIBRARIES, LIBRARY_NAMES
 
 
@@ -80,19 +97,29 @@ async def exercise(base, run, args):
     from mcp.client.streamable_http import streamable_http_client
 
     targets = facts()
-    async with httpx.AsyncClient(trust_env=False, timeout=120) as http, \
-            streamable_http_client(base + "/mcp", http_client=http) as (read, write, _), \
-            ClientSession(read, write) as client:
+    async with (
+        httpx.AsyncClient(trust_env=False, timeout=120) as http,
+        streamable_http_client(base + "/mcp", http_client=http) as (read, write, _),
+        ClientSession(read, write) as client,
+    ):
         # Only the isolated operator bootstrap is outside MCP. There is no
         # publish, approval, or direct controller access to the edited weights.
-        response = await http.post(base + "/api/admin/actions", json={
-            "action": "set_weight_editor", "worker": "local", "revision": 0, "enabled": True,
-        })
+        response = await http.post(
+            base + "/api/admin/actions",
+            json={
+                "action": "set_weight_editor",
+                "worker": "local",
+                "revision": 0,
+                "enabled": True,
+            },
+        )
         require(response.status_code == 200, f"isolated operator bootstrap: {response.text}")
         await client.initialize()
         catalog = {tool.name for tool in (await client.list_tools()).tools}
-        require(all(f"{name}_edit" in catalog for name in METHODS) and "approve" not in catalog,
-                "incorrect MCP edit catalog")
+        require(
+            all(f"{name}_edit" in catalog for name in METHODS) and "approve" not in catalog,
+            "incorrect MCP edit catalog",
+        )
 
         async def call(tool, **params):
             r = await client.call_tool(tool, params)
@@ -129,25 +156,34 @@ async def exercise(base, run, args):
         assets_id = await register("assets", run / "assets")
         parent = await submit("create_scratch", "parent", parent_id=safe_id, parent_sha256=PINS[SAFE])
         parent_id, parent_sha = parent["id"], parent["sha256"]
-        parent_gguf = await wait(await submit("convert_scratch_gguf", "parent-gguf", id=parent_id,
-                                          sha256=parent_sha, assets_id=assets_id), "parent-gguf")
+        parent_gguf = await wait(
+            await submit(
+                "convert_scratch_gguf", "parent-gguf", id=parent_id, sha256=parent_sha, assets_id=assets_id
+            ),
+            "parent-gguf",
+        )
         root = run / "state/scratch"
         parent_path = root / parent_id / "model.gguf"
         require(sha(parent_path) == parent_gguf["gguf"]["sha256"], "private parent pin mismatch")
         gpu = args.backend != "cpu"
         runtime, libraries, names = runtime_paths(args)
-        report = {"qualification": "not release-qualified", "parent_safetensors": parent_sha,
-                  "parent_gguf": parent_gguf["gguf"]["sha256"],
-                  "backend": args.backend, "lanternfish_sha256": sha(runtime / "lanternfish"),
-                  "binary_sha256": binary_hashes(args.bins),
-                  "library_sha256": {n: sha(libraries / n) for n in names},
-                  "methods": {}}
+        report = {
+            "qualification": "not release-qualified",
+            "parent_safetensors": parent_sha,
+            "parent_gguf": parent_gguf["gguf"]["sha256"],
+            "backend": args.backend,
+            "lanternfish_sha256": sha(runtime / "lanternfish"),
+            "binary_sha256": binary_hashes(args.bins),
+            "library_sha256": {n: sha(libraries / n) for n in names},
+            "methods": {},
+        }
 
-        for method in (args.method or METHODS):
+        for method in args.method or METHODS:
             ids = CASE_IDS[:1] if method == "rome" else CASE_IDS
             layers = [12] if method == "rome" else [10, 12]
-            write = dict(id=parent_id, sha256=parent_sha, layers=layers,
-                         facts=targets[:len(ids)], steps=args.steps)
+            write = dict(
+                id=parent_id, sha256=parent_sha, layers=layers, facts=targets[: len(ids)], steps=args.steps
+            )
             if gpu:
                 write["backend"] = args.backend
             job = await submit(method + "_edit", method, **write)
@@ -158,47 +194,75 @@ async def exercise(base, run, args):
             require(child_sha != parent_sha, "unexpected unchanged child")
             revision = await call("get_scratch", id=child_id)
             locate = revision["provenance"]["locate_edit"]
-            require(dict(locate["runtime_libraries"]) == report["library_sha256"],
-                    "scratch runtime library pins do not match")
+            require(
+                dict(locate["runtime_libraries"]) == report["library_sha256"],
+                "scratch runtime library pins do not match",
+            )
             if gpu:
                 audit = locate["provenance"]
                 device = "ROCm0" if args.backend == "rocm" else r"CUDA[0-9]+"
-                require(audit["backend"] == args.backend and re.fullmatch(device, audit["device"]),
-                        f"edit did not report the {args.backend} device")
+                require(
+                    audit["backend"] == args.backend and re.fullmatch(device, audit["device"]),
+                    f"edit did not report the {args.backend} device",
+                )
                 save(args.evidence, f"{method}-provenance", locate)
                 log = run / "state/local-edit/local/worker/jobs" / job["id"] / "engine-stderr.log"
                 (args.evidence / f"{method}-admission.log").write_bytes(log.read_bytes())
             diff = await call("diff_tensors", a=parent_id, b=child_id)
             expected = {f"model.layers.{layer}.mlp.down_proj.weight" for layer in layers}
-            require({t["name"] for t in diff["tensors"] if t["changed_elements"]} == expected
-                    and all(t["dtype"] == "BF16" for t in diff["tensors"]), "unexpected edited tensors or dtype")
-            await wait(await submit("convert_scratch_gguf", method + "-gguf", id=child_id,
-                                    sha256=child_sha, assets_id=assets_id), method + "-gguf")
-            await wait(await submit("run_checks", method + "-checks", id=child_id, sha256=child_sha),
-                       method + "-checks")
+            require(
+                {t["name"] for t in diff["tensors"] if t["changed_elements"]} == expected
+                and all(t["dtype"] == "BF16" for t in diff["tensors"]),
+                "unexpected edited tensors or dtype",
+            )
+            await wait(
+                await submit(
+                    "convert_scratch_gguf",
+                    method + "-gguf",
+                    id=child_id,
+                    sha256=child_sha,
+                    assets_id=assets_id,
+                ),
+                method + "-gguf",
+            )
+            await wait(
+                await submit("run_checks", method + "-checks", id=child_id, sha256=child_sha),
+                method + "-checks",
+            )
             bundle = await call("get_checks", id=child_id)
             measured = bundle["measured_report"]
-            require(bundle["integrity"]["status"] == "passed"
-                    and all(measured.get(k) for k in ("parent_generation", "child_generation"))
-                    and len(measured["metrics"]) == 17, "W4 checks incomplete")
+            require(
+                bundle["integrity"]["status"] == "passed"
+                and all(measured.get(k) for k in ("parent_generation", "child_generation"))
+                and len(measured["metrics"]) == 17,
+                "W4 checks incomplete",
+            )
             child_path = root / child_id / "model.gguf"
             exact = exact_scores(parent_path, child_path, ids)
             require_efficacy(method, exact)
             summary = {
-                "case_ids": list(ids), "layers": layers, "steps": args.steps,
+                "case_ids": list(ids),
+                "layers": layers,
+                "steps": args.steps,
                 "optimization_nll": result["optimization_nll"],
                 "targeted_counterfact": exact,
-                "common_case_7": exact if method == "rome" else exact_scores(parent_path, child_path, CASE_IDS[:1]),
-                "w4_metrics": measured["metrics"], "integrity": bundle["integrity"],
+                "common_case_7": exact
+                if method == "rome"
+                else exact_scores(parent_path, child_path, CASE_IDS[:1]),
+                "w4_metrics": measured["metrics"],
+                "integrity": bundle["integrity"],
                 "smoke": [measured[k] for k in ("parent_generation", "child_generation")],
-                "child": child_sha, "tensors": sorted(expected),
+                "child": child_sha,
+                "tensors": sorted(expected),
                 "locate_edit": locate,
             }
             report["methods"][method] = summary
             save(args.evidence, "report", report)
             await submit("discard_scratch", method + "-discard", id=child_id)
-        require(sha(SAFE) == parent_sha and sha(parent_path) == report["parent_gguf"],
-                "parent changed during editing")
+        require(
+            sha(SAFE) == parent_sha and sha(parent_path) == report["parent_gguf"],
+            "parent changed during editing",
+        )
         await submit("discard_scratch", "parent-discard", id=parent_id)
 
 
@@ -206,34 +270,39 @@ async def run_acceptance(run, args):
     env = setup(args, run)
     config = run / "worker.json"
     doc = json.loads(config.read_text())
-    doc["engine_env"].update({
-        "BREWERY_LANTERNFISH_EDIT": str(RUNTIME / "lanternfish"),
-        "BREWERY_LANTERNFISH_EDIT_LIB_DIR": str(LIBRARIES),
-        "BREWERY_CPU_THREADS": "6",
-    })
+    doc["engine_env"].update(
+        {
+            "BREWERY_LANTERNFISH_EDIT": str(RUNTIME / "lanternfish"),
+            "BREWERY_LANTERNFISH_EDIT_LIB_DIR": str(LIBRARIES),
+            "BREWERY_CPU_THREADS": "6",
+        }
+    )
     if args.backend != "cpu":
         runtime, libraries, _ = runtime_paths(args)
         tag = args.backend.upper()
         doc["admission"] = str(args.gpu_admission)
-        doc["engine_env"].update({
-            "BREWERY_ALLOW_GPU_LOAD": "1",
-            f"BREWERY_LANTERNFISH_EDIT_{tag}": str(runtime / "lanternfish"),
-            f"BREWERY_LANTERNFISH_EDIT_{tag}_LIB_DIR": str(libraries),
-        })
+        doc["engine_env"].update(
+            {
+                "BREWERY_ALLOW_GPU_LOAD": "1",
+                f"BREWERY_LANTERNFISH_EDIT_{tag}": str(runtime / "lanternfish"),
+                f"BREWERY_LANTERNFISH_EDIT_{tag}_LIB_DIR": str(libraries),
+            }
+        )
         if args.backend == "rocm":
             doc["engine_env"]["HIP_VISIBLE_DEVICES"] = args.hip_visible_devices
     config.write_text(json.dumps(doc))
     path = args.evidence / "controller.log"
     with path.open("w") as log:
         controller = await asyncio.create_subprocess_exec(
-            args.bins / "brewery", env=env, cwd=REPO, stdin=subprocess.DEVNULL,
-            stdout=log, stderr=log)
+            args.bins / "brewery", env=env, cwd=REPO, stdin=subprocess.DEVNULL, stdout=log, stderr=log
+        )
         try:
             deadline = time.monotonic() + 180
             while time.monotonic() < deadline:
                 require(controller.returncode is None, f"controller exited; see {path}")
-                match = re.search(r"^brewery listening on (http://127\.0\.0\.1:(\d+))$",
-                                  path.read_text(), re.M)
+                match = re.search(
+                    r"^brewery listening on (http://127\.0\.0\.1:(\d+))$", path.read_text(), re.M
+                )
                 if match:
                     require(int(match[2]) not in {0, 3000, 4095, 4141}, "unsafe port")
                     await exercise(match[1], run, args)
@@ -257,22 +326,34 @@ def main():
     parser.add_argument("--web-dist", type=Path, default=ARB / "w8-accept/web")
     parser.add_argument("--method", choices=METHODS, action="append")
     parser.add_argument("--backend", choices=("cpu", "cuda", "rocm"), default="cpu")
-    parser.add_argument("--gpu-admission", type=Path,
-                        help="Trusted host wrapper for CUDA or ROCm. It must take the shared GPU lock.")
+    parser.add_argument(
+        "--gpu-admission",
+        type=Path,
+        help="Trusted host wrapper for CUDA or ROCm. It must take the shared GPU lock.",
+    )
     parser.add_argument("--rocm-runtime", type=Path, help="Pinned ROCm package with SHA256SUMS.")
     parser.add_argument("--hip-visible-devices", default="0", help="HIP mask for ROCm acceptance.")
     parser.add_argument("--steps", type=int, choices=range(1, 33), default=16)
     args = parser.parse_args()
-    require(args.evidence.is_absolute() and args.evidence.is_relative_to(ARB), "use an absolute evidence directory under /arboretum")
+    require(
+        args.evidence.is_absolute() and args.evidence.is_relative_to(ARB),
+        "use an absolute evidence directory under /arboretum",
+    )
     require(not args.evidence.exists(), "use a new evidence directory")
     if args.backend != "cpu":
-        require(args.gpu_admission is not None and args.gpu_admission.is_absolute()
-                and os.access(args.gpu_admission, os.X_OK), "use an absolute GPU admission wrapper")
+        require(
+            args.gpu_admission is not None
+            and args.gpu_admission.is_absolute()
+            and os.access(args.gpu_admission, os.X_OK),
+            "use an absolute GPU admission wrapper",
+        )
     if args.backend == "cuda":
         subprocess.run(["sha256sum", "-c", CUDA_MANIFEST], cwd=CUDA_RUNTIME, check=True)
     if args.backend == "rocm":
-        require(args.rocm_runtime is not None and args.rocm_runtime.is_absolute(),
-                "use an absolute ROCm package path")
+        require(
+            args.rocm_runtime is not None and args.rocm_runtime.is_absolute(),
+            "use an absolute ROCm package path",
+        )
         subprocess.run(["sha256sum", "-c", ROCM_MANIFEST], cwd=args.rocm_runtime, check=True)
     for path, pin in PINS.items():
         require(sha(path) == pin, f"pin mismatch: {path}")

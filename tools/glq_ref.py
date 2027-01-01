@@ -28,8 +28,12 @@ SOURCES = {
     "trellis": "34b8bb5c4f8588eb50a9cdeecaa473ff0be0fd137f1badc2215754defbee9f1c",
 }
 LAYOUT = {
-    "quant_method": "glq", "codebook": "trellis", "variant": "3inst",
-    "trellis_layout": "kernel", "codesz": 16, "block_diagonal": True,
+    "quant_method": "glq",
+    "codebook": "trellis",
+    "variant": "3inst",
+    "trellis_layout": "kernel",
+    "codesz": 16,
+    "block_diagonal": True,
 }
 RATES = {2: (2,), 3: (3,), 4: (4,), 5: (4, 1), 6: (4, 2), 7: (4, 3), 8: (4, 4)}
 M, N = 32, 64
@@ -39,8 +43,11 @@ PREFIX = "model.layers.0.self_attn.q_proj."
 def read_recipe(config):
     """Check the quantization config for the block-diagonal 3INST kernel subset."""
     q = config.get("quantization_config") if isinstance(config, dict) else None
-    if (not isinstance(q, dict) or q.get("block_diagonal") is not True
-            or any(q.get(key) != value for key, value in LAYOUT.items())):
+    if (
+        not isinstance(q, dict)
+        or q.get("block_diagonal") is not True
+        or any(q.get(key) != value for key, value in LAYOUT.items())
+    ):
         raise ValueError("expected block-diagonal GLQ 3INST kernel metadata")
     bpw = q.get("bpw")
     if type(bpw) not in (int, float) or bpw not in RATES:
@@ -61,8 +68,7 @@ def _upstream(source):
         files[name] = (path, data)
     if any(key == "glq" or key.startswith("glq.") for key in sys.modules):
         raise ValueError("run the reference probe in a process without an imported GLQ package")
-    if any(importlib.util.find_spec(dep) is not None
-           for dep in ("triton", "fast_hadamard_transform")):
+    if any(importlib.util.find_spec(dep) is not None for dep in ("triton", "fast_hadamard_transform")):
         raise ValueError("run with a CPU environment without optional Triton/Hadamard extensions")
     package = ModuleType("glq")
     package.__path__ = []
@@ -86,7 +92,8 @@ def _components(tensors, stages, torch):
     """Validate the exact native component set, dtypes, tile widths, and scales."""
     fields = {
         "trellis_packed": (torch.int16, (M * N // 256, 16 * stages[0])),
-        "SU": (torch.float16, (M,)), "SV": (torch.float16, (N,)),
+        "SU": (torch.float16, (M,)),
+        "SV": (torch.float16, (N,)),
         "Wscale": (torch.float32, ()),
     }
     if len(stages) == 2:
@@ -117,8 +124,10 @@ def _decode_stage(raw, K):
         rbase, cbase = divmod(block, N // 32)
         for slot in range(4):
             start = (block * 32 * 4 + slot) * K
-            chunks = [int.from_bytes(raw[offset:offset + K], "little")
-                      for offset in range(start, start + 32 * 4 * K, 4 * K)]
+            chunks = [
+                int.from_bytes(raw[offset : offset + K], "little")
+                for offset in range(start, start + 32 * 4 * K, 4 * K)
+            ]
             for lane, chunk in enumerate(chunks):
                 continuation = chunks[(lane + 1) % 32]
                 if K == 1:
@@ -129,11 +138,11 @@ def _decode_stage(raw, K):
                 row = rbase * 32 + (slot & 1) * 16 + lane // 4
                 col = cbase * 32 + (slot >> 1) * 16 + (lane % 4) * 2
                 for j in range(8):
-                    state = (window >> (K * (8 - j))) & 0xffff
-                    pattern = ((state * 89226354 + 64248484) & 0x8fff8fff) ^ 0x3b603b60
+                    state = (window >> (K * (8 - j))) & 0xFFFF
+                    pattern = ((state * 89226354 + 64248484) & 0x8FFF8FFF) ^ 0x3B603B60
                     low, high = struct.unpack("<ee", struct.pack("<I", pattern))
                     # The add is rounded to FP16 before promotion to FP32.
-                    value, = struct.unpack("<e", struct.pack("<e", low + high))
+                    (value,) = struct.unpack("<e", struct.pack("<e", low + high))
                     i = (row + (j & 2) * 4) * N + col + (j & 4) * 2 + (j & 1)
                     weights[i] = value
     return weights
@@ -173,8 +182,10 @@ def probe(source, bpw):
                 save_file({PREFIX + k: v for k, v in artifacts.items()}, pack)
                 reloaded = load_file(pack, device="cpu")
                 decoded_stages = read_recipe(json.loads(metadata.read_text(encoding="utf-8")))
-            if any(key not in reloaded or not torch.equal(value, reloaded[key])
-                   for key, value in ((PREFIX + k, v) for k, v in artifacts.items())):
+            if any(
+                key not in reloaded or not torch.equal(value, reloaded[key])
+                for key, value in ((PREFIX + k, v) for k, v in artifacts.items())
+            ):
                 raise ValueError("GLQ native component changed on disk")
             components = _components(reloaded, decoded_stages, torch)
             packed = [components["trellis_packed"]]
@@ -184,8 +195,9 @@ def probe(source, bpw):
                 packed.append(components["trellis_packed2"])
                 scales.append(components["inv_resid_scale2"].item())
                 try:
-                    _components({k: v for k, v in reloaded.items()
-                                 if k != PREFIX + "trellis_packed2"}, stages, torch)
+                    _components(
+                        {k: v for k, v in reloaded.items() if k != PREFIX + "trellis_packed2"}, stages, torch
+                    )
                 except ValueError:
                     dropped_residual_refused = True
                 if not dropped_residual_refused:
@@ -211,9 +223,14 @@ def probe(source, bpw):
             if not torch.allclose(restored, encoded, rtol=1e-6, atol=1e-6):
                 raise ValueError("restored GLQ matrix differs from encoder reconstruction")
             return {
-                "scope": "single_matrix_cpu_codec", "upstream_revision": REVISION, "bpw": bpw,
-                "shape": [M, N], "stage_bits": list(stages), "packed_bytes": [len(x) for x in raw],
-                "normalized_decode": "bit_exact", "restored_decode": "matches_encoder",
+                "scope": "single_matrix_cpu_codec",
+                "upstream_revision": REVISION,
+                "bpw": bpw,
+                "shape": [M, N],
+                "stage_bits": list(stages),
+                "packed_bytes": [len(x) for x in raw],
+                "normalized_decode": "bit_exact",
+                "restored_decode": "matches_encoder",
                 "dropped_residual_refused": dropped_residual_refused,
                 "restored_max_abs_difference": (restored - encoded).abs().max().item(),
             }
@@ -224,8 +241,9 @@ def probe(source, bpw):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help=f"local GLQ source tree pinned to {REVISION}")
-    parser.add_argument("--bpw", type=int, choices=RATES,
-                        help="one rate to test (default: all seven legal integer rates)")
+    parser.add_argument(
+        "--bpw", type=int, choices=RATES, help="one rate to test (default: all seven legal integer rates)"
+    )
     args = parser.parse_args()
     try:
         results = [probe(args.source, bpw) for bpw in (RATES if args.bpw is None else (args.bpw,))]

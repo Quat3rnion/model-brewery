@@ -20,9 +20,18 @@ class Settings(unittest.TestCase):
                         ops.precheck({"op": op, "action": "start", "job": {}, "settings": changed})
                 # A configured job meets the same job checks as a plain one.
                 with patch.object(ops, gate, side_effect=ValueError("job check")) as check:
-                    with patch.object(local_gguf, "job_config", return_value=None), self.assertRaisesRegex(ValueError, "job check"):
-                        ops.precheck({"op": "prepare_configured", "action": "start", "job": {"kind": "inspect"},
-                                      "settings": {"overrides": {}}})
+                    with (
+                        patch.object(local_gguf, "job_config", return_value=None),
+                        self.assertRaisesRegex(ValueError, "job check"),
+                    ):
+                        ops.precheck(
+                            {
+                                "op": "prepare_configured",
+                                "action": "start",
+                                "job": {"kind": "inspect"},
+                                "settings": {"overrides": {}},
+                            }
+                        )
                     self.assertEqual(check.call_count, 1)
                 with self.assertRaises(ValueError):
                     ops.precheck({"op": "cleanup"})
@@ -31,7 +40,9 @@ class Settings(unittest.TestCase):
         for ops in (local_components, local_gguf):
             for text, wanted in (("12", "12"), (None, "4")):
                 env = {k: v for k, v in os.environ.items() if k != "BREWERY_CPU_THREADS"}
-                with patch.dict(os.environ, {**env, **({"BREWERY_CPU_THREADS": text} if text else {})}, clear=True):
+                with patch.dict(
+                    os.environ, {**env, **({"BREWERY_CPU_THREADS": text} if text else {})}, clear=True
+                ):
                     self.assertEqual(ops.cpu_threads(), wanted)
             for bad in ("0", "x", "4;id", "99999"):
                 with patch.dict(os.environ, {"BREWERY_CPU_THREADS": bad}), self.assertRaises(ValueError):

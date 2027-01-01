@@ -12,7 +12,10 @@ const ONE_COLUMN = '(max-width: 960px)';
 export class DetailFocus {
   #picked = false;
 
-  constructor(id: () => string | null, private heading: () => HTMLElement | null | undefined) {
+  constructor(
+    id: () => string | null,
+    private heading: () => HTMLElement | null | undefined,
+  ) {
     keyed(id, () => {
       if (this.#picked) void this.show();
       this.#picked = false;

@@ -16,11 +16,21 @@ describe('lora form helpers', () => {
     const form = defaultLoraForm();
     expect(loraFormBlockers(form)).toEqual([]);
 
-    expect(loraFormBlockers({ ...form, maxRank: '0' })).toContain('Max rank must be an integer from 1 to 512.');
-    expect(loraFormBlockers({ ...form, maxRank: '513' })).toContain('Max rank must be an integer from 1 to 512.');
-    expect(loraFormBlockers({ ...form, energyThreshold: '0' })).toContain('Energy threshold must be greater than 0 and at most 1.');
-    expect(loraFormBlockers({ ...form, energyThreshold: '1.5' })).toContain('Energy threshold must be greater than 0 and at most 1.');
-    expect(loraFormBlockers({ ...form, architecture: 'Bad Arch!' })).toContain('Architecture must use lowercase letters, digits, underscores, or hyphens.');
+    expect(loraFormBlockers({ ...form, maxRank: '0' })).toContain(
+      'Max rank must be an integer from 1 to 512.',
+    );
+    expect(loraFormBlockers({ ...form, maxRank: '513' })).toContain(
+      'Max rank must be an integer from 1 to 512.',
+    );
+    expect(loraFormBlockers({ ...form, energyThreshold: '0' })).toContain(
+      'Energy threshold must be greater than 0 and at most 1.',
+    );
+    expect(loraFormBlockers({ ...form, energyThreshold: '1.5' })).toContain(
+      'Energy threshold must be greater than 0 and at most 1.',
+    );
+    expect(loraFormBlockers({ ...form, architecture: 'Bad Arch!' })).toContain(
+      'Architecture must use lowercase letters, digits, underscores, or hyphens.',
+    );
   });
 
   it('builds request omitting empty architecture and formats counts', () => {
@@ -35,7 +45,10 @@ describe('lora form helpers', () => {
       non_matrix_policy: 'error',
       exact_only: false,
     });
-    expect(buildScratchLoraRequest(SHA, { ...base, format: 'both', architecture: ' qwen4exp ' }).architecture).toBe('qwen4exp');
+    expect(
+      buildScratchLoraRequest(SHA, { ...base, format: 'both', architecture: ' qwen4exp ' })
+        .architecture,
+    ).toBe('qwen4exp');
     expect(formatParams(420)).toBe('420');
     expect(formatParams(12500)).toBe('12.5K');
     expect(formatParams(2_500_000)).toBe('2.50M');
@@ -81,7 +94,9 @@ describe('lora form helpers', () => {
     } satisfies LoraExport;
 
     expect(isLoraExportReply(exp)).toBe(true);
-    expect(isLoraExportReply({ id: 'job-1', kind: 'scratch_export_lora', state: 'queued' })).toBe(false);
+    expect(isLoraExportReply({ id: 'job-1', kind: 'scratch_export_lora', state: 'queued' })).toBe(
+      false,
+    );
     expect(unregisteredFormats(exp)).toEqual(['gguf']);
   });
 });

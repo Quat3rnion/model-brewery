@@ -124,8 +124,10 @@ def load_qtip(source):
 def fused_registry(source):
     # Read the shape table as data, without importing the CUDA extension.
     tree = ast.parse(source["lib/codebook/__init__.py"])
-    value, = (
-        stmt.value for stmt in tree.body if isinstance(stmt, ast.Assign)
+    (value,) = (
+        stmt.value
+        for stmt in tree.body
+        if isinstance(stmt, ast.Assign)
         and any(isinstance(t, ast.Name) and t.id == "kernels" for t in stmt.targets)
     )
     return ast.literal_eval(value)
@@ -169,34 +171,53 @@ def round_trip(torch, safe, qtip, registry, fixture_data, mode, L, K, V, Q):
     normalized = rotated_w / scale
     hat_w, indices = qtip.ldlq(normalized, lower, cb, args, buf_cols=n, for_kernel=swizzled)
     packed = cb.pack_trellis(
-        indices.reshape(m // TILE, TILE, n // TILE, TILE // V)
-        .transpose(1, 2).reshape(-1, TILE * TILE // V)
+        indices.reshape(m // TILE, TILE, n // TILE, TILE // V).transpose(1, 2).reshape(-1, TILE * TILE // V)
     )
     if swizzled:
         # Checkpoint byte swizzle from upstream finetune.py, as distinct
         # from the per-tile element permutation done inside upstream LDLQ.
         packed = (
-            packed.view(torch.uint8).reshape(-1, 2).flip(-1)
+            packed.view(torch.uint8)
+            .reshape(-1, 2)
+            .flip(-1)
             .reshape(m // 32, 2, n // 32, 2, TILE * TILE // 8, K)
-            .permute(0, 2, 4, 3, 1, 5).flip(-1).contiguous()
-            .flatten().view(torch.int16).reshape(packed.shape)
+            .permute(0, 2, 4, 3, 1, 5)
+            .flip(-1)
+            .contiguous()
+            .flatten()
+            .view(torch.int16)
+            .reshape(packed.shape)
         )
     else:
         packed = packed.view(torch.int16)
     error = normalized - hat_w
     proxy_err = torch.trace(error @ rotated_h @ error.T) / torch.trace(normalized @ rotated_h @ normalized.T)
     layer = {
-        "trellis": packed, "SU": su.half(), "SV": sv.half(), "Wscale": scale,
-        "rcp": torch.tensor(0), "tp_rank": torch.tensor(1), "proxy_err": proxy_err,
+        "trellis": packed,
+        "SU": su.half(),
+        "SV": sv.half(),
+        "Wscale": scale,
+        "rcp": torch.tensor(0),
+        "tp_rank": torch.tensor(1),
+        "proxy_err": proxy_err,
     }
     if tlut is not None:
         layer["tlut"] = tlut
     # SafeTensors fixture envelope, not upstream .pt or a complete HF model.
     # Upstream unpack_quip receives the restored native layer fields.
-    payload = safe.save(layer, metadata={
-        "upstream_commit": PIN, "decode_mode": mode, "L": str(L), "K": str(K),
-        "V": str(V), "tlut_bits": str(Q), "td_x": str(TILE), "td_y": str(TILE),
-    })
+    payload = safe.save(
+        layer,
+        metadata={
+            "upstream_commit": PIN,
+            "decode_mode": mode,
+            "L": str(L),
+            "K": str(K),
+            "V": str(V),
+            "tlut_bits": str(Q),
+            "td_x": str(TILE),
+            "td_y": str(TILE),
+        },
+    )
     restored = safe.load(payload)
     if set(restored) != set(layer) or any(not torch.equal(v, restored[k]) for k, v in layer.items()):
         raise ValueError("SafeTensors fixture did not preserve native fields")
@@ -220,8 +241,14 @@ def round_trip(torch, safe, qtip, registry, fixture_data, mode, L, K, V, Q):
             f"reconstruction={reconstruction_max_abs}, linear={linear_max_abs}, proxy_err={proxy_err.item()}"
         )
     return {
-        "decode_mode": mode, "L": L, "K": K, "V": V, "tlut_bits": Q,
-        "td_x": TILE, "td_y": TILE, "weight_shape": [m, n],
+        "decode_mode": mode,
+        "L": L,
+        "K": K,
+        "V": V,
+        "tlut_bits": Q,
+        "td_x": TILE,
+        "td_y": TILE,
+        "weight_shape": [m, n],
         "packing": "cuda_swizzled" if swizzled else "reference",
         "trellis_bytes": packed.numel() * packed.element_size(),
         "fixture_bytes": len(payload),
@@ -232,7 +259,8 @@ def round_trip(torch, safe, qtip, registry, fixture_data, mode, L, K, V, Q):
         },
         "reconstruction_max_abs": reconstruction_max_abs,
         "reconstruction_compare_dtype": "float16",
-        "linear_max_abs": linear_max_abs, "proxy_err": proxy_err.item(),
+        "linear_max_abs": linear_max_abs,
+        "proxy_err": proxy_err.item(),
     }
 
 
@@ -253,12 +281,18 @@ def probe(source):
         data = fixture(torch, qtip)
         rows = [round_trip(torch, safe, qtip, registry, data, *params) for params in parameters]
     return {
-        "upstream": UPSTREAM, "upstream_commit": PIN,
-        "torch_version": torch.__version__, "fixture_format": "safetensors",
+        "upstream": UPSTREAM,
+        "upstream_commit": PIN,
+        "torch_version": torch.__version__,
+        "fixture_format": "safetensors",
         "scope": "synthetic single matrix CPU reference, no tensor parallelism or finetuning",
         "calibration": {
-            "kind": "synthetic_input_second_moment", "samples": SAMPLES, "seed": SEED,
-            "sigma_reg": SIGMA, "scale_override": SCALE_OVERRIDE, "fields": ["flatH", "n", "ct"],
+            "kind": "synthetic_input_second_moment",
+            "samples": SAMPLES,
+            "seed": SEED,
+            "sigma_reg": SIGMA,
+            "scale_override": SCALE_OVERRIDE,
+            "fields": ["flatH", "n", "ct"],
             "model_calibration": "not run; approved corpus and model inputs required",
             "upstream_hessian_script": "quantize_llama/input_hessian_llama.py",
             "upstream_corpus": "togethercomputer/RedPajama-Data-1T-Sample",
@@ -266,7 +300,12 @@ def probe(source):
         },
         "gpu_kernel_executed": False,
         "upstream_fused_matvec_registry": {
-            "mode": "quantlut_sym", "L": 16, "V": 2, "tlut_bits": 9, "td_x": 16, "td_y": 16,
+            "mode": "quantlut_sym",
+            "L": 16,
+            "V": 2,
+            "tlut_bits": 9,
+            "td_x": 16,
+            "td_y": 16,
             "shape_order": ["out_features", "batch", "in_features", "K"],
             "registered_shapes": registry,
         },

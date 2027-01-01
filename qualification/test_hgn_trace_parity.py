@@ -1,4 +1,5 @@
 """Acceptance boundaries for comparison against Halogen rows."""
+
 import unittest
 
 from hgn_trace_parity import parity_passes

@@ -1,8 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MAX_BACKOFF_MS, Poller, SLOW_MS, TIMEOUT_MS } from './poller';
 
-beforeEach(() => { vi.useFakeTimers(); });
-afterEach(() => { vi.useRealTimers(); });
+beforeEach(() => {
+  vi.useFakeTimers();
+});
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 type Pending = { signal: AbortSignal; answer: (v: string) => void; fail: (e: Error) => void };
 function setup(every: () => number | null = () => 1000) {

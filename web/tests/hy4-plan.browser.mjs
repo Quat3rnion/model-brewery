@@ -5,26 +5,49 @@ import { svelte } from '@sveltejs/vite-plugin-svelte';
 import { createServer } from 'vite';
 
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || 'playwright');
-const server = await createServer({ root: fileURLToPath(new URL('../', import.meta.url)),
-  configFile: false, plugins: [svelte()], server: { host: '127.0.0.1', port: 0 } });
-const models = ['ordinary', 'planner'].map(host => ({ id: `library-${host}`, kind: 'hf',
-  host, name: `Checkpoint on ${host}`, path: `/models/${host}` }));
-const writes = [], errors = [];
+const server = await createServer({
+  root: fileURLToPath(new URL('../', import.meta.url)),
+  configFile: false,
+  plugins: [svelte()],
+  server: { host: '127.0.0.1', port: 0 },
+});
+const models = ['ordinary', 'planner'].map((host) => ({
+  id: `library-${host}`,
+  kind: 'hf',
+  host,
+  name: `Checkpoint on ${host}`,
+  path: `/models/${host}`,
+}));
+const writes = [],
+  errors = [];
 let browser;
 try {
   await server.listen();
   browser = await chromium.launch({ executablePath: process.env.CHROMIUM_BIN });
   const page = await browser.newPage();
   page.setDefaultTimeout(4000);
-  page.on('pageerror', e => errors.push(e.message));
-  await page.route('**/api/**', route => {
-    const req = route.request(), path = new URL(req.url()).pathname;
-    if (req.method() === 'GET') return route.fulfill({ json: path === '/api/state' ? {
-      hosts: [{ id: 'ordinary', capabilities: { plan: true } }, { id: 'planner', capabilities: { plan: true, hy4_plan: true } }],
-      models, jobs: [], prompts: [],
-    } : [] });
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.route('**/api/**', (route) => {
+    const req = route.request(),
+      path = new URL(req.url()).pathname;
+    if (req.method() === 'GET')
+      return route.fulfill({
+        json:
+          path === '/api/state'
+            ? {
+                hosts: [
+                  { id: 'ordinary', capabilities: { plan: true } },
+                  { id: 'planner', capabilities: { plan: true, hy4_plan: true } },
+                ],
+                models,
+                jobs: [],
+                prompts: [],
+              }
+            : [],
+      });
     writes.push({ path, key: req.headers()['idempotency-key'], body: req.postDataJSON() });
-    return writes.length === 1 ? route.fulfill({ status: 503, json: { error: 'Response interrupted' } })
+    return writes.length === 1
+      ? route.fulfill({ status: 503, json: { error: 'Response interrupted' } })
       : route.fulfill({ json: { id: 'plan-job', state: 'queued' } });
   });
   await page.goto(`${server.resolvedUrls.local[0]}#/convert`);
@@ -32,12 +55,18 @@ try {
     if (!process.env.HY4_CAPTURE) return;
     for (const width of [390, 1280]) {
       await page.setViewportSize({ width, height: 900 });
-      await page.screenshot({ path: `${process.env.HY4_CAPTURE}/${label}-${width}.png`, fullPage: true });
+      await page.screenshot({
+        path: `${process.env.HY4_CAPTURE}/${label}-${width}.png`,
+        fullPage: true,
+      });
     }
   }
   await page.getByRole('heading', { name: 'Convert', exact: true }).waitFor();
   const diagnostics = page.locator('summary').filter({ hasText: 'Individual steps (diagnostics)' });
-  const disclosure = diagnostics.locator('..').locator('summary').filter({ hasText: 'Hy4 metadata plan' });
+  const disclosure = diagnostics
+    .locator('..')
+    .locator('summary')
+    .filter({ hasText: 'Hy4 metadata plan' });
   await disclosure.waitFor({ state: 'hidden' });
   await capture('closed');
   await diagnostics.press('Enter');
@@ -52,7 +81,13 @@ try {
     await panel.getByRole('option', { name: new RegExp(`Checkpoint on ${host}`) }).click();
     assert.equal(await button.isDisabled(), host === 'ordinary');
   }
-  for (const text of ['blk.1.ffn_down_exps.weight', 'Q8_0', '224,927,386,624', '/models/planner', 'b2498eba']) {
+  for (const text of [
+    'blk.1.ffn_down_exps.weight',
+    'Q8_0',
+    '224,927,386,624',
+    '/models/planner',
+    'b2498eba',
+  ]) {
     assert((await panel.innerText()).includes(text), text);
   }
   assert.equal(writes.length, 0);
@@ -65,8 +100,12 @@ try {
   assert.equal(writes.length, 2);
   assert.match(writes[0].key, /^[A-Za-z0-9._-]{1,128}$/);
   assert.deepEqual(writes[0], writes[1]);
-  assert.deepEqual(writes[1].body, { kind: 'plan', host: 'planner', input_ids: ['library-planner'],
-    options: { hy4_overrides: { 'blk.1.ffn_down_exps.weight': 'Q8_0' } } });
+  assert.deepEqual(writes[1].body, {
+    kind: 'plan',
+    host: 'planner',
+    input_ids: ['library-planner'],
+    options: { hy4_overrides: { 'blk.1.ffn_down_exps.weight': 'Q8_0' } },
+  });
   assert.equal(writes[1].path, '/api/jobs');
   await capture('opened');
   assert.deepEqual(errors, []);

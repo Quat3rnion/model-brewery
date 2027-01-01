@@ -91,9 +91,13 @@ def read_trace(path, remaining_bytes, seen):
     digest = hashlib.sha256(data).hexdigest()
     require(digest not in seen, "duplicate trace SHA-256")
     try:
-        trace = json.loads(data.decode("utf-8"), object_pairs_hook=unique_object,
-                           parse_constant=invalid_constant, parse_float=parse_float,
-                           parse_int=parse_int)
+        trace = json.loads(
+            data.decode("utf-8"),
+            object_pairs_hook=unique_object,
+            parse_constant=invalid_constant,
+            parse_float=parse_float,
+            parse_int=parse_int,
+        )
     except (UnicodeError, json.JSONDecodeError, RecursionError) as error:
         raise TraceError("invalid replay JSON") from error
     return trace, digest, len(data)
@@ -116,14 +120,12 @@ def integer(value, label, lo=0, hi=U64_MAX):
 
 
 def text(value, label, limit=4096):
-    require(isinstance(value, str) and len(value) <= limit and bool(value.strip()),
-            f"{label}: invalid text")
+    require(isinstance(value, str) and len(value) <= limit and bool(value.strip()), f"{label}: invalid text")
     return value
 
 
 def sha256(value, label):
-    require(isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{64}", value),
-            f"{label}: invalid SHA-256")
+    require(isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{64}", value), f"{label}: invalid SHA-256")
     return value.lower()
 
 
@@ -149,8 +151,7 @@ def model_identity(raw):
         "top_k": integer(model["top_k"], "model.top_k"),
     }
     top_k, n_experts = result["top_k"], result["n_experts"]
-    require(top_k <= n_experts and (top_k == 0) == (n_experts == 0),
-            "invalid model routing dimensions")
+    require(top_k <= n_experts and (top_k == 0) == (n_experts == 0), "invalid model routing dimensions")
     return result
 
 
@@ -168,16 +169,16 @@ def runtime_identity(raw_build, raw_execution, prefill, decode):
 
     execution = obj(raw_execution, "execution")
     backend = execution["backend"]
-    layers = integer(execution["requested_gpu_layers"], "execution.requested_gpu_layers",
-                     lo=-1, hi=I32_MAX)
+    layers = integer(execution["requested_gpu_layers"], "execution.requested_gpu_layers", lo=-1, hi=I32_MAX)
     device = execution["device"]
     if backend == "cpu":
         require(layers == 0 and device is None, "invalid CPU execution identity")
     else:
         require(backend == "gpu" and layers != 0, "invalid execution backend or GPU layers")
         obj(device, "execution.device")
-        device = {key: text(device[key], f"execution.device.{key}")
-                  for key in ("name", "description", "backend")} | {"id": device["id"]}
+        device = {
+            key: text(device[key], f"execution.device.{key}") for key in ("name", "description", "backend")
+        } | {"id": device["id"]}
         if device["id"] is not None:
             text(device["id"], "execution.device.id")
         require(device["backend"].strip().lower() not in ("cpu", "rpc"), "invalid GPU device")
@@ -198,13 +199,22 @@ def runtime_identity(raw_build, raw_execution, prefill, decode):
         )
 
     identity = {
-        "backend": backend, "requested_gpu_layers": layers,
-        "lanternfish_version": version, "lanternfish_sha256": lanternfish,
+        "backend": backend,
+        "requested_gpu_layers": layers,
+        "lanternfish_version": version,
+        "lanternfish_sha256": lanternfish,
     }
     # Keep potentially host-specific paths and device details out of the report.
-    identity["sha256"] = hashlib.sha256(compact_json(identity | {
-        "llama_system_info": system, "runtime_libraries": library_hashes, "device": device,
-    }).encode("ascii")).hexdigest()
+    identity["sha256"] = hashlib.sha256(
+        compact_json(
+            identity
+            | {
+                "llama_system_info": system,
+                "runtime_libraries": library_hashes,
+                "device": device,
+            }
+        ).encode("ascii")
+    ).hexdigest()
     return identity
 
 
@@ -228,10 +238,12 @@ class Phase:
             "selections": self.selections,
             "experts": [
                 {
-                    "expert": index, "selections": entry.selections,
+                    "expert": index,
+                    "selections": entry.selections,
                     "observed_positions": self.observed,
                     "selection_fraction": entry.selections / self.observed,
-                    "weight_samples": entry.selections, "weight_sum": entry.weight_sum,
+                    "weight_samples": entry.selections,
+                    "weight_sum": entry.weight_sum,
                     "weight_mean": entry.weight_sum / entry.selections,
                 }
                 for index, entry in sorted(self.experts.items())
@@ -250,20 +262,24 @@ class Pool:
     def add(self, path):
         trace, digest, size = read_trace(path, MAX_POOL_BYTES - self.input_bytes, self.seen)
         obj(trace, "trace")
-        require(integer(trace["schema_version"], "schema_version") == 1,
-                "expected Lanternfish replay schema_version 1")
-        model = model_identity(trace["model"])
-        n_layers, width, vocab, top_k = (
-            model["n_layers"], model["hidden"], model["vocab"], model["top_k"]
+        require(
+            integer(trace["schema_version"], "schema_version") == 1,
+            "expected Lanternfish replay schema_version 1",
         )
+        model = model_identity(trace["model"])
+        n_layers, width, vocab, top_k = (model["n_layers"], model["hidden"], model["vocab"], model["top_k"])
         tokens = [array(trace[key], key) for key in ("prefill_tokens", "decode_tokens")]
         prefill, decode = map(len, tokens)
         count = prefill + decode
-        require(prefill > 0 and count <= MAX_TOKENS,
-                f"expected nonempty prefill and at most {MAX_TOKENS} total tokens")
+        require(
+            prefill > 0 and count <= MAX_TOKENS,
+            f"expected nonempty prefill and at most {MAX_TOKENS} total tokens",
+        )
         slots = count * (vocab + n_layers * (width + 2 * top_k + 3))
-        require(slots <= MAX_SCALARS and self.scalar_slots + slots <= MAX_POOL_SCALARS,
-                "trace or pooled scalar slot limit exceeded")
+        require(
+            slots <= MAX_SCALARS and self.scalar_slots + slots <= MAX_POOL_SCALARS,
+            "trace or pooled scalar slot limit exceeded",
+        )
         for phase_tokens in tokens:
             for token in phase_tokens:
                 integer(token, "token ID", hi=min(vocab - 1, I32_MAX))
@@ -271,8 +287,10 @@ class Pool:
         tokenizer = {"identity_source": "embedded_gguf", "model_sha256": model["sha256"], "vocab": vocab}
         runtime = runtime_identity(trace["build"], trace["execution"], prefill, decode)
         if self.traces:
-            require(model == self.model and tokenizer == self.tokenizer,
-                    "different model or tokenizer identity; cannot pool traces")
+            require(
+                model == self.model and tokenizer == self.tokenizer,
+                "different model or tokenizer identity; cannot pool traces",
+            )
             require(runtime == self.runtime, "different runtime identity; cannot pool traces")
         else:
             self.model, self.runtime, self.tokenizer = model, runtime, tokenizer
@@ -282,8 +300,10 @@ class Pool:
             phase = "prefill" if i < prefill else "decode"
             label = f"position {i}"
             obj(position, label)
-            require(integer(position["position"], label) == i and position["phase"] == phase,
-                    f"{label}: incorrect index or phase")
+            require(
+                integer(position["position"], label) == i and position["phase"] == phase,
+                f"{label}: incorrect index or phase",
+            )
             logits = array(position["logits"], f"{label} logits", vocab)
             require(all(map(finite_f32, logits)), f"{label}: invalid logit")
             for j, layer in enumerate(array(position["layers"], f"{label} layers", n_layers)):
@@ -306,8 +326,10 @@ class Pool:
         if ids is None and weights is None:
             phase.missing += 1
             return
-        require(top_k > 0 and ids is not None and weights is not None,
-                f"{label}: routing IDs and weights must both be present on a routed model")
+        require(
+            top_k > 0 and ids is not None and weights is not None,
+            f"{label}: routing IDs and weights must both be present on a routed model",
+        )
         array(ids, f"{label} expert_ids", top_k)
         array(weights, f"{label} expert_weights", top_k)
         for index in ids:
@@ -334,9 +356,13 @@ class Pool:
             "traces": self.traces,
             "totals": {
                 "trace_count": len(self.traces),
-                **{key: sum(trace[key] for trace in self.traces)
-                   for key in ("prefill_tokens", "decode_tokens")},
-                "observed_positions": sum(phase.observed for layer in self.layers for phase in layer.values()),
+                **{
+                    key: sum(trace[key] for trace in self.traces)
+                    for key in ("prefill_tokens", "decode_tokens")
+                },
+                "observed_positions": sum(
+                    phase.observed for layer in self.layers for phase in layer.values()
+                ),
                 "missing_positions": sum(phase.missing for layer in self.layers for phase in layer.values()),
                 "selections": sum(phase.selections for layer in self.layers for phase in layer.values()),
             },

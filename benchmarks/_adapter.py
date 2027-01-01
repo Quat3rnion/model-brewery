@@ -29,14 +29,20 @@ def read_request(benchmark, version, protocol):
         raise AdapterError("request exceeds 8 KiB")
     request = json.loads(data)
     if not isinstance(request, dict) or set(request) != {
-        "benchmark", "target", "endpoint", "model", "version", "protocol",
+        "benchmark",
+        "target",
+        "endpoint",
+        "model",
+        "version",
+        "protocol",
     }:
         raise AdapterError("unexpected request fields")
-    if any(not isinstance(v, str) or not v or not v.isprintable()
-           for v in request.values()):
+    if any(not isinstance(v, str) or not v or not v.isprintable() for v in request.values()):
         raise AdapterError("request fields must be nonempty printable strings")
     if (request["benchmark"], request["version"], request["protocol"]) != (
-        benchmark, version, protocol,
+        benchmark,
+        version,
+        protocol,
     ):
         raise AdapterError(f"expected benchmark/version/protocol {benchmark}/{version}/{protocol}")
     return endpoint(request["endpoint"]), request["model"]
@@ -74,13 +80,23 @@ def run_cli(name, version, args):
     with open("upstream.log", "xb") as log:
         result = subprocess.run(
             [sys.executable, "-EBs", str(cli), *args],
-            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
             # No proxy/credentials/dotenv. No PATH commands (including
             # BetterBench's best-effort host GPU fingerprint subprocesses).
-            env={"PATH": "/dev/null", "HOME": str(cwd), "TMPDIR": str(cwd),
-                 "XDG_CACHE_HOME": str(cwd), "XDG_CONFIG_HOME": str(cwd),
-                 "XDG_DATA_HOME": str(cwd), "PYTHON_DOTENV_DISABLED": "1"},
-            timeout=285, preexec_fn=_limit_files, check=False,
+            env={
+                "PATH": "/dev/null",
+                "HOME": str(cwd),
+                "TMPDIR": str(cwd),
+                "XDG_CACHE_HOME": str(cwd),
+                "XDG_CONFIG_HOME": str(cwd),
+                "XDG_DATA_HOME": str(cwd),
+                "PYTHON_DOTENV_DISABLED": "1",
+            },
+            timeout=285,
+            preexec_fn=_limit_files,
+            check=False,
         )
     if result.returncode:
         raise AdapterError(f"{name} exited {result.returncode}; see private upstream.log")
@@ -111,6 +127,8 @@ def main(benchmark, version, protocol, run):
         sys.exit(1)
     except (ValueError, KeyError, TypeError, OSError, OverflowError, subprocess.SubprocessError) as exc:
         # Do not echo model-controlled text, endpoint errors, or stack traces.
-        print(f"{benchmark}: invalid input, incomplete report, or CLI failure ({type(exc).__name__})",
-              file=sys.stderr)
+        print(
+            f"{benchmark}: invalid input, incomplete report, or CLI failure ({type(exc).__name__})",
+            file=sys.stderr,
+        )
         sys.exit(1)

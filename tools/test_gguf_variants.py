@@ -28,17 +28,34 @@ class GGUFVariantsTest(unittest.TestCase):
             variants = root / "variants.json"
             out = root / "out"
             command = [
-                sys.executable, CLI, "--engine", engine, "--quantizer", quantizer,
-                "--quantizer-sha256", sha(quantizer), "--source", source,
-                "--variants", variants, "--out", out,
+                sys.executable,
+                CLI,
+                "--engine",
+                engine,
+                "--quantizer",
+                quantizer,
+                "--quantizer-sha256",
+                sha(quantizer),
+                "--source",
+                source,
+                "--variants",
+                variants,
+                "--out",
+                out,
             ]
-            variants.write_text(json.dumps({
-                "q8": {"gguf_type": "Q8_0", "threads": 1},
-                "q8-embed-f16": {
-                    "gguf_type": "Q8_0", "threads": 1,
-                    "tensor_types": {"token_embd.weight": "F16"},
-                },
-            }), encoding="utf-8")
+            variants.write_text(
+                json.dumps(
+                    {
+                        "q8": {"gguf_type": "Q8_0", "threads": 1},
+                        "q8-embed-f16": {
+                            "gguf_type": "Q8_0",
+                            "threads": 1,
+                            "tensor_types": {"token_embd.weight": "F16"},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
             run = subprocess.run(command, capture_output=True, text=True, timeout=30)
             self.assertEqual(run.returncode, 0, run.stderr)
             manifest = json.loads((out / "manifest.json").read_text())
@@ -55,13 +72,20 @@ class GGUFVariantsTest(unittest.TestCase):
                 artifact = entry["artifact"]
                 self.assertEqual(artifact["path"], f"{name}.gguf")
                 self.assertEqual(artifact["sha256"], sha(out / artifact["path"]))
-            self.assertNotEqual(manifest["variants"]["q8"]["artifact"]["sha256"],
-                                manifest["variants"]["q8-embed-f16"]["artifact"]["sha256"])
+            self.assertNotEqual(
+                manifest["variants"]["q8"]["artifact"]["sha256"],
+                manifest["variants"]["q8-embed-f16"]["artifact"]["sha256"],
+            )
 
             bad = root / "bad"
-            variants.write_text(json.dumps({
-                "bad": {"gguf_type": "Q8_0", "tensor_types": {"no.such.weight": "F16"}},
-            }), encoding="utf-8")
+            variants.write_text(
+                json.dumps(
+                    {
+                        "bad": {"gguf_type": "Q8_0", "tensor_types": {"no.such.weight": "F16"}},
+                    }
+                ),
+                encoding="utf-8",
+            )
             run = subprocess.run([*command[:-1], bad], capture_output=True, text=True, timeout=30)
             self.assertNotEqual(run.returncode, 0)
             self.assertIn("unknown exact GGUF tensor override", run.stderr)

@@ -46,8 +46,12 @@ class CompiledProgramTest(unittest.TestCase):
             self.assertEqual(self.call("check", artifact), {"cases": 1, "mismatch": [1]})
 
     def test_other_examples_compute_every_valid_input(self):
-        for p, cases in (("reverse", 340), ("frac_prevs", 340), ("alta_parity_relative", 30),
-                         ("alta_parity_absolute", 30)):
+        for p, cases in (
+            ("reverse", 340),
+            ("frac_prevs", 340),
+            ("alta_parity_relative", 30),
+            ("alta_parity_absolute", 30),
+        ):
             with self.subTest(program=p), tempfile.TemporaryDirectory() as tmp:
                 artifact = Path(tmp)
                 receipt = self.call("compile", p, artifact)

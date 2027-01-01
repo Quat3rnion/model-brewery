@@ -13,7 +13,12 @@ import { obj } from './reports';
 import { readInventory, type InventoryPage } from './weightmap';
 import type { JobSummary, NewJob } from './types';
 
-export const WEIGHT_KINDS = ['weight_inspect', 'weight_propose', 'weight_tune', 'weight_apply'] as const;
+export const WEIGHT_KINDS = [
+  'weight_inspect',
+  'weight_propose',
+  'weight_tune',
+  'weight_apply',
+] as const;
 export type WeightKind = (typeof WEIGHT_KINDS)[number];
 export const PROPOSAL_KINDS: ReadonlySet<string> = new Set(['weight_propose', 'weight_tune']);
 
@@ -34,8 +39,10 @@ const bad = <T>(error: string): Parsed<T> => ({ ok: false, error });
 export function parseTensor(text: string): Parsed<string> {
   const name = text.trim();
   if (!name) return bad('Enter a tensor name.');
-  if (name.length > MAX_TENSOR_NAME) return bad(`Tensor names have at most ${MAX_TENSOR_NAME} characters.`);
-  if (!/^[A-Za-z0-9._-]+$/.test(name)) return bad('Tensor names use only letters, digits, dot, underscore and hyphen.');
+  if (name.length > MAX_TENSOR_NAME)
+    return bad(`Tensor names have at most ${MAX_TENSOR_NAME} characters.`);
+  if (!/^[A-Za-z0-9._-]+$/.test(name))
+    return bad('Tensor names use only letters, digits, dot, underscore and hyphen.');
   return ok(name);
 }
 
@@ -44,14 +51,20 @@ const MAX_INDEX = 0xffff_ffff;
 
 /** Zero-based row-major coordinate, written as "3, 17" or "[3,17]". */
 export function parseIndex(text: string, rank?: number): Parsed<number[]> {
-  const body = text.trim().replace(/^\[(.*)\]$/s, '$1').trim();
+  const body = text
+    .trim()
+    .replace(/^\[(.*)\]$/s, '$1')
+    .trim();
   if (!body) return bad('Enter a coordinate, for example 0, 5.');
   const parts = body.split(/\s*[,\s]\s*/);
-  if (!parts.every((p) => UINT.test(p))) return bad('Coordinates are whole numbers from 0, separated by commas.');
+  if (!parts.every((p) => UINT.test(p)))
+    return bad('Coordinates are whole numbers from 0, separated by commas.');
   const index = parts.map(Number);
-  if (index.some((n) => !Number.isSafeInteger(n) || n > MAX_INDEX)) return bad('A coordinate is too large.');
+  if (index.some((n) => !Number.isSafeInteger(n) || n > MAX_INDEX))
+    return bad('A coordinate is too large.');
   if (rank !== undefined && index.length !== rank) return bad(`Give exactly ${rank} coordinates.`);
-  if (index.length > MAX_RANK) return bad(`Give at most ${MAX_RANK} coordinates (one per tensor dimension).`);
+  if (index.length > MAX_RANK)
+    return bad(`Give at most ${MAX_RANK} coordinates (one per tensor dimension).`);
   return ok(index);
 }
 
@@ -89,7 +102,11 @@ export interface RowCheck {
 }
 
 /** Check manual rows. Returns per-row field errors and the edits when all rows are valid. */
-export function checkEdits(rows: EditRow[]): { errors: RowCheck[]; edits: Edit[] | null; blocker: string | null } {
+export function checkEdits(rows: EditRow[]): {
+  errors: RowCheck[];
+  edits: Edit[] | null;
+  blocker: string | null;
+} {
   const errors: RowCheck[] = [];
   const edits: Edit[] = [];
   const seen = new Set<string>();
@@ -108,7 +125,8 @@ export function checkEdits(rows: EditRow[]): { errors: RowCheck[]; edits: Edit[]
       seen.add(id);
     }
     errors.push(e);
-    if (tensor.ok && index.ok && value.ok && !e.index && !e.value) edits.push({ tensor: tensor.value, index: index.value, op: row.op, value: value.value });
+    if (tensor.ok && index.ok && value.ok && !e.index && !e.value)
+      edits.push({ tensor: tensor.value, index: index.value, op: row.op, value: value.value });
   }
   let blocker: string | null = null;
   if (rows.length === 0) blocker = 'Add at least one edit.';
@@ -130,7 +148,13 @@ export function parseEditLines(text: string, nextKey: () => string): Parsed<Edit
     if (!line || line.startsWith('#')) continue;
     const m = /^(\S+)\s+(\[[^\]]*\]|\S+)\s+(set|delta)\s+(\S+)$/i.exec(line);
     if (!m) return bad(`Line ${i + 1}: write <tensor> <coordinate> <set|delta> <value>.`);
-    rows.push({ key: nextKey(), tensor: m[1], index: m[2].replace(/\s+/g, ''), op: m[3].toLowerCase() as Op, value: m[4] });
+    rows.push({
+      key: nextKey(),
+      tensor: m[1],
+      index: m[2].replace(/\s+/g, ''),
+      op: m[3].toLowerCase() as Op,
+      value: m[4],
+    });
     if (rows.length > MAX_EDITS) return bad(`At most ${MAX_EDITS} edits.`);
   }
   if (rows.length === 0) return bad('No edit lines found.');
@@ -139,9 +163,13 @@ export function parseEditLines(text: string, nextKey: () => string): Parsed<Edit
 
 /** One "row, col" pair per line (rank-2 tensors only). */
 export function parseCoordinates(text: string): Parsed<[number, number][]> {
-  const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
+  const lines = text
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
   if (lines.length === 0) return bad('Enter at least one row, column pair.');
-  if (lines.length > MAX_COORDINATES) return bad(`Select at most ${MAX_COORDINATES} weights (${lines.length} entered).`);
+  if (lines.length > MAX_COORDINATES)
+    return bad(`Select at most ${MAX_COORDINATES} weights (${lines.length} entered).`);
   const out: [number, number][] = [];
   const seen = new Set<string>();
   for (const [i, line] of lines.entries()) {
@@ -162,7 +190,12 @@ export function parseMaxUpdate(text: string): Parsed<number> {
   return v;
 }
 
-export const inspectJob = (source: string, host: string, tensor: string, index: number[]): NewJob => ({
+export const inspectJob = (
+  source: string,
+  host: string,
+  tensor: string,
+  index: number[],
+): NewJob => ({
   kind: 'weight_inspect',
   host,
   input_ids: [source],
@@ -176,7 +209,15 @@ export const proposeJob = (source: string, host: string, edits: Edit[]): NewJob 
   options: { edits: edits.map(({ tensor, index, op, value }) => ({ tensor, index, op, value })) },
 });
 
-export const tuneJob = (source: string, host: string, calibration: string, heldOut: string, tensor: string, indices: [number, number][], maxUpdate: number): NewJob => ({
+export const tuneJob = (
+  source: string,
+  host: string,
+  calibration: string,
+  heldOut: string,
+  tensor: string,
+  indices: [number, number][],
+  maxUpdate: number,
+): NewJob => ({
   kind: 'weight_tune',
   host,
   input_ids: [source, calibration, heldOut],
@@ -208,16 +249,44 @@ const str = (v: unknown): v is string => typeof v === 'string' && v.length > 0;
 
 function readEdit(v: unknown): ProposedEdit | null {
   const e = obj(v);
-  if (!e || !str(e.tensor) || !Array.isArray(e.index) || !e.index.every((n) => Number.isSafeInteger(n) && (n as number) >= 0)) return null;
-  if ((e.op !== 'set' && e.op !== 'delta') || !num(e.value) || !str(e.dtype) || !num(e.before) || !num(e.after)) return null;
-  return { tensor: e.tensor, index: e.index as number[], op: e.op, value: e.value, dtype: e.dtype, before: e.before, after: e.after };
+  if (
+    !e ||
+    !str(e.tensor) ||
+    !Array.isArray(e.index) ||
+    !e.index.every((n) => Number.isSafeInteger(n) && (n as number) >= 0)
+  )
+    return null;
+  if (
+    (e.op !== 'set' && e.op !== 'delta') ||
+    !num(e.value) ||
+    !str(e.dtype) ||
+    !num(e.before) ||
+    !num(e.after)
+  )
+    return null;
+  return {
+    tensor: e.tensor,
+    index: e.index as number[],
+    op: e.op,
+    value: e.value,
+    dtype: e.dtype,
+    before: e.before,
+    after: e.after,
+  };
 }
 
 /** The proposal is in result.report.proposal; result.proposal is accepted as a fallback. */
 export function readProposal(result: unknown): Proposal | null {
   const r = obj(result);
   const p = obj(obj(r?.report)?.proposal) ?? obj(r?.proposal);
-  if (!p || p.schema !== PROPOSAL_SCHEMA || !str(p.source_sha256) || !Array.isArray(p.edits) || p.edits.length === 0) return null;
+  if (
+    !p ||
+    p.schema !== PROPOSAL_SCHEMA ||
+    !str(p.source_sha256) ||
+    !Array.isArray(p.edits) ||
+    p.edits.length === 0
+  )
+    return null;
   const edits = p.edits.map(readEdit);
   if (edits.some((e) => e === null)) return null;
   return { source_sha256: p.source_sha256, edits: edits as ProposedEdit[] };
@@ -243,7 +312,9 @@ export interface TuneReport {
 
 function mse(v: unknown): MsePair | null {
   const m = obj(v);
-  return m && num(m.before_mse) && num(m.after_mse) ? { before: m.before_mse, after: m.after_mse } : null;
+  return m && num(m.before_mse) && num(m.after_mse)
+    ? { before: m.before_mse, after: m.after_mse }
+    : null;
 }
 
 export function readTuneReport(result: unknown): TuneReport | null {
@@ -264,7 +335,10 @@ export function readTuneReport(result: unknown): TuneReport | null {
     held_out_sha256: str(t.held_out_sha256) ? t.held_out_sha256 : null,
     calibration: cal,
     // Recompute the regression flag from the numbers; show both if they disagree.
-    held_out: { ...held, regression: held.after > held.before || obj(t.held_out)?.regression === true },
+    held_out: {
+      ...held,
+      regression: held.after > held.before || obj(t.held_out)?.regression === true,
+    },
   };
 }
 
@@ -301,17 +375,34 @@ export function readInspect(result: unknown, mode?: 'value'): InspectReport | nu
     return inventory ? { mode: 'inventory', ...inventory } : null;
   }
   if (!str(r.tensor) || !str(r.dtype) || !coordinates(r.shape, 1)) return null;
-  const base = { tensor: r.tensor, dtype: r.dtype, shape: r.shape, source_sha256: str(r.source_sha256) ? r.source_sha256 : null };
+  const base = {
+    tensor: r.tensor,
+    dtype: r.dtype,
+    shape: r.shape,
+    source_sha256: str(r.source_sha256) ? r.source_sha256 : null,
+  };
   if (r.mode === 'tile') {
     const { origin, tile_shape, values } = r;
     const rank = base.shape.length;
-    if (mode === 'value' || !coordinates(origin, 0) || !coordinates(tile_shape, 1) ||
-        origin.length !== rank || tile_shape.length !== rank ||
-        !tile_shape.every((size, i) => size <= base.shape[i] - origin[i] && (i >= rank - 2 || size === 1))) return null;
+    if (
+      mode === 'value' ||
+      !coordinates(origin, 0) ||
+      !coordinates(tile_shape, 1) ||
+      origin.length !== rank ||
+      tile_shape.length !== rank ||
+      !tile_shape.every(
+        (size, i) => size <= base.shape[i] - origin[i] && (i >= rank - 2 || size === 1),
+      )
+    )
+      return null;
     const rows = rank === 1 ? 1 : tile_shape[rank - 2];
     const cols = tile_shape[rank - 1];
-    if (!Array.isArray(values) || values.length !== rows ||
-        !values.every((row) => Array.isArray(row) && row.length === cols && row.every(num))) return null;
+    if (
+      !Array.isArray(values) ||
+      values.length !== rows ||
+      !values.every((row) => Array.isArray(row) && row.length === cols && row.every(num))
+    )
+      return null;
     return { mode: 'tile', ...base, origin, tile_shape, values };
   }
   if (r.mode !== undefined && r.mode !== 'value') return null;
@@ -330,7 +421,14 @@ export interface Applied {
 export function readApplied(result: unknown): Applied | null {
   const res = obj(result);
   const r = obj(res?.report);
-  if (!r || r.schema !== RESULT_SCHEMA || !str(r.source_sha256) || !str(r.output_sha256) || !num(r.edit_count)) return null;
+  if (
+    !r ||
+    r.schema !== RESULT_SCHEMA ||
+    !str(r.source_sha256) ||
+    !str(r.output_sha256) ||
+    !num(r.edit_count)
+  )
+    return null;
   return {
     source_sha256: r.source_sha256,
     output_sha256: r.output_sha256,
@@ -342,13 +440,19 @@ export function readApplied(result: unknown): Applied | null {
 
 // ---- Job lists for one source. ----
 
-export function jobsFor(jobs: JobSummary[], source: string, kinds: ReadonlySet<string>): JobSummary[] {
+export function jobsFor(
+  jobs: JobSummary[],
+  source: string,
+  kinds: ReadonlySet<string>,
+): JobSummary[] {
   return jobs.filter((j) => kinds.has(String(j.kind)) && j.input_ids[0] === source);
 }
 
 /** Apply jobs that consumed a given proposal job. */
 export function appliesOf(jobs: JobSummary[], proposalJobId: string): JobSummary[] {
-  return jobs.filter((j) => j.kind === 'weight_apply' && obj(j.options)?.proposal_job_id === proposalJobId);
+  return jobs.filter(
+    (j) => j.kind === 'weight_apply' && obj(j.options)?.proposal_job_id === proposalJobId,
+  );
 }
 
 // ---- Display helpers. ----

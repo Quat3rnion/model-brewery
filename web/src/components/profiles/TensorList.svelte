@@ -3,7 +3,7 @@
   // puts more than PAGE rows in the DOM at once.
   import { formatBytes } from '../../lib/format';
   import { signedBytes } from '../../lib/calibration';
-  import { BASE_LABEL, GROUP_LABEL, effective, encodingOf, fixedReason, normalizeOverrides, searchTensors, type Base, type Catalog, type Overrides } from '../../lib/profiles';
+  import { BASE_LABEL, GROUP_LABEL, effective, fixedReason, normalizeOverrides, searchTensors, type Base, type Catalog, type Overrides } from '../../lib/profiles';
 
   const PAGE = 60;
   let { catalog, base, overrides = $bindable(), selectedLayers, readonly = false }: { catalog: Catalog; base: Base; overrides: Overrides; selectedLayers: number[]; readonly?: boolean } = $props();
@@ -19,7 +19,7 @@
   const pages = $derived(Math.max(1, Math.ceil(rows.length / PAGE)));
   $effect(() => {
     // Back to the first page when the filter changes.
-    void q, group, changedOnly, editableOnly, onlySelected, selectedLayers.length;
+    void [q, group, changedOnly, editableOnly, onlySelected, selectedLayers.length];
     page = 0;
   });
   const shown = $derived(rows.slice(page * PAGE, page * PAGE + PAGE));

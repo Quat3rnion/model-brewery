@@ -14,7 +14,13 @@ import type { Model } from './types';
 export const REQUIRED_STAGE_CAPABILITIES = ['inspect', 'plan', 'convert', 'verify'] as const;
 export const STAGES = [...REQUIRED_STAGE_CAPABILITIES, 'runtime'] as const;
 export type Stage = (typeof STAGES)[number];
-export const STAGE_LABEL: Record<Stage, string> = { inspect: 'Inspect', plan: 'Plan', convert: 'Convert', verify: 'Verify', runtime: 'Runtime check' };
+export const STAGE_LABEL: Record<Stage, string> = {
+  inspect: 'Inspect',
+  plan: 'Plan',
+  convert: 'Convert',
+  verify: 'Verify',
+  runtime: 'Runtime check',
+};
 
 export interface ConversionBody {
   host?: string;
@@ -59,16 +65,29 @@ export interface Conversion {
 }
 
 /** The form requires a profile choice, which may delegate to the converter. */
-export function buildConversion(f: ConvertForm, models: Model[]): { body: ConversionBody | null; problems: string[] } {
+export function buildConversion(
+  f: ConvertForm,
+  models: Model[],
+): { body: ConversionBody | null; problems: string[] } {
   const rev = f.profile.startsWith(REV_PREFIX) ? f.profile.slice(REV_PREFIX.length) : null;
   const source = models.find((m) => m.id === f.source);
   // Reuse the converter step validation for inputs, extras and numeric options.
-  const r = buildConvertJob('convert', rev !== null || f.profile === DEFAULT_PROFILE ? { ...f, profile: '' } : f, models);
+  const r = buildConvertJob(
+    'convert',
+    rev !== null || f.profile === DEFAULT_PROFILE ? { ...f, profile: '' } : f,
+    models,
+  );
   const problems = [...r.problems];
   if (!f.profile) problems.unshift('Choose the output profile.');
-  if (rev !== null && !/^[0-9a-f]{64}$/.test(rev)) problems.unshift('The saved profile revision is not valid. Choose it again.');
-  if (rev !== null && ((source && source.kind !== 'hf') ||
-      [f.ht_backend, f.i4r_backend, f.q4cp_backend, f.decode_backend].some((backend) => backend && backend !== 'cpu'))) {
+  if (rev !== null && !/^[0-9a-f]{64}$/.test(rev))
+    problems.unshift('The saved profile revision is not valid. Choose it again.');
+  if (
+    rev !== null &&
+    ((source && source.kind !== 'hf') ||
+      [f.ht_backend, f.i4r_backend, f.q4cp_backend, f.decode_backend].some(
+        (backend) => backend && backend !== 'cpu',
+      ))
+  ) {
     problems.push('Select an HF source and CPU backends to use a custom profile.');
   }
   if (problems.length || !r.job) return { body: null, problems };
@@ -99,7 +118,9 @@ export function parseConversion(v: unknown): Conversion | null {
     updatedAt: num(o.updated_at),
     error: str(o.error),
     artifactModelId: str(o.artifact_model_id),
-    inputIds: Array.isArray(o.input_ids) ? o.input_ids.filter((x): x is string => typeof x === 'string') : [],
+    inputIds: Array.isArray(o.input_ids)
+      ? o.input_ids.filter((x): x is string => typeof x === 'string')
+      : [],
     options: obj(o.options) ?? {},
     decodeBackend: str(o.decode_backend),
     requestedHost: str(o.requested_host),
@@ -121,23 +142,38 @@ export function isActiveConversion(c: Conversion): boolean {
 
 export function newerConversion(current: Conversion, received: Conversion): Conversion {
   if (!isActiveConversion(current) && isActiveConversion(received)) return current;
-  if (current.updatedAt !== null && (received.updatedAt === null || current.updatedAt > received.updatedAt)) return current;
-  if (isActiveConversion(current) && isActiveConversion(received) && current.stage &&
-      STAGES.indexOf(current.stage) > (received.stage ? STAGES.indexOf(received.stage) : -1)) return current;
-  if (current.cancelRequested && !received.cancelRequested && isActiveConversion(received)) return current;
+  if (
+    current.updatedAt !== null &&
+    (received.updatedAt === null || current.updatedAt > received.updatedAt)
+  )
+    return current;
+  if (
+    isActiveConversion(current) &&
+    isActiveConversion(received) &&
+    current.stage &&
+    STAGES.indexOf(current.stage) > (received.stage ? STAGES.indexOf(received.stage) : -1)
+  )
+    return current;
+  if (current.cancelRequested && !received.cancelRequested && isActiveConversion(received))
+    return current;
   return received;
 }
 
-export type StageStatus = 'pending' | 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'skipped' | 'unknown';
+export type StageStatus =
+  'pending' | 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'skipped' | 'unknown';
 
 /**
  * One row per stage. Stages before the current one finished (the controller
  * only advances on success); the current stage shows its child job state;
  * later stages are pending, or skipped once the workflow ended early.
  */
-export function stageRows(c: Conversion, jobStates: Record<string, string | undefined>): { stage: Stage; status: StageStatus; jobId: string | null }[] {
+export function stageRows(
+  c: Conversion,
+  jobStates: Record<string, string | undefined>,
+): { stage: Stage; status: StageStatus; jobId: string | null }[] {
   const cur = c.stage ? STAGES.indexOf(c.stage) : -1;
-  const stages = c.jobIds.runtime || c.qualityStatus === 'pending' ? STAGES : REQUIRED_STAGE_CAPABILITIES;
+  const stages =
+    c.jobIds.runtime || c.qualityStatus === 'pending' ? STAGES : REQUIRED_STAGE_CAPABILITIES;
   return stages.map((stage, i) => {
     const jobId = c.jobIds[stage] ?? null;
     let status: StageStatus;
@@ -148,7 +184,14 @@ export function stageRows(c: Conversion, jobStates: Record<string, string | unde
     else if (c.state === 'cancelled') status = 'cancelled';
     else {
       const js = jobId ? jobStates[jobId] : undefined;
-      status = js === 'queued' || js === 'running' ? js : js === 'succeeded' ? 'running' : jobId ? 'unknown' : 'queued';
+      status =
+        js === 'queued' || js === 'running'
+          ? js
+          : js === 'succeeded'
+            ? 'running'
+            : jobId
+              ? 'unknown'
+              : 'queued';
     }
     return { stage, status, jobId };
   });

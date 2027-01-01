@@ -1,4 +1,5 @@
 """CLI regression tests. The loopback server provides test-only API records."""
+
 import contextlib
 import http.server
 import json
@@ -46,7 +47,9 @@ class ReleaseMatrix(unittest.TestCase):
     def run_matrix(self, url, exports, *args):
         return subprocess.run(
             [sys.executable, str(MATRIX), "--controller", url, "--exports", str(exports), *args],
-            capture_output=True, text=True, timeout=15,
+            capture_output=True,
+            text=True,
+            timeout=15,
         )
 
     def test_empty_collection_queries_live_controller_but_does_not_select_jobs(self):
@@ -62,9 +65,12 @@ class ReleaseMatrix(unittest.TestCase):
         self.assertEqual(
             {(item["target"], item["profile"], item["conversion"]["status"]) for item in report["paths"]},
             {
-                ("gfx1151", "v2", "missing"), ("gfx1151", "ht43", "missing"),
-                ("sm_89", "v2", "missing"), ("sm_89", "ht43", "missing"),
-                ("sm_120", "v2", "missing"), ("sm_120", "ht43", "missing"),
+                ("gfx1151", "v2", "missing"),
+                ("gfx1151", "ht43", "missing"),
+                ("sm_89", "v2", "missing"),
+                ("sm_89", "ht43", "missing"),
+                ("sm_120", "v2", "missing"),
+                ("sm_120", "ht43", "missing"),
             },
         )
 
@@ -72,12 +78,22 @@ class ReleaseMatrix(unittest.TestCase):
         path = f"/api/jobs/{JOB}"
         missing = f"/api/jobs/{MISSING}"
         running = (
-            json.dumps({
-                "id": JOB, "kind": "convert", "host": "frame", "state": "running",
-                "created_at": 1, "updated_at": 1, "has_result": False,
-                "input_ids": [UNSELECTED], "options": {"profile": "v2"},
-                "events": [{"state": "queued"}, {"state": "running"}],
-            }, indent=2) + "\n"
+            json.dumps(
+                {
+                    "id": JOB,
+                    "kind": "convert",
+                    "host": "frame",
+                    "state": "running",
+                    "created_at": 1,
+                    "updated_at": 1,
+                    "has_result": False,
+                    "input_ids": [UNSELECTED],
+                    "options": {"profile": "v2"},
+                    "events": [{"state": "queued"}, {"state": "running"}],
+                },
+                indent=2,
+            )
+            + "\n"
         ).encode()
         failed = running.replace(b'"running"', b'"failed"')
         routes = {path: (200, running)}
@@ -102,7 +118,8 @@ class ReleaseMatrix(unittest.TestCase):
             report = json.loads(result.stdout)
             assigned = {
                 r["conversion"]["job_id"]: r["conversion"]["status"]
-                for r in report["paths"] if "job_id" in r["conversion"]
+                for r in report["paths"]
+                if "job_id" in r["conversion"]
             }
             self.assertEqual(assigned[MISSING], "missing")
             if status == "missing":

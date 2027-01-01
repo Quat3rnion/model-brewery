@@ -51,7 +51,10 @@ export function loraFormBlockers(form: LoraFormState): string[] {
   return out;
 }
 
-export function buildScratchLoraRequest(sha256: string, form: LoraFormState): ScratchLoraExportRequest {
+export function buildScratchLoraRequest(
+  sha256: string,
+  form: LoraFormState,
+): ScratchLoraExportRequest {
   const arch = form.architecture.trim();
   return {
     sha256,

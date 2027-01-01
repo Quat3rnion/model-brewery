@@ -1,4 +1,5 @@
 """Upload an explicit file list. Start with Python isolated mode and a private cwd."""
+
 import ctypes
 import json
 import os
@@ -100,10 +101,7 @@ class _UploadTracker:
         if not self._path:
             return
         now = time.monotonic()
-        pct_delta = (
-            self._total > 0
-            and abs(self._bytes - self._last_bytes) * 100 >= self._total
-        )
+        pct_delta = self._total > 0 and abs(self._bytes - self._last_bytes) * 100 >= self._total
         if not force and not pct_delta and (now - self._last_write) < 1.0:
             return
         payload = {
@@ -154,9 +152,7 @@ def _install_progress_hook():
 
     class _TrackedTqdm(orig_tqdm):
         def __init__(self, *args, **kwargs):
-            self._brewery_is_bytes = (
-                kwargs.get("unit") == "B" or kwargs.get("unit_scale") is True
-            )
+            self._brewery_is_bytes = kwargs.get("unit") == "B" or kwargs.get("unit_scale") is True
             self._brewery_file = tracker.match_file(kwargs.get("desc"))
             self._brewery_n = float(kwargs.get("initial") or 0)
             self._brewery_total = kwargs.get("total")
@@ -216,8 +212,11 @@ for attempt in range(3):
         # Keep the original head as the parent on retry. If the previous
         # request committed but its reply was lost, this cannot commit twice.
         result = hub.create_commit(
-            repo_id=request["repo"], repo_type="model", revision="main",
-            parent_commit=request["parent"], commit_message="Publish verified Brewery artifact",
+            repo_id=request["repo"],
+            repo_type="model",
+            revision="main",
+            parent_commit=request["parent"],
+            commit_message="Publish verified Brewery artifact",
             operations=[
                 CommitOperationAdd(path_in_repo=name, path_or_fileobj=str(Path.cwd() / name))
                 for name in files
@@ -237,9 +236,14 @@ for attempt in range(3):
     except RuntimeError as error:
         # hf_xet reports transient HTTP 400 as a RuntimeError, not an
         # HfHubHTTPError. Never print its message or storage ticket.
-        if attempt == 2 or not any(marker in str(error) for marker in (
-            "HTTP status client error (400", "HTTP status server error (5",
-            "status: 400", "status code: 400",
-        )):
+        if attempt == 2 or not any(
+            marker in str(error)
+            for marker in (
+                "HTTP status client error (400",
+                "HTTP status server error (5",
+                "status: 400",
+                "status code: 400",
+            )
+        ):
             sys.exit(6)
-    time.sleep(2 ** attempt)
+    time.sleep(2**attempt)

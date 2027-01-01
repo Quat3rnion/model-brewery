@@ -7,7 +7,8 @@ import { route } from './route.svelte';
 import { captureResultFocus } from './focus';
 import { isTerminal } from './format';
 
-type Click = Pick<MouseEvent, 'detail'> & Partial<Pick<PointerEvent, 'pointerType' | 'button' | 'clientX' | 'clientY'>>;
+type Click = Pick<MouseEvent, 'detail'> &
+  Partial<Pick<PointerEvent, 'pointerType' | 'button' | 'clientX' | 'clientY'>>;
 type ClickStep = { detail: number; previousLauncher?: string; launcher?: string };
 type Tap = { x: number; y: number };
 const pointerClicks = new Map<string, ClickStep>();
@@ -24,7 +25,8 @@ function clickStep(event: Click): ClickStep | undefined {
   const prior = pointerClicks.get(stream);
   const step = {
     detail: event.detail,
-    previousLauncher: event.detail > 1 && prior?.detail === event.detail - 1 ? prior.launcher : undefined,
+    previousLauncher:
+      event.detail > 1 && prior?.detail === event.detail - 1 ? prior.launcher : undefined,
   };
   pointerClicks.set(stream, step);
   clickSteps.set(event, step);
@@ -35,29 +37,45 @@ if (typeof window !== 'undefined') {
   // If a disabled press ends without a click, reset before the next press.
   // Blink can still click a button that was disabled on down but enabled on up.
   window.addEventListener('click', clickStep, { capture: true });
-  window.addEventListener('pointerdown', event => {
-    const stream = clickStream(event);
-    if (disabledPresses.get(stream)?.ended) pointerClicks.delete(stream);
-    disabledPresses.delete(stream);
-    if (event.target instanceof Element && event.target.closest(':disabled')) disabledPresses.set(stream, { ended: false });
-  }, { capture: true });
-  window.addEventListener('pointerup', event => {
-    const press = disabledPresses.get(clickStream(event));
-    if (press) press.ended = true;
-  }, { capture: true });
-  window.addEventListener('pointercancel', event => {
-    for (const stream of disabledPresses.keys()) {
-      if (!stream.startsWith(`${event.pointerType || 'mouse'}:`)) continue;
+  window.addEventListener(
+    'pointerdown',
+    (event) => {
+      const stream = clickStream(event);
+      if (disabledPresses.get(stream)?.ended) pointerClicks.delete(stream);
       disabledPresses.delete(stream);
-      pointerClicks.delete(stream);
-    }
-  }, { capture: true });
+      if (event.target instanceof Element && event.target.closest(':disabled'))
+        disabledPresses.set(stream, { ended: false });
+    },
+    { capture: true },
+  );
+  window.addEventListener(
+    'pointerup',
+    (event) => {
+      const press = disabledPresses.get(clickStream(event));
+      if (press) press.ended = true;
+    },
+    { capture: true },
+  );
+  window.addEventListener(
+    'pointercancel',
+    (event) => {
+      for (const stream of disabledPresses.keys()) {
+        if (!stream.startsWith(`${event.pointerType || 'mouse'}:`)) continue;
+        disabledPresses.delete(stream);
+        pointerClicks.delete(stream);
+      }
+    },
+    { capture: true },
+  );
 }
 
 /** Do not follow a read result link that appears under a repeat submit click. */
 export function guardReadLink(event: MouseEvent, launcher: string): void {
   const step = clickStep(event);
-  if (step?.previousLauncher === launcher || isRepeatTap(launcher, tapPoint(event), performance.now())) {
+  if (
+    step?.previousLauncher === launcher ||
+    isRepeatTap(launcher, tapPoint(event), performance.now())
+  ) {
     if (step) step.launcher = launcher;
     event.preventDefault();
   }
@@ -68,15 +86,24 @@ const TAP_SLOP_PX = 24;
 let lastTap: (Tap & { launcher: string; time: number; current: () => boolean }) | undefined;
 
 function tapPoint(event?: Click): Tap | undefined {
-  if (event?.pointerType === 'touch' && event.detail > 0 && event.clientX !== undefined && event.clientY !== undefined) {
+  if (
+    event?.pointerType === 'touch' &&
+    event.detail > 0 &&
+    event.clientX !== undefined &&
+    event.clientY !== undefined
+  ) {
     return { x: event.clientX, y: event.clientY };
   }
 }
 
 function isRepeatTap(launcher: string, tap: Tap | undefined, now: number): boolean {
-  return !!(tap && lastTap?.launcher === launcher && lastTap.current()
-    && now - lastTap.time < DOUBLE_CLICK_MS
-    && Math.hypot(tap.x - lastTap.x, tap.y - lastTap.y) <= TAP_SLOP_PX);
+  return !!(
+    tap &&
+    lastTap?.launcher === launcher &&
+    lastTap.current() &&
+    now - lastTap.time < DOUBLE_CLICK_MS &&
+    Math.hypot(tap.x - lastTap.x, tap.y - lastTap.y) <= TAP_SLOP_PX
+  );
 }
 
 // DefaultBodyLimit for both queue endpoints in crates/controller/src/web.rs.
@@ -147,11 +174,15 @@ export class Submission {
       return null;
     }
     for (const [key, value] of recent) {
-      if (now - Math.max(value.sent, value.accepted ?? -Infinity) >= DOUBLE_CLICK_MS) recent.delete(key);
+      if (now - Math.max(value.sent, value.accepted ?? -Infinity) >= DOUBLE_CLICK_MS)
+        recent.delete(key);
     }
     const request = requestKey(allowDuplicate ? `${launcher}:repeat` : launcher, body);
     const last = recent.get(request);
-    const since = event?.detail === 0 ? last?.accepted : Math.max(last?.sent ?? -Infinity, last?.accepted ?? -Infinity);
+    const since =
+      event?.detail === 0
+        ? last?.accepted
+        : Math.max(last?.sent ?? -Infinity, last?.accepted ?? -Infinity);
     if (step) step.launcher = launcher;
     if (event && since !== undefined && now - since < DOUBLE_CLICK_MS) return null;
 
@@ -167,7 +198,10 @@ export class Submission {
       plain.complete();
       if (current()) {
         // A different submitter can send the same body before this reply arrives.
-        recent.set(request, { sent: recent.get(request)?.sent ?? now, accepted: performance.now() });
+        recent.set(request, {
+          sent: recent.get(request)?.sent ?? now,
+          accepted: performance.now(),
+        });
       }
       return result;
     } catch (e) {
@@ -188,38 +222,58 @@ export class Submitter extends Submission {
   statusElement?: HTMLElement;
   repeat = $state<((event: MouseEvent) => void) | null>(null);
 
-  constructor(private launcher: string | ((job: NewJob) => string), attempts?: PlainAttempt) { super(attempts); }
+  constructor(
+    private launcher: string | ((job: NewJob) => string),
+    attempts?: PlainAttempt,
+  ) {
+    super(attempts);
+  }
 
   #launcherId(body: NewJob) {
     return typeof this.launcher === 'string' ? this.launcher : this.launcher(body);
   }
 
-  async submit(job: NewJob, event: MouseEvent, focusStatus = true,
+  async submit(
+    job: NewJob,
+    event: MouseEvent,
+    focusStatus = true,
     onAttempt?: (admitted: boolean) => void,
     onAccepted?: (job: JobReceipt, focus: ReturnType<typeof captureResultFocus>) => void,
-    allowDuplicate = false): Promise<JobReceipt | null> {
+    allowDuplicate = false,
+  ): Promise<JobReceipt | null> {
     const focus = captureResultFocus(event);
     const trigger = event.currentTarget;
     // Use the same wire body for the key comparison and the POST.
     const body: NewJob = JSON.parse(JSON.stringify(stripEmpty(job)));
     const launcher = this.#launcherId(body);
     let attempted = false;
-    const sent = this.send(launcher, body, async (snapshot, key) => {
-      const created = await api.queueJob(snapshot, key, allowDuplicate);
-      if (typeof created?.id !== 'string' || !created.id) throw new Error('The controller did not return a job ID.');
-      return created;
-    }, event, admitted => {
-      if (!allowDuplicate) this.repeat = null;
-      attempted = true;
-      onAttempt?.(admitted);
-    }, allowDuplicate);
+    const sent = this.send(
+      launcher,
+      body,
+      async (snapshot, key) => {
+        const created = await api.queueJob(snapshot, key, allowDuplicate);
+        if (typeof created?.id !== 'string' || !created.id)
+          throw new Error('The controller did not return a job ID.');
+        return created;
+      },
+      event,
+      (admitted) => {
+        if (!allowDuplicate) this.repeat = null;
+        attempted = true;
+        onAttempt?.(admitted);
+      },
+      allowDuplicate,
+    );
     const created = await sent;
     if (created) {
       this.job = created;
       this.replayed = !('state' in created);
-      this.repeat = 'duplicate_of' in created && created.duplicate_of === true
-        ? event => { void this.submit(body, event, focusStatus, onAttempt, onAccepted, true); }
-        : null;
+      this.repeat =
+        'duplicate_of' in created && created.duplicate_of === true
+          ? (event) => {
+              void this.submit(body, event, focusStatus, onAttempt, onAccepted, true);
+            }
+          : null;
       onAccepted?.(created, focus);
       if (focusStatus) void focus?.(() => this.statusElement?.querySelector('a'));
       void brewery.refresh();
@@ -247,19 +301,28 @@ export function jobRequestKey(launcher: string, job: NewJob): string {
 /** Remove empty optional values so the controller applies its own defaults. */
 export function stripEmpty(job: NewJob): NewJob {
   const checklist = job.kind === 'transfer' || job.kind === 'transfer_preview';
-  const out: NewJob = { kind: job.kind, input_ids: checklist ? [...new Set(job.input_ids)].sort() : job.input_ids };
+  const out: NewJob = {
+    kind: job.kind,
+    input_ids: checklist ? [...new Set(job.input_ids)].sort() : job.input_ids,
+  };
   if (job.host) out.host = job.host;
   if (job.prompt_id) out.prompt_id = job.prompt_id;
   else if (job.prompt) out.prompt = job.prompt;
   if (job.options) {
     const options: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(job.options)) {
-      if (v === undefined || v === null || v === '' || (typeof v === 'number' && Number.isNaN(v))) continue;
+      if (v === undefined || v === null || v === '' || (typeof v === 'number' && Number.isNaN(v)))
+        continue;
       options[k] = v;
     }
     const coords = options.indices;
-    if (job.kind === 'weight_tune' && Array.isArray(coords) && coords.every(pair =>
-      Array.isArray(pair) && pair.length === 2 && pair.every(Number.isSafeInteger))) {
+    if (
+      job.kind === 'weight_tune' &&
+      Array.isArray(coords) &&
+      coords.every(
+        (pair) => Array.isArray(pair) && pair.length === 2 && pair.every(Number.isSafeInteger),
+      )
+    ) {
       // Coordinate order is not a control in the editor. Preserve each tuple's axes.
       options.indices = [...coords].sort(([ar, ac], [br, bc]) => ar - br || ac - bc);
     }
@@ -270,17 +333,25 @@ export function stripEmpty(job: NewJob): NewJob {
 
 /** Reserve a matched read's slot until a detail or state snapshot supplies its state. */
 export function acceptedJobSummary(accepted: JobReceipt, request: NewJob): JobSummary {
-  return 'state' in accepted ? accepted : {
-    id: accepted.id, state: 'queued', kind: request.kind, host: request.host,
-    input_ids: request.input_ids, options: request.options,
-  };
+  return 'state' in accepted
+    ? accepted
+    : {
+        id: accepted.id,
+        state: 'queued',
+        kind: request.kind,
+        host: request.host,
+        input_ids: request.input_ids,
+        options: request.options,
+      };
 }
 
 /** Reuse active and successful reads across sources, but keep errors local. */
 export class ReadVisit {
   #started = new SvelteSet<string>();
 
-  remember(id: string) { this.#started.add(id); }
+  remember(id: string) {
+    this.#started.add(id);
+  }
 
   observe(job?: Pick<JobSummary, 'id' | 'state'> | null) {
     if (job && !isTerminal(job.state)) this.remember(job.id);

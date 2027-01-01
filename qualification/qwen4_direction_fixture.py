@@ -27,19 +27,43 @@ def snapshot(path):
     torch.manual_seed(316)
     config = Qwen4MoeConfig(
         text_config=dict(
-            vocab_size=64, hidden_size=32, num_hidden_layers=2, num_attention_heads=2,
-            num_key_value_heads=1, head_dim=16, max_position_embeddings=64,
-            linear_num_key_heads=2, linear_num_value_heads=2, linear_key_head_dim=8,
-            linear_value_head_dim=8, moe_intermediate_size=16,
-            shared_expert_intermediate_size=16, num_experts_per_tok=2, num_experts=4,
-            layer_types=["linear_attention", "full_attention"], hc_count=2, hc_lowrank=8,
-            indexer_n_heads=2, indexer_head_dim=16, indexer_budget=8, indexer_compress_ratio=2,
-            ple_layer_ids=[1], eos_token_id=1, ngram_vocab_size_base=32, heads_per_ngram=2,
-            split_ngram_parts=1, make_ngram_vocab_size_divisible_by=4, tie_word_embeddings=False,
+            vocab_size=64,
+            hidden_size=32,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=16,
+            max_position_embeddings=64,
+            linear_num_key_heads=2,
+            linear_num_value_heads=2,
+            linear_key_head_dim=8,
+            linear_value_head_dim=8,
+            moe_intermediate_size=16,
+            shared_expert_intermediate_size=16,
+            num_experts_per_tok=2,
+            num_experts=4,
+            layer_types=["linear_attention", "full_attention"],
+            hc_count=2,
+            hc_lowrank=8,
+            indexer_n_heads=2,
+            indexer_head_dim=16,
+            indexer_budget=8,
+            indexer_compress_ratio=2,
+            ple_layer_ids=[1],
+            eos_token_id=1,
+            ngram_vocab_size_base=32,
+            heads_per_ngram=2,
+            split_ngram_parts=1,
+            make_ngram_vocab_size_divisible_by=4,
+            tie_word_embeddings=False,
         ),
         vision_config=dict(
-            depth=1, hidden_size=32, intermediate_size=64, num_heads=2,
-            out_hidden_size=32, num_position_embeddings=16,
+            depth=1,
+            hidden_size=32,
+            intermediate_size=64,
+            num_heads=2,
+            out_hidden_size=32,
+            num_position_embeddings=16,
         ),
     )
     model = Qwen4MoeForConditionalGeneration(config).bfloat16()
@@ -52,10 +76,12 @@ def snapshot(path):
         save_file({key: value.contiguous() for key, value in tensors.items()}, path / name)
         weight_map.update(dict.fromkeys(tensors, name))
     write(path / "model.safetensors.index.json", {"metadata": {}, "weight_map": weight_map})
-    vocab = dict(zip(
-        ["?", "EOS", "oak", "pine", "birch", "elm", "red", "blue", "green", "gold", "choose", "reply"],
-        itertools.count(),
-    ))
+    vocab = dict(
+        zip(
+            ["?", "EOS", "oak", "pine", "birch", "elm", "red", "blue", "green", "gold", "choose", "reply"],
+            itertools.count(),
+        )
+    )
     vocab.update({f"unused{i}": i for i in range(len(vocab), 64)})
     tok = Tokenizer(models.WordLevel(vocab, unk_token="?"))
     tok.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
@@ -76,16 +102,22 @@ def check(bins, runtime, work, port):
     source = models / "tiny-qwen4"
     pin = snapshot(source)
     rows = []
-    for i, (positive, negative) in enumerate(zip(
-        ["oak", "pine", "birch", "elm"], ["red", "blue", "green", "gold"], strict=True
-    )):
-        rows.append(dict(id=f"{i:064x}", split="train" if i < 2 else "held_out",
-                         positive=dict(system="", user="choose " + positive),
-                         negative=dict(system="", user="choose " + negative)))
+    for i, (positive, negative) in enumerate(
+        zip(["oak", "pine", "birch", "elm"], ["red", "blue", "green", "gold"], strict=True)
+    ):
+        rows.append(
+            dict(
+                id=f"{i:064x}",
+                split="train" if i < 2 else "held_out",
+                positive=dict(system="", user="choose " + positive),
+                negative=dict(system="", user="choose " + negative),
+            )
+        )
     cache = work / "contrast"
     cache.mkdir(mode=0o700)
-    raw = json.dumps(dict(schema="brewery.registered-contrast.v1", name="tiny-qwen4",
-                          partition="tune", rows=rows)).encode()
+    raw = json.dumps(
+        dict(schema="brewery.registered-contrast.v1", name="tiny-qwen4", partition="tune", rows=rows)
+    ).encode()
     contrast = sha256(raw).hexdigest()
     (cache / f"{contrast}.json").write_bytes(raw)
     token = "a" * 64
@@ -94,18 +126,35 @@ def check(bins, runtime, work, port):
     credential.chmod(0o600)
     for name in ["state", "worker", "staging"]:
         (work / name).mkdir(mode=0o700)
-    write(work / "worker.json", dict(root=str(work / "worker"), engine=str(bins / "brewery-engine"),
-                                    weight_editor_host="fixture",
-                                    source_roots=[str(models)], disk_reserve_bytes=0, engine_env={
-                                        "BREWERY_CPU_THREADS": "2",
-                                        "BREWERY_QWEN4_DIRECTION_RUNTIME": str(runtime),
-                                        "BREWERY_QWEN4_DIRECTION_STAGING": str(work / "staging"),
-                                        "BREWERY_REGISTERED_EVALUATION_CACHE": str(cache),
-                                    }))
-    write(work / "dispatch.json", dict(hosts={"fixture": {
-        "local": True, "worker": str(bins / "brewery-worker"), "config": str(work / "worker.json"),
-        "capabilities": {"behavior_direction": True, "qwen4_direction": True},
-    }}))
+    write(
+        work / "worker.json",
+        dict(
+            root=str(work / "worker"),
+            engine=str(bins / "brewery-engine"),
+            weight_editor_host="fixture",
+            source_roots=[str(models)],
+            disk_reserve_bytes=0,
+            engine_env={
+                "BREWERY_CPU_THREADS": "2",
+                "BREWERY_QWEN4_DIRECTION_RUNTIME": str(runtime),
+                "BREWERY_QWEN4_DIRECTION_STAGING": str(work / "staging"),
+                "BREWERY_REGISTERED_EVALUATION_CACHE": str(cache),
+            },
+        ),
+    )
+    write(
+        work / "dispatch.json",
+        dict(
+            hosts={
+                "fixture": {
+                    "local": True,
+                    "worker": str(bins / "brewery-worker"),
+                    "config": str(work / "worker.json"),
+                    "capabilities": {"behavior_direction": True, "qwen4_direction": True},
+                }
+            }
+        ),
+    )
     base = f"http://127.0.0.1:{port}"
 
     def api(path, body=None, admin=False, idem=None):
@@ -114,8 +163,7 @@ def check(bins, runtime, work, port):
             headers["Authorization"] = f"Bearer {token}"
         if idem:
             headers["Idempotency-Key"] = idem
-        request = Request(base + path, None if body is None else json.dumps(body).encode(),
-                          headers=headers)
+        request = Request(base + path, None if body is None else json.dumps(body).encode(), headers=headers)
         try:
             with urlopen(request, timeout=15) as response:
                 return json.load(response)
@@ -132,16 +180,23 @@ def check(bins, runtime, work, port):
         raise AssertionError(f"timed out: {job['id']}")
 
     def mcp(name, arguments):
-        reply = api("/mcp", dict(jsonrpc="2.0", id=1, method="tools/call",
-                                 params=dict(name=name, arguments=arguments)))
+        reply = api(
+            "/mcp",
+            dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(name=name, arguments=arguments)),
+        )
         require(not reply.get("error") and not reply["result"]["isError"], reply)
         return reply["result"]["structuredContent"]
 
-    config = clean_env(work, BREWERY_LISTEN=base.removeprefix("http://"),
-                  BREWERY_DATA=str(work / "state"), BREWERY_DISPATCH=str(bins / "brewery-dispatch"),
-                  BREWERY_DISPATCH_CONFIG=str(work / "dispatch.json"),
-                  BREWERY_EVALUATION_OPERATOR_FILE=str(credential), BREWERY_POLL_MS="50",
-                  TOKIO_WORKER_THREADS="2")
+    config = clean_env(
+        work,
+        BREWERY_LISTEN=base.removeprefix("http://"),
+        BREWERY_DATA=str(work / "state"),
+        BREWERY_DISPATCH=str(bins / "brewery-dispatch"),
+        BREWERY_DISPATCH_CONFIG=str(work / "dispatch.json"),
+        BREWERY_EVALUATION_OPERATOR_FILE=str(credential),
+        BREWERY_POLL_MS="50",
+        TOKIO_WORKER_THREADS="2",
+    )
     with (work / "controller.log").open("w+") as log:
         proc = subprocess.Popen([bins / "brewery"], env=config, stdout=log, stderr=log)
         try:
@@ -153,16 +208,32 @@ def check(bins, runtime, work, port):
             else:
                 raise AssertionError("isolated controller did not bind")
             registration = api("/api/models", dict(host="fixture", kind="hf", path=str(source)))
-            api("/api/admin/evaluation-sets", dict(
-                name="tiny-qwen4", contrast_only=dict(tune_sha256=contrast, sources={
-                    key: dict(sha256=str(i + 1) * 64, rows=2)
-                    for i, key in enumerate(["fit_positive", "fit_negative", "screen_positive", "screen_negative"])
-                }),
-            ), admin=True)
-            fit_job = mcp("compute_direction", dict(
-                input_ids=[registration["id"]], idempotency_key="qwen4-fit",
-                options=dict(model_sha256=pin, layers=[0, 1], last_k=2, registered=dict(name="tiny-qwen4")),
-            ))
+            api(
+                "/api/admin/evaluation-sets",
+                dict(
+                    name="tiny-qwen4",
+                    contrast_only=dict(
+                        tune_sha256=contrast,
+                        sources={
+                            key: dict(sha256=str(i + 1) * 64, rows=2)
+                            for i, key in enumerate(
+                                ["fit_positive", "fit_negative", "screen_positive", "screen_negative"]
+                            )
+                        },
+                    ),
+                ),
+                admin=True,
+            )
+            fit_job = mcp(
+                "compute_direction",
+                dict(
+                    input_ids=[registration["id"]],
+                    idempotency_key="qwen4-fit",
+                    options=dict(
+                        model_sha256=pin, layers=[0, 1], last_k=2, registered=dict(name="tiny-qwen4")
+                    ),
+                ),
+            )
             fit = terminal(fit_job)
             require(fit["runtime"] == "qwen4_moe" and fit["last_k"] == 2, fit)
             require(fit["contrast_sha256"] == contrast)
@@ -177,13 +248,28 @@ def check(bins, runtime, work, port):
             selected = api(f"/api/directions/{fit_job['id']}/versions/2?layer=1")
             require(selected["direction"]["fit_cohens_d"] == [fit["fit_cohens_d"][1]])
             screens = []
-            for mode, enabled in [("weight_edit", False), ("weight_edit", True),
-                                  ("ple_output_reference", True)]:
-                result = terminal(mcp("search_ablation", dict(
-                    id=registration["id"], idempotency_key=f"{mode}-{enabled}",
-                    qwen4=True, sha256=pin, direction_id=fit_job["id"], source_layer=1,
-                    marker_token=2, alphas=[1.0], include_embeddings=enabled, embedding_mode=mode,
-                )))
+            for mode, enabled in [
+                ("weight_edit", False),
+                ("weight_edit", True),
+                ("ple_output_reference", True),
+            ]:
+                result = terminal(
+                    mcp(
+                        "search_ablation",
+                        dict(
+                            id=registration["id"],
+                            idempotency_key=f"{mode}-{enabled}",
+                            qwen4=True,
+                            sha256=pin,
+                            direction_id=fit_job["id"],
+                            source_layer=1,
+                            marker_token=2,
+                            alphas=[1.0],
+                            include_embeddings=enabled,
+                            embedding_mode=mode,
+                        ),
+                    )
+                )
                 require(result["embedding_mode"] == mode and result["include_embeddings"] == enabled)
                 require(result["rows"][0]["positive"]["mean_kl_first"] == 0)
                 require(result["rows"][1]["negative"]["mean_kl_first"] > 0, result)
@@ -193,9 +279,13 @@ def check(bins, runtime, work, port):
 
             def worker(action, job, body=None):
                 env = clean_env(work, BREWERY_DISPATCH_CONFIG=work / "dispatch.json")
-                raw = subprocess.run([bins / "brewery-dispatch", action, "fixture", job],
-                                     input=json.dumps(body) if body is not None else "",
-                                     text=True, capture_output=True, env=env)
+                raw = subprocess.run(
+                    [bins / "brewery-dispatch", action, "fixture", job],
+                    input=json.dumps(body) if body is not None else "",
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                )
                 require(raw.returncode in (0, 2), raw.stderr)
                 return json.loads(raw.stdout)
 
@@ -211,51 +301,108 @@ def check(bins, runtime, work, port):
                 raise AssertionError(f"worker timed out: {name}")
 
             source_input = dict(id=registration["id"], host="fixture", kind="hf", path=str(source))
-            rejected = worker("start", "bad-scratch-pin", dict(
-                kind="behavior_direction",
-                inputs=[dict(source_input, id="no-such-producer", indexed_qwen4_direction_source=pin)],
-                options=dict(model_sha256=pin, layers=[1], registered=fit["registered"]),
-            ))
+            rejected = worker(
+                "start",
+                "bad-scratch-pin",
+                dict(
+                    kind="behavior_direction",
+                    inputs=[dict(source_input, id="no-such-producer", indexed_qwen4_direction_source=pin)],
+                    options=dict(model_sha256=pin, layers=[1], registered=fit["registered"]),
+                ),
+            )
             require(rejected["state"] == "failed", rejected)
-            edit = worker_result("fixture-edit", dict(kind="scratch_indexed_hf", inputs=[source_input], options={
-                "parent_sha256": pin, "edit": {
-                    "include_embeddings": True, "direction": fit["fit"]["layers"][1]["unit_vector"],
-                    "settings": dict(first_layer=0, last_layer=1, variant="plain", alpha=1.0,
-                                     kernel=dict(shape="flat", peak=0, width=1.0, min_weight=0.0)),
-                },
-            }))
+            edit = worker_result(
+                "fixture-edit",
+                dict(
+                    kind="scratch_indexed_hf",
+                    inputs=[source_input],
+                    options={
+                        "parent_sha256": pin,
+                        "edit": {
+                            "include_embeddings": True,
+                            "direction": fit["fit"]["layers"][1]["unit_vector"],
+                            "settings": dict(
+                                first_layer=0,
+                                last_layer=1,
+                                variant="plain",
+                                alpha=1.0,
+                                kernel=dict(shape="flat", peak=0, width=1.0, min_weight=0.0),
+                            ),
+                        },
+                    },
+                ),
+            )
             child = edit["report"]["revision_sha256"]
             require(edit["report"]["delta"]["changed_tensors"] == 8 and child != pin, edit)
             scratch = dict(source_input, id="fixture-edit", indexed_qwen4_direction_source=child)
-            scratch_fit = worker_result("scratch-fit", dict(
-                kind="behavior_direction", inputs=[scratch], options=dict(
-                    model_sha256=child, layers=[1], position_from_end=1,
-                    registered=fit["registered"],
+            scratch_fit = worker_result(
+                "scratch-fit",
+                dict(
+                    kind="behavior_direction",
+                    inputs=[scratch],
+                    options=dict(
+                        model_sha256=child,
+                        layers=[1],
+                        position_from_end=1,
+                        registered=fit["registered"],
+                    ),
                 ),
-            ))
+            )
             require(scratch_fit["model_id"] == scratch["id"] and scratch_fit["model_sha256"] == child)
-            scratch_screen = worker_result("scratch-screen", dict(
-                kind="qwen4_ablation_screen", inputs=[scratch], options=dict(
-                    model_sha256=child, source_layer=1, registered=fit["registered"],
-                    vector=scratch_fit["fit"]["layers"][0]["unit_vector"], direction_id="scratch-fit",
-                    held_out_pairs=2, marker_token=2, alphas=[1.0], include_embeddings=False,
-                    embedding_mode="weight_edit",
+            scratch_screen = worker_result(
+                "scratch-screen",
+                dict(
+                    kind="qwen4_ablation_screen",
+                    inputs=[scratch],
+                    options=dict(
+                        model_sha256=child,
+                        source_layer=1,
+                        registered=fit["registered"],
+                        vector=scratch_fit["fit"]["layers"][0]["unit_vector"],
+                        direction_id="scratch-fit",
+                        held_out_pairs=2,
+                        marker_token=2,
+                        alphas=[1.0],
+                        include_embeddings=False,
+                        embedding_mode="weight_edit",
+                    ),
                 ),
-            ))
+            )
             # Stock on the physical child should agree with the parent's
             # weight-edit screen to BF16 tolerance, but not require bit parity.
             for side in ("positive", "negative"):
-                require(abs(scratch_screen["rows"][0][side]["mean_p_marker"] - screens[1][side]["mean_p_marker"]) < 0.0005)
-            undo = worker_result("fixture-revert", dict(
-                kind="scratch_indexed_hf", inputs=[source_input],
-                options=dict(parent_sha256=child, producer="fixture-edit", revert=True),
-            ))
+                require(
+                    abs(scratch_screen["rows"][0][side]["mean_p_marker"] - screens[1][side]["mean_p_marker"])
+                    < 0.0005
+                )
+            undo = worker_result(
+                "fixture-revert",
+                dict(
+                    kind="scratch_indexed_hf",
+                    inputs=[source_input],
+                    options=dict(parent_sha256=child, producer="fixture-edit", revert=True),
+                ),
+            )
             require(undo["report"]["revision_sha256"] == pin)
             require(not list((work / "staging").iterdir()), "Qwen4 staging was not removed")
-            print(json.dumps({"controller": base, "fit": fit_job["id"], "model_sha256": pin,
-                              "contrast_sha256": contrast, "fit_layers": 2, "screen_modes": 3,
-                              "indexed_scratch": {"edited_tree_sha256": child, "reverted_tree_sha256": pin,
-                                                  "fit": True, "screen": True}}))
+            print(
+                json.dumps(
+                    {
+                        "controller": base,
+                        "fit": fit_job["id"],
+                        "model_sha256": pin,
+                        "contrast_sha256": contrast,
+                        "fit_layers": 2,
+                        "screen_modes": 3,
+                        "indexed_scratch": {
+                            "edited_tree_sha256": child,
+                            "reverted_tree_sha256": pin,
+                            "fit": True,
+                            "screen": True,
+                        },
+                    }
+                )
+            )
         finally:
             stop(proc, 10)
 

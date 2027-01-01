@@ -39,7 +39,8 @@ export interface Signals {
 }
 
 const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
-const nums = (v: unknown): number[] | null => (Array.isArray(v) && v.every((x) => typeof x === 'number') ? (v as number[]) : null);
+const nums = (v: unknown): number[] | null =>
+  Array.isArray(v) && v.every((x) => typeof x === 'number') ? (v as number[]) : null;
 const span = (v: unknown): [number, number] | null => {
   const a = nums(v);
   return a && a.length === 2 ? [a[0], a[1]] : null;
@@ -66,7 +67,14 @@ export function readSignals(raw: unknown): Signals | null {
       const token = num(cell?.token);
       if (!cell || token === null) continue;
       const list = byPos.get(token) ?? [];
-      list.push({ layer: index, kind, attn: num(cell.attn), ffn: num(cell.ffn), experts: nums(cell.experts), weights: nums(cell.weights) });
+      list.push({
+        layer: index,
+        kind,
+        attn: num(cell.attn),
+        ffn: num(cell.ffn),
+        experts: nums(cell.experts),
+        weights: nums(cell.weights),
+      });
       byPos.set(token, list);
     }
   }

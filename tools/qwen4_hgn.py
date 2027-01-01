@@ -1,4 +1,5 @@
 """Native Qwen4 MoE HGN component checks. No Flash-Next architecture aliases."""
+
 import argparse
 import hashlib
 import json
@@ -28,8 +29,13 @@ def quant_command(halogen, source, models, text, name):
     need(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}", name), "invalid output name")
     for path in (source, models, text, halogen):
         need(path.is_absolute() and path.resolve(strict=True) == path, "expected canonical path")
-    need(source.is_dir() and models.is_dir() and not models.is_relative_to(source)
-         and not source.is_relative_to(models), "separate the source and models directories")
+    need(
+        source.is_dir()
+        and models.is_dir()
+        and not models.is_relative_to(source)
+        and not source.is_relative_to(models),
+        "separate the source and models directories",
+    )
     need(halogen.is_file() and os.access(halogen, os.X_OK), "expected Halogen executable")
     need(text.is_file() and text.stat().st_size > 0, "empty calibration text")
     for suffix in (".hgn", "-ngram.hgn"):
@@ -37,25 +43,47 @@ def quant_command(halogen, source, models, text, name):
     need((models / "tokenizer").is_dir(), "missing calibration tokenizer")
     for suffix in (".hgn", "-ngram.hgn", "-vision.hgn"):
         need(not os.path.lexists(models / (name + suffix)), "output already exists")
-    return [str(halogen), "quant", str(source), "--models", str(models),
-            "--text", str(text), "--name", name, "--yes"]
+    return [
+        str(halogen),
+        "quant",
+        str(source),
+        "--models",
+        str(models),
+        "--text",
+        str(text),
+        "--name",
+        name,
+        "--yes",
+    ]
 
 
 def component_plan(config, mapping):
     text = config["text_config"]
-    need(config["architectures"] == ["Qwen4MoeForConditionalGeneration"]
-         and config["model_type"] == "qwen4_moe" and text["model_type"] == "qwen4_moe_text"
-         and text["num_hidden_layers"] == 40 and text["hidden_size"] == 2048
-         and text["mtp_num_hidden_layers"] == 1 and text["split_ngram_parts"] == 128
-         and config["vision_config"]["model_type"] == "qwen4_moe_vision",
-         "expected Qwen4-35B-A3B with MTP, PLE and vision")
+    need(
+        config["architectures"] == ["Qwen4MoeForConditionalGeneration"]
+        and config["model_type"] == "qwen4_moe"
+        and text["model_type"] == "qwen4_moe_text"
+        and text["num_hidden_layers"] == 40
+        and text["hidden_size"] == 2048
+        and text["mtp_num_hidden_layers"] == 1
+        and text["split_ngram_parts"] == 128
+        and config["vision_config"]["model_type"] == "qwen4_moe_vision",
+        "expected Qwen4-35B-A3B with MTP, PLE and vision",
+    )
     # Use the published key set, not checkpoint hashes or shard boundaries.
     expected = json.loads((EVIDENCE / "edited.model.safetensors.index.json").read_bytes())
     need(mapping.keys() == expected["weight_map"].keys(), "unexpected Qwen4 component inventory")
     counts = dict(trunk=0, vision=0, mtp=0, lookup=0)
     for key in mapping:
-        role = ("lookup" if key.startswith(PREFIX) else "mtp" if key.startswith("mtp.")
-                else "vision" if key.startswith("model.visual.") else "trunk")
+        role = (
+            "lookup"
+            if key.startswith(PREFIX)
+            else "mtp"
+            if key.startswith("mtp.")
+            else "vision"
+            if key.startswith("model.visual.")
+            else "trunk"
+        )
         counts[role] += 1
     return counts
 
@@ -73,10 +101,16 @@ def inspect_source(source):
     counts = component_plan(config, mapping)
     reference = {}
     for header in EVIDENCE.glob("*.safetensors.header.json"):
-        reference.update({k: (v["dtype"], tuple(v["shape"]))
-                          for k, v in metadata(header).items() if k != "__metadata__"})
-    need(all(isinstance(name, str) and safe.pathsafe(name) and name.endswith(".safetensors")
-             for name in mapping.values()), "unsafe shard name")
+        reference.update(
+            {k: (v["dtype"], tuple(v["shape"])) for k, v in metadata(header).items() if k != "__metadata__"}
+        )
+    need(
+        all(
+            isinstance(name, str) and safe.pathsafe(name) and name.endswith(".safetensors")
+            for name in mapping.values()
+        ),
+        "unsafe shard name",
+    )
     total = 0
     seen = set()
     for member in sorted(set(mapping.values())):
@@ -84,16 +118,23 @@ def inspect_source(source):
             st = os.fstat(fd)
             need(stat.S_ISREG(st.st_mode), "invalid source file")
             entries, _, size = safe.parse_header(
-                lambda pos, n: safe.read_at(fd, pos, n), member, st.st_size,
-                16 << 20, inspection=True)
+                lambda pos, n: safe.read_at(fd, pos, n), member, st.st_size, 16 << 20, inspection=True
+            )
             for key, item in entries.items():
-                need(mapping.get(key) == member and reference.get(key) == (item.dtype, item.shape),
-                     f"unexpected tensor or geometry: {key}")
+                need(
+                    mapping.get(key) == member and reference.get(key) == (item.dtype, item.shape),
+                    f"unexpected tensor or geometry: {key}",
+                )
                 seen.add(key)
             total += size
     need(seen == mapping.keys(), "missing indexed tensors")
-    return dict(architecture="qwen4_moe", components=counts, payload_bytes=total,
-                runtime_verified=False, release_qualified=False)
+    return dict(
+        architecture="qwen4_moe",
+        components=counts,
+        payload_bytes=total,
+        runtime_verified=False,
+        release_qualified=False,
+    )
 
 
 def fp8_levels(scale):
@@ -115,16 +156,22 @@ def check_lookup(source, mapping, path, shape=LOOKUP_SHAPE):
         need(stat.S_ISREG(meta.st_mode), "expected regular lookup")
         header = safe.read_at(fd, 0, 320)
         magic, version, tensors, table, base, size, _ = struct.unpack_from("<4sI4Q64s", header)
-        need((magic, version, tensors, table, base) == (b"HGN1", 2, 1, 104, 320)
-             and size == meta.st_size == (base + count + 4 + 63) // 64 * 64,
-             "invalid HGN lookup header")
+        need(
+            (magic, version, tensors, table, base) == (b"HGN1", 2, 1, 104, 320)
+            and size == meta.st_size == (base + count + 4 + 63) // 64 * 64,
+            "invalid HGN lookup header",
+        )
         name, store, rank, p, r, w, pad, start, length, checksum, variant = struct.unpack_from(
-            "<96sII4QQQII", header, table)
-        need(name.rstrip(b"\0") == b"layers.1.ple.ngram_embedding.weight"
-             and (store, rank, p, r, w, pad, start, length, variant)
-             == (10, 3, parts, rows, width, 0, base, count + 4, 0), "invalid lookup entry")
+            "<96sII4QQQII", header, table
+        )
+        need(
+            name.rstrip(b"\0") == b"layers.1.ple.ngram_embedding.weight"
+            and (store, rank, p, r, w, pad, start, length, variant)
+            == (10, 3, parts, rows, width, 0, base, count + 4, 0),
+            "invalid lookup entry",
+        )
         scale_raw = safe.read_at(fd, base + count, 4)
-        scale, = struct.unpack("<f", scale_raw)
+        (scale,) = struct.unpack("<f", scale_raw)
         need(math.isfinite(scale) and scale > 0, "invalid FP8G scale")
         levels = fp8_levels(scale)
         xor = int.from_bytes(scale_raw, "little")
@@ -135,8 +182,8 @@ def check_lookup(source, mapping, path, shape=LOOKUP_SHAPE):
                 st = os.fstat(shard)
                 need(stat.S_ISREG(st.st_mode), "invalid source shard")
                 entries, _, _ = safe.parse_header(
-                    lambda pos, n: safe.read_at(shard, pos, n), member, st.st_size,
-                    16 << 20, inspection=True)
+                    lambda pos, n: safe.read_at(shard, pos, n), member, st.st_size, 16 << 20, inspection=True
+                )
                 item = entries[name]
                 need(item.dtype == "BF16" and item.shape == (rows, width), "unexpected PLE geometry")
                 for offset in range(0, rows * width, 1 << 20):
@@ -145,8 +192,10 @@ def check_lookup(source, mapping, path, shape=LOOKUP_SHAPE):
                     values = (np.frombuffer(raw, "<u2").astype("<u4") << 16).view("<f4")
                     encoded = safe.read_at(fd, base + part * rows * width + offset, n)
                     codes = np.frombuffer(encoded, "u1")
-                    need(np.isfinite(values).all() and ((codes & 127) <= 126).all(),
-                         "invalid FP8G or BF16 value")
+                    need(
+                        np.isfinite(values).all() and ((codes & 127) <= 126).all(),
+                        "invalid FP8G or BF16 value",
+                    )
                     # A decoded value must be a nearest E4M3 level, not just close in aggregate.
                     k = (codes & 127).astype("i2")
                     diff = np.abs(values - levels[codes])
@@ -158,8 +207,10 @@ def check_lookup(source, mapping, path, shape=LOOKUP_SHAPE):
                     else:
                         xor ^= int.from_bytes(encoded, "little") << (8 * (part * rows * width % 4))
                 need(safe.stamp(st) == safe.stamp(os.fstat(shard)), "source changed")
-        need(xor == checksum and safe.stamp(meta) == safe.stamp(os.fstat(fd)),
-             "invalid lookup checksum or changed file")
+        need(
+            xor == checksum and safe.stamp(meta) == safe.stamp(os.fstat(fd)),
+            "invalid lookup checksum or changed file",
+        )
     return count
 
 
@@ -167,6 +218,7 @@ def convert(source, models, name, reference, command):
     """Run on an admitted worker in a private models directory, never in production."""
     import qwen4_hgn_mtp as mtp
     import qwen4_hgn_vision as vision
+
     with safe.open_path(reference, safe.OPEN_FILE) as fd:
         need(os.fstat(fd).st_size == 53440, "invalid Qwen4 vision header size")
         raw = safe.read_at(fd, 0, 53440)
@@ -182,12 +234,24 @@ def convert(source, models, name, reference, command):
     checked = check_lookup(source, mapping, lookup)
     embedded = mtp.verify(source, main)
     need(embedded["tensors_checked"] == 31, "incomplete MTP parity")
-    tower = vision.build(inventory, vision.LocalSource(source), raw, models / f"{name}-vision.hgn",
-                         reference_label=str(reference))
+    tower = vision.build(
+        inventory,
+        vision.LocalSource(source),
+        raw,
+        models / f"{name}-vision.hgn",
+        reference_label=str(reference),
+    )
     need(tower["checksums_verified"] == 333, "incomplete vision tower")
     need(stamps == [safe.stamp(p.lstat()) for p in inputs], "source changed during conversion")
-    return dict(checkpoint=str(main), lookup=str(lookup), lookup_values_checked=checked,
-                embedded_mtp=embedded, vision=tower, runtime_verified=False, release_qualified=False)
+    return dict(
+        checkpoint=str(main),
+        lookup=str(lookup),
+        lookup_values_checked=checked,
+        embedded_mtp=embedded,
+        vision=tower,
+        runtime_verified=False,
+        release_qualified=False,
+    )
 
 
 def main():
@@ -203,15 +267,17 @@ def main():
     args = parser.parse_args()
     report = inspect_source(args.source)
     if args.action in ("plan", "convert"):
-        need(all((args.halogen, args.models, args.text, args.name)),
-             "plan requires --halogen, --models, --text and --name")
-        report["quant_command"] = quant_command(args.halogen, args.source, args.models,
-                                                 args.text, args.name)
+        need(
+            all((args.halogen, args.models, args.text, args.name)),
+            "plan requires --halogen, --models, --text and --name",
+        )
+        report["quant_command"] = quant_command(args.halogen, args.source, args.models, args.text, args.name)
         report["required_checks"] = ["lookup", "embedded_mtp", "vision", "runtime_parity"]
         if args.action == "convert":
             need(args.vision_header is not None, "provide --vision-header")
-            report.update(convert(args.source, args.models, args.name, args.vision_header,
-                                  report["quant_command"]))
+            report.update(
+                convert(args.source, args.models, args.name, args.vision_header, report["quant_command"])
+            )
     if args.action == "check-lookup":
         need(args.lookup is not None, "provide --lookup")
         mapping = metadata(args.source / safe.INDEX)["weight_map"]

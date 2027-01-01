@@ -2,7 +2,8 @@ import { untrack } from 'svelte';
 import type { DraftEdit } from './weight-draft';
 
 const MAX_STEPS = 50;
-const same = (a: DraftEdit | undefined, b: DraftEdit) => a?.op === b.op && a.value === b.value && a.requested === b.requested;
+const same = (a: DraftEdit | undefined, b: DraftEdit) =>
+  a?.op === b.op && a.value === b.value && a.requested === b.requested;
 
 /** Undo for the weight proposal draft. Each step keeps the draft from before one action. */
 export class DraftHistory {
@@ -11,10 +12,14 @@ export class DraftHistory {
   revision = $state(0);
   readonly #draft: Map<string, DraftEdit>;
 
-  constructor(draft: Map<string, DraftEdit>) { this.#draft = draft; }
+  constructor(draft: Map<string, DraftEdit>) {
+    this.#draft = draft;
+  }
 
   /** The action that undo() takes back. */
-  get last(): string | null { return this.#steps.at(-1)?.label ?? null; }
+  get last(): string | null {
+    return this.#steps.at(-1)?.label ?? null;
+  }
 
   /**
    * Run an action. Keep a step only if the action changed the draft. Calls in a
@@ -23,7 +28,11 @@ export class DraftHistory {
   record(label: string, action: () => void, group?: object) {
     const before = [...this.#draft];
     action();
-    if (before.length === this.#draft.size && before.every(([key, edit]) => same(this.#draft.get(key), edit))) return;
+    if (
+      before.length === this.#draft.size &&
+      before.every(([key, edit]) => same(this.#draft.get(key), edit))
+    )
+      return;
     this.revision++;
     if (group && this.#steps.at(-1)?.group === group) return;
     this.#steps = [...this.#steps, { label, before, group }].slice(-MAX_STEPS);
@@ -41,6 +50,8 @@ export class DraftHistory {
 
   clear() {
     this.#steps = [];
-    untrack(() => { this.revision++; });
+    untrack(() => {
+      this.revision++;
+    });
   }
 }

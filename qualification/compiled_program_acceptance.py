@@ -20,18 +20,35 @@ def accept(args, root):
     worker.mkdir(mode=0o700)
     dist = root / "dist"
     dist.mkdir()
-    save(root, "worker", {
-        "root": str(worker), "engine": str(args.bins / "brewery-engine"),
-        "source_roots": [str(source)], "disk_reserve_bytes": 0,
-    })
+    save(
+        root,
+        "worker",
+        {
+            "root": str(worker),
+            "engine": str(args.bins / "brewery-engine"),
+            "source_roots": [str(source)],
+            "disk_reserve_bytes": 0,
+        },
+    )
     config = root / "worker.json"
     config.chmod(0o600)
-    save(root, "dispatch", {"hosts": {"local": {"local": True,
-         "worker": str(args.bins / "brewery-worker"), "config": str(config)}}})
+    save(
+        root,
+        "dispatch",
+        {
+            "hosts": {
+                "local": {"local": True, "worker": str(args.bins / "brewery-worker"), "config": str(config)}
+            }
+        },
+    )
     env = {
-        "PATH": "/usr/bin:/bin", "HOME": str(root), "TMPDIR": str(ARB / "tmp"),
-        "BREWERY_LISTEN": "127.0.0.1:0", "BREWERY_DATA": str(root / "state"),
-        "BREWERY_WEB_DIST": str(dist), "BREWERY_DISPATCH_CONFIG": str(root / "dispatch.json"),
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(root),
+        "TMPDIR": str(ARB / "tmp"),
+        "BREWERY_LISTEN": "127.0.0.1:0",
+        "BREWERY_DATA": str(root / "state"),
+        "BREWERY_WEB_DIST": str(dist),
+        "BREWERY_DISPATCH_CONFIG": str(root / "dispatch.json"),
         "BREWERY_DISPATCH": str(args.bins / "brewery-dispatch"),
         "BREWERY_LOCAL_EDIT_DISPATCH": str(args.bins / "brewery-dispatch"),
         "BREWERY_LOCAL_EDIT_WORKER": str(args.bins / "brewery-worker"),
@@ -41,13 +58,23 @@ def accept(args, root):
         "BREWERY_COMPILED_PROGRAM_SCRIPT": str(REPO / "tools/compiled_program.py"),
     }
     log = args.evidence / "controller.log"
-    with log.open("w") as stream, subprocess.Popen(
-        [args.controller], env=env, cwd=REPO, stdin=subprocess.DEVNULL, stdout=stream, stderr=stream,
-    ) as process:
+    with (
+        log.open("w") as stream,
+        subprocess.Popen(
+            [args.controller],
+            env=env,
+            cwd=REPO,
+            stdin=subprocess.DEVNULL,
+            stdout=stream,
+            stderr=stream,
+        ) as process,
+    ):
         try:
             for _ in range(200):
                 require(process.poll() is None, "controller exited; see controller.log")
-                match = re.search(r"^brewery listening on http://(127\.0\.0\.1:(\d+))$", log.read_text(), re.M)
+                match = re.search(
+                    r"^brewery listening on http://(127\.0\.0\.1:(\d+))$", log.read_text(), re.M
+                )
                 if match:
                     break
                 time.sleep(0.05)
@@ -62,12 +89,16 @@ def exercise(base):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def post(path, data):
-        request = urllib.request.Request(base + path, json.dumps(data).encode(), headers={
-            "Content-Type": "application/json",
-            "Accept": "application/json, text/event-stream",
-            "MCP-Protocol-Version": "2025-06-18",
-            "Origin": base,
-        })
+        request = urllib.request.Request(
+            base + path,
+            json.dumps(data).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+                "MCP-Protocol-Version": "2025-06-18",
+                "Origin": base,
+            },
+        )
         with opener.open(request, timeout=40) as response:
             return json.load(response)
 
@@ -84,13 +115,24 @@ def exercise(base):
         require(not result["isError"], f"{name}: {result}")
         return result["structuredContent"]
 
-    post("/api/admin/actions", {"action": "set_weight_editor", "worker": "local",
-                                "revision": 0, "enabled": True})
-    init = mcp("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
-                              "clientInfo": {"name": "compiled-program-acceptance", "version": "1"}})
+    post(
+        "/api/admin/actions",
+        {"action": "set_weight_editor", "worker": "local", "revision": 0, "enabled": True},
+    )
+    init = mcp(
+        "initialize",
+        {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "compiled-program-acceptance", "version": "1"},
+        },
+    )
     tools = {t["name"] for t in mcp("tools/list")["tools"]}
-    require({"compile_program", "run_program", "run_checks", "request_publish"} <= tools
-            and not any("approve" in t for t in tools), "unexpected MCP tools")
+    require(
+        {"compile_program", "run_program", "run_checks", "request_publish"} <= tools
+        and not any("approve" in t for t in tools),
+        "unexpected MCP tools",
+    )
     require(call("list_models")["models"] == [], "Library is not empty")
     examples = (
         ("sort", [3, 0, 3, 1], [0, 1, 3, 3], 340),
@@ -111,31 +153,52 @@ def exercise(base):
         second = call("compile_program", idempotency_key=f"{program}-repeat", **create)
         pin = first["sha256"]
         recipe = first["provenance"]["compiled_program"]
-        require(pin == second["sha256"] and recipe == second["provenance"]["compiled_program"],
-                f"{program}: compile not deterministic")
+        require(
+            pin == second["sha256"] and recipe == second["provenance"]["compiled_program"],
+            f"{program}: compile not deterministic",
+        )
         revision = {"id": first["id"], "sha256": pin}
         output = call("run_program", idempotency_key=f"{program}-run", tokens=inputs, **revision)
         require(output["output"] == expected, f"{program}: incorrect output {output}")
         call("run_checks", idempotency_key=f"{program}-checks", **revision)
         bundle = call("get_checks", id=first["id"])
-        require(all(bundle[k]["status"] == "passed" for k in ("integrity", "smoke", "program_correctness"))
-                and bundle["program_cases"] == cases and bundle["behavior"]["status"] == "not_run",
-                f"{program}: failed checks: {bundle}")
-        pending = call("request_publish", idempotency_key=f"{program}-publish",
-                       acknowledge_bundle=bundle["id"], **revision)
-        require(pending["state"] == "publish_requested" and pending["library_model_id"] is None,
-                f"{program}: wrong publish state")
+        require(
+            all(bundle[k]["status"] == "passed" for k in ("integrity", "smoke", "program_correctness"))
+            and bundle["program_cases"] == cases
+            and bundle["behavior"]["status"] == "not_run",
+            f"{program}: failed checks: {bundle}",
+        )
+        pending = call(
+            "request_publish",
+            idempotency_key=f"{program}-publish",
+            acknowledge_bundle=bundle["id"],
+            **revision,
+        )
+        require(
+            pending["state"] == "publish_requested" and pending["library_model_id"] is None,
+            f"{program}: wrong publish state",
+        )
         require(len(call("list_models")["models"]) == len(registered), "MCP published to the Library")
         approved = post(f"/api/admin/scratch/{first['id']}/approve", {"sha256": pin})
         require(approved["state"] == "approved", f"{program}: no Library approval")
         registered.append(approved["library_model_id"])
-        programs[program] = {"revision": first["id"], "library_model": registered[-1], "sha256": pin,
-                             "config_sha256": recipe["config_sha256"],
-                             "compiler_commit": first["provenance"]["tool_version"],
-                             "checks": bundle, "inputs": inputs, "output": output["output"]}
+        programs[program] = {
+            "revision": first["id"],
+            "library_model": registered[-1],
+            "sha256": pin,
+            "config_sha256": recipe["config_sha256"],
+            "compiler_commit": first["provenance"]["tool_version"],
+            "checks": bundle,
+            "inputs": inputs,
+            "output": output["output"],
+        }
     models = call("list_models")["models"]
-    require(len(models) == len(registered) and {m["id"] for m in models} == set(registered)
-            and all(m["kind"] == "safetensors" for m in models), "wrong Library records")
+    require(
+        len(models) == len(registered)
+        and {m["id"] for m in models} == set(registered)
+        and all(m["kind"] == "safetensors" for m in models),
+        "wrong Library records",
+    )
     return {"qualification": "not release-qualified", "mcp": init, "programs": programs}
 
 

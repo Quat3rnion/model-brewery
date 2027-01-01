@@ -42,12 +42,15 @@ class MockEndpoint(BaseHTTPRequestHandler):
             finish_reason = "stop"
             if self.server.mode == "tool_mock" and body["messages"][-1]["role"] != "tool":
                 message = {
-                    "role": "assistant", "content": None,
-                    "tool_calls": [{
-                        "id": "call-1", "type": "function",
-                        "function": {"name": "run_code",
-                                     "arguments": json.dumps({"code": "print(1)"})},
-                    }],
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call-1",
+                            "type": "function",
+                            "function": {"name": "run_code", "arguments": json.dumps({"code": "print(1)"})},
+                        }
+                    ],
                 }
                 finish_reason = "tool_calls"
             data = {"choices": [{"message": message, "finish_reason": finish_reason}]}
@@ -62,14 +65,20 @@ class MockEndpoint(BaseHTTPRequestHandler):
                 del message["content"]
             events = [{"choices": [{"delta": message, "finish_reason": finish_reason}]}]
         else:
-            events = [
-                {"choices": [{"delta": {"content": text}}]}
-                for text in ("One", " two", " three")
-            ] + [{"choices": [{"delta": {}, "finish_reason": "stop"}]}]
+            events = [{"choices": [{"delta": {"content": text}}]} for text in ("One", " two", " three")] + [
+                {"choices": [{"delta": {}, "finish_reason": "stop"}]}
+            ]
         if self.server.mode != "no_usage":
-            events.append({"choices": [], "usage": {
-                "completion_tokens": 3, "prompt_tokens": 10, "total_tokens": 13,
-            }})
+            events.append(
+                {
+                    "choices": [],
+                    "usage": {
+                        "completion_tokens": 3,
+                        "prompt_tokens": 10,
+                        "total_tokens": 13,
+                    },
+                }
+            )
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -90,9 +99,14 @@ class Adapters(unittest.TestCase):
             listener = Thread(target=server.serve_forever, daemon=True)
             listener.start()
             try:
-                request = dict(benchmark=benchmark, target="local-smoke",
-                               endpoint=f"http://127.0.0.1:{server.server_port}",
-                               model="mock-model", version=version, protocol=protocol)
+                request = dict(
+                    benchmark=benchmark,
+                    target="local-smoke",
+                    endpoint=f"http://127.0.0.1:{server.server_port}",
+                    model="mock-model",
+                    version=version,
+                    protocol=protocol,
+                )
                 request.update(overrides)
                 with TemporaryDirectory(dir=os.environ.get("TMPDIR", "/arboretum")) as temp:
                     # The tool CLI normally walks CWD ancestors for dotenv.
@@ -101,8 +115,11 @@ class Adapters(unittest.TestCase):
                     cwd.mkdir(mode=0o700)
                     result = subprocess.run(
                         [sys.executable, "-EBs", str(HERE / benchmark), *argv],
-                        input=json.dumps(request), capture_output=True, text=True,
-                        cwd=cwd, timeout=30,
+                        input=json.dumps(request),
+                        capture_output=True,
+                        text=True,
+                        cwd=cwd,
+                        timeout=30,
                     )
                     raw = Path(cwd) / "raw.json"
                     raw = json.loads(raw.read_text()) if raw.exists() else None
@@ -114,12 +131,18 @@ class Adapters(unittest.TestCase):
     def test_tool_failures_to_call_are_counted_as_quality_not_infrastructure(self):
         result, raw, requests = self.invoke("tool-eval-bench", "tool")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout), {
-            "metrics": [{"name": "mock_tool_subset_score", "value": 0,
-                         "unit": "%", "direction": "higher"}], "samples": 3,
-        })
-        self.assertEqual({r["scenario_id"] for r in raw["scores"]["scenario_results"]},
-                         {"TC-01", "TC-02", "TC-04"})
+        self.assertEqual(
+            json.loads(result.stdout),
+            {
+                "metrics": [
+                    {"name": "mock_tool_subset_score", "value": 0, "unit": "%", "direction": "higher"}
+                ],
+                "samples": 3,
+            },
+        )
+        self.assertEqual(
+            {r["scenario_id"] for r in raw["scores"]["scenario_results"]}, {"TC-01", "TC-02", "TC-04"}
+        )
         self.assertEqual([path for path, _ in requests], ["/v1/chat/completions"] * 3)
         self.assertTrue(all(body["tools"] for _, body in requests))
 
@@ -133,21 +156,25 @@ class Adapters(unittest.TestCase):
         self.assertNotIn("prefill", raw)
         self.assertNotIn("concurrency", raw)
         self.assertEqual([path for path, _ in requests], ["/v1/chat/completions"] * 5)
-        self.assertTrue(all(body["stream"] and body["stream_options"]["include_usage"]
-                            and "tools" not in body for _, body in requests))
-        self.assertEqual({(m["name"], m["unit"], m["direction"]) for m in report["metrics"]},
-                         {("ttft_p50", "ms", "lower"), ("decode_tps_p50", "tokens/s", "higher")})
+        self.assertTrue(
+            all(
+                body["stream"] and body["stream_options"]["include_usage"] and "tools" not in body
+                for _, body in requests
+            )
+        )
+        self.assertEqual(
+            {(m["name"], m["unit"], m["direction"]) for m in report["metrics"]},
+            {("ttft_p50", "ms", "lower"), ("decode_tps_p50", "tokens/s", "higher")},
+        )
         self.assertTrue(all(m["value"] > 0 for m in report["metrics"]))
 
     def test_tool_code_requests_get_an_in_memory_disabled_result(self):
         result, _, requests = self.invoke("tool-eval-bench", "tool_mock")
         self.assertEqual(result.returncode, 0, result.stderr)
-        mock_results = [m["content"] for _, body in requests for m in body["messages"]
-                        if m["role"] == "tool"]
+        mock_results = [m["content"] for _, body in requests for m in body["messages"] if m["role"] == "tool"]
         self.assertEqual(len(mock_results), 3)
         for mock_result in mock_results:
-            self.assertIn("Code execution is disabled in benchmark mocks.",
-                          json.loads(mock_result)["error"])
+            self.assertIn("Code execution is disabled in benchmark mocks.", json.loads(mock_result)["error"])
 
     def test_missing_usage_is_not_reported_as_tokens_per_second(self):
         result, raw, _ = self.invoke("betterbench", "no_usage")
@@ -176,9 +203,13 @@ class Adapters(unittest.TestCase):
 
     def test_rejects_unpinned_recipe_and_user_supplied_arguments(self):
         for benchmark in RECIPES:
-            for overrides in ({"version": "5.0"}, {"protocol": "openai"},
-                              {"endpoint": "http://localhost:1234"},
-                              {"argv": ["--help"]}, {"extra": "value"}):
+            for overrides in (
+                {"version": "5.0"},
+                {"protocol": "openai"},
+                {"endpoint": "http://localhost:1234"},
+                {"argv": ["--help"]},
+                {"extra": "value"},
+            ):
                 with self.subTest(benchmark=benchmark, overrides=overrides):
                     result, raw, requests = self.invoke(benchmark, "failed", **overrides)
                     self.assertNotEqual(result.returncode, 0)

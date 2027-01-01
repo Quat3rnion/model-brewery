@@ -23,8 +23,9 @@ HTTP = build_opener(ProxyHandler({}))
 
 
 def systemctl(*args, check=True):
-    return subprocess.run(["systemctl", "--user", *args], check=check, text=True,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout.strip()
+    return subprocess.run(
+        ["systemctl", "--user", *args], check=check, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    ).stdout.strip()
 
 
 def show(unit, name):
@@ -49,8 +50,7 @@ class StartLimits(unittest.TestCase):
                 text = (UNITS / f"model-brewery-{name}.service").read_text()
                 burst = int(setting(text, "StartLimitBurst", 5))
                 interval = seconds(setting(text, "StartLimitIntervalSec", "10"))
-                delay = seconds(setting(text, "RestartMaxDelaySec")
-                                or setting(text, "RestartSec", "0.1"))
+                delay = seconds(setting(text, "RestartMaxDelaySec") or setting(text, "RestartSec", "0.1"))
                 wait = float(setting(text, "Environment=BREWERY_WAIT_SECS", "0"))
                 self.assertLess(burst * (delay + wait), interval)
                 self.assertEqual(setting(text, "OnFailure"), "model-brewery-failure@%N.service")
@@ -95,14 +95,18 @@ class UnitBehaviour(unittest.TestCase):
 
     def standby(self, data, command, extra=""):
         def edit(text):
-            for name, value in (("BREWERY_DATA", data), ("BREWERY_DISPATCH_CONFIG",
-                                self.root / "dispatch.json")):
+            for name, value in (
+                ("BREWERY_DATA", data),
+                ("BREWERY_DISPATCH_CONFIG", self.root / "dispatch.json"),
+            ):
                 text = re.sub(rf"(?m)^Environment={name}=.*$", f"Environment={name}={value}", text)
             text = re.sub(r"(?m)^WorkingDirectory=.*$", f"WorkingDirectory={self.root}", text)
             text = re.sub(r"(?m)^ConditionPath.*\n", "", text) if extra == "drop-conditions" else text
-            return re.sub(r"(?m)^ExecStart=.*$",
-                          f"ExecStart=/usr/bin/flock --exclusive --no-fork {self.root}/lock {command}",
-                          text)
+            return re.sub(
+                r"(?m)^ExecStart=.*$",
+                f"ExecStart=/usr/bin/flock --exclusive --no-fork {self.root}/lock {command}",
+                text,
+            )
 
         return self.link("model-brewery-lan-standby.service", edit)
 
@@ -129,16 +133,17 @@ class UnitBehaviour(unittest.TestCase):
         def edit(text):
             text = text.replace("OnFailure=model-brewery-failure@", f"X-Failure={template[:-8]}")
             text = re.sub(r"(?m)^RestartSec=.*$", "RestartSec=100ms", text)
-            text = re.sub(r"(?m)^Environment=BREWERY_WAIT_SECS=.*$",
-                          "Environment=BREWERY_WAIT_SECS=0", text)
-            return re.sub(r"(?m)^Environment=BREWERY_DATA=.*$",
-                          f"Environment=BREWERY_DATA={self.root}/never", text)
+            text = re.sub(r"(?m)^Environment=BREWERY_WAIT_SECS=.*$", "Environment=BREWERY_WAIT_SECS=0", text)
+            return re.sub(
+                r"(?m)^Environment=BREWERY_DATA=.*$", f"Environment=BREWERY_DATA={self.root}/never", text
+            )
 
         unit = self.link("model-brewery-lan-standby.service", edit)
         dropin = Path(os.getenv("XDG_CONFIG_HOME", Path.home() / ".config")) / "systemd/user"
         (dropin / f"{unit}.d").mkdir()
         (dropin / f"{unit}.d/failure.conf").write_text(
-            f"[Unit]\nOnFailure={template.replace('@', '@test')}\n")
+            f"[Unit]\nOnFailure={template.replace('@', '@test')}\n"
+        )
         systemctl("daemon-reload")
         systemctl("start", "--no-block", unit)
         self.wait(lambda: show(unit, "ActiveState") == "failed", 40)
@@ -152,9 +157,11 @@ class UnitBehaviour(unittest.TestCase):
         def gateway(address):
             def edit(text):
                 text = re.sub(r"(?m)^(EnvironmentFile|Environment)=.*\n", "", text)
-                text = re.sub(r"(?m)^WorkingDirectory=.*$",
-                              f"WorkingDirectory={self.root}\n"
-                              f"Environment=BREWERY_BIND={address}", text)
+                text = re.sub(
+                    r"(?m)^WorkingDirectory=.*$",
+                    f"WorkingDirectory={self.root}\nEnvironment=BREWERY_BIND={address}",
+                    text,
+                )
                 return re.sub(r"(?m)^ExecStart=.*$", "ExecStart=/usr/bin/sleep 60", text)
 
             unit = self.link("model-brewery-tailnet.service", edit)
@@ -169,8 +176,9 @@ class UnitBehaviour(unittest.TestCase):
     def test_a_controller_restart_keeps_the_detached_worker_and_takes_the_lock_again(self):
         data = self.root / "data"
         data.mkdir(mode=0o700)
-        (self.root / "dispatch.json").write_text(json.dumps(
-            {"hosts": {"alpha": {"local": True, "capabilities": {"inspect": True}}}}))
+        (self.root / "dispatch.json").write_text(
+            json.dumps({"hosts": {"alpha": {"local": True, "capabilities": {"inspect": True}}}})
+        )
         fixture = Path(__file__).resolve().parents[2] / "crates/controller/tests/support/dispatch.py"
         shutil.copyfile(fixture, self.root / "fixture.py")
         pidfile = self.root / "worker.pid"
@@ -180,7 +188,8 @@ class UnitBehaviour(unittest.TestCase):
             "#!/bin/sh\n"
             f"if [ ! -e {pidfile} ]; then\n"
             f"  setsid sleep 120 </dev/null >/dev/null 2>&1 &\n  echo $! > {pidfile}\nfi\n"
-            f"exec /usr/bin/python3 {self.root}/fixture.py \"$@\"\n")
+            f'exec /usr/bin/python3 {self.root}/fixture.py "$@"\n'
+        )
         dispatch.chmod(0o700)
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
@@ -192,13 +201,16 @@ class UnitBehaviour(unittest.TestCase):
             "[Service]\n"
             f"Environment=BREWERY_LISTEN=127.0.0.1:{port}\n"
             f"Environment=BREWERY_DISPATCH={dispatch}\n"
-            "Environment=BREWERY_POLL_MS=25\nEnvironment=TOKIO_WORKER_THREADS=2\n")
+            "Environment=BREWERY_POLL_MS=25\nEnvironment=TOKIO_WORKER_THREADS=2\n"
+        )
         systemctl("daemon-reload")
 
         def request(path, body=None):
-            req = Request(f"http://127.0.0.1:{port}{path}",
-                          data=None if body is None else json.dumps(body).encode(),
-                          headers={"Content-Type": "application/json"})
+            req = Request(
+                f"http://127.0.0.1:{port}{path}",
+                data=None if body is None else json.dumps(body).encode(),
+                headers={"Content-Type": "application/json"},
+            )
             with HTTP.open(req, timeout=2) as response:
                 return json.load(response)
 

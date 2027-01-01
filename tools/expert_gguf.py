@@ -49,7 +49,7 @@ class HeaderCursor(Cursor):
         self.pos = 0
 
     def string(self, limit=MAX_HEADER):
-        length, = self.unpack("Q")
+        (length,) = self.unpack("Q")
         need(length <= limit, "oversized GGUF string")
         return bytes(self.take(length)).decode("utf-8")
 
@@ -119,10 +119,16 @@ def read_plan(path, reviewed_sha):
         raw = file.read(MAX_PLAN + 1)
         need(len(raw) == before[2] and identity(file) == before, "plan changed during read")
     need(hashlib.sha256(raw).hexdigest() == reviewed_sha, "reviewed plan SHA-256 mismatch")
-    plan = json.loads(raw.decode("utf-8"), object_pairs_hook=no_duplicates, parse_constant=reject_json_constant)
+    plan = json.loads(
+        raw.decode("utf-8"), object_pairs_hook=no_duplicates, parse_constant=reject_json_constant
+    )
     required = {"schema", "source_sha256", "layers"}
-    need(type(plan) is dict and required <= plan.keys() <= required | {"top_k", "review"}
-         and plan["schema"] == PLAN_SCHEMA, "unsupported plan schema or fields")
+    need(
+        type(plan) is dict
+        and required <= plan.keys() <= required | {"top_k", "review"}
+        and plan["schema"] == PLAN_SCHEMA,
+        "unsupported plan schema or fields",
+    )
     source_sha = plan["source_sha256"]
     need(type(source_sha) is str and SHA256.fullmatch(source_sha), "invalid plan source SHA-256")
     need(type(plan["layers"]) is dict, "invalid plan layer map")
@@ -152,20 +158,23 @@ def read_gguf(file):
         key = cursor.string(1024)
         need(key.isascii() and key.isprintable() and key not in fields, "invalid or duplicate GGUF key")
         need(not key.startswith("split."), "sharded GGUF is unsupported")
-        kind, = cursor.unpack("I")
+        (kind,) = cursor.unpack("I")
         start = cursor.pos
         cursor.kv(kind)
-        fields[key] = (kind, cursor.data[start:cursor.pos])
+        fields[key] = (kind, cursor.data[start : cursor.pos])
         if key == "general.alignment":
             need(kind == 4, "GGUF alignment must be uint32")
-            alignment, = struct.unpack("<I", fields[key][1])
+            (alignment,) = struct.unpack("<I", fields[key][1])
             need(0 < alignment <= 4096 and alignment & (alignment - 1) == 0, "invalid GGUF alignment")
     tensors = {}
     expected_offset = 0
     for _ in range(count):
         name = cursor.string(63)
-        need(name.isascii() and name.isprintable() and name not in tensors, "invalid or duplicate GGUF tensor name")
-        rank, = cursor.unpack("I")
+        need(
+            name.isascii() and name.isprintable() and name not in tensors,
+            "invalid or duplicate GGUF tensor name",
+        )
+        (rank,) = cursor.unpack("I")
         need(1 <= rank <= 4, f"invalid GGUF rank: {name}")
         dims = cursor.unpack("Q" * rank)
         kind, relative = cursor.unpack("IQ")
@@ -199,7 +208,7 @@ def string_field(fields, key):
 def uint32_field(fields, key, minimum, maximum):
     kind, data = fields.get(key, (None, None))
     need(kind == 4, f"expected scalar uint32 metadata: {key}")
-    value, = struct.unpack("<I", data)
+    (value,) = struct.unpack("<I", data)
     need(minimum <= value <= maximum, f"metadata value out of range: {key}")
     return value
 
@@ -215,17 +224,27 @@ def model_layout(model):
     ff = uint32_field(fields, f"{arch}.expert_feed_forward_length", 1, MAX_FILE)
     experts = uint32_field(fields, f"{arch}.expert_count", 1, MAX_EXPERTS)
     top_k = uint32_field(fields, f"{arch}.expert_used_count", 1, experts)
-    expert_keys = {f"{arch}.{suffix}" for suffix in (
-        "expert_count", "expert_used_count", "expert_feed_forward_length",
-        "expert_weights_scale", "expert_weights_norm", "expert_gating_func",
-    )}
+    expert_keys = {
+        f"{arch}.{suffix}"
+        for suffix in (
+            "expert_count",
+            "expert_used_count",
+            "expert_feed_forward_length",
+            "expert_weights_scale",
+            "expert_weights_norm",
+            "expert_gating_func",
+        )
+    }
     if arch == "qwen2moe":
         shared_key = f"{arch}.expert_shared_feed_forward_length"
         shared = uint32_field(fields, shared_key, 1, MAX_FILE)
         expert_keys.add(shared_key)
     for key in fields:
-        if key in {f"{arch}.expert_group_count", f"{arch}.expert_group_used_count",
-                   f"{arch}.nextn_predict_layers"}:
+        if key in {
+            f"{arch}.expert_group_count",
+            f"{arch}.expert_group_used_count",
+            f"{arch}.nextn_predict_layers",
+        }:
             uint32_field(fields, key, 0, 0)
         elif re.search(r"(^|[._])(?:experts?|router|routing)([._]|$)", key.casefold()):
             need(key in expert_keys, f"unsupported expert/router metadata: {key}")
@@ -276,8 +295,10 @@ def reviewed_maps(mapping, layers, experts, top_k):
     maps = [mapping[str(i)] for i in range(layers)]
     for i, ids in enumerate(maps):
         need(type(ids) is list and top_k <= len(ids) <= experts, f"invalid retention count at layer {i}")
-        need(all(type(old) is int and 0 <= old < experts for old in ids)
-             and len(ids) == len(set(ids)), f"expected unique in-range integer expert IDs at layer {i}")
+        need(
+            all(type(old) is int and 0 <= old < experts for old in ids) and len(ids) == len(set(ids)),
+            f"expected unique in-range integer expert IDs at layer {i}",
+        )
         need(len(ids) == len(maps[0]), "GGUF expert count must be uniform across layers")
     return maps
 
@@ -346,11 +367,15 @@ def rewrite_payload(source, out, model, maps, expert_layers, expected):
 def verify_output(source, out, model, maps, expert_layers, expected):
     """Read back the staged GGUF and compare every tensor byte to the intended source slice."""
     actual = read_gguf(out)
-    need(actual == expected and list(actual.tensors) == list(expected.tensors)
-         and list(actual.fields) == list(expected.fields), "output GGUF header failed verification")
+    need(
+        actual == expected
+        and list(actual.tensors) == list(expected.tensors)
+        and list(actual.fields) == list(expected.fields),
+        "output GGUF header failed verification",
+    )
     out.seek(0)
     header = out.read(actual.base)
-    need(len(header) == actual.base and not any(header[actual.header_end:]), "invalid output header padding")
+    need(len(header) == actual.base and not any(header[actual.header_end :]), "invalid output header padding")
     digest = hashlib.sha256(header)
     for name, tensor in actual.tensors.items():
         mapping = maps[expert_layers[name]] if name in expert_layers else None
@@ -387,11 +412,17 @@ def run(command, source_path, plan_path, reviewed_sha, output=None):
         fields[f"{arch}.expert_count"] = (4, struct.pack("<I", kept))
         expected = project(model, fields, expert_layers, kept)
         receipt = {
-            "architecture": arch, "layers": layers,
-            "source_sha256": plan["source_sha256"], "plan_sha256": reviewed_sha,
-            "source_bytes": model.size, "output_bytes": expected.size,
-            "source_expert_count": experts, "output_expert_count": kept, "expert_used_count": top_k,
-            "operation": "prune" if kept < experts else "reorder", "release_qualified": False,
+            "architecture": arch,
+            "layers": layers,
+            "source_sha256": plan["source_sha256"],
+            "plan_sha256": reviewed_sha,
+            "source_bytes": model.size,
+            "output_bytes": expected.size,
+            "source_expert_count": experts,
+            "output_expert_count": kept,
+            "expert_used_count": top_k,
+            "operation": "prune" if kept < experts else "reorder",
+            "release_qualified": False,
         }
         if command == "preview":
             return receipt
@@ -428,14 +459,24 @@ def main():
         command = subparsers.add_parser(name, help=help_text)
         command.add_argument("--source", type=Path, required=True)
         command.add_argument("--plan", type=Path, required=True, help=f"{PLAN_SCHEMA} JSON file")
-        command.add_argument("--plan-sha256", required=True, help="SHA-256 of the exact reviewed plan file bytes")
+        command.add_argument(
+            "--plan-sha256", required=True, help="SHA-256 of the exact reviewed plan file bytes"
+        )
         if name != "preview":
-            output_help = "new file; existing paths are never replaced" if name == "apply" else "existing rewritten GGUF"
+            output_help = (
+                "new file; existing paths are never replaced"
+                if name == "apply"
+                else "existing rewritten GGUF"
+            )
             command.add_argument("--output", type=Path, required=True, help=output_help)
     args = parser.parse_args()
     try:
-        print(json.dumps(run(args.command, args.source, args.plan, args.plan_sha256, getattr(args, "output", None)),
-                         sort_keys=True))
+        print(
+            json.dumps(
+                run(args.command, args.source, args.plan, args.plan_sha256, getattr(args, "output", None)),
+                sort_keys=True,
+            )
+        )
     except (OSError, ValueError, RecursionError, struct.error) as exc:
         print(f"expert_gguf: {exc}", file=sys.stderr)
         return 2

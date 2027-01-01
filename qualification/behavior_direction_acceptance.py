@@ -1,9 +1,9 @@
 """Check CPU behavior directions on an isolated controller and worker."""
+
 import argparse
 import hashlib
 import json
 import math
-import os
 from pathlib import Path
 import re
 import subprocess
@@ -43,33 +43,58 @@ def run(args, *, pin=PIN, libs=LIBS, exercise_stack=None):
         (run / "web").mkdir()
         config = run / "worker.json"
         config.touch(mode=0o600)
-        save(config, {
-            "root": str(worker), "engine": str(args.bins / "brewery-engine"),
-            "source_roots": [str(MODEL.parent)], "disk_reserve_bytes": 0,
-            "engine_env": {
-                "BREWERY_LANTERNFISH_TRACE": str(W0_PIN),
-                "BREWERY_LANTERNFISH_TRACE_LIB_DIR": str(W0_LIBS),
-                "BREWERY_LANTERNFISH_PROJECTION": str(pin),
-                "BREWERY_LANTERNFISH_PROJECTION_LIB_DIR": str(libs),
-                "BREWERY_CONTRAST_CACHE": str(args.cache),
-                "BREWERY_CPU_THREADS": "4",
+        save(
+            config,
+            {
+                "root": str(worker),
+                "engine": str(args.bins / "brewery-engine"),
+                "source_roots": [str(MODEL.parent)],
+                "disk_reserve_bytes": 0,
+                "engine_env": {
+                    "BREWERY_LANTERNFISH_TRACE": str(W0_PIN),
+                    "BREWERY_LANTERNFISH_TRACE_LIB_DIR": str(W0_LIBS),
+                    "BREWERY_LANTERNFISH_PROJECTION": str(pin),
+                    "BREWERY_LANTERNFISH_PROJECTION_LIB_DIR": str(libs),
+                    "BREWERY_CONTRAST_CACHE": str(args.cache),
+                    "BREWERY_CPU_THREADS": "4",
+                },
             },
-        })
+        )
         dispatch = run / "dispatch.json"
-        save(dispatch, {"hosts": {"local": {"local": True,
-            "worker": str(args.bins / "brewery-worker"), "config": str(config),
-            "capabilities": {"behavior_direction": True, "trace": True},
-        }}})
+        save(
+            dispatch,
+            {
+                "hosts": {
+                    "local": {
+                        "local": True,
+                        "worker": str(args.bins / "brewery-worker"),
+                        "config": str(config),
+                        "capabilities": {"behavior_direction": True, "trace": True},
+                    }
+                }
+            },
+        )
         env = {
-            "PATH": "/usr/bin:/bin", "HOME": directory, "TMPDIR": str(ARB / "tmp"),
-            "BREWERY_LISTEN": "127.0.0.1:0", "BREWERY_DATA": str(run / "state"),
-            "BREWERY_WEB_DIST": str(run / "web"), "BREWERY_DISPATCH_CONFIG": str(dispatch),
-            "BREWERY_DISPATCH": str(args.bins / "brewery-dispatch"), "BREWERY_POLL_MS": "250",
+            "PATH": "/usr/bin:/bin",
+            "HOME": directory,
+            "TMPDIR": str(ARB / "tmp"),
+            "BREWERY_LISTEN": "127.0.0.1:0",
+            "BREWERY_DATA": str(run / "state"),
+            "BREWERY_WEB_DIST": str(run / "web"),
+            "BREWERY_DISPATCH_CONFIG": str(dispatch),
+            "BREWERY_DISPATCH": str(args.bins / "brewery-dispatch"),
+            "BREWERY_POLL_MS": "250",
         }
         log = args.evidence / "controller.log"
-        with log.open("w") as output, subprocess.Popen(
-            [args.bins / "brewery"], env=env, stdout=output, stderr=output,
-        ) as controller:
+        with (
+            log.open("w") as output,
+            subprocess.Popen(
+                [args.bins / "brewery"],
+                env=env,
+                stdout=output,
+                stderr=output,
+            ) as controller,
+        ):
             try:
                 for _ in range(100):
                     require(controller.poll() is None, "controller stopped")
@@ -90,29 +115,47 @@ def exercise(evidence, base, build):
     def request(path, body=None, headers=None):
         if body is not None:
             body = json.dumps(body).encode()
-        req = Request(base + path, body, headers={
-            "Content-Type": "application/json", **(headers or {}),
-        })
+        req = Request(
+            base + path,
+            body,
+            headers={
+                "Content-Type": "application/json",
+                **(headers or {}),
+            },
+        )
         with urlopen(req, timeout=30) as response:
             return json.load(response)
 
     def mcp(name, **args):
-        reply = request("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": name, "arguments": args}},
-            {"Accept": "application/json, text/event-stream"})
+        reply = request(
+            "/mcp",
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}},
+            {"Accept": "application/json, text/event-stream"},
+        )
         require(not reply.get("error") and reply["result"]["isError"] is False, reply)
         return reply["result"]["structuredContent"]
 
     model_sha = sha(MODEL)
     require(model_sha == MODEL_SHA)
     model = request("/api/models", {"host": "local", "kind": "gguf", "path": str(MODEL)})
-    summary = {"model_sha256": model_sha, "binary_sha256": build,
-               "lanternfish_sha256": sha(W0_PIN), "release_qualified": False, "directions": {}}
+    summary = {
+        "model_sha256": model_sha,
+        "binary_sha256": build,
+        "lanternfish_sha256": sha(W0_PIN),
+        "release_qualified": False,
+        "directions": {},
+    }
     for behavior in BEHAVIORS:
-        queued = mcp("compute_direction", input_ids=[model["id"]],
-                     idempotency_key=f"accept-{behavior}", options={
-                         "behavior": behavior, "model_sha256": model_sha, "layers": list(range(24)),
-                     })
+        queued = mcp(
+            "compute_direction",
+            input_ids=[model["id"]],
+            idempotency_key=f"accept-{behavior}",
+            options={
+                "behavior": behavior,
+                "model_sha256": model_sha,
+                "layers": list(range(24)),
+            },
+        )
         job_id = queued["id"]
         deadline = time.monotonic() + 1200
         while time.monotonic() < deadline:
@@ -143,7 +186,8 @@ def exercise(evidence, base, build):
         single = mcp("get_direction", id=job_id, version=2, layer=best["layer"])
         require(single["direction"]["fit"]["layers"] == [best])
         summary["directions"][behavior] = {
-            "job_id": job_id, "contrast_sha256": direction["contrast_sha256"],
+            "job_id": job_id,
+            "contrast_sha256": direction["contrast_sha256"],
             "best": {key: val for key, val in best.items() if key != "unit_vector"},
             "layers": [{k: v for k, v in layer.items() if k != "unit_vector"} for layer in layers],
         }

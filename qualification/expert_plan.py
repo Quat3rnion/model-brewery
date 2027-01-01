@@ -8,9 +8,24 @@ from pathlib import Path
 import sys
 
 from expert_usage import (
-    I32_MAX, MAX_EXPERT_ROWS, MAX_LAYERS, MAX_TOKENS, MAX_TRACE_BYTES, MAX_TRACES, PHASES,
-    SCHEMA as USAGE_SCHEMA, TraceError, array, compact_json, finite_f32, integer,
-    model_identity, obj, read_trace, require, sha256,
+    I32_MAX,
+    MAX_EXPERT_ROWS,
+    MAX_LAYERS,
+    MAX_TOKENS,
+    MAX_TRACE_BYTES,
+    MAX_TRACES,
+    PHASES,
+    SCHEMA as USAGE_SCHEMA,
+    TraceError,
+    array,
+    compact_json,
+    finite_f32,
+    integer,
+    model_identity,
+    obj,
+    read_trace,
+    require,
+    sha256,
 )
 
 
@@ -61,10 +76,12 @@ def frequency(path, source, layers_arg):
     require(len(layers) * n_experts <= MAX_EXPERT_ROWS, "expert map exceeds expert row limit")
 
     tokenizer = obj(usage["tokenizer"], "usage tokenizer")
-    require(tokenizer["identity_source"] == "embedded_gguf"
-            and sha256(tokenizer["model_sha256"], "tokenizer model SHA-256") == source
-            and integer(tokenizer["vocab"], "tokenizer vocab") == model["vocab"],
-            "usage tokenizer does not match the source")
+    require(
+        tokenizer["identity_source"] == "embedded_gguf"
+        and sha256(tokenizer["model_sha256"], "tokenizer model SHA-256") == source
+        and integer(tokenizer["vocab"], "tokenizer vocab") == model["vocab"],
+        "usage tokenizer does not match the source",
+    )
     traces = array(usage["traces"], "usage traces")
     require(1 <= len(traces) <= MAX_TRACES, "invalid usage trace count")
     tokens = dict.fromkeys(PHASES, 0)
@@ -80,8 +97,13 @@ def frequency(path, source, layers_arg):
         tokens["decode"] += decode
 
     scores, coverage = {}, {}
-    totals = {"trace_count": len(traces), **{f"{p}_tokens": tokens[p] for p in PHASES},
-              "observed_positions": 0, "missing_positions": 0, "selections": 0}
+    totals = {
+        "trace_count": len(traces),
+        **{f"{p}_tokens": tokens[p] for p in PHASES},
+        "observed_positions": 0,
+        "missing_positions": 0,
+        "selections": 0,
+    }
     for layer, row in enumerate(array(usage["layers"], "usage layers", n_layers)):
         obj(row, "usage layer")
         require(integer(row["layer"], "usage layer index") == layer, "incorrect usage layer index")
@@ -105,8 +127,10 @@ def frequency(path, source, layers_arg):
                 obj(expert, label)
                 index = integer(expert["expert"], label, hi=n_experts - 1)
                 require(index not in unique, f"{label}: duplicate expert")
-                require(integer(expert["observed_positions"], label) == observed,
-                        f"{label}: inconsistent expert coverage")
+                require(
+                    integer(expert["observed_positions"], label) == observed,
+                    f"{label}: inconsistent expert coverage",
+                )
                 count = integer(expert["selections"], label, lo=1, hi=observed)
                 unique.add(index)
                 subtotal += count
@@ -124,24 +148,34 @@ def frequency(path, source, layers_arg):
     usage_totals = obj(usage["totals"], "usage totals")
     for key, count in totals.items():
         require(integer(usage_totals[key], f"usage totals.{key}") == count, "inconsistent usage totals")
-    return scores, top_k, {
-        "usage_sha256": digest, "trace_sha256": sorted(seen), "coverage": coverage,
-        "excluded_layers": sorted(all_layers - layers),
-        "score": "selection_count",
-        "caveat": "Frequency measures this workload only, not expert importance or quality.",
-    }
+    return (
+        scores,
+        top_k,
+        {
+            "usage_sha256": digest,
+            "trace_sha256": sorted(seen),
+            "coverage": coverage,
+            "excluded_layers": sorted(all_layers - layers),
+            "score": "selection_count",
+            "caveat": "Frequency measures this workload only, not expert importance or quality.",
+        },
+    )
 
 
 def activation_split(path, source, split, seen_samples):
     capture, digest = evidence(path)
     require(capture["schema"] == ACTIVATION_SCHEMA, f"expected {ACTIVATION_SCHEMA}")
-    require(sha256(capture["source_sha256"], f"{split} source SHA-256") == source,
-            f"{split} source SHA-256 does not match")
+    require(
+        sha256(capture["source_sha256"], f"{split} source SHA-256") == source,
+        f"{split} source SHA-256 does not match",
+    )
     require(capture["split"] == split, f"expected {split} split")
     observer = sha256(capture["observer_sha256"], f"{split} observer SHA-256")
     n_layers = integer(capture["n_layers"], "n_layers", lo=1, hi=MAX_LAYERS)
-    layers = sorted(integer(layer, "routed layer", hi=n_layers - 1)
-                    for layer in array(capture["routed_layers"], "routed_layers"))
+    layers = sorted(
+        integer(layer, "routed layer", hi=n_layers - 1)
+        for layer in array(capture["routed_layers"], "routed_layers")
+    )
     require(layers and len(set(layers)) == len(layers), "invalid routed_layers")
     n_experts = integer(capture["n_experts"], "n_experts", lo=1, hi=MAX_EXPERT_ROWS)
     top_k = integer(capture["top_k"], "top_k", lo=1, hi=n_experts)
@@ -166,8 +200,10 @@ def activation_split(path, source, split, seen_samples):
         for position, raw in enumerate(positions):
             pos_label = f"{label} position {position}"
             observed = obj(raw, pos_label)
-            require(observed.keys() == products.keys(),
-                    f"{pos_label}: missing or unexpected routed layer observations")
+            require(
+                observed.keys() == products.keys(),
+                f"{pos_label}: missing or unexpected routed layer observations",
+            )
             for layer, selected in observed.items():
                 entries = products[layer]
                 row_label = f"{pos_label} layer {layer}"
@@ -188,7 +224,8 @@ def activation_split(path, source, split, seen_samples):
         # REAP paper §4 Eq. (9) and upstream observer: a mean of per-token
         # products, divided by the count of tokens routed to this expert.
         coverage[layer] = {
-            "observed_positions": n_positions, "selections": [len(values) for values in entries],
+            "observed_positions": n_positions,
+            "selections": [len(values) for values in entries],
             "scores": [math.fsum(values) / len(values) if values else None for values in entries],
         }
     return identity, {"sha256": digest, "samples": len(samples), "coverage": coverage}
@@ -202,15 +239,25 @@ def reap(calibration, held_out, source):
     scores = {layer: row["scores"] for layer, row in cal["coverage"].items()}
     for layer, values in scores.items():
         unseen = [index for index, value in enumerate(values) if value is None]
-        require(not unseen,
-                f"layer {layer}: no calibration activation for experts {unseen[:10]}; undefined REAP score")
-    return scores, identity[-1], {
-        "calibration": cal, "held_out": held, "observer_sha256": identity[0],
-        "score": "mean(applied_gate * pre_gate_expert_output_l2 | expert_selected)",
-        "references": {"paper": REAP_PAPER, "upstream": REAP_UPSTREAM},
-        "caveat": ("Held-out scores describe source routing, not routing or quality after pruning. "
-                   "A null held-out score means no selection, not a measured zero."),
-    }
+        require(
+            not unseen,
+            f"layer {layer}: no calibration activation for experts {unseen[:10]}; undefined REAP score",
+        )
+    return (
+        scores,
+        identity[-1],
+        {
+            "calibration": cal,
+            "held_out": held,
+            "observer_sha256": identity[0],
+            "score": "mean(applied_gate * pre_gate_expert_output_l2 | expert_selected)",
+            "references": {"paper": REAP_PAPER, "upstream": REAP_UPSTREAM},
+            "caveat": (
+                "Held-out scores describe source routing, not routing or quality after pruning. "
+                "A null held-out score means no selection, not a measured zero."
+            ),
+        },
+    )
 
 
 def layer_arg(value):
@@ -237,11 +284,18 @@ def map_proposal(source, method, scores, top_k, keep, review):
                 row["selections"][index] for index in layers[layer]
             )
     return {
-        "schema": MAP_SCHEMA, "source_sha256": source, "layers": layers, "top_k": top_k,
-        "review": review | {
-            "required": True, "release_qualified": False, "method": method,
+        "schema": MAP_SCHEMA,
+        "source_sha256": source,
+        "layers": layers,
+        "top_k": top_k,
+        "review": review
+        | {
+            "required": True,
+            "release_qualified": False,
+            "method": method,
             "operation": "reorder" if keep == n_experts else "prune",
-            "source_experts_per_layer": n_experts, "keep_per_layer": keep,
+            "source_experts_per_layer": n_experts,
+            "keep_per_layer": keep,
             "tie_break": "ascending_old_expert_id",
         },
     }
@@ -253,14 +307,25 @@ def main():
         epilog="Save the map for review: > map.json. Review the map before handing it to a writer.",
     )
     commands = parser.add_subparsers(dest="method", required=True)
-    freq = commands.add_parser("frequency", help="rank complete Lanternfish expert_usage reports",
-                               epilog="Use the exact GGUF that Lanternfish ran. A report from a converted "
-                                      "or quantized copy does not identify its original artifact.")
+    freq = commands.add_parser(
+        "frequency",
+        help="rank complete Lanternfish expert_usage reports",
+        epilog="Use the exact GGUF that Lanternfish ran. A report from a converted "
+        "or quantized copy does not identify its original artifact.",
+    )
     freq.add_argument("--usage", required=True, type=Path, help=f"{USAGE_SCHEMA} JSON")
-    freq.add_argument("--layers", type=layer_arg, metavar="0,1,...",
-                      help="declare all routed layers when the source has known dense layers")
-    reap_cmd = commands.add_parser("reap", help="rank observed router-weighted expert output norms",
-                                   epilog=REAP_INPUT, formatter_class=argparse.RawDescriptionHelpFormatter)
+    freq.add_argument(
+        "--layers",
+        type=layer_arg,
+        metavar="0,1,...",
+        help="declare all routed layers when the source has known dense layers",
+    )
+    reap_cmd = commands.add_parser(
+        "reap",
+        help="rank observed router-weighted expert output norms",
+        epilog=REAP_INPUT,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     reap_cmd.add_argument("--calibration", required=True, type=Path, help="calibration activation JSON")
     reap_cmd.add_argument("--held-out", required=True, type=Path, help="independent held-out activation JSON")
     for cmd in (freq, reap_cmd):

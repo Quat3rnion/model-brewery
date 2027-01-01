@@ -94,14 +94,21 @@ def reconstruct(path, module, origin, basis):
     need(path.suffix == ".safetensors", "expected one .safetensors file with co-located tensors")
     need(basis in {"rotated", "original"}, "unknown reconstruction basis")
     i, o = origin
-    need(all(type(x) is int and x >= 0 and x % BLOCK == 0 for x in (i, o)),
-         "origin must be nonnegative and 128-aligned")
+    need(
+        all(type(x) is int and x >= 0 and x % BLOCK == 0 for x in (i, o)),
+        "origin must be nonnegative and 128-aligned",
+    )
     with open_path(path, OPEN_FILE) as fd:
         st = os.fstat(fd)
-        need(stat.S_ISREG(st.st_mode) and 8 <= st.st_size <= MAX_BYTES,
-             "expected a bounded regular SafeTensors file")
+        need(
+            stat.S_ISREG(st.st_mode) and 8 <= st.st_size <= MAX_BYTES,
+            "expected a bounded regular SafeTensors file",
+        )
         tensors, length, _ = parse_header(
-            lambda offset, count: read_at(fd, offset, count), path.name, st.st_size, HEADER_BUDGET - 8,
+            lambda offset, count: read_at(fd, offset, count),
+            path.name,
+            st.st_size,
+            HEADER_BUDGET - 8,
         )
         payload_bytes = 0
 
@@ -117,12 +124,14 @@ def reconstruct(path, module, origin, basis):
         markers = {}
         for name, t in selectors.items():
             need(t.dtype == "I32" and t.shape == (), f"{name}: expected an I32 scalar marker")
-            multiplier, = struct.unpack("<I", read(t.start, 4))
+            (multiplier,) = struct.unpack("<I", read(t.start, 4))
             need(multiplier == MARKERS[name.rsplit(".", 1)[-1]], f"{name}: incorrect multiplier")
             markers[name] = multiplier
         info = linear_layout(module, packed, tensors, markers)
-        need(i + BLOCK <= info["padded_in_features"] and o + BLOCK <= info["padded_out_features"],
-             "block extends beyond the padded matrix")
+        need(
+            i + BLOCK <= info["padded_in_features"] and o + BLOCK <= info["padded_out_features"],
+            "block extends beyond the padded matrix",
+        )
         codebook, bits = info["codebook"], info["bits_per_weight"]
         row_tiles = packed.shape[1]
         tile_bytes = 2 * info["words_per_tile"]
@@ -132,7 +141,7 @@ def reconstruct(path, module, origin, basis):
             stripe = read(packed.start + start_tile * tile_bytes, BLOCK // TILE * tile_bytes)
             for col in range(0, BLOCK, TILE):
                 start = col // TILE * tile_bytes
-                tile_into(values, row, col, stripe[start:start + tile_bytes], bits, codebook)
+                tile_into(values, row, col, stripe[start : start + tile_bytes], bits, codebook)
         if basis == "original":
             a = rotation_factors(read, tensors, info["rotations"]["input"], i)
             b = rotation_factors(read, tensors, info["rotations"]["output"], o)
@@ -140,20 +149,30 @@ def reconstruct(path, module, origin, basis):
             # to one division by 128. This is not the fused GPU FP16 kernel.
             horizontal = [hadamard(row) for row in values]
             vertical = [hadamard(list(col)) for col in zip(*horizontal)]
-            values = [[v / BLOCK * a[r] * b[c] for c, v in enumerate(row)]
-                      for r, row in enumerate(zip(*vertical))]
+            values = [
+                [v / BLOCK * a[r] * b[c] for c, v in enumerate(row)] for r, row in enumerate(zip(*vertical))
+            ]
         need(stamp(st) == stamp(os.fstat(fd)), "SafeTensors file changed during reconstruction")
     return {
-        "representation": "exl3", "validation": "cpu-block-reconstruction", "upstream": UPSTREAM,
-        "module": module, "basis": basis, "origin": [i, o], "shape": [BLOCK, BLOCK],
-        "bits_per_weight": bits, "codebook": codebook, "header_bytes_read": length + 8,
-        "payload_bytes_read": payload_bytes, "values": values,
+        "representation": "exl3",
+        "validation": "cpu-block-reconstruction",
+        "upstream": UPSTREAM,
+        "module": module,
+        "basis": basis,
+        "origin": [i, o],
+        "shape": [BLOCK, BLOCK],
+        "bits_per_weight": bits,
+        "codebook": codebook,
+        "header_bytes_read": length + 8,
+        "payload_bytes_read": payload_bytes,
+        "values": values,
     }
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0],
-                                     epilog="Does not load a model or run inference.")
+    parser = argparse.ArgumentParser(
+        description=__doc__.split("\n", 1)[0], epilog="Does not load a model or run inference."
+    )
     parser.add_argument("checkpoint", help="one SafeTensors file holding the complete linear tensor group")
     parser.add_argument("module", help="tensor prefix before .trellis")
     parser.add_argument("--origin", nargs=2, type=int, metavar=("INPUT", "OUTPUT"), default=(0, 0))

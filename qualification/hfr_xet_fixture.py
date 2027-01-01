@@ -34,9 +34,7 @@ LOOPBACK = "127.0.0.1"
 def tensor():
     # Repeating a long pseudorandom block lets us prove dedup independently of compression.
     data = shake_256(b"model-brewery native xet fixture v1").digest(512 << 10) * 4
-    header = (
-        b'{"fixture":{"dtype":"U8","shape":[2097152],"data_offsets":[0,2097152]}}'
-    )
+    header = b'{"fixture":{"dtype":"U8","shape":[2097152],"data_offsets":[0,2097152]}}'
     header += b" " * (-len(header) % 8)
     return struct.pack("<Q", len(header)) + header + data
 
@@ -55,9 +53,13 @@ def hfr_env(root):
     home = root / "home"
     home.mkdir(parents=True, exist_ok=True)
     return {
-        "PATH": os.defpath, "HOME": str(home), "HF_HOME": str(home),
-        "XDG_CACHE_HOME": str(home), "NO_PROXY": LOOPBACK,
-        "HF_HUB_DISABLE_TELEMETRY": "1", "HF_XET_CHUNK_CACHE_SIZE_BYTES": "0",
+        "PATH": os.defpath,
+        "HOME": str(home),
+        "HF_HOME": str(home),
+        "XDG_CACHE_HOME": str(home),
+        "NO_PROXY": LOOPBACK,
+        "HF_HUB_DISABLE_TELEMETRY": "1",
+        "HF_XET_CHUNK_CACHE_SIZE_BYTES": "0",
     }
 
 
@@ -89,9 +91,12 @@ class WireHandler(BaseHTTPRequestHandler):
         else:
             auth = "unexpected"
         row = {
-            "hop": origin, "method": self.command, "path": url.path,
+            "hop": origin,
+            "method": self.command,
+            "path": url.path,
             "query": url.query if origin == "hub" else "",
-            "range": self.headers.get("Range"), "authorization": auth,
+            "range": self.headers.get("Range"),
+            "authorization": auth,
         }
         fx.requests.append(row)
 
@@ -122,14 +127,19 @@ class WireHandler(BaseHTTPRequestHandler):
         prefix = f"/api/models/{REPO}"
         kind = {"Content_Type": "application/json"}
         if path in (f"{prefix}/revision/main", f"{prefix}/revision/{COMMIT}"):
-            data = {"id": REPO, "sha": COMMIT, "private": False,
-                    "gated": "auto" if fx.hf_token is not None else False}
+            data = {
+                "id": REPO,
+                "sha": COMMIT,
+                "private": False,
+                "gated": "auto" if fx.hf_token is not None else False,
+            }
         elif path == f"{prefix}/tree/{COMMIT}":
             data = fx.tree
         elif path == f"{prefix}/xet-read-token/{COMMIT}":
             data = {
                 "casUrl": f"http://{LOOPBACK}:{fx.cas_port}",
-                "accessToken": CAS_TOKEN, "exp": int(time.time()) + 600,
+                "accessToken": CAS_TOKEN,
+                "exp": int(time.time()) + 600,
             }
         elif path == f"/{REPO}/resolve/{COMMIT}/{CONFIG}":
             content = FILES[CONFIG]
@@ -141,7 +151,7 @@ class WireHandler(BaseHTTPRequestHandler):
             start, end = map(int, match.groups())
             if not 0 <= start <= end < len(content):
                 return reply(416)
-            return reply(206, content[start:end + 1], Content_Range=f"bytes {start}-{end}/{len(content)}")
+            return reply(206, content[start : end + 1], Content_Range=f"bytes {start}-{end}/{len(content)}")
         else:
             # In particular, the Xet weights have no /resolve fallback.
             return reply(404)
@@ -176,10 +186,15 @@ class WireHandler(BaseHTTPRequestHandler):
                 reconstruction = json.loads(data)
                 row["terms"] = len(reconstruction["terms"])
                 row["xorbs"] = list(reconstruction.get("xorbs", reconstruction.get("fetch_info", {})))
-            return reply(response.status, data, **{
-                name.replace("-", "_"): value for name, value in response.getheaders()
-                if name.lower() in {"content-type", "content-range"}
-            })
+            return reply(
+                response.status,
+                data,
+                **{
+                    name.replace("-", "_"): value
+                    for name, value in response.getheaders()
+                    if name.lower() in {"content-type", "content-range"}
+                },
+            )
         finally:
             connection.close()
 
@@ -201,9 +216,15 @@ def fixture(root, *, helper=None, corrupt=False, hf_token=None, hold_blob=False,
     seed.write_bytes(seed_bytes)
     require(sha256(data).hexdigest() == WEIGHTS_SHA256)
     fx = SimpleNamespace(
-        repo_id=REPO, commit=COMMIT, files=FILES, xet_files={WEIGHTS}, hf_token=hf_token,
-        requests=[], trace=trace,
-        blob_entered=threading.Event(), blob_release=threading.Event(),
+        repo_id=REPO,
+        commit=COMMIT,
+        files=FILES,
+        xet_files={WEIGHTS},
+        hf_token=hf_token,
+        requests=[],
+        trace=trace,
+        blob_entered=threading.Event(),
+        blob_release=threading.Event(),
     )
     if not hold_blob:
         fx.blob_release.set()
@@ -212,10 +233,15 @@ def fixture(root, *, helper=None, corrupt=False, hf_token=None, hold_blob=False,
         fx.local_port = port_socket.getsockname()[1]
     with ExitStack() as stack:
         log = stack.enter_context((root / "local-server.log").open("wb"))
-        proc = stack.enter_context(subprocess.Popen(
-            [str(Path(helper).resolve(strict=True)), str(fx.local_port), str(root / "cas"), str(seed)],
-            cwd=root, env=hfr_env(root), stdout=subprocess.PIPE, stderr=log,
-        ))
+        proc = stack.enter_context(
+            subprocess.Popen(
+                [str(Path(helper).resolve(strict=True)), str(fx.local_port), str(root / "cas"), str(seed)],
+                cwd=root,
+                env=hfr_env(root),
+                stdout=subprocess.PIPE,
+                stderr=log,
+            )
+        )
 
         def terminate():
             if proc.poll() is None:
@@ -244,13 +270,19 @@ def fixture(root, *, helper=None, corrupt=False, hf_token=None, hold_blob=False,
             if time.monotonic() >= deadline:
                 raise TimeoutError("LocalServer was not healthy")
             time.sleep(0.025)
-        pointer = (f"version https://git-lfs.github.com/spec/v1\n"
-                   f"oid sha256:{WEIGHTS_SHA256}\nsize {len(data)}\n").encode()
+        pointer = (
+            f"version https://git-lfs.github.com/spec/v1\noid sha256:{WEIGHTS_SHA256}\nsize {len(data)}\n"
+        ).encode()
         fx.tree = [
             {"type": "file", "path": CONFIG, "size": len(FILES[CONFIG]), "oid": git_oid(FILES[CONFIG])},
-            {"type": "file", "path": WEIGHTS, "size": len(data), "oid": git_oid(pointer),
-             "xetHash": fx.xet_hash,
-             "lfs": {"oid": WEIGHTS_SHA256, "size": len(data), "pointerSize": len(pointer)}},
+            {
+                "type": "file",
+                "path": WEIGHTS,
+                "size": len(data),
+                "oid": git_oid(pointer),
+                "xetHash": fx.xet_hash,
+                "lfs": {"oid": WEIGHTS_SHA256, "size": len(data), "pointerSize": len(pointer)},
+            },
         ]
         for origin in ("blob", "cas", "hub"):
             server = stack.enter_context(ThreadingHTTPServer((LOOPBACK, 0), WireHandler))
@@ -274,23 +306,50 @@ def smoke(args):
             env = hfr_env(root / "client")
             env["HF_TOKEN"] = HUB_TOKEN
             command = [
-                str(args.hfr.resolve(strict=True)), "download", REPO, "--endpoint", fx.endpoint,
-                "--repo-type", "model", "--revision", COMMIT, "--local-dir", str(dest),
-                "--transfer", "xet", "--verify", "--connections", "1", "--xet-buffer-mib", "64",
+                str(args.hfr.resolve(strict=True)),
+                "download",
+                REPO,
+                "--endpoint",
+                fx.endpoint,
+                "--repo-type",
+                "model",
+                "--revision",
+                COMMIT,
+                "--local-dir",
+                str(dest),
+                "--transfer",
+                "xet",
+                "--verify",
+                "--connections",
+                "1",
+                "--xet-buffer-mib",
+                "64",
             ]
             result = subprocess.run(command, cwd=root, env=env, capture_output=True, timeout=25)
             (root / "stderr").write_bytes(result.stderr)
             (root / "stdout").write_bytes(result.stdout)
             (root / "requests.json").write_text(json.dumps(fx.requests, indent=2) + "\n")
-            hub, recon, blobs = ([row for row in fx.requests if row["hop"] == hop]
-                                 for hop in ("hub", "cas", "blob"))
-            require(any(row["path"].endswith(f"/xet-read-token/{COMMIT}") and row["status"] == 200 for row in hub), hub)
+            hub, recon, blobs = (
+                [row for row in fx.requests if row["hop"] == hop] for hop in ("hub", "cas", "blob")
+            )
+            require(
+                any(
+                    row["path"].endswith(f"/xet-read-token/{COMMIT}") and row["status"] == 200 for row in hub
+                ),
+                hub,
+            )
             require(all(row["authorization"] == "hub" for row in hub), hub)
             require(not any("/resolve/" in row["path"] and row["path"].endswith(WEIGHTS) for row in hub), hub)
             # hf-xet prefetches file ranges past EOF; LocalServer returns 416 for those.
-            require(all(row["authorization"] == "cas" and row["status"] in (200, 416) for row in recon), recon)
+            require(
+                all(row["authorization"] == "cas" and row["status"] in (200, 416) for row in recon), recon
+            )
             require(any(row["status"] == 200 and row["terms"] > 1 and row["xorbs"] for row in recon), recon)
-            require(blobs and all(row["authorization"] == "none" and row["status"] in (200, 206) for row in blobs), blobs)
+            require(
+                blobs
+                and all(row["authorization"] == "none" and row["status"] in (200, 206) for row in blobs),
+                blobs,
+            )
             require(sum(row["bytes"] for row in blobs) < len(FILES[WEIGHTS]), blobs)
             # The pinned native path verifies reconstruction, not the advertised
             # LFS digest. A managed caller must reject this mismatch separately.
@@ -299,9 +358,11 @@ def smoke(args):
             require(digest == (CORRUPT_SHA256 if corrupt else WEIGHTS_SHA256), digest)
             require((dest / CONFIG).read_bytes() == FILES[CONFIG])
             require(not list(dest.rglob("*.incomplete*")))
-            print(f"{root.name}: exit={result.returncode}, Xet hash {fx.xet_hash}, "
-                  f"{sum(row['bytes'] for row in blobs)} Xorb bytes for {len(FILES[WEIGHTS])} file bytes, "
-                  f"SHA-256 {digest}" + (" (published LFS SHA-256 differs)" if corrupt else ""))
+            print(
+                f"{root.name}: exit={result.returncode}, Xet hash {fx.xet_hash}, "
+                f"{sum(row['bytes'] for row in blobs)} Xorb bytes for {len(FILES[WEIGHTS])} file bytes, "
+                f"SHA-256 {digest}" + (" (published LFS SHA-256 differs)" if corrupt else "")
+            )
 
 
 def main():
@@ -318,16 +379,29 @@ def main():
     if args.mode == "smoke":
         return smoke(args)
     with fixture(
-        args.root, helper=args.helper, corrupt=args.corrupt,
+        args.root,
+        helper=args.helper,
+        corrupt=args.corrupt,
         hf_token=HUB_TOKEN if args.require_hub_token else None,
         trace=lambda row: print(json.dumps(row), flush=True, file=sys.stderr),
     ) as fx:
-        print(json.dumps({
-            "endpoint": fx.endpoint, "cas_port": fx.cas_port, "blob_port": fx.blob_port,
-            "repo": REPO, "revision": COMMIT, "file": WEIGHTS, "xet_hash": fx.xet_hash,
-            "size": len(FILES[WEIGHTS]), "sha256": sha256(FILES[WEIGHTS]).hexdigest(),
-            "tree": fx.tree,
-        }), flush=True)
+        print(
+            json.dumps(
+                {
+                    "endpoint": fx.endpoint,
+                    "cas_port": fx.cas_port,
+                    "blob_port": fx.blob_port,
+                    "repo": REPO,
+                    "revision": COMMIT,
+                    "file": WEIGHTS,
+                    "xet_hash": fx.xet_hash,
+                    "size": len(FILES[WEIGHTS]),
+                    "sha256": sha256(FILES[WEIGHTS]).hexdigest(),
+                    "tree": fx.tree,
+                }
+            ),
+            flush=True,
+        )
         try:
             threading.Event().wait()
         except KeyboardInterrupt:

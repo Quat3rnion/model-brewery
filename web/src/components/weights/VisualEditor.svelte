@@ -347,7 +347,7 @@
   let overview: HTMLElement | undefined = $state();
   $effect(() => {
     // Keep the current tile in the overview scroll area. Do not scroll the page.
-    void tr, tc, tiles;
+    void [tr, tc, tiles];
     const cur = overview?.querySelector<HTMLElement>('.cur');
     if (overview && cur) overview.scrollTo({ left: cur.offsetLeft - overview.clientWidth / 2, top: cur.offsetTop - overview.clientHeight / 2 });
   });

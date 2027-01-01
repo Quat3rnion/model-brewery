@@ -168,7 +168,7 @@ class CorruptingBackend(live_probe.MemoryFileBackend):
         t_start, t_end = self.target_range
         if not self.corrupted_once and addr < t_end and addr + len(data) > t_start:
             self.corrupted_once = True
-            super().write(self.victim_addr, b"\xDE\xAD\xBE\xEF\xCA\xFE\xBA\xBE")
+            super().write(self.victim_addr, b"\xde\xad\xbe\xef\xca\xfe\xba\xbe")
 
 
 class TestLiveProbe(unittest.TestCase):
@@ -244,9 +244,7 @@ class TestLiveProbe(unittest.TestCase):
                 json.dumps(
                     {
                         "name": "test-loom",
-                        "tensor_dtypes": {
-                            "layers.0.q4.weight": {"dtype": "Q4_0", "shape": [2, 32]}
-                        },
+                        "tensor_dtypes": {"layers.0.q4.weight": {"dtype": "Q4_0", "shape": [2, 32]}},
                     }
                 ),
                 encoding="utf-8",
@@ -257,7 +255,11 @@ class TestLiveProbe(unittest.TestCase):
             _build_safetensors(
                 pkg / "parameter" / "layer0.safetensors",
                 {
-                    "layers.0.bf16.weight": ("BF16", [2, 4], _bf16_bytes([1.0, -2.0, 3.0, -4.0, 0.5, 1.5, -0.5, 2.5])),
+                    "layers.0.bf16.weight": (
+                        "BF16",
+                        [2, 4],
+                        _bf16_bytes([1.0, -2.0, 3.0, -4.0, 0.5, 1.5, -0.5, 2.5]),
+                    ),
                     "layers.0.q4.weight": ("U8", [2, 18], q4_raw),
                     "layers.0.opaque.bin": ("U8", [2, 18], bytes(range(36))),
                 },
@@ -409,15 +411,26 @@ class TestLiveProbe(unittest.TestCase):
                 rd = session.read_tensor(name, 0, 0, 4)
                 self.assertEqual(rd["memory_values"], orig[:4])
                 res = session.apply_edit(
-                    {"edit_id": f"e-{name}", "tensor": name, "op": "set_scalar", "params": {"row": 0, "col": 1, "value": 1.25}}
+                    {
+                        "edit_id": f"e-{name}",
+                        "tensor": name,
+                        "op": "set_scalar",
+                        "params": {"row": 0, "col": 1, "value": 1.25},
+                    }
                 )
                 self.assertTrue(res["spill_check_ok"])
                 self.assertEqual(session.read_tensor(name, 0, 1, 1)["memory_values"][0], 1.25)
 
-            session.apply_edit({"edit_id": "e-const", "tensor": "t_f32", "op": "add_constant", "params": {"value": 0.5}})
-            session.apply_edit({"edit_id": "e-setc", "tensor": "t_f32", "op": "set_constant", "params": {"value": 2.0}})
+            session.apply_edit(
+                {"edit_id": "e-const", "tensor": "t_f32", "op": "add_constant", "params": {"value": 0.5}}
+            )
+            session.apply_edit(
+                {"edit_id": "e-setc", "tensor": "t_f32", "op": "set_constant", "params": {"value": 2.0}}
+            )
             self.assertEqual(session.read_tensor("t_f32", 0, 0, 4)["memory_values"], [2.0, 2.0, 2.0, 2.0])
-            session.apply_edit({"edit_id": "e-noise", "tensor": "t_f32", "op": "noise", "params": {"std": 0.1, "seed": 42}})
+            session.apply_edit(
+                {"edit_id": "e-noise", "tensor": "t_f32", "op": "noise", "params": {"std": 0.1, "seed": 42}}
+            )
             self.assertNotEqual(session.read_tensor("t_f32", 0, 0, 4)["memory_values"], [2.0, 2.0, 2.0, 2.0])
 
             # Bulk scale(2.0) and project_out on Q4_0, Q8_0, Q8G64.
@@ -447,16 +460,19 @@ class TestLiveProbe(unittest.TestCase):
 
             # Derived add_vector with row_unit on Q8G64.
             vec_res = session.apply_edit(
-                {"edit_id": "vec-ru", "tensor": "t_q8g64", "op": "add_vector", "params": {"vector": "row_unit", "scale": 0.1, "row": 0}}
+                {
+                    "edit_id": "vec-ru",
+                    "tensor": "t_q8g64",
+                    "op": "add_vector",
+                    "params": {"vector": "row_unit", "scale": 0.1, "row": 0},
+                }
             )
             self.assertTrue(vec_res["spill_check_ok"])
 
             # Restore t_q8g64 and verify fixed-scale scalar edit keeps scale fixed
             # and rejects out-of-range unless requantize_block=True.
             session.restore("t_q8g64")
-            orig_group_scale_bytes = backend.read(
-                session._records["t_q8g64"].vaddr + 64, 4
-            )
+            orig_group_scale_bytes = backend.read(session._records["t_q8g64"].vaddr + 64, 4)
             in_range = session.apply_edit(
                 {
                     "edit_id": "q8g-scalar",
@@ -664,9 +680,7 @@ class TestLiveProbe(unittest.TestCase):
             (pid_dir / "exe").symlink_to("/usr/local/bin/flash_serve-loom")
             (pid_dir / "cmdline").write_bytes(b"/usr/local/bin/flash_serve-loom\x00--port\x008080\x00")
             stat_fields = ["S"] + ["0"] * 18 + ["424242"] + ["0"] * 10
-            (pid_dir / "stat").write_text(
-                f"1234 (flash_serve) {' '.join(stat_fields)}\n", encoding="ascii"
-            )
+            (pid_dir / "stat").write_text(f"1234 (flash_serve) {' '.join(stat_fields)}\n", encoding="ascii")
             ident = live_probe.discover_engine(proc)
             self.assertEqual(ident.pid, 1234)
             self.assertEqual(ident.start_ticks, 424242)
@@ -676,9 +690,7 @@ class TestLiveProbe(unittest.TestCase):
             backend.identity_check()
             # Mutate start_ticks to simulate engine restart.
             stat_fields[19] = "999999"
-            (pid_dir / "stat").write_text(
-                f"1234 (flash_serve) {' '.join(stat_fields)}\n", encoding="ascii"
-            )
+            (pid_dir / "stat").write_text(f"1234 (flash_serve) {' '.join(stat_fields)}\n", encoding="ascii")
             with self.assertRaises(live_probe.ProbeError) as ctx:
                 backend.identity_check()
             self.assertEqual(ctx.exception.code, "engine_restarted")
@@ -689,9 +701,7 @@ class TestLiveProbe(unittest.TestCase):
             pid_dir = proc / "4321"
             pid_dir.mkdir(parents=True)
             stat_fields = ["S"] + ["0"] * 18 + ["77777"] + ["0"] * 10
-            (pid_dir / "stat").write_text(
-                f"4321 (flash_serve) {' '.join(stat_fields)}\n", encoding="ascii"
-            )
+            (pid_dir / "stat").write_text(f"4321 (flash_serve) {' '.join(stat_fields)}\n", encoding="ascii")
             (pid_dir / "maps").write_text(
                 "\n".join(
                     [
@@ -897,7 +907,7 @@ class TestLiveProbe(unittest.TestCase):
                     super().write(addr, data)
                     if not self.tripped and addr_a <= addr < addr_a + len(raw_a):
                         self.tripped = True
-                        super().write(addr_a + 16, b"\xAA\xBB\xCC\xDD")
+                        super().write(addr_a + 16, b"\xaa\xbb\xcc\xdd")
 
             b1 = SelfCorruptingBackend()
             arena1 = bytearray(0x400)
@@ -925,7 +935,7 @@ class TestLiveProbe(unittest.TestCase):
                         return
                     super().write(addr, data)
                     if addr_a <= addr < addr_a + len(raw_a):
-                        super().write(addr_b, b"\xDE\xAD\xBE\xEF\x00\x00\x00\x00")
+                        super().write(addr_b, b"\xde\xad\xbe\xef\x00\x00\x00\x00")
 
             b2 = StickyCorruptBackend()
             arena2 = bytearray(0x400)
@@ -969,8 +979,12 @@ class TestLiveProbe(unittest.TestCase):
             session = live_probe.LiveProbeSession(hgn_path, "hgn", [root], backend, 3, 3)
             session.map_tensors()
 
-            session.apply_edit({"edit_id": "e-a", "tensor": "a.weight", "op": "add_constant", "params": {"value": 10.0}})
-            session.apply_edit({"edit_id": "e-b", "tensor": "b.weight", "op": "add_constant", "params": {"value": 40000.0}})
+            session.apply_edit(
+                {"edit_id": "e-a", "tensor": "a.weight", "op": "add_constant", "params": {"value": 10.0}}
+            )
+            session.apply_edit(
+                {"edit_id": "e-b", "tensor": "b.weight", "op": "add_constant", "params": {"value": 40000.0}}
+            )
             session.snapshot_net_delta("overflow-snap")
             a_before = session.read_tensor("a.weight", 0, 0, 4)["memory_values"]
             undo_len = len(session._undo_stack)
@@ -1076,9 +1090,7 @@ class TestLiveProbe(unittest.TestCase):
             pid_dir = proc / "4322"
             pid_dir.mkdir(parents=True)
             stat_fields = ["S"] + ["0"] * 18 + ["88888"] + ["0"] * 10
-            (pid_dir / "stat").write_text(
-                f"4322 (flash_serve) {' '.join(stat_fields)}\n", encoding="ascii"
-            )
+            (pid_dir / "stat").write_text(f"4322 (flash_serve) {' '.join(stat_fields)}\n", encoding="ascii")
             (pid_dir / "maps").write_text(
                 "\n".join(
                     [

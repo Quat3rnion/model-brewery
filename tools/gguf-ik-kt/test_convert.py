@@ -59,6 +59,7 @@ def sha(path):
 def read_fixture_output(path):
     """Standalone fixture reader: does not import the converter or its layouts."""
     with path.open("rb") as f:
+
         def unpack(fmt):
             return struct.unpack("<" + fmt, f.read(struct.calcsize("<" + fmt)))
 
@@ -70,12 +71,12 @@ def read_fixture_output(path):
         metadata = {}
         for _ in range(fields):
             key = read_string()
-            kind, = unpack("I")
+            (kind,) = unpack("I")
             metadata[key] = read_string() if kind == 8 else unpack("I")[0]
         tensors = {}
         for _ in range(count):
             name = read_string()
-            rank, = unpack("I")
+            (rank,) = unpack("I")
             shape = unpack("Q" * rank)
             kind, offset = unpack("IQ")
             tensors[name] = (shape, kind, offset)
@@ -99,18 +100,38 @@ class ExactKt(unittest.TestCase):
             self.recipes[name] = {"type": kind, "importance_sha256": None}
 
     def invoke(self, output=None, helper_sha=None, source_sha=None):
-        self.plan.write_text(json.dumps({
-            "schema": "brewery.ik-kt.v1",
-            "source_sha256": source_sha or sha(self.input),
-            "tensors": self.recipes,
-        }))
-        return subprocess.run([
-            sys.executable, str(HERE / "convert.py"), "--input", str(self.input),
-            "--output", str(output or self.output), "--plan", str(self.plan),
-            "--plan-sha256", sha(self.plan), "--helper", os.environ["BREWERY_TEST_IK_KT_HELPER"],
-            "--helper-sha256", helper_sha or os.environ["BREWERY_TEST_IK_KT_SHA256"],
-            "--importance-dir", str(self.root),
-        ], text=True, capture_output=True, timeout=90)
+        self.plan.write_text(
+            json.dumps(
+                {
+                    "schema": "brewery.ik-kt.v1",
+                    "source_sha256": source_sha or sha(self.input),
+                    "tensors": self.recipes,
+                }
+            )
+        )
+        return subprocess.run(
+            [
+                sys.executable,
+                str(HERE / "convert.py"),
+                "--input",
+                str(self.input),
+                "--output",
+                str(output or self.output),
+                "--plan",
+                str(self.plan),
+                "--plan-sha256",
+                sha(self.plan),
+                "--helper",
+                os.environ["BREWERY_TEST_IK_KT_HELPER"],
+                "--helper-sha256",
+                helper_sha or os.environ["BREWERY_TEST_IK_KT_SHA256"],
+                "--importance-dir",
+                str(self.root),
+            ],
+            text=True,
+            capture_output=True,
+            timeout=90,
+        )
 
     def test_writes_all_exact_tensor_ids_and_reads_back_mixed_gguf(self):
         result = self.invoke()
@@ -130,7 +151,7 @@ class ExactKt(unittest.TestCase):
             self.assertLess(stats["rmse"], 0.12)
         name = "output_norm.weight"
         self.assertEqual(tensors[name], ((29,), 0, 1600))
-        self.assertEqual(body[1600:1600 + 116], self.source[name][2])
+        self.assertEqual(body[1600 : 1600 + 116], self.source[name][2])
         self.assertEqual(report["output_sha256"], sha(self.output))
 
     def test_explicit_column_importance_changes_each_encoded_tensor(self):

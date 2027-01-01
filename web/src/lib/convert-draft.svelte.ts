@@ -15,7 +15,7 @@ export const emptyForm = (): ConvertForm => ({
   decode_backend: '',
   seed: null,
   threads: null,
-  ht_beam: null
+  ht_beam: null,
 });
 export const emptyRecipe = (): RecipeDraft => ({ defaultType: 'BF16', overrides: {}, assetId: '' });
 const emptyGguf = (): GgufDraft => ({ choice: '', assets: '', imatrix: '', threads: null });

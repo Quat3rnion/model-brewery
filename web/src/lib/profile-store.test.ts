@@ -3,14 +3,23 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { api, ApiError } from './api';
 import { ProfileStore } from './profiles.svelte';
 
-const fixture = (name: string) => JSON.parse(readFileSync(new URL(`../../../crates/controller/src/${name}`, import.meta.url), 'utf8'));
-const reads = () => [vi.mocked(api.profileCatalog), vi.mocked(api.profiles), vi.mocked(api.ggufCatalog)];
+const fixture = (name: string) =>
+  JSON.parse(
+    readFileSync(new URL(`../../../crates/controller/src/${name}`, import.meta.url), 'utf8'),
+  );
+const reads = () => [
+  vi.mocked(api.profileCatalog),
+  vi.mocked(api.profiles),
+  vi.mocked(api.ggufCatalog),
+];
 beforeEach(() => {
   vi.spyOn(api, 'profileCatalog').mockResolvedValue(fixture('profile_catalog.json'));
   vi.spyOn(api, 'ggufCatalog').mockResolvedValue(fixture('gguf_catalog.json'));
   vi.spyOn(api, 'profiles').mockResolvedValue([]);
 });
-afterEach(() => { vi.restoreAllMocks(); });
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 it('reads each endpoint once while it loads and after it loaded', async () => {
   const store = new ProfileStore();

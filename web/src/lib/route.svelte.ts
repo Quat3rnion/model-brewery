@@ -1,4 +1,26 @@
-export type View = 'library' | 'queue' | 'transfers' | 'compare' | 'convert' | 'flows' | 'evaluate' | 'benchmarks' | 'calibration' | 'labels' | 'settings' | 'profiles' | 'weights' | 'trace' | 'edits' | 'crosscoder' | 'abliteration' | 'agent' | 'live' | 'findings' | 'job' | 'not-found';
+export type View =
+  | 'library'
+  | 'queue'
+  | 'transfers'
+  | 'compare'
+  | 'convert'
+  | 'flows'
+  | 'evaluate'
+  | 'benchmarks'
+  | 'calibration'
+  | 'labels'
+  | 'settings'
+  | 'profiles'
+  | 'weights'
+  | 'trace'
+  | 'edits'
+  | 'crosscoder'
+  | 'abliteration'
+  | 'agent'
+  | 'live'
+  | 'findings'
+  | 'job'
+  | 'not-found';
 
 export const VIEWS: { id: Exclude<View, 'job' | 'not-found'>; label: string }[] = [
   { id: 'library', label: 'Library' },
@@ -51,8 +73,12 @@ export class RouteActivity {
   #visit = 0;
   #action = 0;
 
-  visit() { this.#visit++; }
-  interact() { this.#action++; }
+  visit() {
+    this.#visit++;
+  }
+  interact() {
+    this.#action++;
+  }
 
   capture(matchesLocation = () => true) {
     const visit = this.#visit;
@@ -69,9 +95,13 @@ export class LeftHistory {
   #entries = new Map<string, { y: number; link: string | null; top: number }>();
   #limit: number;
 
-  constructor(limit = MAX_LEFT_ENTRIES) { this.#limit = limit; }
+  constructor(limit = MAX_LEFT_ENTRIES) {
+    this.#limit = limit;
+  }
 
-  get size(): number { return this.#entries.size; }
+  get size(): number {
+    return this.#entries.size;
+  }
 
   get(entry: string) {
     const value = this.#entries.get(entry);
@@ -102,18 +132,25 @@ class Route {
   #left = new LeftHistory();
 
   /** Scroll position and followed link of a history entry when the operator left it. Null on a first visit. */
-  left(entry: string) { return this.#left.get(entry); }
+  left(entry: string) {
+    return this.#left.get(entry);
+  }
 
   capture() {
     const { entry } = this;
     // The URL can change before the browser delivers hashchange/popstate.
-    return this.#activity.capture(() => typeof window === 'undefined' ||
-      (location.hash === this.hash && history.state?.breweryRouteEntry === entry));
+    return this.#activity.capture(
+      () =>
+        typeof window === 'undefined' ||
+        (location.hash === this.hash && history.state?.breweryRouteEntry === entry),
+    );
   }
 
   guardHashChange(allow: () => boolean) {
     this.#guards.add(allow);
-    return () => { this.#guards.delete(allow); };
+    return () => {
+      this.#guards.delete(allow);
+    };
   }
 
   /** Update an accepted query selection without adding a history entry. */
@@ -128,8 +165,16 @@ class Route {
     const entryIndex = (): number | undefined => history.state?.breweryRouteIndex;
     let index = entryIndex() ?? 0;
     const entryId = (): string | undefined => history.state?.breweryRouteEntry;
-    const setEntry = (entry: number, url?: string, id = entryId() ?? crypto.getRandomValues(new Uint32Array(4)).join('-')) => {
-      history.replaceState({ ...history.state, breweryRouteIndex: entry, breweryRouteEntry: id }, '', url);
+    const setEntry = (
+      entry: number,
+      url?: string,
+      id = entryId() ?? crypto.getRandomValues(new Uint32Array(4)).join('-'),
+    ) => {
+      history.replaceState(
+        { ...history.state, breweryRouteIndex: entry, breweryRouteEntry: id },
+        '',
+        url,
+      );
       return id;
     };
     let restoring = false;
@@ -139,11 +184,16 @@ class Route {
       if (this.entry) {
         const link = document.activeElement?.closest('main a[href]');
         this.#left.set(this.entry, {
-          y: window.scrollY, link: link?.getAttribute('href') ?? null, top: link?.getBoundingClientRect().top ?? 0,
+          y: window.scrollY,
+          link: link?.getAttribute('href') ?? null,
+          top: link?.getBoundingClientRect().top ?? 0,
         });
       }
       this.#activity.visit();
-      this.entry = setEntry(index, window.location.hash === '#/admin' ? '#/settings/infrastructure' : undefined);
+      this.entry = setEntry(
+        index,
+        window.location.hash === '#/admin' ? '#/settings/infrastructure' : undefined,
+      );
       this.hash = window.location.hash;
       const r = parse(this.hash);
       this.view = r.view;
@@ -151,7 +201,10 @@ class Route {
     };
     apply();
     for (const type of ['pointerdown', 'keydown', 'click', 'input', 'wheel']) {
-      window.addEventListener(type, () => this.#activity.interact(), { capture: true, passive: true });
+      window.addEventListener(type, () => this.#activity.interact(), {
+        capture: true,
+        passive: true,
+      });
     }
     window.addEventListener('popstate', () => {
       // Back or Forward can move between entries with identical hashes.
@@ -183,16 +236,20 @@ class Route {
       index = target;
       return true;
     };
-    window.addEventListener('hashchange', (event) => {
-      if (restoring && this.hash === window.location.hash) {
-        restoring = false;
-        event.stopImmediatePropagation();
-        return;
-      }
-      if (this.hash === window.location.hash) return;
-      if (accept()) apply();
-      else event.stopImmediatePropagation();
-    }, { capture: true });
+    window.addEventListener(
+      'hashchange',
+      (event) => {
+        if (restoring && this.hash === window.location.hash) {
+          restoring = false;
+          event.stopImmediatePropagation();
+          return;
+        }
+        if (this.hash === window.location.hash) return;
+        if (accept()) apply();
+        else event.stopImmediatePropagation();
+      },
+      { capture: true },
+    );
   }
 }
 

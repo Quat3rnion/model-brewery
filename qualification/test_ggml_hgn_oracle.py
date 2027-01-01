@@ -17,10 +17,21 @@ class NativeOracle(unittest.TestCase):
     def test_all_fixture_values_and_refusal(self):
         with tempfile.TemporaryDirectory(prefix="ggml-hgn-oracle-") as name:
             dest = Path(name) / "slice.hgn"
-            subprocess.run([sys.executable, "-B", ROOT / "tools/cross_container/ggml_in_hgn.py",
-                            "pack", SOURCE, dest], check=True, capture_output=True, timeout=15)
-            command = [sys.executable, "-B", ROOT / "qualification/ggml_hgn_oracle.py",
-                       "--native", ORACLE, SOURCE, dest]
+            subprocess.run(
+                [sys.executable, "-B", ROOT / "tools/cross_container/ggml_in_hgn.py", "pack", SOURCE, dest],
+                check=True,
+                capture_output=True,
+                timeout=15,
+            )
+            command = [
+                sys.executable,
+                "-B",
+                ROOT / "qualification/ggml_hgn_oracle.py",
+                "--native",
+                ORACLE,
+                SOURCE,
+                dest,
+            ]
             result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=15)
             report = json.loads(result.stdout)
             self.assertTrue(report["equal"])
@@ -30,10 +41,11 @@ class NativeOracle(unittest.TestCase):
             # Locate the known F32 tensor only to change one source value.
             # The comparison itself still uses C for all expected values.
             from gguf import GGUFReader
+
             norm = next(t for t in GGUFReader(SOURCE).tensors if t.name == "blk.0.attn_norm.weight")
             changed = Path(name) / "changed.gguf"
             payload = bytearray(Path(SOURCE).read_bytes())
-            old, = struct.unpack_from("<I", payload, norm.data_offset)
+            (old,) = struct.unpack_from("<I", payload, norm.data_offset)
             struct.pack_into("<I", payload, norm.data_offset, old ^ 1)
             changed.write_bytes(payload)
             command[-2] = changed
@@ -41,8 +53,10 @@ class NativeOracle(unittest.TestCase):
             self.assertEqual(mismatch.returncode, 1, mismatch.stderr)
             rows = json.loads(mismatch.stdout)["tensors"]
             self.assertEqual(sum(row["bit_mismatches"] for row in rows), 1)
-            self.assertEqual(next(row["first_mismatch"] for row in rows if row["bit_mismatches"]),
-                             {"index": 0, "native_bits": f"{old ^ 1:08x}", "reader_bits": f"{old:08x}"})
+            self.assertEqual(
+                next(row["first_mismatch"] for row in rows if row["bit_mismatches"]),
+                {"index": 0, "native_bits": f"{old ^ 1:08x}", "reader_bits": f"{old:08x}"},
+            )
             bad = Path(name) / "oversize.gguf"
             with bad.open("wb") as file:
                 file.truncate((8 << 20) + 1)

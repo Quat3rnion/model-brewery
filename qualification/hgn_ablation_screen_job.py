@@ -37,13 +37,21 @@ def exercise(bins, cache):
         for pair in json.loads(pin.read_bytes())["rows"]:
             for side, token in (("positive", "a"), ("negative", "b")):
                 turns = pair[side]
-                text = (f"<|im_start|>system\n{turns['system']}<|im_end|>\n"
-                        f"<|im_start|>user\n{turns['user']}<|im_end|>\n"
-                        "<|im_start|>assistant\n<think>\n\n</think>\n\n")
+                text = (
+                    f"<|im_start|>system\n{turns['system']}<|im_end|>\n"
+                    f"<|im_start|>user\n{turns['user']}<|im_end|>\n"
+                    "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                )
                 replacements.append(Replace(text, token))
         tokenizer.normalizer = Sequence(replacements)
-        fixture(source, tokenizer=tokenizer, embedding_rows=[(0, 0), (1, 1), (0, 1), (0, 1)],
-                marker=True, writers=True, qsa=True)
+        fixture(
+            source,
+            tokenizer=tokenizer,
+            embedding_rows=[(0, 0), (1, 1), (0, 1), (0, 1)],
+            marker=True,
+            writers=True,
+            qsa=True,
+        )
 
         def save(name, value):
             path = root / name
@@ -53,29 +61,54 @@ def exercise(bins, cache):
 
         model = source / "model.hgn"
         sha = digest(model)
-        assets = {name: {"path": str(source / leaf), "sha256": digest(source / leaf)}
-                  for name, leaf in [("config", "config.json"), ("sidecar", "sidecar.hgn"),
-                                     ("tokenizer", "tokenizer.json")]}
+        assets = {
+            name: {"path": str(source / leaf), "sha256": digest(source / leaf)}
+            for name, leaf in [
+                ("config", "config.json"),
+                ("sidecar", "sidecar.hgn"),
+                ("tokenizer", "tokenizer.json"),
+            ]
+        }
         pins = {name: pin["sha256"] for name, pin in assets.items()}
         python = Path(sys.executable)
-        worker = save("worker.json", {
-            "root": str(root / "worker"), "source_roots": [str(source)],
-            "engine": str(bins / "brewery-engine"), "disk_reserve_bytes": 0,
-            "engine_env": {"BREWERY_CONTRAST_CACHE": str(cache),
-                           "BREWERY_HGN_TRACE_PYTHON": str(python),
-                           "BREWERY_HGN_TRACE_PYTHON_SHA256": digest(python),
-                           "BREWERY_HGN_TRACE_ASSETS": save("assets.json", {sha: assets}),
-                           "BREWERY_CPU_THREADS": "1"},
-        })
-        env = {"PATH": "/usr/bin:/bin", "BREWERY_DISPATCH_CONFIG": save("dispatch.json", {
-            "hosts": {"local": {"local": True, "worker": str(bins / "brewery-worker"), "config": worker}},
-        })}
+        worker = save(
+            "worker.json",
+            {
+                "root": str(root / "worker"),
+                "source_roots": [str(source)],
+                "engine": str(bins / "brewery-engine"),
+                "disk_reserve_bytes": 0,
+                "engine_env": {
+                    "BREWERY_CONTRAST_CACHE": str(cache),
+                    "BREWERY_HGN_TRACE_PYTHON": str(python),
+                    "BREWERY_HGN_TRACE_PYTHON_SHA256": digest(python),
+                    "BREWERY_HGN_TRACE_ASSETS": save("assets.json", {sha: assets}),
+                    "BREWERY_CPU_THREADS": "1",
+                },
+            },
+        )
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "BREWERY_DISPATCH_CONFIG": save(
+                "dispatch.json",
+                {
+                    "hosts": {
+                        "local": {"local": True, "worker": str(bins / "brewery-worker"), "config": worker}
+                    },
+                },
+            ),
+        }
         inputs = [{"host": "local", "path": str(model), "id": "tiny", "kind": "hgn-v2"}]
 
         def call(action, job, payload=None):
-            cli = subprocess.run([bins / "brewery-dispatch", action, "local", job], env=env,
-                                 input=json.dumps(payload) if payload is not None else "",
-                                 capture_output=True, text=True, timeout=15)
+            cli = subprocess.run(
+                [bins / "brewery-dispatch", action, "local", job],
+                env=env,
+                input=json.dumps(payload) if payload is not None else "",
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
             require(cli.returncode == 0, (action, cli.stdout, cli.stderr))
             return json.loads(cli.stdout)
 
@@ -99,11 +132,21 @@ def exercise(bins, cache):
             return status["result"]
 
         vector = [1] + [0] * 127
-        screen = run("synthetic-screen", "screen_hgn_ablation", {
-            "model_sha256": sha, "direction_id": "fixture-v2", "source_layer": 1,
-            "targets": ["residual", "dense", "experts", "all"], "behavior": "response_length",
-            "seed": 7, "vector": vector, "assets_sha256": pins, "held_out_pairs": 8,
-        })
+        screen = run(
+            "synthetic-screen",
+            "screen_hgn_ablation",
+            {
+                "model_sha256": sha,
+                "direction_id": "fixture-v2",
+                "source_layer": 1,
+                "targets": ["residual", "dense", "experts", "all"],
+                "behavior": "response_length",
+                "seed": 7,
+                "vector": vector,
+                "assets_sha256": pins,
+                "held_out_pairs": 8,
+            },
+        )
         require(not screen["release_qualified"])
         require(screen["model_sha256"] == sha and screen["assets_sha256"] == pins)
         require(screen["contrast_sha256"] == CONTRAST)
@@ -116,46 +159,96 @@ def exercise(bins, cache):
         require(0 in screen["selected"] and 2 not in screen["selected"], screen["selected"])
 
         second = [0.6, 0.8] + [0] * 126
-        extended = run("synthetic-rank-two-screen", "screen_hgn_ablation", {
-            "model_sha256": sha, "direction_id": "fixture-v2", "source_layer": 1,
-            "targets": ["residual"], "behavior": "response_length", "first_layer": 1,
-            "last_layer": 1, "seed": 7, "vector": vector, "assets_sha256": pins,
-            "held_out_pairs": 8, "last_k": 1, "alphas": [1, 2],
-            "second_source_layer": 0, "second_vector": second,
-            "last_k_variant": {"direction_id": "fixture-last-3", "last_k": 3, "vector": vector,
-                               "second_vector": [0, 1] + [0] * 126},
-        })
+        extended = run(
+            "synthetic-rank-two-screen",
+            "screen_hgn_ablation",
+            {
+                "model_sha256": sha,
+                "direction_id": "fixture-v2",
+                "source_layer": 1,
+                "targets": ["residual"],
+                "behavior": "response_length",
+                "first_layer": 1,
+                "last_layer": 1,
+                "seed": 7,
+                "vector": vector,
+                "assets_sha256": pins,
+                "held_out_pairs": 8,
+                "last_k": 1,
+                "alphas": [1, 2],
+                "second_source_layer": 0,
+                "second_vector": second,
+                "last_k_variant": {
+                    "direction_id": "fixture-last-3",
+                    "last_k": 3,
+                    "vector": vector,
+                    "second_vector": [0, 1] + [0] * 126,
+                },
+            },
+        )
         configs = extended["configurations"]
-        require([(r["last_k"], r["alpha"], r["rank"]) for r in configs] == [
-            (1, 1, 2), (1, 2, 2), (3, 1, 2), (3, 2, 2)])
+        require(
+            [(r["last_k"], r["alpha"], r["rank"]) for r in configs]
+            == [(1, 1, 2), (1, 2, 2), (3, 1, 2), (3, 2, 2)]
+        )
         require(abs(configs[0]["direction_cosine"] - 0.6) < 1e-7)
         require(configs[-1]["direction_cosine"] == 0)
         require(len(extended["scores"]["trials"]) == 4)
         require("vector" not in json.dumps(extended))
 
-        trace = run("synthetic-trace", "trace", {
-            "layers": [1], "positions": [512], "roles": ["l_out"], "top_k": 0,
-            "retain_jobs": 4, "byte_cap": 65536, "expected_model_sha256": sha,
-            "prompts": [" ".join(["a"] * 513), " ".join(["b"] * 513)],
-            "hgn_projection": {"target": "residual", "first_layer": 1, "last_layer": 1,
-                               "vector": vector, "second_vector": second, "alpha": 1,
-                               "assets_sha256": pins},
-        })
+        trace = run(
+            "synthetic-trace",
+            "trace",
+            {
+                "layers": [1],
+                "positions": [512],
+                "roles": ["l_out"],
+                "top_k": 0,
+                "retain_jobs": 4,
+                "byte_cap": 65536,
+                "expected_model_sha256": sha,
+                "prompts": [" ".join(["a"] * 513), " ".join(["b"] * 513)],
+                "hgn_projection": {
+                    "target": "residual",
+                    "first_layer": 1,
+                    "last_layer": 1,
+                    "vector": vector,
+                    "second_vector": second,
+                    "alpha": 1,
+                    "assets_sha256": pins,
+                },
+            },
+        )
         require(len(trace["prompts"]) == 2)
         summary = call("trace-read", "synthetic-trace", {"view": "manifest", "prompt": 0})
         require(len(summary["data"]["tokens"]) == 513)
         projection = summary["data"]["hgn_projection"]
-        require(projection["target"] == "residual" and projection["first_layer"] == projection["last_layer"] == 1)
+        require(
+            projection["target"] == "residual" and projection["first_layer"] == projection["last_layer"] == 1
+        )
         require(projection["alpha"] == 1 and projection["rank"] == 2)
         require(abs(projection["direction_cosine"] - 0.6) < 1e-7)
-        row = call("trace-read", "synthetic-trace", {
-            "view": "tensor", "prompt": 0, "layer": 1, "role": "l_out", "start": 512, "end": 513,
-        })["data"]["rows"][0]
+        row = call(
+            "trace-read",
+            "synthetic-trace",
+            {
+                "view": "tensor",
+                "prompt": 0,
+                "layer": 1,
+                "role": "l_out",
+                "start": 512,
+                "end": 513,
+            },
+        )["data"]["rows"][0]
         values = struct.unpack("<512f", base64.b64decode(row["data_base64"]))
         require(values[::128] == (0.0,) * 4 and values[1::128] == (0.0,) * 4)
-        return {"screen": screen, "extended": extended, "trace_tokens": 513,
-                "trace_stream_components": list(zip(values[::128], values[1::128])),
-                "trace_manifest_sha256": trace["prompts"][0]["manifest_sha256"]}
+        return {
+            "screen": screen,
+            "extended": extended,
+            "trace_tokens": 513,
+            "trace_stream_components": list(zip(values[::128], values[1::128])),
+            "trace_manifest_sha256": trace["prompts"][0]["manifest_sha256"],
+        }
 
 
 if __name__ == "__main__":

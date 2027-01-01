@@ -7,7 +7,8 @@ import { untrack } from 'svelte';
  * return a cleanup function.
  */
 export function keyed<K extends string | number | boolean | null | undefined>(
-  key: () => K, run: (key: K) => void | (() => void),
+  key: () => K,
+  run: (key: K) => void | (() => void),
 ) {
   const current = $derived.by(key);
   $effect(() => {

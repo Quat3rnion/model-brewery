@@ -40,7 +40,8 @@ export function parseIndexList(text: string, limit: number, allowEmpty = false):
     .split(/[\s,]+/)
     .map((p) => p.trim())
     .filter(Boolean);
-  if (!parts.length) return allowEmpty ? { ok: true, value: [] } : { ok: false, error: 'enter at least one value' };
+  if (!parts.length)
+    return allowEmpty ? { ok: true, value: [] } : { ok: false, error: 'enter at least one value' };
   const out = new Set<number>();
   for (const p of parts) {
     const m = /^(\d+)(?:-(\d+))?$/.exec(p);
@@ -82,7 +83,11 @@ const MANIFEST_ENTRY = 256;
  * Rough export size. The worker enforces the byte cap on the real files;
  * this only helps to pick a capture that can fit.
  */
-export function estimateTraceBytes(e: EstimateInput): { bytes: number; payload: number; complete: boolean } {
+export function estimateTraceBytes(e: EstimateInput): {
+  bytes: number;
+  payload: number;
+  complete: boolean;
+} {
   const plain = e.roles.filter((r) => r !== 'kq_soft_max' && !routingRole(r)).length;
   const routing = e.roles.some(routingRole);
   const attn = e.roles.includes('kq_soft_max');
@@ -100,7 +105,11 @@ export function estimateTraceBytes(e: EstimateInput): { bytes: number; payload: 
   const logits = e.topK > 0 ? ((routing ? 0 : rows) + e.positions) * e.topK * LOGIT_ENTRY : 0;
   const payload = e.prompts * (rows * row + logits);
   const entries = e.prompts * (rows * e.roles.length + (e.topK > 0 ? rows + e.positions : 0));
-  return { bytes: payload + e.prompts * MANIFEST_BASE + entries * MANIFEST_ENTRY, payload, complete };
+  return {
+    bytes: payload + e.prompts * MANIFEST_BASE + entries * MANIFEST_ENTRY,
+    payload,
+    complete,
+  };
 }
 
 export interface PatchForm {
@@ -133,9 +142,11 @@ export function buildTraceJob(f: TraceForm): { job: NewJob | null; blockers: str
   const out: string[] = [];
   if (!f.model) out.push('Select a GGUF model.');
   const prompts = f.prompts;
-  if (!prompts.length || prompts.length > MAX_PROMPTS) out.push(`Enter 1 to ${MAX_PROMPTS} prompts.`);
+  if (!prompts.length || prompts.length > MAX_PROMPTS)
+    out.push(`Enter 1 to ${MAX_PROMPTS} prompts.`);
   else if (prompts.some((p) => !p.trim())) out.push('Enter each prompt.');
-  else if (prompts.some((p) => new TextEncoder().encode(p).length > 16384)) out.push('Each prompt must be at most 16384 bytes.');
+  else if (prompts.some((p) => new TextEncoder().encode(p).length > 16384))
+    out.push('Each prompt must be at most 16384 bytes.');
   const layers = parseIndexList(f.layers, MAX_LAYER, true);
   if (!layers.ok) out.push(`Layers: ${layers.error}.`);
   const positions = parseIndexList(f.positions, MAX_POSITION);
@@ -146,10 +157,17 @@ export function buildTraceJob(f: TraceForm): { job: NewJob | null; blockers: str
   let byteCap: number | undefined;
   if (f.byteCapMiB !== null) {
     byteCap = Math.round(f.byteCapMiB * MIB);
-    if (!Number.isFinite(f.byteCapMiB) || byteCap < 1) out.push('The byte cap must be more than 0.');
-    else if (byteCap > Math.min(f.maxByteCap, HARD_BYTE_CAP)) out.push(`The byte cap must be at most ${Math.min(f.maxByteCap, HARD_BYTE_CAP) / MIB} MiB.`);
+    if (!Number.isFinite(f.byteCapMiB) || byteCap < 1)
+      out.push('The byte cap must be more than 0.');
+    else if (byteCap > Math.min(f.maxByteCap, HARD_BYTE_CAP))
+      out.push(`The byte cap must be at most ${Math.min(f.maxByteCap, HARD_BYTE_CAP) / MIB} MiB.`);
   }
-  if (layers.ok && positions.ok && !f.fullDump && needsFullDump(layers.value.length, positions.value.length, f.roles.length))
+  if (
+    layers.ok &&
+    positions.ok &&
+    !f.fullDump &&
+    needsFullDump(layers.value.length, positions.value.length, f.roles.length)
+  )
     out.push('This selection is large. Select "Full dump" to send it.');
   if (f.patches.length > MAX_PATCHES) out.push(`Use at most ${MAX_PATCHES} activation patches.`);
   const patches = f.patches.map((p, i) => {
@@ -162,7 +180,8 @@ export function buildTraceJob(f: TraceForm): { job: NewJob | null; blockers: str
     const pos = parseIndexList(p.positions, MAX_POSITION);
     if (!pos.ok) out.push(`${n}: positions: ${pos.error}.`);
     else if (pos.value.length > 64) out.push(`${n}: use at most 64 positions.`);
-    if (!Number.isInteger(p.prompt) || p.prompt < 1 || p.prompt > MAX_PROMPTS) out.push(`${n}: the source prompt must be 1 to ${MAX_PROMPTS}.`);
+    if (!Number.isInteger(p.prompt) || p.prompt < 1 || p.prompt > MAX_PROMPTS)
+      out.push(`${n}: the source prompt must be 1 to ${MAX_PROMPTS}.`);
     return {
       source_job_id: p.source,
       source_prompt: p.prompt - 1,
@@ -176,29 +195,48 @@ export function buildTraceJob(f: TraceForm): { job: NewJob | null; blockers: str
   if (ablation) {
     if (!ROUTING_ROLES.every((r) => f.roles.includes(r)) || !f.roles.includes('l_out'))
       out.push('Expert ablation needs all routing roles and the block output.');
-    if (f.artifact || f.patches.length) out.push('Do not combine expert ablation with other interventions.');
+    if (f.artifact || f.patches.length)
+      out.push('Do not combine expert ablation with other interventions.');
     if (ablation.layer === undefined || !layers.ok || !layers.value.includes(ablation.layer))
       out.push('Select a captured layer for the ablation.');
-    if (ablation.expert === undefined || !Number.isInteger(ablation.expert) || ablation.expert < 0 || ablation.expert >= 4096)
+    if (
+      ablation.expert === undefined ||
+      !Number.isInteger(ablation.expert) ||
+      ablation.expert < 0 ||
+      ablation.expert >= 4096
+    )
       out.push('Enter an expert ID from 0 to 4095.');
     if (!edited?.ok || !positions.ok || edited.value.some((p) => !positions.value.includes(p)))
       out.push('Enter the captured token positions to ablate.');
   }
   if (out.length || !layers.ok || !positions.ok) return { job: null, blockers: out };
-  const options: Record<string, unknown> = { layers: layers.value, roles: [...f.roles], positions: positions.value, top_k: f.topK };
+  const options: Record<string, unknown> = {
+    layers: layers.value,
+    roles: [...f.roles],
+    positions: positions.value,
+    top_k: f.topK,
+  };
   if (byteCap !== undefined) options.byte_cap = byteCap;
   if (f.fullDump) options.full_dump = true;
   if (prompts.length > 1) options.prompts = [...prompts];
-  if (f.artifact) options.intervention_artifact = { id: f.artifact.id, version: f.artifact.version };
+  if (f.artifact)
+    options.intervention_artifact = { id: f.artifact.id, version: f.artifact.version };
   if (patches.length) options.activation_patches = patches;
   if (ablation && edited?.ok)
-    options.interventions = [{ layer: ablation.layer, role: 'ffn_out', positions: edited.value, op: 'zero_expert', expert: ablation.expert }];
+    options.interventions = [
+      {
+        layer: ablation.layer,
+        role: 'ffn_out',
+        positions: edited.value,
+        op: 'zero_expert',
+        expert: ablation.expert,
+      },
+    ];
   const job: NewJob = { kind: 'trace', input_ids: [f.model], options };
   if (f.host) job.host = f.host;
   if (prompts.length === 1) job.prompt = prompts[0];
   return { job, blockers: [] };
 }
-
 
 // ---- Trace slices ----
 
@@ -226,7 +264,13 @@ export interface TraceSummary {
   lanternfish_commit?: string;
   runtime?: 'hgn_cpu';
   runtime_sha256?: string;
-  spec: { layers: number[]; roles: string[]; positions: number[]; top_k: number; byte_cap?: number };
+  spec: {
+    layers: number[];
+    roles: string[];
+    positions: number[];
+    top_k: number;
+    byte_cap?: number;
+  };
   tokens: { position: number; token_id: number }[];
   tensor_count: number;
   missing_count: number;
@@ -237,36 +281,87 @@ export interface TraceSummary {
   manifest_sha256: string;
 }
 
-const isRec = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
-const isNumbers = (v: unknown): v is number[] => Array.isArray(v) && v.every((n) => typeof n === 'number');
+const isRec = (v: unknown): v is Record<string, unknown> =>
+  !!v && typeof v === 'object' && !Array.isArray(v);
+const isNumbers = (v: unknown): v is number[] =>
+  Array.isArray(v) && v.every((n) => typeof n === 'number');
 const UNKNOWN_TRACE = 'The controller sent trace data in an unknown format.';
 
 export function parseTraceSummary(raw: unknown): TraceSummary {
   const spec = isRec(raw) ? raw.spec : null;
-  if (!isRec(raw) || !isRec(spec) || !isNumbers(spec.layers) || !isNumbers(spec.positions) || typeof spec.top_k !== 'number'
-    || !Array.isArray(spec.roles) || !spec.roles.every((r) => typeof r === 'string') || !Array.isArray(raw.tokens)
-    || typeof raw.prompt !== 'number' || typeof raw.model_id !== 'string' || typeof raw.manifest_sha256 !== 'string') throw new Error(UNKNOWN_TRACE);
-  return { ...raw, tokens: raw.tokens.filter((t) => isRec(t) && typeof t.position === 'number') } as unknown as TraceSummary;
+  if (
+    !isRec(raw) ||
+    !isRec(spec) ||
+    !isNumbers(spec.layers) ||
+    !isNumbers(spec.positions) ||
+    typeof spec.top_k !== 'number' ||
+    !Array.isArray(spec.roles) ||
+    !spec.roles.every((r) => typeof r === 'string') ||
+    !Array.isArray(raw.tokens) ||
+    typeof raw.prompt !== 'number' ||
+    typeof raw.model_id !== 'string' ||
+    typeof raw.manifest_sha256 !== 'string'
+  )
+    throw new Error(UNKNOWN_TRACE);
+  return {
+    ...raw,
+    tokens: raw.tokens.filter((t) => isRec(t) && typeof t.position === 'number'),
+  } as unknown as TraceSummary;
 }
 
 export function parseTraceTensor(raw: unknown): TraceTensor {
-  if (!isRec(raw) || !Array.isArray(raw.rows)
-    || !raw.rows.every((r) => isRec(r) && typeof r.position === 'number' && typeof r.data_base64 === 'string')) throw new Error(UNKNOWN_TRACE);
+  if (
+    !isRec(raw) ||
+    !Array.isArray(raw.rows) ||
+    !raw.rows.every(
+      (r) => isRec(r) && typeof r.position === 'number' && typeof r.data_base64 === 'string',
+    )
+  )
+    throw new Error(UNKNOWN_TRACE);
   return raw as unknown as TraceTensor;
 }
 
 /** Rows of a logit lens or model logits slice. */
-export function parseLogitRows<T extends { position: number; top: TopLogit[] }>(raw: unknown, layered: boolean): T[] {
-  if (!isRec(raw) || !Array.isArray(raw.rows) || !raw.rows.every((r) => isRec(r) && typeof r.position === 'number'
-    && (!layered || typeof r.layer === 'number') && Array.isArray(r.top)
-    && r.top.every((t) => isRec(t) && typeof t.token_id === 'number' && typeof t.logit === 'number'))) throw new Error(UNKNOWN_TRACE);
+export function parseLogitRows<T extends { position: number; top: TopLogit[] }>(
+  raw: unknown,
+  layered: boolean,
+): T[] {
+  if (
+    !isRec(raw) ||
+    !Array.isArray(raw.rows) ||
+    !raw.rows.every(
+      (r) =>
+        isRec(r) &&
+        typeof r.position === 'number' &&
+        (!layered || typeof r.layer === 'number') &&
+        Array.isArray(r.top) &&
+        r.top.every(
+          (t) => isRec(t) && typeof t.token_id === 'number' && typeof t.logit === 'number',
+        ),
+    )
+  )
+    throw new Error(UNKNOWN_TRACE);
   return raw.rows as T[];
 }
 
-export interface FeatureRow { position: number; top: { feature: number; activation: number }[] }
+export interface FeatureRow {
+  position: number;
+  top: { feature: number; activation: number }[];
+}
 export function parseFeatureRows(raw: unknown): FeatureRow[] {
-  if (!isRec(raw) || !Array.isArray(raw.rows) || !raw.rows.every((r) => isRec(r) && Array.isArray(r.top)
-    && r.top.every((t) => isRec(t) && typeof t.feature === 'number' && typeof t.activation === 'number'))) throw new Error(UNKNOWN_TRACE);
+  if (
+    !isRec(raw) ||
+    !Array.isArray(raw.rows) ||
+    !raw.rows.every(
+      (r) =>
+        isRec(r) &&
+        Array.isArray(r.top) &&
+        r.top.every(
+          (t) => isRec(t) && typeof t.feature === 'number' && typeof t.activation === 'number',
+        ),
+    )
+  )
+    throw new Error(UNKNOWN_TRACE);
   return raw.rows as FeatureRow[];
 }
 
@@ -297,7 +392,10 @@ export interface Matrix {
 }
 
 /** Layer (rows) by position (columns) activation L2 norms. Null: not captured. */
-export function normMatrix(layers: { layer: number; rows: TraceTensorRow[]; missing_positions?: number[] }[], positions: number[]): Matrix {
+export function normMatrix(
+  layers: { layer: number; rows: TraceTensorRow[]; missing_positions?: number[] }[],
+  positions: number[],
+): Matrix {
   const sorted = [...layers].sort((a, b) => a.layer - b.layer);
   let max = 0;
   const values = sorted.map((t) => {
@@ -314,7 +412,10 @@ export function normMatrix(layers: { layer: number; rows: TraceTensorRow[]; miss
 }
 
 /** One head of a kq_soft_max capture: query position (rows) by key index. */
-export function attentionMatrix(t: Pick<TraceTensor, 'rows'>, head: number): (Matrix & { heads: number }) | null {
+export function attentionMatrix(
+  t: Pick<TraceTensor, 'rows'>,
+  head: number,
+): (Matrix & { heads: number }) | null {
   const rows = [...t.rows].sort((a, b) => a.position - b.position);
   const first = rows[0]?.shape;
   if (!first || first.length !== 2) return null;
@@ -322,7 +423,8 @@ export function attentionMatrix(t: Pick<TraceTensor, 'rows'>, head: number): (Ma
   if (head < 0 || head >= heads) return null;
   let max = 0;
   const values = rows.map((r) => {
-    if (!r.shape || r.shape[0] !== heads || r.shape[1] !== keys) return Array.from({ length: keys }, () => null);
+    if (!r.shape || r.shape[0] !== heads || r.shape[1] !== keys)
+      return Array.from({ length: keys }, () => null);
     const data = decodeF32(r.data_base64);
     return Array.from({ length: keys }, (_, k) => {
       const v = data[head * keys + k];
@@ -331,7 +433,13 @@ export function attentionMatrix(t: Pick<TraceTensor, 'rows'>, head: number): (Ma
       return v;
     });
   });
-  return { rows: rows.map((r) => r.position), cols: Array.from({ length: keys }, (_, k) => k), values, max, heads };
+  return {
+    rows: rows.map((r) => r.position),
+    cols: Array.from({ length: keys }, (_, k) => k),
+    values,
+    max,
+    heads,
+  };
 }
 
 export function lensGrid(rows: { layer: number; position: number; top: TopLogit[] }[]) {
@@ -352,17 +460,21 @@ export function lensGrid(rows: { layer: number; position: number; top: TopLogit[
 
 // ---- Scratch revisions ----
 
-export type CheckStatus = { status: 'passed' | 'measured' } | { status: 'failed' | 'not_run' | 'reported'; reason: string };
+export type CheckStatus =
+  { status: 'passed' | 'measured' } | { status: 'failed' | 'not_run' | 'reported'; reason: string };
 export interface HgnStoredChecks {
   seed: number;
-  tensors: Record<string, {
-    status: 'passed' | 'failed' | 'no_component';
-    leftover: number;
-    max_expert_leftover?: number;
-    parent_mean_abs_component: number;
-    rel_error: number;
-    control_shifts: number[];
-  }>;
+  tensors: Record<
+    string,
+    {
+      status: 'passed' | 'failed' | 'no_component';
+      leftover: number;
+      max_expert_leftover?: number;
+      parent_mean_abs_component: number;
+      rel_error: number;
+      control_shifts: number[];
+    }
+  >;
   prompts: {
     tokens: number;
     kl_parent_child: number;
@@ -423,12 +535,24 @@ export interface ScratchRevision {
     compiled_program?: { program: string; config_sha256: string; runner_sha256: string };
     [extra: string]: unknown;
   };
-  delta: { changed_tensors: number; changed_bytes: number; delta_bytes: number; delta_sha256: string; [extra: string]: unknown };
+  delta: {
+    changed_tensors: number;
+    changed_bytes: number;
+    delta_bytes: number;
+    delta_sha256: string;
+    [extra: string]: unknown;
+  };
   check_bundle?: CheckBundle;
   /** The operator removed the files of this published revision. The record stays. */
   files_discarded_at_ms?: number;
   files_removed_by?: string;
-  gguf?: { sha256: string; revision_sha256: string; converter_version: string; bytes: number; job_id: string };
+  gguf?: {
+    sha256: string;
+    revision_sha256: string;
+    converter_version: string;
+    bytes: number;
+    job_id: string;
+  };
 }
 
 export const SCRATCH_STATE: Record<string, { label: string; tone: Tone }> = {
@@ -439,8 +563,13 @@ export const SCRATCH_STATE: Record<string, { label: string; tone: Tone }> = {
 };
 
 export function scratchState(r: ScratchRevision): { label: string; tone: Tone } {
-  if (r.files_removed_by) return { label: `Files removed by campaign ${r.files_removed_by.slice(0, 8)}`, tone: 'muted' };
-  if (r.files_discarded_at_ms !== undefined) return { label: r.library_model_id ? 'Published, files removed' : 'Files removed', tone: 'muted' };
+  if (r.files_removed_by)
+    return { label: `Files removed by campaign ${r.files_removed_by.slice(0, 8)}`, tone: 'muted' };
+  if (r.files_discarded_at_ms !== undefined)
+    return {
+      label: r.library_model_id ? 'Published, files removed' : 'Files removed',
+      tone: 'muted',
+    };
   return SCRATCH_STATE[r.state] ?? { label: r.state, tone: 'muted' };
 }
 
@@ -451,25 +580,39 @@ export interface LineageNode {
 }
 
 /** Forest of scratch revisions under each Library source, oldest first. */
-export function lineage(list: readonly ScratchRevision[]): { source: string; nodes: LineageNode[] }[] {
+export function lineage(
+  list: readonly ScratchRevision[],
+): { source: string; nodes: LineageNode[] }[] {
   const ids = new Set(list.map((r) => r.id));
   const kids = new Map<string, ScratchRevision[]>();
   for (const r of list) {
     const p = r.provenance.parent_id;
     kids.set(p, [...(kids.get(p) ?? []), r]);
   }
-  const order = (a: ScratchRevision, b: ScratchRevision) => a.provenance.created_at_ms - b.provenance.created_at_ms || a.id.localeCompare(b.id);
+  const order = (a: ScratchRevision, b: ScratchRevision) =>
+    a.provenance.created_at_ms - b.provenance.created_at_ms || a.id.localeCompare(b.id);
   const build = (parent: string, depth: number, seen: Set<string>): LineageNode[] =>
     (kids.get(parent) ?? [])
       .filter((r) => !seen.has(r.id))
       .sort(order)
-      .map((rev) => ({ rev, depth, children: build(rev.id, depth + 1, new Set([...seen, rev.id])) }));
-  const sources = [...new Set(list.filter((r) => !ids.has(r.provenance.parent_id)).map((r) => r.provenance.parent_id))].sort();
+      .map((rev) => ({
+        rev,
+        depth,
+        children: build(rev.id, depth + 1, new Set([...seen, rev.id])),
+      }));
+  const sources = [
+    ...new Set(
+      list.filter((r) => !ids.has(r.provenance.parent_id)).map((r) => r.provenance.parent_id),
+    ),
+  ].sort();
   return sources.map((source) => ({ source, nodes: build(source, 1, new Set()) }));
 }
 
 /** Consecutive revisions with one child each, and the branches after the last one. */
-export interface LineageRun { nodes: LineageNode[]; branches: LineageRun[] }
+export interface LineageRun {
+  nodes: LineageNode[];
+  branches: LineageRun[];
+}
 /** A tree that needs an indent only where a revision has two or more children. */
 export function lineageRuns(nodes: readonly LineageNode[]): LineageRun[] {
   return nodes.map((first) => {
@@ -483,7 +626,10 @@ export function flatten(nodes: LineageNode[]): LineageNode[] {
   return nodes.flatMap((n) => [n, ...flatten(n.children)]);
 }
 
-const CHECK_NAMES: [keyof Pick<CheckBundle, 'integrity' | 'smoke' | 'behavior' | 'program_correctness'>, string][] = [
+const CHECK_NAMES: [
+  keyof Pick<CheckBundle, 'integrity' | 'smoke' | 'behavior' | 'program_correctness'>,
+  string,
+][] = [
   ['integrity', 'Integrity'],
   ['smoke', 'Load and generate'],
   ['behavior', 'Behavior'],
@@ -510,19 +656,36 @@ export function checkRows(b: CheckBundle | undefined | null, nativeHgn = !!b?.hg
   return names.map(([k, name]) => {
     const c = { ...b[k] } as { status?: string; reason?: string };
     // Older bundles say `passed` when a report only arrived. A limit decides a pass.
-    if ((k === 'smoke' || k === 'behavior') && c.status === 'passed' && !judged(b, k)) c.status = 'measured';
-    const s = CHECK_STATUS[c.status ?? ''] ?? { label: c.status ?? 'Unknown', tone: 'warn' as Tone };
-    const label = nativeHgn && k === 'integrity' ? 'Decoded-store audit'
-      : k === 'smoke' && nativeHgn ? 'CPU forward'
-        : k === 'smoke' && b.program_correctness ? 'Load and run' : name;
-    return { name: label, status: c.status ?? 'unknown', label: s.label, tone: s.tone, reason: c.reason ?? '' };
+    if ((k === 'smoke' || k === 'behavior') && c.status === 'passed' && !judged(b, k))
+      c.status = 'measured';
+    const s = CHECK_STATUS[c.status ?? ''] ?? {
+      label: c.status ?? 'Unknown',
+      tone: 'warn' as Tone,
+    };
+    const label =
+      nativeHgn && k === 'integrity'
+        ? 'Decoded-store audit'
+        : k === 'smoke' && nativeHgn
+          ? 'CPU forward'
+          : k === 'smoke' && b.program_correctness
+            ? 'Load and run'
+            : name;
+    return {
+      name: label,
+      status: c.status ?? 'unknown',
+      label: s.label,
+      tone: s.tone,
+      reason: c.reason ?? '',
+    };
   });
 }
 
 export function approvalState(r: ScratchRevision): { can: boolean; reason: string } {
-  if (r.state !== 'publish_requested') return { can: false, reason: 'Only a revision with a publish request can be approved.' };
+  if (r.state !== 'publish_requested')
+    return { can: false, reason: 'Only a revision with a publish request can be approved.' };
   if (!r.check_bundle) return { can: false, reason: 'The revision has no check bundle.' };
-  if (r.check_bundle.revision_sha256 !== r.sha256) return { can: false, reason: 'The check bundle is for a different hash.' };
+  if (r.check_bundle.revision_sha256 !== r.sha256)
+    return { can: false, reason: 'The check bundle is for a different hash.' };
   return { can: true, reason: '' };
 }
 
@@ -551,7 +714,8 @@ export function traceDiffQuery(a: string, b: string, prompt: number, layer: stri
 
 /** Short readable number for tables; exact value stays in titles. */
 export function fmt(v: unknown, digits = 4): string {
-  if (typeof v !== 'number' || !Number.isFinite(v)) return v === null || v === undefined ? '—' : String(v);
+  if (typeof v !== 'number' || !Number.isFinite(v))
+    return v === null || v === undefined ? '—' : String(v);
   if (v === 0) return '0';
   const a = Math.abs(v);
   return a >= 1e5 || a < 1e-3 ? v.toExponential(2) : Number(v.toPrecision(digits)).toString();

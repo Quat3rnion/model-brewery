@@ -4,7 +4,9 @@ import { brewery } from './store.svelte';
 import type { JobSummary } from './types';
 
 const running: JobSummary = { id: 'j', kind: 'inspect', state: 'running', input_ids: [] };
-const jobs = (...list: JobSummary[]) => { brewery.state = { hosts: [], models: [], prompts: [], jobs: list }; };
+const jobs = (...list: JobSummary[]) => {
+  brewery.state = { hosts: [], models: [], prompts: [], jobs: list };
+};
 let request: ReturnType<typeof vi.fn>;
 beforeEach(() => {
   vi.useFakeTimers();
@@ -16,15 +18,31 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
-const body = (observed: number) => new Response(JSON.stringify({
-  schema: 'brewery-live-progress-v1', job_id: 'j', observed_at_ms: observed,
-  progress_detail: { phase: 'read', unit: 'items', completed: 1, total: 4, updated_at_ms: observed },
-}));
+const body = (observed: number) =>
+  new Response(
+    JSON.stringify({
+      schema: 'brewery-live-progress-v1',
+      job_id: 'j',
+      observed_at_ms: observed,
+      progress_detail: {
+        phase: 'read',
+        unit: 'items',
+        completed: 1,
+        total: 4,
+        updated_at_ms: observed,
+      },
+    }),
+  );
 
 it('keeps one request in flight when state polls arrive during a slow request', async () => {
   const live = new Live();
   let answer!: (r: Response) => void;
-  request.mockImplementation(() => new Promise((r) => { answer = r; }));
+  request.mockImplementation(
+    () =>
+      new Promise((r) => {
+        answer = r;
+      }),
+  );
   jobs({ ...running });
   for (let i = 0; i < 5; i++) {
     live.sync();

@@ -3,8 +3,19 @@ import { api } from './api';
 import { parseConversion } from './conversion';
 import { Conversions } from './conversions.svelte';
 
-afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
-const row = (id: string) => ({ id, state: 'running', stage: 'inspect', job_ids: {}, input_ids: [], created_at: 1, updated_at: 1 });
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+});
+const row = (id: string) => ({
+  id,
+  state: 'running',
+  stage: 'inspect',
+  job_ids: {},
+  input_ids: [],
+  created_at: 1,
+  updated_at: 1,
+});
 
 it('a list that was requested before a POST does not remove the new run', async () => {
   vi.useFakeTimers();

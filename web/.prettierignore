@@ -1,0 +1,9 @@
+dist/
+node_modules/
+public/tensor-plans/
+src/lib/contract.gen.ts
+package-lock.json
+# Svelte 5 preserves template newlines in DOM text nodes, so hard-wrapping
+# prose in .svelte files breaks Playwright regex getByText() assertions.
+# .svelte files are checked by eslint (eslint-plugin-svelte) and svelte-check.
+*.svelte

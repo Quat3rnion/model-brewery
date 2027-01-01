@@ -5,8 +5,12 @@
   var pref = 'system';
   try {
     pref = localStorage.getItem('brewery-theme') || 'system';
-  } catch (e) {}
-  var dark = pref === 'dark' || (pref !== 'light' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+  } catch {
+    // Ignore storage access errors in restricted contexts.
+  }
+  var dark =
+    pref === 'dark' ||
+    (pref !== 'light' && window.matchMedia('(prefers-color-scheme: dark)').matches);
   var root = document.documentElement;
   root.dataset.theme = dark ? 'dark' : 'light';
   root.style.colorScheme = dark ? 'dark' : 'light';

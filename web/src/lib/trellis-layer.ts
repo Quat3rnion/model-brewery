@@ -1,10 +1,14 @@
 import { isDtype, type TensorInfo } from './weightmap';
 
-const LAYER_PREFIX = /^(?:(?:language_model\.)?model\.layers|transformer\.h|gpt_neox\.layers|model\.decoder\.layers)\.(0|[1-9]\d*)\.(.+)$/;
+const LAYER_PREFIX =
+  /^(?:(?:language_model\.)?model\.layers|transformer\.h|gpt_neox\.layers|model\.decoder\.layers)\.(0|[1-9]\d*)\.(.+)$/;
 
 // Only the inventory preflight. The exporter checks these against the source
 // config and checks the actual values, output size and archive before writing.
-export function trellisProblem(layer: number, tensors: ReadonlyMap<string, TensorInfo>): string | null {
+export function trellisProblem(
+  layer: number,
+  tensors: ReadonlyMap<string, TensorInfo>,
+): string | null {
   let found = 0;
   for (const [name, t] of tensors) {
     const match = LAYER_PREFIX.exec(name);

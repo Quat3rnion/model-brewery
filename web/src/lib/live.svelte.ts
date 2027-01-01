@@ -9,7 +9,17 @@
 
 import { untrack } from 'svelte';
 import { brewery } from './store.svelte';
-import { feedRates, LIVE_POLL_IDLE_MS, LIVE_POLL_MS, LIVE_URL, parseLive, pollPlan, Received, type LiveSample, type ProgressDetail } from './progress';
+import {
+  feedRates,
+  LIVE_POLL_IDLE_MS,
+  LIVE_POLL_MS,
+  LIVE_URL,
+  parseLive,
+  pollPlan,
+  Received,
+  type LiveSample,
+  type ProgressDetail,
+} from './progress';
 import { Poller } from './poller';
 import { RateTracker, type RateSource, type RateView } from './rate';
 import { StepTracker, type Step } from './steps';
@@ -43,11 +53,18 @@ export class Live {
       this.absent = sample === undefined;
       if (!sample) return;
       // The observer's clock can differ from this browser's, so keep the arrival time.
-      this.sample = { ...sample, receivedAt: sample.jobId === this.sample?.jobId && sample.observedAt === this.sample.observedAt
-        ? this.sample.receivedAt : this.now };
+      this.sample = {
+        ...sample,
+        receivedAt:
+          sample.jobId === this.sample?.jobId && sample.observedAt === this.sample.observedAt
+            ? this.sample.receivedAt
+            : this.now,
+      };
       this.#feed();
     },
-    failed: () => { this.now = Date.now(); }, // keep the last sample
+    failed: () => {
+      this.now = Date.now();
+    }, // keep the last sample
   });
 
   start() {
@@ -83,7 +100,8 @@ export class Live {
     const sample = untrack(() => this.sample);
     const now = Date.now();
     const arrived = this.#received.observe(jobs, now);
-    if (feedRates(this.#rates, jobs, sample, now, this.#steps) || arrived) untrack(() => (this.#rateVersion += 1));
+    if (feedRates(this.#rates, jobs, sample, now, this.#steps) || arrived)
+      untrack(() => (this.#rateVersion += 1));
   }
 
   /** Browser time when the newest measurement of this job arrived. */
@@ -114,7 +132,12 @@ export class Live {
 
   /** The sample, null for a file that cannot be used, or undefined when the deployment has no file. */
   async #read(signal: AbortSignal): Promise<LiveSample | null | undefined> {
-    const res = await fetch(LIVE_URL, { signal, cache: 'no-store', credentials: 'same-origin', headers: { Accept: 'application/json' } });
+    const res = await fetch(LIVE_URL, {
+      signal,
+      cache: 'no-store',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' },
+    });
     if (res.status === 404) return undefined;
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     if (Number(res.headers.get('content-length') ?? '0') > MAX_BYTES) return null;

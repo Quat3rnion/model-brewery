@@ -47,8 +47,9 @@ def matches(value, pattern):
 
 
 def text(value, limit=4096):
-    return (isinstance(value, str) and bool(value) and len(value.encode("utf-8")) <= limit
-            and value.isprintable())
+    return (
+        isinstance(value, str) and bool(value) and len(value.encode("utf-8")) <= limit and value.isprintable()
+    )
 
 
 def obj(value):
@@ -83,15 +84,18 @@ def read_export(path):
         need(info.st_size <= MAX_BYTES, f"JSON exceeds {MAX_BYTES} bytes")
         data = stream.read(MAX_BYTES + 1)
     need(len(data) <= MAX_BYTES, f"JSON exceeds {MAX_BYTES} bytes")
-    return obj(json.loads(data.decode("utf-8"), object_pairs_hook=unique_object,
-                          parse_constant=reject_constant))
+    return obj(
+        json.loads(data.decode("utf-8"), object_pairs_hook=unique_object, parse_constant=reject_constant)
+    )
 
 
 def location(value):
     need(text(value) and value.startswith("/") and "\\" not in value, "invalid recorded worker path")
     path = PurePosixPath(value)
-    need(path.root == "/" and path.name and str(path) == value and ".." not in path.parts,
-         "invalid recorded worker path")
+    need(
+        path.root == "/" and path.name and str(path) == value and ".." not in path.parts,
+        "invalid recorded worker path",
+    )
     return path
 
 
@@ -104,73 +108,110 @@ def bundle(record, entry_allowed):
         name, size, digest = (obj(member)[key] for key in ("path", "bytes", "sha256"))
         need(text(name) and "\\" not in name and name not in files, "invalid or duplicate member path")
         rel = PurePosixPath(name)
-        need(not rel.is_absolute() and rel.name and str(rel) == name and ".." not in rel.parts,
-             "invalid bundle member path")
+        need(
+            not rel.is_absolute() and rel.name and str(rel) == name and ".." not in rel.parts,
+            "invalid bundle member path",
+        )
         need(integer(size) and matches(digest, DIGEST), "invalid bundle member identity")
         files[name] = {"bytes": size, "sha256": digest}
     tree = sha256()
     for name, member in sorted(files.items()):
         tree.update(f"{name}\0{member['bytes']}\0{member['sha256']}\n".encode("utf-8"))
-        need(not any(str(p) in files for p in PurePosixPath(name).parents),
-             "bundle member is also a parent path")
+        need(
+            not any(str(p) in files for p in PurePosixPath(name).parents),
+            "bundle member is also a parent path",
+        )
     digest = tree.hexdigest()
     entry = files.get(root.name)
-    need(record["bundle_sha256"] == digest
-         and record["bytes"] == sum(member["bytes"] for member in files.values()),
-         "bundle tree digest or total size does not match the recorded inventory")
-    need(record["sha256"] == digest or (
-        entry_allowed and entry and record["sha256"] == entry["sha256"]),
-        "bundle entry SHA-256 does not match")
+    need(
+        record["bundle_sha256"] == digest
+        and record["bytes"] == sum(member["bytes"] for member in files.values()),
+        "bundle tree digest or total size does not match the recorded inventory",
+    )
+    need(
+        record["sha256"] == digest or (entry_allowed and entry and record["sha256"] == entry["sha256"]),
+        "bundle entry SHA-256 does not match",
+    )
     return root, digest, files
 
 
 def validate_job(job):
     need(matches(job["id"], ID) and text(job["host"], 256), "invalid controller job identity")
-    need(job["kind"] == "convert" and job["state"] == "succeeded"
-         and job["has_result"] is True and job["cancel_requested"] is False and "error" not in job,
-         "expected a successful terminal convert job export")
+    need(
+        job["kind"] == "convert"
+        and job["state"] == "succeeded"
+        and job["has_result"] is True
+        and job["cancel_requested"] is False
+        and "error" not in job,
+        "expected a successful terminal convert job export",
+    )
     events = arr(job["events"])
     states = [obj(e)["state"] for e in events]
     times = [e["at"] for e in events]
-    need(len(events) >= 3 and states[0] == "queued" and states[-1] == "succeeded"
-         and "running" in states[1:-1] and all(s in ("queued", "running") for s in states[:-1])
-         and "queued" not in states[states.index("running"):]
-         and all(map(integer, times)) and times == sorted(times)
-         and times[0] == job["created_at"] and times[-1] == job["updated_at"]
-         and all(text(e["progress"]) and "error" not in e for e in events)
-         and job["progress"] == events[-1]["progress"], "invalid controller job lifecycle")
+    need(
+        len(events) >= 3
+        and states[0] == "queued"
+        and states[-1] == "succeeded"
+        and "running" in states[1:-1]
+        and all(s in ("queued", "running") for s in states[:-1])
+        and "queued" not in states[states.index("running") :]
+        and all(map(integer, times))
+        and times == sorted(times)
+        and times[0] == job["created_at"]
+        and times[-1] == job["updated_at"]
+        and all(text(e["progress"]) and "error" not in e for e in events)
+        and job["progress"] == events[-1]["progress"],
+        "invalid controller job lifecycle",
+    )
     result = obj(job["result"])
-    need(result["kind"] == "convert" and result["host"] == job["host"],
-         "controller and worker conversion receipt do not match")
+    need(
+        result["kind"] == "convert" and result["host"] == job["host"],
+        "controller and worker conversion receipt do not match",
+    )
     return result
 
 
 def validate_source(job, result, options):
     inputs, ids = arr(result["inputs"]), arr(job["input_ids"])
-    need(1 <= len(inputs) <= 1 + len(SIDES) and len(inputs) == len(ids)
-         and all(matches(id_, ID) for id_ in ids) and len(set(ids)) == len(ids),
-         "invalid source input registrations")
+    need(
+        1 <= len(inputs) <= 1 + len(SIDES)
+        and len(inputs) == len(ids)
+        and all(matches(id_, ID) for id_ in ids)
+        and len(set(ids)) == len(ids),
+        "invalid source input registrations",
+    )
     primary = obj(inputs[0])
     kind = primary["kind"]
-    need(kind in ("hf", "hgn", "gguf") and (kind != "hf" or len(inputs) == 1),
-         "invalid source kind or auxiliary inputs")
+    need(
+        kind in ("hf", "hgn", "gguf") and (kind != "hf" or len(inputs) == 1),
+        "invalid source kind or auxiliary inputs",
+    )
     indices = {"source": 0}
     for role in SIDES:
         if role in options:
             i = options[role]
-            need(integer(i, 1, len(inputs) - 1) and i not in indices.values()
-                 and obj(inputs[i])["kind"] == role, "invalid auxiliary input selection")
+            need(
+                integer(i, 1, len(inputs) - 1)
+                and i not in indices.values()
+                and obj(inputs[i])["kind"] == role,
+                "invalid auxiliary input selection",
+            )
             indices[role] = i
     need(len(indices) == len(inputs), "unreferenced auxiliary input")
     digest = sha256(b"brewery-canonical-source-v1\n")
     for role, i in indices.items():
         item = obj(inputs[i])
-        need(item["id"] == ids[i] and item["host"] == job["host"],
-             "source input does not match controller registration")
+        need(
+            item["id"] == ids[i] and item["host"] == job["host"],
+            "source input does not match controller registration",
+        )
         _, fingerprint, _ = bundle(item, entry_allowed=item["kind"] not in ("hf", "assets"))
         digest.update(f"{role}\0{item['kind']}\0{fingerprint}\n".encode("utf-8"))
-    need(result["source_digest_scope"] == "role-qualified physical source bundles"
-         and result["source_sha256"] == digest.hexdigest(), "invalid role-qualified source digest")
+    need(
+        result["source_digest_scope"] == "role-qualified physical source bundles"
+        and result["source_sha256"] == digest.hexdigest(),
+        "invalid role-qualified source digest",
+    )
     # Standard exports carry only the alias. A producer may supply explicit
     # metadata on the primary registration; it never changes the content ID.
     source = {"kind": kind, "sha256": digest.hexdigest(), "alias": primary["name"]}
@@ -184,14 +225,20 @@ def validate_source(job, result, options):
 
 def validate_process(result, options):
     receipt = obj(result["backend_receipt"])
-    need(receipt["tool"] == "bf16-to-hgn"
-         and obj(receipt["requested_options"]) == options, "invalid converter backend receipt")
+    need(
+        receipt["tool"] == "bf16-to-hgn" and obj(receipt["requested_options"]) == options,
+        "invalid converter backend receipt",
+    )
     procs = arr(receipt["processes"])
     need(len(procs) == 1, "expected one converter process")
     proc = obj(procs[0])
-    need(integer(proc["exit_code"], 0, 0) and integer(proc["pid"], 1, 2**32 - 1)
-         and matches(proc["executable_sha256"], DIGEST) and matches(proc["stderr_sha256"], DIGEST),
-         "invalid successful converter process receipt")
+    need(
+        integer(proc["exit_code"], 0, 0)
+        and integer(proc["pid"], 1, 2**32 - 1)
+        and matches(proc["executable_sha256"], DIGEST)
+        and matches(proc["stderr_sha256"], DIGEST),
+        "invalid successful converter process receipt",
+    )
     location(proc["executable"])
     location(proc["stderr_log"])
     return {"name": receipt["tool"], "sha256": proc["executable_sha256"]}
@@ -211,26 +258,36 @@ def validate_artifact(result, source, options, tool):
     artifact, report = obj(result["artifact"]), obj(result["report"])
     need(artifact["kind"] == "hgn", "expected a published HGN directory bundle")
     root, fingerprint, files = bundle(artifact, entry_allowed=False)
-    need(CHECKPOINT in files and files[CHECKPOINT]["bytes"] > 104
-         and MANIFEST in files and files[MANIFEST]["bytes"] > 0,
-         "publication lacks the HGN checkpoint or native conversion manifest")
+    need(
+        CHECKPOINT in files
+        and files[CHECKPOINT]["bytes"] > 104
+        and MANIFEST in files
+        and files[MANIFEST]["bytes"] > 0,
+        "publication lacks the HGN checkpoint or native conversion manifest",
+    )
     for member in files:
         artifact_role(member)
     profile = report["profile"]
-    need(profile in ("v2", "ht43") and profile == options.get("profile", "v2")
-         and report["policy"] == f"bf16-hgn-{profile}-rtn-nf4-signed-rms-trellis-v1"
-         and report["published"] is True and report["manifest"] == MANIFEST
-         and location(report["native_directory"]) == root / "native"
-         and report["source_format"] == source["kind"]
-         and integer(report["source_tensors"], 1) and integer(report["output_tensors"], 1)
-         and matches(report["encoder_source_sha256"], DIGEST),
-         "invalid or inconsistent native conversion publication report")
+    need(
+        profile in ("v2", "ht43")
+        and profile == options.get("profile", "v2")
+        and report["policy"] == f"bf16-hgn-{profile}-rtn-nf4-signed-rms-trellis-v1"
+        and report["published"] is True
+        and report["manifest"] == MANIFEST
+        and location(report["native_directory"]) == root / "native"
+        and report["source_format"] == source["kind"]
+        and integer(report["source_tensors"], 1)
+        and integer(report["output_tensors"], 1)
+        and matches(report["encoder_source_sha256"], DIGEST),
+        "invalid or inconsistent native conversion publication report",
+    )
     tool["encoder_sha256"] = report["encoder_source_sha256"]
     parameters = {}
     for key in BACKENDS:
         value = report[key]
-        need(value in ("cpu", "cuda", "hip") and value == options.get(key, value),
-             f"inconsistent native {key}")
+        need(
+            value in ("cpu", "cuda", "hip") and value == options.get(key, value), f"inconsistent native {key}"
+        )
         parameters[key] = value
     for key, bounds in NUMERIC.items():
         requested = options.get(key)
@@ -239,21 +296,41 @@ def validate_artifact(result, source, options, tool):
     runtime = obj(result["inference_bundle"])
     if runtime["status"] == "manifest_created":
         fmt = "hgn-v2" if profile == "v2" else "ht43"
-        need(runtime["format"] == fmt and location(runtime["manifest"]) == root / "manifest.json"
-             and {"manifest.json", "native/qwen38-flash-next-ngram.hgn",
-                  "native/qwen38-flash-next-vision.hgn", "native/tokenizer/tokenizer.json"} <= files.keys()
-             and all(files[key]["bytes"] > 0 for key in (
-                 "manifest.json", "native/tokenizer/tokenizer.json",
-                 "native/qwen38-flash-next-ngram.hgn", "native/qwen38-flash-next-vision.hgn")),
-             "inference manifest does not match publication records")
+        need(
+            runtime["format"] == fmt
+            and location(runtime["manifest"]) == root / "manifest.json"
+            and {
+                "manifest.json",
+                "native/qwen38-flash-next-ngram.hgn",
+                "native/qwen38-flash-next-vision.hgn",
+                "native/tokenizer/tokenizer.json",
+            }
+            <= files.keys()
+            and all(
+                files[key]["bytes"] > 0
+                for key in (
+                    "manifest.json",
+                    "native/tokenizer/tokenizer.json",
+                    "native/qwen38-flash-next-ngram.hgn",
+                    "native/qwen38-flash-next-vision.hgn",
+                )
+            ),
+            "inference manifest does not match publication records",
+        )
         runtime = {"status": "manifest_created", "format": fmt, "loaded": None}
     else:
-        need(runtime["status"] == "not_created" and text(runtime["reason"]) and "manifest.json" not in files,
-             "invalid inference manifest status")
+        need(
+            runtime["status"] == "not_created" and text(runtime["reason"]) and "manifest.json" not in files,
+            "invalid inference manifest status",
+        )
         runtime = None
-    return {"profile": profile, "policy": report["policy"], "options": parameters,
-            "artifact": {"bundle_sha256": fingerprint, "bytes": artifact["bytes"]},
-            "runtime": runtime}, files
+    return {
+        "profile": profile,
+        "policy": report["policy"],
+        "options": parameters,
+        "artifact": {"bundle_sha256": fingerprint, "bytes": artifact["bytes"]},
+        "runtime": runtime,
+    }, files
 
 
 def load(path):
@@ -293,29 +370,39 @@ def diff(left, right, a, b):
         "tool": relation(left["tool"]["sha256"], right["tool"]["sha256"]),
         "encoder": relation(left["tool"]["encoder_sha256"], right["tool"]["encoder_sha256"]),
         # Publication receipts do not attest runtime execution or comparable quality runs.
-        "runtime": "unknown", "quantization_only": False,
+        "runtime": "unknown",
+        "quantization_only": False,
     }
     totals = {role: {"left_bytes": 0, "right_bytes": 0, "delta_bytes": 0} for role in ROLES}
     rows = []
     for name in sorted(a.keys() | b.keys()):
         x, y, role = a.get(name), b.get(name), artifact_role(name)
-        status = ("added" if x is None else "removed" if y is None else
-                  "unchanged" if x == y else "changed")
+        status = "added" if x is None else "removed" if y is None else "unchanged" if x == y else "changed"
         size_x, size_y = x["bytes"] if x is not None else 0, y["bytes"] if y is not None else 0
         delta = size_y - size_x
-        rows.append({"path": name, "role": role, "status": status,
-                     "left": x, "right": y, "delta_bytes": delta})
+        rows.append(
+            {"path": name, "role": role, "status": status, "left": x, "right": y, "delta_bytes": delta}
+        )
         totals[role]["left_bytes"] += size_x
         totals[role]["right_bytes"] += size_y
         totals[role]["delta_bytes"] += delta
-    return {"schema": "brewery-build-diff-v1", "left": left, "right": right,
-            "comparison": comparison, "files": rows, "bytes_by_role": totals, "limits": LIMITS}
+    return {
+        "schema": "brewery-build-diff-v1",
+        "left": left,
+        "right": right,
+        "comparison": comparison,
+        "files": rows,
+        "bytes_by_role": totals,
+        "limits": LIMITS,
+    }
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__,
-                                     epilog="Reads two regular JSON files (16 MiB each); "
-                                            "does not open artifact paths or contact the controller.")
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Reads two regular JSON files (16 MiB each); "
+        "does not open artifact paths or contact the controller.",
+    )
     parser.add_argument("left", type=Path, metavar="LEFT_CONVERT_JOB.json")
     parser.add_argument("right", type=Path, metavar="RIGHT_CONVERT_JOB.json")
     args = parser.parse_args()

@@ -1,4 +1,5 @@
 """Run Library inspection against a fresh loopback controller, worker and engine."""
+
 import argparse
 import os
 from pathlib import Path
@@ -17,16 +18,31 @@ def run(root, bins, python, web):
     (root / "worker").mkdir(mode=0o700)
     source = root / "inputs" / "unknown-architecture"
     write_fixture(source, fixture("hf"))
-    save(root / "worker.json", {
-        "root": str(root / "worker"), "source_roots": [str(source.parent)],
-        "engine": str(bins / "brewery-engine"),
-        "engine_env": {"BREWERY_INSPECT_PYTHON": str(python),
-                       "BREWERY_INSPECT_TOOL": str(REPO / "tools/portable_inspect.py")},
-    })
-    save(root / "dispatch.json", {"hosts": {HOST: {
-        "local": True, "worker": str(bins / "brewery-worker"),
-        "config": str(root / "worker.json"), "capabilities": {"portable_inspect": True},
-    }}})
+    save(
+        root / "worker.json",
+        {
+            "root": str(root / "worker"),
+            "source_roots": [str(source.parent)],
+            "engine": str(bins / "brewery-engine"),
+            "engine_env": {
+                "BREWERY_INSPECT_PYTHON": str(python),
+                "BREWERY_INSPECT_TOOL": str(REPO / "tools/portable_inspect.py"),
+            },
+        },
+    )
+    save(
+        root / "dispatch.json",
+        {
+            "hosts": {
+                HOST: {
+                    "local": True,
+                    "worker": str(bins / "brewery-worker"),
+                    "config": str(root / "worker.json"),
+                    "capabilities": {"portable_inspect": True},
+                }
+            }
+        },
+    )
     for key in list(os.environ):
         if key.startswith("BREWERY_"):
             del os.environ[key]
@@ -35,9 +51,13 @@ def run(root, bins, python, web):
         require(not url.endswith(":4141"))
         state, _ = request(url, "state")
         require(state["hosts"][0]["capabilities"].get("portable_inspect"), "missing inspector")
-        request(url, "models", {"host": HOST, "kind": "hf", "path": str(source),
-                                "name": "Portable fixture"})
-        subprocess.run(["node", "--input-type=module", "-e", """
+        request(url, "models", {"host": HOST, "kind": "hf", "path": str(source), "name": "Portable fixture"})
+        subprocess.run(
+            [
+                "node",
+                "--input-type=module",
+                "-e",
+                """
             import { chromium, expect } from '@playwright/test';
             const browser = await chromium.launch();
             try {
@@ -54,10 +74,18 @@ def run(root, bins, python, web):
                     throw error;
                 }
             } finally { await browser.close(); }
-        """, url], cwd=REPO / "web", timeout=90, check=True)
+        """,
+                url,
+            ],
+            cwd=REPO / "web",
+            timeout=90,
+            check=True,
+        )
         state, _ = request(url, "state")
-        require(len(state["jobs"]) == 2 and all(
-            j["kind"] == "portable_inspect" and j["state"] == "succeeded" for j in state["jobs"]))
+        require(
+            len(state["jobs"]) == 2
+            and all(j["kind"] == "portable_inspect" and j["state"] == "succeeded" for j in state["jobs"])
+        )
         print("Library inventory and exact I64 slice passed on a fresh worker.")
 
 

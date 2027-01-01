@@ -14,7 +14,13 @@ export type Base = 'v2' | 'ht43';
 export type Choice = Base;
 export type Overrides = Record<string, Choice>;
 export const GROUPS = ['trunk', 'vision', 'mtp', 'global', 'engram'] as const;
-export const GROUP_LABEL: Record<string, string> = { trunk: 'Trunk layers', vision: 'Vision tower', mtp: 'MTP draft head', global: 'Global (embeddings, output)', engram: 'Engram (n-gram lookup)' };
+export const GROUP_LABEL: Record<string, string> = {
+  trunk: 'Trunk layers',
+  vision: 'Vision tower',
+  mtp: 'MTP draft head',
+  global: 'Global (embeddings, output)',
+  engram: 'Engram (n-gram lookup)',
+};
 export const BASE_LABEL: Record<Base, string> = { v2: 'HGN v2', ht43: 'HT43' };
 export const BUILT_IN_NAMES = new Set(['v2', 'ht43', 'hgn v2', 'hgn-v2']);
 
@@ -54,7 +60,15 @@ export function parseCatalog(v: unknown): Catalog | null {
   const seen = new Set<string>();
   for (const x of o.tensors) {
     const e = obj(x);
-    if (!e || typeof e.name !== 'string' || !e.name || seen.has(e.name) || typeof e.v2 !== 'string' || typeof e.ht43 !== 'string') continue;
+    if (
+      !e ||
+      typeof e.name !== 'string' ||
+      !e.name ||
+      seen.has(e.name) ||
+      typeof e.v2 !== 'string' ||
+      typeof e.ht43 !== 'string'
+    )
+      continue;
     seen.add(e.name);
     tensors.push({
       name: e.name,
@@ -73,9 +87,18 @@ export function parseCatalog(v: unknown): Catalog | null {
     const i = (GROUPS as readonly string[]).indexOf(g);
     return i < 0 ? GROUPS.length : i;
   };
-  tensors.sort((a, b) => gi(a.group) - gi(b.group) || (a.layer ?? -1) - (b.layer ?? -1) || a.name.localeCompare(b.name));
+  tensors.sort(
+    (a, b) =>
+      gi(a.group) - gi(b.group) ||
+      (a.layer ?? -1) - (b.layer ?? -1) ||
+      a.name.localeCompare(b.name),
+  );
   const bb = obj(o.base_bytes) ?? {};
-  const trunk = [...new Set(tensors.filter((t) => t.group === 'trunk' && t.layer !== null).map((t) => t.layer as number))].sort((a, b) => a - b);
+  const trunk = [
+    ...new Set(
+      tensors.filter((t) => t.group === 'trunk' && t.layer !== null).map((t) => t.layer as number),
+    ),
+  ].sort((a, b) => a - b);
   const fixedGroups = [...new Set(tensors.filter((t) => t.group !== 'trunk').map((t) => t.group))]
     .sort((a, b) => gi(a) - gi(b))
     .map((group) => {
@@ -127,7 +150,11 @@ export function normalizeOverrides(c: Catalog, base: Base, o: Record<string, str
   return out;
 }
 
-export function predictSize(c: Catalog, base: Base, o: Overrides): { base: number | null; predicted: number | null; delta: number | null; changed: number } {
+export function predictSize(
+  c: Catalog,
+  base: Base,
+  o: Overrides,
+): { base: number | null; predicted: number | null; delta: number | null; changed: number } {
   let delta = 0;
   let unknown = false;
   let changed = 0;
@@ -139,7 +166,12 @@ export function predictSize(c: Catalog, base: Base, o: Overrides): { base: numbe
     else delta += v === 'ht43' ? t.delta : -t.delta;
   }
   const b = c.baseBytes[base];
-  return { base: b, predicted: b === null || unknown ? null : b + delta, delta: unknown ? null : delta, changed };
+  return {
+    base: b,
+    predicted: b === null || unknown ? null : b + delta,
+    delta: unknown ? null : delta,
+    changed,
+  };
 }
 
 export interface LayerStat {
@@ -173,7 +205,12 @@ export function rangeSelect(layers: number[], from: number, to: number): number[
 }
 
 /** Set every legal tensor of the role (or all roles when null) in the given layers. 'base' removes overrides. */
-export function applyPolicy(c: Catalog, base: Base, o: Overrides, p: { layers: number[]; role: string | null; choice: Choice | 'base' }): Overrides {
+export function applyPolicy(
+  c: Catalog,
+  base: Base,
+  o: Overrides,
+  p: { layers: number[]; role: string | null; choice: Choice | 'base' },
+): Overrides {
   const next: Record<string, string> = { ...o };
   const layers = new Set(p.layers);
   for (const t of c.tensors) {
@@ -186,7 +223,13 @@ export function applyPolicy(c: Catalog, base: Base, o: Overrides, p: { layers: n
 }
 
 /** Set every legal tensor of a non-trunk group. */
-export function applyGroup(c: Catalog, base: Base, o: Overrides, group: string, choice: Choice | 'base'): Overrides {
+export function applyGroup(
+  c: Catalog,
+  base: Base,
+  o: Overrides,
+  group: string,
+  choice: Choice | 'base',
+): Overrides {
   const next: Record<string, string> = { ...o };
   for (const t of c.tensors) {
     if (t.group !== group || !isLegal(t)) continue;
@@ -224,11 +267,16 @@ export function buildProfileBody(c: Catalog, base: Base, name: string, o: Overri
   const problems: string[] = [];
   const n = name.trim();
   if (!n) problems.push('Enter a profile name.');
-  else if (BUILT_IN_NAMES.has(n.toLowerCase())) problems.push('That name belongs to a built-in profile.');
+  else if (BUILT_IN_NAMES.has(n.toLowerCase()))
+    problems.push('That name belongs to a built-in profile.');
   else if (n.length > 80) problems.push('Use at most 80 characters for the name.');
   const overrides = normalizeOverrides(c, base, o);
-  if (!Object.keys(overrides).length) problems.push(`There is no change from ${BASE_LABEL[base]}; use the built-in profile instead.`);
-  return { body: problems.length ? null : { name: n, base, catalog_sha256: c.catalogSha256, overrides }, problems };
+  if (!Object.keys(overrides).length)
+    problems.push(`There is no change from ${BASE_LABEL[base]}; use the built-in profile instead.`);
+  return {
+    body: problems.length ? null : { name: n, base, catalog_sha256: c.catalogSha256, overrides },
+    problems,
+  };
 }
 
 export interface SavedProfile {
@@ -245,13 +293,20 @@ export interface SavedProfile {
 
 export function parseProfile(v: unknown, c: Catalog | null): SavedProfile | null {
   const o = obj(v);
-  if (!o || typeof o.revision !== 'string' || !/^[0-9a-f]{64}$/.test(o.revision) || typeof o.name !== 'string') return null;
+  if (
+    !o ||
+    typeof o.revision !== 'string' ||
+    !/^[0-9a-f]{64}$/.test(o.revision) ||
+    typeof o.name !== 'string'
+  )
+    return null;
   // GGUF recipes have their own editor and are never shown as HGN profiles.
   if (o.format !== undefined && o.format !== 'hgn') return null;
   const base: Base = o.base === 'ht43' ? 'ht43' : 'v2';
   const ov = obj(o.overrides) ?? {};
   const overrides: Overrides = {};
-  for (const k of Object.keys(ov).sort()) if (ov[k] === 'v2' || ov[k] === 'ht43') overrides[k] = ov[k] as Choice;
+  for (const k of Object.keys(ov).sort())
+    if (ov[k] === 'v2' || ov[k] === 'ht43') overrides[k] = ov[k] as Choice;
   const sz = obj(o.size);
   const cat = str(o.catalog_sha256) ?? '';
   return {
@@ -260,21 +315,25 @@ export function parseProfile(v: unknown, c: Catalog | null): SavedProfile | null
     base,
     catalogSha256: cat,
     overrides,
-    size: sz ? { base: num(sz.base_bytes), predicted: num(sz.predicted_bytes), delta: num(sz.delta_bytes) } : null,
+    size: sz
+      ? { base: num(sz.base_bytes), predicted: num(sz.predicted_bytes), delta: num(sz.delta_bytes) }
+      : null,
     createdAt: num(o.created_at),
     compatible: !!c && cat === c.catalogSha256,
   };
 }
 
 export function parseProfiles(v: unknown, c: Catalog | null): SavedProfile[] {
-  return (Array.isArray(v) ? v.map((x) => parseProfile(x, c)).filter((x): x is SavedProfile => !!x) : []).sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
+  return (
+    Array.isArray(v) ? v.map((x) => parseProfile(x, c)).filter((x): x is SavedProfile => !!x) : []
+  ).sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
 }
 
 export const shortRev = (r: string) => r.slice(0, 10);
 
 export interface SavedGgufProfile {
-  encoderFamily?:string;
-  encoderRevision?:string;
+  encoderFamily?: string;
+  encoderRevision?: string;
   revision: string;
   name: string;
   preset: string;
@@ -287,13 +346,28 @@ export function parseGgufProfiles(v: unknown): SavedGgufProfile[] {
   const out: SavedGgufProfile[] = [];
   for (const x of v) {
     const o = obj(x);
-    if (!o || o.format !== 'gguf' || typeof o.revision !== 'string' || !/^[0-9a-f]{64}$/.test(o.revision) || typeof o.name !== 'string' || typeof o.preset !== 'string') continue;
+    if (
+      !o ||
+      o.format !== 'gguf' ||
+      typeof o.revision !== 'string' ||
+      !/^[0-9a-f]{64}$/.test(o.revision) ||
+      typeof o.name !== 'string' ||
+      typeof o.preset !== 'string'
+    )
+      continue;
     const ov = obj(o.overrides) ?? {};
     const overrides: Record<string, string> = {};
-    for (const k of Object.keys(ov).sort()) if (typeof ov[k] === 'string') overrides[k] = ov[k] as string;
-    out.push({ revision: o.revision, name: o.name, preset: o.preset, overrides, createdAt: num(o.created_at),
-      ...(typeof o.encoder_family==='string' ? {encoderFamily:o.encoder_family} : {}),
-      ...(typeof o.encoder_revision==='string' ? {encoderRevision:o.encoder_revision} : {}) });
+    for (const k of Object.keys(ov).sort())
+      if (typeof ov[k] === 'string') overrides[k] = ov[k] as string;
+    out.push({
+      revision: o.revision,
+      name: o.name,
+      preset: o.preset,
+      overrides,
+      createdAt: num(o.created_at),
+      ...(typeof o.encoder_family === 'string' ? { encoderFamily: o.encoder_family } : {}),
+      ...(typeof o.encoder_revision === 'string' ? { encoderRevision: o.encoder_revision } : {}),
+    });
   }
   return out.sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
 }

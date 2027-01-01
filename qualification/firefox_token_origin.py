@@ -90,8 +90,14 @@ def main():
         root = Path(name)
         profile = root / "profile"
         profile.mkdir(mode=0o700)
-        env = {"PATH": os.environ["PATH"], "LANG": "C.UTF-8", "HOME": name, "TMPDIR": name,
-               "XDG_RUNTIME_DIR": name, "MOZ_CRASHREPORTER_DISABLE": "1"}
+        env = {
+            "PATH": os.environ["PATH"],
+            "LANG": "C.UTF-8",
+            "HOME": name,
+            "TMPDIR": name,
+            "XDG_RUNTIME_DIR": name,
+            "MOZ_CRASHREPORTER_DISABLE": "1",
+        }
         with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
             server.origin = f"http://127.0.0.1:{server.server_port}"
             server.results = Queue()
@@ -99,15 +105,23 @@ def main():
             thread = Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                with (root / "firefox.log").open("wb") as log, subprocess.Popen(
-                    [firefox, "--headless", "--no-remote", "--profile", str(profile), server.origin],
-                    env=env, stdout=log, stderr=log, start_new_session=True,
-                ) as browser:
+                with (
+                    (root / "firefox.log").open("wb") as log,
+                    subprocess.Popen(
+                        [firefox, "--headless", "--no-remote", "--profile", str(profile), server.origin],
+                        env=env,
+                        stdout=log,
+                        stderr=log,
+                        start_new_session=True,
+                    ) as browser,
+                ):
                     try:
                         statuses = dict(server.results.get(timeout=15) for _ in range(2))
                     except Empty:
-                        raise SystemExit("Firefox did not finish the probe:\n"
-                                         + (root / "firefox.log").read_text(errors="replace")) from None
+                        raise SystemExit(
+                            "Firefox did not finish the probe:\n"
+                            + (root / "firefox.log").read_text(errors="replace")
+                        ) from None
                     finally:
                         try:
                             os.killpg(browser.pid, signal.SIGKILL)

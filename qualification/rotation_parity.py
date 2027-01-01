@@ -10,6 +10,7 @@ so it is opt-in and no check runs it.
 
     python3 -B qualification/rotation_parity.py --experts 6
 """
+
 import argparse
 import json
 import struct
@@ -114,11 +115,7 @@ def check(base, edited, edits, count):
     rows = []
     for layer, expert in sample(groups, count):
         shared = expert == experts
-        name = (
-            layer_name.format(layer) + "shared_expert.down_proj.weight"
-            if shared
-            else fused.format(layer)
-        )
+        name = layer_name.format(layer) + "shared_expert.down_proj.weight" if shared else fused.format(layer)
         old, columns = base.matrix(name, 0 if shared else expert)
         new, _ = edited.matrix(name, 0 if shared else expert)
         want = rotate(old, columns, groups[layer, expert])

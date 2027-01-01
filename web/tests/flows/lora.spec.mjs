@@ -66,7 +66,10 @@ const sampleExport = (id, revSha, registered = {}) => ({
   },
 });
 
-test('the operator exports a scratch revision as LoRA and registers it in the Library after confirmation', async ({ page, controller }) => {
+test('the operator exports a scratch revision as LoRA and registers it in the Library after confirmation', async ({
+  page,
+  controller,
+}) => {
   const revId = uuid(601);
   const expId = uuid(602);
   const revSha = SHA;
@@ -75,7 +78,9 @@ test('the operator exports a scratch revision as LoRA and registers it in the Li
 
   controller.respond('GET', '/api/scratch', { json: [rev] });
   controller.respond('GET', '/api/rotation-lists', { json: { rotation_lists: [] } });
-  controller.respond('GET', `/api/scratch/${revId}/lora`, () => ({ json: { lora_exports: stored } }));
+  controller.respond('GET', `/api/scratch/${revId}/lora`, () => ({
+    json: { lora_exports: stored },
+  }));
   controller.respond('POST', `/api/scratch/${revId}/lora`, () => {
     const created = sampleExport(expId, revSha);
     stored = [created];
@@ -90,7 +95,13 @@ test('the operator exports a scratch revision as LoRA and registers it in the Li
         lora_export: updated,
         models: [
           { id: uuid(701), name: 'rogue (peft)', host: 'alpha', path: '/lora/peft', kind: 'lora' },
-          { id: uuid(702), name: 'rogue (gguf)', host: 'alpha', path: '/lora/adapter.gguf', kind: 'lora-gguf' },
+          {
+            id: uuid(702),
+            name: 'rogue (gguf)',
+            host: 'alpha',
+            path: '/lora/adapter.gguf',
+            kind: 'lora-gguf',
+          },
         ],
       },
     };
@@ -123,7 +134,14 @@ test('the operator exports a scratch revision as LoRA and registers it in the Li
   await expect(loraSection).toContainText(uuid(701));
   await expect(loraSection).toContainText(uuid(702));
 
-  const { violations } = await new AxeBuilder({ page }).include('.lora-section').withTags(wcag).analyze();
-  expect(violations.map(({ id, nodes }) => ({ id, targets: nodes.map((n) => n.target) }))).toEqual([]);
-  expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
+  const { violations } = await new AxeBuilder({ page })
+    .include('.lora-section')
+    .withTags(wcag)
+    .analyze();
+  expect(violations.map(({ id, nodes }) => ({ id, targets: nodes.map((n) => n.target) }))).toEqual(
+    [],
+  );
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth - innerWidth),
+  ).toBeLessThanOrEqual(1);
 });

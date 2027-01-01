@@ -1,4 +1,5 @@
 """Exercise managed weight jobs on a fresh loopback controller and real CPU tools."""
+
 import argparse
 import json
 import os
@@ -40,17 +41,38 @@ def setup(root, bins, gguf_python):
         helper = bins / f"brewery-weight-{kind}"
         if not helper.is_file():
             helper = root / f"python-weight-{kind}"
-            command = ["/usr/bin/env", f"PYTHONPATH={gguf_python}", "/usr/bin/python3", "-B",
-                       str(REPO / "tools" / f"weight_{kind}.py")]
-            helper.write_text(f"#!/bin/sh\nexec {shlex.join(command)} \"$@\"\n")
+            command = [
+                "/usr/bin/env",
+                f"PYTHONPATH={gguf_python}",
+                "/usr/bin/python3",
+                "-B",
+                str(REPO / "tools" / f"weight_{kind}.py"),
+            ]
+            helper.write_text(f'#!/bin/sh\nexec {shlex.join(command)} "$@"\n')
             helper.chmod(0o700)
         environment[f"BREWERY_WEIGHT_{kind.upper()}"] = str(helper)
-    save(root / "worker.json", {"root": str(root / "worker"), "source_roots": [str(inputs)],
-                                 "engine": str(bins / "brewery-engine"), "engine_env": environment})
-    save(root / "dispatch.json", {"hosts": {HOST: {
-        "local": True, "worker": str(bins / "brewery-worker"), "config": str(root / "worker.json"),
-         "capabilities": dict.fromkeys((*KINDS, "weight_visual"), True),
-    }}})
+    save(
+        root / "worker.json",
+        {
+            "root": str(root / "worker"),
+            "source_roots": [str(inputs)],
+            "engine": str(bins / "brewery-engine"),
+            "engine_env": environment,
+        },
+    )
+    save(
+        root / "dispatch.json",
+        {
+            "hosts": {
+                HOST: {
+                    "local": True,
+                    "worker": str(bins / "brewery-worker"),
+                    "config": str(root / "worker.json"),
+                    "capabilities": dict.fromkeys((*KINDS, "weight_visual"), True),
+                }
+            }
+        },
+    )
     return inputs
 
 
@@ -58,11 +80,10 @@ def hgn_matrix(weights):
     # Single native v2 BF16 matrix; no GGUF payload or external dependencies.
     raw = b"".join(struct.pack("<f", v)[2:] for v in weights)
     start = 320  # align64(104 + 160)
-    header = struct.pack("<4sI4Q64s", b"HGN1", 2, 1, 104, start, start+len(raw), b"weight-fixture")
+    header = struct.pack("<4sI4Q64s", b"HGN1", 2, 1, 104, start, start + len(raw), b"weight-fixture")
     a, b = struct.unpack("<II", raw)
-    entry = struct.pack("<96sII4QQQII", TENSOR.encode(), 0, 2, 2, 2, 0, 0,
-                        start, len(raw), a ^ b, 0)
-    return header + entry + bytes(start-len(header)-len(entry)) + raw
+    entry = struct.pack("<96sII4QQQII", TENSOR.encode(), 0, 2, 2, 2, 0, 0, start, len(raw), a ^ b, 0)
+    return header + entry + bytes(start - len(header) - len(entry)) + raw
 
 
 def run(root, bins, gguf_python, fmt="gguf"):
@@ -97,8 +118,9 @@ def run(root, bins, gguf_python, fmt="gguf"):
             return request(url, route, body)[0]
 
         def register(filename, kind):
-            return http("models", {"name": filename, "host": HOST, "kind": kind,
-                                   "path": str(inputs / filename)})["id"]
+            return http(
+                "models", {"name": filename, "host": HOST, "kind": kind, "path": str(inputs / filename)}
+            )["id"]
 
         def payload(kind, ids, options):
             return {"kind": kind, "host": HOST, "input_ids": ids, "options": options}
@@ -120,8 +142,7 @@ def run(root, bins, gguf_python, fmt="gguf"):
         def models():
             # Availability is probed in the background and is not registration.
             probe = ("available", "reason", "bytes")
-            return {m["id"]: {k: v for k, v in m.items() if k not in probe}
-                    for m in http("state")["models"]}
+            return {m["id"]: {k: v for k, v in m.items() if k not in probe} for m in http("state")["models"]}
 
         def refuse(label, ids, options):
             before = {j["id"] for j in http("state")["jobs"]}
@@ -137,30 +158,46 @@ def run(root, bins, gguf_python, fmt="gguf"):
 
         state = http("state")
         require(state["models"] == [] and state["jobs"] == [])
-        require(all(state["hosts"][0]["capabilities"].get(k) for k in KINDS), "release lacks managed weight jobs")
+        require(
+            all(state["hosts"][0]["capabilities"].get(k) for k in KINDS), "release lacks managed weight jobs"
+        )
         if fmt == "hgn":
             require(state["hosts"][0]["capabilities"].get("weight_hgn"), "release lacks HGN editing")
         source_id = register(source.name, fmt)
         other_id = register(other.name, fmt)
-        cal, held, overlap = [register(f"{p}.json", "weight-calibration")
-                              for p in ("calibration", "held-out", "overlap")]
+        cal, held, overlap = [
+            register(f"{p}.json", "weight-calibration") for p in ("calibration", "held-out", "overlap")
+        ]
         initial = models()
         inspected = job("inspect", "weight_inspect", [source_id], {"tensor": TENSOR, "index": [0, 1]})
         require(inspected["result"]["report"]["value"] == 2)
-        inventory = job("inventory", "weight_inspect", [source_id],
-                        {"mode": "inventory", "offset": 0, "limit": 16})["result"]["report"]
+        inventory = job(
+            "inventory", "weight_inspect", [source_id], {"mode": "inventory", "offset": 0, "limit": 16}
+        )["result"]["report"]
         pin = inventory["source_sha256"]
         require(pin == digest and inventory["total"] == 1)
-        tile_opts = {"mode": "tile", "tensor": TENSOR, "origin": [0, 0], "shape": [2, 2],
-                     "source_sha256": pin}
+        tile_opts = {
+            "mode": "tile",
+            "tensor": TENSOR,
+            "origin": [0, 0],
+            "shape": [2, 2],
+            "source_sha256": pin,
+        }
         tile = job("tile", "weight_inspect", [source_id], tile_opts)["result"]["report"]
         require(tile["source_sha256"] == pin and tile["values"] == [[1, 2], [3, 4]])
         job("stale-tile", "weight_inspect", [other_id], tile_opts, expect="failed")
-        manual = job("manual-review", "weight_propose", [source_id], {"source_sha256": pin, "edits": [
-            {"tensor": TENSOR, "index": [0, 1], "op": "delta", "value": 0.5},
-        ]})
-        options = {"tensor": TENSOR, "indices": [[0, 0], [1, 1]], "max_update": 1,
-                   "source_sha256": pin}
+        manual = job(
+            "manual-review",
+            "weight_propose",
+            [source_id],
+            {
+                "source_sha256": pin,
+                "edits": [
+                    {"tensor": TENSOR, "index": [0, 1], "op": "delta", "value": 0.5},
+                ],
+            },
+        )
+        options = {"tensor": TENSOR, "indices": [[0, 0], [1, 1]], "max_update": 1, "source_sha256": pin}
         auto = job("auto-review", "weight_tune", [source_id, cal, held], options)
         tuning = auto["result"]["report"]["tune"]
         require(tuning["calibration"] == {"before_mse": 0.5, "after_mse": 0})
@@ -172,11 +209,27 @@ def run(root, bins, gguf_python, fmt="gguf"):
         private_log = root / "worker/jobs" / declined["id"] / "engine-stderr.log"
         require("weight helper rejected the job" in private_log.read_text())
         tune = json.loads((root / "worker.json").read_text())["engine_env"]["BREWERY_WEIGHT_TUNE"]
-        replay = subprocess.run([tune, source, "--source-sha256", digest,
-                                 "--tensor", TENSOR, "--indices", json.dumps(options["indices"]),
-                                 "--max-update", "1", "--calibration", inputs/"calibration.json",
-                                 "--held-out", inputs/"overlap.json"], capture_output=True,
-                                text=True, timeout=10)
+        replay = subprocess.run(
+            [
+                tune,
+                source,
+                "--source-sha256",
+                digest,
+                "--tensor",
+                TENSOR,
+                "--indices",
+                json.dumps(options["indices"]),
+                "--max-update",
+                "1",
+                "--calibration",
+                inputs / "calibration.json",
+                "--held-out",
+                inputs / "overlap.json",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
         require(replay.returncode and "overlap" in replay.stderr.lower(), replay.stderr)
         require(models() == initial and source.read_bytes() == original)
         require(not list((root / "worker").glob("jobs/*/work/edited.*")))
@@ -199,8 +252,12 @@ def run(root, bins, gguf_python, fmt="gguf"):
             require([(e["index"], e["before"], e["after"]) for e in reviewed["edits"]] == edits)
             dtype = "BF16" if fmt == "hgn" else "F16"
             require(all(e["tensor"] == TENSOR and e["dtype"] == dtype for e in reviewed["edits"]))
-            final = job(f"{label}-apply", "weight_apply", [source_id],
-                        {"proposal_job_id": review["id"], "reviewed": True})
+            final = job(
+                f"{label}-apply",
+                "weight_apply",
+                [source_id],
+                {"proposal_job_id": review["id"], "reviewed": True},
+            )
             model = models()[final["result"]["library_model_id"]]
             path = Path(model["path"])
             require(model["host"] == HOST and model["kind"] == fmt)
@@ -208,12 +265,23 @@ def run(root, bins, gguf_python, fmt="gguf"):
             require(final["result"]["verified"] is True)
             require(path.read_bytes() == make_matrix(expected))
             require(source.read_bytes() == original)
-            results[label] = {"job_id": final["id"], "weights": expected, "model_id": model["id"],
-                              "path": str(path), "sha256": checksum(path)}
+            results[label] = {
+                "job_id": final["id"],
+                "weights": expected,
+                "model_id": model["id"],
+                "path": str(path),
+                "sha256": checksum(path),
+            }
         require(len(models()) == len(initial) + 2)
-        return {"scratch": str(root), "source": str(source), "source_sha256": digest,
-                "outputs": results, "calibration": tuning["calibration"], "held_out": tuning["held_out"],
-                "rejected": ["overlap", "unreviewed", "wrong-source", "inspect-is-not-proposal"]}
+        return {
+            "scratch": str(root),
+            "source": str(source),
+            "source_sha256": digest,
+            "outputs": results,
+            "calibration": tuning["calibration"],
+            "held_out": tuning["held_out"],
+            "rejected": ["overlap", "unreviewed", "wrong-source", "inspect-is-not-proposal"],
+        }
 
 
 if __name__ == "__main__":

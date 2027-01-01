@@ -17,23 +17,40 @@ export const FILES_PAGE = 100;
 
 const n = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 const s = (v: unknown): string | null => (typeof v === 'string' && v !== '' ? v : null);
-const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+const strings = (v: unknown): string[] =>
+  Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
 /** Number, or a finite numeric string (exact values can be sent as strings). */
 const num = (v: unknown): number | null => {
   if (typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v))) return Number(v);
   return n(v);
 };
-const ints = (v: unknown): number[] => (Array.isArray(v) ? v.filter((x): x is number => Number.isInteger(x) && (x as number) >= 1) : []);
+const ints = (v: unknown): number[] =>
+  Array.isArray(v) ? v.filter((x): x is number => Number.isInteger(x) && (x as number) >= 1) : [];
 
 // ---- Build diff ----
 
 export type IdState = 'same' | 'changed' | 'unknown';
-export const COMPARISON_KEYS = ['checkpoint', 'source', 'profile', 'options', 'tool', 'encoder', 'runtime'] as const;
+export const COMPARISON_KEYS = [
+  'checkpoint',
+  'source',
+  'profile',
+  'options',
+  'tool',
+  'encoder',
+  'runtime',
+] as const;
 export const ROLES = ['checkpoint', 'sidecar', 'assets', 'manifest'] as const;
 
 export interface BuildSide {
   jobId: string | null;
-  source: { kind: string | null; sha256: string | null; alias: string | null; model: string | null; revision: string | null; branch: string | null };
+  source: {
+    kind: string | null;
+    sha256: string | null;
+    alias: string | null;
+    model: string | null;
+    revision: string | null;
+    branch: string | null;
+  };
   profile: string | null;
   policy: string | null;
   tool: { name: string | null; sha256: string | null; encoderSha256: string | null };
@@ -59,7 +76,12 @@ export interface BuildDiff {
   /** True only for a literal true in the report. */
   quantizationOnly: boolean;
   files: FileRow[];
-  roles: { role: string; leftBytes: number | null; rightBytes: number | null; deltaBytes: number | null }[];
+  roles: {
+    role: string;
+    leftBytes: number | null;
+    rightBytes: number | null;
+    deltaBytes: number | null;
+  }[];
   limits: string[];
 }
 
@@ -71,7 +93,14 @@ function buildSide(v: unknown): BuildSide | null {
   const art = obj(o.artifact) ?? {};
   return {
     jobId: s(o.job_id),
-    source: { kind: s(src.kind), sha256: s(src.sha256), alias: s(src.alias), model: s(src.model), revision: s(src.revision), branch: s(src.branch) },
+    source: {
+      kind: s(src.kind),
+      sha256: s(src.sha256),
+      alias: s(src.alias),
+      model: s(src.model),
+      revision: s(src.revision),
+      branch: s(src.branch),
+    },
     profile: s(o.profile),
     policy: s(o.policy),
     tool: { name: s(tool.name), sha256: s(tool.sha256), encoderSha256: s(tool.encoder_sha256) },
@@ -93,19 +122,37 @@ function readDiff(r: Record<string, unknown>): BuildDiff | string {
   if (!Array.isArray(r.files)) return 'The build diff has no file list.';
   const cmp = obj(r.comparison) ?? {};
   const byRole = obj(r.bytes_by_role) ?? {};
-  const roleKeys = [...ROLES.filter((k) => k in byRole), ...Object.keys(byRole).filter((k) => !(ROLES as readonly string[]).includes(k))];
+  const roleKeys = [
+    ...ROLES.filter((k) => k in byRole),
+    ...Object.keys(byRole).filter((k) => !(ROLES as readonly string[]).includes(k)),
+  ];
   return {
     left,
     right,
-    comparison: COMPARISON_KEYS.map((key) => ({ key, state: cmp[key] === 'same' || cmp[key] === 'changed' ? (cmp[key] as IdState) : 'unknown' })),
+    comparison: COMPARISON_KEYS.map((key) => ({
+      key,
+      state: cmp[key] === 'same' || cmp[key] === 'changed' ? (cmp[key] as IdState) : 'unknown',
+    })),
     quantizationOnly: cmp.quantization_only === true,
     files: r.files
       .map(obj)
       .filter((f): f is Record<string, unknown> => !!f)
-      .map((f) => ({ path: s(f.path) ?? '?', role: s(f.role) ?? '?', status: s(f.status) ?? 'unknown', left: fileSide(f.left), right: fileSide(f.right), deltaBytes: n(f.delta_bytes) })),
+      .map((f) => ({
+        path: s(f.path) ?? '?',
+        role: s(f.role) ?? '?',
+        status: s(f.status) ?? 'unknown',
+        left: fileSide(f.left),
+        right: fileSide(f.right),
+        deltaBytes: n(f.delta_bytes),
+      })),
     roles: roleKeys.map((role) => {
       const x = obj(byRole[role]) ?? {};
-      return { role, leftBytes: n(x.left_bytes), rightBytes: n(x.right_bytes), deltaBytes: n(x.delta_bytes) };
+      return {
+        role,
+        leftBytes: n(x.left_bytes),
+        rightBytes: n(x.right_bytes),
+        deltaBytes: n(x.delta_bytes),
+      };
     }),
     limits: strings(r.limits),
   };
@@ -119,27 +166,49 @@ export interface QualitySide {
   host: string | null;
   sourceSha256: string | null;
   predictionsSha256: string | null;
-  score: { correct: number | null; total: number | null; unparsed: number | null; accuracyBasisPoints: number | null } | null;
+  score: {
+    correct: number | null;
+    total: number | null;
+    unparsed: number | null;
+    accuracyBasisPoints: number | null;
+  } | null;
   provenanceMethod: string | null;
   manifestSha256: string | null;
 }
 
 export interface PairedQuality {
-  dataset: { name: string | null; revision: string | null; split: string | null; sha256: string | null; rows: number | null };
+  dataset: {
+    name: string | null;
+    revision: string | null;
+    split: string | null;
+    sha256: string | null;
+    rows: number | null;
+  };
   datasetFull: boolean | null;
   protocolId: string | null;
   /** null when the report does not state it. */
   synthetic: boolean | null;
   left: QualitySide;
   right: QualitySide;
-  transitions: { bothCorrect: number | null; bothIncorrect: number | null; improvements: number | null; regressions: number | null };
+  transitions: {
+    bothCorrect: number | null;
+    bothIncorrect: number | null;
+    improvements: number | null;
+    regressions: number | null;
+  };
   improvementIds: number[];
   regressionIds: number[];
   parsedChangeIds: number[];
   /** Right minus left, as reported. */
   deltaCorrect: number | null;
   deltaPp: number | null;
-  uncertainty: { method: string | null; discordantPairs: number | null; pValue: number | null; pExact: string | null; assumption: string | null };
+  uncertainty: {
+    method: string | null;
+    discordantPairs: number | null;
+    pValue: number | null;
+    pExact: string | null;
+    assumption: string | null;
+  };
   warnings: string[];
 }
 
@@ -154,7 +223,14 @@ function qualitySide(v: unknown): QualitySide | null {
     host: s(o.host),
     sourceSha256: s(o.source_sha256),
     predictionsSha256: s(obj(o.predictions)?.sha256),
-    score: sc ? { correct: n(sc.correct), total: n(sc.total), unparsed: n(sc.unparsed), accuracyBasisPoints: n(sc.accuracy_basis_points) } : null,
+    score: sc
+      ? {
+          correct: n(sc.correct),
+          total: n(sc.total),
+          unparsed: n(sc.unparsed),
+          accuracyBasisPoints: n(sc.accuracy_basis_points),
+        }
+      : null,
     provenanceMethod: s(pv.method),
     manifestSha256: s(pv.manifest_sha256),
   };
@@ -168,16 +244,35 @@ function readQuality(r: Record<string, unknown>): PairedQuality | string {
   const t = obj(r.transitions) ?? {};
   const u = obj(r.uncertainty) ?? {};
   const ex = obj(u.p_value_exact);
-  const exN = ex ? (typeof ex.numerator === 'string' || typeof ex.numerator === 'number' ? String(ex.numerator) : null) : null;
-  const exD = ex ? (typeof ex.denominator === 'string' || typeof ex.denominator === 'number' ? String(ex.denominator) : null) : null;
+  const exN = ex
+    ? typeof ex.numerator === 'string' || typeof ex.numerator === 'number'
+      ? String(ex.numerator)
+      : null
+    : null;
+  const exD = ex
+    ? typeof ex.denominator === 'string' || typeof ex.denominator === 'number'
+      ? String(ex.denominator)
+      : null
+    : null;
   return {
-    dataset: { name: s(ds.name), revision: s(ds.revision), split: s(ds.split), sha256: s(ds.sha256), rows: n(ds.rows) },
+    dataset: {
+      name: s(ds.name),
+      revision: s(ds.revision),
+      split: s(ds.split),
+      sha256: s(ds.sha256),
+      rows: n(ds.rows),
+    },
     datasetFull: typeof ds.full_split === 'boolean' ? ds.full_split : null,
     protocolId: s(r.protocol_id),
     synthetic: typeof r.synthetic === 'boolean' ? r.synthetic : null,
     left,
     right,
-    transitions: { bothCorrect: n(t.both_correct), bothIncorrect: n(t.both_incorrect), improvements: n(t.improvements), regressions: n(t.regressions) },
+    transitions: {
+      bothCorrect: n(t.both_correct),
+      bothIncorrect: n(t.both_incorrect),
+      improvements: n(t.improvements),
+      regressions: n(t.regressions),
+    },
     improvementIds: ints(r.improvement_ids),
     regressionIds: ints(r.regression_ids),
     parsedChangeIds: ints(r.parsed_answer_change_ids),
@@ -212,18 +307,32 @@ export function parseBuildReport(text: string): BuildParsed {
   if (!r) return { kind: 'error', message: 'The file is not a JSON object.' };
   if (r.schema === BUILD_DIFF_SCHEMA) {
     const d = readDiff(r);
-    return typeof d === 'string' ? { kind: 'error', message: d } : { kind: 'build-diff', report: d };
+    return typeof d === 'string'
+      ? { kind: 'error', message: d }
+      : { kind: 'build-diff', report: d };
   }
   if (r.schema === PAIRED_QUALITY_SCHEMA) {
     const q = readQuality(r);
-    return typeof q === 'string' ? { kind: 'error', message: q } : { kind: 'paired-quality', report: q };
+    return typeof q === 'string'
+      ? { kind: 'error', message: q }
+      : { kind: 'paired-quality', report: q };
   }
-  const label = typeof r.schema === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(r.schema) ? `schema ${r.schema}` : 'no known schema';
-  return { kind: 'error', message: `Not supported (${label}). Open a ${BUILD_DIFF_SCHEMA} or ${PAIRED_QUALITY_SCHEMA} report.` };
+  const label =
+    typeof r.schema === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(r.schema)
+      ? `schema ${r.schema}`
+      : 'no known schema';
+  return {
+    kind: 'error',
+    message: `Not supported (${label}). Open a ${BUILD_DIFF_SCHEMA} or ${PAIRED_QUALITY_SCHEMA} report.`,
+  };
 }
 
 export async function readBuildFileBounded(file: FileLike): Promise<BuildParsed> {
-  if (file.size > MAX_BUILD_FILE_BYTES) return { kind: 'error', message: `The file is larger than ${MAX_BUILD_FILE_BYTES / 1024 / 1024} MiB.` };
+  if (file.size > MAX_BUILD_FILE_BYTES)
+    return {
+      kind: 'error',
+      message: `The file is larger than ${MAX_BUILD_FILE_BYTES / 1024 / 1024} MiB.`,
+    };
   try {
     return parseBuildReport(await file.text());
   } catch {

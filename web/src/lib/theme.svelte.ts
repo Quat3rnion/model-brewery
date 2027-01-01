@@ -1,4 +1,11 @@
-import { parsePref, resolveTheme, THEME_COLOR, THEME_KEY, type ThemeName, type ThemePref } from './theme';
+import {
+  parsePref,
+  resolveTheme,
+  THEME_COLOR,
+  THEME_KEY,
+  type ThemeName,
+  type ThemePref,
+} from './theme';
 
 export type { ThemePref, ThemeName } from './theme';
 
@@ -37,7 +44,9 @@ class Theme {
     const root = document.documentElement;
     root.dataset.theme = this.resolved;
     root.style.colorScheme = this.resolved;
-    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', THEME_COLOR[this.resolved]);
+    document
+      .querySelector('meta[name="theme-color"]')
+      ?.setAttribute('content', THEME_COLOR[this.resolved]);
   }
 }
 

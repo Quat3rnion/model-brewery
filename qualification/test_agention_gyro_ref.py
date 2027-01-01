@@ -16,9 +16,14 @@ import pytest
 TOOL = Path(__file__).resolve().parents[1] / "tools" / "agention_gyro_ref.py"
 REV = "587a5269848eb07996c9c1433f9ad638604eb4d8"
 TYPES = {
-    "TQ2_T": (144, 34), "TQK6": (145, 26), "TQK7": (146, 30),
-    "TQP5": (147, 42), "TQP6": (148, 50), "TQP7": (149, 58),
-    "TQK5": (150, 22), "TQK4": (151, 18),
+    "TQ2_T": (144, 34),
+    "TQK6": (145, 26),
+    "TQK7": (146, 30),
+    "TQP5": (147, 42),
+    "TQP6": (148, 50),
+    "TQP7": (149, 58),
+    "TQK5": (150, 22),
+    "TQK4": (151, 18),
 }
 
 
@@ -49,7 +54,10 @@ def weights(i):
 def command(source, output, upstream, *args, env=None):
     return subprocess.run(
         [sys.executable, str(TOOL), str(source), str(output), "--upstream", str(upstream), *args],
-        capture_output=True, text=True, timeout=80, env=env,
+        capture_output=True,
+        text=True,
+        timeout=80,
+        env=env,
     )
 
 
@@ -70,11 +78,11 @@ def reader_at(upstream, path):
 
 def test_all_gyro_types_encode_and_read_back_reproducibly(tmp_path, upstream):
     source, out, rerun = [tmp_path / name for name in ("input.gguf", "gyro.gguf", "rerun.gguf")]
-    tensors = [(name, (128, 2), 0, struct.pack("<256f", *weights(i)))
-               for i, name in enumerate(TYPES)]
+    tensors = [(name, (128, 2), 0, struct.pack("<256f", *weights(i))) for i, name in enumerate(TYPES)]
     untouched = struct.pack("<4e", -1.5, 0.625, 1.75, -0.25)
-    fixture(source, {"general.name": (8, text("synthetic gyro"))},
-            [*tensors, ("untouched", (4,), 1, untouched)])
+    fixture(
+        source, {"general.name": (8, text("synthetic gyro"))}, [*tensors, ("untouched", (4,), 1, untouched)]
+    )
     before = source.read_bytes()
     args = [arg for name in TYPES for arg in ("--tensor", name, name)]
     result = command(source, out, upstream, *args)
@@ -101,19 +109,20 @@ def test_all_gyro_types_encode_and_read_back_reproducibly(tmp_path, upstream):
     assert reader.metadata["agention.trellis.state_bits"] == 15
     assert reader.metadata_types["agention.trellis.state_bits"] == (4, None)
     raw = out.read_bytes()
-    for (i, (name, (type_id, block_bytes))) in enumerate(TYPES.items()):
+    for i, (name, (type_id, block_bytes)) in enumerate(TYPES.items()):
         shape, kind, offset = reader.tensors[name]
         assert shape == [128, 2] and kind == type_id
         start = reader.data_offset + offset
-        assert any(raw[start:start + 2 * block_bytes])
+        assert any(raw[start : start + 2 * block_bytes])
         following = list(reader.tensors.values())[i + 1][2]
         assert following - offset == (2 * block_bytes + 63) // 64 * 64
         actual = reader.read(name).ravel()
-        relative_l2 = math.sqrt(sum((float(x) - y) ** 2 for x, y in zip(actual, weights(i))) /
-                                sum(y * y for y in weights(i)))
+        relative_l2 = math.sqrt(
+            sum((float(x) - y) ** 2 for x, y in zip(actual, weights(i))) / sum(y * y for y in weights(i))
+        )
         assert relative_l2 == pytest.approx(proof["tensors"][name]["relative_l2"], rel=1e-6)
     start = reader.data_offset + reader.tensors["untouched"][2]
-    assert raw[start:start + len(untouched)] == untouched
+    assert raw[start : start + len(untouched)] == untouched
 
     repeated = command(source, rerun, upstream, *args)
     assert repeated.returncode == 0, repeated.stderr
@@ -139,9 +148,9 @@ def test_explicit_rotation_preserves_metadata_and_decodes_in_original_basis(tmp_
     original = [((j * 17) % 67 - 33) / 128 for j in range(256)]
     # Dense H*S, not the C or Python butterfly. Each factor is exact in F32.
     rotated = [
-        sum((-1) ** ((i & j).bit_count()) * original[off + j] * signs[(off + j) % 128] / 4
-            for j in range(16))
-        for off in range(0, 256, 16) for i in range(16)
+        sum((-1) ** ((i & j).bit_count()) * original[off + j] * signs[(off + j) % 128] / 4 for j in range(16))
+        for off in range(0, 256, 16)
+        for i in range(16)
     ]
     fixture(source, fields, [(name, (128, 2), 0, struct.pack("<256f", *original))])
     fixture(stored, fields, [(name, (128, 2), 0, struct.pack("<256f", *rotated))])
@@ -163,8 +172,9 @@ def test_explicit_rotation_preserves_metadata_and_decodes_in_original_basis(tmp_
         assert got.metadata[field] == before.metadata[field]
         assert got.metadata_types[field] == before.metadata_types[field]
     decoded = got.read(name, unrotate=True).ravel()
-    relative_l2 = math.sqrt(sum((float(x) - y) ** 2 for x, y in zip(decoded, original)) /
-                            sum(y * y for y in original))
+    relative_l2 = math.sqrt(
+        sum((float(x) - y) ** 2 for x, y in zip(decoded, original)) / sum(y * y for y in original)
+    )
     assert relative_l2 == pytest.approx(row["relative_l2"], rel=1e-6)
     assert relative_l2 < 0.20
 
@@ -226,8 +236,11 @@ def test_block_budget_rejected_before_compiling(tmp_path):
 
 def test_conflicting_trellis_marker_rejected_before_compiling(tmp_path):
     source, out = tmp_path / "input.gguf", tmp_path / "output.gguf"
-    fixture(source, {"agention.trellis.state_bits": (4, struct.pack("<I", 16))},
-            [("weights", (128,), 0, bytes(512))])
+    fixture(
+        source,
+        {"agention.trellis.state_bits": (4, struct.pack("<I", 16))},
+        [("weights", (128,), 0, bytes(512))],
+    )
     result = command(source, out, tmp_path / "no-upstream", "--tensor", "weights", "TQK4")
     assert result.returncode != 0 and "conflicting Agention trellis state width" in result.stderr
     assert not out.exists()

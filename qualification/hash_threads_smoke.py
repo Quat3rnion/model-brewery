@@ -1,4 +1,5 @@
 """Linux worker RPC smoke: independently verify hashes and count active hash threads."""
+
 import hashlib
 import json
 import os
@@ -33,7 +34,7 @@ def run(worker, root, limit):
             if time.monotonic() - start > 30:
                 p.kill()
                 raise RuntimeError("worker did not finish")
-            time.sleep(.005)
+            time.sleep(0.005)
         reply = json.loads(p.stdout.read())
         if p.returncode or "ok" not in reply:
             raise RuntimeError(f"worker failed: {reply}")

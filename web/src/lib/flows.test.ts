@@ -122,7 +122,11 @@ describe('flow templates and validation', () => {
 
   it('builds the linear Quantize -> HF Upload template', () => {
     const flow = buildTemplateFlow(baseInput({ template: 'quantize_publish' }));
-    expect(flow.steps.map((s) => s.step_id)).toEqual(['stock_convert', 'approval_gate', 'upload_stock']);
+    expect(flow.steps.map((s) => s.step_id)).toEqual([
+      'stock_convert',
+      'approval_gate',
+      'upload_stock',
+    ]);
     expect(flow.steps[2].config).toEqual({
       source: { from_step: 'stock_convert', output: 'artifact_model_id' },
       repo_id: 'org/model-q8',
@@ -137,27 +141,65 @@ describe('flow templates and validation', () => {
     expect(missingRepos.some((b) => b.field === 'ablitRepoId')).toBe(true);
 
     const missingToken = flowBlockers(baseInput(), false);
-    expect(missingToken.some((b) => b.fixAnchor === '#/settings' && /token/i.test(b.text))).toBe(true);
+    expect(missingToken.some((b) => b.fixAnchor === '#/settings' && /token/i.test(b.text))).toBe(
+      true,
+    );
 
     const unknownToken = flowBlockers(baseInput(), null);
     expect(unknownToken.some((b) => b.fixAnchor === '#/settings')).toBe(true);
 
     // Worker HF token on the target host unblocks launching even when controller vault is empty.
-    expect(flowBlockers(baseInput(), false, [{ id: 'worker-a', configured: true }], ['worker-a'])).toEqual([]);
-    expect(flowBlockers(baseInput(), false, [{ id: 'worker-b', configured: true }], ['worker-a']).some((b) => b.fixAnchor === '#/settings')).toBe(true);
+    expect(
+      flowBlockers(baseInput(), false, [{ id: 'worker-a', configured: true }], ['worker-a']),
+    ).toEqual([]);
+    expect(
+      flowBlockers(baseInput(), false, [{ id: 'worker-b', configured: true }], ['worker-a']).some(
+        (b) => b.fixAnchor === '#/settings',
+      ),
+    ).toBe(true);
   });
 
   it('validates rotation_search bounds and fractional band depths', () => {
-    expect(flowBlockers(baseInput({ band: '0.2, 0.9', rounds: '16', rowsPerSide: '0', kFrac: '0.5', guardRatio: '100', maxDrift: '100' }), true)).toEqual([]);
-    expect(flowBlockers(baseInput({ band: '12, 18, 24' }), true).some((b) => b.field === 'band')).toBe(true);
-    expect(flowBlockers(baseInput({ band: '0.9, 0.2' }), true).some((b) => b.field === 'band')).toBe(true);
-    expect(flowBlockers(baseInput({ band: '0.2, 1.2' }), true).some((b) => b.field === 'band')).toBe(true);
-    expect(flowBlockers(baseInput({ rounds: '17' }), true).some((b) => b.field === 'rounds')).toBe(true);
-    expect(flowBlockers(baseInput({ rowsPerSide: '3' }), true).some((b) => b.field === 'rowsPerSide')).toBe(true);
-    expect(flowBlockers(baseInput({ kFrac: '0.6' }), true).some((b) => b.field === 'kFrac')).toBe(true);
-    expect(flowBlockers(baseInput({ guardRatio: '101' }), true).some((b) => b.field === 'guardRatio')).toBe(true);
-    expect(flowBlockers(baseInput({ maxDrift: '0' }), true).some((b) => b.field === 'maxDrift')).toBe(true);
-    expect(flowBlockers(baseInput({ maxDrift: '101' }), true).some((b) => b.field === 'maxDrift')).toBe(true);
+    expect(
+      flowBlockers(
+        baseInput({
+          band: '0.2, 0.9',
+          rounds: '16',
+          rowsPerSide: '0',
+          kFrac: '0.5',
+          guardRatio: '100',
+          maxDrift: '100',
+        }),
+        true,
+      ),
+    ).toEqual([]);
+    expect(
+      flowBlockers(baseInput({ band: '12, 18, 24' }), true).some((b) => b.field === 'band'),
+    ).toBe(true);
+    expect(
+      flowBlockers(baseInput({ band: '0.9, 0.2' }), true).some((b) => b.field === 'band'),
+    ).toBe(true);
+    expect(
+      flowBlockers(baseInput({ band: '0.2, 1.2' }), true).some((b) => b.field === 'band'),
+    ).toBe(true);
+    expect(flowBlockers(baseInput({ rounds: '17' }), true).some((b) => b.field === 'rounds')).toBe(
+      true,
+    );
+    expect(
+      flowBlockers(baseInput({ rowsPerSide: '3' }), true).some((b) => b.field === 'rowsPerSide'),
+    ).toBe(true);
+    expect(flowBlockers(baseInput({ kFrac: '0.6' }), true).some((b) => b.field === 'kFrac')).toBe(
+      true,
+    );
+    expect(
+      flowBlockers(baseInput({ guardRatio: '101' }), true).some((b) => b.field === 'guardRatio'),
+    ).toBe(true);
+    expect(
+      flowBlockers(baseInput({ maxDrift: '0' }), true).some((b) => b.field === 'maxDrift'),
+    ).toBe(true);
+    expect(
+      flowBlockers(baseInput({ maxDrift: '101' }), true).some((b) => b.field === 'maxDrift'),
+    ).toBe(true);
   });
 
   it('allows custom DAGs without publish_hf even when no HF token is configured', () => {
@@ -179,12 +221,25 @@ describe('flow templates and validation', () => {
       { step_id: 'a', kind: 'approval_gate', depends_on: ['b'], config: {} },
       { step_id: 'b', kind: 'approval_gate', depends_on: ['a'], config: {} },
     ]);
-    expect(flowBlockers(baseInput({ template: 'custom', customStepsJson: cycle }), true).some((b) => /cycle/i.test(b.text))).toBe(true);
+    expect(
+      flowBlockers(baseInput({ template: 'custom', customStepsJson: cycle }), true).some((b) =>
+        /cycle/i.test(b.text),
+      ),
+    ).toBe(true);
 
     const missingRepo = JSON.stringify([
-      { step_id: 'pub', kind: 'publish_hf', depends_on: [], config: { source: { model_id: 'gguf-a' } } },
+      {
+        step_id: 'pub',
+        kind: 'publish_hf',
+        depends_on: [],
+        config: { source: { model_id: 'gguf-a' } },
+      },
     ]);
-    expect(flowBlockers(baseInput({ template: 'custom', customStepsJson: missingRepo }), true).some((b) => /repo_id/i.test(b.text))).toBe(true);
+    expect(
+      flowBlockers(baseInput({ template: 'custom', customStepsJson: missingRepo }), true).some(
+        (b) => /repo_id/i.test(b.text),
+      ),
+    ).toBe(true);
   });
 
   it('validates repo IDs and override reasons', () => {
@@ -221,7 +276,12 @@ describe('flow templates and validation', () => {
         config: { options: { preset: 'Q8_0' } },
         status: 'succeeded',
         child_ref: { conversion_id: 'conv-1' },
-        outputs: { artifact_model_id: 'model-1', format: 'gguf', quality_status: 'passed', sha256: sha },
+        outputs: {
+          artifact_model_id: 'model-1',
+          format: 'gguf',
+          quality_status: 'passed',
+          sha256: sha,
+        },
       },
       {
         step_id: 'rotation_search',
@@ -238,7 +298,12 @@ describe('flow templates and validation', () => {
         depends_on: ['rotation_search'],
         config: { options: { preset: 'Q8_0' } },
         status: 'succeeded',
-        outputs: { private_gguf: 'rev-2', format: 'gguf', quality_status: 'not_checked', sha256: sha },
+        outputs: {
+          private_gguf: 'rev-2',
+          format: 'gguf',
+          quality_status: 'not_checked',
+          sha256: sha,
+        },
       },
       {
         step_id: 'approval_gate',
@@ -251,7 +316,10 @@ describe('flow templates and validation', () => {
         step_id: 'upload_stock',
         kind: 'publish_hf',
         depends_on: ['approval_gate'],
-        config: { source: { from_step: 'stock_convert', output: 'artifact_model_id' }, repo_id: 'org/model-q8' },
+        config: {
+          source: { from_step: 'stock_convert', output: 'artifact_model_id' },
+          repo_id: 'org/model-q8',
+        },
         status: 'pending',
       },
     ];
@@ -271,13 +339,24 @@ describe('flow templates and validation', () => {
     expect(stepTitle(steps[4])).toBe('Upload Stock → org/model-q8');
     expect(stepOutputSummary(steps[0])).toContain('model-1');
     expect(stepOutputSummary(steps[0])).toContain('passed');
-    expect(flowLinks(steps[0])).toEqual([{ label: 'Model model-1', href: '#/library?entry=model-1' }]);
+    expect(flowLinks(steps[0])).toEqual([
+      { label: 'Model model-1', href: '#/library?entry=model-1' },
+    ]);
     expect(flowLinks(steps[1])).toEqual([{ label: 'Revision rev-2', href: '#/edits?rev=rev-2' }]);
 
     const evidence = approvalEvidence(flow, steps[3]);
     expect(evidence).toHaveLength(2);
-    expect(evidence[0]).toMatchObject({ stepId: 'stock_convert', qualityStatus: 'passed', needsOverride: false, repoIds: ['org/model-q8'] });
-    expect(evidence[1]).toMatchObject({ stepId: 'ablit_convert', qualityStatus: 'not_checked', needsOverride: true });
+    expect(evidence[0]).toMatchObject({
+      stepId: 'stock_convert',
+      qualityStatus: 'passed',
+      needsOverride: false,
+      repoIds: ['org/model-q8'],
+    });
+    expect(evidence[1]).toMatchObject({
+      stepId: 'ablit_convert',
+      qualityStatus: 'not_checked',
+      needsOverride: true,
+    });
   });
 
   it('walks transitive ancestors and direct Library model_id publish_hf sources in approvalEvidence', () => {
@@ -289,7 +368,12 @@ describe('flow templates and validation', () => {
         depends_on: [],
         config: { source: { model_id: 'lib-src' }, format: 'gguf', options: { preset: 'Q8_0' } },
         status: 'succeeded',
-        outputs: { artifact_model_id: 'model-gguf-1', format: 'gguf', quality_status: 'not_checked', sha256: sha },
+        outputs: {
+          artifact_model_id: 'model-gguf-1',
+          format: 'gguf',
+          quality_status: 'not_checked',
+          sha256: sha,
+        },
       },
       {
         step_id: 'scratch',
@@ -310,7 +394,10 @@ describe('flow templates and validation', () => {
         step_id: 'pub',
         kind: 'publish_hf',
         depends_on: ['gate'],
-        config: { source: { from_step: 'conv', output: 'artifact_model_id' }, repo_id: 'org/transitive-q8' },
+        config: {
+          source: { from_step: 'conv', output: 'artifact_model_id' },
+          repo_id: 'org/transitive-q8',
+        },
         status: 'pending',
       },
     ];
@@ -346,7 +433,11 @@ describe('flow templates and validation', () => {
         step_id: 'pub_direct',
         kind: 'publish_hf',
         depends_on: ['gate'],
-        config: { source: { model_id: 'lib-gguf-9' }, source_sha256: sha, repo_id: 'org/direct-gguf' },
+        config: {
+          source: { model_id: 'lib-gguf-9' },
+          source_sha256: sha,
+          repo_id: 'org/direct-gguf',
+        },
         status: 'pending',
       },
     ];
@@ -404,10 +495,23 @@ describe('flow templates and validation', () => {
     expect(hById.ablit_convert.config).toMatchObject({
       source: { from_step: 'heretic', output: 'scratch_id' },
     });
-    expect(flowBlockers(baseInput({ abliterationMethod: 'heretic', hereticProfile: 'BAD PROFILE' }), true)
-      .some((b) => b.field === 'hereticProfile')).toBe(true);
-    expect(flowBlockers(baseInput({ abliterationMethod: 'heretic', hereticProfile: 'ok', hereticTrials: '2', hereticTrialIndex: '2' }), true)
-      .some((b) => b.field === 'hereticTrialIndex')).toBe(true);
+    expect(
+      flowBlockers(
+        baseInput({ abliterationMethod: 'heretic', hereticProfile: 'BAD PROFILE' }),
+        true,
+      ).some((b) => b.field === 'hereticProfile'),
+    ).toBe(true);
+    expect(
+      flowBlockers(
+        baseInput({
+          abliterationMethod: 'heretic',
+          hereticProfile: 'ok',
+          hereticTrials: '2',
+          hereticTrialIndex: '2',
+        }),
+        true,
+      ).some((b) => b.field === 'hereticTrialIndex'),
+    ).toBe(true);
 
     // Biprojected (evaluation_set & existing direction)
     const bipEvalInput = baseInput({
@@ -453,10 +557,22 @@ describe('flow templates and validation', () => {
     expect(bipDirFlow.steps[2].config).toMatchObject({
       direction: { id: 'dir-v2-1', version: 2, layer: 12 },
     });
-    expect(flowBlockers(baseInput({ abliterationMethod: 'biprojected_abliterate', biprojectedFirstLayer: '20', biprojectedLastLayer: '10' }), true)
-      .some((b) => b.field === 'biprojectedLastLayer')).toBe(true);
-    expect(flowBlockers(baseInput({ abliterationMethod: 'biprojected_abliterate', biprojectedAlpha: '5' }), true)
-      .some((b) => b.field === 'biprojectedAlpha')).toBe(true);
+    expect(
+      flowBlockers(
+        baseInput({
+          abliterationMethod: 'biprojected_abliterate',
+          biprojectedFirstLayer: '20',
+          biprojectedLastLayer: '10',
+        }),
+        true,
+      ).some((b) => b.field === 'biprojectedLastLayer'),
+    ).toBe(true);
+    expect(
+      flowBlockers(
+        baseInput({ abliterationMethod: 'biprojected_abliterate', biprojectedAlpha: '5' }),
+        true,
+      ).some((b) => b.field === 'biprojectedAlpha'),
+    ).toBe(true);
 
     // Contrastive LoRA / DPO
     const cloraInput = baseInput({
@@ -488,21 +604,68 @@ describe('flow templates and validation', () => {
     expect(cById.ablit_convert.config).toMatchObject({
       source: { from_step: 'contrastive_lora', output: 'scratch_id' },
     });
-    expect(flowBlockers(baseInput({ abliterationMethod: 'contrastive_lora', cloraRank: '2' }), true)
-      .some((b) => b.field === 'cloraRank')).toBe(true);
-    expect(flowBlockers(baseInput({ abliterationMethod: 'contrastive_lora', cloraSteps: '600' }), true)
-      .some((b) => b.field === 'cloraSteps')).toBe(true);
-    expect(flowBlockers(baseInput({ abliterationMethod: 'contrastive_lora', cloraKlBeta: '0.001' }), true)
-      .some((b) => b.field === 'cloraKlBeta')).toBe(true);
+    expect(
+      flowBlockers(
+        baseInput({ abliterationMethod: 'contrastive_lora', cloraRank: '2' }),
+        true,
+      ).some((b) => b.field === 'cloraRank'),
+    ).toBe(true);
+    expect(
+      flowBlockers(
+        baseInput({ abliterationMethod: 'contrastive_lora', cloraSteps: '600' }),
+        true,
+      ).some((b) => b.field === 'cloraSteps'),
+    ).toBe(true);
+    expect(
+      flowBlockers(
+        baseInput({ abliterationMethod: 'contrastive_lora', cloraKlBeta: '0.001' }),
+        true,
+      ).some((b) => b.field === 'cloraKlBeta'),
+    ).toBe(true);
   });
 
   it('accepts all 4 abliteration step kinds in Custom DAGs and formats their step summaries and links', () => {
     const customStepsJson = JSON.stringify([
-      { step_id: 'scr', kind: 'create_scratch', depends_on: [], config: { source: { model_id: 'source-a' } } },
-      { step_id: 'her', kind: 'heretic', depends_on: ['scr'], config: { source: { from_step: 'scr', output: 'scratch_id' }, profile: 'noslop' } },
-      { step_id: 'bip', kind: 'biprojected_abliterate', depends_on: ['scr'], config: { source: { from_step: 'scr', output: 'scratch_id' }, evaluation_set: 'fit-set', first_layer: 8, last_layer: 16, kernel: { shape: 'gaussian', width: 4, min_weight: 0 } } },
-      { step_id: 'lora', kind: 'contrastive_lora', depends_on: ['scr'], config: { source: { from_step: 'scr', output: 'scratch_id' }, set: 'fit-set' } },
-      { step_id: 'exp', kind: 'export_lora', depends_on: ['lora'], config: { source: { from_step: 'lora', output: 'scratch_id' }, format: 'both', max_rank: 32 } },
+      {
+        step_id: 'scr',
+        kind: 'create_scratch',
+        depends_on: [],
+        config: { source: { model_id: 'source-a' } },
+      },
+      {
+        step_id: 'her',
+        kind: 'heretic',
+        depends_on: ['scr'],
+        config: { source: { from_step: 'scr', output: 'scratch_id' }, profile: 'noslop' },
+      },
+      {
+        step_id: 'bip',
+        kind: 'biprojected_abliterate',
+        depends_on: ['scr'],
+        config: {
+          source: { from_step: 'scr', output: 'scratch_id' },
+          evaluation_set: 'fit-set',
+          first_layer: 8,
+          last_layer: 16,
+          kernel: { shape: 'gaussian', width: 4, min_weight: 0 },
+        },
+      },
+      {
+        step_id: 'lora',
+        kind: 'contrastive_lora',
+        depends_on: ['scr'],
+        config: { source: { from_step: 'scr', output: 'scratch_id' }, set: 'fit-set' },
+      },
+      {
+        step_id: 'exp',
+        kind: 'export_lora',
+        depends_on: ['lora'],
+        config: {
+          source: { from_step: 'lora', output: 'scratch_id' },
+          format: 'both',
+          max_rank: 32,
+        },
+      },
     ]);
     expect(flowBlockers(baseInput({ template: 'custom', customStepsJson }), false)).toEqual([]);
 
@@ -528,7 +691,12 @@ describe('flow templates and validation', () => {
       config: {},
       status: 'succeeded',
       child_ref: { direction_job_id: 'dir-job-1' },
-      outputs: { scratch_id: 'scr-bip-1', sha256: sha, selected_layer: 14, variant: 'norm_preserving' },
+      outputs: {
+        scratch_id: 'scr-bip-1',
+        sha256: sha,
+        selected_layer: 14,
+        variant: 'norm_preserving',
+      },
     };
     expect(stepTitle(bipStep)).toBe('Norm-Preserving Biprojected');
     expect(stepOutputSummary(bipStep)).toContain('scr-bip-1');
@@ -545,7 +713,13 @@ describe('flow templates and validation', () => {
       depends_on: ['create_scratch'],
       config: {},
       status: 'succeeded',
-      outputs: { scratch_id: 'scr-lora-1', sha256: sha, final_loss: 0.4125, mean_kl: 0.0234, job_id: 'lora-job-1' },
+      outputs: {
+        scratch_id: 'scr-lora-1',
+        sha256: sha,
+        final_loss: 0.4125,
+        mean_kl: 0.0234,
+        job_id: 'lora-job-1',
+      },
     };
     expect(stepTitle(loraStep)).toBe('Contrastive LoRA / DPO');
     expect(stepOutputSummary(loraStep)).toContain('loss 0.4125');

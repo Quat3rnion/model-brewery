@@ -28,8 +28,9 @@ def write_vectors(source, output):
                 w = torch.randn(m, n, generator=rng, dtype=torch.float32, device="cpu")
                 a = torch.randn(2 * n, n, generator=rng, dtype=torch.float32, device="cpu")
                 h = a.T @ a / (2 * n)
-                books = [gt.TrellisCodebook(variant="3inst", K=k, device="cpu")
-                         for k in gt.trellis_rvq_recipe(bpw)]
+                books = [
+                    gt.TrellisCodebook(variant="3inst", K=k, device="cpu") for k in gt.trellis_rvq_recipe(bpw)
+                ]
                 decoded, artifacts = gt.quantize_layer_trellis_rht(w, h, books)
                 artifacts = load(save(artifacts))
                 x = torch.randn(3, n, generator=rng, dtype=torch.float32, device="cpu")
@@ -37,8 +38,17 @@ def write_vectors(source, output):
                 x[0, -1] = 1  # include a basis vector for the trailing block
                 # Independent original-basis dense reference, not the packed matmul.
                 y = x @ decoded.T
-                f.write(struct.pack("<4I2f", m, n, bpw, len(x), artifacts["Wscale"].item(),
-                                    artifacts["inv_resid_scale2"].item() if bpw > 4 else 0))
+                f.write(
+                    struct.pack(
+                        "<4I2f",
+                        m,
+                        n,
+                        bpw,
+                        len(x),
+                        artifacts["Wscale"].item(),
+                        artifacts["inv_resid_scale2"].item() if bpw > 4 else 0,
+                    )
+                )
                 for key in ("trellis_packed", "trellis_packed2", "SU", "SV"):
                     if key in artifacts:
                         f.write(artifacts[key].numpy().tobytes())

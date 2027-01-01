@@ -28,10 +28,17 @@ class ExactSlice(unittest.TestCase):
 
     def cli(self, operation, source=None, dest=None):
         return subprocess.run(
-            [sys.executable, "-B", str(TOOL), operation,
-             str(self.source if source is None else source),
-             str(self.dest if dest is None else dest)],
-            capture_output=True, text=True, timeout=15,
+            [
+                sys.executable,
+                "-B",
+                str(TOOL),
+                operation,
+                str(self.source if source is None else source),
+                str(self.dest if dest is None else dest),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
         )
 
     def pack(self):
@@ -50,15 +57,15 @@ class ExactSlice(unittest.TestCase):
         fields = list(expected.fields.values())[3:]
         self.assertEqual(list(reader.metadata), [f.name for f in fields])
         for field in fields:
-            self.assertEqual(reader.metadata[field.name].raw,
-                             b"".join(x.tobytes() for x in field.parts))
+            self.assertEqual(reader.metadata[field.name].raw, b"".join(x.tobytes() for x in field.parts))
         for tensor in expected.tensors:
             copied = reader.tensors[tensor.name]
             self.assertEqual(copied.shape, tuple(reversed(tensor.shape.tolist())))
             self.assertEqual(copied.ggml_type, int(tensor.tensor_type))
             self.assertEqual(reader.encoded(tensor.name), tensor.data.tobytes())
-            np.testing.assert_array_equal(reader.decode(tensor.name),
-                                          gguf.dequantize(tensor.data, tensor.tensor_type))
+            np.testing.assert_array_equal(
+                reader.decode(tensor.name), gguf.dequantize(tensor.data, tensor.tensor_type)
+            )
         result = self.cli("verify")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["tensor_count"], len(expected.tensors))
@@ -129,7 +136,9 @@ class ExactSlice(unittest.TestCase):
         self.pack()
         result = subprocess.run(
             [converter, "inspect", "--source", str(self.dest), "--source-format", "hgn"],
-            capture_output=True, text=True, timeout=15,
+            capture_output=True,
+            text=True,
+            timeout=15,
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("unsupported HGN version 3", result.stderr)

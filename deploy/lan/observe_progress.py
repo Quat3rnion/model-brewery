@@ -84,12 +84,18 @@ def manifest(layout):
     # The receipt itself is pinned to the verified publication; never hash the corpus here.
     require(hashlib.sha256(data).hexdigest() == layout.receipt_sha)
     obj = json.loads(data)
-    require(obj["schema"] == "model-brewery.source-publication.v1"
-            and obj["model_dir"] == str(layout.source))
+    require(obj["schema"] == "model-brewery.source-publication.v1" and obj["model_dir"] == str(layout.source))
     sizes = {name: entry["size"] for name, entry in obj["files"].items()}
-    require(sizes and all(re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", name)
-                          and name not in (".", "..") and type(size) is int and size > 0
-                          for name, size in sizes.items()))
+    require(
+        sizes
+        and all(
+            re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", name)
+            and name not in (".", "..")
+            and type(size) is int
+            and size > 0
+            for name, size in sizes.items()
+        )
+    )
     canonical(layout.source, stat.S_ISDIR)
     return sizes
 
@@ -101,8 +107,10 @@ def kv(data, sep):
 def matches_env(proc, expected):
     keys = {os.fsencode(key): os.fsencode(value) for key, value in expected.items()}
     env = small(proc / "environ").split(b"\0")
-    return all([line for line in env if line.startswith(key + b"=")] == [key + b"=" + value]
-               for key, value in keys.items())
+    return all(
+        [line for line in env if line.startswith(key + b"=")] == [key + b"=" + value]
+        for key, value in keys.items()
+    )
 
 
 def process(proc):
@@ -122,10 +130,12 @@ class Process:
     args: tuple
 
     def unchanged(self):
-        return (process(self.proc) == (self.parent, self.start)
-                and os.readlink(self.proc / "exe") == str(self.exe)
-                and self.exe.samefile(self.proc / "exe")
-                and argv(self.proc) == (str(self.exe), *self.args))
+        return (
+            process(self.proc) == (self.parent, self.start)
+            and os.readlink(self.proc / "exe") == str(self.exe)
+            and self.exe.samefile(self.proc / "exe")
+            and argv(self.proc) == (str(self.exe), *self.args)
+        )
 
 
 def argv(proc):
@@ -133,8 +143,10 @@ def argv(proc):
 
 
 def processes(layout):
-    exes = {str(layout.exe(name)): name for name in
-            ("brewery", "brewery-dispatch", "brewery-worker", "brewery-engine")}
+    exes = {
+        str(layout.exe(name)): name
+        for name in ("brewery", "brewery-dispatch", "brewery-worker", "brewery-engine")
+    }
     result = {name: [] for name in exes.values()}
     for proc in PROC.iterdir():
         if not proc.name.isdecimal():
@@ -171,10 +183,14 @@ def observation(process, source, sizes):
             flags = int(info[b"flags"], 8)
             meta = canonical(target, stat.S_ISREG)
             opened = fd.stat()
-            if (0 < pos <= length and not flags & (os.O_ACCMODE | os.O_PATH)
-                    and meta.st_size == length == opened.st_size
-                    and meta.st_ino == int(info[b"ino"])
-                    and os.path.samestat(meta, opened) and os.readlink(fd) == str(target)):
+            if (
+                0 < pos <= length
+                and not flags & (os.O_ACCMODE | os.O_PATH)
+                and meta.st_size == length == opened.st_size
+                and meta.st_ino == int(info[b"ino"])
+                and os.path.samestat(meta, opened)
+                and os.readlink(fd) == str(target)
+            ):
                 hits.append((target.name, pos, length))
         except QUIET:
             continue
@@ -186,23 +202,30 @@ def job_state(layout, ident, state):
     jobdir = layout.run / "worker/jobs" / ident
     obj = private_json(jobdir / "state.json")
     job = obj["job"]
-    require(obj["action"] == "start" and obj["cancel"] is False
-            and obj["reply"]["state"] == state
-            and job["kind"] in ("inspect", "plan", "convert", "verify")
-            and has_source(layout, job))
+    require(
+        obj["action"] == "start"
+        and obj["cancel"] is False
+        and obj["reply"]["state"] == state
+        and job["kind"] in ("inspect", "plan", "convert", "verify")
+        and has_source(layout, job)
+    )
     return jobdir, job
 
 
 def has_source(layout, job):
-    return any(i["path"] == str(layout.source) and i["host"] == HOST and i["kind"] == "hf"
-               for i in job["inputs"])
+    return any(
+        i["path"] == str(layout.source) and i["host"] == HOST and i["kind"] == "hf" for i in job["inputs"]
+    )
 
 
 def candidates(layout, procs, controller, inherited):
     workers = procs["brewery-worker"]
     for dispatch in procs["brewery-dispatch"]:
-        if (dispatch.parent != int(controller.proc.name) or len(dispatch.args) != 3
-                or dispatch.args[:2] != ("start", HOST)):
+        if (
+            dispatch.parent != int(controller.proc.name)
+            or len(dispatch.args) != 3
+            or dispatch.args[:2] != ("start", HOST)
+        ):
             continue
         ident = dispatch.args[2]
         for worker in workers:
@@ -223,10 +246,12 @@ def candidates(layout, procs, controller, inherited):
             try:
                 jobdir, job = job_state(layout, ident, "running")
                 jobfile = jobdir / "engine-input.json"
-                require(os.readlink(engine.proc / "cwd") == str(jobdir / "work")
-                        and os.readlink(engine.proc / "fd/0") == str(jobfile)
-                        and jobfile.samefile(engine.proc / "fd/0")
-                        and has_source(layout, private_json(jobfile)))
+                require(
+                    os.readlink(engine.proc / "cwd") == str(jobdir / "work")
+                    and os.readlink(engine.proc / "fd/0") == str(jobfile)
+                    and jobfile.samefile(engine.proc / "fd/0")
+                    and has_source(layout, private_json(jobfile))
+                )
                 yield ident, (controller, worker, engine), "Engine input read (observed file)", job
             except QUIET:
                 continue
@@ -247,8 +272,7 @@ def pass_prefix(layout, sizes, worker):
     require(layout.worker_sha)
     meta = canonical(worker.exe, stat.S_ISREG)
     require(meta.st_size < 64 * 1024 * 1024)
-    require(file_sha(worker.exe, (meta.st_ino, meta.st_mtime_ns, meta.st_ctime_ns))
-            == layout.worker_sha)
+    require(file_sha(worker.exe, (meta.st_ino, meta.st_mtime_ns, meta.st_ctime_ns)) == layout.worker_sha)
     receipt = layout.receipt.stat()
     source = layout.source.stat()
     require(source.st_ctime_ns <= receipt.st_mtime_ns)
@@ -259,9 +283,14 @@ def pass_prefix(layout, sizes, worker):
     with os.scandir(layout.source) as entries:
         for entry in entries:
             meta = entry.stat(follow_symlinks=False)
-            require(entry.name in sizes and stat.S_ISREG(meta.st_mode) and safe(meta)
-                    and not meta.st_mode & 0o222 and meta.st_size == sizes[entry.name]
-                    and meta.st_ctime_ns <= receipt.st_mtime_ns)
+            require(
+                entry.name in sizes
+                and stat.S_ISREG(meta.st_mode)
+                and safe(meta)
+                and not meta.st_mode & 0o222
+                and meta.st_size == sizes[entry.name]
+                and meta.st_ctime_ns <= receipt.st_mtime_ns
+            )
             prefixes[entry.name] = total
             total += meta.st_size
     require(prefixes.keys() == sizes.keys() and layout.source.stat().st_ctime_ns == source.st_ctime_ns)
@@ -283,8 +312,7 @@ def sample(layout, sizes, chain, phase, job, inherited):
     if hit is None:
         return None
     name, pos, length = hit
-    detail = {"phase": phase, "unit": "bytes", "completed": pos, "total": length,
-              "current_file": name}
+    detail = {"phase": phase, "unit": "bytes", "completed": pos, "total": length, "current_file": name}
     if estimate is not None:
         try:
             after = rchar(reader.proc)
@@ -294,8 +322,9 @@ def sample(layout, sizes, chain, phase, job, inherited):
             # sample and accept only a small bounded overhead for this one direct
             # input. Disagreement (including a seek or second read) falls back.
             if before <= scanned + 65536 and after >= scanned and 0 <= after - before <= 1048576:
-                detail.update(phase="Resolving input (estimated pass)", completed=scanned,
-                              total=total, estimated=True)
+                detail.update(
+                    phase="Resolving input (estimated pass)", completed=scanned, total=total, estimated=True
+                )
         except QUIET:
             pass
     require(all(p.unchanged() for p in chain))
@@ -305,20 +334,24 @@ def sample(layout, sizes, chain, phase, job, inherited):
 def observation_sample(layout):
     try:
         procs = processes(layout)
-        inherited = {"BREWERY_DATA": layout.run / "controller",
-                     "BREWERY_DISPATCH": layout.exe("brewery-dispatch"),
-                     "BREWERY_DISPATCH_CONFIG": layout.run / "dispatch.json"}
-        controllers = [p for p in procs["brewery"] if not p.args
-                       and matches_env(p.proc, inherited)]
+        inherited = {
+            "BREWERY_DATA": layout.run / "controller",
+            "BREWERY_DISPATCH": layout.exe("brewery-dispatch"),
+            "BREWERY_DISPATCH_CONFIG": layout.run / "dispatch.json",
+        }
+        controllers = [p for p in procs["brewery"] if not p.args and matches_env(p.proc, inherited)]
         if len(controllers) != 1:
             return None
         dispatch = private_json(layout.run / "dispatch.json")["hosts"][HOST]
         config = private_json(layout.run / "worker.json")
-        require(dispatch["local"] is True and dispatch["worker"] == str(layout.exe("brewery-worker"))
-                and dispatch["config"] == str(layout.run / "worker.json")
-                and config["root"] == str(layout.run / "worker")
-                and config["source_roots"] == [str(layout.source)]
-                and config["engine"] == str(layout.exe("brewery-engine")))
+        require(
+            dispatch["local"] is True
+            and dispatch["worker"] == str(layout.exe("brewery-worker"))
+            and dispatch["config"] == str(layout.run / "worker.json")
+            and config["root"] == str(layout.run / "worker")
+            and config["source_roots"] == [str(layout.source)]
+            and config["engine"] == str(layout.exe("brewery-engine"))
+        )
         canonical(layout.run / "controller", stat.S_ISDIR)
         canonical(layout.run / "worker", stat.S_ISDIR)
         sizes = manifest(layout)
@@ -336,9 +369,16 @@ def observation_sample(layout):
         ident, detail, identity = matches[0]
         now = time.time_ns() // 1_000_000
         detail["updated_at_ms"] = now
-        return ({"schema": "brewery-live-progress-v1", "job_id": ident,
-                 "observed_at_ms": now, "source": "observe_progress", "progress_detail": detail},
-                identity)
+        return (
+            {
+                "schema": "brewery-live-progress-v1",
+                "job_id": ident,
+                "observed_at_ms": now,
+                "source": "observe_progress",
+                "progress_detail": detail,
+            },
+            identity,
+        )
     except QUIET:
         return None
 
@@ -372,9 +412,11 @@ def watch(output, stop, *, layout=LOCAL, interval=2, stale=20):
             hit = observation_sample(layout)
             if hit:
                 value, identity = hit
-                current = (identity, value["job_id"],
-                           {k: v for k, v in value["progress_detail"].items()
-                            if k != "updated_at_ms"})
+                current = (
+                    identity,
+                    value["job_id"],
+                    {k: v for k, v in value["progress_detail"].items() if k != "updated_at_ms"},
+                )
                 if current != previous:
                     previous, last_change = current, time.monotonic()
                     publish(output, value)
@@ -390,8 +432,9 @@ def watch(output, stop, *, layout=LOCAL, interval=2, stale=20):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--watch", action="store_true",
-                        help="Publish atomically to web/dist/live-progress/current.json.")
+    parser.add_argument(
+        "--watch", action="store_true", help="Publish atomically to web/dist/live-progress/current.json."
+    )
     args = parser.parse_args()
     if args.watch:
         stop = threading.Event()

@@ -29,7 +29,9 @@ else:
 
 
 REVISION = "587a5269848eb07996c9c1433f9ad638604eb4d8"
-ARCHIVE = f"https://gitlab.com/agentionai-group/agention-gyro/-/archive/{REVISION}/agention-gyro-{REVISION}.tar.gz"
+ARCHIVE = (
+    f"https://gitlab.com/agentionai-group/agention-gyro/-/archive/{REVISION}/agention-gyro-{REVISION}.tar.gz"
+)
 PINNED = {
     "src/tq_codebook.c": "0eb4beccdf0f03e9a6ea6912a50d7ac63d5ea537675646d32a196eb10b2d1c13",
     "src/tq_ref.c": "2a2c4d0bc6f7d7a4653482c791c3cc99b5a066ad90e85e7e69d0ff78f6e9ba1c",
@@ -37,15 +39,27 @@ PINNED = {
     "python/tq_ref.py": "296f802d4eada3e87cc3c0a0119479f9cb790234fbdead92b98cf24d094b6d8e",
 }
 TYPES = {
-    "TQK4": (151, 18), "TQK5": (150, 22), "TQK6": (145, 26), "TQK7": (146, 30),
-    "TQ2_T": (144, 34), "TQP5": (147, 42), "TQP6": (148, 50), "TQP7": (149, 58),
+    "TQK4": (151, 18),
+    "TQK5": (150, 22),
+    "TQK6": (145, 26),
+    "TQK7": (146, 30),
+    "TQ2_T": (144, 34),
+    "TQP5": (147, 42),
+    "TQP6": (148, 50),
+    "TQP7": (149, 58),
 }
 STATE_BITS = "agention.trellis.state_bits"
 STATE_FIELD = (4, struct.pack("<I", 15))
 ROTATION_PREFIX = "prism.hadamard."
 ROTATION_FIELDS = {
-    "version": 4, "block_size": 4, "transform": 8, "axis": 8, "sign_mode": 8,
-    "weight_names": (9, 8), "sign_widths": (9, 5), "sign_values": (9, 5),
+    "version": 4,
+    "block_size": 4,
+    "transform": 8,
+    "axis": 8,
+    "sign_mode": 8,
+    "weight_names": (9, 8),
+    "sign_widths": (9, 5),
+    "sign_values": (9, 5),
 }
 WEIGHTS_PER_BLOCK = 128
 MAX_BLOCKS = 32
@@ -65,17 +79,34 @@ def pinned_toolchain(upstream, work):
         (work / Path(name).name).write_bytes(raw)
     (work / "helper.c").write_bytes(Path(__file__).with_name("agention_gyro_ref_helper.c").read_bytes())
     subprocess.run(
-        ["cc", "-std=c99", "-O2", "-fno-fast-math", "-ffp-contract=off",
-         f'-DGYRO_REVISION="{REVISION}"', "helper.c", "tq_ref.c", "tq_codebook.c", "-lm", "-o", "helper"],
-        cwd=work, capture_output=True, check=True, timeout=15,
+        [
+            "cc",
+            "-std=c99",
+            "-O2",
+            "-fno-fast-math",
+            "-ffp-contract=off",
+            f'-DGYRO_REVISION="{REVISION}"',
+            "helper.c",
+            "tq_ref.c",
+            "tq_codebook.c",
+            "-lm",
+            "-o",
+            "helper",
+        ],
+        cwd=work,
+        capture_output=True,
+        check=True,
+        timeout=15,
     )
     helper = work / "helper"
     with regular_file(helper) as file:
         fingerprint = sha256(file.read(1 << 20))
         need(file.read(1) == b"", "oversized reference helper")
     reported = subprocess.run([helper, "identity"], capture_output=True, check=True, timeout=2)
-    need(reported.stdout == f"brewery-agention-gyro-ref-v1 {REVISION}\n".encode("ascii"),
-         "reference helper identity mismatch")
+    need(
+        reported.stdout == f"brewery-agention-gyro-ref-v1 {REVISION}\n".encode("ascii"),
+        "reference helper identity mismatch",
+    )
     spec = importlib.util.spec_from_file_location("agention_pinned_decoder", work / "tq_ref.py")
     decoder = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(decoder)
@@ -99,8 +130,11 @@ def select(model, requests):
 
 def rotation_plan(model, selected, input_basis):
     """Accept the pinned v1 transform; refuse extensions rather than guessing."""
-    fields = {key.removeprefix(ROTATION_PREFIX): field for key, field in model.fields.items()
-              if key.startswith(ROTATION_PREFIX)}
+    fields = {
+        key.removeprefix(ROTATION_PREFIX): field
+        for key, field in model.fields.items()
+        if key.startswith(ROTATION_PREFIX)
+    }
     if not fields:
         return {}, 0
     need(input_basis is not None, "rotation metadata requires explicit --input-basis")
@@ -122,37 +156,55 @@ def rotation_plan(model, selected, input_basis):
             return [cursor.string(63) for _ in range(count)]
         return cursor.unpack("i" * count)
 
-    need(fields.keys() <= ROTATION_FIELDS.keys() and field("version") == 1,
-         "only v1 Hadamard metadata without extensions is supported")
+    need(
+        fields.keys() <= ROTATION_FIELDS.keys() and field("version") == 1,
+        "only v1 Hadamard metadata without extensions is supported",
+    )
     block = field("block_size")
-    need(0 < block <= MAX_BLOCKS * WEIGHTS_PER_BLOCK and block & (block - 1) == 0,
-         "invalid or oversized rotation block")
-    need(field("transform") == "normalized-sylvester-walsh-hadamard"
-         and field("axis") == "input-last-dimension", "unsupported rotation transform or axis")
+    need(
+        0 < block <= MAX_BLOCKS * WEIGHTS_PER_BLOCK and block & (block - 1) == 0,
+        "invalid or oversized rotation block",
+    )
+    need(
+        field("transform") == "normalized-sylvester-walsh-hadamard"
+        and field("axis") == "input-last-dimension",
+        "unsupported rotation transform or axis",
+    )
     names = field("weight_names")
-    need(names and len(set(names)) == len(names) and set(names) <= model.tensors.keys(),
-         "invalid rotation weight names")
+    need(
+        names and len(set(names)) == len(names) and set(names) <= model.tensors.keys(),
+        "invalid rotation weight names",
+    )
     if input_basis == "original":
         need(set(names) <= selected.keys(), "original basis requires selecting every declared rotated tensor")
     mode = field("sign_mode")
     signs = {}
     if mode == "explicit":
         widths, values = field("sign_widths"), field("sign_values")
-        need(widths and len(set(widths)) == len(widths) and sum(widths) == len(values)
-             and all(w > 0 and w % block == 0 for w in widths)
-             and all(value in (-1, 1) for value in values), "invalid explicit rotation signs")
+        need(
+            widths
+            and len(set(widths)) == len(widths)
+            and sum(widths) == len(values)
+            and all(w > 0 and w % block == 0 for w in widths)
+            and all(value in (-1, 1) for value in values),
+            "invalid explicit rotation signs",
+        )
         offset = 0
         for width in widths:
-            signs[width] = struct.pack(f"{width}b", *values[offset:offset + width])
+            signs[width] = struct.pack(f"{width}b", *values[offset : offset + width])
             offset += width
     else:
-        need(mode == "identity" and not ({"sign_widths", "sign_values"} & fields.keys()),
-             "invalid rotation sign mode")
+        need(
+            mode == "identity" and not ({"sign_widths", "sign_values"} & fields.keys()),
+            "invalid rotation sign mode",
+        )
     by_name = {}
     for name in names:
         width = model.tensors[name].dims[0]
-        need(width % block == 0 and (mode == "identity" or width in signs),
-             f"rotation does not fit row: {name}")
+        need(
+            width % block == 0 and (mode == "identity" or width in signs),
+            f"rotation does not fit row: {name}",
+        )
         by_name[name] = signs.get(width, b"")
     return by_name, block
 
@@ -168,7 +220,9 @@ def write_gguf(out, model, payloads, selected):
     for name, tensor in model.tensors.items():
         dims = tensor.dims
         kind = TYPES[selected[name]][0] if name in selected else tensor.kind
-        out.write(gguf_string(name) + struct.pack("<I" + "Q" * len(dims) + "IQ", len(dims), *dims, kind, offset))
+        out.write(
+            gguf_string(name) + struct.pack("<I" + "Q" * len(dims) + "IQ", len(dims), *dims, kind, offset)
+        )
         offset += align(len(payloads[name]), model.alignment)
     out.write(bytes(-out.tell() % model.alignment))
     for data in payloads.values():
@@ -183,14 +237,19 @@ def encode(source, output, upstream, requests, input_basis):
         need(24 <= before[2] <= MAX_INPUT, f"input GGUF must be at most {MAX_INPUT} bytes")
         # The stock reader rejects custom tensor IDs, including 144–151.
         model = read_gguf(file)
-        need(model.fields.get(STATE_BITS, STATE_FIELD) == STATE_FIELD, "conflicting Agention trellis state width")
+        need(
+            model.fields.get(STATE_BITS, STATE_FIELD) == STATE_FIELD,
+            "conflicting Agention trellis state width",
+        )
         selected = select(model, requests)
         rotation, block = rotation_plan(model, selected, input_basis)
         file.seek(0)
         raw = file.read(MAX_INPUT + 1)
         need(len(raw) == before[2] and identity(file) == before, "input changed during read")
-        payloads = {t.name: memoryview(raw)[model.base + t.relative:model.base + t.relative + t.size]
-                    for t in model.tensors.values()}
+        payloads = {
+            t.name: memoryview(raw)[model.base + t.relative : model.base + t.relative + t.size]
+            for t in model.tensors.values()
+        }
 
     report = {
         "schema": "brewery.agention-gyro-reference.v1",
@@ -200,8 +259,10 @@ def encode(source, output, upstream, requests, input_basis):
         "importance": "none",
         "tensors": {},
     }
-    with tempfile.TemporaryDirectory(prefix="agention-gyro-codec-") as work, \
-            tempfile.TemporaryDirectory(prefix=".agention-gyro-output-", dir=output.parent) as staging:
+    with (
+        tempfile.TemporaryDirectory(prefix="agention-gyro-codec-") as work,
+        tempfile.TemporaryDirectory(prefix=".agention-gyro-output-", dir=output.parent) as staging,
+    ):
         import numpy as np
 
         staged = Path(staging) / "encoded.gguf"
@@ -221,31 +282,54 @@ def encode(source, output, upstream, requests, input_basis):
             seconds = deadline - time.monotonic()
             need(seconds > 0, "reference encoder time budget exhausted")
             result = subprocess.run(
-                [helper, "encode", str(type_id), str(t.dims[0]), str(n), str(block if rotated else 0), str(mode)],
-                input=source_values.tobytes() + signs, capture_output=True, check=True, timeout=seconds,
+                [
+                    helper,
+                    "encode",
+                    str(type_id),
+                    str(t.dims[0]),
+                    str(n),
+                    str(block if rotated else 0),
+                    str(mode),
+                ],
+                input=source_values.tobytes() + signs,
+                capture_output=True,
+                check=True,
+                timeout=seconds,
             ).stdout
-            need(len(result) == size + (8 if rotated else 4) * n, f"invalid reference helper response: {name}")
+            need(
+                len(result) == size + (8 if rotated else 4) * n, f"invalid reference helper response: {name}"
+            )
             payloads[name] = result[:size]
-            references[name] = source_values, result[size:size + 4 * n], result[size + 4 * n:]
+            references[name] = source_values, result[size : size + 4 * n], result[size + 4 * n :]
         with staged.open("xb") as out:
             write_gguf(out, model, payloads, selected)
 
         independent = decoder.GGUF(staged)
-        need(independent.metadata.get(STATE_BITS) == 15 and independent.metadata_types[STATE_BITS] == (4, None),
-             "independent reader rejected trellis state width")
+        need(
+            independent.metadata.get(STATE_BITS) == 15
+            and independent.metadata_types[STATE_BITS] == (4, None),
+            "independent reader rejected trellis state width",
+        )
         for name, label in selected.items():
             t = model.tensors[name]
             type_id, _ = TYPES[label]
             dims, actual_type, _ = independent.tensors[name]
-            need(tuple(dims) == t.dims and actual_type == type_id, f"independent tensor table mismatch: {name}")
+            need(
+                tuple(dims) == t.dims and actual_type == type_id, f"independent tensor table mismatch: {name}"
+            )
             decoded = independent.read(name)
             original, expected, expected_unrotated = references[name]
-            need(np.isfinite(decoded).all() and decoded.astype("<f4", copy=False).tobytes() == expected,
-                 f"C/Python decode mismatch: {name}")
+            need(
+                np.isfinite(decoded).all() and decoded.astype("<f4", copy=False).tobytes() == expected,
+                f"C/Python decode mismatch: {name}",
+            )
             if name in rotation:
                 decoded = independent.read(name, unrotate=True)
-                need(np.isfinite(decoded).all() and decoded.astype("<f4", copy=False).tobytes() == expected_unrotated,
-                     f"C/Python inverse rotation mismatch: {name}")
+                need(
+                    np.isfinite(decoded).all()
+                    and decoded.astype("<f4", copy=False).tobytes() == expected_unrotated,
+                    f"C/Python inverse rotation mismatch: {name}",
+                )
                 if input_basis == "stored":
                     signs = rotation[name]
                     sign_array = np.frombuffer(signs, dtype=np.int8) if signs else None
@@ -255,8 +339,11 @@ def encode(source, output, upstream, requests, input_basis):
             error = float(np.linalg.norm(decoded.astype(np.float64) - original))
             norm = float(np.linalg.norm(original))
             report["tensors"][name] = {
-                "type": label, "type_id": type_id, "packed_bytes": len(payloads[name]),
-                "independent_decode_match": True, "rotation_verified": name in rotation,
+                "type": label,
+                "type_id": type_id,
+                "packed_bytes": len(payloads[name]),
+                "independent_decode_match": True,
+                "rotation_verified": name in rotation,
                 "relative_l2": error / norm if norm else None,
             }
         report["output_sha256"] = sha256(staged.read_bytes())
@@ -271,7 +358,9 @@ def main():
     parser.add_argument("output", type=Path, help="new GGUF file; must not exist")
     parser.add_argument("--upstream", type=Path, required=True, help="extracted pinned source archive")
     parser.add_argument("--tensor", nargs=2, metavar=("NAME", "TYPE"), action="append", required=True)
-    parser.add_argument("--input-basis", choices=("stored", "original"), help="required for GGUF with rotation metadata")
+    parser.add_argument(
+        "--input-basis", choices=("stored", "original"), help="required for GGUF with rotation metadata"
+    )
     args = parser.parse_args()
     try:
         report = encode(args.source, args.output, args.upstream, args.tensor, args.input_basis)

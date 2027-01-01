@@ -1,4 +1,5 @@
 """Check a real CPU direction job against a generated tiny HGN checkpoint."""
+
 import argparse
 import hashlib
 import json
@@ -42,15 +43,28 @@ def contrast_fixture(root, cache):
         counts[split] += 1
         for label, cls in (("positive", "pos"), ("negative", "neg")):
             turns = pair[label]
-            prompt = (f"<|im_start|>system\n{turns['system']}<|im_end|>\n"
-                      f"<|im_start|>user\n{turns['user']}<|im_end|>\n"
-                      "<|im_start|>assistant\n<think>\n\n</think>\n\n")
+            prompt = (
+                f"<|im_start|>system\n{turns['system']}<|im_end|>\n"
+                f"<|im_start|>user\n{turns['user']}<|im_end|>\n"
+                "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+            )
             replacements.append(Replace(prompt, f"ignored {cls}{size} tailY tailX"))
     require(counts == {"train": 12, "held_out": 8})
     tokenizer.normalizer = Sequence(replacements)
-    fixture(root, tokenizer=tokenizer, embedding_rows=[
-        (0, -1), (2, 1), (4, 1), (-2, 1), (-4, 1), (0, 1), (1, 0), (1, -1),
-    ])
+    fixture(
+        root,
+        tokenizer=tokenizer,
+        embedding_rows=[
+            (0, -1),
+            (2, 1),
+            (4, 1),
+            (-2, 1),
+            (-4, 1),
+            (0, 1),
+            (1, 0),
+            (1, -1),
+        ],
+    )
 
 
 def check_oracle(row):
@@ -75,8 +89,11 @@ def check_oracle(row):
         "mean_residual_norm": 4 * (mean(math.hypot(x, 1) for x in xs) + 2) / 3,
     }.items():
         require(math.isclose(row[key], expected, rel_tol=1e-6), (key, row[key], expected))
-    return {"expected_cohens_d": cohens_d, "max_unit_error": unit_error,
-            "max_negative_mean_error": negative_error}
+    return {
+        "expected_cohens_d": cohens_d,
+        "max_unit_error": unit_error,
+        "max_negative_mean_error": negative_error,
+    }
 
 
 def exercise(engine, cache, receipt):
@@ -85,9 +102,14 @@ def exercise(engine, cache, receipt):
         contrast_fixture(root, cache)
         model = root / "model.hgn"
         sha = digest(model)
-        assets = {name: {"path": str(root / leaf), "sha256": digest(root / leaf)}
-                  for name, leaf in [("config", "config.json"), ("sidecar", "sidecar.hgn"),
-                                     ("tokenizer", "tokenizer.json")]}
+        assets = {
+            name: {"path": str(root / leaf), "sha256": digest(root / leaf)}
+            for name, leaf in [
+                ("config", "config.json"),
+                ("sidecar", "sidecar.hgn"),
+                ("tokenizer", "tokenizer.json"),
+            ]
+        }
         registry = root / "assets.json"
         registry.write_text(json.dumps({sha: assets}))
         python = Path(sys.executable)
@@ -103,8 +125,9 @@ def exercise(engine, cache, receipt):
             "inputs": [{"path": str(model), "kind": "hgn-v2", "id": "tiny", "host": "local", "sha256": sha}],
             "options": {"behavior": "slop", "model_sha256": sha, "layers": [0, 1], "last_k": 3},
         }
-        process = subprocess.run([engine], input=json.dumps(request), cwd=root,
-                                 env=env, capture_output=True, text=True)
+        process = subprocess.run(
+            [engine], input=json.dumps(request), cwd=root, env=env, capture_output=True, text=True
+        )
         if process.returncode:
             raise RuntimeError(process.stderr)
         result = json.loads(process.stdout)
@@ -121,13 +144,26 @@ def exercise(engine, cache, receipt):
             require(math.isclose(math.hypot(*row["unit_vector"]), 1, abs_tol=1e-7))
             oracle = check_oracle(row)
         receipt.write_text(json.dumps(result, indent=2) + "\n")
-        print(json.dumps({"runtime_sha256": result["runtime_sha256"], "model_sha256": sha,
-                          "train_pairs": 12, "held_out_pairs": 8, "layers": [0, 1], "last_k": 3,
-                          "schema_version": result["schema_version"], "selected_layer": fit["selected_layer"],
-                          "held_out_cohens_d": fit["layers"][0]["held_out_cohens_d"],
-                          "unit_norm": math.hypot(*fit["layers"][0]["unit_vector"]), "oracle": oracle,
-                          "width": 128, "mean_residual_norm": fit["layers"][0]["mean_residual_norm"],
-                          "release_qualified": False}))
+        print(
+            json.dumps(
+                {
+                    "runtime_sha256": result["runtime_sha256"],
+                    "model_sha256": sha,
+                    "train_pairs": 12,
+                    "held_out_pairs": 8,
+                    "layers": [0, 1],
+                    "last_k": 3,
+                    "schema_version": result["schema_version"],
+                    "selected_layer": fit["selected_layer"],
+                    "held_out_cohens_d": fit["layers"][0]["held_out_cohens_d"],
+                    "unit_norm": math.hypot(*fit["layers"][0]["unit_vector"]),
+                    "oracle": oracle,
+                    "width": 128,
+                    "mean_residual_norm": fit["layers"][0]["mean_residual_norm"],
+                    "release_qualified": False,
+                }
+            )
+        )
 
 
 if __name__ == "__main__":

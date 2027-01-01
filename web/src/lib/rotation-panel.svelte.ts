@@ -25,17 +25,31 @@ export class RotationPanel {
         this.readError = null;
         if (made) changed();
       },
-      failed: (e) => { this.readError = errorText(e); },
+      failed: (e) => {
+        this.readError = errorText(e);
+      },
       every: () => (running(this.searches) ? POLL_MS : null),
     });
   }
 
   readSets(): Promise<void> {
-    return api.evaluationSets().then((r) => { this.sets = r.sets; }, (e) => { this.readError = errorText(e); });
+    return api.evaluationSets().then(
+      (r) => {
+        this.sets = r.sets;
+      },
+      (e) => {
+        this.readError = errorText(e);
+      },
+    );
   }
 
   async start(id: string, body: RotationSearchStart, event: MouseEvent): Promise<void> {
-    const reply = await this.submission.send(`edits.search:${id}`, body, (b, key) => api.searchRotations(id, b, key), event);
+    const reply = await this.submission.send(
+      `edits.search:${id}`,
+      body,
+      (b, key) => api.searchRotations(id, b, key),
+      event,
+    );
     if (reply) await this.poll.refresh();
   }
 

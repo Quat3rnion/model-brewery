@@ -9,7 +9,8 @@ function sortedJson(value: unknown): string {
   if (value !== null && typeof value === 'object') {
     const fields = Object.entries(value).sort(([a], [b]) => {
       // Rust sorts strings by UTF-8 bytes, which have Unicode code point order.
-      const left = [...a], right = [...b];
+      const left = [...a],
+        right = [...b];
       for (let i = 0; i < Math.min(left.length, right.length); i++) {
         const diff = left[i].codePointAt(0)! - right[i].codePointAt(0)!;
         if (diff) return diff;
@@ -22,7 +23,7 @@ function sortedJson(value: unknown): string {
   return JSON.stringify(value);
 }
 
-const hex = (bytes: Uint8Array) => [...bytes].map(x => x.toString(16).padStart(2, '0')).join('');
+const hex = (bytes: Uint8Array) => [...bytes].map((x) => x.toString(16).padStart(2, '0')).join('');
 
 export const requestKey = (launcher: string, body: object): string => bodyKey([launcher, body])!;
 
@@ -45,7 +46,9 @@ export class PlainAttempt {
     this.#pending.set(request, key);
     return {
       key,
-      complete: () => { if (this.#pending.get(request) === key) this.#pending.delete(request); },
+      complete: () => {
+        if (this.#pending.get(request) === key) this.#pending.delete(request);
+      },
     };
   }
 }
