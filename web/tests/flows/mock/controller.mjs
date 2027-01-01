@@ -127,6 +127,55 @@ export async function startController(assets) {
         data.hfTokenVault = { configured: false, updated_at_ms: null, hint: null };
         return json(data.hfTokenVault);
       case 'GET /api/flows': return json({ flows: data.flows ?? [], next_cursor: null });
+      case 'GET /api/live/containers':
+        return json({
+          host_id: new URLSearchParams(search).get('host') || data.hosts[0]?.id || 'worker-a',
+          containers: data.liveContainers ?? [],
+        });
+      case 'GET /api/live/sessions':
+        return json({ sessions: data.liveSessions ?? [] });
+      case 'POST /api/live/sessions': {
+        const now = Date.now();
+        const isAttach = body.mode === 'attach';
+        const ctr = (data.liveContainers ?? []).find((c) => c.id === body.container_id);
+        const promptCacheMode = isAttach ? (ctr?.prompt_cache_mode ?? '1') : '0';
+        const selfEditAllowed = promptCacheMode === '0';
+        const sid = isAttach ? 'live-cached-1' : 'live-iso-1';
+        const record = {
+          id: sid,
+          daemon_session_id: `daemon-${sid}`,
+          host_id: body.host_id || data.hosts[0]?.id || 'worker-a',
+          mode: isAttach ? 'attach' : 'isolated',
+          status: 'ready',
+          container_id: isAttach ? (ctr?.id ?? body.container_id ?? 'ctr-1') : 'ctr-iso-1',
+          container_name: isAttach ? (ctr?.name ?? 'halogen-fixture') : 'halogen-isolated-fixture',
+          checkpoint_path: isAttach ? (ctr?.checkpoint_path ?? '/fixtures/sample.hgn') : (body.checkpoint_path || '/fixtures/sample.loom'),
+          checkpoint_format: isAttach ? (ctr?.checkpoint_format ?? 'hgn') : (body.checkpoint_format || 'loom'),
+          api_port: isAttach ? (ctr?.api_port ?? 8081) : 18081,
+          self_edit_allowed: selfEditAllowed,
+          ...(selfEditAllowed
+            ? {}
+            : {
+                cache_blocking_reason: `Prefix caching is enabled (HALOGEN_PROMPT_CACHE=${promptCacheMode}); restart with HALOGEN_PROMPT_CACHE=0 or launch isolated mode for self-editing and graded validation.`,
+              }),
+          prompt_cache_mode: promptCacheMode,
+          cache_dir_set: isAttach ? (ctr?.cache_dir_set ?? true) : false,
+          total_tensors: 256,
+          mapped_tensors: 240,
+          editable_tensors: 192,
+          readonly_tensors: 48,
+          modified_tensors: [],
+          lease_ttl_secs: body.lease_ttl_secs ?? 1800,
+          lease_expires_at_ms: now + (body.lease_ttl_secs ?? 1800) * 1000,
+          created_at_ms: now,
+          updated_at_ms: now,
+          release_qualified: false,
+          qualification_notice: 'not release-qualified',
+        };
+        data.liveSessions = [record, ...(data.liveSessions ?? []).filter((s) => s.id !== sid)];
+        data.liveEdits[sid] = [];
+        return json(record, 201);
+      }
       case 'GET /api/settings/agent-provider': return json({ provider: null, key_configured: false });
       case 'GET /api/agent/sessions': return json([]);
       case 'GET /api/interventions': return json([]);
@@ -194,6 +243,230 @@ export async function startController(assets) {
     if (method === 'GET' && /^\/api\/scratch\/[^/]+\/answer-runs$/.test(path)) return json([]);
     if (method === 'GET' && path === '/api/rotation-searches') return json([]);
 
+    const liveRunMatch = /^\/api\/live\/self-edit\/([^/]+)(\/cancel)?$/.exec(path);
+    if (liveRunMatch) {
+      const runId = decodeURIComponent(liveRunMatch[1]);
+      const run = data.liveRuns?.[runId];
+      if (!run) return error(404, 'live self-edit run not found');
+      if (liveRunMatch[2] && method === 'POST') {
+        run.status = 'cancelled';
+        run.updated_at_ms = Date.now();
+        run.finished_at_ms = run.updated_at_ms;
+        return json(run);
+      }
+      if (!liveRunMatch[2] && method === 'GET') return json(run);
+    }
+
+    const liveMatch = /^\/api\/live\/sessions\/([^/]+)(?:\/([^/]+))?$/.exec(path);
+    if (liveMatch) {
+      const sid = decodeURIComponent(liveMatch[1]);
+      const sub = liveMatch[2] ?? '';
+      const session = (data.liveSessions ?? []).find((s) => s.id === sid);
+      if (!session) return error(404, 'live session not found');
+      if (!sub && method === 'GET') {
+        const runs = Object.values(data.liveRuns ?? {})
+          .filter((r) => r.session_id === sid)
+          .map((r) => r.summary);
+        return json({ session, edits: data.liveEdits?.[sid] ?? [], runs });
+      }
+      if (!sub && method === 'DELETE') {
+        session.status = 'closed';
+        session.modified_tensors = [];
+        session.updated_at_ms = Date.now();
+        return json(session);
+      }
+      if (sub === 'tensors' && method === 'GET') {
+        return json({
+          offset: 0,
+          limit: 128,
+          total: 2,
+          tensors: [
+            { name: 'model.layers.0.mlp.down_proj.weight', dtype: 'BF16', shape: [64, 64], editable: true },
+            { name: 'model.embed_tokens.weight', dtype: 'BF16', shape: [128, 64], editable: false, readonly: true },
+          ],
+        });
+      }
+      if (sub === 'read' && method === 'POST') {
+        return json({
+          tensor: body.tensor,
+          dtype: 'BF16',
+          shape: [64, 64],
+          values: [0.125, -0.25, 0.5],
+          source: 'memory',
+        });
+      }
+      if (sub === 'check-restore' && method === 'POST') {
+        return json({
+          weights_clean: session.modified_tensors.length === 0,
+          modified_tensors: session.modified_tensors,
+          unexpected_changes: [],
+        });
+      }
+      if (sub === 'restore' && method === 'POST') {
+        const restored = [...session.modified_tensors];
+        session.modified_tensors = [];
+        session.updated_at_ms = Date.now();
+        return json({ restored_tensors: restored, bytes_restored: restored.length * 4096 });
+      }
+      if (sub === 'ask' && method === 'POST') {
+        return json({
+          status: 200,
+          content: '4 (fixture greedy reply)',
+          reasoning_content: null,
+          cache_n: 0,
+          finish_reason: 'stop',
+          raw: { choices: [] },
+        });
+      }
+      if (sub === 'self-edit' && method === 'POST') {
+        if (!session.self_edit_allowed) return error(409, session.cache_blocking_reason || 'prefix_cache_enabled');
+        const now = Date.now();
+        const runId = 'run-live-1';
+        data.liveEdits[sid] = [
+          {
+            seq: 1,
+            session_id: sid,
+            edit_id: 'se-1',
+            tensor: 'model.layers.0.mlp.down_proj.weight',
+            op: 'add_scaled',
+            params: { hypothesis: 'Boost arithmetic subspace', forecast: '+2 target' },
+            bytes_modified: 4096,
+            requested_norm: 0.2,
+            stored_norm: 0.198,
+            max_quant_error: 0.0021,
+            spill_check_ok: true,
+            patches: [],
+            undone: false,
+            created_at_ms: now,
+          },
+          {
+            seq: 2,
+            session_id: sid,
+            edit_id: 'rb-1',
+            tensor: 'model.layers.0.mlp.down_proj.weight',
+            op: 'auto_rollback',
+            params: {
+              rolled_back_edit_id: 'se-1',
+              reason: 'coherence_probe_failed',
+              probe: { passed: false, reasons: ['repetition'] },
+            },
+            bytes_modified: 0,
+            requested_norm: 0,
+            stored_norm: 0,
+            max_quant_error: 0,
+            spill_check_ok: true,
+            patches: [],
+            undone: true,
+            created_at_ms: now + 100,
+          },
+          {
+            seq: 3,
+            session_id: sid,
+            edit_id: 'se-2',
+            tensor: 'model.layers.1.mlp.down_proj.weight',
+            op: 'add_scaled',
+            params: { hypothesis: 'Apply smaller scaled delta', forecast: '+2 target, 0 neighbor loss' },
+            bytes_modified: 2048,
+            requested_norm: 0.1,
+            stored_norm: 0.099,
+            max_quant_error: 0.001,
+            spill_check_ok: true,
+            patches: [{ tensor: 'model.layers.1.mlp.down_proj.weight', bytes: 2048 }],
+            undone: false,
+            created_at_ms: now + 200,
+          },
+        ];
+        const summaryObj = {
+          id: runId,
+          session_id: sid,
+          status: 'succeeded',
+          prompt_digest: 'a'.repeat(64),
+          edits_attempted: 2,
+          edits_accepted: 1,
+          best_scale: 1.0,
+          registered_eval: {
+            snapshot_id: 'snap-1',
+            verdict: 'passed',
+            battery_kind: body.battery?.kind ?? 'custom',
+            target: { total: 4, baseline_passed: 1, candidate_passed: 3, improved: 2, regressed: 0, gain: 2 },
+            neighbor: { total: 2, baseline_passed: 2, candidate_passed: 2, improved: 0, regressed: 0, gain: 0 },
+            held_out: { total: 2, baseline_passed: 0, candidate_passed: 2, improved: 2, regressed: 0, gain: 2 },
+            stability_0_9x: { scale: 0.9, target: { total: 4, baseline_passed: 1, candidate_passed: 3, improved: 2, regressed: 0, gain: 2 }, neighbor_regressions: 0, min_required_gain: 1, passed: true },
+            stability_1_1x: { scale: 1.1, target: { total: 4, baseline_passed: 1, candidate_passed: 3, improved: 2, regressed: 0, gain: 2 }, neighbor_regressions: 0, min_required_gain: 1, passed: true },
+            reasons: ['all gates passed'],
+            negative_rate_delta: -0.02,
+            held_out_negative_rate_delta: 0.0,
+            permutation_p_value: 0.0156,
+            mcnemar_b: 0,
+            mcnemar_c: 2,
+            mcnemar_p_value: 0.0312,
+            holm_adjusted_p_value: 0.0624,
+            patches: [{ tensor: 'model.layers.1.mlp.down_proj.weight', bytes: 2048 }],
+            release_qualified: false,
+            qualification_notice: 'not release-qualified',
+          },
+          message: 'Completed with passing candidate snap-1 (not release-qualified).',
+          created_at_ms: now,
+          updated_at_ms: now + 300,
+          finished_at_ms: now + 300,
+          release_qualified: false,
+          qualification_notice: 'not release-qualified',
+        };
+        const runRecord = {
+          id: runId,
+          session_id: sid,
+          status: 'succeeded',
+          config: { goal: body.goal, battery_kind: body.battery?.kind ?? 'custom' },
+          summary: summaryObj,
+          steps: [
+            {
+              step: 1,
+              finish_reason: 'tool_calls',
+              tokens: 120,
+              content: 'Testing candidate edit on layer 0.',
+              reasoning_content: 'Hypothesis: layer 0 down_proj carries arithmetic direction.',
+              tool_calls: [{ id: 'tc-1', name: 'live_edit' }],
+              tool_results: [{ id: 'tc-1', name: 'live_edit', result: { edit_id: 'se-1', coherence_probe: { passed: false, reasons: ['repetition'] }, auto_rolled_back: true } }],
+            },
+            {
+              step: 2,
+              finish_reason: 'stop',
+              tokens: 95,
+              content: 'Smaller edit on layer 1 passed stability and random-control validation.',
+              tool_calls: [{ id: 'tc-2', name: 'live_edit' }],
+              tool_results: [{ id: 'tc-2', name: 'live_edit', result: { edit_id: 'se-2', coherence_probe: { passed: true, reasons: [] } } }],
+            },
+          ],
+          random_controls: [
+            { snapshot_id: 'snap-old', control: { index: 0, target: { gain: 99 } } },
+            { snapshot_id: 'snap-1', control: { index: 0, target: { gain: 0 } } },
+            { snapshot_id: 'snap-1', control: { index: 1, target: { gain: -1 } } },
+            { snapshot_id: 'snap-1', control: { index: 2, target: { gain: 0 } } },
+          ],
+          message: summaryObj.message,
+          created_at_ms: now,
+          updated_at_ms: now + 300,
+          finished_at_ms: now + 300,
+          release_qualified: false,
+          qualification_notice: 'not release-qualified',
+        };
+        data.liveRuns[runId] = runRecord;
+        return json(runRecord, 202);
+      }
+      if (sub === 'export' && method === 'POST') {
+        return json({
+          output_path: body.output_path,
+          checkpoint_format: session.checkpoint_format,
+          files_written: [`${body.output_path}/weights.bin`],
+          files_linked: [],
+          patches_applied: 1,
+          provenance_path: `${body.output_path}/provenance.json`,
+          release_qualified: false,
+          qualification_notice: 'not release-qualified',
+        });
+      }
+    }
+
     const match = /^\/api\/(jobs|conversions|models|settings)\/([^/]+)(\/cancel)?$/.exec(path);
     if (match) {
       const [, group, encoded, cancel] = match;
@@ -252,7 +525,7 @@ export async function startController(assets) {
           const sent = answer.json === undefined ? undefined : JSON.parse(JSON.stringify(answer.json));
           violations.push(...check(method, path, answer.status ?? 200, sent));
         }
-        if (method !== 'GET' && !data.down) send(path.startsWith('/api/conversions') ? 'conversion.updated' : path.startsWith('/api/flows') ? 'flow.updated' : 'job.updated');
+        if (method !== 'GET' && !data.down) send(path.startsWith('/api/conversions') ? 'conversion.updated' : path.startsWith('/api/flows') ? 'flow.updated' : path.startsWith('/api/live/self-edit') || path.includes('/self-edit') ? 'live.run.updated' : path.startsWith('/api/live/') ? 'live.session.updated' : 'job.updated');
         if (answer.down) req.socket.destroy();
         else if (answer.status === 204) res.writeHead(204).end();
         else res.writeHead(answer.status ?? 200, {

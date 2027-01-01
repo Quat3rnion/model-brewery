@@ -275,6 +275,38 @@ export function scenario(name, catalogSha) {
         },
       }] };
       break;
+    case 'live-cached':
+      data = {
+        ...base,
+        liveContainers: [
+          {
+            id: 'ctr-cached-1',
+            name: 'halogen-cached-fixture',
+            image: 'fixture/halogen:0.27.0',
+            status: 'running',
+            engine_kind: 'halogen',
+            checkpoint_path: '/fixtures/sample.hgn',
+            checkpoint_format: 'hgn',
+            prompt_cache_mode: '1',
+            cache_dir_set: true,
+            api_port: 8081,
+          },
+        ],
+        liveSessions: [],
+        liveEdits: {},
+        liveRuns: {},
+      };
+      break;
+    case 'live-isolated':
+      data = {
+        ...base,
+        liveContainers: [],
+        liveSessions: [],
+        liveEdits: {},
+        liveRuns: {},
+        livePreset: 'isolated-fixture',
+      };
+      break;
     case 'saved-profiles': data = { ...base, profiles: savedProfiles(catalogSha) }; break;
     case 'api-404': case 'api-500': case 'api-503':
       data = { ...base, status: Number(name.slice(4)) };
@@ -289,7 +321,7 @@ export function scenario(name, catalogSha) {
     ])),
   }));
   return structuredClone({
-    jobs: [], conversions: [], profiles: [], eventCursor: 10,
+    jobs: [], conversions: [], profiles: [], liveContainers: [], liveSessions: [], liveEdits: {}, liveRuns: {}, eventCursor: 10,
     settings: settings(data.hosts), workers: workerSettings(data.hosts),
     capabilities: Object.fromEntries(jobKinds.map((kind) => [kind, data.hosts.some((host) => host.capabilities[kind])])),
     ...data,

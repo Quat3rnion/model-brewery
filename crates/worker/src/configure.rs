@@ -524,6 +524,21 @@ fn sample(name: &str) -> Result<Overrides> {
         None if name == "engine_log_cap_bytes" => {
             serde_json::from_value(json!({name:worker_settings::MIN_LOG_BYTES}))?
         }
+        None if name == "live_lease_ttl_secs" => {
+            serde_json::from_value(json!({name:worker_settings::DEFAULT_LIVE_LEASE_TTL_SECS}))?
+        }
+        None if name == "live_max_edit_bytes" => {
+            serde_json::from_value(json!({name:worker_settings::DEFAULT_LIVE_MAX_EDIT_BYTES}))?
+        }
+        None if name == "live_random_controls_default" => serde_json::from_value(
+            json!({name:worker_settings::DEFAULT_LIVE_RANDOM_CONTROLS_DEFAULT}),
+        )?,
+        None if name == "live_drain_timeout_secs" => {
+            serde_json::from_value(json!({name:worker_settings::DEFAULT_LIVE_DRAIN_TIMEOUT_SECS}))?
+        }
+        None if name == "live_isolated_enabled" => {
+            serde_json::from_value(json!({name:worker_settings::DEFAULT_LIVE_ISOLATED_ENABLED}))?
+        }
         None => serde_json::from_value(json!({name:1}))?,
     })
 }
@@ -544,7 +559,12 @@ fn role_uses(name: &str, lane: Lane, cfg: &Config) -> bool {
                 && cfg.weight_editor_host.is_none()
                 && cfg.hy4_plan.is_none()
         }
-        "min_free_ram_bytes" => !downloader,
+        "min_free_ram_bytes"
+        | "live_lease_ttl_secs"
+        | "live_max_edit_bytes"
+        | "live_random_controls_default"
+        | "live_drain_timeout_secs"
+        | "live_isolated_enabled" => !downloader,
         _ => true,
     }
 }

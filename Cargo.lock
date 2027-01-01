@@ -259,6 +259,7 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
+ "brewery-live-daemon",
  "brewery-worker",
  "fs2",
  "futures-util",
@@ -266,6 +267,7 @@ dependencies = [
  "libc",
  "mime_guess",
  "percent-encoding",
+ "regex",
  "reqwest",
  "ring",
  "rusqlite",
@@ -320,6 +322,26 @@ name = "brewery-hash-pool"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+]
+
+[[package]]
+name = "brewery-live-daemon"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "brewery-worker",
+ "libc",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tower",
+ "uuid",
 ]
 
 [[package]]

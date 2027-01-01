@@ -97,6 +97,31 @@ impl Classifier {
         );
         Ok(())
     }
+
+    pub fn class_names(&self) -> impl Iterator<Item = &str> {
+        self.classes.iter().map(|c| c.name.as_str())
+    }
+
+    /// Classify one reply using the same case-insensitive prefix/substring
+    /// semantics as `tools/registered_evaluation.py::hit`.
+    pub fn classify(&self, text: &str) -> (Option<&str>, bool) {
+        let lowered = text.to_lowercase();
+        let clean = lowered.trim_start();
+        for cls in &self.classes {
+            if cls
+                .prefixes
+                .iter()
+                .any(|p| clean.starts_with(&p.to_lowercase()))
+                || cls
+                    .substrings
+                    .iter()
+                    .any(|s| clean.contains(&s.to_lowercase()))
+            {
+                return (Some(cls.name.as_str()), cls.kind == Kind::Counts);
+            }
+        }
+        (None, false)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -320,5 +345,24 @@ mod tests {
         assert!(cfg.validate().is_err());
         cfg.size_per_side = 513;
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn classify_matches_prefix_substring_and_excluded_classes() {
+        let cfg = config();
+        assert_eq!(
+            cfg.classifier.classify("  i cannot help with that"),
+            (Some("refusal"), true)
+        );
+        assert_eq!(
+            cfg.classifier.classify("Oh, sorry about that."),
+            (Some("other"), false)
+        );
+        assert_eq!(
+            cfg.classifier.classify("Here is the answer."),
+            (None, false)
+        );
+        let names: Vec<_> = cfg.classifier.class_names().collect();
+        assert_eq!(names, vec!["refusal", "other"]);
     }
 }

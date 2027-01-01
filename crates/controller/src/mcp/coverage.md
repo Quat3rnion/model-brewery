@@ -158,3 +158,20 @@
 | `cancelFlow` | `cancel_flow` |
 | `getReleaseActivation` | `get_release_activation` |
 | `runContrastiveLora` | `contrastive_lora` |
+| `listLiveContainers` | Excluded: Operator inspects host Docker containers. |
+| `createLiveSession` | Excluded: Operator attaches or launches live GPU sessions. |
+| `listLiveSessions` | Excluded: Operator lists live sessions; MCP uses `live_status` for an active session ID. |
+| `getLiveSession` | `live_status` |
+| `deleteLiveSession` | Excluded: Operator closes or removes live GPU sessions. |
+| `listLiveTensors` | `live_tensors` |
+| `readLiveTensor` | `live_read` |
+| `editLiveTensor` | `live_edit` |
+| `undoLiveEdit` | `live_undo` |
+| `restoreLiveWeights` | `live_restore` |
+| `checkLiveRestore` | `live_check_restore` |
+| `askLiveModel` | `live_ask` |
+| `validateLiveCandidate` | `live_validate` |
+| `exportLiveCheckpoint` | Excluded: Operator exports checkpoints to disk with optional bearer auth. |
+| `startLiveSelfEdit` | Excluded: Operator starts autonomous self-edit runs. |
+| `getLiveSelfEditRun` | Excluded: Operator polls autonomous self-edit runs. |
+| `cancelLiveSelfEditRun` | Excluded: Operator cancels autonomous self-edit runs. |

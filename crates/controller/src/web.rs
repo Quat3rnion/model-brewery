@@ -171,6 +171,7 @@ pub fn router(app: Shared, listen: SocketAddr, dist: PathBuf) -> Router {
         .merge(crate::diff::router())
         .merge(crate::spectra::router())
         .merge(crate::lineage::router())
+        .merge(crate::live::routes::router())
         .merge(crate::infra_hosts::router())
         .fallback(|| async { ApiError(StatusCode::NOT_FOUND, "API endpoint not found".into()) })
         .method_not_allowed_fallback(|| async {
@@ -2117,6 +2118,7 @@ pub(crate) fn envelope(status: StatusCode, code: &str, error: &str) -> Response 
 /// The code of a status. A response with a more exact code names it itself.
 fn error_code(status: StatusCode) -> &'static str {
     match status.as_u16() {
+        401 => "unauthorized",
         403 => "forbidden",
         404 => "not_found",
         405 => "method_not_allowed",

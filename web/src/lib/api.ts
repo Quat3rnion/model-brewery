@@ -288,6 +288,115 @@ export const api = {
   labelAnswer: (body: wire.AnswerLabel) => request<wire.AnswerLabelPage>('POST', '/api/answer-labels', body),
   undoAnswerLabel: (host: string) => request<wire.AnswerLabelPage>('POST', '/api/answer-labels/undo', { host }),
   calibrateJudge: (body: wire.JudgeCalibrationRequest) => request<wire.JudgeCalibrationRecord>('POST', '/api/judge-calibrations', body),
+  // Live weight editing and bounded self-editing runs (not release-qualified).
+  liveContainers: (host?: string, signal?: AbortSignal) =>
+    request<{ host_id: string; containers: import('./live-weights').LiveContainerInfo[] }>(
+      'GET',
+      host ? `/api/live/containers?${new URLSearchParams({ host })}` : '/api/live/containers',
+      undefined,
+      signal,
+    ),
+  liveSessions: (signal?: AbortSignal) =>
+    request<{ sessions: wire.LiveSessionRecord[] }>('GET', '/api/live/sessions', undefined, signal),
+  liveSession: (id: string, signal?: AbortSignal) =>
+    request<wire.LiveSessionDetail>('GET', `/api/live/sessions/${encodeURIComponent(id)}`, undefined, signal),
+  createLiveSession: (body: wire.CreateLiveSessionRequest) =>
+    request<wire.LiveSessionRecord>('POST', '/api/live/sessions', body),
+  deleteLiveSession: (id: string) =>
+    request<wire.LiveSessionRecord>('DELETE', `/api/live/sessions/${encodeURIComponent(id)}`),
+  liveTensors: (
+    id: string,
+    query: { offset?: number; limit?: number; query?: string } = {},
+    signal?: AbortSignal,
+  ) => {
+    const params = new URLSearchParams();
+    if (query.offset !== undefined) params.set('offset', String(query.offset));
+    if (query.limit !== undefined) params.set('limit', String(query.limit));
+    if (query.query?.trim()) params.set('query', query.query.trim());
+    const qs = params.toString();
+    return request<import('./live-weights').LiveTensorPage>(
+      'GET',
+      `/api/live/sessions/${encodeURIComponent(id)}/tensors${qs ? `?${qs}` : ''}`,
+      undefined,
+      signal,
+    );
+  },
+  liveRead: (
+    id: string,
+    body: { tensor: string; row?: number; col?: number; count?: number },
+    signal?: AbortSignal,
+  ) =>
+    request<import('./live-weights').LiveTensorReadReply>(
+      'POST',
+      `/api/live/sessions/${encodeURIComponent(id)}/read`,
+      body,
+      signal,
+    ),
+  liveEdit: (id: string, body: import('./live-weights').LiveEditRequest) =>
+    request<import('./live-weights').LiveEditReply>(
+      'POST',
+      `/api/live/sessions/${encodeURIComponent(id)}/edit`,
+      body,
+    ),
+  liveUndo: (id: string, edit_id?: string) =>
+    request<Record<string, unknown>>(
+      'POST',
+      `/api/live/sessions/${encodeURIComponent(id)}/undo`,
+      edit_id ? { edit_id } : {},
+    ),
+  liveRestore: (id: string, tensor?: string) =>
+    request<import('./live-weights').LiveRestoreReply>(
+      'POST',
+      `/api/live/sessions/${encodeURIComponent(id)}/restore`,
+      tensor ? { tensor } : {},
+    ),
+  liveCheckRestore: (id: string) =>
+    request<import('./live-weights').LiveCheckRestoreReply>(
+      'POST',
+      `/api/live/sessions/${encodeURIComponent(id)}/check-restore`,
+      {},
+    ),
+  liveAsk: (id: string, body: import('./live-weights').LiveAskRequest) =>
+    request<import('./live-weights').LiveAskReply>(
+      'POST',
+      `/api/live/sessions/${encodeURIComponent(id)}/ask`,
+      body,
+    ),
+  liveValidate: (id: string, body: import('./live-weights').LiveValidateRequest) =>
+    request<Record<string, unknown>>(
+      'POST',
+      `/api/live/sessions/${encodeURIComponent(id)}/validate`,
+      body,
+    ),
+  liveExport: (id: string, body: wire.LiveExportRequest, bearerToken?: string) => {
+    const token = bearerToken?.trim();
+    return request<wire.LiveExportResponse>(
+      'POST',
+      `/api/live/sessions/${encodeURIComponent(id)}/export`,
+      body,
+      undefined,
+      token ? { Authorization: `Bearer ${token}` } : undefined,
+    );
+  },
+  startLiveSelfEdit: (id: string, body: Record<string, unknown>) =>
+    request<wire.LiveSelfEditRunRecord>(
+      'POST',
+      `/api/live/sessions/${encodeURIComponent(id)}/self-edit`,
+      body,
+    ),
+  liveSelfEditRun: (runId: string, signal?: AbortSignal) =>
+    request<wire.LiveSelfEditRunRecord>(
+      'GET',
+      `/api/live/self-edit/${encodeURIComponent(runId)}`,
+      undefined,
+      signal,
+    ),
+  cancelLiveSelfEditRun: (runId: string) =>
+    request<wire.LiveSelfEditRunRecord>(
+      'POST',
+      `/api/live/self-edit/${encodeURIComponent(runId)}/cancel`,
+      {},
+    ),
 };
 
 export function errorText(error: unknown): string {

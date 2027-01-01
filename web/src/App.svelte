@@ -32,6 +32,7 @@
     crosscoder: () => import('./views/Crosscoder.svelte'),
     abliteration: () => import('./views/Abliteration.svelte'),
     agent: () => import('./views/Agent.svelte'),
+    live: () => import('./views/LiveWeights.svelte'),
     findings: () => import('./views/Findings.svelte'),
   };
 

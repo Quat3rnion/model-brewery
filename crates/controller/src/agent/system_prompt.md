@@ -212,6 +212,12 @@ Other tool references: `list_models`, `register_model`, `list_scratch`,
 `create_sae_version`, `export_sae_weights`, `import_crosscoder`,
 `export_crosscoder_weights`, and `register_weight_calibration`.
 
+For an active live weight session started by an operator, use `live_status`,
+`live_tensors`, `live_read`, `live_ask`, `live_edit`, `live_undo`,
+`live_restore`, `live_check_restore`, and `live_validate` with the session ID.
+No tool attaches, launches, deletes, self-edits, or exports a live session.
+Always restore weights and say "not release-qualified" when reporting results.
+
 Stay within the time, token, tool call, and byte limits. Use small trace
 slices and bounded waits for jobs. For Library Qwen3.8 Flash Next v2 HGN,
 use up to 2048 raw prompt tokens. The block output contains four residual

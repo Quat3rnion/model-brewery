@@ -239,3 +239,150 @@ fn every_configuration_field_is_listed() {
         );
     }
 }
+
+#[test]
+fn live_daemon_settings_defaults_bounds_and_readonly_entries() {
+    let (_out, effective) = apply(&baseline(), &Overrides::default()).unwrap();
+    assert_eq!(effective.values["live_lease_ttl_secs"].value, json!(60));
+    assert_eq!(
+        effective.values["live_max_edit_bytes"].value,
+        json!(67_108_864)
+    );
+    assert_eq!(
+        effective.values["live_random_controls_default"].value,
+        json!(10)
+    );
+    assert_eq!(effective.values["live_drain_timeout_secs"].value, json!(15));
+    assert_eq!(
+        effective.values["live_isolated_enabled"].value,
+        json!(false)
+    );
+
+    for overrides in [
+        Overrides {
+            live_lease_ttl_secs: Some(15),
+            live_max_edit_bytes: Some(4096),
+            live_random_controls_default: Some(3),
+            live_drain_timeout_secs: Some(1),
+            live_isolated_enabled: Some(true),
+            ..Overrides::default()
+        },
+        Overrides {
+            live_lease_ttl_secs: Some(600),
+            live_max_edit_bytes: Some(268_435_456),
+            live_random_controls_default: Some(20),
+            live_drain_timeout_secs: Some(120),
+            live_isolated_enabled: Some(false),
+            ..Overrides::default()
+        },
+    ] {
+        let (out, applied) = apply(&baseline(), &overrides).unwrap();
+        assert_eq!(
+            out.engine_env["BREWERY_LIVE_LEASE_TTL_SECS"],
+            overrides.live_lease_ttl_secs.unwrap().to_string()
+        );
+        assert_eq!(
+            out.engine_env["BREWERY_LIVE_MAX_EDIT_BYTES"],
+            overrides.live_max_edit_bytes.unwrap().to_string()
+        );
+        assert_eq!(
+            out.engine_env["BREWERY_LIVE_RANDOM_CONTROLS_DEFAULT"],
+            overrides.live_random_controls_default.unwrap().to_string()
+        );
+        assert_eq!(
+            out.engine_env["BREWERY_LIVE_DRAIN_TIMEOUT_SECS"],
+            overrides.live_drain_timeout_secs.unwrap().to_string()
+        );
+        assert_eq!(
+            out.engine_env["BREWERY_LIVE_ISOLATED_ENABLED"],
+            if overrides.live_isolated_enabled.unwrap() {
+                "1"
+            } else {
+                "0"
+            }
+        );
+        assert_eq!(
+            applied.values["live_isolated_enabled"].source,
+            Source::Override
+        );
+    }
+
+    for (overrides, field) in [
+        (
+            Overrides {
+                live_lease_ttl_secs: Some(5),
+                ..Overrides::default()
+            },
+            "live_lease_ttl_secs",
+        ),
+        (
+            Overrides {
+                live_lease_ttl_secs: Some(601),
+                ..Overrides::default()
+            },
+            "live_lease_ttl_secs",
+        ),
+        (
+            Overrides {
+                live_max_edit_bytes: Some(4095),
+                ..Overrides::default()
+            },
+            "live_max_edit_bytes",
+        ),
+        (
+            Overrides {
+                live_max_edit_bytes: Some(268_435_457),
+                ..Overrides::default()
+            },
+            "live_max_edit_bytes",
+        ),
+        (
+            Overrides {
+                live_random_controls_default: Some(2),
+                ..Overrides::default()
+            },
+            "live_random_controls_default",
+        ),
+        (
+            Overrides {
+                live_random_controls_default: Some(21),
+                ..Overrides::default()
+            },
+            "live_random_controls_default",
+        ),
+        (
+            Overrides {
+                live_drain_timeout_secs: Some(0),
+                ..Overrides::default()
+            },
+            "live_drain_timeout_secs",
+        ),
+        (
+            Overrides {
+                live_drain_timeout_secs: Some(121),
+                ..Overrides::default()
+            },
+            "live_drain_timeout_secs",
+        ),
+    ] {
+        let error = apply(&baseline(), &overrides).unwrap_err();
+        assert_eq!(error.downcast::<Invalid>().unwrap().field, field);
+    }
+
+    for (key, expected_reason) in [
+        ("BREWERY_HALOGEN_IMAGE_ID", "mandated runtime pin"),
+        ("BREWERY_LIVE_DAEMON_SOCKET", "host-provisioned transport"),
+        ("BREWERY_LIVE_DAEMON_TOKEN_PATH", "credential path"),
+        ("BREWERY_LIVE_PROBE_IMAGE_ID", "mandated runtime pin"),
+        (
+            "BREWERY_LIVE_ALLOWED_CONTAINER_PREFIX",
+            "host operator policy",
+        ),
+    ] {
+        let entry = NOT_EDITABLE
+            .iter()
+            .find(|(name, _)| *name == key)
+            .unwrap_or_else(|| panic!("missing NOT_EDITABLE entry for {key}"));
+        assert_eq!(entry.1, expected_reason);
+    }
+}

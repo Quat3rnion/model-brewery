@@ -1,4 +1,4 @@
-export type View = 'library' | 'queue' | 'transfers' | 'compare' | 'convert' | 'flows' | 'evaluate' | 'benchmarks' | 'calibration' | 'labels' | 'settings' | 'profiles' | 'weights' | 'trace' | 'edits' | 'crosscoder' | 'abliteration' | 'agent' | 'findings' | 'job' | 'not-found';
+export type View = 'library' | 'queue' | 'transfers' | 'compare' | 'convert' | 'flows' | 'evaluate' | 'benchmarks' | 'calibration' | 'labels' | 'settings' | 'profiles' | 'weights' | 'trace' | 'edits' | 'crosscoder' | 'abliteration' | 'agent' | 'live' | 'findings' | 'job' | 'not-found';
 
 export const VIEWS: { id: Exclude<View, 'job' | 'not-found'>; label: string }[] = [
   { id: 'library', label: 'Library' },
@@ -9,6 +9,7 @@ export const VIEWS: { id: Exclude<View, 'job' | 'not-found'>; label: string }[] 
   { id: 'edits', label: 'Edits' },
   { id: 'abliteration', label: 'Abliteration' },
   { id: 'agent', label: 'Agent' },
+  { id: 'live', label: 'Live' },
   { id: 'findings', label: 'Findings' },
   { id: 'convert', label: 'Convert' },
   { id: 'flows', label: 'Flows' },

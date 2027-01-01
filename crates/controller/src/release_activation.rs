@@ -147,7 +147,8 @@ pub(crate) async fn status(State(app): State<Arc<App>>) -> Result<Json<Value>, A
             || app
                 .read_store(|store| store.activation_busy())
                 .map_err(ApiError::storage)?
-            || app.agent.tool_active();
+            || app.agent.tool_active()
+            || app.live.has_active();
         reply["busy"] = json!(busy);
         if receipt.state == Phase::Draining && !busy {
             reply["state"] = json!("ready");
@@ -193,5 +194,6 @@ fn is_cancel(req: &Request) -> bool {
             path.split('/').collect::<Vec<_>>().as_slice(),
             ["", "jobs" | "conversions" | "flows", _, "cancel"]
                 | ["", "agent", "sessions", _, "cancel"]
+                | ["", "live", "self-edit", _, "cancel"]
         )
 }

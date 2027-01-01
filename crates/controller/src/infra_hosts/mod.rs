@@ -615,6 +615,8 @@ mod tests {
             admin: None,
             evaluation_operator: None,
             direction_operator: None,
+            live_export_operator: None,
+            live: Arc::new(crate::live::Service::from_env(&data, None).unwrap()),
             direction_import_slot: tokio::sync::Semaphore::new(1),
             gguf_eligibility_slot: tokio::sync::Semaphore::new(1),
             local_edit: dispatcher.local_edit.clone(),

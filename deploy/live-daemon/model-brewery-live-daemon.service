@@ -1,0 +1,19 @@
+[Unit]
+Description=Model Brewery Live-Weights Host Daemon (Unix socket, not release-qualified)
+After=default.target
+
+[Service]
+Type=simple
+Environment=BREWERY_LIVE_DAEMON_SOCKET=%t/model-brewery/live-daemon.sock
+Environment=BREWERY_LIVE_DAEMON_TOKEN_PATH=%h/.local/state/model-brewery/live-daemon.token
+Environment=BREWERY_LIVE_CHECKPOINT_ROOTS=%h/.local/share/model-brewery/models
+Environment=BREWERY_LIVE_EXPORT_ROOT=%h/.local/share/model-brewery/live-exports
+EnvironmentFile=-%h/.config/model-brewery/live-daemon.env
+ExecStart=%h/.local/bin/brewery-live-daemon
+UMask=0077
+NoNewPrivileges=true
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

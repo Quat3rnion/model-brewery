@@ -1508,6 +1508,14 @@ const INSTALLATION: &[(&str, &str)] = &[
     ("host_key", "pinned SSH host key"),
     ("forced_command", "limits of the SSH forced command"),
     ("runtime_pins", "mandated runtime pins of the installation"),
+    ("BREWERY_HALOGEN_IMAGE_ID", "mandated runtime pin"),
+    ("BREWERY_LIVE_DAEMON_SOCKET", "host-provisioned transport"),
+    ("BREWERY_LIVE_DAEMON_TOKEN_PATH", "credential path"),
+    ("BREWERY_LIVE_PROBE_IMAGE_ID", "mandated runtime pin"),
+    (
+        "BREWERY_LIVE_ALLOWED_CONTAINER_PREFIX",
+        "host operator policy",
+    ),
     (
         "offline_system_libraries",
         "exact loader and library files that the installation pins in its worker configuration",
@@ -1555,9 +1563,24 @@ fn fields(app: &App, target: &Target, effective: Option<&Value>) -> Vec<Value> {
     if !download {
         add("answer_device", "resources", unsupported("answer_device"));
         add("gpu_libraries", "resources", unsupported("gpu_libraries"));
+        add(
+            "live_isolated_enabled",
+            "limits",
+            unsupported("live_isolated_enabled"),
+        );
     }
     let mut numbers = Vec::new();
-    for (name, group, unit, min, max) in [
+    let live_numbers = if !download {
+        &[
+            ("live_lease_ttl_secs", "limits", "seconds", 15, 600),
+            ("live_max_edit_bytes", "limits", "bytes", 4096, 268_435_456),
+            ("live_random_controls_default", "limits", "controls", 3, 20),
+            ("live_drain_timeout_secs", "limits", "seconds", 1, 120),
+        ][..]
+    } else {
+        &[]
+    };
+    for &(name, group, unit, min, max) in [
         ("cpu_threads", "resources", "threads", 1, 64),
         ("concurrency", "resources", "jobs", 1, 16),
         ("min_free_ram_bytes", "resources", "bytes", 0, 16 << 40),
@@ -1586,7 +1609,10 @@ fn fields(app: &App, target: &Target, effective: Option<&Value>) -> Vec<Value> {
             wire::MIN_LOG_BYTES,
             wire::MAX_LOG_BYTES,
         ),
-    ] {
+    ]
+    .iter()
+    .chain(live_numbers.iter())
+    {
         let index = add(name, group, unsupported(name));
         // The worker reports the limits of the machine or the installation;
         // explicit controller limits also apply.

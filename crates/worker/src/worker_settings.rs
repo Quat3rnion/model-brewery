@@ -26,6 +26,18 @@ pub const MAX_VERIFY_BYTES: u64 = 64 << 20;
 
 const CPU_THREADS_KEY: &str = "BREWERY_CPU_THREADS";
 
+pub const LIVE_LEASE_TTL_SECS_KEY: &str = "BREWERY_LIVE_LEASE_TTL_SECS";
+pub const LIVE_MAX_EDIT_BYTES_KEY: &str = "BREWERY_LIVE_MAX_EDIT_BYTES";
+pub const LIVE_RANDOM_CONTROLS_DEFAULT_KEY: &str = "BREWERY_LIVE_RANDOM_CONTROLS_DEFAULT";
+pub const LIVE_DRAIN_TIMEOUT_SECS_KEY: &str = "BREWERY_LIVE_DRAIN_TIMEOUT_SECS";
+pub const LIVE_ISOLATED_ENABLED_KEY: &str = "BREWERY_LIVE_ISOLATED_ENABLED";
+
+pub const DEFAULT_LIVE_LEASE_TTL_SECS: u64 = 60;
+pub const DEFAULT_LIVE_MAX_EDIT_BYTES: u64 = 67_108_864;
+pub const DEFAULT_LIVE_RANDOM_CONTROLS_DEFAULT: u64 = 10;
+pub const DEFAULT_LIVE_DRAIN_TIMEOUT_SECS: u64 = 15;
+pub const DEFAULT_LIVE_ISOLATED_ENABLED: bool = false;
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum Lane {
@@ -285,6 +297,13 @@ pub const NOT_EDITABLE: &[(&str, &str)] = &[
     ),
     ("BREWERY_HF_RUNTIME_RECORDS_SHA256", "mandated runtime pin"),
     ("BREWERY_HALOGEN_IMAGE_ID", "mandated runtime pin"),
+    ("BREWERY_LIVE_DAEMON_SOCKET", "host-provisioned transport"),
+    ("BREWERY_LIVE_DAEMON_TOKEN_PATH", "credential path"),
+    ("BREWERY_LIVE_PROBE_IMAGE_ID", "mandated runtime pin"),
+    (
+        "BREWERY_LIVE_ALLOWED_CONTAINER_PREFIX",
+        "host operator policy",
+    ),
     (
         "BREWERY_LANTERNFISH_SENSITIVITY_PIN",
         "mandated runtime pin",
@@ -382,6 +401,26 @@ pub const NOT_EDITABLE: &[(&str, &str)] = &[
         "set by the worker from disk_reserve_bytes",
     ),
     ("BREWERY_HY4_PROGRESS", "set by the worker"),
+    (
+        "BREWERY_LIVE_LEASE_TTL_SECS",
+        "set by the worker from live_lease_ttl_secs",
+    ),
+    (
+        "BREWERY_LIVE_MAX_EDIT_BYTES",
+        "set by the worker from live_max_edit_bytes",
+    ),
+    (
+        "BREWERY_LIVE_RANDOM_CONTROLS_DEFAULT",
+        "set by the worker from live_random_controls_default",
+    ),
+    (
+        "BREWERY_LIVE_DRAIN_TIMEOUT_SECS",
+        "set by the worker from live_drain_timeout_secs",
+    ),
+    (
+        "BREWERY_LIVE_ISOLATED_ENABLED",
+        "set by the worker from live_isolated_enabled",
+    ),
     ("BREWERY_LLAMA_METRICS_FILE", "set by the engine"),
     ("BREWERY_NATIVE_PROGRESS", "set by the engine"),
     ("BREWERY_QSA_PYTHON", "set by the worker from qsa_training"),
@@ -435,6 +474,16 @@ pub struct Overrides {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_log_cap_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_lease_ttl_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_max_edit_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_random_controls_default: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_drain_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_isolated_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directories: Option<Vec<PathBuf>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<BTreeMap<ToolId, ToolChoice>>,
@@ -479,6 +528,25 @@ impl Overrides {
                 self.engine_log_cap_bytes,
                 MIN_LOG_BYTES,
                 MAX_LOG_BYTES,
+            ),
+            ("live_lease_ttl_secs", self.live_lease_ttl_secs, 15, 600),
+            (
+                "live_max_edit_bytes",
+                self.live_max_edit_bytes,
+                4096,
+                268_435_456,
+            ),
+            (
+                "live_random_controls_default",
+                self.live_random_controls_default.map(u64::from),
+                3,
+                20,
+            ),
+            (
+                "live_drain_timeout_secs",
+                self.live_drain_timeout_secs,
+                1,
+                120,
             ),
         ] {
             if value.is_some_and(|value| !(min..=max).contains(&value)) {
@@ -876,6 +944,34 @@ pub fn apply(baseline: &Baseline, overrides: &Overrides) -> Result<(Baseline, Ef
         (MIN_LOG_BYTES, MAX_LOG_BYTES),
         None,
     );
+    let live_lease_ttl = number(
+        "live_lease_ttl_secs",
+        env_number(LIVE_LEASE_TTL_SECS_KEY).or(Some(DEFAULT_LIVE_LEASE_TTL_SECS)),
+        overrides.live_lease_ttl_secs,
+        (15, 600),
+        None,
+    );
+    let live_max_edit = number(
+        "live_max_edit_bytes",
+        env_number(LIVE_MAX_EDIT_BYTES_KEY).or(Some(DEFAULT_LIVE_MAX_EDIT_BYTES)),
+        overrides.live_max_edit_bytes,
+        (4096, 268_435_456),
+        None,
+    );
+    let live_random_controls = number(
+        "live_random_controls_default",
+        env_number(LIVE_RANDOM_CONTROLS_DEFAULT_KEY).or(Some(DEFAULT_LIVE_RANDOM_CONTROLS_DEFAULT)),
+        overrides.live_random_controls_default.map(u64::from),
+        (3, 20),
+        None,
+    );
+    let live_drain_timeout = number(
+        "live_drain_timeout_secs",
+        env_number(LIVE_DRAIN_TIMEOUT_SECS_KEY).or(Some(DEFAULT_LIVE_DRAIN_TIMEOUT_SECS)),
+        overrides.live_drain_timeout_secs,
+        (1, 120),
+        None,
+    );
     if let Some(value) = cpu {
         out.engine_env
             .insert(CPU_THREADS_KEY.into(), value.to_string());
@@ -887,11 +983,38 @@ pub fn apply(baseline: &Baseline, overrides: &Overrides) -> Result<(Baseline, Ef
     for (key, value) in [
         (crate::judge::CACHE_BYTES, cache_bytes),
         (crate::judge::CACHE_DAYS, cache_days),
+        (LIVE_LEASE_TTL_SECS_KEY, live_lease_ttl),
+        (LIVE_MAX_EDIT_BYTES_KEY, live_max_edit),
+        (LIVE_RANDOM_CONTROLS_DEFAULT_KEY, live_random_controls),
+        (LIVE_DRAIN_TIMEOUT_SECS_KEY, live_drain_timeout),
     ] {
         if let Some(value) = value {
             out.engine_env.insert(key.into(), value.to_string());
         }
     }
+    if let Some(on) = overrides.live_isolated_enabled {
+        out.engine_env.insert(
+            LIVE_ISOLATED_ENABLED_KEY.into(),
+            if on { "1" } else { "0" }.into(),
+        );
+    }
+    let live_isolated = out
+        .engine_env
+        .get(LIVE_ISOLATED_ENABLED_KEY)
+        .map_or(DEFAULT_LIVE_ISOLATED_ENABLED, |v| {
+            !matches!(v.as_str(), "0" | "false" | "FALSE" | "no")
+        });
+    values.insert(
+        "live_isolated_enabled".to_string(),
+        EffectiveValue {
+            value: json!(live_isolated),
+            source: if overrides.live_isolated_enabled.is_some() {
+                Source::Override
+            } else {
+                Source::Baseline
+            },
+        },
+    );
     out.concurrency = concurrency.or(out.concurrency);
     out.min_free_ram_bytes = ram.or(out.min_free_ram_bytes);
     out.disk_reserve_bytes = disk.unwrap_or(out.disk_reserve_bytes);
