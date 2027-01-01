@@ -144,6 +144,8 @@ impl NewModel {
                 | brewery_worker::qsa::INDEXER
                 | brewery_worker::strata::KIND
                 | brewery_worker::portable_inspect::KIND
+                | "lora"
+                | "lora-gguf"
         ) {
             return Err("unknown model or input kind".into());
         }
@@ -1531,7 +1533,9 @@ fn eligible_hosts<'a>(job: &Job, envelope: &Envelope, hosts: &'a [Host]) -> Vec<
             })
             .collect();
     }
-    if job.kind == brewery_worker::weight_source::scratch::indexed::JOB {
+    if job.kind == brewery_worker::weight_source::scratch::indexed::JOB
+        || job.kind == brewery_worker::weight_source::scratch::lora::JOB
+    {
         return hosts
             .iter()
             .filter(|host| {

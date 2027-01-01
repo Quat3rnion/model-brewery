@@ -1127,6 +1127,41 @@
         }
       }
     },
+    "/api/scratch/{id}/lora": {
+      "get": {
+        "operationId": "listScratchLoras",
+        "summary": "List verified LoRA adapter exports created from a scratch revision",
+        "parameters": [{"$ref": "#/components/parameters/ResourceId"}],
+        "responses": {
+          "200": {"description": "LoRA exports for this scratch revision, newest first.", "content": {"application/json": {"schema": {"type": "object", "required": ["lora_exports"], "properties": {"lora_exports": {"type": "array", "items": {"$ref": "#/components/schemas/LoraExport"}}}}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "500": {"$ref": "#/components/responses/StorageError"}
+        }
+      },
+      "post": {
+        "operationId": "exportScratchLora",
+        "summary": "Export a scratch revision's modifications as a PEFT SafeTensors and/or GGUF LoRA adapter",
+        "description": "Computes delta weights against the root Library model (default) or immediate parent. Uses exact sparse-support factorization for Rogue neuron rotations and sparse edits, and exact/randomized SVD for dense or low-rank modifications (directional ablation, Heretic, ROME/MEMIT/AlphaEdit, merges, pruning). Standalone SafeTensors and local indexed scratch return 201 with the verified export; remote-editor indexed HF scratch queues a protocol 10 job and returns 202. Exported adapters stay private until an operator registers them in the Library. Not release-qualified.",
+        "parameters": [{"$ref": "#/components/parameters/ResourceId"}, {"$ref": "#/components/parameters/ScratchKey"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ScratchLoraExportRequest"}}}},
+        "responses": {
+          "200": {"$ref": "#/components/responses/CreateReplay"},
+          "201": {"description": "Verified LoRA export created locally.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LoraExport"}}}},
+          "202": {"description": "Queued indexed LoRA export job on the remote editor.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Job"}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "409": {"$ref": "#/components/responses/ScratchConflict"},
+          "413": {"$ref": "#/components/responses/PayloadTooLarge"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "422": {"$ref": "#/components/responses/InvalidJsonData"},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"},
+          "500": {"$ref": "#/components/responses/StorageError"}
+        }
+      }
+    },
     "/api/scratch/{id}/checks": {
       "get": {
         "operationId": "getScratchChecks",
@@ -1492,6 +1527,75 @@
           "403": {"$ref": "#/components/responses/Forbidden"},
           "404": {"$ref": "#/components/responses/NotFound"},
           "409": {"description": "The list is in use.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"},
+          "500": {"$ref": "#/components/responses/StorageError"}
+        }
+      }
+    },
+    "/api/rotation-lists/{id}/lora": {
+      "post": {
+        "operationId": "exportRotationListLora",
+        "summary": "Export a Rogue rotation list directly as a PEFT and/or GGUF LoRA adapter without copying shards",
+        "description": "Computes exact column-rotation LoRA factors directly against a pinned standalone SafeTensors or indexed HF Qwen4 MoE Library base model. Returns 201 locally or 202 when queued on a remote editor (protocol 10). Not release-qualified.",
+        "parameters": [{"$ref": "#/components/parameters/ResourceId"}, {"$ref": "#/components/parameters/ScratchKey"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RotationListLoraExportRequest"}}}},
+        "responses": {
+          "200": {"$ref": "#/components/responses/CreateReplay"},
+          "201": {"description": "Verified LoRA export created locally.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LoraExport"}}}},
+          "202": {"description": "Queued indexed LoRA export job on the remote editor.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Job"}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "409": {"$ref": "#/components/responses/ScratchConflict"},
+          "413": {"$ref": "#/components/responses/PayloadTooLarge"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "422": {"$ref": "#/components/responses/InvalidJsonData"},
+          "503": {"$ref": "#/components/responses/ReleaseDraining"},
+          "500": {"$ref": "#/components/responses/StorageError"}
+        }
+      }
+    },
+    "/api/lora-exports": {
+      "get": {
+        "operationId": "listLoraExports",
+        "summary": "List all verified LoRA adapter exports, newest first",
+        "responses": {
+          "200": {"description": "Stored LoRA exports.", "content": {"application/json": {"schema": {"type": "object", "required": ["lora_exports"], "properties": {"lora_exports": {"type": "array", "items": {"$ref": "#/components/schemas/LoraExport"}}}}}}},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "500": {"$ref": "#/components/responses/StorageError"}
+        }
+      }
+    },
+    "/api/lora-exports/{id}": {
+      "get": {
+        "operationId": "getLoraExport",
+        "summary": "Read one verified LoRA adapter export and its per-tensor reconstruction metrics",
+        "parameters": [{"$ref": "#/components/parameters/ResourceId"}],
+        "responses": {
+          "200": {"description": "The LoRA export record.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LoraExport"}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "500": {"$ref": "#/components/responses/StorageError"}
+        }
+      }
+    },
+    "/api/admin/lora-exports/{id}/register": {
+      "post": {
+        "operationId": "registerLoraExport",
+        "summary": "Register a verified LoRA export in the Library as lora and/or lora-gguf (operator only)",
+        "description": "Pins the exact manifest_sha256 of the export receipt before creating Library entries.",
+        "parameters": [{"$ref": "#/components/parameters/ResourceId"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RegisterLoraExportRequest"}}}},
+        "responses": {
+          "200": {"description": "Updated LoRA export and registered Library models.", "content": {"application/json": {"schema": {"type": "object", "required": ["lora_export", "models"], "properties": {"lora_export": {"$ref": "#/components/schemas/LoraExport"}, "models": {"type": "array", "items": {"$ref": "#/components/schemas/Model"}}}}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "409": {"$ref": "#/components/responses/ScratchConflict"},
+          "413": {"$ref": "#/components/responses/PayloadTooLarge"},
+          "415": {"$ref": "#/components/responses/UnsupportedMediaType"},
+          "422": {"$ref": "#/components/responses/InvalidJsonData"},
           "503": {"$ref": "#/components/responses/ReleaseDraining"},
           "500": {"$ref": "#/components/responses/StorageError"}
         }
@@ -4186,7 +4290,7 @@
         "x-brewery-max-utf8-bytes": 4096,
         "description": "Absolute worker path, at most 4096 UTF-8 bytes, without '..' segments or control characters. Registration also requires a filename component."
       },
-      "ModelKind": {"type": "string", "enum": ["gguf", "hf", "safetensors", "weights", "hgn", "hgn-archive", "brewery-bundle", "hgn-v2", "ht43", "gsm8k-baseline", "gsm8k-predictions", "gsm8k-evaluation", "assets", "imatrix", "imatrix-calibration", "ngram", "vision", "mtp", "weight-calibration", "qsa-corpus", "qsa-indexer", "strata"], "description": "hgn-archive is a structural native HGN archive. qsa-corpus is a training or held-out corpus. qsa-indexer contains trained indexer weights only. strata is a native Qwen4 text STRATA v1.2 pack for structural jobs only. weights is a read-only weight file or dedicated model directory for portable inspection of formats without a published kind. These kinds are not inference models."},
+      "ModelKind": {"type": "string", "enum": ["gguf", "hf", "safetensors", "weights", "hgn", "hgn-archive", "brewery-bundle", "hgn-v2", "ht43", "gsm8k-baseline", "gsm8k-predictions", "gsm8k-evaluation", "assets", "imatrix", "imatrix-calibration", "ngram", "vision", "mtp", "weight-calibration", "qsa-corpus", "qsa-indexer", "strata", "lora", "lora-gguf"], "description": "hgn-archive is a structural native HGN archive. qsa-corpus is a training or held-out corpus. qsa-indexer contains trained indexer weights only. strata is a native Qwen4 text STRATA v1.2 pack for structural jobs only. weights is a read-only weight file or dedicated model directory for portable inspection of formats without a published kind. lora is a PEFT SafeTensors LoRA adapter directory and lora-gguf is a llama.cpp GGUF LoRA adapter file. These kinds are not standalone inference models."},
       "NewModel": {
         "type": "object", "required": ["host", "path", "kind"], "additionalProperties": false,
         "properties": {
@@ -4356,7 +4460,7 @@
         "type": "object",
         "required": ["id", "kind", "host", "pool_slot", "state", "progress", "input_ids", "options", "cancel_requested", "has_result", "created_at", "updated_at"],
         "properties": {
-          "id": {"$ref": "#/components/schemas/Id"}, "kind": {"anyOf":[{"$ref":"#/components/schemas/JobKind"},{"enum":["scratch_gguf", "scratch_checks", "scratch_locate_edit", "scratch_hgn_ablation", "scratch_hgn_checks", "scratch_indexed_hf", "weight_spectra", "scratch_answer_check", "scratch_neuron_score", "search_ablation", "screen_ablation", "screen_hgn_ablation", "qwen4_ablation_screen", "heretic", "heretic_reproduce", "contrastive_lora", "imported_direction", "runtime", "weight_prepare"]}]},
+          "id": {"$ref": "#/components/schemas/Id"}, "kind": {"anyOf":[{"$ref":"#/components/schemas/JobKind"},{"enum":["scratch_gguf", "scratch_checks", "scratch_locate_edit", "scratch_hgn_ablation", "scratch_hgn_checks", "scratch_indexed_hf", "scratch_export_lora", "weight_spectra", "scratch_answer_check", "scratch_neuron_score", "search_ablation", "screen_ablation", "screen_hgn_ablation", "qwen4_ablation_screen", "heretic", "heretic_reproduce", "contrastive_lora", "imported_direction", "runtime", "weight_prepare"]}]},
           "host": {"anyOf": [{"$ref": "#/components/schemas/HostId"}, {"const": "auto"}], "description": "Concrete worker ID, or auto before assignment of a pool conversion."},
           "requested_host": {"const": "auto", "description": "Present if auto conversion routing was requested."},
           "pool_slot": {"type": "boolean"}, "state": {"$ref": "#/components/schemas/JobState"}, "progress": {"type": "string"},
@@ -7131,6 +7235,141 @@
           "provenance_path": {"type": ["string", "null"]},
           "release_qualified": {"type": "boolean"},
           "qualification_notice": {"type": "string"}
+        }
+      },
+      "LoraFormat": {"type": "string", "enum": ["peft", "gguf", "both"]},
+      "LoraBaseline": {"type": "string", "enum": ["root", "parent"]},
+      "LoraDType": {"type": "string", "enum": ["bf16", "f16", "f32"]},
+      "LoraNonMatrixPolicy": {"type": "string", "enum": ["error", "skip"]},
+      "LoraExportOptions": {
+        "type": "object", "additionalProperties": false,
+        "required": ["format", "baseline", "max_rank", "dtype", "energy_threshold", "non_matrix_policy", "exact_only", "seed"],
+        "properties": {
+          "format": {"$ref": "#/components/schemas/LoraFormat"},
+          "baseline": {"$ref": "#/components/schemas/LoraBaseline"},
+          "max_rank": {"type": "integer", "minimum": 1, "maximum": 512},
+          "dtype": {"$ref": "#/components/schemas/LoraDType"},
+          "energy_threshold": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+          "non_matrix_policy": {"$ref": "#/components/schemas/LoraNonMatrixPolicy"},
+          "exact_only": {"type": "boolean"},
+          "seed": {"type": "integer", "minimum": 0},
+          "architecture": {"type": "string", "pattern": "^[a-z0-9_-]{1,64}$"}
+        }
+      },
+      "ScratchLoraExportRequest": {
+        "type": "object", "additionalProperties": false, "required": ["sha256"],
+        "properties": {
+          "sha256": {"$ref": "#/components/schemas/ScratchHash"},
+          "format": {"$ref": "#/components/schemas/LoraFormat", "default": "peft"},
+          "baseline": {"$ref": "#/components/schemas/LoraBaseline", "default": "root"},
+          "max_rank": {"type": "integer", "minimum": 1, "maximum": 512, "default": 64},
+          "dtype": {"$ref": "#/components/schemas/LoraDType", "default": "bf16"},
+          "energy_threshold": {"type": "number", "exclusiveMinimum": 0, "maximum": 1, "default": 1.0},
+          "non_matrix_policy": {"$ref": "#/components/schemas/LoraNonMatrixPolicy", "default": "error"},
+          "exact_only": {"type": "boolean", "default": false},
+          "seed": {"type": "integer", "minimum": 0, "default": 0},
+          "architecture": {"type": "string", "pattern": "^[a-z0-9_-]{1,64}$"}
+        }
+      },
+      "RotationListLoraExportRequest": {
+        "type": "object", "additionalProperties": false, "required": ["rotation_list_sha256", "base_model_id", "base_sha256"],
+        "properties": {
+          "rotation_list_sha256": {"$ref": "#/components/schemas/Sha256"},
+          "base_model_id": {"$ref": "#/components/schemas/Id"},
+          "base_sha256": {"$ref": "#/components/schemas/Sha256"},
+          "format": {"$ref": "#/components/schemas/LoraFormat", "default": "peft"},
+          "max_rank": {"type": "integer", "minimum": 1, "maximum": 512, "default": 64},
+          "dtype": {"$ref": "#/components/schemas/LoraDType", "default": "bf16"},
+          "energy_threshold": {"type": "number", "exclusiveMinimum": 0, "maximum": 1, "default": 1.0},
+          "exact_only": {"type": "boolean", "default": false},
+          "seed": {"type": "integer", "minimum": 0, "default": 0},
+          "architecture": {"type": "string", "pattern": "^[a-z0-9_-]{1,64}$"}
+        }
+      },
+      "RegisterLoraExportRequest": {
+        "type": "object", "additionalProperties": false, "required": ["manifest_sha256"],
+        "properties": {
+          "manifest_sha256": {"$ref": "#/components/schemas/Sha256"},
+          "name": {"$ref": "#/components/schemas/Name"},
+          "formats": {"type": "array", "minItems": 1, "maxItems": 2, "uniqueItems": true, "items": {"enum": ["peft", "gguf"]}}
+        }
+      },
+      "LoraArtifactFile": {
+        "type": "object", "additionalProperties": false, "required": ["path", "sha256", "bytes"],
+        "properties": {
+          "path": {"type": "string"},
+          "sha256": {"$ref": "#/components/schemas/Sha256"},
+          "bytes": {"type": "integer", "minimum": 1}
+        }
+      },
+      "LoraTensorMetrics": {
+        "type": "object", "additionalProperties": false,
+        "required": ["name", "shape", "source_dtype", "is_moe_3d", "method", "rank", "exact", "delta_frobenius", "frobenius_error", "relative_frobenius_error", "max_abs_error", "energy_retained"],
+        "properties": {
+          "name": {"type": "string"},
+          "shape": {"type": "array", "items": {"type": "integer", "minimum": 1}},
+          "source_dtype": {"type": "string"},
+          "is_moe_3d": {"type": "boolean"},
+          "method": {"type": "string"},
+          "rank": {"type": "integer", "minimum": 1},
+          "exact": {"type": "boolean"},
+          "delta_frobenius": {"type": "number"},
+          "frobenius_error": {"type": "number"},
+          "relative_frobenius_error": {"type": "number"},
+          "max_abs_error": {"type": "number"},
+          "energy_retained": {"type": "number"},
+          "gguf_name": {"type": "string"}
+        }
+      },
+      "LoraSkippedTensor": {
+        "type": "object", "additionalProperties": false, "required": ["name", "shape", "dtype", "reason", "delta_l2"],
+        "properties": {
+          "name": {"type": "string"},
+          "shape": {"type": "array", "items": {"type": "integer", "minimum": 0}},
+          "dtype": {"type": "string"},
+          "reason": {"type": "string"},
+          "delta_l2": {"type": "number"}
+        }
+      },
+      "LoraExportReport": {
+        "type": "object", "additionalProperties": false,
+        "required": ["schema", "qualification", "base_sha256", "revision_sha256", "options", "files", "tensors", "skipped", "max_rank_used", "all_exact", "worst_relative_frobenius_error", "worst_max_abs_error", "total_parameters", "manifest_sha256"],
+        "properties": {
+          "schema": {"const": "brewery.lora-export.v1"},
+          "qualification": {"const": "not release-qualified"},
+          "base_sha256": {"$ref": "#/components/schemas/Sha256"},
+          "revision_sha256": {"$ref": "#/components/schemas/Sha256"},
+          "options": {"$ref": "#/components/schemas/LoraExportOptions"},
+          "architecture": {"type": "string"},
+          "peft_dir": {"type": "string"},
+          "gguf_file": {"type": "string"},
+          "files": {"type": "array", "items": {"$ref": "#/components/schemas/LoraArtifactFile"}},
+          "tensors": {"type": "array", "items": {"$ref": "#/components/schemas/LoraTensorMetrics"}},
+          "skipped": {"type": "array", "items": {"$ref": "#/components/schemas/LoraSkippedTensor"}},
+          "max_rank_used": {"type": "integer", "minimum": 1},
+          "all_exact": {"type": "boolean"},
+          "worst_relative_frobenius_error": {"type": "number"},
+          "worst_max_abs_error": {"type": "number"},
+          "total_parameters": {"type": "integer", "minimum": 0},
+          "manifest_sha256": {"$ref": "#/components/schemas/Sha256"}
+        }
+      },
+      "LoraExport": {
+        "type": "object", "additionalProperties": false,
+        "required": ["id", "schema", "qualification", "source_kind", "base_model_id", "host", "created_at_ms", "library_model_ids", "report"],
+        "properties": {
+          "id": {"$ref": "#/components/schemas/Id"},
+          "schema": {"const": "brewery.lora-export.v1"},
+          "qualification": {"const": "not release-qualified"},
+          "source_kind": {"enum": ["scratch_standalone", "scratch_indexed_hf", "rotation_list_standalone", "rotation_list_indexed_hf"]},
+          "scratch_id": {"$ref": "#/components/schemas/Id"},
+          "rotation_list_id": {"$ref": "#/components/schemas/Id"},
+          "base_model_id": {"$ref": "#/components/schemas/Id"},
+          "host": {"$ref": "#/components/schemas/HostId"},
+          "created_at_ms": {"$ref": "#/components/schemas/UnixMillis"},
+          "job_id": {"$ref": "#/components/schemas/Id"},
+          "library_model_ids": {"type": "object", "additionalProperties": {"$ref": "#/components/schemas/Id"}},
+          "report": {"$ref": "#/components/schemas/LoraExportReport"}
         }
       }
     }

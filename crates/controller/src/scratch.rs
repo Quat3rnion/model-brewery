@@ -56,6 +56,8 @@ pub(crate) mod indexed;
 pub(crate) mod jobs;
 #[path = "scratch_locate.rs"]
 pub(crate) mod locate;
+#[path = "scratch_lora.rs"]
+pub(crate) mod lora;
 #[path = "scratch_merge.rs"]
 mod merge;
 #[path = "scratch_neuron_scores.rs"]
@@ -394,6 +396,17 @@ pub fn router() -> Router<Arc<App>> {
         .route("/scratch/{id}/delta", get(delta))
         .route("/scratch/{id}/revert_indexed", post(indexed::revert))
         .route("/scratch/{id}/gguf", post(jobs::convert))
+        .route(
+            "/scratch/{id}/lora",
+            get(lora::list_for_scratch).post(lora::export_from_scratch),
+        )
+        .route(
+            "/rotation-lists/{id}/lora",
+            post(lora::export_from_rotation_list),
+        )
+        .route("/lora-exports", get(lora::list_all))
+        .route("/lora-exports/{id}", get(lora::get_one))
+        .route("/admin/lora-exports/{id}/register", post(lora::register))
         .merge(rotation_search::router())
         .route("/scratch/{id}/judge_answers", post(answers::submit))
         .route("/scratch/{id}/score_neurons", post(neuron_scores::submit))

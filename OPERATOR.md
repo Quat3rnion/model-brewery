@@ -2519,9 +2519,9 @@ Job kinds that you can submit (`JobKind`):
 | `strata_inspect` | see `NewJob` |
 | `strata_verify` | `StrataVerifyOptions` |
 
-Job kinds that only the controller makes: `scratch_gguf`, `scratch_checks`, `scratch_locate_edit`, `scratch_hgn_ablation`, `scratch_hgn_checks`, `scratch_indexed_hf`, `weight_spectra`, `scratch_answer_check`, `scratch_neuron_score`, `search_ablation`, `screen_ablation`, `screen_hgn_ablation`, `qwen4_ablation_screen`, `heretic`, `heretic_reproduce`, `contrastive_lora`, `imported_direction`, `runtime`, `weight_prepare`.
+Job kinds that only the controller makes: `scratch_gguf`, `scratch_checks`, `scratch_locate_edit`, `scratch_hgn_ablation`, `scratch_hgn_checks`, `scratch_indexed_hf`, `scratch_export_lora`, `weight_spectra`, `scratch_answer_check`, `scratch_neuron_score`, `search_ablation`, `screen_ablation`, `screen_hgn_ablation`, `qwen4_ablation_screen`, `heretic`, `heretic_reproduce`, `contrastive_lora`, `imported_direction`, `runtime`, `weight_prepare`.
 
-Model and input kinds (`ModelKind`): `gguf`, `hf`, `safetensors`, `weights`, `hgn`, `hgn-archive`, `brewery-bundle`, `hgn-v2`, `ht43`, `gsm8k-baseline`, `gsm8k-predictions`, `gsm8k-evaluation`, `assets`, `imatrix`, `imatrix-calibration`, `ngram`, `vision`, `mtp`, `weight-calibration`, `qsa-corpus`, `qsa-indexer`, `strata`.
+Model and input kinds (`ModelKind`): `gguf`, `hf`, `safetensors`, `weights`, `hgn`, `hgn-archive`, `brewery-bundle`, `hgn-v2`, `ht43`, `gsm8k-baseline`, `gsm8k-predictions`, `gsm8k-evaluation`, `assets`, `imatrix`, `imatrix-calibration`, `ngram`, `vision`, `mtp`, `weight-calibration`, `qsa-corpus`, `qsa-indexer`, `strata`, `lora`, `lora-gguf`.
 
 Change feed kinds (`ChangeEvent`): `job.created`, `job.updated`, `model.created`, `model.updated`, `model.deleted`, `prompt.created`, `prompt.updated`, `prompt.deleted`, `conversion.created`, `conversion.updated`, `scratch.created`, `scratch.updated`, `finding.created`, `finding.updated`, `flow.created`, `flow.updated`, `hosts.changed`.
 <!-- /contract:kinds -->
@@ -2963,6 +2963,45 @@ versions are in the provenance as for other edits.
 To compare a published list with published weights without a model download,
 run `python3 -B qualification/rotation_parity.py --experts 6`. It reads single
 experts by HTTP range. It is opt-in and is not a release qualification.
+
+### Export modifications as LoRA adapters
+
+Model Brewery can export float-weight modifications from standalone SafeTensors
+or indexed Hugging Face scratch revisions (including Rogue neuron rotations,
+Heretic runs, directional ablation, ROME, MEMIT, AlphaEdit, pruning, merges,
+and multi-step scratch chains) as standalone PEFT SafeTensors (`peft`),
+llama.cpp GGUF v3 LoRA (`gguf`), or both (`both`). You can also export a stored
+Rogue rotation list directly against its Library base model without copying
+shards into scratch. Native HGN scratch revisions do not support LoRA export.
+
+- **From a scratch revision:** send `POST /api/scratch/{id}/lora` (or use
+  **Export as LoRA** in **Edits**, or the `export_scratch_lora` MCP tool) with
+  the pinned revision `sha256`, `format` (`peft`, `gguf`, or `both`), `baseline`
+  (`root` to collapse a chain against the Library base, or `parent` for one
+  step), `max_rank` (`1` to `512`, default `64`), `dtype` (`bf16`, `f16`, or
+  `f32`), and optional `energy_threshold`, `non_matrix_policy` (`error` or
+  `skip`), `exact_only`, and `architecture`.
+- **Directly from a Rogue rotation list:** send
+  `POST /api/rotation-lists/{id}/lora` (or use **Export a Rogue list directly as
+  LoRA** under **Rotation lists** in **Edits**, or `export_rotation_lora` over
+  MCP) with `rotation_list_sha256`, `base_model_id`, and `base_sha256`.
+- **Factorization:** sparse column or row edits (such as Rogue 90 degree column
+  rotations) export with exact sparse factors when touched columns fit within
+  `max_rank`. Dense or low-rank deltas use exact thin SVD or deterministic
+  seeded randomized SVD with balanced singular-value factors. Every receipt
+  records per-tensor rank, exactness, Frobenius and max absolute reconstruction
+  error, energy retained, and SHA-256 digests.
+- **3D MoE experts:** for indexed Qwen4 MoE checkpoints, fused 3D expert tensors
+  (`experts.down_proj`) export as PEFT `ParamWrapper` (`target_parameters`,
+  expert-major `lora_A`, rank-major `lora_B`) and GGUF 3D tensors
+  (`blk.{L}.ffn_down_exps.weight.lora_a` and `.lora_b`).
+- **Worker protocol and trust boundary:** indexed HF exports on a remote editor
+  require worker protocol `10` (`scratch_export_lora`). Exported adapters stay
+  private on the producing host until an operator registers them in the Library
+  via **Register in Library** in **Edits** or
+  `POST /api/admin/lora-exports/{id}/register` with the pinned
+  `manifest_sha256`, creating `lora` (PEFT directory) and/or `lora-gguf` (GGUF
+  file) Library entries. Exported LoRA adapters are not release-qualified.
 
 ### Export a fitted direction as a v2 bundle
 

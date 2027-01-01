@@ -525,6 +525,7 @@ fn stage(cfg: &Config, action: &str, dest: &str, id: &str, job: Job) -> Wire<Rep
         brewery_worker::hgn_edit::JOB
             | brewery_worker::hgn_checks::JOB
             | brewery_worker::weight_source::scratch::indexed::JOB
+            | brewery_worker::weight_source::scratch::lora::JOB
     ) {
         ensure_wire(
             action == "start" && job.inputs.len() == 1 && job.inputs[0].host == dest,

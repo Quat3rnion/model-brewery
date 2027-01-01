@@ -35,10 +35,10 @@ describe('parseScratchList', () => {
 describe('steps of a format', () => {
   it('offers no step that the controller refuses', () => {
     const steps = (r: ScratchRevision) => { const { note, ...rest } = formatSteps(r); return rest; };
-    expect(steps(revision('direct'))).toEqual({ compare: true, spectra: true, checks: true });
-    expect(steps(revision('ablate_direction', { indexed_hf: { editor: 'e' } }, { kind: 'scratch_indexed_hf' }))).toEqual({ compare: false, spectra: false, checks: false });
-    expect(steps(revision('ablate_direction', {}, { kind: 'scratch_hgn' }))).toEqual({ compare: false, spectra: false, checks: true });
-    expect(steps(revision('compile_program', { compiled_program: {} }))).toEqual({ compare: false, spectra: true, checks: true });
+    expect(steps(revision('direct'))).toEqual({ compare: true, spectra: true, checks: true, exportLora: true });
+    expect(steps(revision('ablate_direction', { indexed_hf: { editor: 'e' } }, { kind: 'scratch_indexed_hf' }))).toEqual({ compare: false, spectra: false, checks: false, exportLora: true });
+    expect(steps(revision('ablate_direction', {}, { kind: 'scratch_hgn' }))).toEqual({ compare: false, spectra: false, checks: true, exportLora: false });
+    expect(steps(revision('compile_program', { compiled_program: {} }))).toEqual({ compare: false, spectra: true, checks: true, exportLora: false });
   });
   it('names the children that block a discard', () => {
     const child = (id: string) => revision('direct', { parent_id: 'rev-1' }, { id });

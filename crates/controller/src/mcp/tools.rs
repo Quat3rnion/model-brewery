@@ -163,6 +163,15 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("plan_experts", "post", "/api/scratch/experts/{id}/plan"),
     ("prune_experts", "post", "/api/scratch/experts/{id}/prune"),
     ("convert_scratch_gguf", "post", "/api/scratch/{id}/gguf"),
+    ("export_scratch_lora", "post", "/api/scratch/{id}/lora"),
+    ("list_scratch_loras", "get", "/api/scratch/{id}/lora"),
+    (
+        "export_rotation_lora",
+        "post",
+        "/api/rotation-lists/{id}/lora",
+    ),
+    ("list_lora_exports", "get", "/api/lora-exports"),
+    ("get_lora_export", "get", "/api/lora-exports/{id}"),
     ("discard_scratch", "post", "/api/scratch/{id}/discard"),
     ("judge_answers", "post", "/api/scratch/{id}/judge_answers"),
     ("score_neurons", "post", "/api/scratch/{id}/score_neurons"),
@@ -251,6 +260,8 @@ const LISTS: &[(&str, &str)] = &[
     ("list_interventions", "interventions"),
     ("list_rotation_lists", "rotation_lists"),
     ("list_rotation_searches", "rotation_searches"),
+    ("list_lora_exports", "lora_exports"),
+    ("list_scratch_loras", "lora_exports"),
 ];
 
 /// Reads that can return more than one agent turn holds. They take `pointer`.
@@ -266,6 +277,7 @@ const PARTIAL: &[&str] = &[
     "get_flow",
     "get_gguf_catalog",
     "get_job",
+    "get_lora_export",
     "get_profile_catalog",
     "get_rotation_search",
     "get_scratch",
@@ -600,6 +612,21 @@ impl Server {
                 }
                 "export_control_vector" => {
                     "Check that an intervention version can export as a llama.cpp control vector, and return its relative download URL."
+                }
+                "export_scratch_lora" => {
+                    "Export a scratch revision's weight modifications (Rogue rotations, Heretic, directional ablation, ROME/MEMIT/AlphaEdit, merges, pruning) as a standalone PEFT SafeTensors and/or GGUF LoRA adapter. baseline root (default) diffs against the Library root; parent diffs one step. Standalone SafeTensors returns the verified export immediately; remote-editor indexed HF queues a protocol 10 job (poll get_job for export_id). Registering the export into the Library is operator-only in the web app. Not release-qualified."
+                }
+                "export_rotation_lora" => {
+                    "Export a stored Rogue rotation list directly as a lossless PEFT and/or GGUF LoRA adapter against a pinned Library safetensors or indexed HF Qwen4 MoE base model without copying shards. Poll get_job when queued on a remote editor. Not release-qualified."
+                }
+                "list_scratch_loras" => {
+                    "List verified LoRA exports created from one scratch revision, newest first."
+                }
+                "list_lora_exports" => {
+                    "List all verified LoRA exports across scratch revisions and rotation lists, newest first."
+                }
+                "get_lora_export" => {
+                    "Read one verified LoRA export with per-tensor ranks, exactness flags, reconstruction errors, file SHA-256 digests, and registered Library model IDs."
                 }
                 _ => &route.description,
             };

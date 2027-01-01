@@ -52,6 +52,12 @@
 | `memitEdit` | `memit_edit` |
 | `alphaEdit` | `alphaedit_edit` |
 | `convertScratchGguf` | `convert_scratch_gguf` |
+| `exportScratchLora` | `export_scratch_lora` |
+| `listScratchLoras` | `list_scratch_loras` |
+| `exportRotationListLora` | `export_rotation_lora` |
+| `listLoraExports` | `list_lora_exports` |
+| `getLoraExport` | `get_lora_export` |
+| `registerLoraExport` | Excluded: Operator registers exported LoRA adapters in the Library. |
 | `judgeScratchAnswers` | `judge_answers` |
 | `scoreScratchNeurons` | `score_neurons` |
 | `listAnswerRuns` | `get_answer_runs` |

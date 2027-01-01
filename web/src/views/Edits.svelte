@@ -35,6 +35,7 @@
   import JudgeAnswers from '../components/trace/JudgeAnswers.svelte';
   import RotateNeurons from '../components/trace/RotateNeurons.svelte';
   import RotationLists from '../components/trace/RotationLists.svelte';
+  import LoraExportPanel from '../components/trace/LoraExportPanel.svelte';
   import type { RotationList } from '../lib/contract.gen';
   import DiscardFiles from '../components/trace/DiscardFiles.svelte';
   import DiscardRevision from '../components/trace/DiscardRevision.svelte';
@@ -551,6 +552,9 @@
           {/if}
           {#if !removed}
             {#key selected.id}<RotateNeurons rev={selected} lists={rotations ?? []} {picked} onrotated={() => void poll.refresh()} />{/key}
+            {#if formatSteps(selected).exportLora}
+              {#key selected.id}<LoraExportPanel rev={selected} onexported={() => void poll.refresh()} />{/key}
+            {/if}
           {/if}
           {#if selected.state === 'scratch' && !published.has(selected.id)}
             <div class="discard">
@@ -565,7 +569,7 @@
 
   {#if selected && selected.files_discarded_at_ms === undefined && formatSteps(selected).spectra}<WeightHealth rev={selected} revisions={allRevisions} />{/if}
 
-  <RotationLists lists={rotations} error={rotationError} onchanged={loadRotations} />
+  <RotationLists lists={rotations} {models} error={rotationError} onchanged={loadRotations} />
 
   <section class="panel" aria-labelledby="ed-td-h">
     <header><h2 id="ed-td-h">Trace diff</h2></header>

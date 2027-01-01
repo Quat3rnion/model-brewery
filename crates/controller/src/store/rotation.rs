@@ -1,6 +1,6 @@
 use super::{Result, Store, encode, read_list, read_one};
 use crate::rotation_lists::Artifact;
-use brewery_worker::weight_source::scratch::{indexed, rotation::Pair};
+use brewery_worker::weight_source::scratch::{indexed, lora, rotation::Pair};
 use rusqlite::{Connection, OptionalExtension as _, params};
 use serde_json::Value;
 
@@ -63,9 +63,11 @@ impl Store {
                       OR json_extract(body,'$.files_discarded_at_ms') IS NOT NULL))
              OR EXISTS(SELECT 1 FROM jobs
                  WHERE state IN ('queued','running')
-                 AND json_extract(body,'$.kind') = ?2
-                 AND json_extract(envelope,'$.options.rotation.list_id') = ?1)",
-            params![id, indexed::JOB],
+                 AND ((json_extract(body,'$.kind') = ?2
+                       AND json_extract(envelope,'$.options.rotation.list_id') = ?1)
+                      OR (json_extract(body,'$.kind') = ?3
+                          AND json_extract(envelope,'$.options.rotation_list_id') = ?1)))",
+            params![id, indexed::JOB, lora::JOB],
             |row| row.get(0),
         )?)
     }

@@ -41,6 +41,8 @@ const ANSWERS_PROTOCOL: u32 = 5;
 pub(crate) const DEVICE_PROTOCOL: u32 = 8;
 /// Scores of a chosen device in float32.
 pub(crate) const SCORE_PROTOCOL: u32 = 9;
+/// LoRA adapter export from indexed HF scratch or rotation lists.
+pub(crate) const LORA_EXPORT_PROTOCOL: u32 = 10;
 /// The error of a job that a restart left unstarted. Nothing runs for it.
 pub(crate) const NEVER_RAN: &str =
     "Interrupted job was not running on its worker; not restarted automatically";
@@ -560,6 +562,9 @@ impl Dispatcher {
                 }
                 if job.kind == brewery_worker::weight_source::scratch::indexed::JOB {
                     return crate::scratch::indexed::wire(envelope);
+                }
+                if job.kind == brewery_worker::weight_source::scratch::lora::JOB {
+                    return crate::scratch::lora::wire(envelope);
                 }
                 if !envelope.scratch_pins.is_empty()
                     && matches!(envelope.inputs.as_slice(), [i] if brewery_worker::qwen4_direction::job(&job.kind, &i.kind))
@@ -1580,7 +1585,9 @@ async fn drive(
                 || rotates(job, &envelope)
                 || matches!(
                     job.kind.as_str(),
-                    brewery_worker::judge::JOB | brewery_worker::neuron_score::JOB
+                    brewery_worker::judge::JOB
+                        | brewery_worker::neuron_score::JOB
+                        | brewery_worker::weight_source::scratch::lora::JOB
                 ))
         {
             let protocol = dispatch.worker_protocol(job).await;
@@ -1594,6 +1601,21 @@ async fn drive(
                         update_worker(job)
                     )),
                     Some("setting_unavailable"),
+                );
+            }
+            if job.kind == brewery_worker::weight_source::scratch::lora::JOB
+                && protocol.is_some_and(|p| p < LORA_EXPORT_PROTOCOL)
+            {
+                return update(
+                    app,
+                    job,
+                    State::Failed,
+                    "The worker is too old for this job",
+                    Some(format!(
+                        "worker_update_required: LoRA export needs a newer worker. {}",
+                        update_worker(job)
+                    )),
+                    None,
                 );
             }
             if job.kind == brewery_worker::neuron_score::JOB

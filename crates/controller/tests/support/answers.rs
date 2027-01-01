@@ -108,7 +108,7 @@ fn mock_answers(t: &Test) {
     let branch = format!(
         r#"set -eu
 if [ "$1" = answers ]; then exec python3 {root}/mock-answers.py {root} rpc; fi
-if [ "$1" = protocol ]; then printf '{{"protocol":%s}}\n' "$(cat {root}/protocol 2>/dev/null || echo 9)"; exit; fi
+if [ "$1" = protocol ]; then printf '{{"protocol":%s}}\n' "$(cat {root}/protocol 2>/dev/null || echo 10)"; exit; fi
 "#
     );
     let mut script = script.replacen("set -eu\n", &branch, 1);

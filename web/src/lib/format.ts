@@ -225,6 +225,8 @@ export function kindLabel(kind: string): string {
   if (kind === 'hgn-archive') return 'Structural HGN archive';
   if (kind === 'strata') return 'STRATA pack';
   if (kind === 'gsm8k-evaluation') return 'GSM8K evaluation results';
+  if (kind === 'lora') return 'PEFT LoRA adapter';
+  if (kind === 'lora-gguf') return 'GGUF LoRA adapter';
   return MODEL_KINDS.find((k) => k.value === kind)?.label ?? kind;
 }
 
@@ -266,6 +268,7 @@ const KIND_TITLES = {
   search_ablation: 'Ablation search',
   screen_hgn_ablation: 'HGN ablation screen',
   scratch_indexed_hf: 'Scratch edit (indexed HF)',
+  scratch_export_lora: 'Export LoRA adapter',
   scratch_hgn_ablation: 'Scratch HGN ablation',
   scratch_hgn_checks: 'Scratch HGN checks',
   scratch_locate_edit: 'Locate edit',

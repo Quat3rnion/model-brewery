@@ -1,13 +1,16 @@
 <script lang="ts">
   // The imported rotation lists, the import of a list file and the removal of an unused list.
   import { api } from '../../lib/api';
-  import type { RotationList } from '../../lib/contract.gen';
+  import type { LoraDType, LoraFormat, RotationList } from '../../lib/contract.gen';
+  import type { Model } from '../../lib/types';
   import { formatTime, shortHash } from '../../lib/format';
+  import { isLoraExportReply } from '../../lib/lora';
   import { Submission } from '../../lib/submit.svelte';
   import Confirm from '../Confirm.svelte';
+  import JobLink from '../JobLink.svelte';
   import Submit from '../Submit.svelte';
 
-  let { lists, error, onchanged }: { lists: RotationList[] | null; error: string | null; onchanged: () => void } = $props();
+  let { lists, models = [], error, onchanged }: { lists: RotationList[] | null; models?: Model[]; error: string | null; onchanged: () => void } = $props();
   const uid = $props.id();
   // The limit of the import route.
   const MAX_FILE = 8 << 20;
@@ -18,6 +21,59 @@
   let imported = $state<RotationList | null>(null);
   let heading: HTMLElement | undefined = $state();
   const submission = new Submission();
+  const exportSub = new Submission();
+  let expListId = $state('');
+  let expModelId = $state('');
+  let expBaseSha = $state('');
+  let expFormat = $state<LoraFormat>('peft');
+  let expDType = $state<LoraDType>('bf16');
+  let expRank = $state('64');
+  let expArch = $state('');
+  let expStatus = $state('');
+  let expJobId = $state<string | null>(null);
+
+  const compatibleModels = $derived(models.filter((m) => m.kind === 'safetensors' || m.kind === 'hf'));
+  const selectedList = $derived(lists?.find((l) => l.id === expListId) ?? null);
+  const selectedModel = $derived(compatibleModels.find((m) => m.id === expModelId) ?? null);
+  $effect(() => {
+    if (selectedModel?.sha256 && !expBaseSha) expBaseSha = selectedModel.sha256;
+  });
+  const exportBlockers = $derived([
+    ...(!selectedList ? ['Select a rotation list.'] : []),
+    ...(!selectedModel ? ['Select a standalone SafeTensors or indexed HF base model.'] : []),
+    ...(!/^[a-f0-9]{64}$/.test(expBaseSha.trim()) ? ['Enter the 64-character base SHA-256.'] : []),
+    ...(!Number.isInteger(Number(expRank)) || Number(expRank) < 1 || Number(expRank) > 512 ? ['Max rank must be from 1 to 512.'] : []),
+  ]);
+
+  async function runDirectExport(event: MouseEvent) {
+    if (exportBlockers.length || !selectedList || !selectedModel) return;
+    expStatus = '';
+    expJobId = null;
+    const arch = expArch.trim();
+    const req = {
+      rotation_list_sha256: selectedList.sha256,
+      base_model_id: selectedModel.id,
+      base_sha256: expBaseSha.trim(),
+      format: expFormat,
+      max_rank: Number(expRank),
+      dtype: expDType,
+      ...(arch ? { architecture: arch } : {}),
+    };
+    const reply = await exportSub.send(
+      `edits.rotation-lora:${selectedList.id}`,
+      req,
+      (body, key) => api.exportRotationListLora(selectedList.id, body, key.replace(/^conv-/, 'rlora-')),
+      event,
+    );
+    if (!reply) return;
+    if (isLoraExportReply(reply)) {
+      expStatus = `Exported lossless Rogue LoRA ${reply.id} (${reply.report.tensors.length} tensors, max rank ${reply.report.max_rank_used}). Not release-qualified.`;
+    } else {
+      expJobId = reply.id;
+      expStatus = 'Queued direct Rogue LoRA export on the remote editor.';
+    }
+    onchanged();
+  }
   const blockers = $derived([
     ...(!file ? ['Select a list file.'] : file.size > MAX_FILE ? ['The list file exceeds 8 MiB.'] : []),
     ...(!name.trim() ? ['Enter a name.'] : []),
@@ -98,6 +154,67 @@
         {#if submission.error}<p class="note bad small" role="alert">{submission.error}</p>{/if}
       </div>
     </details>
+    {#if lists?.length}
+      <details class="disclosure">
+        <summary><span class="small t">Export a Rogue list directly as LoRA</span></summary>
+        <div class="stack body">
+          <p class="small muted">
+            Build an exact PEFT and/or GGUF LoRA directly from a stored rotation list and its Library base model without copying shards into scratch. Not release-qualified.
+          </p>
+          <div class="grid-2">
+            <div class="field">
+              <label for="{uid}-elist">Rotation list to export</label>
+              <select id="{uid}-elist" class="input" bind:value={expListId}>
+                <option value="">Select a list</option>
+                {#each lists as l (l.id)}<option value={l.id}>{l.name} ({l.pairs} pairs)</option>{/each}
+              </select>
+            </div>
+            <div class="field">
+              <label for="{uid}-emodel">Base model</label>
+              <select id="{uid}-emodel" class="input" bind:value={expModelId} onchange={() => { expBaseSha = selectedModel?.sha256 ?? ''; }}>
+                <option value="">Select SafeTensors or HF model</option>
+                {#each compatibleModels as m (m.id)}<option value={m.id}>{m.name ?? m.id} ({m.kind} · {m.host})</option>{/each}
+              </select>
+            </div>
+            <div class="field">
+              <label for="{uid}-esha">Base SHA-256</label>
+              <input id="{uid}-esha" class="input mono" bind:value={expBaseSha} placeholder="64-character SHA-256" autocomplete="off" />
+            </div>
+            <div class="field">
+              <label for="{uid}-efmt">Format</label>
+              <select id="{uid}-efmt" class="input" bind:value={expFormat}>
+                <option value="peft">PEFT SafeTensors</option>
+                <option value="gguf">GGUF LoRA</option>
+                <option value="both">Both (PEFT + GGUF)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="{uid}-edtype">Storage dtype</label>
+              <select id="{uid}-edtype" class="input" bind:value={expDType}>
+                <option value="bf16">BF16</option>
+                <option value="f16">F16</option>
+                <option value="f32">F32</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="{uid}-erank">Max rank</label>
+              <input id="{uid}-erank" class="input num" type="number" min="1" max="512" bind:value={expRank} />
+            </div>
+            <div class="field">
+              <label for="{uid}-earch">GGUF architecture <span class="muted">(optional)</span></label>
+              <input id="{uid}-earch" class="input mono" bind:value={expArch} placeholder="Auto from config.json" autocomplete="off" />
+            </div>
+          </div>
+          <Submit blockers={exportBlockers} busy={exportSub.busy} onclick={runDirectExport} variant="secondary">Export Rogue LoRA</Submit>
+          {#if exportSub.error}<p class="note bad small" role="alert">{exportSub.error}</p>{/if}
+          {#if expStatus}
+            <p class="small" role="status">
+              {expStatus}{#if expJobId} · <JobLink id={expJobId} label="Export job" />{/if}
+            </p>
+          {/if}
+        </div>
+      </details>
+    {/if}
     <p class="small" role="status">{imported ? `Imported ${imported.name}: ${imported.pairs} pairs.` : ''}</p>
   </div>
 </section>

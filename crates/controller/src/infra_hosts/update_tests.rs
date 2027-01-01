@@ -30,7 +30,7 @@ with (here / "probed").open("a") as f:
 if (here / "broken").exists():
     sys.exit(1)
 if sys.argv[1] == "protocol":
-    print(json.dumps({"protocol": 2 if (here / "old").exists() else 9}))
+    print(json.dumps({"protocol": 2 if (here / "old").exists() else 10}))
 else:
     print(json.dumps({"state": "missing"}))
 "#,

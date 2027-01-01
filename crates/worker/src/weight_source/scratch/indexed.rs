@@ -19,7 +19,7 @@ pub const JOB: &str = "scratch_indexed_hf";
 pub const PRIVATE: &str = "brewery-private-hf-scratch";
 pub const GGUF_SOURCE: &str = "indexed_scratch_gguf_source";
 pub const DELTA: &str = "indexed-delta.bin";
-const MAX_TILE: usize = 32 << 20;
+pub(super) const MAX_TILE: usize = 32 << 20;
 const EMBEDDING: &str = "model.language_model.embed_tokens.weight";
 
 pub fn private_path(path: &Path) -> bool {
@@ -361,9 +361,9 @@ fn qwen4(model: &mut Checkpoint) -> Result<Config> {
 /// The column pairs of each expert matrix of each tensor that a rotation list
 /// changes. Columns 0 to E x I - 1 are expert c / I, column c % I, of the fused
 /// down projection. Later columns are the shared expert.
-type Rotated = BTreeMap<String, Vec<Vec<(usize, usize)>>>;
+pub(super) type Rotated = BTreeMap<String, Vec<Vec<(usize, usize)>>>;
 
-fn rotated(model: &mut Checkpoint, rotation: &rotation::Rotation) -> Result<Rotated> {
+pub(super) fn rotated(model: &mut Checkpoint, rotation: &rotation::Rotation) -> Result<Rotated> {
     let text = qwen4(model)?.text_config;
     let hidden = text.hidden_size;
     // The expert count and width of one BF16 down projection.

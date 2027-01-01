@@ -241,6 +241,8 @@ export async function startController(assets) {
     }
 
     if (method === 'GET' && /^\/api\/scratch\/[^/]+\/answer-runs$/.test(path)) return json([]);
+    if (method === 'GET' && /^\/api\/scratch\/[^/]+\/lora$/.test(path)) return json({ lora_exports: [] });
+    if (method === 'GET' && path === '/api/lora-exports') return json({ lora_exports: [] });
     if (method === 'GET' && path === '/api/rotation-searches') return json([]);
 
     const liveRunMatch = /^\/api\/live\/self-edit\/([^/]+)(\/cancel)?$/.exec(path);
