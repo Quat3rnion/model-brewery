@@ -344,6 +344,9 @@ class TestLiveProbe(unittest.TestCase):
             self.assertFalse(rows["zero_b.weight"]["mapped"])
             self.assertFalse(rows["repacked.weight"]["mapped"])
             self.assertFalse(rows["repacked.weight"]["editable"])
+            editable_page = session.list_tensors(0, 64, None, editable_only=True)
+            self.assertEqual(editable_page["total"], 1)
+            self.assertEqual([r["name"] for r in editable_page["tensors"]], ["uniq.weight"])
             self.assertFalse(backend.crossed_page)
             self.assertLessEqual(backend.max_chunk_seen, 4096)
 

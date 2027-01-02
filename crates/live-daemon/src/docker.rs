@@ -457,8 +457,10 @@ impl ProbeTransport for StdioProbe {
     fn call(&self, op: &str, params: Value) -> BoxFuture<'_, Result<Value, ProbeCallError>> {
         let op = op.to_owned();
         Box::pin(async move {
+            const MAX_STALE_REPLIES: usize = 32;
             let mut inner = self.inner.lock().await;
-            let id = format!("r{}", inner.next_id);
+            let req_num = inner.next_id;
+            let id = format!("r{req_num}");
             inner.next_id += 1;
             let req_line = serde_json::to_string(&json!({
                 "id": id,
@@ -489,25 +491,49 @@ impl ProbeTransport for StdioProbe {
                 code: "probe_io".into(),
                 message: e.to_string(),
             })?;
-            let mut resp_line = String::new();
-            let n = inner
-                .stdout
-                .read_line(&mut resp_line)
-                .await
-                .map_err(|e| ProbeCallError {
-                    code: "probe_io".into(),
-                    message: e.to_string(),
-                })?;
-            if n == 0 {
-                return Err(ProbeCallError {
-                    code: "probe_exited".into(),
-                    message: "live probe exited before replying".into(),
-                });
-            }
-            let resp: Value = serde_json::from_str(&resp_line).map_err(|e| ProbeCallError {
-                code: "invalid_probe_reply".into(),
-                message: e.to_string(),
-            })?;
+            let mut skipped = 0usize;
+            let resp: Value =
+                loop {
+                    let mut resp_line = String::new();
+                    let n = inner.stdout.read_line(&mut resp_line).await.map_err(|e| {
+                        ProbeCallError {
+                            code: "probe_io".into(),
+                            message: e.to_string(),
+                        }
+                    })?;
+                    if n == 0 {
+                        return Err(ProbeCallError {
+                            code: "probe_exited".into(),
+                            message: "live probe exited before replying".into(),
+                        });
+                    }
+                    let parsed: Value =
+                        serde_json::from_str(&resp_line).map_err(|e| ProbeCallError {
+                            code: "invalid_probe_reply".into(),
+                            message: e.to_string(),
+                        })?;
+                    let resp_id = parsed.get("id").and_then(Value::as_str);
+                    if resp_id == Some(id.as_str()) {
+                        break parsed;
+                    }
+                    // Discard stale replies left in the stdout pipe by a previously timed-out or
+                    // cancelled request (strictly older `r<k>` IDs) instead of desyncing framing.
+                    let is_older = resp_id
+                        .and_then(|s| s.strip_prefix('r'))
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .is_some_and(|k| k < req_num);
+                    if is_older && skipped < MAX_STALE_REPLIES {
+                        skipped += 1;
+                        continue;
+                    }
+                    return Err(ProbeCallError {
+                        code: "invalid_probe_reply".into(),
+                        message: format!(
+                            "probe reply id mismatch: expected {id}, got {}",
+                            resp_id.unwrap_or("<missing>")
+                        ),
+                    });
+                };
             if resp.get("ok").and_then(Value::as_bool) == Some(true) {
                 Ok(resp.get("result").cloned().unwrap_or(Value::Null))
             } else {
@@ -1083,6 +1109,23 @@ mod tests {
         let probe = StdioProbe::spawn(cmd).await.unwrap();
         let err = probe.call("nonexistent_op", json!({})).await.unwrap_err();
         assert_eq!(err.code, "unknown_op");
+        probe.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stdio_probe_skips_stale_reply_ids_until_matching_id() {
+        let script = r#"import json, sys
+sys.stdin.readline()
+for line in sys.stdin:
+    req = json.loads(line)
+    print(json.dumps({"id": "r0", "ok": True, "result": {"stale": True}}), flush=True)
+    print(json.dumps({"id": req["id"], "ok": True, "result": {"matched": req["id"]}}), flush=True)
+"#;
+        let mut cmd = Command::new("python3");
+        cmd.args(["-I", "-c", script]);
+        let probe = StdioProbe::spawn(cmd).await.unwrap();
+        let res = probe.call("ping", json!({})).await.unwrap();
+        assert_eq!(res["matched"], "r1");
         probe.close().await.unwrap();
     }
 }

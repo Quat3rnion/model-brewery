@@ -1923,6 +1923,7 @@ class LiveProbeSession:
         offset: int = 0,
         limit: int = 128,
         query: str | None = None,
+        editable_only: bool = False,
     ) -> dict[str, Any]:
         with self._lock:
             if offset < 0 or not (1 <= limit <= 4096):
@@ -1930,9 +1931,12 @@ class LiveProbeSession:
             q = query.lower() if query else None
             filtered: list[TensorRecord] = []
             for name in self._tensor_order:
+                rec = self._records[name]
+                if editable_only and not rec.editable:
+                    continue
                 if q is not None and q not in name.lower():
                     continue
-                filtered.append(self._records[name])
+                filtered.append(rec)
             page = filtered[offset : offset + limit]
             rows = [
                 {
@@ -2672,6 +2676,7 @@ class StdioServer:
                 offset=_strict_int(params.get("offset", 0), "offset"),
                 limit=_strict_int(params.get("limit", 128), "limit"),
                 query=params.get("query"),
+                editable_only=bool(params.get("editable_only", False)),
             )
             return {"id": req_id, "ok": True, "result": res}
         if op == "read":

@@ -1330,6 +1330,7 @@ async fn list_tensors(
                 "offset": query.offset.unwrap_or(0),
                 "limit": query.limit.unwrap_or(128),
                 "query": query.query,
+                "editable_only": query.editable_only.unwrap_or(false),
             }),
         )
         .await

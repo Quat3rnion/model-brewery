@@ -53,7 +53,7 @@ const MAX_CALLS_PER_TURN: usize = 16;
 const MAX_STRIKES_BEFORE_ROLLBACK: u32 = 2;
 const MAX_CONSECUTIVE_RUN_FAILURES: u32 = 2;
 const MAX_TENSOR_LIST_LIMIT: usize = 256;
-const DEFAULT_TENSOR_LIST_LIMIT: usize = 64;
+const DEFAULT_TENSOR_LIST_LIMIT: usize = 32;
 const ALLOWED_EDIT_OPS: &[&str] = &[
     "set_scalar",
     "add_scalar",
@@ -223,14 +223,15 @@ pub fn declared_tools() -> Vec<Value> {
         ),
         mk(
             "live_tensors",
-            "List or search mapped tensors in the live checkpoint.",
+            "List or search mapped tensors in the live checkpoint (defaults to editable_only=true; set editable_only=false to include read-only tensors).",
             json!({
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
                     "query": { "type": "string" },
                     "offset": { "type": "integer", "minimum": 0 },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": MAX_TENSOR_LIST_LIMIT }
+                    "limit": { "type": "integer", "minimum": 1, "maximum": MAX_TENSOR_LIST_LIMIT },
+                    "editable_only": { "type": "boolean" }
                 }
             }),
         ),
@@ -584,6 +585,13 @@ fn explicit_tool_support(payload: &Value) -> Option<bool> {
                 return Some(flag);
             }
         }
+        for ptr in ["/loom/call_format", "/call_format"] {
+            if let Some(fmt) = obj.pointer(ptr).and_then(Value::as_str)
+                && fmt.trim().eq_ignore_ascii_case("none")
+            {
+                return Some(false);
+            }
+        }
         None
     };
     if let Some(flag) = check_obj(body) {
@@ -616,6 +624,26 @@ fn extract_model_id(models_payload: &Value) -> Option<String> {
         }
     }
     None
+}
+
+fn extract_upstream_error_detail(wrapper: &Value) -> Option<String> {
+    let body = wrapper.get("body").unwrap_or(wrapper);
+    let raw = body
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .or_else(|| body.get("error").and_then(Value::as_str))
+        .or_else(|| body.get("detail").and_then(Value::as_str))
+        .or_else(|| body.get("message").and_then(Value::as_str))?;
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let truncated: String = trimmed.chars().take(240).collect();
+    Some(truncated)
 }
 
 fn check_http_ok(name: &str, payload: &Value) -> Result<()> {
@@ -880,6 +908,7 @@ async fn lookup_tensor_shape(
                 offset: Some(0),
                 limit: Some(64),
                 query: Some(tensor_name.to_owned()),
+                editable_only: None,
             },
         )
         .await
@@ -1447,6 +1476,11 @@ async fn execute_tool(
                         .clamp(1, MAX_TENSOR_LIST_LIMIT),
                 ),
                 query: args.get("query").and_then(Value::as_str).map(str::to_owned),
+                editable_only: Some(
+                    args.get("editable_only")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true),
+                ),
             };
             ToolOutcome::ok(match client.list_tensors(&state.daemon_sid, &query).await {
                 Ok(val) => val,
@@ -2192,12 +2226,15 @@ async fn run_loop(
             continue;
         }
         if upstream_status >= 400 {
-            return (
-                LiveRunStatus::Failed,
-                format!(
+            let msg = match extract_upstream_error_detail(&wrapper) {
+                Some(detail) => format!(
+                    "Upstream Halogen returned HTTP {upstream_status}: {detail} (not release-qualified)."
+                ),
+                None => format!(
                     "Upstream Halogen returned HTTP {upstream_status} (not release-qualified)."
                 ),
-            );
+            };
+            return (LiveRunStatus::Failed, msg);
         }
 
         let body = wrapper.get("body").unwrap_or(&wrapper);
@@ -4453,5 +4490,40 @@ mod tests {
         assert_eq!(ev["reasons"], json!(["all gates passed"]));
         assert_eq!(ev["negative_rate_delta"], json!(-0.02));
         assert_eq!(ev["held_out_negative_rate_delta"], json!(0.01));
+    }
+
+    #[test]
+    fn explicit_tool_support_detects_loom_call_format_none_and_error_detail() {
+        let none_models = json!({
+            "status": 200,
+            "body": {
+                "data": [{ "id": "pkg/model", "loom": { "call_format": "none" } }]
+            }
+        });
+        assert_eq!(explicit_tool_support(&none_models), Some(false));
+
+        let mistral_models = json!({
+            "status": 200,
+            "body": {
+                "data": [{ "id": "pkg/model", "loom": { "call_format": "mistral_v15" } }]
+            }
+        });
+        assert_eq!(explicit_tool_support(&mistral_models), None);
+
+        let err_wrap = json!({
+            "status": 400,
+            "body": { "error": { "message": "tools is not supported\nby Loom" } }
+        });
+        assert_eq!(
+            extract_upstream_error_detail(&err_wrap).as_deref(),
+            Some("tools is not supported by Loom")
+        );
+    }
+
+    #[test]
+    fn validate_vector_shape_allows_output_axis_project_out() {
+        assert!(validate_vector_shape("project_out", 3072, &[3072, 768], false).is_ok());
+        assert!(validate_vector_shape("project_out", 768, &[3072, 768], false).is_ok());
+        assert!(validate_vector_shape("project_out", 512, &[3072, 768], false).is_err());
     }
 }

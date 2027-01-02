@@ -2939,7 +2939,8 @@
           {"$ref": "#/components/parameters/ResourceId"},
           {"name": "offset", "in": "query", "schema": {"type": "integer", "minimum": 0}},
           {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 512}},
-          {"name": "query", "in": "query", "schema": {"type": "string", "minLength": 1, "maxLength": 128}}
+          {"name": "query", "in": "query", "schema": {"type": "string", "minLength": 1, "maxLength": 128}},
+          {"name": "editable_only", "in": "query", "schema": {"type": "boolean"}}
         ],
         "responses": {
           "200": {"description": "Tensor page.", "content": {"application/json": {"schema": {"type": "object"}}}},

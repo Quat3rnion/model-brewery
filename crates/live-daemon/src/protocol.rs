@@ -188,6 +188,8 @@ pub struct TensorQuery {
     pub limit: Option<usize>,
     #[serde(default)]
     pub query: Option<String>,
+    #[serde(default)]
+    pub editable_only: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
