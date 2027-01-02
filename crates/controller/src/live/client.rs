@@ -486,7 +486,7 @@ impl DaemonClient {
 
     pub async fn create_session(&self, req: &CreateSessionRequest) -> Result<SessionStatus> {
         let timeout = match req {
-            CreateSessionRequest::Attach(_) => Duration::from_secs(60),
+            CreateSessionRequest::Attach(_) => Duration::from_secs(180),
             CreateSessionRequest::Isolated(iso) => {
                 Duration::from_secs(iso.startup_timeout_secs.unwrap_or(180).saturating_add(60))
             }

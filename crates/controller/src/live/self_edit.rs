@@ -920,7 +920,10 @@ fn validate_vector_shape(
         .ok_or_else(|| anyhow!("tensor element count overflow"))?;
     let ok = vec_len == cols
         || (!has_target_row && vec_len == total)
-        || (op == "add_vector" && !has_target_row && rows != cols && vec_len == rows);
+        || (matches!(op, "add_vector" | "project_out")
+            && !has_target_row
+            && rows != cols
+            && vec_len == rows);
     ensure!(
         ok,
         "shape_mismatch: vector length {vec_len} is incompatible with tensor shape {shape:?}"
