@@ -744,6 +744,7 @@ async fn lookup_tensor_numel(
                     offset: Some(offset),
                     limit: Some(limit),
                     query: Some(tensor_name.to_owned()),
+                    editable_only: None,
                 },
             )
             .await

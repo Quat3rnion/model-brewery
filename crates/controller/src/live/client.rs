@@ -486,7 +486,7 @@ impl DaemonClient {
 
     pub async fn create_session(&self, req: &CreateSessionRequest) -> Result<SessionStatus> {
         let timeout = match req {
-            CreateSessionRequest::Attach(_) => Duration::from_secs(60),
+            CreateSessionRequest::Attach(_) => Duration::from_secs(180),
             CreateSessionRequest::Isolated(iso) => {
                 Duration::from_secs(iso.startup_timeout_secs.unwrap_or(180).saturating_add(60))
             }
@@ -539,6 +539,9 @@ impl DaemonClient {
         if let Some(ref q) = query.query {
             params.push(format!("query={}", encode_segment(q)));
         }
+        if let Some(editable_only) = query.editable_only {
+            params.push(format!("editable_only={editable_only}"));
+        }
         let path = if params.is_empty() {
             format!("/v1/sessions/{}/tensors", encode_segment(id))
         } else {
@@ -564,12 +567,12 @@ impl DaemonClient {
 
     pub async fn snapshot_delta(&self, id: &str, req: &SnapshotDeltaRequest) -> Result<Value> {
         let path = format!("/v1/sessions/{}/snapshot-delta", encode_segment(id));
-        self.post_json(&path, req, DEFAULT_REQUEST_TIMEOUT).await
+        self.post_json(&path, req, Duration::from_secs(180)).await
     }
 
     pub async fn scaled_delta(&self, id: &str, req: &ScaledDeltaRequest) -> Result<Value> {
         let path = format!("/v1/sessions/{}/scaled-delta", encode_segment(id));
-        let timeout = Duration::from_secs(req.drain_timeout_secs.unwrap_or(15).saturating_add(60));
+        let timeout = Duration::from_secs(req.drain_timeout_secs.unwrap_or(15).saturating_add(180));
         self.post_json(&path, req, timeout).await
     }
 
@@ -580,7 +583,7 @@ impl DaemonClient {
 
     pub async fn restore(&self, id: &str, req: &RestoreRequest) -> Result<RestoreResponse> {
         let path = format!("/v1/sessions/{}/restore", encode_segment(id));
-        self.post_json(&path, req, Duration::from_secs(60)).await
+        self.post_json(&path, req, Duration::from_secs(180)).await
     }
 
     pub async fn check_restore(&self, id: &str) -> Result<CheckRestoreResponse> {
@@ -1309,6 +1312,7 @@ mod tests {
                     offset: Some(0),
                     limit: Some(10),
                     query: Some("attn q".into()),
+                    editable_only: None,
                 },
             )
             .await

@@ -702,7 +702,7 @@ impl DaemonState {
             .and_then(Value::as_str)
             .unwrap_or("flash_serve")
             .to_owned();
-        let mapped = probe
+        let mut mapped = probe
             .call(
                 "map",
                 json!({
@@ -715,6 +715,56 @@ impl DaemonState {
             )
             .await
             .map_err(AppError::from_probe)?;
+        // Isolated Loom containers can answer /v1/models before flash_serve-loom has
+        // finished loading parameter shards into GPU BOs. Warm up with a 1-token request
+        // and re-map once when the initial scan sees zero mapped tensors.
+        if mapped
+            .get("mapped_tensors")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            == 0
+            && let Some(port) = wait_ready_port
+            && tokio::time::Instant::now() < deadline
+        {
+            let rem_secs = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .as_secs_f64()
+                .clamp(5.0, 180.0);
+            let warmup_body = B64.encode(
+                serde_json::to_vec(&json!({
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 1,
+                    "temperature": 0.0,
+                }))
+                .unwrap_or_default(),
+            );
+            let _ = probe
+                .call(
+                    "http_relay",
+                    json!({
+                        "method": "POST",
+                        "path": "/v1/chat/completions",
+                        "headers": {"content-type": "application/json"},
+                        "body_b64": warmup_body,
+                        "port": port,
+                        "timeout_s": rem_secs,
+                    }),
+                )
+                .await;
+            mapped = probe
+                .call(
+                    "map",
+                    json!({
+                        "checkpoint_path": probe_checkpoint_path.display().to_string(),
+                        "checkpoint_format": Self::format_str(checkpoint_format),
+                        "approved_roots": probe_approved_roots,
+                        "pid": pid,
+                        "start_ticks": start_ticks,
+                    }),
+                )
+                .await
+                .map_err(AppError::from_probe)?;
+        }
         let total = mapped
             .get("total_tensors")
             .and_then(Value::as_u64)
@@ -1280,6 +1330,7 @@ async fn list_tensors(
                 "offset": query.offset.unwrap_or(0),
                 "limit": query.limit.unwrap_or(128),
                 "query": query.query,
+                "editable_only": query.editable_only.unwrap_or(false),
             }),
         )
         .await

@@ -344,6 +344,9 @@ class TestLiveProbe(unittest.TestCase):
             self.assertFalse(rows["zero_b.weight"]["mapped"])
             self.assertFalse(rows["repacked.weight"]["mapped"])
             self.assertFalse(rows["repacked.weight"]["editable"])
+            editable_page = session.list_tensors(0, 64, None, editable_only=True)
+            self.assertEqual(editable_page["total"], 1)
+            self.assertEqual([r["name"] for r in editable_page["tensors"]], ["uniq.weight"])
             self.assertFalse(backend.crossed_page)
             self.assertLessEqual(backend.max_chunk_seen, 4096)
 
@@ -1107,6 +1110,119 @@ class TestLiveProbe(unittest.TestCase):
             self.assertEqual(backend.writable_ranges(), [(0x1000, 0x3000)])
             self.assertEqual(backend.scan_read(0x1000, 0x1000), mem_data[0x1000:0x2000])
             self.assertIsNone(backend.scan_read(0x10000, 0x1000))
+
+    def test_fast_scan_reuses_scan_fd_and_maps_64b_aligned_tensors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hgn_path = root / "fast_scan.hgn"
+            t1_raw = _f32_bytes([float(i) * 0.25 + 1.5 for i in range(64)])
+            # Tensor with a 128-byte all-zero prefix followed by non-zero data.
+            t2_raw = bytes(128) + _f32_bytes([float(i) * 0.5 + 3.25 for i in range(32)])
+            _build_hgn_v2(
+                hgn_path,
+                [
+                    ("layers.0.proj.weight", (4, 16), 1, 0, t1_raw),
+                    ("layers.1.proj.weight", (4, 16), 1, 0, t2_raw),
+                ],
+            )
+            proc = root / "proc"
+            pid_dir = proc / "4323"
+            pid_dir.mkdir(parents=True)
+            stat_fields = ["S"] + ["0"] * 18 + ["99999"] + ["0"] * 10
+            (pid_dir / "stat").write_text(f"4323 (flash_serve) {' '.join(stat_fields)}\n", encoding="ascii")
+            vma_size = 36 << 20
+            (pid_dir / "maps").write_text(
+                f"{0x1000:08x}-{0x1000 + vma_size:08x} rw-s 00000000 00:00 0 /dev/dri/renderD128\n",
+                encoding="ascii",
+            )
+            # Sparse backing file with tensors placed near and past a 16 MiB chunk boundary.
+            mem_path = pid_dir / "mem"
+            with mem_path.open("wb") as fh:
+                fh.truncate(0x1000 + vma_size)
+                t1_addr = 0x1000 + (16 << 20) - 0x40
+                t2_addr = 0x1000 + (20 << 20) + 0x180
+                fh.seek(t1_addr)
+                fh.write(t1_raw)
+                fh.seek(t2_addr)
+                fh.write(t2_raw)
+
+            backend = live_probe.ProcMemBackend(4323, start_ticks=99999, proc_root=proc)
+            self.assertTrue(hasattr(backend, "open_scan"))
+            open_calls = 0
+            real_open = os.open
+
+            def _counting_open(path: str | bytes | os.PathLike[str], flags: int, *args: int) -> int:
+                nonlocal open_calls
+                if str(path).endswith("/mem"):
+                    open_calls += 1
+                return real_open(path, flags, *args)
+
+            session = live_probe.LiveProbeSession(
+                checkpoint_path=hgn_path,
+                checkpoint_format="hgn",
+                approved_roots=[root],
+                backend=backend,
+                pid=4323,
+                start_ticks=99999,
+            )
+            with mock.patch("tools.live_probe.os.open", side_effect=_counting_open):
+                summary = session.map_tensors()
+
+            self.assertEqual(summary["mapped_tensors"], 2)
+            self.assertEqual(summary["editable_tensors"], 2)
+            # Single scan fd reused across all scan_read calls (plus bounded anchor/guard reads).
+            self.assertLessEqual(open_calls, 10)
+            self.assertIsNone(backend._scan_fd)
+
+    def test_project_out_supports_output_axis_writer_matrix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hgn_path = root / "writer.hgn"
+            # [rows=6, cols=4] writer matrix (rows != cols): project_out with len(vec)==rows removes r (r^T W).
+            vals = [float((r + 1) * (c + 2)) for r in range(6) for c in range(4)]
+            raw = _f32_bytes(vals)
+            _build_hgn_v2(hgn_path, [("layers.5.routed_expert_up_proj.weight", (6, 4), 1, 0, raw)])
+            backend = live_probe.MemoryFileBackend()
+            backend.add_region(0x100000, bytearray(raw), perms="rw-p", name="w")
+            session = live_probe.LiveProbeSession(
+                checkpoint_path=hgn_path,
+                checkpoint_format="hgn",
+                approved_roots=[root],
+                backend=backend,
+                pid=42,
+                start_ticks=999,
+            )
+            self.assertEqual(session.map_tensors()["editable_tensors"], 1)
+            vec = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            res = session.apply_edit(
+                {
+                    "tensor": "layers.5.routed_expert_up_proj.weight",
+                    "op": "project_out",
+                    "params": {"vector": vec, "scale": 1.0},
+                    "edit_id": "proj-out-rows",
+                }
+            )
+            self.assertGreater(res["stored_norm"], 0.0)
+            after = live_probe.decode_tensor_bytes("F32", [6, 4], backend.read(0x100000, len(raw)))
+            # Row 0 should now be zeroed; rows 1..5 unchanged.
+            for c in range(4):
+                self.assertAlmostEqual(after[c], 0.0, places=5)
+            for r in range(1, 6):
+                for c in range(4):
+                    self.assertAlmostEqual(after[r * 4 + c], vals[r * 4 + c], places=5)
+
+    def test_diff_patches_coalesces_dense_bf16_pages(self) -> None:
+        old_raw = bytearray(b"\x80\x3f" * (8 * 4096))
+        new_raw = bytearray(old_raw)
+        # Flip every other byte (typical BF16 mantissa-only edit) across pages 1..3.
+        for i in range(4096 + 10, 3 * 4096 - 6, 2):
+            new_raw[i] ^= 0x01
+        patches = live_probe._diff_patches(bytes(old_raw), bytes(new_raw))
+        self.assertEqual(len(patches), 1)
+        start, payload = patches[0]
+        self.assertEqual(start, 4096 + 10)
+        self.assertEqual(start + len(payload), 3 * 4096 - 7)
+        self.assertEqual(payload, bytes(new_raw[start : start + len(payload)]))
 
 
 if __name__ == "__main__":

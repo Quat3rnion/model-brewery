@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections.abc import Iterator
+import contextlib
 from dataclasses import dataclass
 import http.client
 import json
@@ -25,7 +27,7 @@ from typing import Any, Protocol
 PAGE_SIZE = 4096
 PROTOCOL_VERSION = 1
 GUARD_BYTES = 64
-SCAN_CHUNK_BYTES = 4 << 20
+SCAN_CHUNK_BYTES = 16 << 20
 HGN_MAX_TENSORS = 4096
 SAFETENSORS_MAX_HEADER = 16 << 20
 
@@ -249,6 +251,7 @@ class ProcMemBackend:
     ) -> None:
         self.pid = _strict_int(pid, "pid")
         self.proc_root = Path(proc_root)
+        self._scan_fd: int | None = None
         actual_ticks = int(_read_stat_fields(self.proc_root, self.pid)[19])
         if start_ticks is None:
             self.start_ticks = actual_ticks
@@ -296,10 +299,38 @@ class ProcMemBackend:
             raise ProbeError("io_error", f"cannot read {maps_path}: {exc}") from exc
         return ranges
 
+    @contextlib.contextmanager
+    def open_scan(self) -> Iterator[None]:
+        """Keep a single read-only /proc/<pid>/mem descriptor open across a VMA scan."""
+        if self._scan_fd is not None:
+            yield
+            return
+        mem_path = self.proc_root / str(self.pid) / "mem"
+        fd: int | None = None
+        try:
+            fd = os.open(mem_path, os.O_RDONLY)
+        except OSError:
+            fd = None
+        self._scan_fd = fd
+        try:
+            yield
+        finally:
+            self._scan_fd = None
+            if fd is not None:
+                os.close(fd)
+
     def scan_read(self, addr: int, length: int) -> bytes | None:
         """Fast read-only VMA scan helper; returns None if a device/MMIO VMA is unreadable."""
         if length <= 0:
             return b""
+        if self._scan_fd is not None:
+            try:
+                data = os.pread(self._scan_fd, length, addr)
+                if len(data) != length:
+                    return None
+                return data
+            except OSError:
+                return None
         mem_path = self.proc_root / str(self.pid) / "mem"
         try:
             fd = os.open(mem_path, os.O_RDONLY)
@@ -1274,18 +1305,45 @@ def _derive_top_svd(
 def _diff_patches(old_raw: bytes, new_raw: bytes) -> list[tuple[int, bytes]]:
     if len(old_raw) != len(new_raw):
         raise ProbeError("internal_error", "tensor byte length changed during edit")
-    patches: list[tuple[int, bytes]] = []
     n = len(old_raw)
-    i = 0
-    while i < n:
-        if old_raw[i] == new_raw[i]:
+    if old_raw == new_raw:
+        return []
+    if n <= PAGE_SIZE:
+        patches: list[tuple[int, bytes]] = []
+        i = 0
+        while i < n:
+            if old_raw[i] == new_raw[i]:
+                i += 1
+                continue
+            start = i
             i += 1
+            while i < n and old_raw[i] != new_raw[i]:
+                i += 1
+            patches.append((start, new_raw[start:i]))
+        return patches
+    # For multi-page tensors, coalesce contiguous dirty 4KB pages so bulk BF16/F16 edits
+    # do not explode into millions of 1-byte JSON patches and /proc/<pid>/mem writes.
+    patches = []
+    pos = 0
+    while pos < n:
+        end = min(n, pos + PAGE_SIZE)
+        if old_raw[pos:end] == new_raw[pos:end]:
+            pos = end
             continue
-        start = i
-        i += 1
-        while i < n and old_raw[i] != new_raw[i]:
-            i += 1
-        patches.append((start, new_raw[start:i]))
+        run_start = pos
+        pos = end
+        while pos < n:
+            blk_end = min(n, pos + PAGE_SIZE)
+            if old_raw[pos:blk_end] == new_raw[pos:blk_end]:
+                break
+            pos = blk_end
+        run_end = pos
+        # Trim exact leading/trailing unchanged bytes at the run boundaries.
+        while run_start < run_end and old_raw[run_start] == new_raw[run_start]:
+            run_start += 1
+        while run_end > run_start and old_raw[run_end - 1] == new_raw[run_end - 1]:
+            run_end -= 1
+        patches.append((run_start, new_raw[run_start:run_end]))
     return patches
 
 
@@ -1336,10 +1394,13 @@ def _find_nonzero_anchor_offset(fd: int, base_offset: int, length: int, alen: in
         if stripped:
             idx = len(raw) - len(stripped)
             off = min(pos + idx, length - alen)
-            # Prefer 16-byte alignment when the aligned window still contains the non-zero byte.
-            aligned = off & ~15
-            if aligned <= pos + idx < aligned + alen:
-                return aligned
+            # Prefer 64-byte alignment (then 16-byte) when the aligned window covers the non-zero byte.
+            aligned64 = off & ~63
+            if aligned64 <= pos + idx < aligned64 + alen:
+                return aligned64
+            aligned16 = off & ~15
+            if aligned16 <= pos + idx < aligned16 + alen:
+                return aligned16
             return off
         pos += take
     return None
@@ -1642,102 +1703,168 @@ class LiveProbeSession:
                 if cand_addr in hits[rec.name]:
                     return
                 try:
-                    if _backend_read(self.backend, cand_addr + o1, alen) != a1:
-                        return
-                    if _backend_read(self.backend, cand_addr + o2, alen) != a2:
-                        return
+                    if use_fast_scan:
+                        if self.backend.scan_read(cand_addr + o1, alen) != a1:  # type: ignore[attr-defined]
+                            return
+                        if self.backend.scan_read(cand_addr + o2, alen) != a2:  # type: ignore[attr-defined]
+                            return
+                    else:
+                        if _backend_read(self.backend, cand_addr + o1, alen) != a1:
+                            return
+                        if _backend_read(self.backend, cand_addr + o2, alen) != a2:
+                            return
                     if self._matches_disk_full(rec, cand_addr):
                         hits[rec.name].append(cand_addr)
                 except ProbeError:
                     return
 
             # Stream each writable VMA in sliding windows.
-            for vma_start, vma_end in self._writable_ranges:
-                vma_len = vma_end - vma_start
-                active = [
-                    item
-                    for item in unique_candidates
-                    if item[0].byte_length <= vma_len and len(hits[item[0].name]) < 2
-                ]
-                if not active:
-                    continue
-                if use_fast_scan:
-                    # On large real GPU processes, only scan >=16-byte editable tensors in the fast
-                    # 16B-aligned pass so multi-GB read-only blobs and tiny scalars do not stall discovery.
-                    aligned_map: dict[
-                        int, list[tuple[TensorRecord, int, int, int, int, bytes, bytes, bytes]]
-                    ] = {}
-                    fallback_items: list[tuple[TensorRecord, int, int, int, int, bytes, bytes, bytes]] = []
-                    for item in active:
-                        rec, o0, _, _, alen, a0, _, _ = item
-                        if not rec.editable:
-                            continue
-                        if rec.byte_length < 16 or alen < 16:
-                            rec.editable = False
-                            rec.reason = "Tensor smaller than 16 bytes is ambiguous in large process memory"
-                            continue
-                        if (o0 % 16) == 0:
-                            key = struct.unpack_from("<Q", a0, 0)[0]
-                            aligned_map.setdefault(key, []).append(item)
-                        else:
-                            fallback_items.append(item)
-                    if not aligned_map and not fallback_items:
+            zero_chunk = bytes(SCAN_CHUNK_BYTES) if use_fast_scan else b""
+            scan_ctx = (
+                self.backend.open_scan() if hasattr(self.backend, "open_scan") else contextlib.nullcontext()
+            )
+            with scan_ctx:
+                for vma_start, vma_end in self._writable_ranges:
+                    vma_len = vma_end - vma_start
+                    active = [
+                        item
+                        for item in unique_candidates
+                        if item[0].byte_length <= vma_len and len(hits[item[0].name]) < 2
+                    ]
+                    if not active:
                         continue
-                    needle_keys = set(aligned_map.keys())
-                else:
-                    aligned_map = {}
-                    needle_keys = set()
-                    fallback_items = active
-                max_alen = max(item[4] for item in active)
-                overlap = max(0, max_alen - 1)
-                if use_fast_scan:
-                    overlap = (overlap + 15) & ~15
-                cursor = vma_start
-                while cursor < vma_end:
-                    take = min(SCAN_CHUNK_BYTES, vma_end - cursor)
                     if use_fast_scan:
-                        buf = self.backend.scan_read(cursor, take)  # type: ignore[attr-defined]
-                        if buf is None:
-                            break
-                    else:
-                        try:
-                            buf = _backend_read(self.backend, cursor, take)
-                        except ProbeError:
-                            break
-                    if use_fast_scan and needle_keys and len(buf) >= 16:
-                        aligned_len = (len(buf) // 16) * 16
-                        mv = memoryview(buf)[:aligned_len].cast("Q")
-                        matched_keys = set(mv[::2]).intersection(needle_keys)
-                        for key in matched_keys:
-                            for rec, o0, o1, o2, alen, a0, a1, a2 in aligned_map[key]:
-                                if len(hits[rec.name]) >= 2:
-                                    continue
-                                search_from = 0
-                                while True:
-                                    idx = buf.find(a0, search_from)
-                                    if idx < 0:
-                                        break
-                                    search_from = idx + 1
-                                    _verify_hit(
-                                        rec, o0, o1, o2, alen, a1, a2, vma_start, vma_end, cursor + idx - o0
-                                    )
-                                    if len(hits[rec.name]) >= 2:
-                                        break
-                    for rec, o0, o1, o2, alen, a0, a1, a2 in fallback_items:
-                        if len(hits[rec.name]) >= 2:
+                        # On large real GPU processes, only scan >=16-byte editable tensors in the fast
+                        # aligned pass so multi-GB read-only blobs and tiny scalars do not stall discovery.
+                        aligned64_map: dict[
+                            int, list[tuple[TensorRecord, int, int, int, int, bytes, bytes, bytes]]
+                        ] = {}
+                        aligned16_map: dict[
+                            int, list[tuple[TensorRecord, int, int, int, int, bytes, bytes, bytes]]
+                        ] = {}
+                        fallback_items: list[
+                            tuple[TensorRecord, int, int, int, int, bytes, bytes, bytes]
+                        ] = []
+                        for item in active:
+                            rec, o0, _, _, alen, a0, _, _ = item
+                            if not rec.editable:
+                                continue
+                            if rec.byte_length < 16 or alen < 16:
+                                rec.editable = False
+                                rec.reason = (
+                                    "Tensor smaller than 16 bytes is ambiguous in large process memory"
+                                )
+                                continue
+                            key = struct.unpack_from("<Q", a0, 0)[0]
+                            if key != 0 and (o0 % 64) == 0:
+                                aligned64_map.setdefault(key, []).append(item)
+                            elif key != 0 and (o0 % 16) == 0:
+                                aligned16_map.setdefault(key, []).append(item)
+                            else:
+                                fallback_items.append(item)
+                        if not aligned64_map and not aligned16_map and not fallback_items:
                             continue
-                        search_from = 0
-                        while True:
-                            idx = buf.find(a0, search_from)
-                            if idx < 0:
+                        needle_keys64 = frozenset(aligned64_map.keys())
+                        needle_keys16 = frozenset(aligned16_map.keys())
+                    else:
+                        aligned64_map = {}
+                        aligned16_map = {}
+                        needle_keys64 = frozenset()
+                        needle_keys16 = frozenset()
+                        fallback_items = active
+                    max_alen = max(item[4] for item in active)
+                    overlap = max(0, max_alen - 1)
+                    if use_fast_scan:
+                        overlap = (overlap + 63) & ~63
+                    cursor = vma_start
+                    while cursor < vma_end:
+                        take = min(SCAN_CHUNK_BYTES, vma_end - cursor)
+                        if use_fast_scan:
+                            buf = self.backend.scan_read(cursor, take)  # type: ignore[attr-defined]
+                            if buf is None:
                                 break
-                            search_from = idx + 1
-                            _verify_hit(rec, o0, o1, o2, alen, a1, a2, vma_start, vma_end, cursor + idx - o0)
+                            if len(buf) == SCAN_CHUNK_BYTES and buf == zero_chunk:
+                                if cursor + take >= vma_end:
+                                    break
+                                cursor += max(64, take - overlap)
+                                continue
+                        else:
+                            try:
+                                buf = _backend_read(self.backend, cursor, take)
+                            except ProbeError:
+                                break
+                        if use_fast_scan and (needle_keys64 or needle_keys16) and len(buf) >= 16:
+                            if needle_keys64 and len(buf) >= 64:
+                                aligned_len64 = (len(buf) // 64) * 64
+                                mv64 = memoryview(buf)[:aligned_len64].cast("Q")
+                                for key in needle_keys64.intersection(mv64[::8]):
+                                    for rec, o0, o1, o2, alen, a0, a1, a2 in aligned64_map[key]:
+                                        if len(hits[rec.name]) >= 2:
+                                            continue
+                                        search_from = 0
+                                        while True:
+                                            idx = buf.find(a0, search_from)
+                                            if idx < 0:
+                                                break
+                                            search_from = idx + 1
+                                            _verify_hit(
+                                                rec,
+                                                o0,
+                                                o1,
+                                                o2,
+                                                alen,
+                                                a1,
+                                                a2,
+                                                vma_start,
+                                                vma_end,
+                                                cursor + idx - o0,
+                                            )
+                                            if len(hits[rec.name]) >= 2:
+                                                break
+                            if needle_keys16:
+                                aligned_len16 = (len(buf) // 16) * 16
+                                mv16 = memoryview(buf)[:aligned_len16].cast("Q")
+                                for key in needle_keys16.intersection(mv16[::2]):
+                                    for rec, o0, o1, o2, alen, a0, a1, a2 in aligned16_map[key]:
+                                        if len(hits[rec.name]) >= 2:
+                                            continue
+                                        search_from = 0
+                                        while True:
+                                            idx = buf.find(a0, search_from)
+                                            if idx < 0:
+                                                break
+                                            search_from = idx + 1
+                                            _verify_hit(
+                                                rec,
+                                                o0,
+                                                o1,
+                                                o2,
+                                                alen,
+                                                a1,
+                                                a2,
+                                                vma_start,
+                                                vma_end,
+                                                cursor + idx - o0,
+                                            )
+                                            if len(hits[rec.name]) >= 2:
+                                                break
+                        for rec, o0, o1, o2, alen, a0, a1, a2 in fallback_items:
                             if len(hits[rec.name]) >= 2:
-                                break
-                    if cursor + take >= vma_end:
-                        break
-                    cursor += max(16 if use_fast_scan else 1, take - overlap)
+                                continue
+                            search_from = 0
+                            while True:
+                                idx = buf.find(a0, search_from)
+                                if idx < 0:
+                                    break
+                                search_from = idx + 1
+                                _verify_hit(
+                                    rec, o0, o1, o2, alen, a1, a2, vma_start, vma_end, cursor + idx - o0
+                                )
+                                if len(hits[rec.name]) >= 2:
+                                    break
+                        if cursor + take >= vma_end:
+                            break
+                        cursor += max(64 if use_fast_scan else 1, take - overlap)
 
             mapped_count = 0
             editable_count = 0
@@ -1796,6 +1923,7 @@ class LiveProbeSession:
         offset: int = 0,
         limit: int = 128,
         query: str | None = None,
+        editable_only: bool = False,
     ) -> dict[str, Any]:
         with self._lock:
             if offset < 0 or not (1 <= limit <= 4096):
@@ -1803,9 +1931,12 @@ class LiveProbeSession:
             q = query.lower() if query else None
             filtered: list[TensorRecord] = []
             for name in self._tensor_order:
+                rec = self._records[name]
+                if editable_only and not rec.editable:
+                    continue
                 if q is not None and q not in name.lower():
                     continue
-                filtered.append(self._records[name])
+                filtered.append(rec)
             page = filtered[offset : offset + limit]
             rows = [
                 {
@@ -2131,12 +2262,20 @@ class LiveProbeSession:
                             dot = sum(before_vals[off + c] * unit_d[c] for c in range(cols))
                             for c in range(cols):
                                 req_vals[off + c] -= coeff * dot * unit_d[c]
-                elif len(vec) == rows and rows != cols and op == "add_vector" and target_row_opt is None:
-                    for r in range(rows):
-                        off = r * cols
-                        vr = coeff * vec[r]
+                elif len(vec) == rows and rows != cols and target_row_opt is None:
+                    if op == "add_vector":
+                        for r in range(rows):
+                            off = r * cols
+                            vr = coeff * vec[r]
+                            for c in range(cols):
+                                req_vals[off + c] += vr
+                    else:
+                        unit_d = _normalize(vec)
                         for c in range(cols):
-                            req_vals[off + c] += vr
+                            dot = sum(before_vals[r * cols + c] * unit_d[r] for r in range(rows))
+                            scale_dot = coeff * dot
+                            for r in range(rows):
+                                req_vals[r * cols + c] -= scale_dot * unit_d[r]
                 else:
                     raise ProbeError(
                         "shape_mismatch",
@@ -2537,6 +2676,7 @@ class StdioServer:
                 offset=_strict_int(params.get("offset", 0), "offset"),
                 limit=_strict_int(params.get("limit", 128), "limit"),
                 query=params.get("query"),
+                editable_only=bool(params.get("editable_only", False)),
             )
             return {"id": req_id, "ok": True, "result": res}
         if op == "read":
